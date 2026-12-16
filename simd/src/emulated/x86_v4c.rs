@@ -69,6 +69,24 @@ impl X86V4C for EmulatedX86V4C {
     }
 
     #[inline]
+    fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16 {
+        let mut mask = 0;
+        for i in 0..16 {
+            mask |= u16::from(a[i] == b[i]) << i;
+        }
+        mask
+    }
+
+    #[inline]
+    fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8 {
+        let mut mask = 0;
+        for i in 0..8 {
+            mask |= u8::from(a[i] == b[i]) << i;
+        }
+        mask
+    }
+
+    #[inline]
     fn u32_ternary<const MASK: i32>(self, a: Self::U32, b: Self::U32, c: Self::U32) -> Self::U32 {
         assert!((0..256).contains(&MASK));
         core::array::from_fn(|i| {
@@ -577,6 +595,52 @@ mod tests {
         assert_eq!(longs(simd, av), a);
         assert_eq!(longs(simd, bv), b);
         assert_eq!(longs(simd, cv), c);
+    }
+
+    fn equality_mask_cases<S: X86V4C>(simd: S) {
+        // Equality sets a bit, including at both unsigned extremes.
+        for key in [0, 1, 1 << 31, u32::MAX] {
+            let needle = simd.u32_splat(key);
+            assert_eq!(simd.u32_eq_mask(needle, needle), u16::MAX);
+        }
+        for key in [0, 1, 1 << 63, u64::MAX] {
+            let needle = simd.u64_splat(key);
+            assert_eq!(simd.u64_eq_mask(needle, needle), u8::MAX);
+        }
+
+        // Only lane i matches, even when the other lanes differ by a single bit.
+        for i in 0..16 {
+            let mut keys = [u32::MAX >> 1; 16];
+            keys[i] = u32::MAX;
+            let keys = simd.u32_load(&keys);
+            let high = simd.u32_splat(u32::MAX);
+            let low = simd.u32_splat(u32::MAX >> 1);
+            assert_eq!(simd.u32_eq_mask(keys, high), 1 << i);
+            assert_eq!(simd.u32_eq_mask(keys, low), !(1 << i));
+        }
+        for i in 0..8 {
+            let mut keys = [u64::MAX >> 1; 8];
+            keys[i] = u64::MAX;
+            let keys = simd.u64_load(&keys);
+            let high = simd.u64_splat(u64::MAX);
+            let low = simd.u64_splat(u64::MAX >> 1);
+            assert_eq!(simd.u64_eq_mask(keys, high), 1 << i);
+            assert_eq!(simd.u64_eq_mask(keys, low), !(1 << i));
+        }
+    }
+
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn equality_masks() {
+        equality_mask_cases(EmulatedX86V4C);
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn native_equality_masks() {
+        if let Some(simd) = crate::native::NativeX86V4C::new() {
+            equality_mask_cases(simd);
+        }
     }
 
     fn u32_compress<S: X86V4C>(simd: S) {

@@ -786,6 +786,18 @@ impl X86V4C for NativeX86V4C {
     }
 
     #[inline]
+    fn u32_eq_mask(self, a: __m512i, b: __m512i) -> u16 {
+        // SAFETY: The token guarantees AVX-512F.
+        unsafe { _mm512_cmpeq_epi32_mask(a, b) }
+    }
+
+    #[inline]
+    fn u64_eq_mask(self, a: __m512i, b: __m512i) -> u8 {
+        // SAFETY: The token guarantees AVX-512F.
+        unsafe { _mm512_cmpeq_epi64_mask(a, b) }
+    }
+
+    #[inline]
     fn u32_ternary<const MASK: i32>(self, a: __m512i, b: __m512i, c: __m512i) -> __m512i {
         assert!((0..256).contains(&MASK));
         // SAFETY: Token construction established AVX-512F support.
