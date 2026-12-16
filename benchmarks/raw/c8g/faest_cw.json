@@ -1,0 +1,74 @@
+[
+  {
+    "keygen_us": 0.30955631637382724,
+    "sign_us": 914.1769583333335,
+    "variant": "faest_128f",
+    "verify_us": 585.6954976851852
+  },
+  {
+    "keygen_us": 0.3159417130749075,
+    "sign_us": 765.2789434523809,
+    "variant": "faest_em_128f",
+    "verify_us": 461.7393602941177
+  },
+  {
+    "keygen_us": 0.3097444591974328,
+    "sign_us": 5805.156958333333,
+    "variant": "faest_128s",
+    "verify_us": 3879.2496375
+  },
+  {
+    "keygen_us": 0.3165977293641882,
+    "sign_us": 4108.564703125,
+    "variant": "faest_em_128s",
+    "verify_us": 3019.8106770833333
+  },
+  {
+    "keygen_us": 0.35009413546750323,
+    "sign_us": 2655.519729166667,
+    "variant": "faest_192f",
+    "verify_us": 1963.1890625
+  },
+  {
+    "keygen_us": 1.9574194070362247,
+    "sign_us": 1844.518486111111,
+    "variant": "faest_em_192f",
+    "verify_us": 1324.5714322916667
+  },
+  {
+    "keygen_us": 0.3502830047685101,
+    "sign_us": 19944.6410625,
+    "variant": "faest_192s",
+    "verify_us": 12148.264375
+  },
+  {
+    "keygen_us": 1.9583768261635879,
+    "sign_us": 14353.3520625,
+    "variant": "faest_em_192s",
+    "verify_us": 10702.01396875
+  },
+  {
+    "keygen_us": 0.3491768040169187,
+    "sign_us": 4452.733578124999,
+    "variant": "faest_256f",
+    "verify_us": 3346.687275
+  },
+  {
+    "keygen_us": 2.63990158568135,
+    "sign_us": 3534.45335,
+    "variant": "faest_em_256f",
+    "verify_us": 2482.5759464285716
+  },
+  {
+    "keygen_us": 0.34915297757045893,
+    "sign_us": 28602.935375,
+    "variant": "faest_256s",
+    "verify_us": 22478.6840625
+  },
+  {
+    "keygen_us": 2.6421289169147304,
+    "sign_us": 19967.375,
+    "variant": "faest_em_256s",
+    "verify_us": 16221.2058125
+  }
+]

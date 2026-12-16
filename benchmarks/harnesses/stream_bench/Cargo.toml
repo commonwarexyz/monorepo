@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "stream_bench"
+edition = "2024"
+version = "0.1.0"
+
+[dependencies]
+commonware-cryptography = { path = "../../../cryptography" }
+commonware-cryptography-wots-c = { path = "../../../cryptography/wots-c" }
+commonware-runtime = { path = "../../../runtime" }
+commonware-stream = { path = "../../../stream" }
+commonware-stream-wots-c = { path = "../../../stream/wots-c" }
+futures = "0.3"
+rand = "0.10"
+serde_json = "1"
+
+[profile.release]
+overflow-checks = true

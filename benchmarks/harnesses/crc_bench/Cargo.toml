@@ -1,0 +1,16 @@
+[workspace]
+
+[package]
+name = "crc_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+commonware-cryptography = { path = "../../../cryptography", default-features = false, features = ["std"] }
+commonware-simd = { path = "../../../simd" }
+crc-fast = { version = "=1.10.0", default-features = false, features = ["std"] }
+crc = "=3.4.0"
+crc32c = "=0.6.9"
+
+[profile.release]
+overflow-checks = true

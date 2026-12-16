@@ -1,0 +1,12 @@
+{"variant":"faest_128f","keygen_us":0.826,"sign_us":6965.272,"verify_us":3879.243}
+{"variant":"faest_em_128f","keygen_us":0.834,"sign_us":5295.059,"verify_us":2602.876}
+{"variant":"faest_128s","keygen_us":0.833,"sign_us":19406.182,"verify_us":14324.942}
+{"variant":"faest_em_128s","keygen_us":0.825,"sign_us":9323.256,"verify_us":5741.987}
+{"variant":"faest_192f","keygen_us":0.825,"sign_us":21701.713,"verify_us":12476.736}
+{"variant":"faest_em_192f","keygen_us":0.850,"sign_us":13436.473,"verify_us":6914.049}
+{"variant":"faest_192s","keygen_us":0.824,"sign_us":60834.973,"verify_us":42011.999}
+{"variant":"faest_em_192s","keygen_us":0.848,"sign_us":26632.921,"verify_us":16824.033}
+{"variant":"faest_256f","keygen_us":0.827,"sign_us":36084.581,"verify_us":21158.401}
+{"variant":"faest_em_256f","keygen_us":0.877,"sign_us":27955.008,"verify_us":14357.345}
+{"variant":"faest_256s","keygen_us":0.829,"sign_us":101518.332,"verify_us":84405.212}
+{"variant":"faest_em_256s","keygen_us":0.876,"sign_us":44862.598,"verify_us":30206.327}

@@ -1,0 +1,1 @@
+wide=true commonware=commonware_simd::native::arm_v9::NativeArmV9 crc-fast=aarch64-neon-pmull-sha3

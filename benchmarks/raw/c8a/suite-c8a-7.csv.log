@@ -1,0 +1,1 @@
+wide=true commonware=commonware_simd::native::x86_v4c::NativeX86V4C crc-fast=x86_64-avx512-vpclmulqdq

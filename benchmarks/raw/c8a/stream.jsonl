@@ -1,0 +1,725 @@
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":0,"us":195.52}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":1,"us":190.631}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":2,"us":198.49}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":3,"us":190.47}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":4,"us":190.211}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":5,"us":190.2}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":6,"us":190.581}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":7,"us":190.71}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":8,"us":190.821}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":9,"us":189.91}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":10,"us":191.001}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":11,"us":197.22}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":12,"us":190.5}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":13,"us":190.331}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":14,"us":191.02}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":15,"us":190.111}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":16,"us":196.09}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":17,"us":190.241}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":18,"us":193.16}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":19,"us":190.65099999999998}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":20,"us":200.30100000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":21,"us":189.79000000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":22,"us":189.851}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":23,"us":190.22}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":24,"us":190.231}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":25,"us":195.95}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":26,"us":191.39100000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":27,"us":191.43}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":28,"us":190.871}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":29,"us":199.92}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V0","sample":30,"us":190.501}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.392069091796875,"sample":0,"send_us":0.31398974609374997,"us":0.7060588378906251,"wire":81.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.38853369140625,"sample":1,"send_us":0.3161630859375,"us":0.7046967773437499,"wire":81.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.390425537109375,"sample":2,"send_us":0.3162802734375,"us":0.706705810546875,"wire":81.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.38989599609375,"sample":3,"send_us":0.31456616210937505,"us":0.704462158203125,"wire":81.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.39048217773437505,"sample":4,"send_us":0.316225830078125,"us":0.7067080078125,"wire":81.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.295870361328125,"sample":0,"send_us":0.22852563476562499,"us":0.52439599609375,"wire":81.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.29547705078125,"sample":1,"send_us":0.227973876953125,"us":0.5234509277343751,"wire":81.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.29583349609375,"sample":2,"send_us":0.2282548828125,"us":0.52408837890625,"wire":81.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.295327880859375,"sample":3,"send_us":0.22789111328125,"us":0.523218994140625,"wire":81.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.293245361328125,"sample":4,"send_us":0.22945629882812502,"us":0.5227016601562501,"wire":81.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.433114013671875,"sample":0,"send_us":0.359551513671875,"us":0.7926655273437501,"wire":274.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.433948486328125,"sample":1,"send_us":0.3584775390625,"us":0.792426025390625,"wire":274.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.43309887695312504,"sample":2,"send_us":0.35968896484375,"us":0.792787841796875,"wire":274.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.42929345703125,"sample":3,"send_us":0.36343798828125,"us":0.7927314453125,"wire":274.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.433538818359375,"sample":4,"send_us":0.36056494140625,"us":0.794103759765625,"wire":274.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.343501953125,"sample":0,"send_us":0.27368945312500004,"us":0.61719140625,"wire":274.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.343482177734375,"sample":1,"send_us":0.274312255859375,"us":0.6177944335937501,"wire":274.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.34208618164062504,"sample":2,"send_us":0.27408251953125,"us":0.616168701171875,"wire":274.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.343648193359375,"sample":3,"send_us":0.274390380859375,"us":0.61803857421875,"wire":274.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.342895751953125,"sample":4,"send_us":0.274136962890625,"us":0.61703271484375,"wire":274.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.7257519531250001,"sample":0,"send_us":0.64261083984375,"us":1.3683627929687499,"wire":1042.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.72274072265625,"sample":1,"send_us":0.64414453125,"us":1.3668852539062502,"wire":1042.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.728051513671875,"sample":2,"send_us":0.64189111328125,"us":1.369942626953125,"wire":1042.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.72522802734375,"sample":3,"send_us":0.6442841796875001,"us":1.36951220703125,"wire":1042.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.7262128906249999,"sample":4,"send_us":0.64308740234375,"us":1.36930029296875,"wire":1042.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.652645751953125,"sample":0,"send_us":0.549913330078125,"us":1.20255908203125,"wire":1042.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.649511474609375,"sample":1,"send_us":0.5480136718749999,"us":1.197525146484375,"wire":1042.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.6448918457031251,"sample":2,"send_us":0.5507482910156251,"us":1.19564013671875,"wire":1042.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.6511318359374999,"sample":3,"send_us":0.54680322265625,"us":1.19793505859375,"wire":1042.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V0","recv_us":0.64657861328125,"sample":4,"send_us":0.5494426269531251,"us":1.1960212402343748,"wire":1042.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.0739140625,"sample":0,"send_us":6.0112431640625,"us":12.085157226562501,"wire":16403.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.0788017578125,"sample":1,"send_us":6.0038447265625,"us":12.082646484375001,"wire":16403.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.078443359375,"sample":2,"send_us":5.9977578125,"us":12.076201171875,"wire":16403.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.0817158203125,"sample":3,"send_us":6.0369873046875,"us":12.118703125000001,"wire":16403.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.086461914062499,"sample":4,"send_us":6.01883203125,"us":12.1052939453125,"wire":16403.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.239197265625,"sample":0,"send_us":6.189447265625,"us":12.42864453125,"wire":16403.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.06901171875,"sample":1,"send_us":5.9402861328125,"us":12.0092978515625,"wire":16403.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.063447265625,"sample":2,"send_us":5.9381259765625005,"us":12.0015732421875,"wire":16403.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.0771953125,"sample":3,"send_us":5.933782226562499,"us":12.0109775390625,"wire":16403.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":6.07391796875,"sample":4,"send_us":5.935515625000001,"us":12.00943359375,"wire":16403.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.287292968750002,"sample":0,"send_us":23.419494140625,"us":46.706787109375,"wire":65555.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.2586376953125,"sample":1,"send_us":23.4055224609375,"us":46.664160156250006,"wire":65555.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.2708828125,"sample":2,"send_us":23.400376953125,"us":46.671259765625,"wire":65555.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.23437109375,"sample":3,"send_us":23.387230468749998,"us":46.621601562500004,"wire":65555.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.2331220703125,"sample":4,"send_us":23.3972880859375,"us":46.63041015625,"wire":65555.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":24.0928134765625,"sample":0,"send_us":24.6416455078125,"us":48.734458984375,"wire":65555.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.8085654296875,"sample":1,"send_us":23.8112998046875,"us":47.619865234375,"wire":65555.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.8126572265625,"sample":2,"send_us":23.8385859375,"us":47.6512431640625,"wire":65555.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.81700390625,"sample":3,"send_us":23.814365234375,"us":47.631369140625,"wire":65555.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V0","recv_us":23.8361328125,"sample":4,"send_us":23.826134765625,"us":47.662267578125,"wire":65555.0}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":0,"us":191.10000000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":1,"us":190.581}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":2,"us":192.04000000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":3,"us":190.851}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":4,"us":196.35}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":5,"us":190.981}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":6,"us":191.20000000000002}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":7,"us":190.581}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":8,"us":191.341}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":9,"us":195.89}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":10,"us":191.271}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":11,"us":190.85999999999999}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":12,"us":190.811}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":13,"us":198.83999999999997}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":14,"us":190.991}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":15,"us":190.58}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":16,"us":192.77}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":17,"us":191.59099999999998}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":18,"us":199.49}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":19,"us":190.731}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":20,"us":190.54999999999998}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":21,"us":190.621}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":22,"us":195.28}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":23,"us":190.931}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":24,"us":190.97}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":25,"us":190.74099999999999}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":26,"us":190.37}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":27,"us":196.081}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":28,"us":190.75}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":29,"us":191.07}
+{"d2l":171,"kind":"handshake","l2d":138,"name":"CUPS V1","sample":30,"us":191.011}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.5963640136718751,"sample":0,"send_us":0.49612402343750006,"us":1.092488037109375,"wire":100.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.592801513671875,"sample":1,"send_us":0.49961059570312494,"us":1.092412109375,"wire":100.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.59269189453125,"sample":2,"send_us":0.49989599609374996,"us":1.092587890625,"wire":100.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.595716796875,"sample":3,"send_us":0.49597314453125,"us":1.09168994140625,"wire":100.0}
+{"batch":1,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.5943937988281249,"sample":4,"send_us":0.49978857421875,"us":1.094182373046875,"wire":100.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.5615661621093749,"sample":0,"send_us":0.410362548828125,"us":0.9719287109375,"wire":100.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.55977197265625,"sample":1,"send_us":0.41245947265625,"us":0.9722314453124999,"wire":100.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.55676171875,"sample":2,"send_us":0.41503271484375,"us":0.97179443359375,"wire":100.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.56016259765625,"sample":3,"send_us":0.41178564453125,"us":0.9719482421874999,"wire":100.0}
+{"batch":16,"bytes":64,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.5609638671875,"sample":4,"send_us":0.41081103515625,"us":0.9717749023437501,"wire":100.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.637739013671875,"sample":0,"send_us":0.5406257324218751,"us":1.17836474609375,"wire":292.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.6371015625,"sample":1,"send_us":0.5408288574218749,"us":1.177930419921875,"wire":292.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.634296630859375,"sample":2,"send_us":0.5421542968749999,"us":1.176450927734375,"wire":292.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.63410498046875,"sample":3,"send_us":0.542924072265625,"us":1.177029052734375,"wire":292.0}
+{"batch":1,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.6370107421875,"sample":4,"send_us":0.541237060546875,"us":1.178247802734375,"wire":292.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.600795166015625,"sample":0,"send_us":0.4589462890625,"us":1.059741455078125,"wire":292.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.602325439453125,"sample":1,"send_us":0.45440820312499997,"us":1.056733642578125,"wire":292.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.5986123046875,"sample":2,"send_us":0.458055419921875,"us":1.056667724609375,"wire":292.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.605114013671875,"sample":3,"send_us":0.45344580078125,"us":1.058559814453125,"wire":292.0}
+{"batch":16,"bytes":256,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.599416015625,"sample":4,"send_us":0.457989013671875,"us":1.057405029296875,"wire":292.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.917699951171875,"sample":0,"send_us":0.813483642578125,"us":1.73118359375,"wire":1060.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.915215087890625,"sample":1,"send_us":0.8136123046875,"us":1.728827392578125,"wire":1060.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.91527099609375,"sample":2,"send_us":0.8140986328125001,"us":1.72936962890625,"wire":1060.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.91775830078125,"sample":3,"send_us":0.81338134765625,"us":1.7311396484375,"wire":1060.0}
+{"batch":1,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.919947998046875,"sample":4,"send_us":0.81325244140625,"us":1.7332004394531249,"wire":1060.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.894506591796875,"sample":0,"send_us":0.73376416015625,"us":1.628270751953125,"wire":1060.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.88922119140625,"sample":1,"send_us":0.73499169921875,"us":1.624212890625,"wire":1060.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.8913474121093751,"sample":2,"send_us":0.73413037109375,"us":1.625477783203125,"wire":1060.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.890392822265625,"sample":3,"send_us":0.7352314453125,"us":1.625624267578125,"wire":1060.0}
+{"batch":16,"bytes":1024,"iters":4096,"kind":"message","name":"CUPS V1","recv_us":0.89123583984375,"sample":4,"send_us":0.732589111328125,"us":1.623824951171875,"wire":1060.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.266439453125,"sample":0,"send_us":6.193162109375,"us":12.459601562500001,"wire":16420.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.285130859374999,"sample":1,"send_us":6.189021484375,"us":12.474152343750001,"wire":16420.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.2639453125,"sample":2,"send_us":6.19239453125,"us":12.45633984375,"wire":16420.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.2880361328125005,"sample":3,"send_us":6.1873369140625,"us":12.475373046875,"wire":16420.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.278509765625,"sample":4,"send_us":6.191355468749999,"us":12.469865234375,"wire":16420.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.281384765625,"sample":0,"send_us":6.1309404296875005,"us":12.412325195312501,"wire":16420.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.301740234375,"sample":1,"send_us":6.107529296875001,"us":12.40926953125,"wire":16420.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.315609375,"sample":2,"send_us":6.10033984375,"us":12.41594921875,"wire":16420.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.2841103515625,"sample":3,"send_us":6.1337431640624995,"us":12.417853515625,"wire":16420.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":6.3353388671875,"sample":4,"send_us":6.0821044921875,"us":12.417443359375,"wire":16420.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":23.522763671875,"sample":0,"send_us":23.5555087890625,"us":47.0782724609375,"wire":65572.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":23.5093447265625,"sample":1,"send_us":23.5676484375,"us":47.0769931640625,"wire":65572.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":23.4936240234375,"sample":2,"send_us":23.561689453125,"us":47.0553134765625,"wire":65572.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":23.52521484375,"sample":3,"send_us":23.5612021484375,"us":47.0864169921875,"wire":65572.0}
+{"batch":1,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":23.495009765625,"sample":4,"send_us":23.554912109375,"us":47.049921874999995,"wire":65572.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":24.212461914062498,"sample":0,"send_us":24.378080078125002,"us":48.5905419921875,"wire":65572.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":24.229766601562503,"sample":1,"send_us":23.8977373046875,"us":48.12750390625,"wire":65572.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":24.1857333984375,"sample":2,"send_us":23.970120117187502,"us":48.155853515625,"wire":65572.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":24.211349609375002,"sample":3,"send_us":23.9146591796875,"us":48.1260087890625,"wire":65572.0}
+{"batch":16,"bytes":65536,"iters":1024,"kind":"message","name":"CUPS V1","recv_us":24.320451171875,"sample":4,"send_us":24.003918945312503,"us":48.3243701171875,"wire":65572.0}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":0,"us":116.80000000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":1,"us":117.30099999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":2,"us":117.56}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":3,"us":117.03}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":4,"us":117.451}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":5,"us":117.47999999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":6,"us":117.44}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":7,"us":117.36}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":8,"us":117.72}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":9,"us":120.351}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":10,"us":117.07000000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":11,"us":117.07000000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":12,"us":122.51100000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":13,"us":116.76}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":14,"us":117.53}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":15,"us":117.511}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":16,"us":117.1}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":17,"us":117.20100000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":18,"us":117.39}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":19,"us":122.04}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":20,"us":117.03099999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":21,"us":117.05999999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":22,"us":116.95}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":23,"us":116.871}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":24,"us":118.0}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":25,"us":117.35000000000001}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":26,"us":125.871}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":27,"us":117.94999999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":28,"us":117.44999999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":29,"us":116.97999999999999}
+{"d2l":684,"kind":"handshake","l2d":108,"name":"W16","sample":30,"us":117.63}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":4.1347636718750005,"sample":0,"send_us":6.6130078125,"us":10.747771484374999,"wire":611.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":4.14028125,"sample":1,"send_us":6.60580078125,"us":10.74608203125,"wire":611.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":4.1369140625,"sample":2,"send_us":6.6143427734374995,"us":10.7512568359375,"wire":611.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":4.127375,"sample":3,"send_us":6.595298828125,"us":10.722673828125,"wire":611.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":4.1428212890625,"sample":4,"send_us":6.6137294921875,"us":10.75655078125,"wire":611.0}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":0.3637900390625,"sample":0,"send_us":0.5662607421875,"us":0.9300507812500001,"wire":99.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":0.36445410156249997,"sample":1,"send_us":0.555841796875,"us":0.9202958984374999,"wire":99.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":0.3600009765625,"sample":2,"send_us":0.5564951171875,"us":0.91649609375,"wire":99.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":0.3606259765625,"sample":3,"send_us":0.5579404296875,"us":0.91856640625,"wire":99.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W16","recv_us":0.3612607421875,"sample":4,"send_us":0.5539277343750001,"us":0.9151884765625,"wire":99.125}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":4.3608876953125,"sample":0,"send_us":6.7567265625,"us":11.1176142578125,"wire":804.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":4.360373046875,"sample":1,"send_us":6.7600849609375,"us":11.1204580078125,"wire":804.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":4.361656249999999,"sample":2,"send_us":6.7654033203125,"us":11.1270595703125,"wire":804.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":4.374384765625,"sample":3,"send_us":6.7364824218749995,"us":11.1108671875,"wire":804.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":4.3466513671875,"sample":4,"send_us":6.768240234375,"us":11.114891601562501,"wire":804.0}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":0.3831162109375,"sample":0,"send_us":0.722501953125,"us":1.1056181640624998,"wire":292.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":0.378662109375,"sample":1,"send_us":0.7193095703125,"us":1.0979716796875,"wire":292.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":0.37767578125,"sample":2,"send_us":0.7219658203125,"us":1.0996416015625001,"wire":292.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":0.3838203125,"sample":3,"send_us":0.7200205078125,"us":1.1038408203125,"wire":292.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W16","recv_us":0.3783212890625,"sample":4,"send_us":0.7194931640625,"us":1.097814453125,"wire":292.125}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":5.3694755859375,"sample":0,"send_us":7.450751953125,"us":12.8202275390625,"wire":1572.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":5.3670341796875,"sample":1,"send_us":7.452197265625,"us":12.8192314453125,"wire":1572.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":5.374357421875,"sample":2,"send_us":7.4494541015625,"us":12.8238115234375,"wire":1572.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":5.37374609375,"sample":3,"send_us":7.447439453125,"us":12.821185546875,"wire":1572.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":5.3713291015625,"sample":4,"send_us":7.4472568359375,"us":12.8185859375,"wire":1572.0}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":0.40411328125,"sample":0,"send_us":1.3505390625,"us":1.75465234375,"wire":1060.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":0.40129101562499997,"sample":1,"send_us":1.3508623046875,"us":1.7521533203125002,"wire":1060.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":0.39611328125,"sample":2,"send_us":1.35047265625,"us":1.7465859375,"wire":1060.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":0.401330078125,"sample":3,"send_us":1.3520048828125,"us":1.7533349609375,"wire":1060.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W16","recv_us":0.40087988281250003,"sample":4,"send_us":1.3498466796875,"us":1.7507265625,"wire":1060.1875}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":6.0100419921875,"sample":0,"send_us":13.350044921875,"us":19.3600869140625,"wire":16934.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":5.9892939453125,"sample":1,"send_us":13.3872392578125,"us":19.376533203125,"wire":16934.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":5.998972656249999,"sample":2,"send_us":13.362091796875,"us":19.361064453125,"wire":16934.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":6.0146689453125,"sample":3,"send_us":13.3472548828125,"us":19.361923828125,"wire":16934.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":6.00466015625,"sample":4,"send_us":13.3714140625,"us":19.376074218750002,"wire":16934.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":2.3188906250000003,"sample":0,"send_us":8.199895507812501,"us":10.5187861328125,"wire":16489.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":2.2313740234375,"sample":1,"send_us":8.0687109375,"us":10.3000849609375,"wire":16489.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":2.226501953125,"sample":2,"send_us":8.098171875,"us":10.324673828125,"wire":16489.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":2.2425136718750003,"sample":3,"send_us":8.0661162109375,"us":10.3086298828125,"wire":16489.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W16","recv_us":2.214154296875,"sample":4,"send_us":8.098166015625,"us":10.312320312499999,"wire":16489.5625}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.131525390625,"sample":0,"send_us":18.00940234375,"us":27.140927734375,"wire":66086.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.117015624999999,"sample":1,"send_us":17.991666015625,"us":27.108681640624997,"wire":66086.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.113869140625,"sample":2,"send_us":18.04487109375,"us":27.158740234375,"wire":66086.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.139277343749999,"sample":3,"send_us":18.011220703125,"us":27.150498046875,"wire":66086.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.132408203125001,"sample":4,"send_us":18.035822265625,"us":27.16823046875,"wire":66086.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":10.183611328125,"sample":0,"send_us":18.735427734375,"us":28.919039062499998,"wire":66086.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.78488671875,"sample":1,"send_us":18.021978515624998,"us":27.806865234375,"wire":66086.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.8490546875,"sample":2,"send_us":17.98783203125,"us":27.83688671875,"wire":66086.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.76258203125,"sample":3,"send_us":18.0626640625,"us":27.82524609375,"wire":66086.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W16","recv_us":9.793599609375,"sample":4,"send_us":18.039146484375,"us":27.83274609375,"wire":66086.0}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":0,"us":248.03}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":1,"us":238.481}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":2,"us":239.30100000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":3,"us":243.9}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":4,"us":240.06099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":5,"us":241.86100000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":6,"us":235.63}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":7,"us":244.95000000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":8,"us":238.131}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":9,"us":238.98999999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":10,"us":236.33}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":11,"us":246.18099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":12,"us":238.52}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":13,"us":239.59099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":14,"us":238.74099999999999}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":15,"us":238.96}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":16,"us":239.35}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":17,"us":239.151}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":18,"us":244.62099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":19,"us":239.29}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":20,"us":242.93099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":21,"us":238.501}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":22,"us":246.7}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":23,"us":239.011}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":24,"us":239.941}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":25,"us":236.14}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":26,"us":238.321}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":27,"us":239.14100000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":28,"us":239.22}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":29,"us":245.551}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256 balanced","sample":30,"us":240.521}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":19.9927265625,"sample":0,"send_us":23.272158203125002,"us":43.264884765625,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.016446289062497,"sample":1,"send_us":23.3126953125,"us":43.3291416015625,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.02172265625,"sample":2,"send_us":23.317361328125,"us":43.339083984375,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.0119052734375,"sample":3,"send_us":23.256386718749997,"us":43.2682919921875,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":19.973742187499997,"sample":4,"send_us":23.286776367187503,"us":43.2605185546875,"wire":355.0}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3583232421875,"sample":0,"send_us":1.5997412109375,"us":2.958064453125,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3492421875,"sample":1,"send_us":1.6125322265625,"us":2.9617744140625,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3575625,"sample":2,"send_us":1.593724609375,"us":2.951287109375,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3529228515625,"sample":3,"send_us":1.5965283203125,"us":2.9494511718750003,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3648857421875,"sample":4,"send_us":1.609759765625,"us":2.9746455078125003,"wire":83.125}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.2196201171875,"sample":0,"send_us":23.4666806640625,"us":43.68630078125,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.23865234375,"sample":1,"send_us":23.3962626953125,"us":43.634915039062506,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.208588867187498,"sample":2,"send_us":23.5267744140625,"us":43.73536328125,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.238339843749998,"sample":3,"send_us":23.466907226562498,"us":43.7052470703125,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":20.2814453125,"sample":4,"send_us":23.47145703125,"us":43.75290234375,"wire":548.0}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3796240234375001,"sample":0,"send_us":1.7606962890625,"us":3.1403203125,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3860292968749999,"sample":1,"send_us":1.763490234375,"us":3.14951953125,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3796328125000001,"sample":2,"send_us":1.7777099609375,"us":3.1573427734375,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3701972656249999,"sample":3,"send_us":1.7691074218749998,"us":3.1393046875,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.384935546875,"sample":4,"send_us":1.77262109375,"us":3.157556640625,"wire":276.125}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.384076171875,"sample":0,"send_us":24.0507841796875,"us":45.4348603515625,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.3501103515625,"sample":1,"send_us":24.0300625,"us":45.3801728515625,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.321693359375,"sample":2,"send_us":24.0544072265625,"us":45.3761005859375,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.3522021484375,"sample":3,"send_us":24.028263671875003,"us":45.3804658203125,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.1786171875,"sample":4,"send_us":24.221837890625,"us":45.400455078125,"wire":1316.0}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3856787109375002,"sample":0,"send_us":2.3974072265625,"us":3.7830859375,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3932158203125,"sample":1,"send_us":2.3891572265625003,"us":3.782373046875,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.383556640625,"sample":2,"send_us":2.3917265625,"us":3.775283203125,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.3937626953125002,"sample":3,"send_us":2.3935117187499997,"us":3.7872744140625,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":1.4051787109375,"sample":4,"send_us":2.3905634765625,"us":3.7957421874999997,"wire":1044.1875}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.861046875,"sample":0,"send_us":29.9988876953125,"us":51.859934570312504,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.897228515625,"sample":1,"send_us":30.05315625,"us":51.950384765625,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.8774521484375,"sample":2,"send_us":30.0480390625,"us":51.9254912109375,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.8574208984375,"sample":3,"send_us":30.059134765625,"us":51.9165556640625,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":21.8510869140625,"sample":4,"send_us":30.0051376953125,"us":51.856224609375005,"wire":16678.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":5.324662109375,"sample":0,"send_us":11.3568447265625,"us":16.681506835937498,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":5.2448359374999995,"sample":1,"send_us":11.24244140625,"us":16.487277343749998,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":5.244056640625,"sample":2,"send_us":11.221003906249999,"us":16.465060546875,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":5.27655859375,"sample":3,"send_us":11.221500976562501,"us":16.4980595703125,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256 balanced","recv_us":5.2696015625,"sample":4,"send_us":11.206455078125,"us":16.476056640625,"wire":16441.5625}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.0735546875,"sample":0,"send_us":34.763392578125,"us":59.836947265625,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":24.982832031250002,"sample":1,"send_us":34.881322265625,"us":59.864154296875,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.062283203125002,"sample":2,"send_us":34.84858984375,"us":59.910873046875004,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.036994140625,"sample":3,"send_us":34.8040546875,"us":59.841048828125,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":24.9732109375,"sample":4,"send_us":34.850279296875,"us":59.823490234375,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":26.241687499999998,"sample":0,"send_us":35.52321484375,"us":61.76490234375,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.7810390625,"sample":1,"send_us":34.83596875,"us":60.6170078125,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.780419921875,"sample":2,"send_us":34.814634765625,"us":60.595054687499996,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.82003125,"sample":3,"send_us":34.77211328125,"us":60.59214453125,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256 balanced","recv_us":25.767445312499998,"sample":4,"send_us":34.805439453125004,"us":60.572884765625,"wire":65830.0}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":0,"us":242.761}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":1,"us":249.75000000000003}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":2,"us":252.19}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":3,"us":239.381}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":4,"us":258.15099999999995}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":5,"us":253.80999999999997}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":6,"us":246.53099999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":7,"us":241.221}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":8,"us":235.09}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":9,"us":252.01100000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":10,"us":237.49099999999999}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":11,"us":244.98}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":12,"us":246.381}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":13,"us":244.681}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":14,"us":236.31}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":15,"us":236.82}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":16,"us":243.201}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":17,"us":239.61100000000002}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":18,"us":242.63}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":19,"us":239.791}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":20,"us":278.251}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":21,"us":248.14999999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":22,"us":237.691}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":23,"us":243.141}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":24,"us":233.88}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":25,"us":237.931}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":26,"us":240.961}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":27,"us":248.04999999999998}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":28,"us":242.101}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":29,"us":239.351}
+{"d2l":428,"kind":"handshake","l2d":108,"name":"W256","sample":30,"us":236.43}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":18.85979296875,"sample":0,"send_us":27.1882431640625,"us":46.0480361328125,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":18.7992216796875,"sample":1,"send_us":27.1509716796875,"us":45.950193359375,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":19.010349609375,"sample":2,"send_us":27.3089658203125,"us":46.3193154296875,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":18.9098642578125,"sample":3,"send_us":26.9509931640625,"us":45.860857421875004,"wire":355.0}
+{"batch":1,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":18.896869140625,"sample":4,"send_us":27.281020507812503,"us":46.1778896484375,"wire":355.0}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":1.290666015625,"sample":0,"send_us":1.80562109375,"us":3.096287109375,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":1.27102734375,"sample":1,"send_us":1.795259765625,"us":3.066287109375,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":1.29727734375,"sample":2,"send_us":1.80894140625,"us":3.10621875,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":1.290943359375,"sample":3,"send_us":1.853908203125,"us":3.1448515625,"wire":83.125}
+{"batch":16,"bytes":64,"iters":1024,"kind":"message","name":"W256","recv_us":1.280091796875,"sample":4,"send_us":1.8574453125,"us":3.137537109375,"wire":83.125}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":19.0714970703125,"sample":0,"send_us":27.272497070312497,"us":46.343994140625,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":19.01828515625,"sample":1,"send_us":27.13101953125,"us":46.1493046875,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":19.1411484375,"sample":2,"send_us":27.240121093750002,"us":46.381269531250005,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":19.1120556640625,"sample":3,"send_us":27.5585791015625,"us":46.670634765624996,"wire":548.0}
+{"batch":1,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":19.1070703125,"sample":4,"send_us":27.261091796875,"us":46.36816210937501,"wire":548.0}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":1.2869375,"sample":0,"send_us":2.0641162109374998,"us":3.3510537109375,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":1.3072197265624999,"sample":1,"send_us":1.9733349609375,"us":3.2805546875,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":1.294330078125,"sample":2,"send_us":1.9933251953125002,"us":3.2876552734374997,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":1.2989189453125,"sample":3,"send_us":2.0191650390625,"us":3.3180839843750003,"wire":276.125}
+{"batch":16,"bytes":256,"iters":1024,"kind":"message","name":"W256","recv_us":1.3137841796874998,"sample":4,"send_us":2.004076171875,"us":3.3178603515625,"wire":276.125}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":20.1424873046875,"sample":0,"send_us":27.891744140625,"us":48.0342314453125,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":20.119296875,"sample":1,"send_us":27.909408203124997,"us":48.028705078125,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":20.036351562500002,"sample":2,"send_us":28.131826171875,"us":48.168177734375,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":20.1654384765625,"sample":3,"send_us":27.7673671875,"us":47.9328056640625,"wire":1316.0}
+{"batch":1,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":20.1468076171875,"sample":4,"send_us":28.0568486328125,"us":48.20365625,"wire":1316.0}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":1.3278251953125,"sample":0,"send_us":2.6883466796875,"us":4.016171875,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":1.3176767578125,"sample":1,"send_us":2.6481152343749996,"us":3.9657919921875,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":1.3486279296875001,"sample":2,"send_us":2.6783251953125,"us":4.0269531249999995,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":1.3152119140625,"sample":3,"send_us":2.6788212890625003,"us":3.994033203125,"wire":1044.1875}
+{"batch":16,"bytes":1024,"iters":1024,"kind":"message","name":"W256","recv_us":1.2851425781249999,"sample":4,"send_us":2.604037109375,"us":3.8891796875,"wire":1044.1875}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":20.7330458984375,"sample":0,"send_us":33.7509384765625,"us":54.483984375,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":20.726716796875,"sample":1,"send_us":33.667833984375,"us":54.394550781250004,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":20.719474609375002,"sample":2,"send_us":33.790252929687504,"us":54.509727539062496,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":20.769190429687498,"sample":3,"send_us":34.00603515625,"us":54.7752255859375,"wire":16678.0}
+{"batch":1,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":20.6998037109375,"sample":4,"send_us":33.8353916015625,"us":54.5351953125,"wire":16678.0}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":5.079880859375,"sample":0,"send_us":12.068140625,"us":17.148021484375,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":5.0060068359375,"sample":1,"send_us":11.9365751953125,"us":16.94258203125,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":5.0419638671875,"sample":2,"send_us":11.991701171874999,"us":17.0336650390625,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":5.0440781249999995,"sample":3,"send_us":11.955359375,"us":16.999437500000003,"wire":16441.5625}
+{"batch":16,"bytes":16384,"iters":1024,"kind":"message","name":"W256","recv_us":5.024896484375,"sample":4,"send_us":11.92162109375,"us":16.946517578125,"wire":16441.5625}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":23.827232421875,"sample":0,"send_us":38.590814453125,"us":62.418046875,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":23.972869140625,"sample":1,"send_us":38.84504296875,"us":62.817912109375,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":23.90582421875,"sample":2,"send_us":38.43946875,"us":62.345292968749995,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":23.821859375,"sample":3,"send_us":38.660525390625,"us":62.48238476562501,"wire":65830.0}
+{"batch":1,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":24.055349609375,"sample":4,"send_us":38.578166015625,"us":62.633515624999994,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":25.0390859375,"sample":0,"send_us":39.686466796874996,"us":64.725552734375,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":24.609005859375003,"sample":1,"send_us":38.960841796874995,"us":63.569847656250005,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":24.71656640625,"sample":2,"send_us":38.5652734375,"us":63.28183984375,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":24.61047265625,"sample":3,"send_us":38.739509765625,"us":63.349982421875005,"wire":65830.0}
+{"batch":16,"bytes":65536,"iters":512,"kind":"message","name":"W256","recv_us":24.73332421875,"sample":4,"send_us":38.777890625,"us":63.511214843750004,"wire":65830.0}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":0,"us":0.5135263671875}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":1,"us":0.5096982421875}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":2,"us":0.5118671874999999}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":3,"us":0.5081357421875}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":4,"us":0.5115244140624999}
+{"bytes":256,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":0,"us":5.13128431372549}
+{"bytes":256,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":1,"us":5.079911764705882}
+{"bytes":256,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":2,"us":5.133450980392157}
+{"bytes":256,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":3,"us":5.102166666666666}
+{"bytes":256,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":4,"us":5.14206862745098}
+{"bytes":256,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":0,"us":25.648100000000007}
+{"bytes":256,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":1,"us":25.39005}
+{"bytes":256,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":2,"us":25.590049999999998}
+{"bytes":256,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":3,"us":25.3711}
+{"bytes":256,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":4,"us":25.59105}
+{"bytes":256,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":0,"us":51.306200000000004}
+{"bytes":256,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":1,"us":50.7211}
+{"bytes":256,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":2,"us":51.2841}
+{"bytes":256,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":3,"us":50.8401}
+{"bytes":256,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":4,"us":51.3702}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":0,"us":1.8535791015625}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":1,"us":1.8583642578125}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":2,"us":1.8569287109375001}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":3,"us":1.8609609375}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":4,"us":1.8565771484375}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":0,"us":18.55269607843137}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":1,"us":18.521519607843135}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":2,"us":18.547}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":3,"us":18.50357843137255}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":4,"us":18.523186274509804}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":0,"us":92.42625}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":1,"us":92.42925}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":2,"us":92.6252}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":3,"us":92.60175}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":4,"us":92.92675}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":0,"us":185.3145}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":1,"us":184.46650000000002}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":2,"us":184.9044}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":3,"us":184.94850000000002}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":4,"us":184.78050000000002}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":0,"us":6.0146435546875}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":1,"us":6.010396484375}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":2,"us":6.0148291015625}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":3,"us":6.010942382812501}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":4,"us":6.0211474609375}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":0,"us":60.295245098039224}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":1,"us":60.23741176470588}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":2,"us":60.23083333333334}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":3,"us":60.202705882352944}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":4,"us":60.17416666666667}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":0,"us":300.99575}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":1,"us":300.56525}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":2,"us":300.58624999999995}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":3,"us":300.71725000000004}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":4,"us":301.18829999999997}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":0,"us":601.1675}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":1,"us":601.3595}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":2,"us":601.0385}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":3,"us":600.4215}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":4,"us":601.4595}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":0,"us":22.9137978515625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":1,"us":22.9211123046875}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":2,"us":22.9339248046875}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":3,"us":22.902040039062502}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"CUPS V1","peers":1,"sample":4,"us":22.9263271484375}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":0,"us":229.45704901960787}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":1,"us":229.25528431372547}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":2,"us":229.24096078431373}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":3,"us":229.22430392156863}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"CUPS V1","peers":10,"sample":4,"us":229.20910784313728}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":0,"us":1145.1499}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":1,"us":1145.21135}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":2,"us":1146.0574}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":3,"us":1144.26585}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"CUPS V1","peers":50,"sample":4,"us":1145.6294}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":0,"us":2291.7748}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":1,"us":2288.3477}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":2,"us":2291.5698}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":3,"us":2292.3427}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"CUPS V1","peers":100,"sample":4,"us":2291.3028}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":0,"us":6.5789521484375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":1,"us":6.5735322265625}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":2,"us":6.5821552734375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":3,"us":6.5798896484375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":4,"us":6.5906025390625}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":0,"us":66.50467647058824}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":1,"us":66.51457843137256}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":2,"us":66.61791176470588}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":3,"us":66.44144117647059}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":4,"us":66.49026470588235}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":0,"us":333.11985}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":1,"us":333.7413}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":2,"us":332.61535}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":3,"us":332.68535}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":4,"us":333.03735}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":0,"us":667.0367}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":1,"us":667.0107}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":2,"us":666.4436}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":3,"us":666.6437}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":4,"us":667.4227}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":0,"us":10.027720703124999}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":1,"us":10.0455322265625}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":2,"us":10.024556640624999}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":3,"us":10.027388671875}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":4,"us":10.0227890625}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":0,"us":100.90857843137255}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":1,"us":100.79280392156863}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":2,"us":100.82819607843138}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":3,"us":100.73496078431373}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":4,"us":101.03790196078431}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":0,"us":505.4213}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":1,"us":504.78225000000003}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":2,"us":504.65325}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":3,"us":504.43675}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":4,"us":504.9298}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":0,"us":1011.5426}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":1,"us":1011.3534999999999}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":2,"us":1011.9195}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":3,"us":1011.2515999999999}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":4,"us":1010.2684999999999}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":0,"us":13.031672851562499}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":1,"us":13.031351562500001}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":2,"us":13.0419755859375}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":3,"us":13.017826171874999}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":4,"us":13.0274833984375}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":0,"us":130.669931372549}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":1,"us":130.77239215686274}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":2,"us":130.88032352941175}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":3,"us":130.70680392156862}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":4,"us":130.66689215686273}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":0,"us":655.58965}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":1,"us":654.82015}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":2,"us":655.0261499999999}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":3,"us":654.9096}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":4,"us":654.24165}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":0,"us":1308.9463}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":1,"us":1314.3682999999999}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":2,"us":1309.3733}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":3,"us":1308.6713}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":4,"us":1310.7683000000002}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":0,"us":17.2967138671875}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":1,"us":17.32863671875}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":2,"us":17.3251416015625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":3,"us":17.305892578125}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W16","peers":1,"sample":4,"us":17.300053710937497}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":0,"us":173.5268137254902}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":1,"us":173.56023529411766}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":2,"us":173.7387745098039}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":3,"us":173.66788235294118}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W16","peers":10,"sample":4,"us":173.58651960784314}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":0,"us":868.3626999999999}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":1,"us":868.9461500000001}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":2,"us":868.8902}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":3,"us":868.4381999999999}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W16","peers":50,"sample":4,"us":869.3226500000001}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":0,"us":1736.9393}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":1,"us":1738.6694}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":2,"us":1735.8784}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":3,"us":1735.3402999999998}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W16","peers":100,"sample":4,"us":1738.0384}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":0,"us":23.3768271484375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":1,"us":23.345478515625}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":2,"us":23.358837890624997}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":3,"us":23.388603515625}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":4,"us":23.3451953125}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":0,"us":233.80910784313724}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":1,"us":233.97647058823532}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":2,"us":234.0563725490196}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":3,"us":233.88598039215685}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":4,"us":233.40470588235294}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":0,"us":1170.0089}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":1,"us":1168.83045}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":2,"us":1170.1934500000002}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":3,"us":1169.72645}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":4,"us":1170.9549499999998}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":0,"us":2354.0939000000003}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":1,"us":2342.1698}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":2,"us":2343.9469}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":3,"us":2348.8599}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":4,"us":2345.6449000000002}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":0,"us":26.8545888671875}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":1,"us":26.857259765625}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":2,"us":26.8741162109375}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":3,"us":26.7977685546875}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":4,"us":26.8278076171875}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":0,"us":268.17504901960785}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":1,"us":269.2172058823529}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":2,"us":268.44670588235294}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":3,"us":268.1974019607843}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":4,"us":268.095637254902}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":0,"us":1343.8576500000001}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":1,"us":1339.26415}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":2,"us":1341.4757}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":3,"us":1340.48415}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":4,"us":1343.5101499999998}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":0,"us":2683.3694000000005}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":1,"us":2683.2323}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":2,"us":2684.2653}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":3,"us":2685.3213}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":4,"us":2687.6494000000002}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":0,"us":29.8023662109375}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":1,"us":29.739006835937502}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":2,"us":29.844603515625}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":3,"us":29.8100224609375}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":4,"us":29.841205078125}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":0,"us":298.5355196078431}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":1,"us":298.42522549019606}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":2,"us":298.4236568627451}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":3,"us":297.9118921568628}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":4,"us":298.21336274509804}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":0,"us":1490.1276}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":1,"us":1492.13205}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":2,"us":1488.16255}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":3,"us":1493.7771}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":4,"us":1490.96855}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":0,"us":2987.5130999999997}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":1,"us":2982.5802}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":2,"us":2983.7061000000003}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":3,"us":2982.6331}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":4,"us":2985.2291999999998}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":0,"us":34.104712890625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":1,"us":34.095288085937504}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":2,"us":34.0950341796875}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":3,"us":34.0563134765625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256 balanced","peers":1,"sample":4,"us":34.0321435546875}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":0,"us":340.78308823529414}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":1,"us":341.69955882352946}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":2,"us":341.088862745098}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":3,"us":341.6050490196078}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256 balanced","peers":10,"sample":4,"us":340.49778431372545}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":0,"us":1704.1806000000001}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":1,"us":1706.4601499999997}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":2,"us":1704.6456000000003}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":3,"us":1706.8771499999998}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256 balanced","peers":50,"sample":4,"us":1705.1166}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":0,"us":3412.2563}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":1,"us":3410.3552000000004}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":2,"us":3416.5153}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":3,"us":3422.6843}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256 balanced","peers":100,"sample":4,"us":3413.3992}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":0,"us":27.268599609375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":1,"us":27.174615234375}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":2,"us":27.207563476562502}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":3,"us":27.187828125}
+{"bytes":256,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":4,"us":27.0159228515625}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":0,"us":271.7899509803922}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":1,"us":269.90651960784317}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":2,"us":272.68700980392157}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":3,"us":271.80976470588234}
+{"bytes":256,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":4,"us":271.6005392156863}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":0,"us":1350.77515}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":1,"us":1367.3997}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":2,"us":1366.39975}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":3,"us":1364.6122}
+{"bytes":256,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":4,"us":1370.9937}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":0,"us":2730.1794}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":1,"us":2712.6854}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":2,"us":2738.9134}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":3,"us":2741.6374}
+{"bytes":256,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":4,"us":2720.3433999999997}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":0,"us":30.79972265625}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":1,"us":30.699887695312498}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":2,"us":30.523979492187497}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":3,"us":30.634799804687496}
+{"bytes":4096,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":4,"us":30.450747070312502}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":0,"us":308.80602941176477}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":1,"us":303.9010196078431}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":2,"us":304.413862745098}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":3,"us":304.3447549019608}
+{"bytes":4096,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":4,"us":305.3969019607843}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":0,"us":1527.2391499999999}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":1,"us":1530.0531500000002}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":2,"us":1532.00765}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":3,"us":1532.86815}
+{"bytes":4096,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":4,"us":1531.78015}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":0,"us":3057.7203}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":1,"us":3064.4723}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":2,"us":3036.7702999999997}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":3,"us":3078.2203}
+{"bytes":4096,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":4,"us":3069.7063000000003}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":0,"us":33.62725}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":1,"us":33.4676201171875}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":2,"us":33.4794169921875}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":3,"us":33.896732421875}
+{"bytes":16384,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":4,"us":33.5282744140625}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":0,"us":339.52229411764705}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":1,"us":336.7552254901961}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":2,"us":336.16963725490194}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":3,"us":336.62277450980395}
+{"bytes":16384,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":4,"us":337.0207156862745}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":0,"us":1687.1506000000002}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":1,"us":1676.28955}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":2,"us":1669.7329999999997}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":3,"us":1673.30055}
+{"bytes":16384,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":4,"us":1683.1476000000002}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":0,"us":3370.7101000000002}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":1,"us":3388.7901999999995}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":2,"us":3376.4852}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":3,"us":3384.2112}
+{"bytes":16384,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":4,"us":3387.8882}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":0,"us":38.03909765625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":1,"us":37.8392724609375}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":2,"us":38.08472265625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":3,"us":38.09790625}
+{"bytes":65536,"iters":1024,"kind":"fanout","name":"W256","peers":1,"sample":4,"us":38.141333984375}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":0,"us":381.2553529411765}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":1,"us":379.8464215686274}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":2,"us":380.0963235294118}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":3,"us":381.9400588235294}
+{"bytes":65536,"iters":102,"kind":"fanout","name":"W256","peers":10,"sample":4,"us":377.77650980392156}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":0,"us":1896.91715}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":1,"us":1909.2087}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":2,"us":1890.4641}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":3,"us":1912.2597}
+{"bytes":65536,"iters":20,"kind":"fanout","name":"W256","peers":50,"sample":4,"us":1897.3466500000002}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":0,"us":3807.7034}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":1,"us":3788.4112999999998}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":2,"us":3808.3573000000006}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":3,"us":3791.2463000000002}
+{"bytes":65536,"iters":10,"kind":"fanout","name":"W256","peers":100,"sample":4,"us":3796.0072999999998}

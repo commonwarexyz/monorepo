@@ -1,0 +1,12 @@
+{"variant":"sha2_128f","keygen_us":1131.633,"sign_us":26462.310,"verify_us":1591.160}
+{"variant":"shake_128f","keygen_us":1278.303,"sign_us":29922.024,"verify_us":1958.590}
+{"variant":"sha2_128s","keygen_us":72389.408,"sign_us":549624.463,"verify_us":541.510}
+{"variant":"shake_128s","keygen_us":81990.363,"sign_us":621322.798,"verify_us":716.929}
+{"variant":"sha2_192f","keygen_us":1647.901,"sign_us":43181.461,"verify_us":2300.639}
+{"variant":"shake_192f","keygen_us":1870.127,"sign_us":48325.926,"verify_us":2802.288}
+{"variant":"sha2_192s","keygen_us":105336.177,"sign_us":966491.435,"verify_us":815.113}
+{"variant":"shake_192s","keygen_us":119649.045,"sign_us":1074768.461,"verify_us":1006.872}
+{"variant":"sha2_256f","keygen_us":4347.759,"sign_us":88723.583,"verify_us":2352.840}
+{"variant":"shake_256f","keygen_us":4944.402,"sign_us":99227.157,"verify_us":2861.867}
+{"variant":"sha2_256s","keygen_us":69573.967,"sign_us":853593.439,"verify_us":1184.457}
+{"variant":"shake_256s","keygen_us":79056.800,"sign_us":938963.666,"verify_us":1492.025}

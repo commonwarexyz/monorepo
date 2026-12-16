@@ -1,0 +1,22 @@
+[workspace]
+
+[package]
+name = "sha256_bench"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aws-lc-rs = "=1.20.0"
+commonware-cryptography = { path = "../../../cryptography" }
+commonware-cryptography-sha2 = { path = "../../../cryptography/sha2" }
+commonware-simd = { path = "../../../simd" }
+commonware-parallel = { path = "../../../parallel" }
+commonware-utils = { path = "../../../utils" }
+rayon = "1"
+ring = "=0.17.14"
+serde_json = "1"
+sha2 = "=0.11.3"
+
+[profile.release]
+overflow-checks = true

@@ -1,0 +1,6 @@
+PQClean 0586a824fc0d49df0b6b6e9179d8d15d06d0974f
+faest-ref 67fd7dd20def2fdf96a0966868f7485454e7ad88
+faest-arch-opt 1d8330979cb467c54edac43ffe695da249fa3417
+gcc version 13.3.0 (Ubuntu 13.3.0-6ubuntu2~24.04.2)
+1.12.1
+1.13.2.git.kitware.jobserver-pipe-1

@@ -1,0 +1,135 @@
+{
+  "blake3": [
+    {
+      "batch_verify_per_sig_us": 10.47990954222408,
+      "keygen_us": 19.052139169365592,
+      "sign_us": 2.79013671875,
+      "variant": "w16",
+      "verify_us": 10.5638427734375
+    },
+    {
+      "batch_verify_per_sig_us": 46.65979570895522,
+      "keygen_us": 131.42038699080157,
+      "sign_us": 41.7134609375,
+      "variant": "w256",
+      "verify_us": 57.2405625
+    },
+    {
+      "batch_verify_per_sig_us": 69.34017391304347,
+      "keygen_us": 263.87380211081796,
+      "sign_us": 850.9640361842106,
+      "variant": "w512",
+      "verify_us": 91.7251240234375
+    },
+    {
+      "batch_verify_per_sig_us": 62.86634999999999,
+      "keygen_us": 131.39573210768222,
+      "sign_us": 15.917068359375001,
+      "variant": "w256_balanced",
+      "verify_us": 73.691958984375
+    },
+    {
+      "batch_verify_per_sig_us": 95.97224195075758,
+      "keygen_us": 206.5209649122807,
+      "sign_us": 36.263211914062495,
+      "variant": "w256_192",
+      "verify_us": 105.952357421875
+    },
+    {
+      "batch_verify_per_sig_us": 131.19879947916667,
+      "keygen_us": 289.4011026011561,
+      "sign_us": 55.682980468749996,
+      "variant": "w256_256",
+      "verify_us": 143.0502470703125
+    }
+  ],
+  "primitive": "WOTS+C",
+  "sha256": [
+    {
+      "batch_verify_per_sig_us": 7.037370014044944,
+      "keygen_us": 15.19929485523216,
+      "sign_us": 3.145697265625,
+      "variant": "w16",
+      "verify_us": 6.6117939453125
+    },
+    {
+      "batch_verify_per_sig_us": 32.74811181640625,
+      "keygen_us": 104.65864102564103,
+      "sign_us": 114.68325878906249,
+      "variant": "w256",
+      "verify_us": 33.3176142578125
+    },
+    {
+      "batch_verify_per_sig_us": 48.528365625,
+      "keygen_us": 204.36815423901942,
+      "sign_us": 2560.9387857142856,
+      "variant": "w512",
+      "verify_us": 49.57070703125
+    },
+    {
+      "batch_verify_per_sig_us": 44.18265096830986,
+      "keygen_us": 104.65893982208267,
+      "sign_us": 28.3334150390625,
+      "variant": "w256_balanced",
+      "verify_us": 45.3684267578125
+    },
+    {
+      "batch_verify_per_sig_us": 72.57801100852272,
+      "keygen_us": 189.7925341555977,
+      "sign_us": 46.010241210937494,
+      "variant": "w256_192",
+      "verify_us": 73.04143847656249
+    },
+    {
+      "batch_verify_per_sig_us": 93.10433455882354,
+      "keygen_us": 271.8331589673913,
+      "sign_us": 67.75110937500001,
+      "variant": "w256_256",
+      "verify_us": 92.83895800781251
+    }
+  ],
+  "sha3": [
+    {
+      "batch_verify_per_sig_us": 35.98255477729885,
+      "keygen_us": 73.8562761166482,
+      "sign_us": 11.3153056640625,
+      "variant": "w16",
+      "verify_us": 37.8495029296875
+    },
+    {
+      "batch_verify_per_sig_us": 204.27150781249998,
+      "keygen_us": 642.4255993589744,
+      "sign_us": 574.7019084821428,
+      "variant": "w256",
+      "verify_us": 235.5162199074074
+    },
+    {
+      "batch_verify_per_sig_us": 306.926015625,
+      "keygen_us": 1071.0177326203209,
+      "sign_us": 13019.0244375,
+      "variant": "w512",
+      "verify_us": 362.0073857142857
+    },
+    {
+      "batch_verify_per_sig_us": 277.57880078125,
+      "keygen_us": 642.3861891025641,
+      "sign_us": 114.5086728515625,
+      "variant": "w256_balanced",
+      "verify_us": 312.6218890625
+    },
+    {
+      "batch_verify_per_sig_us": 415.8987421875,
+      "keygen_us": 879.6538201754386,
+      "sign_us": 152.75045703125,
+      "variant": "w256_192",
+      "verify_us": 449.06302678571427
+    },
+    {
+      "batch_verify_per_sig_us": 556.0704713541667,
+      "keygen_us": 1231.7317484662576,
+      "sign_us": 183.8515361328125,
+      "variant": "w256_256",
+      "verify_us": 593.2103238636364
+    }
+  ]
+}

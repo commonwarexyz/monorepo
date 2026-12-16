@@ -1,0 +1,35 @@
+2026-12-16T17:33:35Z Release complete
+2026-12-16T17:33:35Z start mlkem 2
+2026-12-16T17:34:21Z start aes 2
+2026-12-16T17:34:44Z start mlkem 3
+2026-12-16T17:35:30Z start aes 3
+2026-12-16T17:35:52Z done controls
+2026-12-16T17:35:52Z Begin target-specific builds
+2026-12-16T17:38:08Z Begin target-specific controls
+2026-12-16T17:38:08Z start native mldsa.json on 0
+2026-12-16T17:38:39Z done mldsa.json
+2026-12-16T17:38:39Z start native mlkem.json on 0
+2026-12-16T17:39:25Z done mlkem.json
+2026-12-16T17:39:25Z start native fndsa_rust.json on 0
+2026-12-16T17:39:40Z done fndsa_rust.json
+2026-12-16T17:39:40Z start native aes_rust.json on 0
+2026-12-16T17:40:02Z done aes_rust.json
+2026-12-16T17:40:02Z start native keccak.json on 0
+2026-12-16T17:40:29Z done keccak.json
+2026-12-16T17:40:29Z start native b3_single.json on 0
+2026-12-16T17:41:44Z done b3_single.json
+2026-12-16T17:41:44Z start native b3_parallel.json on 0-7
+2026-12-16T17:42:15Z done b3_parallel.json
+2026-12-16T17:42:15Z start native sha256_single.json on 0
+2026-12-16T17:43:27Z done sha256_single.json
+2026-12-16T17:43:27Z start native sha256_parallel.json on 0-7
+2026-12-16T17:43:41Z done sha256_parallel.json
+2026-12-16T17:43:41Z start native sha512_single.json on 0
+2026-12-16T17:45:00Z done sha512_single.json
+2026-12-16T17:45:00Z start native sha512_parallel.json on 0-7
+2026-12-16T17:45:12Z done sha512_parallel.json
+2026-12-16T17:45:12Z start native sha3_single.json on 0
+2026-12-16T17:46:01Z done sha3_single.json
+2026-12-16T17:46:01Z start native sha3_parallel.json on 0-7
+2026-12-16T17:46:10Z done sha3_parallel.json
+2026-12-16T17:46:10Z Complete, failures=0

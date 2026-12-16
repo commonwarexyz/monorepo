@@ -1,0 +1,7 @@
+CairoSVG==2.9.1
+fonttools==4.69.1
+openpyxl==3.1.5
+Pillow==13.0.0
+pymupdf==2.2
+pypdf==7.4.0
+XlsxWriter==3.3.6

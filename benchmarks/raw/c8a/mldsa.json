@@ -1,0 +1,63 @@
+{
+  "aws_lc_rs": [
+    {
+      "keygen_us": 20.484657824662023,
+      "sign_us": 64.78486347336066,
+      "variant": "ml_dsa_44",
+      "verify_us": 17.89538482142857
+    },
+    {
+      "keygen_us": 35.017919642857144,
+      "sign_us": 99.001820703125,
+      "variant": "ml_dsa_65",
+      "verify_us": 29.255093019859814
+    },
+    {
+      "keygen_us": 52.822610773699495,
+      "sign_us": 119.07978503787879,
+      "variant": "ml_dsa_87",
+      "verify_us": 45.98080560661765
+    }
+  ],
+  "commonware": [
+    {
+      "keygen_us": 8.94940571863254,
+      "sign_us": 24.729466871044306,
+      "variant": "ml_dsa_44",
+      "verify_us": 9.633827403846153
+    },
+    {
+      "keygen_us": 14.993170089955022,
+      "sign_us": 33.35226615466102,
+      "variant": "ml_dsa_65",
+      "verify_us": 14.394286195527524
+    },
+    {
+      "keygen_us": 21.784109997821826,
+      "sign_us": 31.687969128024193,
+      "variant": "ml_dsa_87",
+      "verify_us": 21.79454763454861
+    }
+  ],
+  "primitive": "ML-DSA",
+  "rustcrypto": [
+    {
+      "keygen_us": 79.4129920603414,
+      "sign_us": 434.6717934027778,
+      "variant": "ml_dsa_44",
+      "verify_us": 38.950002121913585
+    },
+    {
+      "keygen_us": 136.9413867214237,
+      "sign_us": 718.4038359375,
+      "variant": "ml_dsa_65",
+      "verify_us": 56.31095731026785
+    },
+    {
+      "keygen_us": 192.01081190019195,
+      "sign_us": 726.498265625,
+      "variant": "ml_dsa_87",
+      "verify_us": 78.00789596036584
+    }
+  ]
+}

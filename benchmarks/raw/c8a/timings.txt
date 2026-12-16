@@ -1,0 +1,59 @@
+2026-12-16T17:16:06Z start portable mldsa.json on 0
+2026-12-16T17:16:36Z done mldsa.json
+2026-12-16T17:16:36Z start portable mlkem.json on 0
+2026-12-16T17:17:22Z done mlkem.json
+2026-12-16T17:17:22Z start portable fndsa_rust.json on 0
+2026-12-16T17:17:37Z done fndsa_rust.json
+2026-12-16T17:17:37Z start portable fndsa_pqclean.jsonl on 0
+2026-12-16T17:17:44Z done fndsa_pqclean.jsonl
+2026-12-16T17:17:44Z start portable aes_rust.json on 0
+2026-12-16T17:18:06Z done aes_rust.json
+2026-12-16T17:18:06Z start portable aes_openssl.json on 0
+2026-12-16T17:18:17Z done aes_openssl.json
+2026-12-16T17:18:17Z start portable keccak.json on 0
+2026-12-16T17:18:44Z done keccak.json
+2026-12-16T17:18:44Z start portable keccak_openssl.jsonl on 0
+2026-12-16T17:18:56Z done keccak_openssl.jsonl
+2026-12-16T17:18:56Z start portable faest_cw.json on 0
+2026-12-16T17:19:43Z done faest_cw.json
+2026-12-16T17:19:43Z start portable faest_opt.jsonl on 0
+2026-12-16T17:20:29Z done faest_opt.jsonl
+2026-12-16T17:20:29Z start portable faest_ref.jsonl on 0
+2026-12-16T17:21:50Z done faest_ref.jsonl
+2026-12-16T17:21:50Z start portable wotsc.json on 0
+2026-12-16T17:22:48Z done wotsc.json
+2026-12-16T17:22:48Z start portable b3_single.json on 0
+2026-12-16T17:24:03Z done b3_single.json
+2026-12-16T17:24:03Z start portable b3_parallel.json on 0-7
+2026-12-16T17:24:34Z done b3_parallel.json
+2026-12-16T17:24:34Z start portable sha256_single.json on 0
+2026-12-16T17:25:46Z done sha256_single.json
+2026-12-16T17:25:46Z start portable sha256_parallel.json on 0-7
+2026-12-16T17:26:00Z done sha256_parallel.json
+2026-12-16T17:26:00Z start portable sha512_single.json on 0
+2026-12-16T17:27:19Z done sha512_single.json
+2026-12-16T17:27:19Z start portable sha512_parallel.json on 0-7
+2026-12-16T17:27:30Z done sha512_parallel.json
+2026-12-16T17:27:30Z start portable sha3_single.json on 0
+2026-12-16T17:28:20Z done sha3_single.json
+2026-12-16T17:28:20Z start portable sha3_parallel.json on 0-7
+2026-12-16T17:28:29Z done sha3_parallel.json
+2026-12-16T17:28:29Z start portable suite-c8a-2.csv on 2
+2026-12-16T17:28:35Z done suite-c8a-2.csv
+2026-12-16T17:28:35Z start portable suite-c8a-4.csv on 4
+2026-12-16T17:28:40Z done suite-c8a-4.csv
+2026-12-16T17:28:40Z start portable suite-c8a-7.csv on 7
+2026-12-16T17:28:46Z done suite-c8a-7.csv
+2026-12-16T17:28:46Z start portable suite-c8a-9.csv on 9
+2026-12-16T17:28:51Z done suite-c8a-9.csv
+2026-12-16T17:28:51Z start portable stream.jsonl on 0
+2026-12-16T17:29:04Z done stream.jsonl
+2026-12-16T17:29:04Z start portable slhdsa_rust.json on 0
+2026-12-16T17:31:33Z done slhdsa_rust.json
+2026-12-16T17:31:33Z start portable slhdsa_pqclean.jsonl on 0
+2026-12-16T17:32:31Z done slhdsa_pqclean.jsonl
+2026-12-16T17:32:31Z start portable b3_parallel_2.json on 0-7
+2026-12-16T17:33:02Z done b3_parallel_2.json
+2026-12-16T17:33:02Z start portable b3_parallel_3.json on 0-7
+2026-12-16T17:33:33Z done b3_parallel_3.json
+2026-12-16T17:33:33Z Complete, failures=0
