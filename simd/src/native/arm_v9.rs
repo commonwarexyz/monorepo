@@ -2,12 +2,14 @@
 
 use super::neon::NativeNeon;
 use crate::{ArmV9, ClMul, Neon, Operation, Simd};
+#[commonware_macros::stability(ALPHA)]
+use core::arch::aarch64::{vsha512h2q_u64, vsha512hq_u64, vsha512su0q_u64, vsha512su1q_u64};
 use core::arch::{
     aarch64::{vreinterpretq_u32_u64, vreinterpretq_u64_u32},
     asm,
 };
 
-/// Native Armv9 execution token for the NEON profile plus SVE and SVE2.
+/// Native Armv9 execution token for the NEON profile plus SHA3, SVE and SVE2.
 ///
 /// Every SVE register has at least 128 bits. Using only the low 128 bits preserves
 /// the NEON lane counts across threads with different SVE vector lengths.
@@ -15,23 +17,30 @@ use core::arch::{
 pub struct NativeArmV9(NativeNeon);
 
 impl NativeArmV9 {
-    /// Returns a token when the CPU supports the NEON profile, SVE, and SVE2.
+    /// Returns a token when the CPU supports the NEON profile, SHA3, SVE and SVE2.
     ///
     /// With `std`, checks at runtime. Otherwise all features must be enabled at
     /// compile time.
     #[inline]
     pub fn new() -> Option<Self> {
         let neon = NativeNeon::new()?;
+
+        // Rust's sha3 feature includes both FEAT_SHA3 and FEAT_SHA512.
         #[cfg(feature = "std")]
-        let supported = std::arch::is_aarch64_feature_detected!("sve")
+        let supported = std::arch::is_aarch64_feature_detected!("sha3")
+            && std::arch::is_aarch64_feature_detected!("sve")
             && std::arch::is_aarch64_feature_detected!("sve2");
         #[cfg(not(feature = "std"))]
-        let supported = cfg!(target_feature = "sve") && cfg!(target_feature = "sve2");
+        let supported = cfg!(all(
+            target_feature = "sha3",
+            target_feature = "sve",
+            target_feature = "sve2"
+        ));
         supported.then_some(Self(neon))
     }
 
     #[inline]
-    #[target_feature(enable = "neon,sha2,crc,aes,sve,sve2")]
+    #[target_feature(enable = "neon,sha2,sha3,crc,aes,sve,sve2")]
     unsafe fn execute_arm_v9<O: Operation<Self>>(self, operation: O) -> O::Output {
         operation.arm_v9(self)
     }
@@ -114,6 +123,38 @@ impl NativeArmV9 {
         }
         dn
     }
+
+    /// Counts leading zeros in each 64-bit lane via SVE `CLZ Zd.D, P0/M, Zn.D`.
+    #[inline]
+    fn sve_clz64(self, value: <Self as Simd>::U64) -> <Self as Simd>::U64 {
+        let out: <Self as Simd>::U64;
+
+        // SAFETY: The token establishes NEON and SVE. Vn aliases the low 128 bits of Zn. PTRUE
+        // enables every 64-bit lane and P0 is declared clobbered. CLZ overwrites each lane
+        // independently, so the two low results depend only on the input V register. Upper lanes
+        // are discarded. Neither instruction touches memory, the stack or flags.
+        unsafe {
+            asm!(
+                ".irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31",
+                ".ifc {out:v},v\\n",
+                ".set .Lclz_d, \\n",
+                ".endif",
+                ".ifc {src:v},v\\n",
+                ".set .Lclz_n, \\n",
+                ".endif",
+                ".endr",
+                ".inst {ptrue}",
+                ".inst {clz} + (.Lclz_n << 5) + .Lclz_d",
+                out = lateout(vreg) out,
+                src = in(vreg) value,
+                ptrue = const PTRUE_P0_D_ENCODING,
+                clz = const CLZ_P0_D_ENCODING,
+                out("p0") _,
+                options(pure, nomem, nostack, preserves_flags),
+            );
+        }
+        out
+    }
 }
 
 const _: () = crate::core::assert_lane_relation::<NativeArmV9>();
@@ -189,6 +230,61 @@ impl Simd for NativeArmV9 {
     #[inline]
     fn u32x4_blend<const MASK: i32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
         self.0.u32x4_blend::<MASK>(a, b)
+    }
+
+    #[inline]
+    fn u32x4_load_le(self, input: &[u8]) -> Self::U32x4 {
+        self.0.u32x4_load_le(input)
+    }
+
+    #[inline]
+    fn u32x4_store_le(self, value: Self::U32x4, output: &mut [u8]) {
+        self.0.u32x4_store_le(value, output)
+    }
+
+    #[inline]
+    fn u32x4_xor(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_xor(a, b)
+    }
+
+    #[inline]
+    fn u32x4_rotate_right<const N: u32>(self, value: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_rotate_right::<N>(value)
+    }
+
+    #[inline]
+    fn u32x4_zip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_zip_lo(a, b)
+    }
+
+    #[inline]
+    fn u32x4_zip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_zip_hi(a, b)
+    }
+
+    #[inline]
+    fn u32x4_zip64_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_zip64_lo(a, b)
+    }
+
+    #[inline]
+    fn u32x4_zip64_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_zip64_hi(a, b)
+    }
+
+    #[inline]
+    fn u32x4_unzip_lo(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unzip_lo(a, b)
+    }
+
+    #[inline]
+    fn u32x4_unzip_hi(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.0.u32x4_unzip_hi(a, b)
+    }
+
+    #[inline]
+    fn prefetch_read(self, data: &[u8]) {
+        self.0.prefetch_read(data);
     }
 
     type U8 = <NativeNeon as Simd>::U8;
@@ -418,6 +514,16 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u32_load_le(self, input: &[u8]) -> Self::U32 {
+        self.0.u32_load_le(input)
+    }
+
+    #[inline]
+    fn u32_store_le(self, value: Self::U32, output: &mut [u8]) {
+        self.0.u32_store_le(value, output)
+    }
+
+    #[inline]
     fn u32_splat(self, value: u32) -> Self::U32 {
         self.0.u32_splat(value)
     }
@@ -533,6 +639,16 @@ impl Simd for NativeArmV9 {
     }
 
     #[inline]
+    fn u64_shl_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
+        self.0.u64_shl_var(value, shift)
+    }
+
+    #[inline]
+    fn u64_shr_var(self, value: Self::U64, shift: Self::U64) -> Self::U64 {
+        self.0.u64_shr_var(value, shift)
+    }
+
+    #[inline]
     fn u64_and(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         self.0.u64_and(a, b)
     }
@@ -640,7 +756,7 @@ impl Simd for NativeArmV9 {
     #[inline]
     fn execute<O: Operation<Self>>(self, operation: O) -> O::Output {
         // SAFETY: The inner token guarantees NEON, SHA2, CRC, AES, and PMULL.
-        // The Armv9 constructor also checks SVE and SVE2.
+        // The Armv9 constructor also checks SHA3, SVE and SVE2.
         unsafe { self.execute_arm_v9(operation) }
     }
 }
@@ -653,6 +769,12 @@ impl ClMul for NativeArmV9 {
 }
 
 impl Neon for NativeArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_ext(a, b)
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         self.0.sha256_h(abcd, efgh, wk)
@@ -693,6 +815,16 @@ impl Neon for NativeArmV9 {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        self.0.u16_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        self.0.u16_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         self.0.u16_doubling_mul_high(a, b)
     }
@@ -728,12 +860,60 @@ impl Neon for NativeArmV9 {
     }
 
     #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        self.0.u32_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         self.0.u32_doubling_mul_high(a, b)
+    }
+
+    #[inline]
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        self.0.aes_enc(state, round_key)
+    }
+
+    #[inline]
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        self.0.aes_mix_columns(state)
     }
 }
 
 impl ArmV9 for NativeArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h(self, v: Self::U64, fg: Self::U64, de: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512H.
+        unsafe { vsha512hq_u64(v, fg, de) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h2(self, t: Self::U64, cd: Self::U64, ab: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512H2.
+        unsafe { vsha512h2q_u64(t, cd, ab) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su0(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512SU0.
+        unsafe { vsha512su0q_u64(a, b) }
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su1(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
+        // SAFETY: The token guarantees SHA512SU1.
+        unsafe { vsha512su1q_u64(a, b, c) }
+    }
+
     #[inline]
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!(N < 32);
@@ -752,6 +932,11 @@ impl ArmV9 for NativeArmV9 {
     }
 
     #[inline]
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.u32_xor_rotate_right::<N>(a, b)
+    }
+
+    #[inline]
     fn u64_xor_rotate_right<const N: u32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         assert!(N < 64);
         if N == 0 {
@@ -763,6 +948,11 @@ impl ArmV9 for NativeArmV9 {
     #[inline]
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
         self.sve2_bitwise3::<BCAX_ENCODING>(a, b, c)
+    }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        self.sve_clz64(value)
     }
 }
 
@@ -785,9 +975,19 @@ const EOR3_ENCODING: u32 = 0x0420_3800;
 /// BCAX Zdn.D, Zdn.D, Zm.D, Zk.D with zero register fields.
 const BCAX_ENCODING: u32 = 0x0460_3800;
 
+/// PTRUE P0.D (all 64-bit lanes active, non-flag-setting).
+const PTRUE_P0_D_ENCODING: u32 = 0x25d8_e3e0;
+
+/// CLZ Zd.D, P0/M, Zn.D with zero register fields.
+const CLZ_P0_D_ENCODING: u32 = 0x04d9_a000;
+
 #[cfg(test)]
 mod tests {
-    use super::{BCAX_ENCODING, EOR3_ENCODING, xar_encoding};
+    use super::{
+        BCAX_ENCODING, CLZ_P0_D_ENCODING, EOR3_ENCODING, NativeArmV9, PTRUE_P0_D_ENCODING,
+        xar_encoding,
+    };
+    use crate::{ArmV9, Simd};
 
     #[test]
     fn test_xar32_encoding() {
@@ -866,5 +1066,32 @@ mod tests {
         assert_eq!(bitwise3_registers(BCAX_ENCODING, 7, 19, 31), 0x0473_3be7);
         // bcax z31.d, z31.d, z3.d, z16.d
         assert_eq!(bitwise3_registers(BCAX_ENCODING, 31, 3, 16), 0x0463_3a1f);
+    }
+
+    #[test]
+    fn test_clz64_encoding() {
+        // Check the PTRUE and CLZ instruction words against llvm-mc with SVE enabled.
+        assert_eq!(PTRUE_P0_D_ENCODING, 0x25d8_e3e0);
+
+        // CLZ encodes the source at bit 5 and the destination at bit 0. Exercise zero, distinct and
+        // high register indices.
+        assert_eq!(CLZ_P0_D_ENCODING, 0x04d9_a000);
+        assert_eq!(CLZ_P0_D_ENCODING + (17 << 5) + 5, 0x04d9_a225);
+        assert_eq!(CLZ_P0_D_ENCODING + (30 << 5) + 31, 0x04d9_a3df);
+    }
+
+    #[test]
+    fn test_clz64_lanes() {
+        let Some(simd) = NativeArmV9::new() else {
+            return;
+        };
+
+        // Exercise the register operands as well as the instruction encoding.
+        for lanes in [[0u64, 1], [1 << 63, 1 << 32], [1 << 7, u64::MAX]] {
+            let counts = simd.u64_leading_zeros(simd.u64_load(&lanes));
+            let mut actual = [0; 2];
+            simd.u64_store(counts, &mut actual);
+            assert_eq!(actual, lanes.map(|x| u64::from(x.leading_zeros())));
+        }
     }
 }

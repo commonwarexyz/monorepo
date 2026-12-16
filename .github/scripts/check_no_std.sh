@@ -5,11 +5,18 @@ no_std_packages=(
   commonware-codec
   commonware-utils
   commonware-cryptography
+  commonware-cryptography-aes
+  commonware-cryptography-blake3
   commonware-cryptography-crc
   commonware-cryptography-curve25519
+  commonware-cryptography-faest
   commonware-cryptography-fn-dsa
+  commonware-cryptography-keccak
   commonware-cryptography-ml-dsa
   commonware-cryptography-ml-kem
+  commonware-cryptography-sha2
+  commonware-cryptography-slh-dsa
+  commonware-cryptography-wots-c
   commonware-math
   commonware-storage
   commonware-parallel
