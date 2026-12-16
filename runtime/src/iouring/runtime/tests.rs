@@ -27,6 +27,7 @@ use super::{
         slab::Id,
         wheel::BUDGET,
     },
+    pool::BACKLOG_SLICE,
     *,
 };
 use crate::{
@@ -86,9 +87,9 @@ thread_local! {
     /// fails. The runner's thread creates the minimum blocking threads.
     static BLOCKING_FAIL_AFTER: Cell<Option<usize>> = const { Cell::new(None) };
 
-    /// Registry of the runner in which `BLOCKING_FAIL_AFTER` last failed a
-    /// blocking thread's creation, kept past the runner.
-    static WORKERS_KEPT: RefCell<Option<Arc<Workers>>> = const { RefCell::new(None) };
+    /// Blocking pool of the runner in which `BLOCKING_FAIL_AFTER` last failed
+    /// a blocking thread's creation, kept past the runner.
+    static BLOCKING_KEPT: RefCell<Option<Arc<blocking::Pool>>> = const { RefCell::new(None) };
 
     /// Shared services of the runner whose pool last started, to observe their release.
     static POOL_SHARED: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) };
@@ -142,7 +143,10 @@ pub fn before_pool_worker(shared: &Arc<Shared>, index: usize) -> Option<impl Dro
     }
     POOL_FAIL_AT.set(None);
     assert!(!launch, "injected pool thread launch failure");
-    Some(inject_worker_fault(&shared.workers, WorkerFault::Startup))
+    Some(inject_worker_fault(
+        FaultKey::Shared(Arc::downgrade(shared)),
+        WorkerFault::Startup,
+    ))
 }
 
 /// Once a test arms `BLOCKING_IO_FAIL`, record the runner's shared services
@@ -153,7 +157,10 @@ pub(super) fn before_blocking_io(shared: &Arc<Shared>) -> Option<impl Drop> {
     POOL_SHARED.with(|slot| *slot.borrow_mut() = Arc::downgrade(shared));
     POOL_KEPT.with(|slot| *slot.borrow_mut() = Some(shared.pool.clone()));
     assert!(!launch, "injected blocking I/O thread launch failure");
-    Some(inject_worker_fault(&shared.workers, WorkerFault::Startup))
+    Some(inject_worker_fault(
+        FaultKey::Shared(Arc::downgrade(shared)),
+        WorkerFault::Startup,
+    ))
 }
 
 /// Clear the current thread's parking assertion when its test root finishes or unwinds.
@@ -162,6 +169,39 @@ struct ParkGuard;
 impl Drop for ParkGuard {
     fn drop(&mut self) {
         FORBID_PARK.set(false);
+    }
+}
+
+/// Per-runner owner identity for a [`WorkerFault`], without retaining the
+/// runner's shared services or pool.
+#[derive(Clone)]
+enum FaultKey {
+    /// Startup faults for any worker of this runner.
+    Shared(Weak<Shared>),
+    /// Launch and release faults for this runner's dedicated gate.
+    Dedicated(Weak<dedicated::Gate>),
+    /// Launch, exit, and release faults for this runner's blocking pool.
+    Blocking(Weak<blocking::Pool>),
+}
+
+impl FaultKey {
+    /// Whether two keys target the same per-runner owner allocation.
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Shared(left), Self::Shared(right)) => left.ptr_eq(right),
+            (Self::Dedicated(left), Self::Dedicated(right)) => left.ptr_eq(right),
+            (Self::Blocking(left), Self::Blocking(right)) => left.ptr_eq(right),
+            _ => false,
+        }
+    }
+
+    /// Whether this key targets the allocation at `owner`.
+    fn ptr_eq(&self, owner: *const ()) -> bool {
+        match self {
+            Self::Shared(weak) => ptr::eq(weak.as_ptr().cast(), owner),
+            Self::Dedicated(weak) => ptr::eq(weak.as_ptr().cast(), owner),
+            Self::Blocking(weak) => ptr::eq(weak.as_ptr().cast(), owner),
+        }
     }
 }
 
@@ -179,17 +219,17 @@ enum WorkerFault {
 
 /// Fault state shared between a test and the worker threads of its runner.
 struct WorkerFaultEntry {
-    /// Worker registry identity without retaining the runtime's shared services.
-    workers: Weak<Workers>,
+    /// Per-runner owner identity without retaining the runtime's shared services.
+    key: FaultKey,
     /// Event consumed once, leaving the registration until its guard drops.
     fault: Option<WorkerFault>,
 }
 
-/// Scoped injections indexed by registry so parallel runners cannot share faults.
+/// Scoped injections indexed by owner so parallel runners cannot share faults.
 static WORKER_FAULTS: Mutex<Vec<WorkerFaultEntry>> = Mutex::new(Vec::new());
 
 /// Remove a runner's injection on scope exit, including if it was never consumed.
-struct WorkerFaultGuard(Weak<Workers>);
+struct WorkerFaultGuard(FaultKey);
 
 impl Drop for WorkerFaultGuard {
     fn drop(&mut self) {
@@ -197,7 +237,7 @@ impl Drop for WorkerFaultGuard {
             let mut faults = WORKER_FAULTS.lock();
             let index = faults
                 .iter()
-                .position(|entry| entry.workers.ptr_eq(&self.0))
+                .position(|entry| entry.key.same(&self.0))
                 .expect("worker fault registration missing");
             faults.swap_remove(index)
         };
@@ -208,29 +248,26 @@ impl Drop for WorkerFaultGuard {
 }
 
 /// Install a single lifecycle injection until the returned guard is dropped.
-fn inject_worker_fault(registry: &Arc<Workers>, fault: WorkerFault) -> WorkerFaultGuard {
-    let registry = Arc::downgrade(registry);
+fn inject_worker_fault(key: FaultKey, fault: WorkerFault) -> WorkerFaultGuard {
     let mut faults = WORKER_FAULTS.lock();
     assert!(
-        !faults.iter().any(|entry| entry.workers.ptr_eq(&registry)),
+        !faults.iter().any(|entry| entry.key.same(&key)),
         "worker fault already installed"
     );
     faults.push(WorkerFaultEntry {
-        workers: registry.clone(),
+        key: key.clone(),
         fault: Some(fault),
     });
-    WorkerFaultGuard(registry)
+    WorkerFaultGuard(key)
 }
 
 /// Detach the selected event so it can run without holding the injection lock.
 fn take_worker_fault(
-    registry: &Workers,
+    owner: *const (),
     matches: impl FnOnce(&WorkerFault) -> bool,
 ) -> Option<WorkerFault> {
     let mut faults = WORKER_FAULTS.lock();
-    let entry = faults
-        .iter_mut()
-        .find(|entry| ptr::eq(entry.workers.as_ptr(), registry))?;
+    let entry = faults.iter_mut().find(|entry| entry.key.ptr_eq(owner))?;
 
     if entry.fault.as_ref().is_some_and(matches) {
         entry.fault.take()
@@ -240,8 +277,10 @@ fn take_worker_fault(
 }
 
 /// Model a rejected thread destroying `launch` before reporting launch failure.
-pub(super) fn before_dedicated_launch(launch: Launch) -> Launch {
-    if take_worker_fault(&launch.shared.workers, |fault| {
+pub(super) fn before_dedicated_launch(
+    launch: Launch<dedicated::Reservation>,
+) -> Launch<dedicated::Reservation> {
+    if take_worker_fault(ptr::from_ref(&*launch.shared.dedicated).cast(), |fault| {
         matches!(fault, WorkerFault::Launch)
     })
     .is_some()
@@ -256,20 +295,24 @@ pub(super) fn before_dedicated_launch(launch: Launch) -> Launch {
 }
 
 /// Reject the creation of a blocking thread, as a failed thread creation would,
-/// when a launch fault is installed for `registry` or `BLOCKING_FAIL_AFTER`
-/// selects it. Runs under the registry's lock, which the fault state does not
+/// when a launch fault is installed for `pool` or `BLOCKING_FAIL_AFTER`
+/// selects it. Runs under the pool's lock, which the fault state does not
 /// take.
-pub(super) fn before_blocking_thread(registry: &Arc<Workers>) -> io::Result<()> {
+pub(super) fn before_blocking_thread(pool: &Arc<blocking::Pool>) -> io::Result<()> {
     let armed = BLOCKING_FAIL_AFTER.get().is_some_and(|remaining| {
         BLOCKING_FAIL_AFTER.set(remaining.checked_sub(1));
         remaining == 0
     });
 
     if armed {
-        WORKERS_KEPT.set(Some(registry.clone()));
+        BLOCKING_KEPT.set(Some(pool.clone()));
     }
 
-    if armed || take_worker_fault(registry, |fault| matches!(fault, WorkerFault::Launch)).is_some()
+    if armed
+        || take_worker_fault(ptr::from_ref(&**pool).cast(), |fault| {
+            matches!(fault, WorkerFault::Launch)
+        })
+        .is_some()
     {
         return Err(io::Error::other("injected worker launch failure"));
     }
@@ -278,11 +321,13 @@ pub(super) fn before_blocking_thread(registry: &Arc<Workers>) -> io::Result<()> 
 }
 
 /// Run a one-shot callback on a blocking thread that has given up its slot,
-/// before it exits and stops counting in `registry`.
-pub(super) fn before_blocking_exit(registry: &Arc<Workers>) {
-    if let Some(WorkerFault::BeforeBlockingExit(callback)) = take_worker_fault(registry, |fault| {
-        matches!(fault, WorkerFault::BeforeBlockingExit(_))
-    }) {
+/// before it exits and stops counting in `pool`.
+pub(super) fn before_blocking_exit(pool: &Arc<blocking::Pool>) {
+    if let Some(WorkerFault::BeforeBlockingExit(callback)) =
+        take_worker_fault(ptr::from_ref(&**pool).cast(), |fault| {
+            matches!(fault, WorkerFault::BeforeBlockingExit(_))
+        })
+    {
         callback();
     }
 }
@@ -290,9 +335,12 @@ pub(super) fn before_blocking_exit(registry: &Arc<Workers>) {
 /// Reject native initialization before the io_uring ring is created, on the
 /// worker an injected fault selects or on the thread that armed
 /// `FAIL_STARTUP`.
-pub(super) fn before_startup(registry: &Arc<Workers>) -> io::Result<()> {
+pub(super) fn before_startup(shared: &Arc<Shared>) -> io::Result<()> {
     if FAIL_STARTUP.take()
-        || take_worker_fault(registry, |fault| matches!(fault, WorkerFault::Startup)).is_some()
+        || take_worker_fault(ptr::from_ref(&**shared).cast(), |fault| {
+            matches!(fault, WorkerFault::Startup)
+        })
+        .is_some()
     {
         return Err(io::Error::other(
             "injected native worker initialization failure",
@@ -302,12 +350,14 @@ pub(super) fn before_startup(registry: &Arc<Workers>) -> io::Result<()> {
     Ok(())
 }
 
-/// Run a one-shot callback after a reservation has been released and the
-/// registry unlocked.
-pub(super) fn after_release(registry: &Arc<Workers>) {
-    if let Some(WorkerFault::AfterRelease(callback)) = take_worker_fault(registry, |fault| {
-        matches!(fault, WorkerFault::AfterRelease(_))
-    }) {
+/// Run a one-shot callback after a reservation has been released and its gate
+/// or blocking pool unlocked.
+pub(super) fn after_release<T>(owner: &T) {
+    if let Some(WorkerFault::AfterRelease(callback)) =
+        take_worker_fault(ptr::from_ref(owner).cast(), |fault| {
+            matches!(fault, WorkerFault::AfterRelease(_))
+        })
+    {
         callback();
     }
 }
@@ -350,10 +400,30 @@ impl Drop for PanicPayload {
     }
 }
 
+/// Dedicated gate or blocking pool whose reservation count stays active during
+/// rejected-payload disposal.
+enum ReservationOwner {
+    /// Dedicated gate, checking its live count.
+    Dedicated(Arc<dedicated::Gate>),
+    /// Blocking pool, checking its reservation count.
+    Blocking(Arc<blocking::Pool>),
+}
+
+impl ReservationOwner {
+    /// Current reservation count, taking the owner's lock to confirm it was
+    /// released before disposal.
+    fn count(&self) -> usize {
+        match self {
+            Self::Dedicated(gate) => gate.state().live,
+            Self::Blocking(pool) => pool.state().reservations,
+        }
+    }
+}
+
 /// Rejected future whose destructor checks that worker tracking still covers it.
 struct RejectedPayload {
-    /// Worker registry kept unlocked with one reservation during disposal.
-    workers: Arc<Workers>,
+    /// Gate or blocking pool kept unlocked with one reservation during disposal.
+    owner: ReservationOwner,
     /// Number of times the rejected future was destroyed.
     drops: Arc<AtomicUsize>,
     /// Whether disposal also raises a failure for containment to handle.
@@ -371,7 +441,7 @@ impl Future for RejectedPayload {
 impl Drop for RejectedPayload {
     fn drop(&mut self) {
         // Taking the lock also checks that launch released it before disposal.
-        assert_eq!(self.workers.state().reservations, 1);
+        assert_eq!(self.owner.count(), 1);
         self.drops.fetch_add(1, Ordering::SeqCst);
         assert!(!self.panic_on_drop, "rejected payload destructor failed");
     }
@@ -403,7 +473,10 @@ fn run_startup_failure_case(case: &str) {
         "dedicated" | "dedicated_caught" => {
             let catch = case == "dedicated_caught";
             Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-                let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
+                let _fault = inject_worker_fault(
+                    FaultKey::Shared(Arc::downgrade(&context.shared)),
+                    WorkerFault::Startup,
+                );
                 let failed = context.child("failed").dedicated().spawn(|_| async {});
                 assert!(matches!(failed.await, Err(Error::Closed)));
 
@@ -554,7 +627,7 @@ pub fn when_current_worker_waits(hook: impl FnOnce() + Send + 'static) {
 /// Remove the hook installed for the calling pool worker at this point of its
 /// park, if any, and run it once the hook list is unlocked and the worker's
 /// local state is no longer borrowed. The caller holds no borrow of that state.
-/// Does nothing on a dedicated worker.
+/// Does nothing on a solo worker.
 pub fn at_park(point: ParkPoint) {
     if !PARK_HOOKS_ARMED.load(Ordering::Acquire) {
         return;
@@ -1044,7 +1117,7 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         let (socket, peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let _ = spawn_elsewhere(&context, async move {
-            assert_eq!(thread::current().name(), Some("iou-worker-1"));
+            assert_eq!(thread::current().name(), Some("iou-pool-1"));
             let fd: Arc<OwnedFd> = Arc::new(socket.into());
             let _ = Operation::register(Request::Recv(RecvRequest {
                 fd,
@@ -1827,7 +1900,8 @@ fn test_aborted_context_skips_factories_for_every_placement() {
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
         }
 
-        assert_eq!(context.shared.workers.state().reservations, 0);
+        assert_eq!(context.shared.dedicated.state().live, 0);
+        assert_eq!(context.shared.blocking.state().reservations, 0);
     });
 }
 
@@ -1857,22 +1931,40 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
 }
 
 #[test]
-fn test_closed_registry_skips_dedicated_and_blocking_factories() {
+fn test_closed_gate_and_blocking_pool_skip_factories() {
     Runner::new(config()).start(|context| async move {
-        // Leave supervision open so rejection must come from worker registration.
-        context.shared.workers.close();
-
-        for execution in [Execution::Dedicated, Execution::Shared(true)] {
-            let mut rejected = context.child("rejected");
-            rejected.execution = execution;
-            let handle = rejected.spawn(|_| -> Ready<()> {
-                panic!("a closed registry must not invoke its factory");
+        // Leave supervision open so rejection must come from each gate.
+        context.shared.dedicated.close();
+        let dedicated = context
+            .child("rejected_dedicated")
+            .dedicated()
+            .spawn(|_| -> Ready<()> {
+                panic!("a closed dedicated gate must not invoke its factory");
             });
+        assert!(matches!(dedicated.now_or_never(), Some(Err(Error::Closed))));
+        assert_eq!(context.shared.dedicated.state().live, 0);
 
-            assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-        }
+        // Closing the dedicated gate does not close the blocking pool.
+        assert_eq!(
+            context
+                .child("open_blocking")
+                .shared(true)
+                .spawn(|_| async { 7 })
+                .await
+                .unwrap(),
+            7
+        );
+        until_blocking(&context, |state| state.reservations == 0).await;
 
-        assert_eq!(context.shared.workers.state().reservations, 0);
+        context.shared.blocking.close();
+        let blocking = context
+            .child("rejected_blocking")
+            .shared(true)
+            .spawn(|_| -> Ready<()> {
+                panic!("a closed blocking pool must not invoke its factory");
+            });
+        assert!(matches!(blocking.now_or_never(), Some(Err(Error::Closed))));
+        assert_eq!(context.shared.blocking.state().reservations, 0);
     });
 }
 
@@ -1895,14 +1987,14 @@ fn test_closed_runner_rejects_blocking_spawn_before_factory() {
 }
 
 #[test]
-fn test_reservation_before_close_remains_counted_until_release() {
-    let registry = Arc::new(Workers::default());
-    let worker_registry = registry.clone();
+fn test_dedicated_reservation_before_close_remains_counted_until_release() {
+    let gate = Arc::new(dedicated::Gate::default());
+    let worker_gate = gate.clone();
     let (reserved, reserving) = mpsc::channel();
     let (release, released) = mpsc::channel();
 
     let worker = thread::spawn(move || {
-        let reservation = worker_registry.reserve().unwrap();
+        let reservation = worker_gate.reserve().unwrap();
         reserved.send(()).unwrap();
         released.recv_timeout(TEST_TIMEOUT).unwrap();
         drop(reservation);
@@ -1911,14 +2003,14 @@ fn test_reservation_before_close_remains_counted_until_release() {
     // Close only after the worker owns a reservation. Closure rejects new
     // reservations while retaining responsibility for this worker.
     reserving.recv_timeout(TEST_TIMEOUT).unwrap();
-    registry.close();
-    assert_eq!(registry.state().reservations, 1);
-    assert!(registry.reserve().is_none());
+    gate.close();
+    assert_eq!(gate.state().live, 1);
+    assert!(gate.reserve().is_none());
 
-    let waiting_registry = registry.clone();
+    let waiting_gate = gate.clone();
     let (finished, completion) = mpsc::channel();
     let waiter = thread::spawn(move || {
-        waiting_registry.wait();
+        waiting_gate.wait();
         finished.send(()).unwrap();
     });
 
@@ -1927,26 +2019,81 @@ fn test_reservation_before_close_remains_counted_until_release() {
         Err(mpsc::TryRecvError::Empty)
     ));
 
-    // Releasing the last reservation permits the registry wait to finish.
+    // Releasing the last reservation permits the gate wait to finish.
     release.send(()).unwrap();
     completion.recv_timeout(TEST_TIMEOUT).unwrap();
     worker.join().unwrap();
     waiter.join().unwrap();
 
-    assert_eq!(registry.state().reservations, 0);
+    assert_eq!(gate.state().live, 0);
 }
 
 #[test]
-fn test_closure_before_reservation_rejects_without_tracking() {
-    let registry = Arc::new(Workers::default());
-    registry.close();
-    let worker_registry = registry.clone();
-    thread::spawn(move || assert!(worker_registry.reserve().is_none()))
+fn test_dedicated_closure_before_reservation_rejects_without_tracking() {
+    let gate = Arc::new(dedicated::Gate::default());
+    gate.close();
+    let worker_gate = gate.clone();
+    thread::spawn(move || assert!(worker_gate.reserve().is_none()))
         .join()
         .unwrap();
 
-    assert_eq!(registry.state().reservations, 0);
-    registry.wait();
+    assert_eq!(gate.state().live, 0);
+    gate.wait();
+}
+
+#[test]
+fn test_blocking_reservation_before_close_remains_counted_until_release() {
+    let pool = Arc::new(blocking::Pool::default());
+    let worker_pool = pool.clone();
+    let (reserved, reserving) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+
+    let worker = thread::spawn(move || {
+        let reservation = worker_pool.reserve().unwrap();
+        reserved.send(()).unwrap();
+        released.recv_timeout(TEST_TIMEOUT).unwrap();
+        drop(reservation);
+    });
+
+    // Close only after the worker owns a reservation. Closure rejects new
+    // reservations while retaining responsibility for this worker.
+    reserving.recv_timeout(TEST_TIMEOUT).unwrap();
+    pool.close();
+    assert_eq!(pool.state().reservations, 1);
+    assert!(pool.reserve().is_none());
+
+    let waiting_pool = pool.clone();
+    let (finished, completion) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        waiting_pool.wait();
+        finished.send(()).unwrap();
+    });
+
+    assert!(matches!(
+        completion.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+
+    // Releasing the last reservation permits the pool wait to finish.
+    release.send(()).unwrap();
+    completion.recv_timeout(TEST_TIMEOUT).unwrap();
+    worker.join().unwrap();
+    waiter.join().unwrap();
+
+    assert_eq!(pool.state().reservations, 0);
+}
+
+#[test]
+fn test_blocking_closure_before_reservation_rejects_without_tracking() {
+    let pool = Arc::new(blocking::Pool::default());
+    pool.close();
+    let worker_pool = pool.clone();
+    thread::spawn(move || assert!(worker_pool.reserve().is_none()))
+        .join()
+        .unwrap();
+
+    assert_eq!(pool.state().reservations, 0);
+    pool.wait();
 }
 
 #[test]
@@ -2017,7 +2164,8 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
                         pending::<()>().await;
                     });
 
-                let registry = context.shared.workers.clone();
+                let dedicated = context.shared.dedicated.clone();
+                let blocking = context.shared.blocking.clone();
                 let (entered, entering) = oneshot::channel();
                 let mut child = context.child("foreign");
                 child.execution = execution;
@@ -2033,15 +2181,20 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
                 });
 
                 entering.await.unwrap();
-                metadata.send((registry, publisher)).unwrap();
+                metadata.send((dedicated, blocking, publisher)).unwrap();
             });
         });
 
         // Worker registration is closed while the foreign factory remains blocked.
-        let (registry, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
+        let (dedicated, blocking, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
         closed.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert!(registry.state().closed);
-        assert_eq!(registry.state().reservations, 1);
+        if matches!(execution, Execution::Dedicated) {
+            assert!(dedicated.state().closed);
+            assert_eq!(dedicated.state().live, 1);
+        } else {
+            assert!(blocking.state().closed);
+            assert_eq!(blocking.state().reservations, 1);
+        }
         assert!(!runner.is_finished());
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
@@ -2052,8 +2205,9 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
         runner.join().unwrap();
 
         assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-        assert_eq!(registry.state().reservations, 0);
-        assert_eq!(registry.state().threads, 0);
+        assert_eq!(dedicated.state().live, 0);
+        assert_eq!(blocking.state().reservations, 0);
+        assert_eq!(blocking.state().threads, 0);
         assert_eq!(drops.load(Ordering::Relaxed), 1);
         assert!(!polled.load(Ordering::Relaxed));
     }
@@ -2243,16 +2397,18 @@ fn test_dedicated_launch_refused_between_close_and_abort() {
                         BEFORE_ABORT.with(|slot| {
                             *slot.borrow_mut() = Some(Box::new(move || {
                                 {
-                                    let state = shared.workers.state();
+                                    let state = shared.dedicated.state();
                                     assert!(state.closed);
-                                    assert_eq!(state.reservations, 1);
+                                    assert_eq!(state.live, 1);
                                 }
                                 assert!(!Tree::child(&sibling_tree).1);
 
                                 // Any attempt to start a thread for the refused
                                 // launch panics with an injected launch failure.
-                                let _fault =
-                                    inject_worker_fault(&shared.workers, WorkerFault::Launch);
+                                let _fault = inject_worker_fault(
+                                    FaultKey::Dedicated(Arc::downgrade(&shared.dedicated)),
+                                    WorkerFault::Launch,
+                                );
                                 release.send(()).unwrap();
                                 finished.recv_timeout(TEST_TIMEOUT).unwrap();
                             }));
@@ -2260,7 +2416,7 @@ fn test_dedicated_launch_refused_between_close_and_abort() {
 
                         async move {
                             let (entered, entering) = oneshot::channel();
-                            let workers = context.shared.workers.clone();
+                            let gate = context.shared.dedicated.clone();
                             let child = context.child("refused").dedicated();
                             let label = Label::task(child.name.clone(), Execution::Dedicated);
                             let running = context
@@ -2272,7 +2428,7 @@ fn test_dedicated_launch_refused_between_close_and_abort() {
 
                             let publisher = thread::spawn(move || {
                                 let caller = thread::current().id();
-                                let drop_workers = workers.clone();
+                                let drop_gate = gate.clone();
                                 let drop_running = running.clone();
                                 let drop_count = drops.clone();
                                 let task_polled = polled.clone();
@@ -2287,7 +2443,7 @@ fn test_dedicated_launch_refused_between_close_and_abort() {
                                             running: drop_running,
                                             sibling: Some(sibling),
                                             check: Some(move || {
-                                                assert_eq!(drop_workers.state().reservations, 1);
+                                                assert_eq!(drop_gate.state().live, 1);
                                             }),
                                             drops: drop_count,
                                             panic_on_drop,
@@ -2318,7 +2474,7 @@ fn test_dedicated_launch_refused_between_close_and_abort() {
                                 assert_eq!(drops.load(Ordering::SeqCst), 1);
                                 assert!(!polled.load(Ordering::SeqCst));
                                 assert_eq!(running.get(), 0);
-                                assert_eq!(workers.state().reservations, 0);
+                                assert_eq!(gate.state().live, 0);
                                 done.send(()).unwrap();
                             });
 
@@ -2368,7 +2524,7 @@ fn test_blocking_launch_refused_between_close_and_abort() {
                             BEFORE_ABORT.with(|slot| {
                                 *slot.borrow_mut() = Some(Box::new(move || {
                                     {
-                                        let state = shared.workers.state();
+                                        let state = shared.blocking.state();
                                         assert!(state.closed);
                                         assert_eq!(
                                             (
@@ -2385,8 +2541,10 @@ fn test_blocking_launch_refused_between_close_and_abort() {
                                     // Any attempt to start a thread for the
                                     // refused launch panics with an injected
                                     // launch failure.
-                                    let _fault =
-                                        inject_worker_fault(&shared.workers, WorkerFault::Launch);
+                                    let _fault = inject_worker_fault(
+                                        FaultKey::Blocking(Arc::downgrade(&shared.blocking)),
+                                        WorkerFault::Launch,
+                                    );
                                     release.send(()).unwrap();
                                     finished.recv_timeout(TEST_TIMEOUT).unwrap();
                                 }));
@@ -2405,7 +2563,7 @@ fn test_blocking_launch_refused_between_close_and_abort() {
                                 }
 
                                 let (entered, entering) = oneshot::channel();
-                                let workers = context.shared.workers.clone();
+                                let workers = context.shared.blocking.clone();
                                 let child = context.child("refused").shared(true);
                                 let label =
                                     Label::task(child.name.clone(), Execution::Shared(true));
@@ -2515,7 +2673,8 @@ fn test_factory_panic_finishes_metrics_and_releases_reservation() {
                 Execution::Dedicated,
                 Execution::Shared(true),
             ] {
-                let registry = context.shared.workers.clone();
+                let dedicated = context.shared.dedicated.clone();
+                let blocking = context.shared.blocking.clone();
                 let mut child = context.child("panicking_factory");
                 child.execution = execution;
                 let label = Label::task(child.name.clone(), execution);
@@ -2526,12 +2685,15 @@ fn test_factory_panic_finishes_metrics_and_releases_reservation() {
 
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     child.spawn(move |_| -> Ready<()> {
-                        // Dedicated factories retain their reservation without holding its lock.
-                        let reserved = usize::from(matches!(
-                            execution,
-                            Execution::Dedicated | Execution::Shared(true)
-                        ));
-                        assert_eq!(registry.state().reservations, reserved);
+                        // Reserved factories retain their reservation without holding its lock.
+                        assert_eq!(
+                            dedicated.state().live,
+                            usize::from(matches!(execution, Execution::Dedicated))
+                        );
+                        assert_eq!(
+                            blocking.state().reservations,
+                            usize::from(matches!(execution, Execution::Shared(true)))
+                        );
                         assert_eq!(factory_running.get(), 1);
                         panic!("factory failed");
                     })
@@ -2544,7 +2706,8 @@ fn test_factory_panic_finishes_metrics_and_releases_reservation() {
                 // Keep the attempted spawn counted, but finish its running metric immediately.
                 assert_eq!(spawned.get(), 1);
                 assert_eq!(running.get(), 0);
-                assert_eq!(context.shared.workers.state().reservations, 0);
+                assert_eq!(context.shared.dedicated.state().live, 0);
+                assert_eq!(context.shared.blocking.state().reservations, 0);
 
                 assert_eq!(
                     context
@@ -2697,7 +2860,7 @@ fn test_blocking_tasks_release_their_reservations_between_spawns() {
             // reservation to be released before checking another spawn for
             // accumulated reservations.
             poll_fn(|cx| {
-                if context.shared.workers.state().reservations == 0 {
+                if context.shared.blocking.state().reservations == 0 {
                     Poll::Ready(())
                 } else {
                     cx.waker().wake_by_ref();
@@ -2709,16 +2872,16 @@ fn test_blocking_tasks_release_their_reservations_between_spawns() {
     });
 }
 
-/// Wait until `done` holds for the runner's worker registry, polling again
+/// Wait until `done` holds for the runner's blocking pool, polling again
 /// after every other piece of work on the root's worker. Panics if it does not
 /// hold within [`TEST_TIMEOUT`].
-async fn until_workers(context: &Context, done: impl Fn(&blocking::State) -> bool) {
+async fn until_blocking(context: &Context, done: impl Fn(&blocking::State) -> bool) {
     let deadline = Instant::now() + TEST_TIMEOUT;
     poll_fn(|cx| {
-        if done(&context.shared.workers.state()) {
+        if done(&context.shared.blocking.state()) {
             Poll::Ready(())
         } else {
-            assert!(Instant::now() < deadline, "the worker registry's state");
+            assert!(Instant::now() < deadline, "the blocking pool's state");
             cx.waker().wake_by_ref();
             Poll::Pending
         }
@@ -2726,10 +2889,10 @@ async fn until_workers(context: &Context, done: impl Fn(&blocking::State) -> boo
     .await;
 }
 
-/// Wait until every dedicated and blocking task has released its reservation
-/// and every blocking thread that holds a slot waits idle.
+/// Wait until every blocking task has released its reservation and every
+/// blocking thread that holds a slot waits idle.
 async fn until_blocking_idle(context: &Context) {
-    until_workers(context, |state| {
+    until_blocking(context, |state| {
         state.reservations == 0 && state.idle.len() == state.slots
     })
     .await;
@@ -2789,7 +2952,7 @@ fn test_concurrent_blocking_tasks_perform_storage_io() {
 
         assert_eq!(threads.len(), tasks);
         (
-            context.shared.workers.clone(),
+            context.shared.blocking.clone(),
             Arc::downgrade(&context.shared),
         )
     });
@@ -2827,7 +2990,7 @@ fn test_runtime_threads_are_named() {
         // Worker zero runs on the runner's thread and keeps its name.
         assert_eq!(thread_name(), caller);
         let (pool, _) = spawn_elsewhere(&context, async { thread_name() });
-        assert_eq!(pool.await.unwrap().as_deref(), Some("iou-worker-1"));
+        assert_eq!(pool.await.unwrap().as_deref(), Some("iou-pool-1"));
 
         let dedicated = context
             .child("dedicated")
@@ -2894,7 +3057,7 @@ fn test_release_queued_behind_admission_retires_the_request() {
             .unwrap();
 
         // The released request retires and drops the socket descriptor.
-        until_workers(&context, |_| {
+        until_blocking(&context, |_| {
             Arc::strong_count(&held) == 1 && context.shared.pending_operations.get() == 0
         })
         .await;
@@ -3007,7 +3170,7 @@ fn test_ending_blocking_task_wakes_an_escaped_operations_observer() {
 
         let polled = recv.poll_unpin(&mut TaskContext::from_waker(&waker));
         assert!(polled.is_pending());
-        until_workers(&context, |_| context.shared.pending_operations.get() == 1).await;
+        until_blocking(&context, |_| context.shared.pending_operations.get() == 1).await;
 
         // Ending the task sends a release for the admitted receive, and the
         // blocking I/O worker wakes its waker once it applies the release.
@@ -3015,7 +3178,7 @@ fn test_ending_blocking_task_wakes_an_escaped_operations_observer() {
         task.await.unwrap();
         waking.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(matches!(recv.now_or_never(), Some(Err(Error::Closed))));
-        until_workers(&context, |_| {
+        until_blocking(&context, |_| {
             Arc::strong_count(&observed) == 1 && context.shared.pending_operations.get() == 0
         })
         .await;
@@ -3100,7 +3263,7 @@ fn test_blocking_task_io_works_while_the_pool_shuts_down() {
 
                 entered.send(()).unwrap();
                 closed.recv_timeout(TEST_TIMEOUT).unwrap();
-                assert!(context.shared.workers.state().closed && context.shared.pool.is_stopped());
+                assert!(context.shared.blocking.state().closed && context.shared.pool.is_stopped());
 
                 // Give a runner that stops the blocking I/O worker before
                 // waiting for blocking tasks time to close its mailbox.
@@ -3242,9 +3405,9 @@ fn test_blocking_io_across_shutdown() {
                 });
         }
 
-        assert_eq!(context.shared.workers.state().queue.len(), 64);
+        assert_eq!(context.shared.blocking.state().queue.len(), 64);
         (
-            context.shared.workers.clone(),
+            context.shared.blocking.clone(),
             Arc::downgrade(&context.shared),
         )
     });
@@ -3787,7 +3950,7 @@ fn test_runner_waits_for_the_blocking_io_worker() {
             metadata
                 .send((
                     release,
-                    context.shared.workers.clone(),
+                    context.shared.blocking.clone(),
                     Arc::downgrade(&context.shared),
                 ))
                 .unwrap();
@@ -3922,7 +4085,7 @@ fn test_released_ticket_reports_closure_before_the_worker_applies_it() {
         // The task's end released the receive's ticket, which reports closure
         // at once, while the held worker has not applied the release. The
         // handle can complete before the task's worker closes.
-        until_workers(&context, |state| state.reservations == 0).await;
+        until_blocking(&context, |state| state.reservations == 0).await;
         let mut recv = recv;
         assert!(matches!(
             futures::poll!(&mut recv),
@@ -3934,7 +4097,7 @@ fn test_released_ticket_reports_closure_before_the_worker_applies_it() {
 
         // The release flag set when the task ended retires the receive and its
         // socket at admission, before the worker stages it.
-        until_workers(&context, |_| Arc::strong_count(&observed) == 1).await;
+        until_blocking(&context, |_| Arc::strong_count(&observed) == 1).await;
     });
 }
 
@@ -3956,7 +4119,7 @@ fn test_escaped_operation_discards_a_result_that_arrived_unobserved() {
         // The task ended before the result was observed, so the operation
         // reports closure, as one registered on a worker that closes does. The
         // handle can complete before the task's worker closes.
-        until_workers(&context, |state| state.reservations == 0).await;
+        until_blocking(&context, |state| state.reservations == 0).await;
         assert!(matches!(recv.await, Err(Error::Closed)));
     });
 }
@@ -4172,7 +4335,7 @@ fn test_reused_blocking_thread_closes_registrations_of_earlier_tasks() {
 
         assert_eq!(first, second);
         until_blocking_idle(&context).await;
-        let state = context.shared.workers.state();
+        let state = context.shared.blocking.state();
         assert_eq!((state.slots, state.threads), (1, 1));
     });
 
@@ -4253,7 +4416,7 @@ fn test_blocking_thread_that_takes_a_task_while_listed_withdraws() {
         // Queue a task without taking the thread from the idle list, as a spawn
         // that took another thread leaves it, and wake the thread, as its
         // keep-alive or a late notification does.
-        let workers = &context.shared.workers;
+        let workers = &context.shared.blocking;
         let (entered, entering) = oneshot::channel();
         let (release, released) = mpsc::channel::<()>();
         let launch = Launch {
@@ -4306,7 +4469,7 @@ fn test_blocking_spawn_wakes_the_most_recently_idle_thread() {
         for (idle, (release, handle)) in (1..).zip(held) {
             release.send(()).unwrap();
             threads.push(handle.await.unwrap());
-            until_workers(&context, |state| state.idle.len() == idle).await;
+            until_blocking(&context, |state| state.idle.len() == idle).await;
         }
 
         assert_ne!(threads[0], threads[1]);
@@ -4387,7 +4550,7 @@ fn test_blocking_tasks_beyond_the_limit_run_in_submission_order() {
         assert!(futures::poll!(&mut aborted).is_pending());
         assert_eq!(drops.load(Ordering::SeqCst), 0);
         {
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.threads, state.queue.len()), (1, 1, 4));
         }
 
@@ -4421,7 +4584,7 @@ fn test_idle_blocking_thread_exits_after_its_keep_alive() {
             threads.insert(thread);
 
             // The thread exits only once it has waited idle for its keep-alive.
-            until_workers(&context, |state| {
+            until_blocking(&context, |state| {
                 state.reservations == 0 && state.threads == 0
             })
             .await;
@@ -4431,7 +4594,7 @@ fn test_idle_blocking_thread_exits_after_its_keep_alive() {
                 "idle blocking thread exited after {elapsed:?}, before {keep_alive:?}"
             );
 
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.idle.len()), (0, 0));
         }
 
@@ -4520,7 +4683,7 @@ fn test_blocking_thread_tls_persists_across_tasks_and_drops_on_thread_exit() {
 
         // Once the surplus thread reaches its keep-alive and exits, the native
         // TLS destructor runs with no worker installed.
-        until_workers(&context, |state| state.threads == 0).await;
+        until_blocking(&context, |state| state.threads == 0).await;
         let (exited_id, worker_cleared) = drop_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         assert_eq!(exited_id, first_id);
         assert!(worker_cleared);
@@ -4546,7 +4709,7 @@ fn test_keep_alive_past_the_clock_never_expires() {
 
             threads.insert(thread);
             until_blocking_idle(&context).await;
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.threads), (1, 1));
         }
 
@@ -4576,7 +4739,7 @@ fn test_woken_idle_blocking_thread_keeps_its_first_deadline() {
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(2) {
             let unparker = {
-                let state = context.shared.workers.state();
+                let state = context.shared.blocking.state();
                 if state.threads == 0 {
                     break;
                 }
@@ -4591,7 +4754,7 @@ fn test_woken_idle_blocking_thread_keeps_its_first_deadline() {
             context.sleep(Duration::from_millis(5)).await;
         }
 
-        let state = context.shared.workers.state();
+        let state = context.shared.blocking.state();
         assert_eq!(state.threads, 0, "the thread outlived its keep-alive");
         assert!(last_busy.elapsed() >= keep_alive);
     });
@@ -4613,9 +4776,9 @@ fn test_runner_stops_idle_blocking_threads_at_shutdown() {
         }
 
         until_blocking_idle(&context).await;
-        assert!(context.shared.workers.state().threads > 0);
+        assert!(context.shared.blocking.state().threads > 0);
         (
-            context.shared.workers.clone(),
+            context.shared.blocking.clone(),
             Arc::downgrade(&context.shared),
         )
     });
@@ -4646,14 +4809,14 @@ fn test_runner_waits_for_blocking_threads_to_exit() {
 
             // Hold the idle thread once closure wakes it to exit.
             let fault = inject_worker_fault(
-                &context.shared.workers,
+                FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
                 WorkerFault::BeforeBlockingExit(Box::new(move || {
                     paused.send(()).unwrap();
                     let _ = released.recv_timeout(TEST_TIMEOUT);
                 })),
             );
 
-            metadata.send(context.shared.workers.clone()).unwrap();
+            metadata.send(context.shared.blocking.clone()).unwrap();
             fault
         })
     });
@@ -4734,7 +4897,7 @@ fn test_failed_blocking_worker_hands_queued_tasks_to_a_new_worker() {
             .shared(true)
             .spawn(|_| async { thread::current().id() });
 
-        assert_eq!(context.shared.workers.state().queue.len(), 1);
+        assert_eq!(context.shared.blocking.state().queue.len(), 1);
         release.send(()).unwrap();
         failed.await.unwrap();
 
@@ -4769,7 +4932,7 @@ fn test_uncaught_blocking_worker_callback_failure_fails_the_runner() {
 
             // Wait for the blocking worker to report its failure before the
             // root returns.
-            until_workers(&context, |state| state.reservations == 0).await;
+            until_blocking(&context, |state| state.reservations == 0).await;
             42
         })
     }));
@@ -4827,7 +4990,7 @@ fn test_failed_blocking_worker_is_replaced_on_its_thread() {
         failed.await.unwrap();
         until_blocking_idle(&context).await;
         assert_eq!(blocking("after_failure").await.unwrap(), first);
-        let state = context.shared.workers.state();
+        let state = context.shared.blocking.state();
         assert_eq!((state.slots, state.threads), (1, 1));
     });
 }
@@ -4870,13 +5033,13 @@ fn test_blocking_threads_reuse_the_lowest_free_number() {
         assert_eq!(names(3).await, (0..3).map(name).collect());
 
         // Two threads exit after their keep-alive, and the one left waits idle.
-        until_workers(&context, |state| {
+        until_blocking(&context, |state| {
             state.reservations == 0 && state.threads == 1 && state.idle.len() == 1
         })
         .await;
 
         let left = {
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             state.numbers.iter().position(|taken| taken).unwrap()
         };
 
@@ -4896,8 +5059,8 @@ fn test_minimum_blocking_threads_start_with_the_runner_and_stay_idle() {
     let (registry, shared) = Runner::new(cfg).start(|context| async move {
         // The runner started the minimum before its root, and it waits idle
         // before any blocking task is spawned.
-        assert_eq!(context.shared.workers.state().slots, 2);
-        until_workers(&context, |state| state.idle.len() == 2).await;
+        assert_eq!(context.shared.blocking.state().slots, 2);
+        until_blocking(&context, |state| state.idle.len() == 2).await;
 
         // Four tasks that run at once take the two idle threads and start two
         // more.
@@ -4924,18 +5087,18 @@ fn test_minimum_blocking_threads_start_with_the_runner_and_stay_idle() {
 
         // Two threads exit after their keep-alive, and the other two stay idle
         // for many more.
-        until_workers(&context, |state| {
+        until_blocking(&context, |state| {
             state.reservations == 0 && state.threads == 2
         })
         .await;
         context.sleep(Duration::from_millis(100)).await;
         {
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.threads, state.idle.len()), (2, 2, 2));
         }
 
         (
-            context.shared.workers.clone(),
+            context.shared.blocking.clone(),
             Arc::downgrade(&context.shared),
         )
     });
@@ -4955,7 +5118,7 @@ fn test_minimum_blocking_threads_take_tasks_spawned_by_the_root_factory() {
     let cfg = config().with_min_blocking_threads(1);
     Runner::new(cfg).start(|context| {
         {
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.threads, state.idle.len()), (1, 1, 1));
         }
 
@@ -4969,7 +5132,7 @@ fn test_minimum_blocking_threads_take_tasks_spawned_by_the_root_factory() {
 
         async move {
             assert_eq!(handle.await.unwrap(), "iou-block-0");
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.slots, state.threads), (1, 1));
         }
     });
@@ -5014,7 +5177,7 @@ fn test_minimum_blocking_thread_creation_failure_fails_the_runner() {
     assert_eq!(*state.lock(), Some(false));
 
     // Shutdown stopped the thread that started and freed every number.
-    let registry = WORKERS_KEPT.take().expect("a registry must be kept");
+    let registry = BLOCKING_KEPT.take().expect("a blocking pool must be kept");
     let state = registry.state();
     assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
     assert!(state.idle.is_empty());
@@ -5101,7 +5264,7 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
             // Task completion can precede worker cleanup. Wait for registrations
             // to retire before inspecting notifications.
             poll_fn(|cx| {
-                if context.shared.workers.state().reservations == 0 {
+                if context.shared.dedicated.state().live == 0 {
                     Poll::Ready(())
                 } else {
                     cx.waker().wake_by_ref();
@@ -5140,12 +5303,23 @@ fn test_creation_failure_destroys_payload_before_releasing_tracking() {
     for (dedicated, panic_on_drop) in [(false, false), (false, true), (true, false), (true, true)] {
         Runner::new(config()).start(|context| async move {
             let drops = Arc::new(AtomicUsize::new(0));
+            let (owner, key) = if dedicated {
+                (
+                    ReservationOwner::Dedicated(context.shared.dedicated.clone()),
+                    FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
+                )
+            } else {
+                (
+                    ReservationOwner::Blocking(context.shared.blocking.clone()),
+                    FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+                )
+            };
             let payload = RejectedPayload {
-                workers: context.shared.workers.clone(),
+                owner,
                 drops: drops.clone(),
                 panic_on_drop,
             };
-            let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+            let _fault = inject_worker_fault(key, WorkerFault::Launch);
             let result = catch_unwind(AssertUnwindSafe(|| {
                 let child = context.child("failed_launch");
                 let child = if dedicated {
@@ -5160,9 +5334,10 @@ fn test_creation_failure_destroys_payload_before_releasing_tracking() {
             assert!(result.is_err());
             assert_eq!(drops.load(Ordering::SeqCst), 1);
 
-            // The failed creation took no slot or number and left nothing
-            // queued.
-            let state = context.shared.workers.state();
+            // The failed creation left no reservation, slot, number, or queued
+            // task.
+            assert_eq!(context.shared.dedicated.state().live, 0);
+            let state = context.shared.blocking.state();
             assert_eq!(state.reservations, 0);
             assert_eq!((state.slots, state.threads, state.queue.len()), (0, 0, 0));
             assert!(state.numbers.iter().all(|taken| !taken));
@@ -5176,6 +5351,8 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking_registry() {
     struct ReentrantDrop {
         /// Context consumed by the nested spawn.
         context: Option<Context>,
+        /// Whether the nested spawn targets the dedicated gate.
+        dedicated: bool,
         /// Number of rejected captures destroyed.
         drops: Arc<AtomicUsize>,
     }
@@ -5183,11 +5360,13 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking_registry() {
     impl Drop for ReentrantDrop {
         fn drop(&mut self) {
             self.drops.fetch_add(1, Ordering::SeqCst);
-            self.context
-                .take()
-                .unwrap()
-                .shared(true)
-                .spawn(|_| async {});
+            let context = self.context.take().unwrap();
+            let context = if self.dedicated {
+                context.dedicated()
+            } else {
+                context.shared(true)
+            };
+            context.spawn(|_| async {});
         }
     }
 
@@ -5198,10 +5377,16 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking_registry() {
             Runner::new(config()).start(move |context| async move {
                 let payload = ReentrantDrop {
                     context: Some(context.child("reentrant")),
+                    dedicated,
                     drops,
                 };
 
-                let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+                let key = if dedicated {
+                    FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated))
+                } else {
+                    FaultKey::Blocking(Arc::downgrade(&context.shared.blocking))
+                };
+                let _fault = inject_worker_fault(key, WorkerFault::Launch);
                 let child = context.child("failed_launch");
                 let child = if dedicated {
                     child.dedicated()
@@ -5240,7 +5425,10 @@ fn test_blocking_thread_creation_failure_panics_beside_a_running_thread() {
 
         entering.await.unwrap();
 
-        let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+        let _fault = inject_worker_fault(
+            FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+            WorkerFault::Launch,
+        );
         let result = catch_unwind(AssertUnwindSafe(|| {
             drop(context.child("failed").shared(true).spawn(|_| async {}));
         }));
@@ -5251,7 +5439,7 @@ fn test_blocking_thread_creation_failure_panics_beside_a_running_thread() {
         // The failed spawn left nothing queued, and the running thread keeps
         // its slot.
         {
-            let state = context.shared.workers.state();
+            let state = context.shared.blocking.state();
             assert_eq!((state.reservations, state.queue.len()), (1, 0));
             assert_eq!((state.slots, state.threads), (1, 1));
         }
@@ -5273,7 +5461,10 @@ fn test_creation_failure_in_caught_task_leaves_runner_usable() {
             };
             let result = caller
                 .spawn(|context| async move {
-                    let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Launch);
+                    let _fault = inject_worker_fault(
+                        FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
+                        WorkerFault::Launch,
+                    );
                     context
                         .child("failed_launch")
                         .dedicated()
@@ -5301,7 +5492,10 @@ fn test_worker_startup_failure_uses_configured_panic_policy() {
     for catch in [false, true] {
         let result = catch_unwind(AssertUnwindSafe(|| {
             Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-                let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
+                let _fault = inject_worker_fault(
+                    FaultKey::Shared(Arc::downgrade(&context.shared)),
+                    WorkerFault::Startup,
+                );
                 let failed = context
                     .child("failed_worker")
                     .dedicated()
@@ -5340,11 +5534,14 @@ fn test_startup_failure_survives_rejected_payload_destructor_panic() {
     let result = catch_unwind(AssertUnwindSafe(|| {
         Runner::new(config().with_catch_panics(false)).start(|context| async move {
             let payload = RejectedPayload {
-                workers: context.shared.workers.clone(),
+                owner: ReservationOwner::Dedicated(context.shared.dedicated.clone()),
                 drops,
                 panic_on_drop: true,
             };
-            let _fault = inject_worker_fault(&context.shared.workers, WorkerFault::Startup);
+            let _fault = inject_worker_fault(
+                FaultKey::Shared(Arc::downgrade(&context.shared)),
+                WorkerFault::Startup,
+            );
             drop(
                 context
                     .child("failed_launch")
@@ -5925,7 +6122,7 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
 
     let runner = thread::spawn(move || {
         Runner::new(config()).start(|context| async move {
-            metadata.send(context.shared.workers.clone()).unwrap();
+            metadata.send(context.shared.dedicated.clone()).unwrap();
             let (started, starting) = oneshot::channel();
             context
                 .child("cancelled_worker")
@@ -5944,16 +6141,16 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
 
     // Destruction has started, but shutdown still owes this worker's
     // reservation.
-    let registry = received.recv_timeout(TEST_TIMEOUT).unwrap();
+    let gate = received.recv_timeout(TEST_TIMEOUT).unwrap();
     entering.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert!(registry.state().closed);
-    assert_eq!(registry.state().reservations, 1);
+    assert!(gate.state().closed);
+    assert_eq!(gate.state().live, 1);
     assert!(!runner.is_finished());
 
     release.send(()).unwrap();
     runner.join().unwrap();
 
-    assert_eq!(registry.state().reservations, 0);
+    assert_eq!(gate.state().live, 0);
 }
 
 #[test]
@@ -5981,59 +6178,77 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
         }
     }
 
-    for root_fails in [false, true] {
-        let (metadata, received) = mpsc::channel();
-        let (publishing, publication) = mpsc::channel();
-        let (release, released) = mpsc::channel();
+    for blocking in [false, true] {
+        for root_fails in [false, true] {
+            let (metadata, received) = mpsc::channel();
+            let (publishing, publication) = mpsc::channel();
+            let (release, released) = mpsc::channel();
 
-        let runner = thread::spawn(move || {
-            let result = catch_unwind(AssertUnwindSafe(|| {
-                Runner::new(config().with_catch_panics(false)).start(move |context| {
-                    let registry = context.shared.workers.clone();
-                    let reservation = registry.reserve().unwrap();
-                    let panicker = context.shared.panicker.clone();
-                    let (dropped, root_dropped) = mpsc::channel();
-                    let publisher = thread::spawn(move || {
-                        // Root destruction ends execution. Shutdown still waits
-                        // for this publisher to release its worker responsibility.
-                        root_dropped.recv_timeout(TEST_TIMEOUT).unwrap();
-                        publishing.send(()).unwrap();
-                        released.recv_timeout(TEST_TIMEOUT).unwrap();
-                        panicker.notify(Box::new("delayed worker failure"));
-                        drop(reservation);
-                    });
-                    metadata.send((registry, publisher)).unwrap();
+            let runner = thread::spawn(move || {
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    Runner::new(config().with_catch_panics(false)).start(move |context| {
+                        let (owner, release_reservation): (
+                            ReservationOwner,
+                            Box<dyn FnOnce() + Send>,
+                        ) = if blocking {
+                            let pool = context.shared.blocking.clone();
+                            let reservation = pool.reserve().unwrap();
+                            (
+                                ReservationOwner::Blocking(pool),
+                                Box::new(move || drop(reservation)),
+                            )
+                        } else {
+                            let gate = context.shared.dedicated.clone();
+                            let reservation = gate.reserve().unwrap();
+                            (
+                                ReservationOwner::Dedicated(gate),
+                                Box::new(move || drop(reservation)),
+                            )
+                        };
+                        let panicker = context.shared.panicker.clone();
+                        let (dropped, root_dropped) = mpsc::channel();
+                        let publisher = thread::spawn(move || {
+                            // Root destruction ends execution. Shutdown still waits
+                            // for this publisher to release its worker responsibility.
+                            root_dropped.recv_timeout(TEST_TIMEOUT).unwrap();
+                            publishing.send(()).unwrap();
+                            released.recv_timeout(TEST_TIMEOUT).unwrap();
+                            panicker.notify(Box::new("delayed worker failure"));
+                            release_reservation();
+                        });
+                        metadata.send((owner, publisher)).unwrap();
 
-                    RootWithLatePublisher {
-                        dropped: Some(dropped),
-                        fail: root_fails,
-                    }
-                })
-            }));
+                        RootWithLatePublisher {
+                            dropped: Some(dropped),
+                            fail: root_fails,
+                        }
+                    })
+                }));
 
-            result.map_err(|panic| extract_panic_message(&*panic))
-        });
+                result.map_err(|panic| extract_panic_message(&*panic))
+            });
 
-        // The root is finished, but its runner must wait for the late publisher.
-        let (registry, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
-        publication.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert_eq!(registry.state().reservations, 1);
-        assert!(!runner.is_finished());
+            // The root is finished, but its runner must wait for the late publisher.
+            let (owner, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
+            publication.recv_timeout(TEST_TIMEOUT).unwrap();
+            assert_eq!(owner.count(), 1);
+            assert!(!runner.is_finished());
 
-        // Publish after root execution ends. It must not replace the root result.
-        release.send(()).unwrap();
-        publisher.join().unwrap();
+            // Publish after root execution ends. It must not replace the root result.
+            release.send(()).unwrap();
+            publisher.join().unwrap();
 
-        assert_eq!(
-            runner.join().unwrap(),
-            if root_fails {
-                Err("primary root failure".into())
-            } else {
-                Ok(7)
-            }
-        );
+            assert_eq!(
+                runner.join().unwrap(),
+                if root_fails {
+                    Err("primary root failure".into())
+                } else {
+                    Ok(7)
+                }
+            );
 
-        assert_eq!(registry.state().reservations, 0);
+            assert_eq!(owner.count(), 0);
+        }
     }
 }
 
@@ -6044,11 +6259,11 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
     let (released, after_release) = mpsc::channel();
     let (finish, finished) = mpsc::channel();
 
-    let (shared, registry, _fault) = Runner::new(cfg).start(|context| async move {
+    let (shared, gate, _fault) = Runner::new(cfg).start(|context| async move {
         let shared = Arc::downgrade(&context.shared);
-        let registry = context.shared.workers.clone();
+        let gate = context.shared.dedicated.clone();
         let fault = inject_worker_fault(
-            &registry,
+            FaultKey::Dedicated(Arc::downgrade(&gate)),
             WorkerFault::AfterRelease(Box::new(move || {
                 // Keep the guard and thread-entry locals alive after count zero,
                 // so their destruction cannot hide a retained Shared reference.
@@ -6070,12 +6285,12 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
             })
             .await
             .unwrap();
-        (shared, registry, fault)
+        (shared, gate, fault)
     });
 
     // Tracking reached zero while thread-entry locals are deliberately held alive.
     after_release.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert_eq!(registry.state().reservations, 0);
+    assert_eq!(gate.state().live, 0);
     assert!(shared.upgrade().is_none());
 
     // Runtime cleanup must already have released both the lock and durable I/O.
@@ -6461,7 +6676,7 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
             thread::spawn(move || {
                 let (mut worker, output) = Worker::run(
                     shared,
-                    Role::Dedicated,
+                    Role::Solo,
                     Parker::new(),
                     None,
                     || async {
@@ -8837,7 +9052,7 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
             let expiry = expiry.clone();
             let trigger = trigger.clone();
             async move {
-                assert_eq!(thread::current().name(), Some("iou-worker-1"));
+                assert_eq!(thread::current().name(), Some("iou-pool-1"));
                 let sleep = sleep.sleep(Duration::from_millis(20));
                 let mut sleep = pin!(sleep);
                 let waker = waker(trigger);
@@ -9172,7 +9387,12 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
         // Handle completion can precede worker cleanup. Wait for the worker to retire so its
         // registrations are gone before the replay is driven again.
         poll_fn(|cx| {
-            if context.shared.workers.state().reservations == 0 {
+            let done = if dedicated {
+                context.shared.dedicated.state().live == 0
+            } else {
+                context.shared.blocking.state().reservations == 0
+            };
+            if done {
                 Poll::Ready(())
             } else {
                 cx.waker().wake_by_ref();
@@ -9244,7 +9464,7 @@ fn test_direct_reads_outlive_their_origin_worker() {
         // Wait until no reservation remains, so the origin worker has finished
         // its cleanup.
         poll_fn(|cx| {
-            if context.shared.workers.state().reservations == 0 {
+            if context.shared.dedicated.state().live == 0 {
                 Poll::Ready(())
             } else {
                 cx.waker().wake_by_ref();

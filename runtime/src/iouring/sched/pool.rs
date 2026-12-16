@@ -6,10 +6,10 @@
 //! any worker starts, every worker reaches it through the runner's shared
 //! services, and every task's header holds a weak reference to it, so a wake
 //! from any thread can find the task's pool without keeping the pool alive.
-//! [`Threads`] starts the workers after worker zero, each on a thread of its
+//! The [runtime] starts the workers after worker zero, each on a thread of its
 //! own, and joins them at shutdown.
 //!
-//! [`Threads`]: crate::iouring::runtime::Threads
+//! [runtime]: crate::iouring::runtime
 //!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
 //! pool workers to wake, holding the unparkers that deliver the notifications.

@@ -34,8 +34,8 @@
 //! release sequence of the increments before it.
 //!
 //! A producer first makes its condition visible (a mailbox message, a pool
-//! claim, a driver permit grant, or a queued blocking task or registry closure
-//! that the worker registry publishes to an idle blocking thread), then calls
+//! claim, a driver permit grant, or a queued blocking task or pool closure
+//! that the blocking pool publishes to an idle blocking thread), then calls
 //! [`Unparker::unpark`]. The worker never acknowledges a notification, so it
 //! detects one only by finding the sequence changed. Each turn it:
 //! - loads the sequence with [`Parker::observe`] after its task polls and before
@@ -48,10 +48,10 @@
 //!
 //! The worker waits on the word in two places: in the ring through a one-shot
 //! `IORING_OP_FUTEX_WAIT` while it has unfinished requests, and with a thread
-//! futex wait ([`Parker::park`]) when fully idle. A blocking task's worker has
-//! no ring, so it always waits with a thread futex wait. So does a blocking
+//! futex wait ([`Parker::park`]) when fully idle. A blocking worker has no
+//! ring, so it always waits with a thread futex wait. So does a blocking
 //! thread between tasks, on its worker's word, which it observes under the
-//! worker registry's lock after it lists itself idle there. Before either
+//! blocking pool's lock after it lists itself idle there. Before either
 //! queues, the kernel compares the word with the armed snapshot under its futex
 //! lock and fails the wait at once if they differ.
 //!

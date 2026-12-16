@@ -16,7 +16,7 @@
 //! [`RootWaker`] marks the root ready here on its own worker and through the
 //! mailbox elsewhere.
 //!
-//! A blocking task's worker has no driver (see [`Local::ringless`]), so a turn
+//! A blocking worker has no driver (see [`Local::ringless`]), so a turn
 //! and shutdown find no I/O to service, close or wait for there.
 //!
 //! [runtime]: crate::iouring::runtime
@@ -52,11 +52,11 @@ pub enum Role {
     /// Pool worker at this index, polling ordinary tasks. Worker zero runs on
     /// the thread calling [`crate::Runner::start`] and shuts the runner down.
     Pool(u32),
-    /// A worker that polls only its root: a dedicated or blocking task's
-    /// worker, or the blocking I/O worker. Nothing that reads a role treats
-    /// them differently, and only a blocking task's worker has no driver (see
-    /// [`Local::ringless`]). The docs call any of these a dedicated worker.
-    Dedicated,
+    /// A worker without a seat that polls only its root: a dedicated worker, a
+    /// blocking worker, or the blocking I/O worker. Nothing that reads a role
+    /// treats them differently, and only a blocking worker has no driver (see
+    /// [`Local::ringless`]). The docs call any of these a solo worker.
+    Solo,
 }
 
 impl Role {
@@ -73,7 +73,7 @@ impl Role {
 }
 
 /// A pool worker's seat in the pool: its index, the task set whose tasks it
-/// polls, its run queue, and the pool itself. Dedicated workers have no seat.
+/// polls, its run queue, and the pool itself. Solo workers have no seat.
 struct Seat {
     /// Index of this worker in the pool, as in [`Role::Pool`].
     index: u32,
@@ -93,8 +93,8 @@ struct Seat {
 /// [`Self::with_current`]. They release each borrow before running user code,
 /// including waker methods and destructors.
 pub struct Local {
-    /// This worker's seat, or `None` on a dedicated worker, which polls only
-    /// its root.
+    /// This worker's seat, or `None` on a solo worker, which polls only its
+    /// root.
     seat: Option<Seat>,
     /// The io_uring ring's owner, taken only after kernel retirement so it can
     /// be dropped unborrowed, and absent on a worker without a ring.
@@ -126,8 +126,8 @@ impl Local {
     /// the task set whose tasks it polls. It uses the mailbox and timers the
     /// pool created for it and takes the owner's end of its run queue. It
     /// panics if its index is out of range, if `parker` is not the parker the
-    /// pool created for it, or if that end was already taken. A dedicated
-    /// worker passes no seat, uses `mailbox`, which only the blocking I/O
+    /// pool created for it, or if that end was already taken. A solo worker
+    /// passes no seat, uses `mailbox`, which only the blocking I/O
     /// worker passes, or creates a mailbox for its word, creates its own
     /// timers, and has no run queue. It panics if `mailbox` does not notify
     /// `parker`. An I/O error at startup returns before the run queue's owner
@@ -152,7 +152,7 @@ impl Local {
                 let mailbox = mailbox.unwrap_or_else(|| Arc::new(Mailbox::new(parker.unparker())));
                 assert!(
                     mailbox.unparker.unparks(parker),
-                    "a dedicated worker's mailbox must notify its parker"
+                    "a solo worker's mailbox must notify its parker"
                 );
                 (mailbox, Arc::new(Timers::new(Instant::now())))
             }
@@ -181,9 +181,9 @@ impl Local {
         })
     }
 
-    /// Construct the state of a dedicated worker without a ring, which waits
+    /// Construct the state of a solo worker without a ring, which waits
     /// through `parker`, creates a mailbox for its word and its own timers,
-    /// and has no I/O of its own. A blocking task's worker is one.
+    /// and has no I/O of its own. A blocking worker is one.
     pub fn ringless(parker: &Parker) -> Self {
         let now = Instant::now();
         Self {
@@ -261,11 +261,11 @@ impl Local {
     pub const fn role(&self) -> Role {
         match &self.seat {
             Some(seat) => Role::Pool(seat.index),
-            None => Role::Dedicated,
+            None => Role::Solo,
         }
     }
 
-    /// This pool worker's run queue. Panics on a dedicated worker.
+    /// This pool worker's run queue. Panics on a solo worker.
     #[inline]
     pub const fn ready(&self) -> &Ready {
         &self
@@ -275,7 +275,7 @@ impl Local {
             .ready
     }
 
-    /// This pool worker's run queue, mutably. Panics on a dedicated worker.
+    /// This pool worker's run queue, mutably. Panics on a solo worker.
     #[inline]
     pub const fn ready_mut(&mut self) -> &mut Ready {
         &mut self
@@ -485,7 +485,7 @@ impl Local {
         });
 
         // A pool worker caps its fires at its run queue's room, clamped to at
-        // least one, and a dedicated worker, which has none, at a full budget.
+        // least one, and a solo worker, which has none, at a full budget.
         let pass = timers.service(
             now,
             || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
@@ -849,7 +849,7 @@ mod tests {
             &mut self.timers
         }
 
-        /// The pool this pool worker serves. Panics on a dedicated worker.
+        /// The pool this pool worker serves. Panics on a solo worker.
         pub fn pool(&self) -> &Pool {
             &self
                 .seat

@@ -1,6 +1,6 @@
 //! The handoff of a blocking task's I/O requests to the blocking I/O worker.
 //!
-//! A blocking task's worker has no ring, since the kernel resources of a ring
+//! A blocking worker has no ring, since the kernel resources of a ring
 //! must not grow with blocking concurrency. Its root carries a [`Scope`], which
 //! keeps a proxy on the thread for as long as the root lives. Registration
 //! there builds an [`Admission`]: the request, the channel its result goes to,

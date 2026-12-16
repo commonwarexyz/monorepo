@@ -1,38 +1,37 @@
-//! The registry of dedicated and blocking tasks, the threads that run blocking
-//! tasks, and the blocking I/O worker that performs their I/O.
+//! The pool of threads that run blocking tasks and the blocking I/O worker
+//! that performs their I/O.
 //!
-//! [`Workers`] counts every dedicated and blocking task and blocking thread, so
+//! [`Pool`] counts every reserved blocking task and every blocking thread, so
 //! shutdown waits for each of them.
 //!
 //! # Blocking threads
 //!
-//! A blocking thread that finds no queued task waits idle on its worker's
-//! parker, listed in [`Workers`]. A spawn wakes the most recently idle thread,
-//! so surplus threads reach their keep-alive and exit, down to the configured
-//! minimum. The runner starts that minimum before its root, and the threads
-//! that remain at the minimum wait without a deadline. A new thread takes the
-//! lowest number that no thread holding a slot uses for its name.
+//! A blocking thread that finds no queued task waits idle on its blocking
+//! worker's parker, listed in [`Pool`]. A spawn wakes the most recently idle
+//! thread, so surplus threads reach their keep-alive and exit, down to the
+//! configured minimum. The runner starts that minimum before its root, and the
+//! threads that remain at the minimum wait without a deadline. A new thread
+//! takes the lowest number that no thread holding a slot uses for its name.
 //!
-//! A blocking thread runs each task as the root of its worker, as a dedicated
-//! task runs on a thread of its own. The worker closes the task's I/O and
-//! sleeps when the task ends, and takes a new mailbox and new timers before the
-//! thread waits for the next task. A worker that fails is replaced by a new
-//! one.
+//! A blocking thread runs each task as the root of its blocking worker, a solo
+//! worker without a ring. The worker closes the task's I/O and sleeps when the
+//! task ends, and takes a new mailbox and new timers before the thread waits
+//! for the next task. A worker that fails is replaced by a new one.
 //!
 //! # Blocking I/O
 //!
-//! A blocking task's worker has no ring, since the kernel resources of a ring
-//! (a file descriptor, ring memory, a pool of io-wq workers, and a storage
-//! queue depth) must not grow with blocking concurrency. The task's [`Root`]
-//! keeps a proxy on the thread, which hands each I/O request to the blocking
-//! I/O worker by mailbox, and destroying the root releases the requests that
-//! an operation still observes (see [`proxy`]). The runner starts the blocking
-//! I/O worker with its pool and stops it once every blocking thread has
-//! exited. The worker has a ring and runs no task.
+//! A blocking worker has no ring, since the kernel resources of a ring (a file
+//! descriptor, ring memory, a pool of io-wq workers, and a storage queue depth)
+//! must not grow with blocking concurrency. The task's [`Root`] keeps a proxy
+//! on the thread, which hands each I/O request to the blocking I/O worker by
+//! mailbox, and destroying the root releases the requests that an operation
+//! still observes (see [`proxy`]). The runner starts the blocking I/O worker
+//! with its pool and stops it once every blocking thread has exited. The
+//! blocking I/O worker is a solo worker with a ring and runs no task.
 //!
 //! [`proxy`]: crate::iouring::engine::proxy
 
-use super::{Config, EssentialWorker, Launch, Shared, TaskRoot, Worker};
+use super::{Config, Launch, Resident, Shared, TaskRoot, Worker};
 use crate::{
     iouring::{
         engine::{
@@ -41,6 +40,7 @@ use crate::{
             proxy::Scope,
         },
         panics::{Panic, Panics},
+        sched::local::Local,
     },
     utils::Panicker,
 };
@@ -49,11 +49,13 @@ use commonware_utils::{
     sync::{Condvar, Mutex, MutexGuard},
 };
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     future::Future,
     mem,
     panic::resume_unwind,
     pin::Pin,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -63,8 +65,8 @@ use std::{
     time::Instant,
 };
 
-/// Registration and cleanup barrier for dedicated and blocking tasks and the
-/// threads that run blocking tasks.
+/// Registration, dispatch, and cleanup barrier for blocking tasks and the
+/// threads that run them.
 ///
 /// A blocking task waits in the queue until a blocking thread takes it. Its
 /// spawn wakes the most recently idle blocking thread, or starts a new thread
@@ -72,23 +74,23 @@ use std::{
 /// checks the queue under the lock before it waits idle or gives up its slot,
 /// so each queued task has a thread that will take it.
 #[derive(Default)]
-pub(super) struct Workers {
+pub(super) struct Pool {
     /// Registration gate, counts, idle blocking threads, and queued blocking
-    /// tasks, protected by the same lock.
+    /// tasks, protected by one lock.
     state: Mutex<State>,
-    /// Notify shutdown when the last accepted task and blocking thread finish
-    /// cleanup.
+    /// Notify shutdown when the last reserved blocking task and blocking thread
+    /// finish cleanup.
     done: Condvar,
 }
 
-/// Tasks and threads that shutdown must still wait for, with the blocking
-/// threads waiting idle and the blocking tasks waiting for a thread.
+/// Blocking tasks and threads that shutdown must still wait for, with the
+/// blocking threads waiting idle and the blocking tasks waiting for a thread.
 #[derive(Default)]
 pub(super) struct State {
-    /// Whether shutdown has stopped accepting new tasks.
+    /// Whether shutdown has stopped accepting new blocking tasks.
     pub(super) closed: bool,
-    /// Live [`Reservation`]s, one per accepted dedicated or blocking task whose
-    /// factory, execution, or cleanup has not finished.
+    /// Live [`Reservation`]s, one per reserved blocking task whose factory,
+    /// execution, or cleanup has not finished.
     pub(super) reservations: usize,
     /// Occupied slots, one per blocking thread that runs a task, waits idle for
     /// one, or is starting, at most the configured maximum.
@@ -100,7 +102,7 @@ pub(super) struct State {
     /// last.
     pub(super) idle: Vec<Unparker>,
     /// Blocking tasks that no thread has taken yet, oldest first.
-    pub(super) queue: VecDeque<Launch>,
+    pub(super) queue: VecDeque<Launch<Reservation>>,
     /// Which numbers the blocking threads holding a slot use in their names, so
     /// a new thread takes the lowest free one and every number stays below the
     /// configured maximum.
@@ -143,14 +145,14 @@ impl State {
     }
 }
 
-impl Workers {
-    /// Access the locked registry for white-box tests.
+impl Pool {
+    /// Access the locked pool for white-box tests.
     #[cfg(test)]
     pub(super) fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock()
     }
 
-    /// Reserve a dedicated or blocking task before its factory runs, unless
+    /// Reserve a blocking task before its factory runs, unless blocking
     /// registration has closed.
     pub(super) fn reserve(self: &Arc<Self>) -> Option<Reservation> {
         let mut state = self.state.lock();
@@ -159,19 +161,14 @@ impl Workers {
         }
 
         // Closing registration under this same lock cannot miss an accepted
-        // launch.
+        // reservation.
         state.reservations += 1;
         Some(Reservation(self.clone()))
     }
 
-    /// Commit a reserved dedicated launch unless registration has closed.
-    pub(super) fn commit(&self) -> bool {
-        !self.state.lock().closed
-    }
-
-    /// Stop accepting dedicated and blocking tasks while retaining every
-    /// existing reservation, refuse launches whose factories return afterwards,
-    /// and wake the idle blocking threads so they exit.
+    /// Stop accepting blocking tasks while retaining every existing
+    /// reservation, refuse launches whose factories return afterwards, and wake
+    /// the idle blocking threads so they exit.
     pub(super) fn close(&self) {
         let mut state = self.state.lock();
         state.closed = true;
@@ -191,9 +188,9 @@ impl Workers {
         }
     }
 
-    /// Wait until every accepted dedicated or blocking task has finished its
-    /// cleanup and every blocking thread has exited. Call after [`Self::close`]
-    /// so no new reservation can extend the count.
+    /// Wait until every reserved blocking task has finished its cleanup and
+    /// every blocking thread has exited. Call after [`Self::close`] so no new
+    /// reservation can extend the count.
     pub(super) fn wait(&self) {
         let mut state = self.state.lock();
         while !state.is_done() {
@@ -201,13 +198,13 @@ impl Workers {
         }
     }
 
-    /// Queue a reserved blocking task unless registration has closed, and wake
-    /// the most recently idle blocking thread. Without one, start a thread
-    /// while fewer than the configured maximum hold slots. The task goes to
-    /// whichever blocking thread takes the oldest queued task next, which may
-    /// be one that finishes its task first. The caller submits once the task's
-    /// factory has returned, so tasks queue in the order of these calls rather
-    /// than of their reservations.
+    /// Queue a reserved blocking task unless blocking registration has closed,
+    /// and wake the most recently idle blocking thread. Without one, start a
+    /// thread while fewer than the configured maximum hold slots. The task goes
+    /// to whichever blocking thread takes the oldest queued task next, which
+    /// may be one that finishes its task first. The caller submits once the
+    /// task's factory has returned, so tasks queue in the order of these calls
+    /// rather than of their reservations.
     ///
     /// Returns `Err(launch)` after unlocking if registration has closed,
     /// without waking or starting a thread, so the caller can abort its subtree
@@ -219,7 +216,7 @@ impl Workers {
     /// fails, after destroying the task outside the lock. It does so even
     /// while other threads hold slots, rather than queue the task behind them,
     /// since their tasks may never end or may wait for this one.
-    pub(super) fn submit(&self, launch: Launch) -> Result<(), Launch> {
+    pub(super) fn submit(&self, launch: Launch<Reservation>) -> Result<(), Launch<Reservation>> {
         let mut state = self.state.lock();
         if state.closed {
             return Err(launch);
@@ -266,7 +263,7 @@ impl Workers {
 
     /// Start a blocking thread for the runner of `shared`, waiting through
     /// `parker` and already listed idle if `listed_idle`, and count it in
-    /// `state`, the registry's locked state, unless thread creation fails.
+    /// `state`, the pool's locked state, unless thread creation fails.
     fn start_thread(
         state: &mut State,
         shared: &Arc<Shared>,
@@ -274,7 +271,7 @@ impl Workers {
         listed_idle: bool,
     ) -> std::io::Result<()> {
         #[cfg(test)]
-        super::tests::before_blocking_thread(&shared.workers)?;
+        super::tests::before_blocking_thread(&shared.blocking)?;
 
         let number = state.next_number();
         let thread_shared = shared.clone();
@@ -282,7 +279,7 @@ impl Workers {
             .name(format!("iou-block-{number}"))
             .stack_size(shared.cfg.thread_stack_size)
             .spawn(move || {
-                let _thread = ThreadGuard(thread_shared.workers.clone());
+                let _thread = ThreadGuard(thread_shared.blocking.clone());
                 run_thread(thread_shared, number, parker, listed_idle);
             })?;
 
@@ -299,15 +296,15 @@ impl Workers {
     /// waits for at most `cfg`'s keep-alive in all.
     ///
     /// Returns `None`, after giving up the thread's slot and its number, once
-    /// the registry has closed or the keep-alive has passed. The thread must
-    /// then exit.
+    /// the pool has closed or the keep-alive has passed. The thread must then
+    /// exit.
     fn next(
         &self,
         parker: &Parker,
         number: u64,
         listed_idle: bool,
         cfg: &Config,
-    ) -> Option<Launch> {
+    ) -> Option<Launch<Reservation>> {
         let mut state = self.state.lock();
         let mut expiry = None;
 
@@ -385,13 +382,13 @@ impl Workers {
     }
 }
 
-/// Count an accepted dedicated or blocking task until its cleanup finishes.
+/// Count a reserved blocking task until its cleanup finishes.
 ///
-/// Retains only [`Workers`], allowing Shared and its storage hold to be
-/// released before the count reaches zero.
+/// Retains only [`Pool`], allowing Shared and its storage hold to be released
+/// before the count reaches zero.
 pub(super) struct Reservation(
-    /// Registry whose reservation count includes this one.
-    Arc<Workers>,
+    /// Blocking pool whose reservation count includes this one.
+    Arc<Pool>,
 );
 
 impl Drop for Reservation {
@@ -401,22 +398,44 @@ impl Drop for Reservation {
         self.0.notify(state);
 
         #[cfg(test)]
-        super::tests::after_release(&self.0);
+        super::tests::after_release(&*self.0);
+    }
+}
+
+impl Worker {
+    /// Construct a blocking worker without a ring, which waits through
+    /// `parker` and can run one root after another (see [`Self::renew`]).
+    fn ringless(shared: Arc<Shared>, parker: Parker) -> Self {
+        let local = Local::ringless(&parker);
+        Self::new(shared, local, parker)
+    }
+
+    /// Prepare this blocking worker without a ring for another root once
+    /// cleanup has finished the last one and its result has been taken. The
+    /// worker keeps its parker and buffers and takes a new [`Local`], so the
+    /// next root gets a new mailbox and timers, and [`Self::run_root`] gives it
+    /// a new root waker. The I/O handles, sleeps, and wakers that an earlier
+    /// root left behind keep its closed mailbox and timers. Panics if cleanup
+    /// has not finished.
+    pub(super) fn renew(&mut self) {
+        assert!(self.finished, "a worker renews only after its cleanup");
+        self.local = Rc::new(RefCell::new(Local::ringless(&self.parker)));
+        self.finished = false;
     }
 }
 
 /// Run blocking tasks of the runner of `shared` on this thread, named with
 /// `number`, oldest queued first, until none is queued and the runner's
-/// registry has closed, or the thread has waited idle for its keep-alive while
-/// more than the minimum exist. The thread waits idle on its worker's parker,
-/// first `parker`, where it is already listed idle if `listed_idle`. Each task
-/// runs as the root of the thread's worker, which has no ring, closes the
-/// task's registrations, and is renewed before the thread takes the next task,
-/// or replaced if it failed.
+/// blocking pool has closed, or the thread has waited idle for its keep-alive
+/// while more than the minimum exist. The thread waits idle on its blocking
+/// worker's parker, first `parker`, where it is already listed idle if
+/// `listed_idle`. Each task runs as the root of the thread's blocking worker,
+/// which has no ring, closes the task's registrations, and is renewed before
+/// the thread takes the next task, or replaced if it failed.
 fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle: bool) {
     let mut worker = Worker::ringless(shared.clone(), parker);
-    while let Some(launch) = shared.workers.next(
-        worker.parker(),
+    while let Some(launch) = shared.blocking.next(
+        &worker.parker,
         number,
         mem::take(&mut listed_idle),
         &shared.cfg,
@@ -426,7 +445,7 @@ fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle:
         // The worker runs the next task only if it ended this one without a
         // failure.
         let renewed = Panics::contain(|| {
-            Worker::run_task(launch, move |shared, task| {
+            launch.run(move |shared, task| {
                 let output = worker.run_root(
                     || Root {
                         task,
@@ -448,13 +467,13 @@ fn run_thread(shared: Arc<Shared>, number: u64, parker: Parker, mut listed_idle:
     }
 
     #[cfg(test)]
-    super::tests::before_blocking_exit(&shared.workers);
+    super::tests::before_blocking_exit(&shared.blocking);
 }
 
-/// A blocking task as the root of its worker, with the proxy that hands its
-/// I/O to the blocking I/O worker. Destroying the root destroys the task, then
-/// takes the proxy off the thread and releases the requests that the task
-/// handed over, before the worker closes.
+/// A blocking task as the root of its blocking worker, with the proxy that
+/// hands its I/O to the blocking I/O worker. Destroying the root destroys the
+/// task, then takes the proxy off the thread and releases the requests that
+/// the task handed over, before the worker closes.
 struct Root {
     /// The task, destroyed first, so the proxy also releases the I/O that its
     /// destruction registers.
@@ -471,10 +490,10 @@ impl Future for Root {
     }
 }
 
-/// Count a blocking thread in [`Workers`] until it exits.
+/// Count a blocking thread in [`Pool`] until it exits.
 struct ThreadGuard(
-    /// Registry whose thread count includes this thread.
-    Arc<Workers>,
+    /// Blocking pool whose thread count includes this thread.
+    Arc<Pool>,
 );
 
 impl Drop for ThreadGuard {
@@ -505,7 +524,7 @@ impl IoWorker {
         #[cfg(test)]
         let _fault = super::tests::before_blocking_io(shared);
         let stop = Arc::new(AtomicBool::new(false));
-        let thread = EssentialWorker::BlockingIo(stop.clone()).start(shared, failures, parker);
+        let thread = Resident::BlockingIo(stop.clone()).start(shared, failures, parker);
         Self {
             stop,
             mailbox: shared.blocking_io.clone(),
@@ -557,9 +576,9 @@ mod tests {
     #[test]
     fn test_blocking_thread_survives_a_panic_in_its_idle_wait() {
         let cfg = Config::new().with_blocking_keep_alive(NZDuration!(Duration::from_micros(100)));
-        let registry = Workers::default();
+        let pool = Pool::default();
         {
-            let mut state = registry.state.lock();
+            let mut state = pool.state.lock();
             state.claim_number(0);
             state.slots = 1;
             state.threads = 1;
@@ -571,7 +590,7 @@ mod tests {
 
         // The thread waits again after each failed wait, until its keep-alive
         // passes and it gives up its slot.
-        let next = catch_unwind(AssertUnwindSafe(|| registry.next(&parker, 0, false, &cfg)));
+        let next = catch_unwind(AssertUnwindSafe(|| pool.next(&parker, 0, false, &cfg)));
         assert!(matches!(next, Ok(None)));
 
         // A failed park leaves its thread bit set, which a notification clears
@@ -579,7 +598,7 @@ mod tests {
         unparker.unpark();
         assert!(waiting(&unparker));
 
-        let state = registry.state.lock();
+        let state = pool.state.lock();
         assert_eq!((state.slots, state.idle.len()), (0, 0));
         assert!(state.numbers.iter().all(|taken| !taken));
     }

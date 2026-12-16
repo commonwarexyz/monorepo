@@ -89,7 +89,7 @@
 //! stay registered on the worker that first polled them too, but a busy pool
 //! peer expires a blocked pool worker's sleeps once they are about a
 //! millisecond overdue. No peer expires the sleeps of a dedicated or blocking
-//! task's worker, and while every other pool worker is parked, none expires a
+//! worker, and while every other pool worker is parked, none expires a
 //! pool worker's either.
 //!
 //! # I/O in Flight

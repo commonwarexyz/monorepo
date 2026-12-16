@@ -94,8 +94,8 @@
 //! observed on its word before it last checked for work. Another thread makes a
 //! condition visible and then unparks that word: a mailbox batch, a durability
 //! permit granted to the driver, the scheduler's claim of an idle pool worker,
-//! or a queued blocking task or registry closure that the runtime's worker
-//! registry publishes to an idle blocking thread. A blocking task's worker has
+//! or a queued blocking task or pool closure that the runtime's blocking pool
+//! publishes to an idle blocking thread. A blocking worker has
 //! no ring, so it always waits in a thread futex wait. [`park`] describes the
 //! word's protocol.
 //!

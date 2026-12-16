@@ -14,7 +14,7 @@
 //! Dropping it releases its observer. The driver decides whether to cancel the
 //! request or finish retained work such as writes, syncs, and resizes.
 //!
-//! A blocking task's worker has no driver. Registration there hands the request
+//! A blocking worker has no driver. Registration there hands the request
 //! to the blocking I/O worker, and the operation observes it through a
 //! [`Proxied`] (see [`proxy`]).
 //!
@@ -70,7 +70,7 @@ impl Operation {
     ///
     /// Call this inside the adapter's async body so creating an I/O future
     /// remains lazy. The current worker's driver takes the request before this
-    /// handle is awaited. A blocking task's worker has no driver and hands the
+    /// handle is awaited. A blocking worker has no driver and hands the
     /// request to the blocking I/O worker. If the current worker is closing, or
     /// the blocking I/O worker has failed, the handle resolves to
     /// [`Error::Closed`].
