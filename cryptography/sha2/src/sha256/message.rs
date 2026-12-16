@@ -80,38 +80,39 @@ impl Kernel<EmulatedScalar> for Portable {
     }
 }
 
-pub(super) trait Job {
-    type Output;
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> Self::Output;
+/// Implements [`Operation`] for a SHA-256 job type whose `run` method is generic over [`Kernel`].
+macro_rules! impl_sha256_op {
+    ([$($gen:tt)*] $ty:ty => $out:ty) => {
+        impl<S: Simd, $($gen)*> Operation<S> for $ty {
+            type Output = $out;
+
+            #[inline(never)]
+            fn portable(self, _: S) -> Self::Output {
+                self.run::<_, Portable>(EmulatedScalar)
+            }
+
+            #[inline(always)]
+            fn x86_v4c(self, simd: S) -> Self::Output
+            where
+                S: X86V4C,
+            {
+                self.run::<_, Intel>(simd)
+            }
+
+            #[inline(always)]
+            fn neon(self, simd: S) -> Self::Output
+            where
+                S: Neon,
+            {
+                self.run::<_, Arm>(simd)
+            }
+        }
+    };
+    ($ty:ty => $out:ty) => {
+        impl_sha256_op!([] $ty => $out);
+    };
 }
-
-/// Dispatch once for a complete message, a pair of parents or a run of streaming blocks.
-pub(super) struct Run<J>(pub(super) J);
-
-impl<S: Simd, J: Job> Operation<S> for Run<J> {
-    type Output = J::Output;
-
-    #[inline(never)]
-    fn portable(self, _: S) -> J::Output {
-        self.0.run::<_, Portable>(EmulatedScalar)
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, simd: S) -> J::Output
-    where
-        S: X86V4C,
-    {
-        self.0.run::<_, Intel>(simd)
-    }
-
-    #[inline(always)]
-    fn neon(self, simd: S) -> J::Output
-    where
-        S: Neon,
-    {
-        self.0.run::<_, Arm>(simd)
-    }
-}
+pub(super) use impl_sha256_op;
 
 #[inline(always)]
 pub(super) fn init<S: Simd, K: Kernel<S>>(simd: S, state: &[u32; 8]) -> State<S> {
@@ -124,6 +125,15 @@ fn digest<S: Simd, K: Kernel<S>>(simd: S, state: State<S>) -> [u8; 32] {
     let mut out = [0; 32];
     simd.u32x4_store_be(abcd, &mut out);
     simd.u32x4_store_be(efgh, &mut out[16..]);
+    out
+}
+
+#[inline(always)]
+fn digests<S: Simd, K: Kernel<S>, const L: usize>(simd: S, state: [State<S>; L]) -> [[u8; 32]; L] {
+    let mut out = [[0; 32]; L];
+    for (dst, s) in out.iter_mut().zip(state) {
+        *dst = digest::<_, K>(simd, s);
+    }
     out
 }
 
@@ -202,7 +212,7 @@ pub(super) fn equal<S: Simd, K: Kernel<S>, const L: usize>(
     } else {
         return finish_inputs::<_, K, L>(simd, state, inputs, len);
     }
-    state.map(|s| digest::<_, K>(simd, s))
+    digests::<_, K, L>(simd, state)
 }
 
 #[inline(always)]
@@ -217,7 +227,10 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
 
     // Compress complete blocks directly from the original slices.
     let full = len / 64;
-    let aligned = inputs.map(|m| m.as_chunks::<64>().0);
+    let mut aligned: [&[[u8; 64]]; L] = [&[]; L];
+    for (dst, m) in aligned.iter_mut().zip(inputs) {
+        *dst = m.as_chunks::<64>().0;
+    }
     #[expect(
         clippy::needless_range_loop,
         reason = "Each block index advances all streams together. The inner loop selects the stream."
@@ -258,27 +271,24 @@ fn finish_inputs<S: Simd, K: Kernel<S>, const L: usize>(
         }
     }
     state = K::compress::<L, false>(simd, &state, tail);
-    state.map(|s| digest::<_, K>(simd, s))
+    digests::<_, K, L>(simd, state)
 }
 
 struct Bytes<'a>(&'a [u8]);
 
-impl Job for Bytes<'_> {
-    type Output = [u8; 32];
-
+impl Bytes<'_> {
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> Self::Output {
+    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
         equal::<_, K, 1>(simd, [self.0])[0]
     }
 }
+impl_sha256_op!(Bytes<'_> => [u8; 32]);
 
 struct Leaf<'a>(&'a [u8], &'a [u8; 32]);
 
-impl Job for Leaf<'_> {
-    type Output = [u8; 32];
-
+impl Leaf<'_> {
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> Self::Output {
+    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
         // Splice the position and digest directly into the padded block.
         //
         //   4-byte prefix    [p abc] [defg] [h 80 0 0] [0 0 0 288]
@@ -307,6 +317,7 @@ impl Job for Leaf<'_> {
         digest::<_, K>(simd, state[0])
     }
 }
+impl_sha256_op!(Leaf<'_> => [u8; 32]);
 
 #[inline(always)]
 fn join<S: Simd>(simd: S, a: &[u8], b: &[u8]) -> S::U32x4 {
@@ -325,10 +336,9 @@ fn last_eight<S: Simd>(simd: S, data: &[u8; 32]) -> S::U32x4 {
 /// directly from the operation, then continue from byte 56 of the operation.
 struct Positioned<'a, M: ?Sized>(&'a [u8; 8], &'a M);
 
-impl<M: AsRef<[u8]> + ?Sized> Job for Positioned<'_, M> {
-    type Output = [u8; 32];
+impl<M: AsRef<[u8]> + ?Sized> Positioned<'_, M> {
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> Self::Output {
+    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [u8; 32] {
         let Self(pos, op) = self;
         let op = op.as_ref();
 
@@ -345,6 +355,7 @@ impl<M: AsRef<[u8]> + ?Sized> Job for Positioned<'_, M> {
         finish_inputs::<_, K, 1>(simd, mid, [&op[56..]], op.len() + 8)[0]
     }
 }
+impl_sha256_op!([M: AsRef<[u8]> + ?Sized] Positioned<'_, M> => [u8; 32]);
 
 struct Node<'a, const P: usize> {
     pos: &'a [u8; P],
@@ -368,11 +379,12 @@ impl<'a, const P: usize> Node<'a, P> {
     }
 }
 
-impl<const L: usize, const P: usize> Job for [Node<'_, P>; L] {
-    type Output = [[u8; 32]; L];
+struct Nodes<'a, const L: usize, const P: usize>([Node<'a, P>; L]);
 
+impl<const L: usize, const P: usize> Nodes<'_, L, P> {
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> Self::Output {
+    fn run<S: Simd, K: Kernel<S>>(self, simd: S) -> [[u8; 32]; L] {
+        let nodes = self.0;
         let iv = [init::<_, K>(simd, &IV); L];
 
         // A position moves the final eight bytes of the right child into the second block.
@@ -384,7 +396,7 @@ impl<const L: usize, const P: usize> Job for [Node<'_, P>; L] {
                 simd,
                 #[inline(always)]
                 |i| {
-                    let n = &self[i];
+                    let n = &nodes[i];
                     [
                         join(simd, n.pos, n.left),
                         simd.u32x4_load_be(&n.left[8..]),
@@ -398,7 +410,7 @@ impl<const L: usize, const P: usize> Job for [Node<'_, P>; L] {
             let tail = blocks(
                 simd,
                 #[inline(always)]
-                |i| [last_eight(simd, self[i].right), zero, zero, end(simd, 576)],
+                |i| [last_eight(simd, nodes[i].right), zero, zero, end(simd, 576)],
             );
             K::compress::<L, false>(simd, &mid, tail)
         } else {
@@ -406,7 +418,7 @@ impl<const L: usize, const P: usize> Job for [Node<'_, P>; L] {
                 simd,
                 #[inline(always)]
                 |i| {
-                    let n = &self[i];
+                    let n = &nodes[i];
                     [
                         simd.u32x4_load_be(n.left),
                         simd.u32x4_load_be(&n.left[16..]),
@@ -418,14 +430,15 @@ impl<const L: usize, const P: usize> Job for [Node<'_, P>; L] {
             let mid = K::compress::<L, false>(simd, &iv, first);
             K::compress::<L, true>(simd, &mid, [padding(simd, 64); L])
         };
-        state.map(|s| digest::<_, K>(simd, s))
+        digests::<_, K, L>(simd, state)
     }
 }
+impl_sha256_op!([const L: usize, const P: usize] Nodes<'_, L, P> => [[u8; 32]; L]);
 
 /// Hashes one contiguous byte slice.
 #[inline]
 pub fn hash(message: &[u8]) -> [u8; 32] {
-    dispatch(Run(Bytes(message)))
+    dispatch(Bytes(message))
 }
 
 /// Hashes the concatenation of the parts, including empty or unaligned slices.
@@ -441,7 +454,7 @@ pub fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
         && matches!(pos.len(), 4 | 8)
         && let Ok(data) = (*data).try_into()
     {
-        return dispatch(Run(Leaf(pos, data)));
+        return dispatch(Leaf(pos, data));
     }
 
     // A position and a longer operation share the first block.
@@ -452,20 +465,20 @@ pub fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
         // The tag, key and value take 65 bytes. Ordered updates append a 32-byte
         // next key. These fixed lengths let the compiler pack the last block directly.
         if let Ok(data) = (*op).try_into() {
-            return dispatch(Run(Positioned::<[u8; 65]>(pos, data)));
+            return dispatch(Positioned::<[u8; 65]>(pos, data));
         }
         if let Ok(data) = (*op).try_into() {
-            return dispatch(Run(Positioned::<[u8; 97]>(pos, data)));
+            return dispatch(Positioned::<[u8; 97]>(pos, data));
         }
-        return dispatch(Run(Positioned(pos, *op)));
+        return dispatch(Positioned(pos, *op));
     }
 
     // Parent nodes have two children and an optional position.
     if let Some(node) = Node::<0>::parse(parts) {
-        return dispatch(Run([node]))[0];
+        return dispatch(Nodes([node]))[0];
     }
     if let Some(node) = Node::<8>::parse(parts) {
-        return dispatch(Run([node]))[0];
+        return dispatch(Nodes([node]))[0];
     }
 
     hash_general(parts)
@@ -478,13 +491,13 @@ pub fn hash_pair_parts(a: &[&[u8]], b: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
     if let Some(left) = Node::<0>::parse(a)
         && let Some(right) = Node::<0>::parse(b)
     {
-        let [x, y] = dispatch(Run([left, right]));
+        let [x, y] = dispatch(Nodes([left, right]));
         return (x, y);
     }
     if let Some(left) = Node::<8>::parse(a)
         && let Some(right) = Node::<8>::parse(b)
     {
-        let [x, y] = dispatch(Run([left, right]));
+        let [x, y] = dispatch(Nodes([left, right]));
         return (x, y);
     }
 
@@ -560,8 +573,8 @@ mod tests {
         for len in (0..=193).chain([255, 256, 511, 1024, 4096, 4097]) {
             let input = &bytes[1..=len];
             let expected = reference(input);
-            check_consistent(|| Run(Bytes(input)));
-            assert_eq!(test_dispatch(Run(Bytes(input))), expected);
+            check_consistent(|| Bytes(input));
+            assert_eq!(test_dispatch(Bytes(input)), expected);
             assert_eq!(hash(input), expected);
 
             // Digest snapshots leave an unfinished block available for further updates.
@@ -585,8 +598,8 @@ mod tests {
     fn check_parents<const P: usize>(left: &[&[u8]], right: &[&[u8]]) {
         // Exercise the same part boundaries on every backend.
         let node = || Node::<P>::parse(left).unwrap();
-        check_consistent(|| Run([node()]));
-        check_consistent(|| Run([node(), Node::<P>::parse(right).unwrap()]));
+        check_consistent(|| Nodes([node()]));
+        check_consistent(|| Nodes([node(), Node::<P>::parse(right).unwrap()]));
 
         // Compare with independent hashes of the concatenations.
         let expected = (reference(&left.concat()), reference(&right.concat()));
@@ -601,7 +614,7 @@ mod tests {
         let data = &bytes[9..41];
         for n in [4, 8] {
             let pos = &bytes[9 - n..9];
-            check_consistent(|| Run(Leaf(pos, data.try_into().unwrap())));
+            check_consistent(|| Leaf(pos, data.try_into().unwrap()));
             assert_eq!(hash_parts(&[pos, data]), reference(&bytes[9 - n..41]));
         }
 
@@ -620,20 +633,10 @@ mod tests {
 
         // Check the fixed updates and the generic position path independently.
         let pos = <&[u8; 8]>::try_from(&bytes[1..9]).unwrap();
-        check_consistent(|| {
-            Run(Positioned::<[u8; 65]>(
-                pos,
-                bytes[9..74].try_into().unwrap(),
-            ))
-        });
-        check_consistent(|| {
-            Run(Positioned::<[u8; 97]>(
-                pos,
-                bytes[9..106].try_into().unwrap(),
-            ))
-        });
+        check_consistent(|| Positioned::<[u8; 65]>(pos, bytes[9..74].try_into().unwrap()));
+        check_consistent(|| Positioned::<[u8; 97]>(pos, bytes[9..106].try_into().unwrap()));
         for n in [56, 65, 97, 111, 112, 119, 120, 121] {
-            check_consistent(|| Run(Positioned(pos, &bytes[9..9 + n])));
+            check_consistent(|| Positioned(pos, &bytes[9..9 + n]));
         }
 
         // A single operation and a parent with a different shape take separate paths.

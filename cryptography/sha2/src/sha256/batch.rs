@@ -87,29 +87,79 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     inputs[..messages.len()].copy_from_slice(messages);
     let len = inputs[0].len();
     check_length(len as u64);
-    let mut state = IV.map(|w| simd.u32_splat(w));
+    let mut state = [simd.u32_splat(0); 8];
+    for (dst, &w) in state.iter_mut().zip(&IV) {
+        *dst = simd.u32_splat(w);
+    }
 
-    // Spell out the rows to keep the loads in the AVX-512 target-feature scope.
+    // Expand each row inline to keep every load in the AVX-512 target-feature scope.
     macro_rules! rows {
-        ($load:expr) => {{
-            let load_row = $load;
+        ($m:ident => $body:expr) => {{
             [
-                load_row(inputs[0]),
-                load_row(inputs[1]),
-                load_row(inputs[2]),
-                load_row(inputs[3]),
-                load_row(inputs[4]),
-                load_row(inputs[5]),
-                load_row(inputs[6]),
-                load_row(inputs[7]),
-                load_row(inputs[8]),
-                load_row(inputs[9]),
-                load_row(inputs[10]),
-                load_row(inputs[11]),
-                load_row(inputs[12]),
-                load_row(inputs[13]),
-                load_row(inputs[14]),
-                load_row(inputs[15]),
+                {
+                    let $m = inputs[0];
+                    $body
+                },
+                {
+                    let $m = inputs[1];
+                    $body
+                },
+                {
+                    let $m = inputs[2];
+                    $body
+                },
+                {
+                    let $m = inputs[3];
+                    $body
+                },
+                {
+                    let $m = inputs[4];
+                    $body
+                },
+                {
+                    let $m = inputs[5];
+                    $body
+                },
+                {
+                    let $m = inputs[6];
+                    $body
+                },
+                {
+                    let $m = inputs[7];
+                    $body
+                },
+                {
+                    let $m = inputs[8];
+                    $body
+                },
+                {
+                    let $m = inputs[9];
+                    $body
+                },
+                {
+                    let $m = inputs[10];
+                    $body
+                },
+                {
+                    let $m = inputs[11];
+                    $body
+                },
+                {
+                    let $m = inputs[12];
+                    $body
+                },
+                {
+                    let $m = inputs[13];
+                    $body
+                },
+                {
+                    let $m = inputs[14];
+                    $body
+                },
+                {
+                    let $m = inputs[15];
+                    $body
+                },
             ]
         }};
     }
@@ -119,7 +169,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     // Load a row per input and transpose once per block.
     let full = len / 64;
     for i in 0..full {
-        let rows = rows!(|m: &[u8]| simd.u32_load_be(&m[i * 64..]));
+        let rows = rows!(m => simd.u32_load_be(&m[i * 64..]));
         state = compress_many_x86_v4c(simd, &state, transpose_16x16(simd, rows));
     }
 
@@ -132,7 +182,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
         let mut pad = [0; 64];
         pad[rem] = 0x80;
         let pad = simd.u8_load(&pad);
-        let rows = rows!(|m: &[u8]| {
+        let rows = rows!(m => {
             let data = simd.u8_load_partial(&m[full * 64..]);
             simd.u8_as_u32(simd.u8_shuffle128(simd.u8_or(data, pad), mask))
         });
