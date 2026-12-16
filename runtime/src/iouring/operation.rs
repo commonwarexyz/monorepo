@@ -122,8 +122,10 @@ impl Operation {
                 Local::release(&mailbox, id);
                 drop(receiver);
             }
-            // Its drop releases it.
-            State::Proxied(proxied) => drop(proxied),
+            State::Proxied(proxied) => {
+                // Its drop releases it.
+                drop(proxied);
+            }
             State::Closed | State::Done => {}
         }
     }
