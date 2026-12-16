@@ -306,10 +306,18 @@ jobs:
       with:
         tool: cargo-nextest@0.9.152
     - name: Download tests
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
+      id: download-tests
+      timeout-minutes: 10
+      continue-on-error: true
+      uses: &download-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with: &test-archive
         name: tests-${{ matrix.os }}
         path: ${{ runner.temp }}
+    - name: Retry test download
+      if: steps.download-tests.outcome == 'failure'
+      timeout-minutes: 10
+      uses: *download-artifact
+      with: *test-archive
     - name: Run tests
       run: >-
         cargo-nextest nextest run --archive-file "$RUNNER_TEMP/tests.tar.zst"
