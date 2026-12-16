@@ -1,6 +1,6 @@
 use crate::{
     simplex::{
-        marshal::core::Variant,
+        marshal::core::{Buffer, Variant},
         types::{Finalization, Notarization},
     },
     types::{Epoch, Height, Round, View},
@@ -57,6 +57,11 @@ type BlockArchive<R, V> = prunable::Archive<
     <<V as Variant>::Block as Digestible>::Digest,
     <V as Variant>::StoredBlock,
 >;
+
+type NotarizedBlock<V, S> = (
+    Notarization<S, <V as Variant>::Commitment>,
+    <V as Variant>::Block,
+);
 
 /// Prunable archives for a single epoch.
 #[allow(clippy::type_complexity)]
@@ -697,16 +702,16 @@ where
         candidate
     }
 
-    /// A view can have competing proposals. Only pair the proof with a block
-    /// when both index records name the same full digest.
-    pub(super) fn pin_notarized(
+    /// Pin a notarization and its block. A view can have competing proposals, so
+    /// both index records must name the same digest before the reads can start.
+    pub(super) async fn pin_notarized(
         &self,
         round: Round,
-    ) -> Option<(
-        <V::Block as Digestible>::Digest,
-        impl Future<Output = Result<Notarization<S, V::Commitment>, archive::Error>> + Send + 'static,
-        impl Future<Output = Result<V::StoredBlock, archive::Error>> + Send + 'static,
-    )> {
+        buffer: &impl Buffer<V>,
+    ) -> Option<
+        impl Future<Output = Result<Option<NotarizedBlock<V, S>>, archive::Error>> + Send + 'static,
+    > {
+        // Select both records while the actor still owns the cache.
         let cache = self.caches.get(&round.epoch())?;
         let view = round.view().get();
         let (digest, proof) = cache.notarizations.pin_index(view)?;
@@ -714,7 +719,33 @@ where
             .notarized_blocks
             .pin_index(view)
             .or_else(|| cache.verified_blocks.pin_index(view))?;
-        (digest == key).then_some((digest, proof, block))
+        if digest != key {
+            return None;
+        }
+
+        // Check the buffer before handing the read to the reader task.
+        let buffered = buffer.find_by_digest(digest).await;
+        Some(async move {
+            // On a miss the two reads can start together. A hit must match the proof.
+            let (proof, block) = if let Some(hit) = buffered {
+                let proof = proof.await?;
+                let block = if V::commitment(&hit) == proof.proposal.payload {
+                    hit
+                } else {
+                    V::restore(block.await?, digest)
+                };
+                (proof, block)
+            } else {
+                let (proof, stored) = futures::try_join!(proof, block)?;
+                (proof, V::restore(stored, digest))
+            };
+
+            // A coded commitment binds more than the digest used by the index.
+            Ok(
+                (proof.round() == round && V::commitment(&block) == proof.proposal.payload)
+                    .then_some((proof, block)),
+            )
+        })
     }
 
     /// Looks for a block in the verified, notarized, or certified archives that matches `predicate`.

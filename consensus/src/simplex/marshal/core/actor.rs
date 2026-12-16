@@ -1362,24 +1362,9 @@ where
             }
             Key::Block(commitment) => (commitment, None),
             Key::Notarized { round } => {
-                if let Some((digest, proof, block)) = self.cache.pin_notarized(round) {
-                    let buffered = buffer.find_by_digest(digest).await;
+                if let Some(read) = self.cache.pin_notarized(round, buffer).await {
                     self.serve_pinned(response, async move {
-                        let (proof, block) = if let Some(hit) = buffered {
-                            let proof = proof.await?;
-                            let block = if V::commitment(&hit) == proof.proposal.payload {
-                                hit
-                            } else {
-                                V::restore(block.await?, digest)
-                            };
-                            (proof, block)
-                        } else {
-                            let (proof, stored) = try_join!(proof, block)?;
-                            (proof, V::restore(stored, digest))
-                        };
-                        Ok((proof.round() == round
-                            && V::commitment(&block) == proof.proposal.payload)
-                            .then(|| (proof, block).encode()))
+                        Ok(read.await?.map(|pair| pair.encode()))
                     });
                     return;
                 }
