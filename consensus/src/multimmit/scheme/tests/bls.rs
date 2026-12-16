@@ -1,7 +1,10 @@
 //! Registration, threshold material, and certificate verifiers of the BLS12-381 suites.
 
 use super::*;
-use commonware_cryptography::bls12381::primitives::{group::Share, ops};
+use commonware_cryptography::bls12381::primitives::{
+    group::{Private, Scalar, Share},
+    ops,
+};
 use commonware_math::algebra::Additive;
 use commonware_utils::ordered::Set;
 use std::sync::Arc;
@@ -782,4 +785,138 @@ fn multisig_roster_rejects_rogue_and_zero_keys<V: Variant>() {
 fn multisig_roster_rejects_rogue_keys_for_both_variants() {
     multisig_roster_rejects_rogue_and_zero_keys::<MinPk>();
     multisig_roster_rejects_rogue_and_zero_keys::<MinSig>();
+}
+
+fn splitting_zero_cannot_change_the_vqc_tip<V: Variant>() {
+    let mut rng = test_rng();
+    let (config, identities) = protocol(11);
+    let parameters = config.parameters();
+    let codec = config.codec_config();
+    let mut privates: Vec<_> = identities
+        .iter()
+        .map(|_| ops::keypair::<_, V>(&mut rng).0)
+        .collect();
+    // The first two participants choose opposite keys and prove ownership of each.
+    privates[1] = privates[0].expose(|scalar| Private::new(Scalar::zero() - scalar));
+    let roster = bls12381::Roster::verify(
+        NAMESPACE,
+        identities.len(),
+        identities
+            .into_iter()
+            .zip(&privates)
+            .map(|(identity, private)| {
+                let public = ops::compute_public::<V>(private);
+                let proof =
+                    bls12381::Roster::<_, V>::proof_of_possession(NAMESPACE, &identity, private);
+                (identity, public, proof)
+            })
+            .collect(),
+        &Sequential,
+    )
+    .unwrap();
+    let da = bls12381::deal_sharing::<V>(&mut rng, 11, codec.da_quorum() as u32);
+    let nullify = bls12381::deal_sharing::<V>(&mut rng, 11, codec.nullification_quorum() as u32);
+    let signers = privates
+        .into_iter()
+        .enumerate()
+        .map(|(index, ordinary)| {
+            Bls::<V>::signer(
+                parameters,
+                roster.clone(),
+                bls12381::SignerKeys {
+                    ordinary,
+                    da: da.shares[index].clone(),
+                    nullification: nullify.shares[index].clone(),
+                },
+                da.sharing.clone(),
+                nullify.sharing.clone(),
+            )
+            .unwrap()
+        })
+        .collect();
+    let verifier = Bls::<V>::verifier(parameters, roster, da.sharing, nullify.sharing).unwrap();
+    let fixture = Fixture::<Bls<V>> {
+        codec,
+        round: Round::new(config.epoch(), View::new(7)),
+        tips: config.genesis().tips().to_vec(),
+        config,
+        signers,
+        verifier,
+    };
+    let leader = fixture.leader(1);
+    let high = fixture.standard_body(&leader);
+    let mut lower_positions = vec![1; codec.chains()];
+    lower_positions[0] = 0;
+    let low = fixture.body(&leader, lower_positions, vec![Vec::new(); codec.chains()]);
+    let honest: Vec<_> = (2..codec.view_quorum())
+        .map(|index| {
+            let body = if index < 4 { &high } else { &low };
+            ViewMessage::Vote(fixture.signers[index].sign_vote(body.clone()).unwrap())
+        })
+        .collect();
+    let assemble = |rng: &mut _, pair| {
+        let messages: Vec<_> = honest.iter().cloned().chain(pair).collect();
+        fixture
+            .verifier
+            .assemble_vqc::<_, Sha256, _>(rng, leader.clone(), &messages, &Sequential)
+            .unwrap()
+    };
+    let voted = assemble(
+        &mut rng,
+        [0, 1].map(|index| {
+            ViewMessage::Vote(fixture.signers[index].sign_vote(high.clone()).unwrap())
+        }),
+    );
+    let abstained = assemble(
+        &mut rng,
+        [0, 1].map(|index| {
+            ViewMessage::NoVote(fixture.signers[index].sign_novote(leader.round()).unwrap())
+        }),
+    );
+    // Keep the abstention transcript and replace its aggregate with the one from the vote
+    // transcript. Both transcripts have a view quorum and choose different tips on chain zero.
+    let relabeled = Vqc::new(
+        leader,
+        abstained.tally().clone(),
+        abstained.novoters().clone(),
+        Vec::new(),
+        voted.signature().clone(),
+        codec,
+    )
+    .unwrap();
+    let tip = |certificate| {
+        validate_vqc::<Sha256, _, _>(certificate, codec)
+            .unwrap()
+            .into_parts()
+            .tips
+            .blocks()[0]
+    };
+    assert_eq!(tip(&voted).height(), Height::new(1));
+    assert_eq!(tip(&relabeled), fixture.tips[0]);
+
+    for certificate in [&voted, &abstained] {
+        assert!(
+            fixture
+                .verifier
+                .verify_vqc::<_, Sha256, _>(&mut rng, certificate, &Sequential)
+                .is_some()
+        );
+    }
+    assert!(
+        fixture
+            .verifier
+            .verify_vqc::<_, Sha256, _>(&mut rng, &relabeled, &Sequential)
+            .is_none(),
+        "a V-QC signature authenticated another transcript with a different safe tip"
+    );
+}
+
+#[test]
+fn splitting_zero_cannot_change_the_vqc_tip_min_pk() {
+    splitting_zero_cannot_change_the_vqc_tip::<MinPk>();
+}
+
+#[test]
+fn splitting_zero_cannot_change_the_vqc_tip_min_sig() {
+    splitting_zero_cannot_change_the_vqc_tip::<MinSig>();
 }
