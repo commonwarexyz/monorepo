@@ -1,6 +1,7 @@
 //! SHA-256 implementation of the `Hasher` trait.
 //!
-//! This implementation uses the `sha2` crate to generate SHA-256 digests.
+//! [Sha256] uses `sha2` and specialized assembly for Merkle nodes and batches.
+//! The ALPHA `native::Sha256` implementation uses `commonware-simd` and returns the same [Digest].
 //!
 //! # Example
 //! ```rust
@@ -49,6 +50,8 @@ use zeroize::Zeroize;
 
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 mod simd;
+
+commonware_macros::stability_mod!(ALPHA, pub mod native);
 
 /// Re-export `sha2::Sha256` as `CoreSha256` for external use if needed.
 pub type CoreSha256 = ISha256;

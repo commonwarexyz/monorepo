@@ -19,6 +19,7 @@ commonware_macros::stability_scope!(BETA {
 
 commonware_macros::stability_scope!(ALPHA {
     mod consistency;
+    pub mod transpose;
     pub use consistency::check_consistent;
     pub use dispatch::test_dispatch;
     #[cfg(any(test, feature = "fuzz"))]
