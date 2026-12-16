@@ -112,11 +112,10 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
-use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner, poll_once_with};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
-    futures::try_join_all,
 };
 use futures::{
     FutureExt as _,
@@ -126,9 +125,11 @@ use futures::{
 use std::{
     collections::{BTreeMap, VecDeque},
     fmt::Debug,
-    future::Future,
+    future::{Future, poll_fn},
     num::{NonZeroU64, NonZeroUsize},
+    pin::Pin,
     sync::Arc,
+    task::Poll,
 };
 use tracing::debug;
 
@@ -366,28 +367,39 @@ impl Barrier {
     ///
     /// Panics if a sync fails, because the database has already advanced past the state that
     /// failed to persist.
-    pub async fn durable(self) -> bool {
-        let syncs = self
-            .syncs
-            .into_iter()
-            .map(|(db_type, index, handle)| async move {
-                match handle.await {
-                    Ok(()) => Ok(true),
-                    Err(RuntimeError::Closed | RuntimeError::Aborted) => {
-                        debug!(db_type, "runtime shutdown before database sync completed");
-                        Ok(false)
+    pub async fn durable(mut self) -> bool {
+        // A ready failure must win over the next block or shutdown. A stream can yield
+        // before reaching a failed member, and the task budget can defer a ready receipt.
+        // Check each unfinished handle once with the actor's waker.
+        let mut durable = true;
+        poll_fn(|cx| {
+            self.syncs.retain_mut(|(db_type, index, handle)| {
+                match poll_once_with(Pin::new(handle), cx) {
+                    Poll::Pending => return true,
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(RuntimeError::Closed | RuntimeError::Aborted)) => {
+                        debug!(
+                            db_type = *db_type,
+                            "runtime shutdown before database sync completed"
+                        );
+                        durable = false;
                     }
-                    Err(err) => Err((db_type, index, err)),
+                    Poll::Ready(Err(err)) => {
+                        let index = index.map_or(String::new(), |i| format!("index {i}, "));
+                        panic!("database sync failed ({index}type {db_type}): {err}");
+                    }
                 }
+                false
             });
 
-        match try_join_all(syncs).await {
-            Ok(results) => results.into_iter().all(|durable| durable),
-            Err((db_type, index, err)) => {
-                let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                panic!("database sync failed ({index}type {db_type}): {err}");
+            // A stopped worker cannot rule out a later failure from another database.
+            if self.syncs.is_empty() {
+                Poll::Ready(durable)
+            } else {
+                Poll::Pending
             }
-        }
+        })
+        .await
     }
 }
 
@@ -1811,7 +1823,7 @@ mod tests {
     use commonware_macros::select;
     use commonware_runtime::{
         Clock, Error as RuntimeError, Handle, Runner as _, Spawner as _, Supervisor as _,
-        deterministic,
+        deterministic, reschedule,
     };
     use commonware_utils::{
         NZU64, NZUsize,
@@ -3759,6 +3771,34 @@ mod tests {
             assert!(pending_tx.send(Ok(())).is_err());
             drop(durable);
         });
+    }
+
+    /// Shutdown leaves one poll to find a failed flush, even after earlier writers yield.
+    #[rstest::rstest]
+    #[should_panic(expected = "database sync failed (index 63, type")]
+    fn shutdown_observes_a_failure_behind_yielding_flushes(#[values(false, true)] parked: bool) {
+        // Each writer can wake the actor and still need another poll to finish.
+        let (releases, writers): (Vec<_>, Vec<_>) = (0..63).map(|_| oneshot::channel()).unzip();
+        let (failed, last) = oneshot::channel();
+        let writes = writers.into_iter().map(|writer| {
+            Handle::from_future(async move {
+                writer.await.unwrap();
+                reschedule().await;
+                Ok(())
+            })
+        });
+        let barrier = Barrier::from_handles::<TestDb>(writes.chain([Handle::from_receiver(last)]));
+        let mut flush = std::pin::pin!(barrier.durable());
+        if parked {
+            assert!((&mut flush).now_or_never().is_none());
+        }
+
+        // Queue the failure last, then make the actor's final check.
+        for release in releases {
+            release.send(()).unwrap();
+        }
+        failed.send(Err(RuntimeError::WriteFailed)).unwrap();
+        let _ = flush.now_or_never();
     }
 
     /// The tuple must include both databases' flushes in the barrier it returns.

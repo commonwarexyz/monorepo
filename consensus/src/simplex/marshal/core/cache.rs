@@ -671,7 +671,7 @@ where
         None
     }
 
-    /// Search recent epochs first, in the same order for live and pinned reads.
+    /// Search recent epochs first, in the same order for live and prepared reads.
     fn block_archives(&self) -> impl Iterator<Item = &BlockArchive<R, V>> {
         self.caches.values().rev().flat_map(|cache| {
             [
@@ -684,14 +684,14 @@ where
 
     /// Keep at most one candidate across all epochs. A translated key can match
     /// several blocks, and the same block can be stored in several caches.
-    pub(super) fn pin_block(
+    pub(super) fn prepare_block_read(
         &self,
         digest: <V::Block as Digestible>::Digest,
     ) -> Lookup<impl Future<Output = Result<Option<V::StoredBlock>, archive::Error>> + Send + 'static>
     {
         let mut candidate = Lookup::Missing;
         for archive in self.block_archives() {
-            match archive.pin_key(digest) {
+            match archive.prepare_read_by_key(digest) {
                 Lookup::Missing => {}
                 Lookup::Read(read) if matches!(candidate, Lookup::Missing) => {
                     candidate = Lookup::Read(read)
@@ -702,9 +702,9 @@ where
         candidate
     }
 
-    /// Pin a notarization and its block. A view can have competing proposals, so
+    /// Prepare to read a notarization and its block. A view can have competing proposals, so
     /// both index records must name the same digest before the reads can start.
-    pub(super) async fn pin_notarized(
+    pub(super) async fn prepare_notarized_read(
         &self,
         round: Round,
         buffer: &impl Buffer<V>,
@@ -714,11 +714,11 @@ where
         // Select both records while the actor still owns the cache.
         let cache = self.caches.get(&round.epoch())?;
         let view = round.view().get();
-        let (digest, proof) = cache.notarizations.pin_index(view)?;
+        let (digest, proof) = cache.notarizations.prepare_read_by_index(view)?;
         let (key, block) = cache
             .notarized_blocks
-            .pin_index(view)
-            .or_else(|| cache.verified_blocks.pin_index(view))?;
+            .prepare_read_by_index(view)
+            .or_else(|| cache.verified_blocks.prepare_read_by_index(view))?;
         if digest != key {
             return None;
         }

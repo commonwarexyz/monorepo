@@ -1004,7 +1004,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     /// section require [get](crate::archive::Archive::get) on the archive.
     ///
     /// The read keeps its section open across prune and archive drop.
-    pub fn pin_key(
+    pub fn prepare_read_by_key(
         &self,
         key: K,
     ) -> Lookup<impl Future<Output = Result<Option<V>, Error>> + Send + use<T, E, K, V>> {
@@ -1018,7 +1018,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
             return Lookup::Fallback;
         }
 
-        // Pin the section now. A prune can reuse its slot before the read starts.
+        // Keep the section alive. A prune can reuse its slot before the read starts.
         let section = inner
             .publisher
             .view()
@@ -1035,11 +1035,11 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         })
     }
 
-    /// Pin the key and value read for an unambiguous `index` without I/O.
+    /// Return the key and an owned value read for an unambiguous `index` without starting I/O.
     ///
     /// Returns `None` if the index is absent, has several records, or its flushed entry is
     /// unavailable in memory. The read keeps its value blob open across prune and archive drop.
-    pub fn pin_index(
+    pub fn prepare_read_by_index(
         &self,
         index: u64,
     ) -> Option<(

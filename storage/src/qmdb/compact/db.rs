@@ -594,7 +594,6 @@ where
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the db.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(mut self) -> Result<(Self, Snapshot<F, E, O, H, S>), Error<F>> {
         let journal = match self.storage {
             Storage::Open(mut open) => {
@@ -1004,7 +1003,6 @@ where
 /// It serves the db's state at capture and every older state the witness journal retained then,
 /// while the db keeps applying and pruning. A snapshot captured while a compact-sync import is
 /// pending serves only the imported state.
-#[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, E, O, H, S: Strategy>
 where
     F: Family,
@@ -1025,7 +1023,6 @@ where
     codec_cfg: O::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, O, H, S> Source for Snapshot<F, E, O, H, S>
 where
     F: Family,

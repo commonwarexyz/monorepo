@@ -25,13 +25,14 @@ use commonware_consensus::{
 use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
-use commonware_runtime::{ContextCell, Spawner, poll_once, telemetry::metrics::GaugeExt};
+use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{
     Acknowledgement as _, Array,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
 };
+use futures::FutureExt as _;
 use std::{collections::VecDeque, mem, ops::ControlFlow};
 use tracing::{Instrument as _, debug, info_span};
 
@@ -320,7 +321,7 @@ where
             let mut flush = std::pin::pin!(barrier.durable());
             let Some(durable) = until_stopped(context, &mut flush).await else {
                 // Shutdown cancels the acknowledgements but cannot hide a ready failure.
-                let _ = poll_once(flush);
+                let _ = flush.now_or_never();
                 return;
             };
             if !durable {

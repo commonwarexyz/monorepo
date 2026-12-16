@@ -56,8 +56,8 @@
 //! # Peer requests
 //!
 //! For a finalized height the reader queries both stores. For a block or notarized round,
-//! the actor can pin the records before forwarding the request. Pruning cannot change the
-//! selected records while the request waits in the queue.
+//! the actor can prepare the read before forwarding the request. The selected records stay
+//! readable even if the actor prunes them while the request waits in the queue.
 //!
 //! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
 //! limit, even during a floor update. A miss lets the peer retry. The reader logs and counts a
@@ -134,10 +134,10 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
     /// The actor applied or discarded one or more floor requests.
     FloorsFinished {
         /// Number of [Message::FloorStarted] messages covered.
-        requests: u64,
+        request_count: u64,
     },
     /// The actor selected the records for a block or notarized round.
-    ServePinned {
+    ServePrepared {
         /// The span carried with this request.
         span: Span,
         /// Reads the selected records and encodes a matching reply.
@@ -228,7 +228,10 @@ where
     }
 
     /// Start the reader task.
-    pub(super) fn start(mut self) -> Handle<()> {
+    pub(super) fn start(mut self) -> Handle<()>
+    where
+        Self: 'static,
+    {
         spawn_cell!(self.context, self.run())
     }
 
@@ -290,9 +293,9 @@ where
                     .checked_add(1)
                     .expect("floor requests must fit a u64");
             }
-            Message::FloorsFinished { requests } => {
+            Message::FloorsFinished { request_count } => {
                 *pending_floors = pending_floors
-                    .checked_sub(requests)
+                    .checked_sub(request_count)
                     .expect("each completed floor request must have started");
             }
             Message::Serve {
@@ -308,7 +311,7 @@ where
                 reads.push(self.serve::<V>(height, response).instrument(span));
             }
 
-            Message::ServePinned {
+            Message::ServePrepared {
                 span,
                 read,
                 response,
@@ -319,7 +322,7 @@ where
                         Ok(reply) => reply,
                         Err(err) => {
                             self.failed.inc();
-                            warn!(?err, "failed to read pinned records");
+                            warn!(?err, "prepared peer read failed");
                             None
                         }
                     }
@@ -1180,7 +1183,7 @@ mod tests {
 
     /// The proof and both block reads can wait on storage while Marshal persists another block.
     #[test]
-    fn pinned_peer_reads_leave_the_writer_free() {
+    fn prepared_peer_reads_leave_the_writer_free() {
         runner().start(|mut context| async move {
             // Start with a verified block and its notarization in the cache.
             let Fixture { schemes, .. } =

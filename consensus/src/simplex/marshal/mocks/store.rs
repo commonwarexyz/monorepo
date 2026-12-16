@@ -53,8 +53,8 @@ impl<T: Blocks> Recording<T> {
 
 impl<T: Blocks> Blocks for Recording<T> {
     type Block = T::Block;
-    type Error = T::Error;
     type Reader = T::Reader;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         self.inner.reader()
@@ -139,8 +139,8 @@ impl<T: Certificates> Certificates for WithheldSync<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
-    type Error = T::Error;
     type Reader = T::Reader;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         self.inner.reader()
@@ -211,8 +211,8 @@ pub(crate) struct PacedStore<T> {
 
 impl<T: Blocks> Blocks for PacedStore<T> {
     type Block = T::Block;
-    type Error = T::Error;
     type Reader = T::Reader;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         self.inner.reader()
@@ -275,8 +275,8 @@ impl<T: Certificates> Certificates for PacedStore<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
-    type Error = T::Error;
     type Reader = T::Reader;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         self.inner.reader()
@@ -488,8 +488,8 @@ impl<R: BlockReader> BlockReader for HeldReader<R> {
 
 impl<T: Blocks> Blocks for Held<T> {
     type Block = T::Block;
-    type Error = T::Error;
     type Reader = HeldReader<T::Reader>;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         HeldReader::new(self.inner.reader(), self.controls.clone())
@@ -548,8 +548,8 @@ impl<T: Certificates> Certificates for Held<T> {
     type BlockDigest = T::BlockDigest;
     type Commitment = T::Commitment;
     type Verifier = T::Verifier;
-    type Error = T::Error;
     type Reader = HeldReader<T::Reader>;
+    type Error = T::Error;
 
     fn reader(&self) -> Self::Reader {
         HeldReader::new(self.inner.reader(), self.controls.clone())

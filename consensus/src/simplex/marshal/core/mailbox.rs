@@ -223,9 +223,9 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The candidate floor finalization, verified by the actor before use.
         finalization: Finalization<S, V::Commitment>,
-        /// Count this floor and every floor coalesced into it. The actor reports the
-        /// total to the reader task after applying or discarding the floor.
-        requests: u64,
+        /// Number of floor requests this message represents, including the original.
+        /// Until all are accounted for, local height lookups go through the actor.
+        request_count: u64,
     },
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
@@ -501,23 +501,23 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
         &mut self,
         span: Span,
         finalization: Finalization<S, V::Commitment>,
-        mut requests: u64,
+        mut request_count: u64,
     ) {
         if let Some((_, floor, retained)) = &mut self.floor
             && floor.round() >= finalization.round()
         {
             *retained = retained
-                .checked_add(requests)
+                .checked_add(request_count)
                 .expect("floor requests must fit a u64");
             return;
         }
 
         if let Some((_, _, replaced)) = self.floor.take() {
-            requests = requests
+            request_count = request_count
                 .checked_add(replaced)
                 .expect("floor requests must fit a u64");
         }
-        self.floor = Some((span, finalization, requests));
+        self.floor = Some((span, finalization, request_count));
     }
 
     fn prune(&mut self, span: Span, height: Height) {
@@ -584,8 +584,8 @@ impl<S: Verifier, V: Variant, N: Array> Pending<S, V, N> {
             Message::SetFloor {
                 span,
                 finalization,
-                requests,
-            } => self.set_floor(span, finalization, requests),
+                request_count,
+            } => self.set_floor(span, finalization, request_count),
             Message::Prune { span, height } => self.prune(span, height),
             Message::HintFinalized {
                 span,
@@ -612,12 +612,12 @@ impl<S: Verifier, V: Variant, N: Array> Overflow<Message<S, V, N>> for Pending<S
     {
         // Drain floor and prune first so the actor advances its floor before
         // it sees the height-bounded reads that follow
-        if let Some((span, finalization, requests)) = self.floor.take()
+        if let Some((span, finalization, request_count)) = self.floor.take()
             && !self.drain_one(
                 Message::SetFloor {
                     span,
                     finalization,
-                    requests,
+                    request_count,
                 },
                 &mut push,
             )
@@ -683,9 +683,9 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
             Self::SetFloor {
                 span,
                 finalization,
-                requests,
+                request_count,
             } => {
-                overflow.set_floor(span, finalization, requests);
+                overflow.set_floor(span, finalization, request_count);
             }
             Self::Prune { span, height } => overflow.prune(span, height),
             message => {
@@ -1214,7 +1214,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         let _ = self.sender.enqueue(Message::SetFloor {
             span: info_span!("marshal.mailbox.set_floor", round = %finalization.round()),
             finalization,
-            requests: 1,
+            request_count: 1,
         });
     }
 
@@ -1483,7 +1483,7 @@ mod tests {
         TestMessage::SetFloor {
             span: Span::none(),
             finalization: finalization(height),
-            requests: 1,
+            request_count: 1,
         }
     }
 
@@ -1853,7 +1853,7 @@ mod tests {
         });
         assert!(matches!(
             accepted.as_slice(),
-            [TestMessage::SetFloor { finalization, requests: 3, .. }]
+            [TestMessage::SetFloor { finalization, request_count: 3, .. }]
                 if finalization.round() == round(8)
         ));
 

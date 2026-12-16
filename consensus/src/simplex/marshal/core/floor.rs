@@ -177,7 +177,7 @@ pub(super) fn retained_from<E: Epocher>(
 struct Pending<S: Verifier, C: Digest> {
     finalization: Finalization<S, C>,
     /// The number of outstanding floor requests, including those this floor replaced.
-    requests: u64,
+    request_count: u64,
     _aborter: Option<Aborter>,
 }
 
@@ -300,7 +300,7 @@ impl<S: Verifier, C: Digest> State<S, C> {
     pub(super) fn take_covered(&mut self, cutoff: Cutoff) -> Option<u64> {
         self.pending
             .take_if(|pending| cutoff.covers(pending.finalization.round()))
-            .map(|pending| pending.requests)
+            .map(|pending| pending.request_count)
     }
 
     /// Record a verified floor pending installation. Replacing a floor cancels its buffer waiter
@@ -308,17 +308,17 @@ impl<S: Verifier, C: Digest> State<S, C> {
     pub(super) fn set_pending(
         &mut self,
         finalization: Finalization<S, C>,
-        mut requests: u64,
+        mut request_count: u64,
         aborter: Option<Aborter>,
     ) {
         if let Some(replaced) = self.pending.take() {
-            requests = requests
-                .checked_add(replaced.requests)
+            request_count = request_count
+                .checked_add(replaced.request_count)
                 .expect("floor requests must fit a u64");
         }
         self.pending = Some(Pending {
             finalization,
-            requests,
+            request_count,
             _aborter: aborter,
         });
     }
@@ -328,7 +328,7 @@ impl<S: Verifier, C: Digest> State<S, C> {
     pub(super) fn take_matching(&mut self, commitment: C) -> Option<(Finalization<S, C>, u64)> {
         self.pending
             .take_if(|pending| pending.finalization.proposal.payload == commitment)
-            .map(|pending| (pending.finalization, pending.requests))
+            .map(|pending| (pending.finalization, pending.request_count))
     }
 
     /// Returns true when the resolver request is above all processed floors.

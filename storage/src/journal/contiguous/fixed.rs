@@ -2327,7 +2327,6 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<E: Context, A: CodecFixedShared + 'static> super::Snapshottable for Journal<E, A> {
     type Reader = Reader<'static, E, A>;
 

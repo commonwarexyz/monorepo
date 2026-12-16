@@ -1461,7 +1461,6 @@ where
     merkle.pinned_nodes_at(items, hasher, location).await
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, H, S> Journal<F, E, C, H, S>
 where
     F: Family,
@@ -1500,7 +1499,6 @@ where
 ///
 /// A snapshot can keep pruned blobs and trimmed Merkle chunks alive. The journal's
 /// `resident_bytes` metric stops counting those chunks when it trims them.
-#[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1518,7 +1516,6 @@ where
     hasher: StandardHasher<H>,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1574,7 +1571,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> Contiguous for Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1642,7 +1638,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> merkle::storage::Storage<F> for Snapshot<F, R, H, S>
 where
     F: Family,

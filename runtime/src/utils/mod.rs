@@ -5,9 +5,9 @@ use futures::{FutureExt as _, task::ArcWake};
 use std::{
     any::Any,
     future::Future,
-    pin::Pin,
+    pin::{Pin, pin},
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, Waker},
 };
 
 commonware_macros::stability_mod!(BETA, pub mod buffer);
@@ -45,15 +45,29 @@ impl Default for Execution {
     }
 }
 
-/// Poll once and return the output if ready. On native targets an exhausted cooperative scheduling
-/// budget cannot by itself defer the result.
+/// Check for a result once without waiting. See [`poll_once_with`] for scheduling details.
 ///
-/// Use only for bounded completion checks. A pending future is dropped, so
-/// pass a mutable reference or a shared observer to keep waiting elsewhere.
+/// This consumes the future and uses a no-op waker. If you pass a mutable
+/// reference, poll again with the task's waker before relying on a wakeup.
 pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
-    #[cfg(not(target_arch = "wasm32"))]
-    let future = tokio::task::unconstrained(future);
-    future.now_or_never()
+    match poll_once_with(pin!(future), &mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// Poll once with the caller's waker, ignoring Tokio's cooperative task budget.
+///
+/// A channel-backed [`Handle`] can yield with a result waiting if the task has
+/// spent its budget. Outside Tokio this is an ordinary poll.
+///
+/// Use only for bounded completion checks. A composite future can still return
+/// [`Poll::Pending`] without polling every child, even if one has failed.
+pub fn poll_once_with<F: Future + ?Sized>(
+    future: Pin<&mut F>,
+    cx: &mut Context<'_>,
+) -> Poll<F::Output> {
+    tokio::task::unconstrained(future).poll_unpin(cx)
 }
 
 /// Yield control back to the runtime.
@@ -135,11 +149,27 @@ impl ArcWake for Blocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mocks::with_last_budget_unit;
+    use commonware_utils::channel::oneshot;
     use futures::task::waker;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind, panic_any},
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn poll_once_without_a_runtime_or_remaining_budget() {
+        // A pending check outside a runtime leaves the receiver usable.
+        let (send, mut receive) = oneshot::channel();
+        assert!(poll_once(&mut receive).is_none());
+        send.send(42).unwrap();
+
+        // Even after spending the last permit, the same receiver can report its value.
+        with_last_budget_unit(async {
+            tokio::task::coop::consume_budget().await;
+            assert_eq!(poll_once(receive), Some(Ok(42)));
+        });
+    }
 
     #[test]
     fn test_wake_all_preserves_first_panic_through_cleanup() {

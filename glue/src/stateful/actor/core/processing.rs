@@ -21,11 +21,14 @@ use commonware_consensus::{
 };
 use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, ContextCell, Handle, Spawner, poll_once};
+use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
 use commonware_utils::{
     Acknowledgement as _, Array, acknowledgement::Exact, channel::fallible::OneshotExt,
 };
-use futures::future::{Either, pending, ready};
+use futures::{
+    FutureExt as _,
+    future::{Either, pending, ready},
+};
 use std::collections::VecDeque;
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -259,7 +262,7 @@ where
             on_start => {
                 // A busy mailbox can bypass the waiting path. Check both failures
                 // before releasing receipts or admitting the next block.
-                let completion = poll_once(durability.completion());
+                let completion = durability.completion().now_or_never();
                 verifications.check_builds();
                 if let Some(completion) = completion
                     && !durability.complete(completion)
@@ -408,7 +411,7 @@ where
 
         // Shutdown and mailbox closure can race the last flush or proposal.
         // Observe ready failures without waiting or releasing any receipts.
-        let _ = poll_once(durability.completion());
+        let _ = durability.completion().now_or_never();
         verifications.check_builds();
     }
 }
@@ -454,7 +457,8 @@ mod tests {
     use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
         Clock, ContextCell, Error as RuntimeError, Handle, Metrics as RuntimeMetrics, Name,
-        Runner as _, Spawner, Storage, Supervisor as _, deterministic, reschedule, spawn_cell,
+        Runner as _, Spawner, Storage, Supervisor as _, deterministic,
+        mocks::with_last_budget_unit, reschedule, spawn_cell,
     };
     use commonware_utils::{
         NZU64, NZUsize,
@@ -5640,6 +5644,43 @@ mod tests {
             // No further mutation or acknowledgement may pass the failure.
             assert!(matches!(actor.await, Err(RuntimeError::Exited)));
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
+            assert!(receipt.await.is_err());
+        });
+    }
+
+    /// A flush can spend the last task budget unit between two ready writes.
+    #[test]
+    fn flush_failure_precedes_ingress_at_the_budget_limit() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Park processing on a flush with two outstanding writes.
+            let (index, synced) = oneshot::channel();
+            let (value, result) = oneshot::channel();
+            let flush = Handle::from_future(async move {
+                synced.await.unwrap();
+                result.await.unwrap()
+            });
+            let (app, hooks) = TestApp::observe_finalization();
+            let databases = Single::from(TestDb::with_sync(flush));
+            let (mut mailbox, _guards, processing) =
+                application_processing(&context, "flush-budget", app, databases).await;
+            let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
+            let one = TestBlock::new(1, 1);
+            let (ack, receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
+            assert!(poll!(&mut actor).is_pending());
+            assert_eq!(hooks.load(Ordering::SeqCst), 2);
+
+            // Wake the actor with a successful write, a failed write and the next block.
+            index.send(()).unwrap();
+            value.send(Err(RuntimeError::WriteFailed)).unwrap();
+            let (next, _next_receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
+            let error = with_last_budget_unit(actor).unwrap_err();
+
+            // The failure must surface before either hook for block two.
+            let message = error.downcast_ref::<String>().unwrap();
+            assert!(message.contains("database sync failed"), "{message}");
+            assert_eq!(hooks.load(Ordering::SeqCst), 2);
             assert!(receipt.await.is_err());
         });
     }

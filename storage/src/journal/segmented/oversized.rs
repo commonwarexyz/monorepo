@@ -740,7 +740,6 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     ///
     /// Syncs the values but not the index, and publishes no tracked recovery marker. See
     /// [Reader] for the reader's bounds and lifetime.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn value_snapshot(
         mut self,
         section: u64,
@@ -758,7 +757,6 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a section without values.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn start_snapshot(
         self,
         section: u64,

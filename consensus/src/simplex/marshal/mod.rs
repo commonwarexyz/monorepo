@@ -224,12 +224,16 @@
 //! height. An overflowed lookup below a queued prune can miss immediately.
 //!
 //! After a floor request returns, the actor handles local height lookups until it applies
-//! or discards the floor, including while it waits for the anchor block.
+//! or discards the floor, including while it waits for the anchor block. [`Start::Floor`]
+//! routes even the first lookup through the actor. Other startup modes let readers serve
+//! stored heights during recovery.
+//!
+//! Before reopening the archives, finish or cancel all outstanding reads.
 //!
 //! ## Serving Blocks and Notarizations
 //!
-//! Marshal can pin a prunable archive record for the reader at the time it handles a request.
-//! The actor keeps the mutable index. The reader holds the selected records across I/O.
+//! Marshal uses its live index to prepare a read without copying the index. The reader
+//! keeps the selected records alive across I/O.
 //!
 //! ```text
 //! peer asks for       actor selects                    reader checks
@@ -239,7 +243,8 @@
 //!
 //! The actor pairs a proof and block only when both index entries are in memory and name
 //! the same digest. Otherwise it reads the proof first and looks up the commitment it names.
-//! Ambiguous keys, unflushed records and stores without pinned reads use the actor's live lookup.
+//! If the key is ambiguous, the record is unflushed or the store cannot prepare the read,
+//! the actor handles the lookup itself.
 //!
 //! ## Durability
 //!
@@ -247,6 +252,9 @@
 //! [`store::Certificates`]. After it writes a block and its finalization, it syncs both stores
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
+//!
+//! If a storage worker stops during a sync, Marshal withholds deliveries that depend on
+//! that sync. A write failure is fatal even if another worker stops.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight

@@ -141,7 +141,6 @@ pub struct Reader<B: Blob, V: Codec> {
     codec_config: V::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
@@ -182,7 +181,6 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     }
 
     /// Returns the captured size of the section in bytes.
-    #[commonware_macros::stability(ALPHA)]
     pub const fn size(&self) -> u64 {
         self.snapshot.size()
     }
@@ -572,7 +570,6 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a missing section.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(self, section: u64) -> Result<(Self, Reader<E::Blob, V>), Error> {
         let (glob, handle) = self.start_sync(section).await?;
         let reader = glob.capture(section)?;

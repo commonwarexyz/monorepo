@@ -37,15 +37,15 @@ use std::{error::Error, future::Future};
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
 /// - Reads started after the store drops must miss or return an error.
-pub trait CertificateReader: Send + Sync + 'static {
+pub trait CertificateReader: Send + Sync {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
 
     /// The verifier of the certificates consensus produces.
     type Verifier: Verifier;
 
-    /// The type of error returned when a read fails.
-    type Error: Error + Send + Sync + 'static;
+    /// Error returned when a read fails.
+    type Error: Error + Send;
 
     /// Retrieve the [Finalization] at `height`.
     ///
@@ -68,12 +68,12 @@ pub trait CertificateReader: Send + Sync + 'static {
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
 /// - Reads started after the store drops must miss or return an error.
-pub trait BlockReader: Send + Sync + 'static {
+pub trait BlockReader: Send + Sync {
     /// The type of [Block] that is read, as decoded from storage.
     type Block: Send;
 
-    /// The type of error returned when a read fails.
-    type Error: Error + Send + Sync + 'static;
+    /// Error returned when a read fails.
+    type Error: Error + Send;
 
     /// Retrieve the finalized block at `height`.
     ///
@@ -100,11 +100,11 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The verifier of the certificates consensus produces.
     type Verifier: Verifier;
 
-    /// The type of error returned when storing, retrieving, or pruning finalizations.
-    type Error: Error + Send + Sync + 'static;
-
-    /// The type of reader this store hands out.
+    /// Reads finalizations by height while the store accepts writes.
     type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
+
+    /// Error returned when storing, retrieving, or pruning finalizations.
+    type Error: Error + Send + Sync + 'static;
 
     /// Returns a reader of this store's finalizations by height.
     ///
@@ -212,27 +212,27 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// by the digest the caller established.
     type Block: Block + Codec;
 
-    /// The type of error returned when storing, retrieving, or pruning blocks.
-    type Error: Error + Send + Sync + 'static;
-
-    /// The type of reader this store hands out.
+    /// Reads blocks by height while the store accepts writes.
     type Reader: BlockReader<Block = Self::Block>;
 
-    /// Select a read by digest without I/O. The read must give the same answer as
-    /// [get](Self::get) at selection, even if the store is later pruned or dropped.
+    /// Error returned when storing, retrieving, or pruning blocks.
+    type Error: Error + Send + Sync + 'static;
+
+    /// Returns a reader of this store's blocks by height.
+    ///
+    /// Each read uses the view available when the read starts, even on a long-lived reader.
+    fn reader(&self) -> Self::Reader;
+
+    /// Prepare an owned read without starting I/O. Its result must match [get](Self::get)
+    /// at preparation time, even if the store is later pruned or dropped.
     /// Return [Lookup::Fallback] to leave the lookup on the actor.
-    fn pin_digest(
+    fn prepare_read_by_digest(
         &self,
         _digest: <Self::Block as Digestible>::Digest,
     ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
     {
         Lookup::Fallback::<std::future::Ready<_>>
     }
-
-    /// Returns a reader of this store's blocks by height.
-    ///
-    /// Each read uses the view available when the read starts, even on a long-lived reader.
-    fn reader(&self) -> Self::Reader;
 
     /// Buffer a finalized block for storage, keyed by height and `digest`, which must be the
     /// digest of `block`.
@@ -412,8 +412,8 @@ where
     type BlockDigest = B;
     type Commitment = C;
     type Verifier = S;
-    type Error = archive::Error;
     type Reader = immutable::Reader<E, Finalization<S, C>>;
+    type Error = archive::Error;
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)
@@ -468,8 +468,8 @@ where
     B: Block + Codec,
 {
     type Block = B;
-    type Error = archive::Error;
     type Reader = immutable::Reader<E, B>;
+    type Error = archive::Error;
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)
@@ -527,8 +527,8 @@ where
     type BlockDigest = B;
     type Commitment = C;
     type Verifier = S;
-    type Error = archive::Error;
     type Reader = prunable::Reader<E, B, Finalization<S, C>>;
+    type Error = archive::Error;
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)
@@ -583,18 +583,18 @@ where
     B: Block + Codec,
 {
     type Block = B;
-    type Error = archive::Error;
     type Reader = prunable::Reader<E, B::Digest, B>;
-
-    fn pin_digest(
-        &self,
-        digest: B::Digest,
-    ) -> Lookup<impl Future<Output = Result<Option<B>, Self::Error>> + Send + 'static> {
-        self.pin_key(digest)
-    }
+    type Error = archive::Error;
 
     fn reader(&self) -> Self::Reader {
         Self::reader(self)
+    }
+
+    fn prepare_read_by_digest(
+        &self,
+        digest: B::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<B>, Self::Error>> + Send + 'static> {
+        self.prepare_read_by_key(digest)
     }
 
     async fn put(self, digest: B::Digest, block: &Self::Block) -> Result<Self, Self::Error> {

@@ -984,7 +984,6 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     ///
     /// The snapshot's `mem` keeps only the current peaks and boundary pins. `self` keeps earlier
     /// peaks for applied batches until [Self::flush].
-    #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             mem: Arc::new(self.mem.compacted(&self.pins)),

@@ -121,7 +121,7 @@ impl Barrier {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use commonware_runtime::{Handle, mocks::with_last_budget_unit};

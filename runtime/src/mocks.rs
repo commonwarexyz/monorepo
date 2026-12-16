@@ -31,17 +31,15 @@ cfg_if::cfg_if! {
         use crate::utils::reschedule;
         use futures::poll;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{runtime::Builder, task::coop};
     }
 }
-
-#[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
-use tokio::{runtime::Builder, task::coop};
 
 /// Run a check with one unit of Tokio's cooperative budget left.
 /// A ready channel can spend this unit and leave the next ready channel yielding.
 ///
 /// Call from outside Tokio, such as a synchronous test or the deterministic runtime.
-#[cfg(all(any(test, feature = "test-utils"), not(target_arch = "wasm32")))]
+#[cfg(any(test, feature = "test-utils"))]
 pub fn with_last_budget_unit<F: Future>(check: F) -> F::Output {
     Builder::new_current_thread()
         .build()

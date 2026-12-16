@@ -403,7 +403,6 @@ pub trait Mutable: Contiguous + Sized {
 }
 
 /// A [Contiguous] journal that can capture an owned snapshot reader of itself.
-#[commonware_macros::stability(ALPHA)]
 pub trait Snapshottable: Contiguous + Sized {
     /// The owned reader type produced by [Self::snapshot], with bounds frozen at capture.
     type Reader: Contiguous<Item = Self::Item> + 'static;

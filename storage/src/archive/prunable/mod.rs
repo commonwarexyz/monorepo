@@ -127,8 +127,8 @@
 //! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
 //! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
 //!
-//! [Archive::pin_key] and [Archive::pin_index] select a single read on the owner without I/O.
-//! The read keeps the selected record even if a prune removes it before the first poll.
+//! [Archive::prepare_read_by_key] and [Archive::prepare_read_by_index] select a record without
+//! starting I/O. The returned future can read it even if the owner prunes it before the first poll.
 //!
 //! # Compression
 //!
@@ -248,15 +248,13 @@ mod tests {
     use commonware_codec::{CodecShared, Error as CodecError, FixedSize};
     use commonware_cryptography::Crc32;
     use commonware_macros::{test_group, test_traced};
-    #[cfg(not(target_arch = "wasm32"))]
-    use commonware_runtime::mocks::with_last_budget_unit;
     use commonware_runtime::{
         Blob as _, Error as RError, Handle, Metrics as _, ReadOptions, Runner, Spawner as _,
         Storage as _, Supervisor as _, WriteOptions, deterministic,
         mocks::{
             DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
             PendingSyncs, drive_pending_syncs, fail_pending_syncs, next_pending_sync,
-            release_next_pending_syncs, release_pending_syncs,
+            release_next_pending_syncs, release_pending_syncs, with_last_budget_unit,
         },
         reschedule,
         telemetry::metrics::has_metric_value,
@@ -1760,7 +1758,6 @@ mod tests {
     }
 
     /// A stopped batch prevents a new section from being flushed or published.
-    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn stopped_batch_prevents_submission_after_cooperative_yield() {
         deterministic::Runner::default().start(|context| async move {
@@ -1786,7 +1783,6 @@ mod tests {
 
     /// A completed marker failure remains visible at submission and on a detached receipt,
     /// even if another completion has spent the task's cooperative budget.
-    #[cfg(not(target_arch = "wasm32"))]
     #[rstest::rstest]
     // A failed marker takes precedence over a stopped batch at entry.
     #[case::submission(false)]
@@ -3738,29 +3734,35 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_pinned_reads_follow_the_selected_record() {
+    fn test_prepared_reads_follow_the_selected_record() {
         const FIRST: U64 = U64::new(1);
         const SECOND: U64 = U64::new(2);
 
         deterministic::Runner::default().start(|context| async move {
             // A translated key selects a candidate. Only its persisted key can prove a hit.
-            let cfg = test_config("pin", NZU64!(4), TwoCap);
+            let cfg = test_config("prepared-read", NZU64!(4), TwoCap);
             let mut archive = Archive::init(context, cfg).await.unwrap();
-            assert!(matches!(archive.pin_key(FIRST), Lookup::Missing));
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Missing
+            ));
             archive = archive.put(1, FIRST, &10).await.unwrap();
-            assert!(matches!(archive.pin_key(FIRST), Lookup::Fallback));
-            assert!(archive.pin_index(1).is_none());
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Fallback
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
             archive = archive.sync().await.unwrap();
-            let Lookup::Read(miss) = archive.pin_key(SECOND) else {
-                panic!("one candidate should pin");
+            let Lookup::Read(miss) = archive.prepare_read_by_key(SECOND) else {
+                panic!("one flushed candidate must yield a read");
             };
             assert_eq!(miss.await.unwrap(), None);
 
             // Select both reads before any further writes, without polling either.
-            let Lookup::Read(by_key) = archive.pin_key(FIRST) else {
-                panic!("one candidate should pin");
+            let Lookup::Read(by_key) = archive.prepare_read_by_key(FIRST) else {
+                panic!("one flushed candidate must yield a read");
             };
-            let (key, by_index) = archive.pin_index(1).unwrap();
+            let (key, by_index) = archive.prepare_read_by_index(1).unwrap();
             assert_eq!(key, FIRST);
 
             // A second candidate makes both selections ambiguous.
@@ -3771,8 +3773,11 @@ mod tests {
                 .sync()
                 .await
                 .unwrap();
-            assert!(matches!(archive.pin_key(FIRST), Lookup::Fallback));
-            assert!(archive.pin_index(1).is_none());
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Fallback
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
             assert_eq!(
                 archive.get(Identifier::Key(&SECOND)).await.unwrap(),
                 Some(11)
@@ -3780,12 +3785,15 @@ mod tests {
 
             // Hide both records, then reuse the section slot and key for another value.
             archive = archive.prune(2).await.unwrap();
-            assert!(matches!(archive.pin_key(FIRST), Lookup::Missing));
-            assert!(archive.pin_index(1).is_none());
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Missing
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
             archive = archive.prune(4).await.unwrap();
             archive = archive.put_sync(4, FIRST, &40).await.unwrap();
-            let Lookup::Read(new) = archive.pin_key(FIRST) else {
-                panic!("the new section should pin");
+            let Lookup::Read(new) = archive.prepare_read_by_key(FIRST) else {
+                panic!("the new section must yield a read");
             };
             drop(archive);
             assert_eq!(new.await.unwrap(), Some(40));
