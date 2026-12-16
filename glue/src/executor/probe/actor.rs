@@ -113,8 +113,9 @@ where
     /// The floor bound to send on every retry of this sample.
     at_most: Option<OutputIndex>,
     sample: Sample<S::PublicKey, Checkpoint<S, B, F>>,
-    /// One outstanding floor request or unverified floor per validator. A slow validator
-    /// may be the only one that still has a usable floor when the sample completes.
+    /// Each request kind keeps one pending or received floor per validator.
+    /// A shared sample can finish while the joiner waits for a different floor.
+    sample_floors: BTreeMap<S::PublicKey, Option<F>>,
     repair: BTreeMap<S::PublicKey, Option<F>>,
     /// Give a refused request the next send to that validator.
     deferred: BTreeMap<S::PublicKey, Request>,
@@ -189,6 +190,7 @@ where
                 subscribers: Vec::new(),
                 at_most: None,
                 sample: Sample::new(),
+                sample_floors: BTreeMap::new(),
                 repair: BTreeMap::new(),
                 deferred: BTreeMap::new(),
                 floor_waiter: None,
@@ -296,7 +298,7 @@ where
                         continue;
                     }
                     // Keep late replies from slower validators between attempts.
-                    let floors = self.take_floors();
+                    let floors = Self::take_floors(&mut self.repair);
                     if floors.is_empty() {
                         self.floor_waiter = Some(response);
                     } else {
@@ -346,8 +348,10 @@ where
                 }
                 _ => request,
             };
-            if turn != Request::Sample || self.at_most.is_some() {
+            if turn != Request::Sample {
                 self.repair.entry(peer.clone()).or_default();
+            } else if self.at_most.is_some() {
+                self.sample_floors.entry(peer.clone()).or_default();
             }
             if turn == request {
                 peers.push(peer.clone());
@@ -393,10 +397,15 @@ where
         let bounded = floor_only || message.chunk().first() == Some(&wire::RESPONSE_AT);
         let tag = wire::Tag::read(&mut Copying(message.chunk()));
         let sampling = !self.subscribers.is_empty() && self.sample.awaits(&peer);
-        let requested_floor = bounded && matches!(self.repair.get(&peer), Some(None));
+        let slots = if floor_only {
+            &mut self.repair
+        } else {
+            &mut self.sample_floors
+        };
+        let requested_floor = bounded && matches!(slots.get(&peer), Some(None));
         if bounded || tag.is_ok_and(|tag| tag == wire::Tag::Response) {
             if requested_floor {
-                self.repair.remove(&peer);
+                slots.remove(&peer);
             }
             if !requested_floor && (floor_only || !sampling) {
                 self.replies_ignored.inc();
@@ -411,7 +420,7 @@ where
         let message = match wire::Message::<S, B, F>::decode_cfg(message, &self.codec) {
             Ok(message) => message,
             Err(err) => {
-                self.repair.remove(&peer);
+                slots.remove(&peer);
                 self.peers_blocked.inc();
                 commonware_p2p::block!(self.blocker, peer, ?err, "invalid probe message");
                 return;
@@ -437,7 +446,7 @@ where
                 }
                 // Marshal authenticates the floor independently of the checkpoint.
                 if requested_floor && response.floor.is_some() {
-                    self.repair.insert(peer.clone(), response.floor.clone());
+                    slots.insert(peer.clone(), response.floor.clone());
                 }
                 if !sampling {
                     return;
@@ -462,7 +471,7 @@ where
                             .push(async move { (peer, verification.join().await.ok().flatten()) });
                     }
                     Err(reason) => {
-                        self.repair.remove(&peer);
+                        slots.remove(&peer);
                         self.peers_blocked.inc();
                         commonware_p2p::block!(self.blocker, peer, reason, "invalid checkpoint");
                     }
@@ -557,9 +566,8 @@ where
         Some(response)
     }
 
-    fn take_floors(&mut self) -> Vec<F> {
-        let mut floors: Vec<_> = self
-            .repair
+    fn take_floors(slots: &mut BTreeMap<S::PublicKey, Option<F>>) -> Vec<F> {
+        let mut floors: Vec<_> = slots
             .extract_if(.., |_, floor| floor.is_some())
             .filter_map(|(_, floor)| floor)
             .collect();
@@ -607,7 +615,7 @@ where
             return;
         };
         let floors = if self.at_most.is_some() {
-            self.take_floors()
+            Self::take_floors(&mut self.sample_floors)
         } else {
             let mut floors: Vec<_> = self
                 .sample
