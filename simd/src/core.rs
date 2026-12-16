@@ -55,6 +55,9 @@
 /// ```
 pub trait Simd: Copy + Send + Sync + 'static {
     /// Returns the full carry-less product `P(a) * P(b)` in 128 bits.
+    ///
+    /// Runs without secret-dependent branches or table lookups on both hardware and emulated
+    /// backends.
     fn clmul_u64(self, a: u64, b: u64) -> u128;
 
     /// Returns the full carry-less product `P(a) * P(b)` in 64 bits.
