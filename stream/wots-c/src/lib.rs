@@ -1,6 +1,6 @@
 //! Authenticate an ordered stream with WOTS+C signatures.
 //!
-//! [WotsCStream] uses identity signatures to authenticate both peers in the handshake. Each
+//! [WotsC] uses identity signatures to authenticate both peers in the handshake. Each
 //! direction uses a fresh chain of [WOTS+C signatures] to authenticate records in order and reject
 //! replays. The peers exchange no shared secret. Payloads travel in cleartext.
 //!
@@ -105,5 +105,5 @@ commonware_macros::stability_scope!(ALPHA {
     mod protocol;
 
     pub use broadcast::{BroadcastError, BroadcastReceiver, BroadcastSender};
-    pub use protocol::{Config, Error, Receiver, Sender, WotsCStream};
+    pub use protocol::{Config, Error, Receiver, Sender, WotsC};
 });

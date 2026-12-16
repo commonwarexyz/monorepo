@@ -1,6 +1,6 @@
 //! WOTS+C stream wire conformance test.
 
-use crate::{Config, WotsCStream};
+use crate::{Config, WotsC};
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{Signer as _, ed25519::PrivateKey};
 use commonware_math::algebra::Random as _;
@@ -57,8 +57,8 @@ fn exchange(seed: u64) -> Vec<u8> {
 
         let dialer_pk = dialer.public_key();
         let listener_pk = listener.public_key();
-        let d_up: WotsCStream<_> = WotsCStream::new(dialer, Config::default());
-        let l_up: WotsCStream<_> = WotsCStream::new(listener, Config::default());
+        let d_up: WotsC<_> = WotsC::new(dialer, Config::default());
+        let l_up: WotsC<_> = WotsC::new(listener, Config::default());
 
         // Admit the expected dialer and echo one single record and one packed record.
         let expected_dialer = dialer_pk.clone();
@@ -121,14 +121,14 @@ fn exchange(seed: u64) -> Vec<u8> {
     })
 }
 
-struct WotsCStreamWire;
+struct WotsCWire;
 
-impl Conformance for WotsCStreamWire {
+impl Conformance for WotsCWire {
     async fn commit(seed: u64) -> Vec<u8> {
         exchange(seed)
     }
 }
 
 conformance_tests! {
-    WotsCStreamWire => 8,
+    WotsCWire => 8,
 }

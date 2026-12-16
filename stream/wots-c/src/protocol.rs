@@ -100,7 +100,7 @@ const fn suite_id<V: Variant>() -> [u8; 9] {
     ]
 }
 
-/// Configuration for a [`WotsCStream`] upgrader.
+/// Configuration for a [`WotsC`] upgrader.
 #[derive(Clone, Debug)]
 pub struct Config {
     /// Largest absolute difference between an offer's timestamp and the local receive time.
@@ -321,13 +321,13 @@ fn derive_direction_namespaces(transcript: &Transcript) -> (Vec<u8>, Vec<u8>) {
 /// An [`Upgrader`] that authenticates peers with identity signatures and protects ordered records
 /// with WOTS+C. Messages travel in cleartext.
 #[derive(Clone)]
-pub struct WotsCStream<S, V = WotsCBlake3W256Balanced> {
+pub struct WotsC<S, V = WotsCBlake3W256Balanced> {
     signer: S,
     config: Config,
     _variant: PhantomData<fn() -> V>,
 }
 
-impl<S, V> WotsCStream<S, V> {
+impl<S, V> WotsC<S, V> {
     /// Creates an upgrader with the given identity and configuration. Read [Sharing an identity
     /// key](crate#sharing-an-identity-key) before signing application messages with this
     /// identity.
@@ -340,7 +340,7 @@ impl<S, V> WotsCStream<S, V> {
     }
 }
 
-impl<S, V> Upgrader for WotsCStream<S, V>
+impl<S, V> Upgrader for WotsC<S, V>
 where
     S: IdentitySigner,
     V: Variant,
@@ -379,7 +379,7 @@ where
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
-            "max_message_size must not exceed WotsCStream::MAX_SIZE"
+            "max_message_size must not exceed WotsC::MAX_SIZE"
         );
 
         // Bind both identities and the dialer's fresh chain before signing Syn.
@@ -476,7 +476,7 @@ where
     {
         assert!(
             max_message_size <= Self::MAX_SIZE,
-            "max_message_size must not exceed WotsCStream::MAX_SIZE"
+            "max_message_size must not exceed WotsC::MAX_SIZE"
         );
 
         // Read the fixed-size offer before consulting the bouncer.
@@ -911,8 +911,8 @@ mod tests {
         deterministic::Runner::seeded(61).start(|ctx| async move {
             // Both peers use the empty connection namespace.
             let expected = dialer.public_key();
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(dialer, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(listener, Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(dialer, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(listener, Config::default());
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
@@ -972,8 +972,8 @@ mod tests {
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
-            let dialer: WotsCStream<_> = WotsCStream::new(dialer_key, Config::default());
-            let listener: WotsCStream<_> = WotsCStream::new(listener_key, Config::default());
+            let dialer: WotsC<_> = WotsC::new(dialer_key, Config::default());
+            let listener: WotsC<_> = WotsC::new(listener_key, Config::default());
 
             let expected_d = dialer_pk.clone();
             let (d_res, l_res) = join!(
@@ -1044,10 +1044,8 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let dialer =
-                    WotsCStream::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
-                let listener =
-                    WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+                let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
+                let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d1"),
@@ -1076,10 +1074,8 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let dialer =
-                    WotsCStream::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
-                let listener =
-                    WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+                let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key.clone(), Config::default());
+                let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d2"),
@@ -1108,10 +1104,8 @@ mod tests {
             {
                 let (d_sink, l_stream) = mocks::Channel::init();
                 let (l_sink, d_stream) = mocks::Channel::init();
-                let dialer =
-                    WotsCStream::<_, WotsCSha256W16>::new(d_key.clone(), Config::default());
-                let listener =
-                    WotsCStream::<_, WotsCSha256W16>::new(l_key.clone(), Config::default());
+                let dialer = WotsC::<_, WotsCSha256W16>::new(d_key.clone(), Config::default());
+                let listener = WotsC::<_, WotsCSha256W16>::new(l_key.clone(), Config::default());
                 let (d_res, l_res) = join!(
                     dialer.dial(
                         ctx.child("d3"),
@@ -1143,8 +1137,8 @@ mod tests {
                 let cfg = Config {
                     synchrony_bound: Duration::from_secs(5),
                 };
-                let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key.clone(), cfg.clone());
-                let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
+                let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key.clone(), cfg.clone());
+                let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
                 let d_ctx = ctx.child("d4");
                 let l_ctx = ctx.child("l4");
                 let (d_res, l_res) = join!(
@@ -1183,8 +1177,8 @@ mod tests {
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
             let (d_res, l_res) = join!(
                 dialer.dial(
@@ -1278,13 +1272,12 @@ mod tests {
             // closes.
             let (d_sink2, l_stream2) = mocks::Channel::init();
             let (l_sink2, d_stream2) = mocks::Channel::init();
-            let dialer2 = WotsCStream::<_, WotsCBlake3W16>::new(
+            let dialer2 = WotsC::<_, WotsCBlake3W16>::new(
                 ed25519::PrivateKey::random(&mut ctx),
                 Config::default(),
             );
             let l_key2 = ed25519::PrivateKey::random(&mut ctx);
-            let listener2 =
-                WotsCStream::<_, WotsCBlake3W16>::new(l_key2.clone(), Config::default());
+            let listener2 = WotsC::<_, WotsCBlake3W16>::new(l_key2.clone(), Config::default());
             let (d_res2, l_res2) = join!(
                 dialer2.dial(
                     ctx.child("d2"),
@@ -1315,13 +1308,12 @@ mod tests {
             let (mut raw_tx3, l_stream3) = mocks::Channel::init();
             let (l_sink3, d_stream3) = mocks::Channel::init();
             let (d_sink3, mut intercept_rx3) = mocks::Channel::init();
-            let dialer3 = WotsCStream::<_, WotsCBlake3W16>::new(
+            let dialer3 = WotsC::<_, WotsCBlake3W16>::new(
                 ed25519::PrivateKey::random(&mut ctx),
                 Config::default(),
             );
             let l_key3 = ed25519::PrivateKey::random(&mut ctx);
-            let listener3 =
-                WotsCStream::<_, WotsCBlake3W16>::new(l_key3.clone(), Config::default());
+            let listener3 = WotsC::<_, WotsCBlake3W16>::new(l_key3.clone(), Config::default());
             let fwd3 = ctx.child("fwd3").spawn(move |_| async move {
                 let syn = intercept_rx3
                     .recv(Syn::<ed25519::PublicKey, WotsCBlake3W16>::SIZE)
@@ -1377,8 +1369,8 @@ mod tests {
             let (l_sink, d_stream) = mocks::Channel::init();
             let (d_sink, mut intercept_rx) = mocks::Channel::init();
 
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
             // Forward the handshake unchanged so the peers agree on the initial keys.
             let mitm = ctx.child("mitm").spawn(move |_| async move {
@@ -1477,9 +1469,8 @@ mod tests {
 
                 let d_key = ed25519::PrivateKey::random(&mut ctx);
                 let l_key = ed25519::PrivateKey::random(&mut ctx);
-                let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
-                let listener =
-                    WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+                let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
+                let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
 
                 let (d_res, l_res) = join!(
                     dialer.dial(
@@ -1555,8 +1546,8 @@ mod tests {
             };
 
             // Both profiles encode the same size offer but commit different target sums.
-            let dialer = WotsCStream::<_, WotsCBlake3W256Balanced>::new(d_key, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W256>::new(l_key.clone(), Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W256Balanced>::new(d_key, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W256>::new(l_key.clone(), Config::default());
 
             let (d_res, l_res) = join!(
                 dialer.dial(
@@ -1597,8 +1588,8 @@ mod tests {
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
-            let dialer: WotsCStream<_> = WotsCStream::new(d_key, Config::default());
-            let listener: WotsCStream<_> = WotsCStream::new(l_key.clone(), Config::default());
+            let dialer: WotsC<_> = WotsC::new(d_key, Config::default());
+            let listener: WotsC<_> = WotsC::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1666,8 +1657,8 @@ mod tests {
                 bytes_written: d_bytes.clone(),
             };
 
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
@@ -1780,8 +1771,8 @@ mod tests {
             let cfg = Config {
                 synchrony_bound: Duration::from_secs(5),
             };
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, cfg.clone());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, cfg.clone());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), cfg);
             let bouncer_ctx = ctx.child("bouncer");
             let (d_res, l_res) = join!(
                 dialer.dial(
@@ -1828,8 +1819,8 @@ mod tests {
             let (d_sink, l_stream) = mocks::Channel::init();
             let (l_sink, d_stream) = mocks::Channel::init();
 
-            let dialer = WotsCStream::<_, WotsCBlake3W16>::new(d_key, Config::default());
-            let listener = WotsCStream::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
+            let dialer = WotsC::<_, WotsCBlake3W16>::new(d_key, Config::default());
+            let listener = WotsC::<_, WotsCBlake3W16>::new(l_key.clone(), Config::default());
             let (d_res, l_res) = join!(
                 dialer.dial(
                     ctx.child("d"),
