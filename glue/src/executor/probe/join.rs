@@ -27,8 +27,10 @@ use tracing::{debug, warn};
 /// It can skip inputs only through the height the application is certain to reach.
 /// Once the chain has a base, the joiner repairs delivery through that fixed height.
 ///
-/// Peers must retain a compatible floor and the inputs after it until marshal catches
-/// up to the base the application reaches. A checkpoint at the floor needs no later input.
+/// Floor repair also needs verified checkpoint replies from `f + 1` validators.
+/// An ordinary sample can return a cached checkpoint of unbounded age. Once sync
+/// installs a base, peers must retain a compatible floor and the inputs after it
+/// until marshal catches up. A checkpoint at the floor needs no later input.
 /// Run one joiner per chain and let it own floor installation.
 ///
 /// Each sample asks every validator for a full checkpoint. Sample often enough that

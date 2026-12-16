@@ -41,6 +41,15 @@ impl<D: Digest> Requests<D> {
         self.heads.contains_key(head)
     }
 
+    /// Returns the first request in key order for a block outside the floor boundary.
+    pub(super) fn outside_boundary(&self, wanted: impl Fn(BlockRef<D>) -> bool) -> Option<Key<D>> {
+        self.inflight
+            .keys()
+            .filter(|key| matches!(key, Key::Blocks { head, .. } if !wanted(*head)))
+            .min()
+            .copied()
+    }
+
     /// All live ranges for a head just supplied by another source. The hot path where
     /// the range has already settled needs only the head lookup.
     pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {

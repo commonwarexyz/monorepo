@@ -109,7 +109,7 @@ pub(super) struct Install<S: Scheme, D: Digest> {
     proof: Option<super::Proven<S, D>>,
     /// The caller's bound and commit signal, until the install commits.
     fence: Option<Fence>,
-    /// The boundary blocks last asked for.
+    /// The boundary blocks last asked for, in chain order.
     wanted: Vec<BlockRef<D>>,
     reply: Reply<()>,
 }
@@ -130,7 +130,7 @@ impl<S: Scheme, D: Digest> Install<S, D> {
 
     /// Returns whether the install asked for the boundary block `block`.
     pub(super) fn wants(&self, block: BlockRef<D>) -> bool {
-        self.wanted.contains(&block)
+        self.wanted.binary_search(&block).is_ok()
     }
 
     /// Returns whether the install started storing its floor. It then runs to completion.
