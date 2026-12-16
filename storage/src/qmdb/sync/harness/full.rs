@@ -1042,9 +1042,9 @@ pub(crate) async fn interrupt_destroy<H: SyncTestHarness>(
     let end = H::bounds(&db).end;
 
     // The first removal of a destroy follows the durable clear of its log.
-    context.storage_fault_config().write().remove_rate = Some(probability!(1.0));
+    context.storage().set_remove_rate(Some(probability!(1.0)));
     let result = H::try_destroy(db).await;
-    context.storage_fault_config().write().remove_rate = None;
+    context.storage().set_remove_rate(None);
     assert!(result.is_err(), "destroy must stop at its first removal");
 
     // The log reopens empty at zero.

@@ -736,6 +736,7 @@ where
                 mailbox_size: NZUsize!(3),
                 epoch,
                 floor,
+                views_per_section: NZU64!(16),
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: page_cache.clone(),

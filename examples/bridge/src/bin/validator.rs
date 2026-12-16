@@ -31,7 +31,7 @@ use commonware_stream::{
     sake::{self, Identity, Sake},
     utils::Timeout,
 };
-use commonware_utils::{NZDuration, NZU16, NZU32, NZUsize, TryCollect, ordered::Set, union};
+use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize, TryCollect, ordered::Set, union};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
@@ -273,6 +273,7 @@ fn main() {
                 mailbox_size: NZUsize!(1024),
                 epoch: Epoch::zero(),
                 floor: Floor::Genesis(application::genesis::<Sha256>()),
+                views_per_section: NZU64!(1024),
                 replay_buffer: NZUsize!(1024 * 1024),
                 write_buffer: NZUsize!(1024 * 1024),
                 leader_timeout: NZDuration!(Duration::from_secs(1)),

@@ -173,6 +173,7 @@ impl<
                 timeout_retry: cfg.timeout_retry.get(),
                 skip_budget,
                 view_retention: cfg.view_retention,
+                views_per_section: cfg.views_per_section,
                 replay_buffer: cfg.replay_buffer,
                 write_buffer: cfg.write_buffer,
                 page_cache: cfg.page_cache,

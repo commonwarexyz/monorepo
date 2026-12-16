@@ -69,6 +69,7 @@ use commonware_utils::{
     channel::{mpsc, oneshot},
     non_empty_range, probability,
     sync::Mutex,
+    vec::NonEmptyVec,
 };
 use properties::{
     BlockAgreementAtHeight, CrashDuringStateSyncRecovery, LateJoinerStateSyncHandoff,
@@ -97,6 +98,14 @@ mod single_db_app;
 
 const NUM_VALIDATORS: u32 = 5;
 const STATE_SYNC_SEEDS: Range<u64> = 0..5;
+
+// With stable leaders, height 50 can precede the first random crash at 1.5 s.
+// Leave time for that tick and bound how far peers advance during a restart.
+const CRASH_LINK: Link = Link {
+    latency: Duration::from_millis(30),
+    jitter: Duration::from_millis(5),
+    success_rate: probability!(1.0),
+};
 
 fn delay_first<N: Array>(participants: &[N], view: u64) -> Crash<N> {
     Crash::DelayRound {
@@ -384,8 +393,17 @@ fn state_sync_partitioned_restart_stays_stuck_until_network_heals_multi_db(
 #[test_group("slow")]
 #[test_traced("DEBUG")]
 fn rapid_crashes(#[values(RoundRobin::default(), stable_leaders())] elector: RoundRobin) {
-    run_rapid_crashes(SingleDbEngine::new(NUM_VALIDATORS).with_elector(elector.clone()));
-    run_rapid_crashes(MultiDbEngine::new(NUM_VALIDATORS).with_elector(elector));
+    // Fast validators must keep the agreement block while a restarted peer catches up.
+    run_rapid_crashes(
+        SingleDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector.clone())
+            .with_restart_retention(),
+    );
+    run_rapid_crashes(
+        MultiDbEngine::new(NUM_VALIDATORS)
+            .with_elector(elector)
+            .with_restart_retention(),
+    );
 }
 
 #[rstest]
@@ -514,14 +532,12 @@ where
     let validator = engine.participants()[0].clone();
     PlanBuilder::new(engine)
         .seeds(0..5)
-        .crash(Crash::Schedule(
-            Schedule::new()
-                .at(
-                    Duration::from_millis(2500),
-                    Action::Crash(validator.clone()),
-                )
-                .at(Duration::from_millis(5000), Action::Restart(validator)),
-        ))
+        .link(CRASH_LINK)
+        .crash(Crash::ProcessedHeight {
+            participants: NonEmptyVec::new(validator),
+            heights: 25..=49,
+            downtime: Duration::from_millis(2500),
+        })
         .exit_condition(ProcessedHeightAtLeast::new(50))
         .property(BlockAgreementAtHeight::new(50))
         .timeout(Duration::from_secs(60))
@@ -680,6 +696,7 @@ where
 {
     PlanBuilder::new(engine)
         .seeds(0..5)
+        .link(CRASH_LINK)
         .crash(Crash::Random {
             frequency: Duration::from_millis(1500),
             downtime: Duration::from_secs(1),
@@ -700,6 +717,7 @@ where
 {
     PlanBuilder::new(engine)
         .seeds(0..5)
+        .link(CRASH_LINK)
         .crash(Crash::Random {
             frequency: Duration::from_millis(1500),
             downtime: Duration::from_secs(1),
