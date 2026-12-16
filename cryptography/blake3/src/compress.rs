@@ -1218,7 +1218,6 @@ impl<S: Simd> Operation<S> for CompressRoot2BlocksOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends;
     use commonware_invariants::minifuzz;
     use core::array;
 
@@ -1245,7 +1244,7 @@ mod tests {
                     })
                 }
             }
-            let got = backends::run!(&RunBlock(blk, block_len));
+            let got = commonware_simd::check_dispatch(&RunBlock(blk, block_len));
             assert_eq!(got, *blake3::hash(&blk[..block_len as usize]).as_bytes());
         }
 
@@ -1258,7 +1257,7 @@ mod tests {
             }
         }
         assert_eq!(
-            backends::run!(&RunBlock64(block0)),
+            commonware_simd::check_dispatch(&RunBlock64(block0)),
             *blake3::hash(&block0).as_bytes()
         );
 
@@ -1278,7 +1277,7 @@ mod tests {
         msg72[..64].copy_from_slice(&block0);
         msg72[64..72].copy_from_slice(&block1[..8]);
         assert_eq!(
-            backends::run!(&RunTwoBlock(block0, block1, 8)),
+            commonware_simd::check_dispatch(&RunTwoBlock(block0, block1, 8)),
             *blake3::hash(&msg72).as_bytes()
         );
 
@@ -1296,7 +1295,7 @@ mod tests {
             }
         }
         assert_eq!(
-            backends::run!(&RunPair(left, right)),
+            commonware_simd::check_dispatch(&RunPair(left, right)),
             *blake3::hash(&block0).as_bytes()
         );
 
@@ -1320,10 +1319,10 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunChunk(&buf[..len], 0, true)),
+                commonware_simd::check_dispatch(&RunChunk(&buf[..len], 0, true)),
                 *blake3::hash(&buf[..len]).as_bytes()
             );
-            backends::run!(&RunChunk(&buf[..len], (1u64 << 32) + 7, false));
+            commonware_simd::check_dispatch(&RunChunk(&buf[..len], (1u64 << 32) + 7, false));
 
             // Check the dedicated root operation against the same input.
             struct RunRoot<'a>(&'a [u8]);
@@ -1334,7 +1333,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunRoot(&buf[..len])),
+                commonware_simd::check_dispatch(&RunRoot(&buf[..len])),
                 *blake3::hash(&buf[..len]).as_bytes()
             );
         }
@@ -1350,7 +1349,7 @@ mod tests {
                     simd.execute(HashSingleChunkBlocksRootOp { blocks: self.0 })
                 }
             }
-            let got = backends::run!(&RunBlocks(&blocks[..n_blocks]));
+            let got = commonware_simd::check_dispatch(&RunBlocks(&blocks[..n_blocks]));
             assert_eq!(
                 got,
                 *blake3::hash(blocks[..n_blocks].as_flattened()).as_bytes()
@@ -1375,7 +1374,7 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    backends::run!(&RunRoot(data)),
+                    commonware_simd::check_dispatch(&RunRoot(data)),
                     *blake3::hash(data).as_bytes()
                 );
 
@@ -1390,7 +1389,7 @@ mod tests {
                         }
                     }
                     assert_eq!(
-                        backends::run!(&Run64(block)),
+                        commonware_simd::check_dispatch(&Run64(block)),
                         *blake3::hash(data).as_bytes()
                     );
                 }

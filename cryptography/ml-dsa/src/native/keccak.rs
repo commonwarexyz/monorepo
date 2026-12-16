@@ -208,7 +208,6 @@ pub mod fuzz {
     //! Checks of the SHAKE functions against the `sha3` crate.
 
     use super::*;
-    use crate::native::backends;
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
     use sha3::digest::{ExtendableOutput as _, Update as _, XofReader as _};
@@ -256,7 +255,7 @@ pub mod fuzz {
 
         /// Checks the output on every backend against the reference.
         fn check(self) {
-            let output = backends::run!(&self);
+            let output = commonware_simd::check_dispatch(&self);
             assert_eq!(
                 output,
                 reference::<RATE>(&self.absorbs.concat(), output.len())
@@ -310,7 +309,7 @@ pub mod fuzz {
 
         /// Checks every stream on every backend against its own reference computation.
         fn check(self) {
-            let output = backends::run!(&self);
+            let output = commonware_simd::check_dispatch(&self);
             assert_eq!(output.len(), self.suffixes.len());
             for (output, suffix) in output.iter().zip(&self.suffixes) {
                 let input = [self.prefix.as_slice(), suffix].concat();

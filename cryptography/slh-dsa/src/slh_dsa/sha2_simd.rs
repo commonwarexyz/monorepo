@@ -324,10 +324,7 @@ pub(super) fn hash_jobs(mid: &[u32; 8], n: usize, adrs: &[Adrs], steps: &[u8], m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        slh_dsa::{ADRS_LEN, MAX_N},
-    };
+    use crate::slh_dsa::{ADRS_LEN, MAX_N};
     use commonware_invariants::minifuzz;
     use core::array;
 
@@ -399,7 +396,7 @@ mod tests {
 
     fn check_jobs(job: &RunJobs) {
         let n = job.pk_seed.len();
-        let got = backends::run!(job);
+        let got = commonware_simd::check_dispatch(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
             assert_eq!(
                 got[..n],

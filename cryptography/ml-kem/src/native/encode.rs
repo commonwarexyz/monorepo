@@ -288,7 +288,6 @@ pub mod fuzz {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use crate::native::backends;
         use commonware_invariants::minifuzz;
         use commonware_simd::Operation;
 
@@ -354,14 +353,14 @@ pub mod fuzz {
         fn every_coefficient_rounds() {
             for bits in 0..=11 {
                 let input = every_coefficient(Q);
-                let output = backends::run!(&Compress(input.clone(), bits));
+                let output = commonware_simd::check_dispatch(&Compress(input.clone(), bits));
                 for (x, y) in input.iter().zip(&output) {
                     assert_eq!(y.0, x.0.map(|x| reference_compress(x, bits)), "{bits} bits");
                 }
             }
             for bits in 1..=11 {
                 let input = every_coefficient(1 << bits);
-                let output = backends::run!(&Decompress(input.clone(), bits));
+                let output = commonware_simd::check_dispatch(&Decompress(input.clone(), bits));
                 for (y, x) in input.iter().zip(&output) {
                     assert_eq!(
                         x.0,

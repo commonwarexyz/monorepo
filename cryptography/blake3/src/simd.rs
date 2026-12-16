@@ -9845,7 +9845,6 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends;
     use commonware_invariants::minifuzz;
     use core::array;
 
@@ -9872,7 +9871,10 @@ mod tests {
                 }
             }
             let c4: &[[u8; 1024]; 4] = data4.as_chunks::<1024>().0.try_into().unwrap();
-            assert_eq!(backends::run!(&Run4(c4)), *blake3::hash(&data4).as_bytes());
+            assert_eq!(
+                commonware_simd::check_dispatch(&Run4(c4)),
+                *blake3::hash(&data4).as_bytes()
+            );
 
             let data8 = pattern(8192);
             struct Run8<'a>(&'a [u8]);
@@ -9889,7 +9891,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&Run8(&data8)),
+                commonware_simd::check_dispatch(&Run8(&data8)),
                 *blake3::hash(&data8).as_bytes()
             );
 
@@ -9908,7 +9910,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&Run16(&data16)),
+                commonware_simd::check_dispatch(&Run16(&data16)),
                 *blake3::hash(&data16).as_bytes()
             );
         }
@@ -9934,7 +9936,7 @@ mod tests {
             (35_000, (1u64 << 32) - 3, false),
         ] {
             let data = pattern(len);
-            let got = backends::run!(&RunHashSlice {
+            let got = commonware_simd::check_dispatch(&RunHashSlice {
                 data: &data,
                 base_counter,
                 is_root,
@@ -9970,7 +9972,7 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunPairs(&pairs)), expected);
+            assert_eq!(commonware_simd::check_dispatch(&RunPairs(&pairs)), expected);
 
             // The bulk operation accepts only complete groups of 32 pairs.
             if count >= 32 && count % 32 == 0 {
@@ -9986,7 +9988,10 @@ mod tests {
                         out
                     }
                 }
-                assert_eq!(backends::run!(&RunPairsBulk(&pairs)), expected);
+                assert_eq!(
+                    commonware_simd::check_dispatch(&RunPairsBulk(&pairs)),
+                    expected
+                );
             }
         }
 
@@ -10014,7 +10019,10 @@ mod tests {
             }
             let expected: Vec<[u8; 32]> =
                 pairs.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
-            assert_eq!(backends::run!(&RunParents32(pa, pb)), expected);
+            assert_eq!(
+                commonware_simd::check_dispatch(&RunParents32(pa, pb)),
+                expected
+            );
         }
 
         // Check packed 32-byte messages across full groups and tails.
@@ -10036,7 +10044,10 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunMany32(&inputs)), expected);
+            assert_eq!(
+                commonware_simd::check_dispatch(&RunMany32(&inputs)),
+                expected
+            );
 
             // Use the packed bulk operation only when no messages remain for a tail.
             if count >= 32 && count % 32 == 0 {
@@ -10052,7 +10063,10 @@ mod tests {
                         out
                     }
                 }
-                assert_eq!(backends::run!(&RunMany32Bulk(&inputs)), expected);
+                assert_eq!(
+                    commonware_simd::check_dispatch(&RunMany32Bulk(&inputs)),
+                    expected
+                );
             }
         }
 
@@ -10086,7 +10100,7 @@ mod tests {
                     assert_eq!(out[i], *blake3::hash(&msgs[i]).as_bytes());
                 }
             } else {
-                let (done, out) = backends::run!(&RunMany64(&msgs));
+                let (done, out) = commonware_simd::check_dispatch(&RunMany64(&msgs));
                 assert_eq!(done, count);
                 for (m, got) in msgs.iter().zip(&out) {
                     assert_eq!(*got, *blake3::hash(m).as_bytes());
@@ -10123,7 +10137,10 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunManyShort(&refs, len)), expected);
+            assert_eq!(
+                commonware_simd::check_dispatch(&RunManyShort(&refs, len)),
+                expected
+            );
         }
 
         // Check paired inputs that use one or two blocks each.
@@ -10153,7 +10170,12 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunPair1(&l_blk, &r_blk, l_len as u32, r_len as u32)),
+                commonware_simd::check_dispatch(&RunPair1(
+                    &l_blk,
+                    &r_blk,
+                    l_len as u32,
+                    r_len as u32
+                )),
                 expected
             );
         }
@@ -10196,7 +10218,14 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunPair2(&l0, &l1, l1_len as u32, &r0, &r1, r1_len as u32)),
+                commonware_simd::check_dispatch(&RunPair2(
+                    &l0,
+                    &l1,
+                    l1_len as u32,
+                    &r0,
+                    &r1,
+                    r1_len as u32
+                )),
                 expected
             );
         }
@@ -10226,7 +10255,7 @@ mod tests {
                     out
                 }
             }
-            let got = backends::run!(&RunXof(&block, out_len, base_counter));
+            let got = commonware_simd::check_dispatch(&RunXof(&block, out_len, base_counter));
             let mut expected = vec![0u8; out_len];
             let mut xof = blake3::Hasher::new().update(&block).finalize_xof();
             xof.set_position(base_counter * 64);
@@ -10258,7 +10287,7 @@ mod tests {
                 (a, v)
             }
         }
-        backends::run!(&RunChains(&prefix, &adrs, &vals));
+        commonware_simd::check_dispatch(&RunChains(&prefix, &adrs, &vals));
     }
 
     struct RunHashSlice<'a> {
@@ -10322,7 +10351,7 @@ mod tests {
                     .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8))
                     .collect();
                 assert_eq!(
-                    backends::run!(&RunHashSlice {
+                    commonware_simd::check_dispatch(&RunHashSlice {
                         data: &data,
                         base_counter: 0,
                         is_root: true,
@@ -10335,7 +10364,7 @@ mod tests {
                 let pairs: Vec<[u8; 64]> = (0..count)
                     .map(|i| array::from_fn(|j| seed.wrapping_add((i * 17 + j * 13) as u8)))
                     .collect();
-                let got = backends::run!(&RunPairsRoot(&pairs));
+                let got = commonware_simd::check_dispatch(&RunPairsRoot(&pairs));
                 for (p, h) in pairs.iter().zip(&got) {
                     assert_eq!(*h, *blake3::hash(p).as_bytes());
                 }
@@ -10365,7 +10394,7 @@ mod tests {
         }
 
         // Every backend must hash exactly the first 32 bytes of each slice.
-        let got = backends::run!(&RunShort(&refs));
+        let got = commonware_simd::check_dispatch(&RunShort(&refs));
         for (buf, h) in storage.iter().zip(&got) {
             assert_eq!(*h, *blake3::hash(&buf[..32]).as_bytes());
         }

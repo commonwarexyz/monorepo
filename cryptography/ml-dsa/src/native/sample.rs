@@ -606,7 +606,7 @@ pub mod fuzz {
     //! the `sha3` crate.
 
     use super::*;
-    use crate::native::{MlDsa44, MlDsa65, MlDsa87, backends};
+    use crate::native::{MlDsa44, MlDsa65, MlDsa87};
     use arbitrary::{Arbitrary, Unstructured};
     use core::marker::PhantomData;
     use sha3::{
@@ -797,7 +797,7 @@ pub mod fuzz {
 
         /// Checks every expansion on every backend against FIPS 204.
         fn check(self) {
-            let expanded = backends::run!(&self);
+            let expanded = commonware_simd::check_dispatch(&self);
             let s = |range: core::ops::Range<usize>| {
                 range
                     .map(|index| reference_bounded::<P>(&self.seed, index as u16))
@@ -911,7 +911,7 @@ pub mod fuzz {
             ] {
                 let expected = &kept[..room.min(kept.len())];
                 assert_eq!(
-                    backends::run!(&Reject(block, room)),
+                    commonware_simd::check_dispatch(&Reject(block, room)),
                     expected,
                     "room {room}"
                 );
@@ -936,7 +936,7 @@ pub mod fuzz {
                 // A short output can end within a vector, including just after a rejection.
                 for room in [3, 4, 31, 32, 33, COUNT - 1, COUNT] {
                     assert_eq!(
-                        backends::run!(&Reject(block, room)),
+                        commonware_simd::check_dispatch(&Reject(block, room)),
                         &expected[..room.min(expected.len())],
                         "accepted coefficients must match the reference with room {room} and rejection at {reject}"
                     );

@@ -456,7 +456,7 @@ pub mod fuzz {
     //! operation.
 
     use super::*;
-    use crate::native::{backends, poly::fuzz::poly};
+    use crate::native::poly::fuzz::poly;
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
 
@@ -571,7 +571,7 @@ pub mod fuzz {
 
     /// Checks [forward] on `input` against Algorithm 41 and its output bound.
     fn check_forward(input: Poly) {
-        let output = backends::run!(&Forward(input.clone()));
+        let output = commonware_simd::check_dispatch(&Forward(input.clone()));
         assert!(output.0.iter().all(|&value| value < FORWARD_BOUND));
         let mut expected = input.0;
         reference_forward(&mut expected);
@@ -599,7 +599,7 @@ pub mod fuzz {
                 Self::Forward => check_forward(poly(u, Q)?),
                 Self::Inverse => {
                     let input = poly(u, Q)?;
-                    let output = backends::run!(&Inverse(input.clone()));
+                    let output = commonware_simd::check_dispatch(&Inverse(input.clone()));
                     let mut expected = input.0;
                     reference_inverse(&mut expected);
                     assert_eq!(output.0, expected.map(|value| field::mul(value, field::R)));
@@ -618,7 +618,7 @@ pub mod fuzz {
                     let b = (0..terms)
                         .map(|_| poly(u, FORWARD_BOUND))
                         .collect::<arbitrary::Result<Vec<_>>>()?;
-                    let output = backends::run!(&Dot(a.clone(), b.clone()));
+                    let output = commonware_simd::check_dispatch(&Dot(a.clone(), b.clone()));
                     let unscale = field::pow(field::R, Q - 2);
                     let expected: [u32; N] = core::array::from_fn(|i| {
                         let sum = a.iter().zip(&b).fold(0, |sum, (a, b)| {
@@ -630,7 +630,7 @@ pub mod fuzz {
                 }
                 Self::Multiply => {
                     let (a, b) = (poly(u, Q)?, poly(u, Q)?);
-                    let product = backends::run!(&Multiply(a.clone(), b.clone()));
+                    let product = commonware_simd::check_dispatch(&Multiply(a.clone(), b.clone()));
                     assert_eq!(product.0, schoolbook(&a.0, &b.0));
                 }
             }

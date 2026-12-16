@@ -1311,10 +1311,7 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        scheme::{Blake3, Sha3, Sha256, private::HashSuite as _},
-    };
+    use crate::scheme::{Blake3, Sha3, Sha256, private::HashSuite as _};
     use commonware_invariants::minifuzz;
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
     use sha3::Sha3_256;
@@ -1474,7 +1471,7 @@ mod tests {
     impl RunGrind<'_> {
         fn check_first_match(&self) {
             // Pair the selected counter with the scalar hash for this suite.
-            let (counter, digest) = backends::run!(self);
+            let (counter, digest) = commonware_simd::check_dispatch(self);
             let hash = match self.kind {
                 0 => Blake3::salt_hash,
                 1 => Sha256::salt_hash,
@@ -1543,7 +1540,7 @@ mod tests {
             // Exercise batches that share a key and batches drawn from different keys.
             for same_key in [false, true] {
                 let init = make_jobs(20, n, same_key);
-                let (got_vals, _) = backends::run!(&RunBlake3Chains {
+                let (got_vals, _) = commonware_simd::check_dispatch(&RunBlake3Chains {
                     jobs: &init,
                     n,
                     with_table: false,
@@ -1576,7 +1573,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunBlake3Chains {
+            commonware_simd::check_dispatch(&RunBlake3Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1599,7 +1596,7 @@ mod tests {
         // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
         for count in [32usize, 35usize] {
             let init = make_jobs(count, 16, true);
-            let (got_vals, _) = backends::run!(&RunBlake3Chains {
+            let (got_vals, _) = commonware_simd::check_dispatch(&RunBlake3Chains {
                 jobs: &init,
                 n: 16,
                 with_table: false,
@@ -1622,7 +1619,7 @@ mod tests {
             j.start_pos = 0;
             j.steps = 5;
         }
-        backends::run!(&RunBlake3Chains {
+        commonware_simd::check_dispatch(&RunBlake3Chains {
             jobs: &tbl32,
             n: 16,
             with_table: true,
@@ -1678,7 +1675,7 @@ mod tests {
             for (i, job) in jobs.iter_mut().enumerate() {
                 job.steps = (i % 6) as u32;
             }
-            backends::run!(&RunMixedTable(&jobs));
+            commonware_simd::check_dispatch(&RunMixedTable(&jobs));
         }
 
         // Compare both tables and both sets of tips with the scalar chains.
@@ -1722,7 +1719,8 @@ mod tests {
         }
         let ja: [ChainJob; 16] = ja_vec.try_into().unwrap();
         let jb: [ChainJob; 16] = jb_vec.try_into().unwrap();
-        let (out_a, out_b, _, _) = backends::run!(&RunTwoKeys { ja: &ja, jb: &jb });
+        let (out_a, out_b, _, _) =
+            commonware_simd::check_dispatch(&RunTwoKeys { ja: &ja, jb: &jb });
         for i in 0..16 {
             for (orig, got) in [(&ja[i], &out_a[i]), (&jb[i], &out_b[i])] {
                 let mut cur = orig.val;
@@ -1750,7 +1748,7 @@ mod tests {
         ] {
             // Compare chains of unequal lengths with independent scalar steps.
             let init = make_jobs(20, n, false);
-            let (got_vals, _) = backends::run!(&RunSha256Chains {
+            let (got_vals, _) = commonware_simd::check_dispatch(&RunSha256Chains {
                 jobs: &init,
                 n,
                 with_table: false,
@@ -1774,7 +1772,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunSha256Chains {
+            commonware_simd::check_dispatch(&RunSha256Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1782,13 +1780,13 @@ mod tests {
 
             // Short batches exercise SHA-NI on x86, including an idle final stream.
             for len in 1..=5 {
-                backends::run!(&RunSha256Chains {
+                commonware_simd::check_dispatch(&RunSha256Chains {
                     jobs: &init[..len],
                     n,
                     with_table: false,
                 });
             }
-            backends::run!(&RunSha256Chains {
+            commonware_simd::check_dispatch(&RunSha256Chains {
                 jobs: &tbl_jobs[..3],
                 n,
                 with_table: true,
@@ -1821,7 +1819,7 @@ mod tests {
         ] {
             // Compare chains of unequal lengths with independent scalar steps.
             let init = make_jobs(12, n, false);
-            let (got_vals, _) = backends::run!(&RunSha3Chains {
+            let (got_vals, _) = commonware_simd::check_dispatch(&RunSha3Chains {
                 jobs: &init,
                 n,
                 with_table: false,
@@ -1845,7 +1843,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunSha3Chains {
+            commonware_simd::check_dispatch(&RunSha3Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1893,17 +1891,17 @@ mod tests {
                 }
 
                 // Run all three hash families on the same initial jobs.
-                let (b3_vals, _) = backends::run!(&RunBlake3Chains {
+                let (b3_vals, _) = commonware_simd::check_dispatch(&RunBlake3Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,
                 });
-                let (s2_vals, _) = backends::run!(&RunSha256Chains {
+                let (s2_vals, _) = commonware_simd::check_dispatch(&RunSha256Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,
                 });
-                let (s3_vals, _) = backends::run!(&RunSha3Chains {
+                let (s3_vals, _) = commonware_simd::check_dispatch(&RunSha3Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,

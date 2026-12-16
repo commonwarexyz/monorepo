@@ -144,7 +144,6 @@ pub mod fuzz {
     //! Draws of polynomials and checks of their arithmetic.
 
     use super::*;
-    use crate::native::backends;
     use arbitrary::{Arbitrary, Unstructured};
     use commonware_simd::Operation;
 
@@ -220,7 +219,7 @@ pub mod fuzz {
                     let len = u.int_in_range(0..=2)?;
                     let (a, b) = (polys(u, len, Q)?, polys(u, len, Q)?);
                     let (sum, difference, largest) =
-                        backends::run!(&Arithmetic(a.clone(), b.clone()));
+                        commonware_simd::check_dispatch(&Arithmetic(a.clone(), b.clone()));
                     for (((a, b), sum), difference) in a.iter().zip(&b).zip(&sum).zip(&difference) {
                         for i in 0..N {
                             assert_eq!(sum.0[i], (a.0[i] + b.0[i]) % Q);
