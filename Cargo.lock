@@ -2769,6 +2769,7 @@ dependencies = [
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
+ "commonware-simd",
  "criterion",
  "futures",
  "getrandom 0.2.17",

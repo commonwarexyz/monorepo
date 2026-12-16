@@ -15,6 +15,8 @@
 //! one entry from a sibling, so every non-root node stays at least half full.
 //! All leaves have the same depth. Searches and edits take O(log n) time.
 
+mod search;
+
 use crate::prefetch;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -155,6 +157,19 @@ impl<K: Ord + Copy, V> BPlusTree<K, V> {
     pub fn get(&self, key: &K) -> Option<&V> {
         let (keys, values) = self.root.leaf(key);
         Some(&values[keys.binary_search(key).ok()?])
+    }
+
+    /// Return the slot and value for `key` in the leaf selected by [Self::leaf_mut].
+    /// Inserting or removing a key can invalidate the slot. A static key type
+    /// lets the search identify integer keys with native SIMD comparisons.
+    #[inline]
+    pub fn get_with_slot(&self, key: &K) -> Option<(usize, &V)>
+    where
+        K: 'static,
+    {
+        let (keys, values) = self.root.leaf(key);
+        let slot = search::find(keys, key)?;
+        Some((slot, &values[slot]))
     }
 
     /// Return a mutable reference to the value for `key`, if present.
@@ -513,8 +528,15 @@ mod tests {
         let mut seen = Vec::new();
         tree.for_each_value(|v| seen.push(*v));
         assert!(seen.iter().eq(expected.values()));
+
+        // A cursor must be able to reuse the returned slot in the same leaf.
         for key in 0..=end {
             assert_eq!(tree.get(&key), expected.get(&key));
+            let found = tree.get_with_slot(&key);
+            assert_eq!(found.map(|(_, value)| value), expected.get(&key));
+            if let Some((slot, _)) = found {
+                assert_eq!(tree.root.leaf(&key).0[slot], key);
+            }
             assert_eq!(tree.prev_key_value(&key), expected.range(..key).next_back());
             assert_eq!(
                 tree.next_key_value(&key),

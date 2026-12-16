@@ -25,7 +25,7 @@
 //! ```
 
 /// Bytes per cache line, the granularity of [prefetch_lines].
-const CACHE_LINE: usize = 64;
+pub(crate) const CACHE_LINE: usize = 64;
 
 /// Whether [prefetch] issues a hint on this target. Hint sites return early when it does not, so
 /// the overflow and bounds checks on the addresses they compute are compiled out with the hint.
