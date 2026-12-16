@@ -235,13 +235,20 @@ mod tests {
         fn assert_shareable<T: Clone + Send + Sync + 'static>(_: &T) {}
         fn assert_send<T: Send>(_: T) {}
 
-        // The reader of every value type its constructor accepts can move to another task.
+        // A scoped read needs no static bound on the decoded value.
+        fn scoped<E: crate::Context, K: Array, V: CodecShared>(
+            archive: &Archive<E, K, V>,
+        ) -> Reader<E, V> {
+            let reader = archive.reader();
+            assert_send(reader.get(0));
+            reader
+        }
+
+        // A reader with a static value type can move to another task.
         fn check<E: crate::Context, K: Array, V: CodecShared + 'static>(
             archive: &Archive<E, K, V>,
         ) {
-            let reader = archive.reader();
-            assert_shareable(&reader);
-            assert_send(reader.get(0));
+            assert_shareable(&scoped(archive));
         }
         let _ = check::<deterministic::Context, Digest, i32>;
     }
