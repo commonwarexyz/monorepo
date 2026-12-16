@@ -26,11 +26,8 @@ use std::{
 /// Size of each value in bytes.
 const VALUE_SIZE: usize = 1024;
 
-/// Items stored in each of the first two sections before the timed writes.
+/// Items stored in history and, separately, in the section receiving timed writes.
 const PREFILL: u64 = 2048;
-
-/// First index of the section that receives the timed writes.
-const TIP: u64 = ITEMS_PER_SECTION;
 
 /// Tasks that read while the writes are timed.
 const READERS: u64 = 8;
@@ -81,10 +78,12 @@ const CASES: [(Reads, bool, &str); 6] = [
     (Reads::Other, false, "readers=8 reads=other runtime=own"),
 ];
 
-/// Store the items an archive starts with and sync it.
-async fn prefill(mut archive: Archive, rng: &mut TestRng, value: &Val) -> Archive {
+/// Spread the same number of old records over `history` sections, keeping the tip fixed in size.
+async fn prefill(mut archive: Archive, rng: &mut TestRng, value: &Val, history: u64) -> Archive {
     let mut key = [0u8; 64];
-    for index in (0..PREFILL).chain(TIP..TIP + PREFILL) {
+    let older = (0..PREFILL).map(|i| (i % history) * ITEMS_PER_SECTION + i / history);
+    let tip = history * ITEMS_PER_SECTION;
+    for index in older.chain(tip..tip + PREFILL) {
         rng.fill_bytes(&mut key);
         archive = archive.put(index, Key::new(key), value).await.unwrap();
     }
@@ -124,18 +123,25 @@ async fn read_until(
 }
 
 /// Start a fresh archive so every timed write shares one section with the tip readers.
-async fn measure(variant: Variant, reads: Reads, shared: bool, calls: &mut [Duration]) {
+async fn measure(
+    variant: Variant,
+    reads: Reads,
+    shared: bool,
+    history: u64,
+    calls: &mut [Duration],
+) {
     // Open the measured archive and the archive the tasks read.
     let ctx = context::get::<Context>();
     let mut rng = test_rng();
     let mut value = vec![0u8; VALUE_SIZE];
     rng.fill_bytes(&mut value);
     let archive = Archive::init(ctx.child("archive"), variant, None).await;
-    let mut archive = prefill(archive, &mut rng, &value).await;
+    let mut archive = prefill(archive, &mut rng, &value, history).await;
+    let tip = history * ITEMS_PER_SECTION;
     let other = match reads {
         Reads::Other => {
             let other = Archive::init_in(ctx.child("other"), variant, None, OTHER).await;
-            Some(prefill(other, &mut rng, &value).await)
+            Some(prefill(other, &mut rng, &value, history).await)
         }
         _ => None,
     };
@@ -146,7 +152,7 @@ async fn measure(variant: Variant, reads: Reads, shared: bool, calls: &mut [Dura
     let reading = match reads {
         Reads::None => None,
         Reads::History => Some((archive.reader(), 0)),
-        Reads::Tip => Some((archive.reader(), TIP)),
+        Reads::Tip => Some((archive.reader(), tip)),
         Reads::Other => other.as_ref().map(|other| (other.reader(), 0)),
     };
     let mut on_runtime = None;
@@ -171,7 +177,7 @@ async fn measure(variant: Variant, reads: Reads, shared: bool, calls: &mut [Dura
 
     // Stop each timer before waiting for durability.
     let mut key = [0u8; 64];
-    for (index, elapsed) in (TIP + PREFILL..).zip(calls) {
+    for (index, elapsed) in (tip + PREFILL..).zip(calls) {
         rng.fill_bytes(&mut key);
         let key = Key::new(key);
         let start = Instant::now();
@@ -198,7 +204,15 @@ async fn measure(variant: Variant, reads: Reads, shared: bool, calls: &mut [Dura
 fn bench_put_start_sync(c: &mut Criterion) {
     let runner = tokio::Runner::new(Config::default().with_worker_threads(WORKERS));
     for variant in [Variant::Prunable, Variant::Immutable] {
-        for (reads, shared, params) in CASES {
+        // Isolate the cost of retaining more ordinal sections without adding reads or records.
+        let cases = CASES.map(|(reads, shared, params)| (reads, shared, params, 1));
+        let sparse = matches!(variant, Variant::Immutable).then_some((
+            Reads::None,
+            true,
+            "readers=0 reads=none runtime=shared history_sections=64",
+            64,
+        ));
+        for (reads, shared, params, history) in cases.into_iter().chain(sparse) {
             let id = format!("{}/variant={} {params}", module_path!(), variant.name());
             c.bench_function(&id, |b| {
                 b.iter_custom(|iters| {
@@ -206,7 +220,7 @@ fn bench_put_start_sync(c: &mut Criterion) {
                     // fixed and collect every call before computing the sample statistic.
                     let mut calls = vec![Duration::ZERO; usize::try_from(iters).unwrap()];
                     for group in calls.chunks_mut((ITEMS_PER_SECTION - PREFILL) as usize) {
-                        (&runner).block_on(measure(variant, reads, shared, group));
+                        (&runner).block_on(measure(variant, reads, shared, history, group));
                     }
                     typical_total(&mut calls)
                 });

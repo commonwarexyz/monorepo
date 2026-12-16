@@ -23,7 +23,7 @@ use commonware_utils::{Array, futures::Pool};
 use futures::FutureExt as _;
 use std::{
     future::{Future, poll_fn},
-    sync::{Arc, OnceLock, Weak},
+    sync::Weak,
     task::{Context, Poll},
 };
 use tracing::{Instrument as _, Span, info_span};
@@ -110,8 +110,6 @@ where
     context: E,
     /// Every live request, in any phase.
     jobs: Pool<'static, Completion<E, A>>,
-    /// A build can fail before its child finishes dropping the application.
-    build_failure: Arc<OnceLock<String>>,
 }
 
 impl<E, A, V, T, N> Handler<E, A, V, T, N>
@@ -137,7 +135,6 @@ where
             strategy,
             context,
             jobs: Pool::default(),
-            build_failure: Arc::default(),
         }
     }
 
@@ -193,6 +190,7 @@ where
     }
 
     /// Wait for one step, staying pending while there are no requests.
+    #[cfg(test)]
     pub(super) async fn complete_next(&mut self) {
         let completion = self.jobs.next_completed().await;
         self.complete(completion);
@@ -200,11 +198,7 @@ where
 
     /// Surface the first failure without waiting on unfinished calls or cleanup.
     pub(super) fn check_builds(&self) {
-        if let Some(message) = self.build_failure.get()
-            && self.context.stopped().now_or_never().is_none()
-        {
-            panic!("{message}");
-        }
+        self.verifier.build_failure.check(&self.context);
     }
 
     /// Awaits `operation` while continuing to handle requests.
@@ -212,8 +206,9 @@ where
         futures::pin_mut!(operation);
         loop {
             select! {
+                _ = self.verifier.build_failure.ready.notified() => self.check_builds(),
                 output = &mut operation => break output,
-                _ = self.complete_next() => {},
+                completion = self.jobs.next_completed() => self.complete(completion),
             }
         }
     }
@@ -283,7 +278,7 @@ where
             provider: self.provider.clone(),
         };
         let verifier = self.verifier.clone();
-        let actor = (self.context.child("build"), self.build_failure.clone());
+        let actor = self.context.child("build");
         let strategy = self.strategy.clone();
         self.jobs.push(
             async move {

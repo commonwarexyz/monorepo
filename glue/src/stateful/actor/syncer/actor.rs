@@ -106,11 +106,11 @@ where
         )
     }
 
-    pub fn start(mut self) -> Handle<()> {
-        spawn_cell!(self.context, self.run())
+    pub fn start(mut self, databases: E) -> Handle<()> {
+        spawn_cell!(self.context, self.run(databases))
     }
 
-    async fn run(mut self) {
+    async fn run(mut self, databases: E) {
         // A floor installation can end with its storage worker even while
         // the runtime stays live. Leave the plan in progress on either stop.
         let (marshal, floor) = &self.marshal;
@@ -127,7 +127,7 @@ where
 
         let (tip_updates_tx, tip_updates_rx) = ring::channel(NZUsize!(1));
         let sync = A::Databases::sync(
-            self.context.child("state_sync"),
+            databases,
             self.db_config,
             self.resolvers,
             Anchor::from_block(&block),
@@ -229,8 +229,10 @@ mod tests {
 
     /// Database set whose sync holds the tip-update ring receiver without draining it, then
     /// completes once the actor has parked a forwarded update in the ring buffer.
-    #[derive(Clone)]
-    struct WedgeSet(u64);
+    struct WedgeSet {
+        target: u64,
+        context: deterministic::Context,
+    }
 
     impl DatabaseSet<deterministic::Context> for WedgeSet {
         type Unmerkleized = TestUnmerkleized;
@@ -241,7 +243,7 @@ mod tests {
         type SyncTargets = u64;
 
         async fn init(
-            _context: deterministic::Context,
+            context: deterministic::Context,
             config: Self::Config,
             expected: Option<Self::SyncTargets>,
         ) -> Self {
@@ -250,7 +252,10 @@ mod tests {
                 Some(config),
                 "startup must pass the configured target"
             );
-            Self(config)
+            Self {
+                target: config,
+                context,
+            }
         }
 
         fn initial_sync_targets() -> Self::SyncTargets {
@@ -280,7 +285,7 @@ mod tests {
         }
 
         async fn snapshot(self) -> (Self, Self::Snapshots) {
-            let target = self.0;
+            let target = self.target;
             (self, target)
         }
 
@@ -289,7 +294,7 @@ mod tests {
         }
 
         async fn committed_targets(&self) -> Self::SyncTargets {
-            self.0
+            self.target
         }
     }
 
@@ -311,7 +316,13 @@ mod tests {
             // Completing then drops the receiver with the update still queued.
             context.sleep(Duration::from_secs(1)).await;
             drop(tip_updates);
-            Ok((Self(targets), anchor))
+            Ok((
+                Self {
+                    target: targets,
+                    context,
+                },
+                anchor,
+            ))
         }
     }
 
@@ -1211,7 +1222,7 @@ mod tests {
                 marshal: (marshal, floor),
                 completion: sender,
             });
-            let actor = syncer.start();
+            let actor = syncer.start(context.child("databases"));
 
             // The update is forwarded into the ring buffer and its observation parks before
             // the sync task completes (the task's clock only advances at quiescence). The
@@ -1229,6 +1240,15 @@ mod tests {
             let artifact = receiver.await.expect("artifact must publish");
             assert_eq!(artifact.anchor.height, Height::zero());
             actor.await.expect("syncer actor failed");
+
+            // The handed-off database can still start work under its original context.
+            artifact
+                .databases
+                .context
+                .child("worker")
+                .spawn(|_| async {})
+                .await
+                .expect("the database must outlive the syncer");
         });
     }
 }

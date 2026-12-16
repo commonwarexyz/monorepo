@@ -21,14 +21,11 @@ use commonware_consensus::{
 };
 use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, ContextCell, Handle, Spawner};
+use commonware_runtime::{Clock, ContextCell, Handle, Spawner, poll_once};
 use commonware_utils::{
     Acknowledgement as _, Array, acknowledgement::Exact, channel::fallible::OneshotExt,
 };
-use futures::{
-    FutureExt as _,
-    future::{Either, pending, ready},
-};
+use futures::future::{Either, pending, ready};
 use std::collections::VecDeque;
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -260,13 +257,14 @@ where
         select_loop! {
             self.context,
             on_start => {
-                // A proposal can fail before its task finishes dropping the application.
-                // Check the recorded result before releasing any acknowledgements.
-                if let Some(completion) = durability.completion().now_or_never() {
-                    verifications.check_builds();
-                    if !durability.complete(completion) {
-                        break;
-                    }
+                // A busy mailbox can bypass the waiting path. Check both failures
+                // before releasing receipts or admitting the next block.
+                let completion = poll_once(durability.completion());
+                verifications.check_builds();
+                if let Some(completion) = completion
+                    && !durability.complete(completion)
+                {
+                    break;
                 }
 
                 // Run a prune as soon as its target is durable and the active barrier has finished.
@@ -294,7 +292,7 @@ where
                 // scheduled prune, so keep driving its barrier until the prune can run.
                 let next = if let Some(prune) = pending_prune.take_if(|_| prune_ready) {
                     Either::Left(ready(Some(Step::Prune(prune))))
-                } else if let Ok(message) = self.mailbox.try_recv() {
+                } else if durability.barrier.is_none() && let Ok(message) = self.mailbox.try_recv() {
                     Either::Left(ready(Some(Step::Message(message))))
                 } else {
                     let pruning = pending_prune.is_some();
@@ -308,8 +306,8 @@ where
                     };
                     Either::Right(verifications.drive(async move {
                         select! {
-                            message = receive => message.map(Step::Message),
                             completion = durability.completion() => Some(Step::Barrier(completion)),
+                            message = receive => message.map(Step::Message),
                         }
                     }))
                 };
@@ -357,7 +355,7 @@ where
                             until_stopped(self.context.as_present(), finalize).await
                         else {
                             warn!(height = block.height().get(), "stopped mid-finalization");
-                            return;
+                            break;
                         };
                         let _process = process.enter();
                         debug!(height = block.height().get(), "applied finalized database batch");
@@ -408,7 +406,9 @@ where
             },
         }
 
-        // Either EOF or a stopped flush can race a settled application failure.
+        // Shutdown and mailbox closure can race the last flush or proposal.
+        // Observe ready failures without waiting or releasing any receipts.
+        let _ = poll_once(durability.completion());
         verifications.check_builds();
     }
 }
@@ -2956,25 +2956,39 @@ mod tests {
         });
     }
 
+    #[derive(Clone, Copy)]
+    enum BuildRace {
+        Idle,
+        Interrupted,
+        Durable,
+        NextBlock,
+    }
+
     /// A fatal error or panic stops the actor before it applies or acknowledges
     /// another block, even while the build task is still dropping its clone.
     #[rstest::rstest]
-    #[case::interrupted(false, false)]
-    #[case::durable(true, false)]
-    #[case::next_block(true, true)]
+    #[case::idle(BuildRace::Idle)]
+    #[case::interrupted(BuildRace::Interrupted)]
+    #[case::durable(BuildRace::Durable)]
+    #[case::next_block(BuildRace::NextBlock)]
     fn build_failure_during_clone_cleanup(
-        #[case] durable: bool,
-        #[case] report: bool,
+        #[case] race: BuildRace,
         #[values(false, true)] panics: bool,
     ) {
         let config = commonware_runtime::tokio::Config::new().with_catch_panics(true);
         commonware_runtime::tokio::Runner::new(config).start(|context| async move {
-            // The worker cannot finish dropping the application clone until the actor exits.
+            // Hold the build until the actor reaches the selected wait, then hold its cleanup.
+            let (building, running) = oneshot::channel();
+            let (fail, wait) = std::sync::mpsc::channel();
+            let build = Mutex::new(Some((building, wait)));
             let (started, entered) = oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let cleanup = Mutex::new(Some((started, gate)));
             let app = TestApp::default()
                 .with_build_hook(move || {
+                    let (building, wait) = build.lock().take().unwrap();
+                    building.send(()).unwrap();
+                    wait.recv_timeout(Duration::from_secs(30)).unwrap();
                     assert!(!panics, "injected build panic");
                     Err(ExecutionError::Fatal("failure before cleanup".into()))
                 })
@@ -3010,25 +3024,34 @@ mod tests {
             ));
             assert!(poll!(&mut proposal).is_pending());
             select! {
-                result = entered => result.expect("build clone must reach cleanup"),
-                _ = &mut actor => panic!("cleanup must start before the actor exits"),
+                result = running => result.unwrap(),
+                _ = &mut actor => panic!("build must start before the actor exits"),
             }
 
-            // Wake the actor with a flush result or a new block while cleanup is parked.
-            let _next = report.then(|| {
-                let (ack, receipt) = Exact::handle();
-                let _ = mailbox.report(Update::Block(digested(two), ack));
-                receipt
-            });
-            if durable {
-                flush.send(Ok(())).unwrap();
-            } else {
-                drop(flush);
+            // In the idle case only the failure can wake the actor.
+            let mut entered = entered;
+            fail.send(()).unwrap();
+            if !matches!(race, BuildRace::Idle) {
+                (&mut entered).await.unwrap();
+            }
+            match race {
+                BuildRace::Idle => {}
+                BuildRace::Interrupted => drop(flush),
+                BuildRace::Durable => flush.send(Ok(())).unwrap(),
+                BuildRace::NextBlock => {
+                    let (ack, _waiter) = Exact::handle();
+                    let _ = mailbox.report(Update::Block(digested(two), ack));
+                    flush.send(Ok(())).unwrap();
+                }
             }
             let result = select! {
+                _ = context.sleep(Duration::from_secs(3)) => None,
                 result = &mut actor => Some(result),
                 _ = &mut receipt => None,
             };
+            if matches!(race, BuildRace::Idle) {
+                entered.await.unwrap();
+            }
             release.send(()).expect("worker must still be in cleanup");
 
             // Neither the pending acknowledgement nor a new apply may pass the failure.
@@ -5581,6 +5604,43 @@ mod tests {
             // the actor can finish.
             let _ = actor.await;
             unreachable!("processing must panic on the failed flush");
+        });
+    }
+
+    /// A ready failure must win even if the actor could take another block or exit.
+    #[rstest::rstest]
+    #[case::mailbox_closed(false, false)]
+    #[case::next_block(true, false)]
+    #[case::shutdown(false, true)]
+    fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
+        let config = deterministic::Config::new()
+            .with_timeout(Some(Duration::from_secs(10)))
+            .with_catch_panics(true);
+        deterministic::Runner::new(config).start(|context| async move {
+            // Park the actor with a live barrier and no messages.
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "flush-race", None).await;
+            let one = TestBlock::new(1, 1);
+            let (ack, receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
+            let flush = control.next_flush().await;
+
+            // Schedule both events before the actor runs again.
+            let mut shutdown = std::pin::pin!(context.child("stop").stop(0, None));
+            let (next, _receipt) = Exact::handle();
+            if stop {
+                assert!(poll!(&mut shutdown).is_pending());
+            } else if report {
+                let _ = mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
+            } else {
+                drop(mailbox);
+            }
+            flush.send(Err(RuntimeError::WriteFailed)).unwrap();
+
+            // No further mutation or acknowledgement may pass the failure.
+            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            assert_eq!(control.applied.load(Ordering::Relaxed), 1);
+            assert!(receipt.await.is_err());
         });
     }
 

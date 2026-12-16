@@ -7,7 +7,9 @@
 //!                      shared by digest
 //! ```
 
-use super::{Application, Execution, PrepareBatchesError, ReplayPath, fail_unless_stopped};
+use super::{
+    Application, BuildFailure, Execution, PrepareBatchesError, ReplayPath, fail_unless_stopped,
+};
 use crate::stateful::{ExecutionError, Input, actor::core::Proposal};
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -30,7 +32,7 @@ use std::{
     future::{Future, pending, poll_fn},
     panic::{AssertUnwindSafe, resume_unwind},
     pin::pin,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 use tracing::{Instrument as _, debug, info_span, warn};
 
@@ -78,6 +80,7 @@ where
     /// Template for the application clone each processing call and each build runs on.
     pub(super) app: A,
     pub(super) execution: Execution<E, A>,
+    pub(in crate::stateful::actor) build_failure: Arc<BuildFailure>,
 }
 
 impl<E, A: Application<E>> Clone for Verifier<E, A> {
@@ -85,6 +88,7 @@ impl<E, A: Application<E>> Clone for Verifier<E, A> {
         Self {
             app: self.app.clone(),
             execution: self.execution.clone(),
+            build_failure: self.build_failure.clone(),
         }
     }
 }
@@ -314,14 +318,18 @@ where
     /// block with the wrong parent, round or state commitments.
     pub(in crate::stateful::actor) async fn build<T: Strategy>(
         self,
-        (context, failure): (E, Arc<OnceLock<String>>),
+        context: E,
         strategy: T,
         consensus_context: A::Context,
         ancestry: BoxedAncestry<A::Block>,
         input: Input<A::Input, A::Provider>,
         proposal: &mut Proposal<Digested<A::Block>>,
     ) -> Result<Handoff<Digested<A::Block>>, PrepareBatchesError> {
-        let Self { app, execution } = self;
+        let Self {
+            app,
+            execution,
+            build_failure,
+        } = self;
         let handoff = matches!(proposal, Proposal::Prepare(_));
         let mut cancelled = pin!(poll_fn(|cx| proposal.poll_cancelled(cx)));
         let timer = execution.metrics.propose_duration.timer(&context);
@@ -345,7 +353,7 @@ where
             async move {
                 let record = |result| {
                     if let Err(err @ ExecutionError::Fatal(_)) = &result {
-                        let _ = failure.set(format!("build failed: {err}"));
+                        build_failure.record(format!("build failed: {err}"));
                     }
                     result
                 };
@@ -366,7 +374,7 @@ where
                 match AssertUnwindSafe(invoke).catch_unwind().await {
                     Ok(result) => result,
                     Err(panic) => {
-                        let _ = failure.set(PANIC.into());
+                        build_failure.record(PANIC.into());
                         resume_unwind(panic)
                     }
                 }

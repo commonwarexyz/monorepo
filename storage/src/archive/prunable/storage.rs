@@ -11,7 +11,6 @@ use crate::{
             PrunedPrefix,
             oversized::{
                 Config as OversizedConfig, Oversized, Record as OversizedRecord, SectionReader,
-                wait_for_batch,
             },
         },
     },
@@ -399,7 +398,7 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Sections written since the last sync request.
     pending: BTreeSet<u64>,
 
-    /// Data batches that a later sync must still cover.
+    /// Individual data writes that a later sync must still cover.
     outstanding: Vec<SyncCompletion>,
 
     /// Retired journal positions in the section containing the view's prune floor.
@@ -839,42 +838,39 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         }
     }
 
-    /// Submit dirty sections and retain the batch for later callers. Return a
-    /// previous interruption separately from a failure to submit new work.
-    async fn submit(mut self: Box<Self>) -> Result<(Box<Self>, Result<(), RError>), Error> {
-        // Return the error of a batch that failed, and forget the batches that finished.
-        let mut stopped = None;
+    /// Submit dirty sections and retain every write until it succeeds.
+    async fn submit(mut self: Box<Self>) -> Result<Box<Self>, Error> {
+        // A stopped writer rules out a new submission. Keep checking the other writers
+        // for a failure and leave each receipt available to the caller.
+        let mut stopped = false;
         for i in (0..self.outstanding.len()).rev() {
             match poll_once(self.outstanding[i].clone()) {
                 None => {}
                 Some(Ok(())) => drop(self.outstanding.swap_remove(i)),
-                Some(Err(err @ (RError::Closed | RError::Aborted))) => stopped = Some(err),
+                Some(Err(RError::Closed | RError::Aborted)) => stopped = true,
                 Some(Err(err)) => {
                     self.oversized.check_marker_on_data_error()?;
                     return Err(crate::journal::Error::Runtime(err).into());
                 }
             }
         }
-
-        // Shutdown precludes another flush. Keep later writes pending and report the stopped
-        // batch unless the independent recovery marker already failed.
-        if let Some(err) = stopped {
+        if stopped {
             self.oversized.check_marker_on_data_error()?;
-            return Ok((self, Err(err)));
+            return Ok(self);
         }
 
         // An ended marker leaves the pending writes buffered. Publish only sections
         // for which the journal submitted a data batch.
         let submitted;
         (self.oversized, submitted) = self.oversized.start_sync_tracked(&self.pending).await?;
-        if let Some(batch) = submitted {
+        if submitted.flushed {
             let dirty = std::mem::take(&mut self.pending);
             self.syncs.inc_by(dirty.len() as u64);
             self.publish(&dirty);
-            self.outstanding.push(batch);
+            self.outstanding.extend(submitted.writes);
         }
 
-        Ok((self, Ok(())))
+        Ok(self)
     }
 
     /// See [crate::archive::Archive::next_gap].
@@ -1169,8 +1165,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archiv
     }
 
     async fn sync(self) -> Result<Self, Error> {
-        let (mut archive, submitted) = self.0.submit().await?;
-        submitted.map_err(crate::journal::Error::Runtime)?;
+        let mut archive = self.0.submit().await?;
 
         // The blocking sync has exclusive use of the archive's observers.
         archive.oversized = archive
@@ -1182,18 +1177,16 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> crate::archive::Archiv
     }
 
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
-        let (archive, submitted) = self.0.submit().await?;
-        if let Err(err) = submitted {
-            return Ok((Self(archive), Handle::ready(Err(err))));
-        }
+        let archive = self.0.submit().await?;
 
-        // A detached caller needs its own observers. The archive retains its
-        // copies even if the caller drops the handle before polling it.
+        // Give each caller its own observers. A single section needs at most two receipts.
         let handle = match archive.outstanding.as_slice() {
-            [] | [_] => archive
+            [] => archive.oversized.sync_handle(std::future::ready(Ok(()))),
+            [one] => archive.oversized.sync_handle(one.clone()),
+            [a, b] => archive
                 .oversized
-                .sync_handle(wait_for_batch(archive.outstanding.first().cloned())),
-            batches => archive.oversized.sync_handle(join_syncs(batches.to_vec())),
+                .sync_handle(join_syncs([a.clone(), b.clone()])),
+            writes => archive.oversized.sync_handle(join_syncs(writes.to_vec())),
         };
         Ok((Self(archive), handle))
     }

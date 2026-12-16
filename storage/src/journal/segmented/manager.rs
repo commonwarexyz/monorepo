@@ -24,6 +24,9 @@ use std::{
 };
 use tracing::debug;
 
+/// Receipts in ascending section order. Clean sections have no entry.
+pub(super) type SectionSyncs = Vec<(u64, Handle<()>)>;
+
 /// List stored blob names, treating a missing partition as an empty journal.
 pub(super) async fn stored_names<E: Storage>(
     context: &E,
@@ -483,34 +486,46 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     /// the started sync resurfaces from the buffer on the section's next sync or flushing
     /// operation.
     pub async fn start_sync(
-        mut self,
+        self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
-        // Validate the entire selection before extracting any writer.
         let sections = sections.sections().collect::<BTreeSet<_>>();
-        for &section in &sections {
+        let (manager, writes) = self.start_syncs(&sections).await?;
+        let handles: Vec<_> = writes
+            .into_iter()
+            .map(|(_, handle)| handle.fuse())
+            .collect();
+        Ok((manager, Handle::from_future(join_syncs(handles))))
+    }
+
+    /// Return one receipt per dirty section, in section order. An oversized journal pairs
+    /// each receipt with the other writer for the same section.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        // Validate the entire selection before extracting any writer.
+        for &section in sections {
             self.prune_guard(section)?;
         }
 
-        // Extract only writers with sync work. Restore them once every sync has started.
-        let (dirty, count) = self.extract_dirty(&sections);
+        // Restore the writers only once every sync has started.
+        let (dirty, count) = self.extract_dirty(sections);
         let futures = dirty.into_iter().map(|(section, blob)| async move {
             blob.start_sync()
                 .await
-                .map(|(blob, handle)| ((section, blob), handle.fuse()))
+                .map(|(blob, handle)| (section, blob, handle))
         });
-        let (blobs, handles): (Vec<_>, Vec<_>) = try_join_all(futures)
-            .await
-            .map_err(Error::Runtime)?
-            .into_iter()
-            .unzip();
-        self.blobs.extend(blobs);
+        let started = try_join_all(futures).await.map_err(Error::Runtime)?;
+        let mut writes = Vec::with_capacity(started.len());
+        for (section, blob, handle) in started {
+            self.blobs.insert(section, blob);
+            writes.push((section, handle));
+        }
 
-        // Count every selected section, including reused syncs and clean sections left in place,
-        // matching `sync` and `sync_all`.
+        // Count every selected section, including reused syncs and clean sections left in place.
         self.synced.inc_by(count);
-        let handle = Handle::from_future(join_syncs(handles));
-        Ok((self, handle))
+        Ok((self, writes))
     }
 
     /// Sync all sections to storage.

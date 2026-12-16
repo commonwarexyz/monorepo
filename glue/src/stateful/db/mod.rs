@@ -1804,7 +1804,9 @@ mod tests {
         ManagedDb, ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, SyncEngineConfig,
         TipUpdate, cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
     };
-    use crate::stateful::tests::mocks::{TestMerkleized, TestUnmerkleized, anchor as mock_anchor};
+    use crate::stateful::tests::mocks::{
+        TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
+    };
     use commonware_cryptography::sha256;
     use commonware_macros::select;
     use commonware_runtime::{
@@ -3756,6 +3758,34 @@ mod tests {
             // future is dropped.
             assert!(pending_tx.send(Ok(())).is_err());
             drop(durable);
+        });
+    }
+
+    /// The tuple must include both databases' flushes in the barrier it returns.
+    #[rstest::rstest]
+    fn tuple_finalize_waits_for_both_databases(#[values(false, true)] reverse: bool) {
+        deterministic::Runner::default().start(|_| async move {
+            // Give each database an independently controlled flush.
+            let (left, l) = oneshot::channel();
+            let (right, r) = oneshot::channel();
+            let databases = (
+                Single::from(GatedDb::with_sync(Handle::from_receiver(l))),
+                Single::from(GatedDb::with_sync(Handle::from_receiver(r))),
+            );
+            let (_databases, _, barrier) =
+                DatabaseSet::<deterministic::Context>::finalize(databases).await;
+
+            // Either database can be the last to persist its changes.
+            let (first, last) = if reverse {
+                (right, left)
+            } else {
+                (left, right)
+            };
+            let mut durable = std::pin::pin!(barrier.durable());
+            first.send(Ok(())).unwrap();
+            assert!(durable.as_mut().now_or_never().is_none());
+            last.send(Ok(())).unwrap();
+            assert!(durable.await);
         });
     }
 

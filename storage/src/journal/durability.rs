@@ -3,10 +3,7 @@
 use crate::SyncCompletion;
 use commonware_runtime::{Error, poll_once};
 use commonware_utils::futures::try_join_all;
-use futures::{
-    FutureExt as _,
-    future::{FusedFuture, try_join},
-};
+use futures::future::{FusedFuture, try_join};
 
 /// Require every write for success. A ready failure takes precedence over shutdown.
 pub(crate) async fn join_syncs<F>(mut syncs: impl AsMut<[F]>) -> Result<(), Error>
@@ -39,15 +36,15 @@ where
 }
 
 /// The boundary below which every item is known durable.
-pub(crate) struct Barrier {
+pub(crate) struct Barrier<const N: usize = 1> {
     /// The highest boundary known to be durable.
     boundary: u64,
 
-    /// The boundary captured by the last sync, and its completion.
-    pending: Option<(u64, SyncCompletion)>,
+    /// The boundary of the last flush and one receipt for each writer with work.
+    pending: Option<(u64, [Option<SyncCompletion>; N])>,
 }
 
-impl Barrier {
+impl<const N: usize> Barrier<N> {
     /// Create a tracker starting at `boundary`.
     pub(crate) const fn new(boundary: u64) -> Self {
         Self {
@@ -64,22 +61,38 @@ impl Barrier {
 
     /// Observe the outcome of the last started sync without blocking.
     fn observe(&mut self) {
-        let Some((boundary, completion)) = &mut self.pending else {
+        let Some((boundary, writes)) = &self.pending else {
             return;
         };
-        let Some(result) = completion.now_or_never() else {
-            return;
-        };
-        if result.is_ok() {
-            self.boundary = self.boundary.max(*boundary);
-        }
 
-        // The layer that started a failed sync owns surfacing the failure. A failed observation
-        // cannot advance this proof, so retaining it here would add no information.
-        self.pending = None;
+        // Only success retires the receipts. The owner can still need to distinguish a stopped
+        // writer from a failed sibling, even after another observer has checked this proof.
+        if writes
+            .iter()
+            .flatten()
+            .all(|write| matches!(poll_once(write.clone()), Some(Ok(()))))
+        {
+            self.boundary = self.boundary.max(*boundary);
+            self.pending = None;
+        }
     }
 
-    /// Whether no recorded sync remains unobserved.
+    /// A later append needs the same writers. A repeated request can reuse their receipts.
+    pub(super) fn pending_before(&mut self, boundary: u64) -> bool {
+        self.observe();
+        self.pending
+            .as_ref()
+            .is_some_and(|(end, _)| *end < boundary)
+    }
+
+    /// The individual writes still needed to prove this boundary.
+    pub(super) fn writes(&self) -> impl Iterator<Item = SyncCompletion> + '_ {
+        self.pending
+            .iter()
+            .flat_map(|(_, writes)| writes.iter().flatten().cloned())
+    }
+
+    /// Whether no receipt remains to be observed.
     ///
     /// Call [Self::boundary] first to observe a completion that already resolved.
     pub(crate) const fn settled(&self) -> bool {
@@ -94,10 +107,37 @@ impl Barrier {
         }
     }
 
-    /// Track a sync started at `boundary` without observing its completion.
-    pub(crate) fn record(&mut self, boundary: u64, completion: SyncCompletion) {
-        // Preserve a completed prior proof before replacing its observer.
+    /// Bind a single boundary to all the writers that flushed it.
+    pub(super) fn record_writes(&mut self, boundary: u64, writes: [Option<SyncCompletion>; N]) {
         self.observe();
-        self.pending = Some((boundary, completion));
+        self.pending = Some((boundary, writes));
+    }
+}
+
+impl Barrier {
+    /// Preserve a completed prior proof before replacing its observer.
+    pub(crate) fn record(&mut self, boundary: u64, completion: SyncCompletion) {
+        self.record_writes(boundary, [Some(completion)]);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use commonware_runtime::{Handle, mocks::with_last_budget_unit};
+    use futures::FutureExt as _;
+
+    #[test]
+    fn record_preserves_a_ready_proof_after_cooperative_yield() {
+        // Only the first boundary is durable.
+        let mut barrier = Barrier::new(0);
+        barrier.record(4, Handle::ready(Ok(())).boxed().shared());
+
+        // Spend the last permit just before replacing the proof.
+        with_last_budget_unit(async {
+            Handle::ready(Ok(())).await.unwrap();
+            barrier.record(7, Handle::ready(Err(Error::Closed)).boxed().shared());
+        });
+        assert_eq!(barrier.boundary(), 4);
     }
 }

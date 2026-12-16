@@ -506,18 +506,18 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
             return Ok(self);
         }
 
-        // Own pending writers across their syncs and restore them only after every sync succeeds.
-        let futures: Vec<_> = self
-            .blobs
-            .extract_if(.., |section, _| self.pending.contains(section))
-            .map(|(section, blob)| async move { blob.sync().await.map(|blob| (section, blob)) })
-            .collect();
-        let blobs = try_join_all(futures).await?;
-        self.blobs.extend(blobs);
-
-        // Clear pending sections.
-        self.pending.clear();
-
+        // Every pending section has a writer. Pruning removes both entries together.
+        let syncs = std::mem::take(&mut self.pending)
+            .into_iter()
+            .map(|section| {
+                let blob = self
+                    .blobs
+                    .remove(&section)
+                    .expect("pending section must have a writer");
+                async move { blob.sync().await.map(|blob| (section, blob)) }
+            });
+        let synced = try_join_all(syncs).await?;
+        self.blobs.extend(synced);
         Ok(self)
     }
 

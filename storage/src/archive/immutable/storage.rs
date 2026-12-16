@@ -350,17 +350,6 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         Ok(result)
     }
 
-    /// Initialize the section.
-    fn initialize_section(&mut self, section: u64) {
-        // Create active bit vector
-        let bits = BitMap::zeroes(self.items_per_section);
-
-        // Store record
-        let key = U64::new(ORDINAL_PREFIX, section);
-        self.metadata.put(key, Record::Ordinal(Some(bits)));
-        debug!(section, "initialized section");
-    }
-
     /// See [crate::archive::Archive::put].
     async fn put(mut self: Box<Self>, index: u64, key: K, data: &V) -> Result<Box<Self>, Error> {
         // Ignore duplicates
@@ -368,31 +357,34 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             return Ok(self);
         }
 
-        // Initialize section if it doesn't exist
-        let section = index / self.items_per_section;
-        let ordinal_key = U64::new(ORDINAL_PREFIX, section);
-        if self.metadata.get(&ordinal_key).is_none() {
-            self.initialize_section(section);
-        }
-        let record = self.metadata.get_mut(&ordinal_key).unwrap();
-
-        // Update active bits
-        let done = if let Record::Ordinal(Some(bits)) = record {
-            bits.set(index % self.items_per_section, true);
-            bits.count_ones() == self.items_per_section
-        } else {
-            false
-        };
-        if done {
-            *record = Record::Ordinal(None);
-        }
-
-        // Put in table
+        // Store the value and its cursor before recording membership.
         let cursor;
         (self.freezer, cursor) = self.freezer.put(key, data).await?;
-
-        // Put section and offset in ordinal
         self.ordinal = self.ordinal.put(index, cursor).await?;
+
+        // The ordinal already tracks contiguous runs. Compare offsets because the
+        // last possible section can extend past u64::MAX.
+        let section = index / self.items_per_section;
+        let slot = index % self.items_per_section;
+        let start = index - slot;
+        let full = self
+            .ordinal
+            .next_gap(start)
+            .0
+            .is_some_and(|end| end - start >= self.items_per_section - 1);
+
+        // A full section needs no bitmap in the checkpoint.
+        let key = U64::new(ORDINAL_PREFIX, section);
+        if full {
+            self.metadata.put(key, Record::Ordinal(None));
+        } else if let Some(Record::Ordinal(Some(bits))) = self.metadata.get_mut(&key) {
+            bits.set(slot, true);
+        } else {
+            let mut bits = BitMap::zeroes(self.items_per_section);
+            bits.set(slot, true);
+            self.metadata.put(key, Record::Ordinal(Some(bits)));
+            debug!(section, "initialized section");
+        }
 
         // List the index in the view the next sync publishes.
         let slots = self
@@ -400,10 +392,9 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
             .view_mut()
             .present
             .get_or_insert_with(section, || Slots::Partial(Map::new()));
-        if done {
+        if full {
             *slots = Slots::Full;
         } else if let Slots::Partial(bits) = slots {
-            let slot = index % self.items_per_section;
             *bits.get_or_insert_with(slot / 64, || 0) |= 1 << (slot % 64);
         }
 
