@@ -284,7 +284,7 @@ library LibBMT {
 
             // The working level is temporary memory confined to this assembly block.
             let base := mload(0x40)
-            let limit := add(base, shl(5, count))
+            let length := shl(5, count)
             for { let i := 0 } lt(i, count) { i := add(i, 1) } {
                 mstore(0, add(start, i))
                 mstore(0x20, load(add(data, shl(5, i)), cd))
@@ -361,7 +361,9 @@ library LibBMT {
                 default { hashed := externalHash(0x1c, 0x24, hasher) }
                 valid := and(valid, and(eq(cursor, end), eq(root, hashed)))
             }
-            for { let p := base } lt(p, limit) { p := add(p, 0x20) } { mstore(p, 0) }
+
+            // Copying past the end of calldata clears the working level.
+            calldatacopy(base, calldatasize(), length)
         }
     }
 
@@ -489,7 +491,9 @@ library LibBMT {
                 // Only the first pair reaches the root, so exactly one may remain.
                 valid := and(and(valid, eq(count, 1)), and(eq(cursor, end), eq(root, hashed)))
             }
-            for { let p := base } lt(p, limit) { p := add(p, 0x20) } { mstore(p, 0) }
+
+            // Clear all pairs, including any left by a failed verification.
+            calldatacopy(base, calldatasize(), sub(limit, base))
         }
     }
 
