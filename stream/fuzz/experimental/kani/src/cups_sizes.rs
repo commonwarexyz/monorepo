@@ -1,4 +1,4 @@
-//! `Cups::header_len` and `Cups::record_len` give the sizes of a CUPS record.
+//! `Version::header_len` and `Version::record_len` give the sizes of a CUPS record.
 //!
 //! # Documented contract (asserted in every build: this is the gate)
 //!
@@ -20,24 +20,25 @@
 //! Let `limit = u32::MAX - t`. For `C = ChaCha20Poly1305`, both versions, and EVERY `len`:
 //!
 //! 1. `kani_cups_header_len`: for `len <= limit`, `header_len(len)` returns `varint_len(len + t)`
-//!    for V0 and `4 + t` for V1. stream/src/cups/protocol.rs, `Cups::header_len`: "Returns the size
-//!    of the header that precedes a record carrying `len` payload bytes." Also `Cups::MAX_SIZE ==
-//!    limit`: stream/src/cups/protocol.rs, `Cups::MAX_SIZE` ("Largest supported plaintext message
-//!    ... the payload and tag must fit in a `u32`") and the test `test_max_size_fits_tag`
-//!    (stream/src/cups/protocol.rs) (`MAX_SIZE + TAG_SIZE == u32::MAX`).
+//!    for V0 and `4 + t` for V1. stream/src/cups/protocol.rs, `Version::header_len`: "Returns the
+//!    size of the header that precedes a record carrying `len` payload bytes sealed by `C`." Also
+//!    `Cups::MAX_SIZE == limit`: stream/src/cups/protocol.rs, `Cups::MAX_SIZE` ("Largest supported
+//!    plaintext message ... the payload and tag must fit in a `u32`") and the test
+//!    `test_max_size_fits_tag` (stream/src/cups/protocol.rs) (`MAX_SIZE + TAG_SIZE == u32::MAX`).
 //! 2. `kani_cups_record_len`: for `len <= limit`, `record_len(len)` returns the header size of item
-//!    1 plus `len + t`, with no overflow. stream/src/cups/protocol.rs, `Cups::record_len`: "Returns
-//!    the encoded size of a record carrying `len` payload bytes."
+//!    1 plus `len + t`, with no overflow. stream/src/cups/protocol.rs, `Version::record_len`:
+//!    "Returns the encoded size of a record carrying `len` payload bytes sealed by `C`."
 //! 3. `kani_cups_header_len_panics`: inputs with `len > limit` make `header_len(len)` panic
 //!    (`should_panic`; see below for what that shows).
-//!    stream/src/cups/protocol.rs, `Cups::header_len`: "Panics if `len` exceeds the largest record
-//!    payload, `u32::MAX` minus the tag size."; the test
+//!    stream/src/cups/protocol.rs, `Version::header_len`: "Panics if `len` exceeds the largest
+//!    record payload, `u32::MAX` minus the tag size."; the test
 //!    `test_header_len_rejects_oversized_payload` (stream/src/cups/protocol.rs) expects the panic
 //!    at `len = u32::MAX`.
 //! 4. `kani_cups_record_len_panics`: inputs with `len > limit` make `record_len(len)` panic
 //!    (`should_panic`; see below for what that shows).
-//!    stream/src/cups/protocol.rs, `Cups::record_len`: "Panics if `len` exceeds the largest record
-//!    payload, `u32::MAX` minus the tag size, or if the record size does not fit in a `usize`."
+//!    stream/src/cups/protocol.rs, `Version::record_len`: "Panics if `len` exceeds the largest
+//!    record payload, `u32::MAX` minus the tag size, or if the record size does not fit in a
+//!    `usize`."
 //!
 //! Items 3 and 4 use Kani's `should_panic`: the harness passes when a check related to a panic
 //! fails and no other check fails. That shows that inputs of the class panic, not that EVERY
@@ -55,9 +56,10 @@
 //!
 //! None on `len` (every `usize`). Proven for `C = ChaCha20Poly1305` (`t = 16`), the cipher of the
 //! crate's own tests (stream/src/cups/protocol.rs, the tests' `RecordCipher`) and the only `Cipher`
-//! in the repository, and for the handshake type `()`, which the size functions do not use. `usize`
-//! is 64 bits: the second panic of item 4, a record size that does not fit a `usize`, can only
-//! happen when `usize` is 32 bits, and no input here reaches it.
+//! in the repository. The size functions take no handshake. `Cups::MAX_SIZE` is read for the
+//! handshake type `()`, which it does not use. `usize` is 64 bits: the second panic of item 4, a
+//! record size that does not fit a `usize`, can only happen when `usize` is 32 bits, and no input
+//! here reaches it.
 
 use commonware_codec::FixedSize;
 use commonware_cryptography::{ChaCha20Poly1305, Cipher};
@@ -115,7 +117,7 @@ fn kani_cups_header_len() {
     kani::assume(len <= LIMIT);
     let version = any_version();
 
-    let header = TestCups::new((), version).header_len(len);
+    let header = version.header_len::<RecordCipher>(len);
     assert!(header == expected_header(version, len));
 
     let v0 = version == Version::V0;
@@ -134,7 +136,7 @@ fn kani_cups_record_len() {
     kani::assume(len <= LIMIT);
     let version = any_version();
 
-    let record = TestCups::new((), version).record_len(len);
+    let record = version.record_len::<RecordCipher>(len);
     assert!(record == expected_header(version, len) + len + TAG);
 
     let v0 = version == Version::V0;
@@ -149,7 +151,7 @@ fn kani_cups_record_len() {
 fn kani_cups_header_len_panics() {
     let len: usize = kani::any();
     kani::assume(len > LIMIT);
-    let _ = TestCups::new((), any_version()).header_len(len);
+    let _ = any_version().header_len::<RecordCipher>(len);
 }
 
 #[kani::proof]
@@ -157,7 +159,7 @@ fn kani_cups_header_len_panics() {
 fn kani_cups_header_len_panics_control() {
     let len: usize = kani::any();
     kani::assume(len >= LIMIT);
-    let _ = TestCups::new((), any_version()).header_len(len);
+    let _ = any_version().header_len::<RecordCipher>(len);
     kani::cover!(true, "an input of the class returned (must be satisfied)");
 }
 
@@ -166,7 +168,7 @@ fn kani_cups_header_len_panics_control() {
 fn kani_cups_record_len_panics() {
     let len: usize = kani::any();
     kani::assume(len > LIMIT);
-    let _ = TestCups::new((), any_version()).record_len(len);
+    let _ = any_version().record_len::<RecordCipher>(len);
 }
 
 #[kani::proof]
@@ -174,6 +176,6 @@ fn kani_cups_record_len_panics() {
 fn kani_cups_record_len_panics_control() {
     let len: usize = kani::any();
     kani::assume(len >= LIMIT);
-    let _ = TestCups::new((), any_version()).record_len(len);
+    let _ = any_version().record_len::<RecordCipher>(len);
     kani::cover!(true, "an input of the class returned (must be satisfied)");
 }

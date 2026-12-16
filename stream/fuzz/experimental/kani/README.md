@@ -107,7 +107,7 @@ in the header of each module in `src/`.
 
 | Module | Harnesses | What is proven | Time |
 | ------ | --------- | -------------- | ---- |
-| `cups_sizes` | `kani_cups_header_len`, `kani_cups_record_len` | For both versions and every payload length up to `u32::MAX` minus the tag size: `header_len` is the size of the canonical varint of the length plus the tag (V0) or the 4 bytes of the length plus the tag (V1), as the record layout gives it; `record_len` is that header plus the payload plus the tag, with no overflow; `Cups::MAX_SIZE` is `u32::MAX` minus the tag size. | under 1 s each |
+| `cups_sizes` | `kani_cups_header_len`, `kani_cups_record_len` | For both versions and every payload length up to `u32::MAX` minus the tag size: `Version::header_len` is the size of the canonical varint of the length plus the tag (V0) or the 4 bytes of the length plus the tag (V1), as the record layout gives it; `Version::record_len` is that header plus the payload plus the tag, with no overflow; `Cups::MAX_SIZE` is `u32::MAX` minus the tag size. | under 1 s each |
 | `cups_sizes` | `kani_cups_header_len_panics`, `kani_cups_record_len_panics`, each with `_control` | For both versions, lengths above `u32::MAX` minus the tag size (any `usize`) make both functions panic (`should_panic`: some inputs, not every input; see "Harnesses that must panic"). | under 1 s each |
 
 All harnesses use the cipher `ChaCha20Poly1305` (tag of 16 bytes). Times are Kani's
@@ -164,7 +164,8 @@ Left out because no input on a 64-bit host reaches it:
 - `usize` is 64 bits, as on the machine that runs Kani. Nothing here speaks for 32-bit
   targets.
 - The size functions are proven for the cipher `ChaCha20Poly1305`, the only `Cipher` in the
-  repository, and for the handshake type `()`, which they do not use.
+  repository. They take no handshake. `Cups::MAX_SIZE` is read for the handshake type `()`,
+  which it does not use.
 - A proof is as sound as Kani, CBMC and the solver.
 
 ## Changing the harnesses
