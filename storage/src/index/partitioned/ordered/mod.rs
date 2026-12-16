@@ -224,13 +224,9 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
         if let Some((i, entries)) = sub_keys_of_partition::<P, _>(entries) {
             let partition = &mut self.index.partitions[i - self.offset];
             let items = entries.len();
-            // Reserve exactly the entry count so sparse partitions do not get spare slots.
-            let mut keys = Vec::with_capacity(items);
-            let mut values = Vec::with_capacity(items);
-            for (sub, value) in entries {
-                keys.push(self.index.translator.transform(sub));
-                values.push(value);
-            }
+            let (keys, values) = entries
+                .map(|(sub, value)| (self.index.translator.transform(sub), value))
+                .unzip();
             let distinct = partition.fill(keys, values);
             self.index.state.keys.inc_by(distinct as GaugeValue);
             self.index.state.items.inc_by(items as GaugeValue);
