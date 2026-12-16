@@ -67,11 +67,9 @@ impl<E: Clock + Metrics> Limiter<E> {
         }
     }
 
-    /// Charges the IP quota of `ip`, then the quota of its subnet, then reserves a handshake
-    /// slot.
+    /// Charges the IP quota, then the subnet quota, then tries to reserve a handshake slot.
     ///
-    /// Each step runs only if the steps before it admit the attempt. A rejection keeps the cells
-    /// that the steps before it charged. Returns `None` if a step rejects the attempt.
+    /// Stops at the first rejection and returns `None` without refunding earlier charges.
     pub(crate) fn try_acquire(&mut self, ip: IpAddr) -> Option<Reservation> {
         // Cleanup the rate limiters periodically
         if self.accepted > CLEANUP_INTERVAL {
@@ -207,7 +205,7 @@ mod tests {
                 assert!(limiter.try_acquire(flood).is_none());
             }
 
-            // Each neighbour in the subnet still gets a cell
+            // Each neighbor in the subnet still gets a cell
             for last in 2..=101 {
                 assert!(limiter.try_acquire(ipv4(10, 0, 0, last)).is_some());
             }
@@ -223,14 +221,14 @@ mod tests {
             let quota = Quota::per_hour(NZU32!(1));
             let mut limiter = Limiter::new(&context, NZU32!(8), quota, quota);
 
-            // A neighbour finds the quota of the subnet spent
+            // A neighbor is rejected because the subnet quota is already spent
             assert!(limiter.try_acquire(ipv4(10, 0, 0, 1)).is_some());
-            let neighbour = ipv4(10, 0, 0, 2);
-            assert!(limiter.try_acquire(neighbour).is_none());
+            let neighbor = ipv4(10, 0, 0, 2);
+            assert!(limiter.try_acquire(neighbor).is_none());
             assert_eq!(limiter.subnet_rate_limited.get(), 1);
 
             // The rejected attempt spent the cell of its IP
-            assert!(limiter.try_acquire(neighbour).is_none());
+            assert!(limiter.try_acquire(neighbor).is_none());
             assert_eq!(limiter.ip_rate_limited.get(), 1);
             assert_eq!(limiter.subnet_rate_limited.get(), 1);
         });

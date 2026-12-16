@@ -113,12 +113,11 @@ pub struct Config<U: Upgrader> {
 
     /// Quota for handshake attempts originating from a single IP address.
     ///
-    /// Each address has its own quota, so a source that uses a new IPv6 address for each
-    /// attempt has a full IP quota each time. Addresses in the same subnet share
-    /// [Config::allowed_handshake_rate_per_subnet].
+    /// A source can start each attempt with a full IP quota by using a fresh IPv6 address.
+    /// Addresses in the same subnet share [Config::allowed_handshake_rate_per_subnet].
     ///
-    /// To cap the number of handshakes concurrently attempted for a single
-    /// IP, set this to [Config::handshake_timeout].
+    /// To cap the number of handshakes concurrently attempted for a single IP, set this to
+    /// [Config::handshake_timeout].
     pub allowed_handshake_rate_per_ip: Quota,
 
     /// Quota for handshake attempts originating from a single IP subnet (/24 for IPv4, /48 for
