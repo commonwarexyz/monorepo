@@ -653,6 +653,9 @@ commonware_macros::stability_scope!(BETA {
     /// This trait abstracts over sequential and parallel execution, allowing algorithms
     /// to be written generically and then executed with different strategies depending
     /// on the use case (e.g., sequential for testing/debugging, parallel for production).
+    ///
+    /// An input iterator need not be `Send`, so implementations must advance it on the calling
+    /// thread. The items it yields are `Send` and may be distributed to workers.
     pub trait Strategy: Clone + Send + Sync + fmt::Debug + 'static {
         /// Submit one CPU-bound job to this strategy, running it inline on the calling task when
         /// it is measured cheaper than the round trip of offloading it to the pool.
