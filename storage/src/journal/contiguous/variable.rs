@@ -735,8 +735,9 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let items_per_blob = self.items_per_blob.get();
         let Range { start, end } = super::within(positions, &self.bounds);
         let mut rest = &positions[start..end];
-        let mut spans = Vec::new();
-        let mut offset_spans = Vec::new();
+        let mut budget = super::blobs::Budget::default();
+        let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone());
+        let mut offsets_warm = super::blobs::Warm::new(self.offsets.prefetch_metrics());
         while let Some(&first) = rest.first() {
             let blob = position_to_blob(first, items_per_blob);
             let blob_end = (blob + 1).saturating_mul(items_per_blob);
@@ -760,30 +761,19 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             let (Some(from), Some(to)) = (found[0], to) else {
                 return Either::Left(self.prefetch(positions));
             };
-            spans.push((view, (from, to.saturating_sub(from))));
+            warm.push(view, [(from, to.saturating_sub(from))], &mut budget);
 
             // Reading the span's items uses the offsets from its first through the one it ends at.
             let last = if ends_blob { next - 1 } else { next };
             let ends = [first, last];
             let ends = if last > first { &ends[..] } else { &ends[..1] };
-            offset_spans.extend(self.offsets.spans(ends));
-        }
+            self.offsets
+                .push_spans(ends, &mut offsets_warm, &mut budget);
 
-        let mut budget = super::blobs::Budget::default();
-        let ranges = spans
-            .iter()
-            .chain(&offset_spans)
-            .map(|(blob, span)| (blob, *span));
-        if !budget.fits(ranges) {
-            return Either::Left(self.prefetch(positions));
-        }
-        let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone());
-        for (blob, span) in spans {
-            warm.push(blob, [span], &mut budget);
-        }
-        let mut offsets_warm = super::blobs::Warm::new(self.offsets.prefetch_metrics());
-        for (blob, span) in offset_spans {
-            offsets_warm.push(blob, [span], &mut budget);
+            // The plans read nothing until they run, so one the budget cut short is dropped.
+            if budget.exhausted() {
+                return Either::Left(self.prefetch(positions));
+            }
         }
         let (spans, offset_spans) = (warm.run(), offsets_warm.run());
         Either::Right(async move {
