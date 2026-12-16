@@ -52,10 +52,10 @@ pub enum Role {
     /// Pool worker at this index, polling ordinary tasks. Worker zero runs on
     /// the thread calling [`crate::Runner::start`] and shuts the runner down.
     Pool(u32),
-    /// A worker without a seat that polls only its root: a dedicated worker, a
-    /// blocking worker, or the blocking I/O worker. Nothing that reads a role
-    /// treats them differently, and only a blocking worker has no driver (see
-    /// [`Local::ringless`]). The docs call any of these a solo worker.
+    /// A solo worker: a worker without a seat that polls only its root.
+    /// Dedicated workers, blocking workers and the blocking I/O worker are solo
+    /// workers, and the role does not tell them apart. Only a blocking worker
+    /// has no driver (see [`Local::ringless`]).
     Solo,
 }
 
@@ -126,12 +126,12 @@ impl Local {
     /// the task set whose tasks it polls. It uses the mailbox and timers the
     /// pool created for it and takes the owner's end of its run queue. It
     /// panics if its index is out of range, if `parker` is not the parker the
-    /// pool created for it, or if that end was already taken. A solo worker
-    /// passes no seat, uses `mailbox`, which only the blocking I/O
-    /// worker passes, or creates a mailbox for its word, creates its own
-    /// timers, and has no run queue. It panics if `mailbox` does not notify
-    /// `parker`. An I/O error at startup returns before the run queue's owner
-    /// is taken.
+    /// pool created for it, or if that end was already taken. A pool worker
+    /// passes no `mailbox`. A solo worker passes no seat, creates its own
+    /// timers, and has no run queue. It uses `mailbox` if one is given, which
+    /// only the blocking I/O worker does, and otherwise creates a mailbox for
+    /// its word. It panics if `mailbox` does not notify `parker`. An I/O error
+    /// at startup returns before the run queue's owner is taken.
     pub fn new(
         parker: &Parker,
         ring_size: NonZeroU32,

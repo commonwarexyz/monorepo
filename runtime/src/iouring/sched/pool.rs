@@ -142,8 +142,8 @@
 //! cleanup, so an unwind that skips the runner's shutdown still releases the
 //! barrier.
 //!
-//! No worker closes its mailbox or its timers, drops the messages it took from
-//! its mailbox, or destroys its io_uring ring until every pool worker has
+//! No pool worker closes its mailbox or its timers, drops the messages it took
+//! from its mailbox, or destroys its io_uring ring until every pool worker has
 //! drained the set and finished its last poll, since a task polled on one
 //! worker can hold registrations on another, whose mailbox forwards their
 //! results and whose timers its sleeps poll.
@@ -194,8 +194,8 @@ struct Closing {
     /// Whether worker zero has stopped the pool, which ends the root of every
     /// other worker.
     stopped: bool,
-    /// Workers that have entered the barrier and not yet finished, which may
-    /// still poll a task or clear one from the set.
+    /// Pool workers that have entered the barrier and not yet finished, which
+    /// may still poll a task or clear one from the set.
     active: usize,
 }
 

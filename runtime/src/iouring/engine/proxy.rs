@@ -32,9 +32,9 @@
 //! Destroying the root, on any path, takes the proxy off the thread and then
 //! releases the tickets that an operation still holds, so no request is handed
 //! over or tracked from then on, and an operation that escaped the task reports
-//! closure when polled, even with its result already sent. A dedicated task's
-//! closed worker likewise discards a result it retained, but an operation that
-//! observes its result through a forwarding channel still returns a result
+//! closure when polled, even with its result already sent. A closing worker
+//! with a ring likewise discards a local result it retained, but an operation
+//! that observes its result through a forwarding channel still returns a result
 //! forwarded before the closure. An observer waiting for an escaped operation
 //! is woken once the blocking I/O worker applies the release, and its waker
 //! stays in the operation's channel until the operation is polled or dropped,
@@ -181,9 +181,9 @@ pub struct Ticket {
     /// which only read the release flag, so it needs a cell that is safe to
     /// share and is written at most once.
     id: OnceLock<WaiterId>,
-    /// Set once by whichever releases the request first: its operation's drop,
-    /// or the end of the root that handed it over, after which the operation
-    /// reports closure.
+    /// Set once by whichever releases the request first: its operation, when
+    /// dropped or when a contained panic ends its poll, or the end of the root
+    /// that handed it over, after which the operation reports closure.
     released: AtomicBool,
 }
 
@@ -467,8 +467,8 @@ impl Proxied {
 
         let result = std::task::ready!(polled);
 
-        // The channel's poll runs waker code, so the root can end while it
-        // does. The worker completes requests until it applies that release,
+        // The root can end on its own thread while this poll is inside the
+        // channel. The worker completes requests until it applies that release,
         // so a result taken here may have been sent after the release, and is
         // discarded as well.
         let result = if handoff.ticket.is_released() {

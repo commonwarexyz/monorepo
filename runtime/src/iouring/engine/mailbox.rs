@@ -8,17 +8,20 @@
 //! mailbox returns messages to the sender, so no payload is ever destroyed
 //! under the lock.
 //!
-//! Pool claims and permit grants also notify the worker, without a message.
-//! So the mailbox keeps a mail flag, set by the send that starts a batch and
-//! cleared by the take or close that empties the inbox, both under the lock.
-//! The worker reads it without the lock before it takes a batch, defers kernel
-//! service, or parks, so a notification without mail costs no lock.
+//! Scheduler pool claims and permit grants also notify the worker, without a
+//! message. So the mailbox keeps a mail flag, set by the send that starts a
+//! batch and cleared by the take or close that empties the inbox, both under
+//! the lock. The worker reads it without the lock before it takes a batch,
+//! defers kernel service, or parks, so a notification without mail costs no
+//! lock.
 //!
 //! A mailbox notifies its worker through an [`Unparker`] of the worker's word,
-//! whose [`Parker`](super::park::Parker) the worker owns. The pool's idle state
-//! holds another unparker of the same word and unparks a selected worker
-//! through it, without a message. See the scheduler's [idle] module for parking
-//! order.
+//! whose [`Parker`](super::park::Parker) the worker owns. For a pool worker,
+//! the scheduler's idle state holds another unparker of the same word and
+//! unparks a selected worker through it, without a message. See the scheduler's
+//! [idle] module for parking order. The blocking pool likewise holds an
+//! unparker of a blocking worker's word while its blocking thread waits idle
+//! between tasks.
 //!
 //! A blocking task hands its I/O requests and releases to the blocking I/O
 //! worker through [`Message::Proxy`] (see [`super::proxy`]).
@@ -70,8 +73,8 @@ struct Inbox {
 /// A worker's shared entry point: its inbox and the unparker of its word.
 pub struct Mailbox {
     /// Unparks the worker after a send that starts a batch. Owned here so
-    /// producers can unpark after unlocking. The pool's idle state holds its
-    /// own unparker of the same word.
+    /// producers can unpark after unlocking. The scheduler's idle state, or the
+    /// blocking pool, holds its own unparker of the same word.
     pub unparker: Unparker,
     /// Whether the inbox holds a batch. Written only under the inbox lock and
     /// read without it.

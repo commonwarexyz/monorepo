@@ -1,6 +1,6 @@
-//! Runtime configuration, task placement, worker reservations, pool, search and
-//! park, and cleanup tests, with hooks that pause a pool worker at a point of
-//! its park.
+//! Runtime configuration, task placement, dedicated and blocking reservations,
+//! pool, search and park, and cleanup tests, with hooks that pause a pool
+//! worker at a point of its park.
 
 use super::{
     super::{
@@ -81,7 +81,6 @@ thread_local! {
     /// Whether the next native startup on this thread fails. Worker zero starts
     /// on the runner's thread, so this fails a runner's first worker.
     static FAIL_STARTUP: Cell<bool> = const { Cell::new(false) };
-
 
     /// Shared services of the runner whose pool last started, to observe their release.
     static POOL_SHARED: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) };
@@ -168,7 +167,7 @@ impl Drop for ParkGuard {
 /// runner's shared services or pool.
 #[derive(Clone)]
 pub(super) enum FaultKey {
-    /// Startup faults for any worker of this runner.
+    /// Startup faults for any worker of this runner that creates a ring.
     Shared(Weak<Shared>),
     /// Launch and release faults for this runner's dedicated gate.
     Dedicated(Weak<dedicated::Gate>),
@@ -199,11 +198,13 @@ impl FaultKey {
 
 /// One event intercepted within a selected runner's worker lifecycle.
 pub(super) enum WorkerFault {
-    /// Reject thread creation after taking ownership of its launch.
+    /// Fail the creation of a dedicated or blocking thread, as a failed thread
+    /// creation would.
     Launch,
     /// Fail io_uring ring initialization on the newly created worker thread.
     Startup,
-    /// Pause a worker after it releases its reservation.
+    /// Run a callback on the thread that drops a reservation, once its
+    /// dedicated gate or blocking pool is unlocked.
     AfterRelease(Box<dyn FnOnce() + Send>),
     /// Pause a blocking thread that has given up its slot, before it exits.
     BeforeBlockingExit(Box<dyn FnOnce() + Send>),
@@ -374,7 +375,8 @@ impl ReservationOwner {
     }
 }
 
-/// Rejected future whose destructor checks that worker tracking still covers it.
+/// Future of a failed launch whose destructor checks that its reservation still
+/// counts it.
 struct RejectedPayload {
     /// Gate or blocking pool kept unlocked with one reservation during disposal.
     owner: ReservationOwner,
@@ -778,8 +780,8 @@ fn endless_spinner() -> SpinnerConfig {
     }
 }
 
-/// A waker whose destruction panics, so releasing its timer fails the worker
-/// that holds it.
+/// A waker whose destruction panics, so the worker that destroys it, by
+/// releasing its timer or running a deferred drop, fails.
 pub(super) struct PanicOnDrop;
 
 impl ArcWake for PanicOnDrop {
@@ -789,7 +791,7 @@ impl ArcWake for PanicOnDrop {
 impl Drop for PanicOnDrop {
     fn drop(&mut self) {
         if !thread::panicking() {
-            panic!("injected pool worker failure during shutdown");
+            panic!("injected worker failure");
         }
     }
 }
@@ -1780,8 +1782,9 @@ fn test_dedicated_and_blocking_parents_can_wait_for_ordinary_descendants() {
                             sender.send(thread::current().id()).unwrap();
                         });
 
-                        // The root awaits this parent asynchronously, leaving the ordinary
-                        // worker available while the parent's thread blocks.
+                        // The root awaits this parent asynchronously, leaving
+                        // worker zero free to run the child while the parent's
+                        // thread blocks.
                         assert_eq!(receiver.recv_timeout(TEST_TIMEOUT).unwrap(), ordinary);
                     }
                 })
@@ -1829,9 +1832,9 @@ fn test_aborted_context_skips_factories_for_every_placement() {
             Execution::Dedicated,
             Execution::Shared(true),
         ] {
-            let mut rejected = context.child("rejected");
-            rejected.execution = execution;
-            let handle = rejected.spawn(|_| -> Ready<()> {
+            let mut refused = context.child("refused");
+            refused.execution = execution;
+            let handle = refused.spawn(|_| -> Ready<()> {
                 panic!("an aborted context must not invoke its factory");
             });
 
@@ -1871,10 +1874,11 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
 #[test]
 fn test_closed_gate_and_blocking_pool_skip_factories() {
     Runner::new(config()).start(|context| async move {
-        // Leave supervision open so rejection must come from each gate.
+        // Leave supervision open so the refusal must come from the dedicated
+        // gate and then from the blocking pool.
         context.shared.dedicated.close();
         let dedicated = context
-            .child("rejected_dedicated")
+            .child("refused_dedicated")
             .dedicated()
             .spawn(|_| -> Ready<()> {
                 panic!("a closed dedicated gate must not invoke its factory");
@@ -1896,7 +1900,7 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
 
         context.shared.blocking.close();
         let blocking = context
-            .child("rejected_blocking")
+            .child("refused_blocking")
             .shared(true)
             .spawn(|_| -> Ready<()> {
                 panic!("a closed blocking pool must not invoke its factory");
@@ -1907,7 +1911,7 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
 }
 
 #[test]
-fn test_closed_runner_rejects_blocking_spawn_before_factory() {
+fn test_closed_runner_refuses_blocking_spawn_before_factory() {
     let escaped = Runner::new(config()).start(|context| async { context });
     let drops = Arc::new(AtomicUsize::new(0));
     let payload = DropCount(drops.clone());
@@ -1917,7 +1921,7 @@ fn test_closed_runner_rejects_blocking_spawn_before_factory() {
         .shared(true)
         .spawn(move |_| -> Ready<()> {
             let _payload = payload;
-            panic!("closed worker invoked user closure");
+            panic!("a closed runner must not invoke its factory");
         });
 
     assert!(matches!(block_on(handle), Err(Error::Closed)));
@@ -1927,19 +1931,19 @@ fn test_closed_runner_rejects_blocking_spawn_before_factory() {
 #[test]
 fn test_dedicated_reservation_before_close_remains_counted_until_release() {
     let gate = Arc::new(dedicated::Gate::default());
-    let worker_gate = gate.clone();
+    let holder_gate = gate.clone();
     let (reserved, reserving) = mpsc::channel();
     let (release, released) = mpsc::channel();
 
-    let worker = thread::spawn(move || {
-        let reservation = worker_gate.reserve().unwrap();
+    let holder = thread::spawn(move || {
+        let reservation = holder_gate.reserve().unwrap();
         reserved.send(()).unwrap();
         released.recv_timeout(TEST_TIMEOUT).unwrap();
         drop(reservation);
     });
 
-    // Close only after the worker owns a reservation. Closure rejects new
-    // reservations while retaining responsibility for this worker.
+    // Close only after the holder thread owns a reservation. Closure refuses
+    // new reservations and keeps counting this one.
     reserving.recv_timeout(TEST_TIMEOUT).unwrap();
     gate.close();
     assert_eq!(gate.state().live, 1);
@@ -1960,18 +1964,18 @@ fn test_dedicated_reservation_before_close_remains_counted_until_release() {
     // Releasing the last reservation permits the gate wait to finish.
     release.send(()).unwrap();
     completion.recv_timeout(TEST_TIMEOUT).unwrap();
-    worker.join().unwrap();
+    holder.join().unwrap();
     waiter.join().unwrap();
 
     assert_eq!(gate.state().live, 0);
 }
 
 #[test]
-fn test_dedicated_closure_before_reservation_rejects_without_tracking() {
+fn test_dedicated_closure_before_reservation_refuses_without_counting() {
     let gate = Arc::new(dedicated::Gate::default());
     gate.close();
-    let worker_gate = gate.clone();
-    thread::spawn(move || assert!(worker_gate.reserve().is_none()))
+    let holder_gate = gate.clone();
+    thread::spawn(move || assert!(holder_gate.reserve().is_none()))
         .join()
         .unwrap();
 
@@ -2017,7 +2021,8 @@ fn test_shutdown_does_not_wait_for_an_unpublished_ordinary_factory() {
 
 #[test]
 fn test_reservation_covers_factory_construction_through_shutdown() {
-    /// Signal worker registration closure while ordinary tasks are destroyed.
+    /// Signal, while ordinary tasks are destroyed, that the dedicated gate and
+    /// the blocking pool have closed.
     struct Closing(mpsc::Sender<()>);
 
     impl Drop for Closing {
@@ -2037,8 +2042,9 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
 
         let runner = thread::spawn(move || {
             Runner::new(config()).start(|context| async move {
-                // Ordinary task disposal follows registry closure. Its signal
-                // observes shutdown without depending on root Drop ordering.
+                // Ordinary task disposal follows the closure of the dedicated
+                // gate and the blocking pool. Its signal observes shutdown
+                // without depending on root Drop ordering.
                 let closing = Closing(closing);
                 context
                     .child("shutdown_witness")
@@ -2068,7 +2074,8 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
             });
         });
 
-        // Worker registration is closed while the foreign factory remains blocked.
+        // The dedicated gate or blocking pool is closed while the foreign
+        // factory remains blocked.
         let (dedicated, blocking, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
         closed.recv_timeout(TEST_TIMEOUT).unwrap();
         if matches!(execution, Execution::Dedicated) {
@@ -2081,8 +2088,8 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
         assert!(!runner.is_finished());
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
-        // The reservation covers construction through rejected publication and
-        // disposal.
+        // The reservation covers construction through the refused launch and
+        // its disposal.
         release.send(()).unwrap();
         let handle = publisher.join().unwrap();
         runner.join().unwrap();
@@ -2150,7 +2157,7 @@ impl<F: FnOnce()> Drop for RefusedLaunchDrop<F> {
     }
 }
 
-/// An ordinary spawn whose factory returns after shutdown closes registration
+/// An ordinary spawn whose factory returns after shutdown closes the task set
 /// and before the supervision tree is aborted is refused and dropped unpolled
 /// on its caller, where a reentrant destructor works and a panicking one
 /// unwinds to the caller's boundary.
@@ -2256,8 +2263,8 @@ fn test_ordinary_spawn_refused_between_close_and_abort() {
     }
 }
 
-/// A dedicated spawn whose factory returns after shutdown closes registration
-/// and before the supervision tree is aborted starts no thread, aborts its
+/// A dedicated spawn whose factory returns after shutdown closes the dedicated
+/// gate and before the supervision tree is aborted starts no thread, aborts its
 /// subtree, and drops unpolled on its caller before releasing its reservation.
 #[test]
 fn test_dedicated_launch_refused_between_close_and_abort() {
@@ -2530,7 +2537,7 @@ fn test_root_shutdown_cancels_descendants_across_workers() {
 }
 
 #[test]
-fn test_completed_dedicated_worker_does_not_close_sibling_registry() {
+fn test_completed_dedicated_task_leaves_dedicated_spawns_open() {
     Runner::new(config()).start(|context| async move {
         context
             .child("first")
@@ -2576,7 +2583,8 @@ pub(super) async fn until_blocking(context: &Context, done: impl Fn(&blocking::S
 }
 
 /// A receive of one byte on `fd`, without a deadline, registered on the current
-/// worker.
+/// worker, or handed through the proxy to the blocking I/O worker on a blocking
+/// thread.
 pub(super) fn register_recv(fd: Arc<OwnedFd>) -> Operation {
     Operation::register(Request::Recv(RecvRequest {
         fd,
@@ -2750,8 +2758,9 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
             release.send(()).unwrap();
             task.await.unwrap();
 
-            // Task completion can precede worker cleanup. Wait for registrations
-            // to retire before inspecting notifications.
+            // Task completion can precede the dedicated worker's cleanup. Wait
+            // for its reservation, released after that cleanup, before
+            // inspecting notifications.
             poll_fn(|cx| {
                 if context.shared.dedicated.state().live == 0 {
                     Poll::Ready(())
@@ -2788,7 +2797,7 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
 }
 
 #[test]
-fn test_creation_failure_destroys_payload_before_releasing_tracking() {
+fn test_creation_failure_destroys_payload_before_releasing_its_reservation() {
     for (dedicated, panic_on_drop) in [(false, false), (false, true), (true, false), (true, true)] {
         Runner::new(config()).start(|context| async move {
             let drops = Arc::new(AtomicUsize::new(0));
@@ -2835,8 +2844,9 @@ fn test_creation_failure_destroys_payload_before_releasing_tracking() {
 }
 
 #[test]
-fn test_launch_failure_destroys_reentrant_payload_after_unlocking_registry() {
-    /// Retry worker creation from a rejected capture's destructor.
+fn test_launch_failure_destroys_reentrant_payload_after_unlocking() {
+    /// Spawn into the same placement again from the destructor of a capture
+    /// whose launch failed.
     struct ReentrantDrop {
         /// Context consumed by the nested spawn.
         context: Option<Context>,
@@ -3585,8 +3595,8 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
         });
     });
 
-    // Destruction has started, but shutdown still owes this worker's
-    // reservation.
+    // Destruction has started, but shutdown still waits for this dedicated
+    // task's reservation.
     let gate = received.recv_timeout(TEST_TIMEOUT).unwrap();
     entering.recv_timeout(TEST_TIMEOUT).unwrap();
     assert!(gate.state().closed);
@@ -3600,8 +3610,8 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
 }
 
 #[test]
-fn test_shutdown_waits_for_workers_without_observing_late_panics() {
-    /// Signal the end of root execution before allowing a worker failure to publish.
+fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
+    /// Signal the end of root execution before letting a late failure publish.
     struct RootWithLatePublisher {
         /// Notify the publisher when root destruction begins.
         dropped: Option<mpsc::Sender<()>>,
@@ -3654,8 +3664,9 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
                         let panicker = context.shared.panicker.clone();
                         let (dropped, root_dropped) = mpsc::channel();
                         let publisher = thread::spawn(move || {
-                            // Root destruction ends execution. Shutdown still waits
-                            // for this publisher to release its worker responsibility.
+                            // Root destruction ends execution. Shutdown still
+                            // waits for this publisher to release its
+                            // reservation.
                             root_dropped.recv_timeout(TEST_TIMEOUT).unwrap();
                             publishing.send(()).unwrap();
                             released.recv_timeout(TEST_TIMEOUT).unwrap();
@@ -3699,7 +3710,7 @@ fn test_shutdown_waits_for_workers_without_observing_late_panics() {
 }
 
 #[test]
-fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
+fn test_dedicated_worker_releases_storage_and_durable_io_before_its_reservation() {
     let cfg = config();
     let directory = cfg.storage_directory().clone();
     let (released, after_release) = mpsc::channel();
@@ -3711,8 +3722,9 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
         let fault = inject_worker_fault(
             FaultKey::Dedicated(Arc::downgrade(&gate)),
             WorkerFault::AfterRelease(Box::new(move || {
-                // Keep the guard and thread-entry locals alive after count zero,
-                // so their destruction cannot hide a retained Shared reference.
+                // Keep the dropping reservation and the thread's locals alive
+                // after the live count reaches zero, so their destruction
+                // cannot hide a retained Shared reference.
                 let _ = released.send(());
                 let _ = finished.recv_timeout(TEST_TIMEOUT);
             })),
@@ -3734,7 +3746,8 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
         (shared, gate, fault)
     });
 
-    // Tracking reached zero while thread-entry locals are deliberately held alive.
+    // The live count reached zero while the thread's locals are deliberately
+    // held alive.
     after_release.recv_timeout(TEST_TIMEOUT).unwrap();
     assert_eq!(gate.state().live, 0);
     assert!(shared.upgrade().is_none());
@@ -3746,7 +3759,7 @@ fn test_worker_releases_storage_and_durable_io_before_tracking_ends() {
         .unwrap();
     contender
         .try_lock()
-        .expect("runtime cleanup must release storage before tracking ends");
+        .expect("runtime cleanup must release storage before the reservation is released");
     let bytes = fs::read(
         directory
             .join("partition")
@@ -4114,8 +4127,9 @@ fn test_cleanup_runs_released_wakers_before_waiting_for_retained_io() {
 
             drop(middle);
 
-            // A dedicated worker retains a sync that waits for the permit, then
-            // cleans up with the first sleep's drop in its callback batch.
+            // A solo worker on another thread retains a sync that waits for the
+            // permit, then cleans up with the first sleep's drop in its
+            // callback batch.
             let file = file.clone();
             let permit = permit.clone();
             let released = released.clone();
@@ -4298,8 +4312,9 @@ fn test_finished_worker_tls_can_wait_for_live_root_work() {
 
     impl Drop for OnExit {
         fn drop(&mut self) {
-            // Awaiting done_rx keeps worker registration open during TLS destruction.
-            // A panic escaping this TLS destructor would abort the process.
+            // Awaiting done_rx keeps the root, and so the task set, open during
+            // TLS destruction. A panic escaping this TLS destructor would abort
+            // the process.
             let context = self.context.take().unwrap();
             let release = self.release.take().unwrap();
             let handle = context.spawn(move |_| async move {
@@ -4338,8 +4353,9 @@ fn test_finished_worker_tls_can_wait_for_live_root_work() {
             .await
             .unwrap();
 
-        // The first worker now blocks in native TLS, outside runtime tracking.
-        // Another worker can start while the root releases the ordinary task.
+        // The first worker's thread blocks in native TLS destruction, after its
+        // reservation is released. Another worker can start while the root
+        // releases the ordinary task.
         entered_rx.await.unwrap();
         let second = context
             .child("second_worker")
@@ -6055,9 +6071,7 @@ fn test_pool_worker_failure_during_shutdown_fails_the_runner() {
         });
     }));
     let panic = result.expect_err("a pool worker failure during shutdown must fail the runner");
-    assert!(
-        extract_panic_message(&*panic).contains("injected pool worker failure during shutdown")
-    );
+    assert!(extract_panic_message(&*panic).contains("injected worker failure"));
     drop(handle.lock().take());
     kept.check();
 }
@@ -6780,10 +6794,11 @@ fn test_catch_up_callbacks_after_a_search_finds_work_run_with_no_search_count() 
     catch_up_callback_after_the_count_returns(CatchUp::AfterSearch);
 }
 
-/// A paged replay keeps reads in flight between fills. The task that issued them may close its
-/// worker before they are observed, which discards their registrations whether they are still
-/// pending or have landed unobserved. The replay then reads those pages again on demand, so a
-/// partly consumed replay handed to another task still yields every byte.
+/// A paged replay keeps reads in flight between fills. The task that issued them may end before
+/// they are observed, which closes its dedicated worker or releases them through its proxy,
+/// discarding their registrations whether they are still pending or have landed unobserved. The
+/// replay then reads those pages again on demand, so a partly consumed replay handed to another
+/// task still yields every byte.
 #[rstest::rstest]
 fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
     #[values(false, true)] dedicated: bool,
@@ -6797,8 +6812,9 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
     use commonware_utils::{NZU16, NZUsize};
 
     Runner::new(config()).start(|context| async move {
-        // A sixteen page replay buffer over sixty-four pages splits into four page batches, so
-        // the child's first fill leaves three batches in flight on its worker.
+        // A sixteen page replay buffer over sixty-four pages splits into four page batches, so the
+        // child's first fill leaves three batches in flight on its dedicated worker or on the
+        // blocking I/O worker.
         const PAGE: u16 = 64;
         let physical = PAGE as usize + CHECKSUM_SIZE as usize;
         let buffer = 16 * physical;
@@ -6830,8 +6846,8 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
             .await
             .unwrap();
 
-        // Handle completion can precede worker cleanup. Wait for the worker to retire so its
-        // registrations are gone before the replay is driven again.
+        // Handle completion can precede the task's cleanup. Wait for its reservation, released
+        // after that cleanup, so its registrations are gone before the replay is driven again.
         poll_fn(|cx| {
             let done = if dedicated {
                 context.shared.dedicated.state().live == 0

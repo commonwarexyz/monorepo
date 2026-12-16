@@ -3,10 +3,11 @@
 //!
 //! [`Panics::contain`] confines a panic to the task whose poll or destructor
 //! raised it. [`Panics::run`] and [`Panics::retain`] keep the first failure
-//! that ends a worker, which the worker reports after its cleanup, and leak
-//! later ones, since their destructors may panic. That failure can come from a
-//! callback of the worker's batch ([`Deferred::run`]), from its root, or from
-//! its cleanup.
+//! that ends a worker, which the worker retains through its cleanup and then
+//! reports, except that a resident worker reports a drive failure first, since
+//! its cleanup may wait for worker zero. They leak later failures, since their
+//! destructors may panic. The first failure can come from a callback of the
+//! worker's batch ([`Deferred::run`]), from its root, or from its cleanup.
 //!
 //! Task polls, the worker's callback batch and the workers use this module, so
 //! it is a leaf that imports nothing from `iouring`, like the slab and the
@@ -20,7 +21,8 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-/// Panic payload reported after mandatory worker cleanup.
+/// Panic payload that a worker retains through its cleanup and reports to the
+/// runner or the spawner's panicker.
 pub type Panic = Box<dyn Any + Send + 'static>;
 
 /// Retain the first panic while allowing the remaining cleanup to run.

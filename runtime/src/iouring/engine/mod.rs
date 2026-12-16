@@ -1,7 +1,7 @@
 //! The I/O engine: one worker's io_uring ring, the requests on it, and the ways
 //! the worker's thread blocks and is notified.
 //!
-//! Each worker with a ring, which is every worker but a blocking task's, owns
+//! Each worker with a ring, which is every worker but a blocking worker, owns
 //! one [`Driver`](driver::Driver), created and dropped on its own thread. Only
 //! that thread enters the ring and advances its requests. Other threads hand it
 //! owned messages through its [`Mailbox`](mailbox::Mailbox) and notify it
@@ -38,10 +38,11 @@
 //! - [`mailbox`]: owned messages from other threads (a root wake, a forwarding
 //!   channel, a cancellation, or a [`proxy::Message`]), which notify the
 //!   worker once per batch.
-//! - [`proxy`]: the handoff of a blocking task's requests to the blocking I/O
+//! - [`proxy`]: the handoff of a blocking worker's requests to the blocking I/O
 //!   worker: [`Message`](proxy::Message), the [`Admission`](proxy::Admission)
-//!   and its [`Ticket`](proxy::Ticket), the proxy that a blocking task's root
-//!   keeps on its thread, and the operation's end of a handed-over request.
+//!   and its [`Ticket`](proxy::Ticket), the [`Scope`](proxy::Scope) that keeps
+//!   a proxy on the blocking thread while a root lives, and
+//!   [`Proxied`](proxy::Proxied), an operation's end of a handed-over request.
 //! - [`sockaddr`]: native socket addresses for connect and accept.
 //!
 //! # A request, from admission to its result
@@ -94,10 +95,9 @@
 //! observed on its word before it last checked for work. Another thread makes a
 //! condition visible and then unparks that word: a mailbox batch, a durability
 //! permit granted to the driver, the scheduler's claim of an idle pool worker,
-//! or a queued blocking task or pool closure that the runtime's blocking pool
-//! publishes to an idle blocking thread. A blocking worker has
-//! no ring, so it always waits in a thread futex wait. [`park`] describes the
-//! word's protocol.
+//! or, for an idle blocking thread, a blocking task queued in the blocking pool
+//! or the blocking pool's closing. A blocking worker has no ring, so it always
+//! waits in a thread futex wait. [`park`] describes the word's protocol.
 //!
 //! # Imports
 //!

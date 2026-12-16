@@ -17,18 +17,19 @@
 //! nothing to run can steal half of another worker's queued tasks, rounded
 //! down, so a task queued alone behind a long poll waits for it.
 //!
-//! Each dedicated task receives a supervised thread and io_uring ring. Blocking
-//! tasks run on up to [`Config::with_max_blocking_threads`] blocking threads,
-//! one task at a time on each. The runner starts
-//! [`Config::with_min_blocking_threads`] of them, none by default, and keeps
-//! that many while idle. Any others exit once they have waited idle for
-//! [`Config::with_blocking_keep_alive`], 10 seconds by default. Blocking tasks
-//! beyond the limit wait for a thread to finish its task, and blocking threads
-//! take them in the order their spawns queue them, once their task factories
-//! have returned. Thread-local values on a blocking thread outlive its tasks,
-//! and their destructors run when the thread exits. Ordinary descendants of
-//! dedicated and blocking tasks execute on the pool. Task factories run
-//! synchronously on the thread that calls [`crate::Spawner::spawn`].
+//! Each dedicated task runs as the root of a dedicated worker, on a thread with
+//! an io_uring ring of its own. Blocking tasks run on up to
+//! [`Config::with_max_blocking_threads`] blocking threads, one task at a time
+//! on each. The runner starts [`Config::with_min_blocking_threads`] of them,
+//! none by default, and keeps that many while idle. Any others exit once they
+//! have waited idle for [`Config::with_blocking_keep_alive`], 10 seconds by
+//! default. Blocking tasks beyond the limit wait for a thread to finish its
+//! task, and blocking threads take them in the order their spawns queue them,
+//! once their task factories have returned. Thread-local values on a blocking
+//! thread outlive its tasks, and their destructors run when the thread exits.
+//! Ordinary descendants of dedicated and blocking tasks execute on the pool.
+//! Task factories run synchronously on the thread that calls
+//! [`crate::Spawner::spawn`].
 //!
 //! Blocking threads have no io_uring ring, so the kernel's io_uring resources
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
@@ -114,13 +115,14 @@
 //!
 //! # Shutdown
 //!
-//! On shutdown, the runner rejects new tasks and the I/O of pool tasks, aborts
-//! supervised tasks, and drains registered I/O before returning. Dedicated and
-//! blocking tasks still running can register I/O until they end. The first poll
-//! registers an I/O request with its worker. Registered storage writes, syncs,
-//! and resizes run to completion even if their futures are dropped while still
-//! queued. For pending reads and network operations, dropping the future or
-//! closing the worker requests cancellation.
+//! On shutdown, the runner refuses new tasks, including dedicated and blocking
+//! spawns whose factories return after shutdown begins, and the I/O of pool
+//! tasks, aborts supervised tasks, and drains registered I/O before returning.
+//! Dedicated and blocking tasks still running can register I/O until they end.
+//! The first poll registers an I/O request with its worker. Registered storage
+//! writes, syncs, and resizes run to completion even if their futures are
+//! dropped while still queued. For pending reads and network operations,
+//! dropping the future or closing the worker requests cancellation.
 //!
 //! Shutdown waits for all workers to finish runtime cleanup and failure
 //! publication, including the blocking I/O worker, with no timeout. The runner

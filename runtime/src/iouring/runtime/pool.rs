@@ -2,14 +2,15 @@
 //! cleanup.
 //!
 //! Each runner polls ordinary tasks on a pool of workers: worker zero on the
-//! thread calling [`crate::Runner::start`], and workers `1..n` on threads named
-//! `iou-pool-{n}` managed by [`Threads`].
+//! thread calling [`crate::Runner::start`], and each other worker on a thread
+//! named `iou-pool-{index}`, which [`Threads`] starts and joins.
 //!
 //! This module holds the runtime layer of pool workers: their OS threads, the
-//! ordinary-task polling slice and steal/park helpers on [`Worker`], and the
-//! pool-worker shutdown barrier sequence. The scheduling structure that every
-//! task and thread reaches ([`Pool`], run queues, global queue, idle state,
-//! timers, and the shutdown barrier state) lives in [`sched::pool`].
+//! polling of ordinary tasks and the steal before parking on [`Worker`], and a
+//! pool worker's shutdown cleanup ([`Worker::cleanup_pool`]). The scheduling
+//! structure that every task and thread reaches ([`Pool`], run queues, global
+//! queue, idle state, timers, and the shutdown barrier state) lives in
+//! [`sched::pool`].
 //!
 //! [`sched::pool`]: crate::iouring::sched::pool
 

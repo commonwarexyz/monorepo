@@ -3,13 +3,13 @@
 //!
 //! ## Architecture
 //!
-//! Ring-backed operations register requests with the worker that first polls them. A
-//! blocking task's worker has no ring and hands them to the runtime's blocking I/O
-//! worker instead. Requests stay on that worker, which forwards completion through a
-//! channel when their futures are polled on another thread. The blocking I/O worker
-//! always forwards it. Connected socket halves and listeners retain descriptors and
-//! buffering policy. They own no ring and can move between workers. Moving a future
-//! does not keep its original worker alive.
+//! Ring-backed operations register requests with the worker that first polls them,
+//! except that a blocking worker has no ring and hands them to the runtime's blocking
+//! I/O worker. A request stays on the worker whose ring performs it. That worker
+//! forwards completion through a channel when the operation is polled on another
+//! thread, and the blocking I/O worker always does. Connected socket halves and
+//! listeners retain descriptors and buffering policy. They own no ring and can move
+//! between workers. Moving a future does not keep its original worker alive.
 //!
 //! Accept first tries a nonblocking syscall. Only an empty accept queue registers
 //! a single-shot readiness request, and cancellation cannot consume a connection.

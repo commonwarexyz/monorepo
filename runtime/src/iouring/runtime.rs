@@ -1,14 +1,12 @@
 //! Worker execution and runner-wide lifecycle.
 //!
-//! A [pool] of workers polls ordinary tasks, worker zero on the calling thread
-//! and the others on threads of their own. Each dedicated task gets a separate
-//! thread and io_uring ring. Blocking tasks run one at a time on blocking
-//! threads, each as the root of its blocking worker, which has no ring and
-//! whose I/O the blocking I/O worker performs. All workers share configuration
-//! and services through [`Shared`], while execution state stays in each
-//! worker's [`Local`].
-//!
-//! [pool]: super::sched::pool
+//! A pool of workers ([`pool`]) polls ordinary tasks, worker zero on the
+//! calling thread and the others on threads of their own named
+//! `iou-pool-{index}`. Each dedicated task gets a separate thread and io_uring
+//! ring. Blocking tasks run one at a time on blocking threads, each as the root
+//! of its blocking worker, which has no ring and whose I/O the blocking I/O
+//! worker performs. All workers share configuration and services through
+//! [`Shared`], while execution state stays in each worker's [`Local`].
 //!
 //! ## Layout
 //!
@@ -20,8 +18,9 @@
 //!   polling, stealing, and pool shutdown cleanup.
 //! - [`dedicated`]: dedicated tasks' launch gate ([`dedicated::Gate`]) and
 //!   thread launch.
-//! - [`blocking`]: the blocking thread pool ([`blocking::Pool`]), blocking
-//!   threads and ringless worker lifecycle, and the blocking I/O worker.
+//! - [`blocking`]: the blocking pool ([`blocking::Pool`]), blocking threads and
+//!   their blocking workers, and the blocking I/O worker
+//!   ([`blocking::IoWorker`]).
 //!
 //! [operation](super::operation) holds the futures that the storage and network
 //! adapters await. These build on two directories:
@@ -56,7 +55,8 @@
 //!   |     |     `-- State (closed flag, live dedicated task count)
 //!   |     +-- blocking::Pool <----------- blocking::Reservation, ThreadGuard
 //!   |     |     `-- State (closed flag, reservation, slot and thread counts,
-//!   |     |           idle blocking threads, queued blocking tasks)
+//!   |     |           idle blocking threads, queued blocking tasks,
+//!   |     |           thread name numbers)
 //!   |     `-- the blocking I/O worker's mailbox
 //!   `-- supervision tree
 //!
@@ -150,9 +150,11 @@
 //! blocking spawn:
 //!   blocking::Pool::reserve --> factory --> blocking::Pool::submit
 //!                                             +-- closed --> abort, drop unpolled
-//!                                             +-- idle thread --> wake it
-//!                                             +-- below the limit --> new thread
-//!                                             `-- otherwise --> wait in the queue
+//!                                             `-- open --> queue, then wake an idle thread
+//!                                                          or start one below the limit
+//!                                                                 |
+//!                                                                 v
+//!                                     a blocking thread takes the oldest queued task
 //!                                                                 |
 //!                                                                 v
 //!                                              Launch::run (blocking worker, no ring)
@@ -161,8 +163,8 @@
 //!                          drop blocking::Reservation --> next queued task, or wait idle
 //! ```
 //!
-//! Each placement's reservation ([`dedicated::Reservation`] or
-//! [`blocking::Reservation`]) keeps the launch counted from before factory
+//! A dedicated or blocking spawn's reservation ([`dedicated::Reservation`] or
+//! [`blocking::Reservation`]) keeps its launch counted from before factory
 //! construction until worker cleanup and failure reporting finish. It retains
 //! only its own barrier ([`dedicated::Gate`] or [`blocking::Pool`]), allowing
 //! the launch's [`Shared`] owners to be released first. A blocking thread keeps
@@ -178,17 +180,17 @@
 //! new one. [`blocking`] describes how blocking threads wait for tasks.
 //!
 //! I/O and sleeps register directly with the worker that first polls them,
-//! except that a blocking worker hands its I/O to the blocking I/O
-//! worker. I/O on a worker's own ring is observed on that worker until its
-//! first poll on another thread, which has the worker forward the result
-//! through a channel that every later poll uses. A blocking task's I/O is
-//! observed through such a channel from registration on, since no thread that
-//! polls it owns the ring that performs it. Later polls of a sleep use its
-//! registering worker's timers even on another thread. A drop on that worker
-//! queues removal while the worker is open. Otherwise the drop removes the
-//! registration directly (see [`super::sched::timers`]). Mailboxes carry root
-//! wakes, the observation transfers and cancellations of I/O, and the
-//! admissions and releases of blocking tasks' I/O.
+//! except that a blocking worker hands its I/O to the blocking I/O worker. I/O
+//! on a worker's own ring is observed on that worker until its first poll on
+//! another thread, which has the worker forward the result through a channel
+//! that every later poll uses. A blocking task's I/O is observed through such a
+//! channel from registration on, since no thread that polls it owns the ring
+//! that performs it. Later polls of a sleep use its registering worker's timers
+//! even on another thread. A drop on that worker queues removal while the
+//! worker is open. Otherwise the drop removes the registration directly (see
+//! [`super::sched::timers`]). Mailboxes carry root wakes, the observation
+//! transfers and cancellations of I/O, and the admissions and releases of
+//! blocking tasks' I/O.
 //!
 //! Each turn polls a bounded batch of tasks and checks the root's wake flag,
 //! services I/O and timers, and applies a bounded batch of mailbox messages.
@@ -197,8 +199,7 @@
 //! latest service pass left due sleeps, request deadlines, cancellations, or
 //! kernel task work behind, a pool worker ends its batch once it has polled for
 //! [`pool::BACKLOG_SLICE`] and its run queue has room. A pool worker's service
-//! also
-//! expires the due timers of a peer stalled in a long poll (see
+//! also expires the due timers of a peer stalled in a long poll (see
 //! [`super::sched::timers`]).
 //!
 //! A pool worker looks at the global queue first every
@@ -407,7 +408,7 @@ type BoxedTask = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub struct Config {
     /// Pool workers, including the calling thread.
     worker_threads: NonZeroUsize,
-    /// Threads that run blocking tasks at once, defaulting to 512.
+    /// Most blocking threads that may exist at once, defaulting to 512.
     max_blocking_threads: NonZeroU32,
     /// Blocking threads started with the runner and kept while idle, defaulting
     /// to 0.
@@ -574,13 +575,13 @@ impl Config {
     /// each worker keeps in flight. Defaults to 1024.
     ///
     /// Further storage operations wait in their worker, in order, until one in
-    /// flight completes, while network operations keep reaching the kernel.
-    /// Set this near the storage device's queue depth.
-    /// Requests beyond the depth a device accepts make the kernel retry them on
-    /// its own worker threads at extra CPU cost, and many devices reach full
-    /// throughput at a lower depth. Each worker applies the limit on its own,
-    /// so busy workers together can keep more operations in flight. Blocking
-    /// tasks share the limit of the blocking I/O worker.
+    /// flight completes, while network operations keep reaching the kernel. Set
+    /// this near the storage device's queue depth. Requests beyond the depth a
+    /// device accepts make the kernel retry them on its own worker threads at
+    /// extra CPU cost, and many devices reach full throughput at a lower depth.
+    /// Each worker with a ring applies the limit on its own, so busy workers
+    /// together can keep more operations in flight. Blocking tasks share the
+    /// limit of the blocking I/O worker.
     pub const fn with_storage_queue_depth(mut self, depth: NonZeroU32) -> Self {
         self.storage_queue_depth = depth;
         self
@@ -615,8 +616,8 @@ impl Config {
     /// `panic = "abort"`, such a failure aborts the process with either
     /// setting, like a failure to spawn the worker's thread. Otherwise, a pool
     /// worker or the blocking I/O worker that fails to start fails the runner,
-    /// and a dedicated task's worker that fails to start is reported like a
-    /// task panic and closes the task's handle.
+    /// and a dedicated worker that fails to start is reported like a task panic
+    /// and closes the task's handle.
     ///
     /// During worker execution, cancellation-time and task-disposal panics
     /// escaping the user-poll wrapper are contained with either setting. An
@@ -844,7 +845,7 @@ impl TaskMetrics {
     }
 }
 
-/// Runner-wide services shared by pool, dedicated, and blocking workers.
+/// Runner-wide services shared by every worker.
 pub struct Shared {
     /// Validated configuration, immutable after startup.
     pub cfg: Config,
@@ -877,16 +878,16 @@ pub struct Shared {
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
     /// Idle spin policy, calibrated once at startup. It never spins itself, so
-    /// each worker, dedicated ones included, drives with a clone that starts
-    /// from the initial budget.
+    /// each worker, solo ones included, drives with a clone that starts from
+    /// the initial budget.
     spinner: Spinner,
 }
 
-/// Task and runtime ownership transferred to the thread that runs a dedicated
-/// or blocking task.
+/// A reserved dedicated or blocking task, with the runtime services and
+/// reservation that go with it to the thread that runs it.
 ///
-/// Field order destroys a rejected task and Shared before the reservation is
-/// released.
+/// Field order destroys a refused task, or one whose thread cannot be created,
+/// and Shared before the reservation is released.
 struct Launch<R> {
     /// Task to execute, or destroy if refused or thread creation fails.
     task: BoxedTask,
@@ -1058,8 +1059,9 @@ impl crate::Spawner for Context {
                     reservation,
                 };
                 if let Err(launch) = dedicated::launch(launch) {
-                    // Rejection after closure follows the caller's panic boundary.
-                    // Cancel descendants and finish metrics before destroying captures.
+                    // A refusal after closure follows the caller's panic
+                    // boundary. Cancel descendants and finish metrics before
+                    // destroying captures.
                     parent.abort();
                     drop(launch);
                 }
@@ -1072,8 +1074,9 @@ impl crate::Spawner for Context {
                     reservation,
                 };
                 if let Err(launch) = blocking.submit(launch) {
-                    // Rejection after closure follows the caller's panic boundary.
-                    // Cancel descendants and finish metrics before destroying captures.
+                    // A refusal after closure follows the caller's panic
+                    // boundary. Cancel descendants and finish metrics before
+                    // destroying captures.
                     parent.abort();
                     drop(launch);
                 }
@@ -1082,8 +1085,9 @@ impl crate::Spawner for Context {
                 if let Err(task) =
                     Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))
                 {
-                    // Rejection after closure follows the caller's panic boundary.
-                    // Cancel descendants and finish metrics before destroying captures.
+                    // A refusal after closure follows the caller's panic
+                    // boundary. Cancel descendants and finish metrics before
+                    // destroying captures.
                     parent.abort();
                     task.clear();
                 }
@@ -1318,15 +1322,15 @@ pub struct Worker {
     /// behind because its expiry ran out of budget or of fires, left
     /// cancellations queued because its flushes ran out, or stopped draining
     /// the kernel's task work at its budget. While set, the next polling batch
-    /// also ends once it has polled for [`pool::BACKLOG_SLICE`] and the run queue has
-    /// room, so the remaining due timers get their next budgeted pass without
-    /// waiting for a full batch of long polls. A pool worker limits its own
-    /// sleep fires to its run queue's room, with a cap of one when the queue is
-    /// full. Refiles and request deadlines still draw from the full expiry
-    /// budgets. Cleared by a pass that leaves none of these behind. A pass that
-    /// runs out of budget while draining a detached wheel bucket can leave its
-    /// bound at or below its time with only later deadlines left to refile (see
-    /// [`Wheel::bound`]), which sets this for a few more passes.
+    /// also ends once it has polled for [`pool::BACKLOG_SLICE`] and the run
+    /// queue has room, so the remaining due timers get their next budgeted pass
+    /// without waiting for a full batch of long polls. A pool worker limits its
+    /// own sleep fires to its run queue's room, with a cap of one when the
+    /// queue is full. Refiles and request deadlines still draw from the full
+    /// expiry budgets. Cleared by a pass that leaves none of these behind. A
+    /// pass that runs out of budget while draining a detached wheel bucket can
+    /// leave its bound at or below its time with only later deadlines left to
+    /// refile (see [`Wheel::bound`]), which sets this for a few more passes.
     ///
     /// [`Wheel::bound`]: super::wheel::Wheel::bound
     backlog: bool,
@@ -1372,8 +1376,8 @@ impl Worker {
     /// blocking I/O worker passes a mailbox.
     ///
     /// The optional service task runs alongside the root. Only worker zero,
-    /// which owns the runner, closes runner-wide reservations when its root
-    /// exits.
+    /// which owns the runner, closes the dedicated gate, the blocking pool, the
+    /// task set and the global queue when its root exits.
     ///
     /// Root construction, execution, and destruction share a panic boundary.
     /// A startup error goes through the panic hook once and returns as that
@@ -1481,8 +1485,9 @@ impl Worker {
         };
 
         // Include work spawned by root destruction in the shutdown barrier.
-        // Close dedicated and blocking registration before the task set and
-        // global queue so no later factory can launch a solo worker.
+        // Close the dedicated gate and the blocking pool before the task set
+        // and the global queue, so a dedicated or blocking spawn whose factory
+        // returns later is refused.
         if role.owns_runner() {
             shared.dedicated.close();
             shared.blocking.close();
@@ -1518,10 +1523,10 @@ impl Worker {
     }
 
     /// Close local registration. Worker zero also closes the task set and the
-    /// pool. A solo worker closes its mailbox, retaining queued messages,
-    /// while a pool worker keeps its mailbox open until every pool worker has
-    /// finished its last poll, and [`Self::cleanup`] then closes it. Repeated
-    /// calls leave the worker closed and preserve its existing inbox.
+    /// pool's global queue. A solo worker closes its mailbox, retaining queued
+    /// messages, while a pool worker keeps its mailbox open until every pool
+    /// worker has finished its last poll, and [`Self::cleanup`] then closes it.
+    /// Repeated calls leave the worker closed and preserve its existing inbox.
     fn begin_close(&mut self) {
         let mailbox = {
             let mut local = self.local.borrow_mut();
@@ -2025,11 +2030,15 @@ impl Drop for TaskRoot {
     }
 }
 
-/// The workers that start with the runner and stay alive until shutdown. Each
-/// runs a root that ends once its stop flag is set, and the stop wakes that
-/// root through the worker's mailbox.
+/// A worker on a thread of its own from startup until shutdown. Its root ends
+/// once its stop flag is set, and the stop wakes that root through the worker's
+/// mailbox.
 enum Resident {
+    /// Pool worker at this index after worker zero, on `iou-pool-{index}`. Its
+    /// root ends once worker zero stops the pool.
     Pool(u32),
+    /// The blocking I/O worker, on `iou-block-io`, with the flag that stopping
+    /// its [`blocking::IoWorker`] sets.
     BlockingIo(Arc<AtomicBool>),
 }
 
@@ -2145,9 +2154,9 @@ fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
 /// thread. Ordinary spawned futures run on whichever pool worker takes them,
 /// dedicated ones on threads of their own, and blocking ones on blocking
 /// threads. The runner waits for every pool worker, the cleanup of dedicated
-/// and blocking tasks, every blocking thread, and retained writes, syncs, and
-/// resizes before returning or resuming a panic. Native thread-local
-/// destruction may follow.
+/// and blocking tasks, every blocking thread, the blocking I/O worker, and
+/// retained writes, syncs, and resizes before returning or resuming a panic.
+/// Native thread-local destruction may follow.
 pub struct Runner {
     /// Settings validated before any runtime resources are created.
     cfg: Config,

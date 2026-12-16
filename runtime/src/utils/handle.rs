@@ -33,7 +33,7 @@ use tracing::error;
 /// Handle to an asynchronous result.
 ///
 /// Handles returned by [`crate::Spawner::spawn`] abort the spawned task. Completion handles only
-/// stop waiting when aborted, resolving to [`Error::Aborted`]; they do not cancel the underlying
+/// stop waiting when aborted, resolving to [`Error::Aborted`], and do not cancel the underlying
 /// work.
 pub struct Handle<T>
 where

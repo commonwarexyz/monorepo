@@ -26,8 +26,9 @@
 //! on the thread, which hands each I/O request to the blocking I/O worker by
 //! mailbox, and destroying the root releases the requests that an operation
 //! still observes (see [`proxy`]). The runner starts the blocking I/O worker
-//! with its pool and stops it once every blocking thread has exited. The
-//! blocking I/O worker is a solo worker with a ring and runs no task.
+//! after its pool workers and stops it once every dedicated and blocking task
+//! has finished and every blocking thread has exited. The blocking I/O worker
+//! is a solo worker with a ring and runs no task.
 //!
 //! [`proxy`]: crate::iouring::engine::proxy
 
@@ -152,15 +153,15 @@ impl Pool {
         self.state.lock()
     }
 
-    /// Reserve a blocking task before its factory runs, unless blocking
-    /// registration has closed.
+    /// Reserve a blocking task before its factory runs, unless the pool has
+    /// closed.
     pub(super) fn reserve(self: &Arc<Self>) -> Option<Reservation> {
         let mut state = self.state.lock();
         if state.closed {
             return None;
         }
 
-        // Closing registration under this same lock cannot miss an accepted
+        // Closing the pool under this same lock cannot miss an accepted
         // reservation.
         state.reservations += 1;
         Some(Reservation(self.clone()))
@@ -198,17 +199,17 @@ impl Pool {
         }
     }
 
-    /// Queue a reserved blocking task unless blocking registration has closed,
-    /// and wake the most recently idle blocking thread. Without one, start a
-    /// thread while fewer than the configured maximum hold slots. The task goes
-    /// to whichever blocking thread takes the oldest queued task next, which
-    /// may be one that finishes its task first. The caller submits once the
-    /// task's factory has returned, so tasks queue in the order of these calls
-    /// rather than of their reservations.
+    /// Queue a reserved blocking task unless the pool has closed, and wake the
+    /// most recently idle blocking thread. Without one, start a thread while
+    /// fewer than the configured maximum hold slots. The task goes to whichever
+    /// blocking thread takes the oldest queued task next, which may be one that
+    /// finishes its task first. The caller submits once the task's factory has
+    /// returned, so tasks queue in the order of these calls rather than of
+    /// their reservations.
     ///
-    /// Returns `Err(launch)` after unlocking if registration has closed,
-    /// without waking or starting a thread, so the caller can abort its subtree
-    /// and destroy it unpolled outside any lock.
+    /// Returns `Err(launch)` after unlocking if the pool has closed, without
+    /// waking or starting a thread, so the caller can abort its subtree and
+    /// destroy it unpolled outside any lock.
     ///
     /// A new thread is created under the lock and before the task is queued, so
     /// it can take the task only once the lock is released, and a failure
@@ -309,8 +310,8 @@ impl Pool {
         let mut expiry = None;
 
         // A thread is listed idle only while it waits below, or, when
-        // [`Self::start_minimum`] listed it, before its first call, so it
-        // withdraws a listing that no spawn or closure took.
+        // start_minimum listed it, before its first call, so it withdraws a
+        // listing that no spawn or closure took.
         if listed_idle {
             state.withdraw(parker);
         }
@@ -613,10 +614,10 @@ mod tests {
         static BLOCKING_KEPT: RefCell<Option<Arc<blocking::Pool>>> = const { RefCell::new(None) };
     }
 
-    /// Reject the creation of a blocking thread, as a failed thread creation would,
-    /// when a launch fault is installed for `pool` or `BLOCKING_FAIL_AFTER`
-    /// selects it. Runs under the pool's lock, which the fault state does not
-    /// take.
+    /// Fail the creation of a blocking thread, as a failed thread creation
+    /// would, when a launch fault is installed for `pool` or
+    /// `BLOCKING_FAIL_AFTER` selects it. Runs under the pool's lock, which the
+    /// fault state does not take.
     pub(super) fn before_blocking_thread(pool: &Arc<blocking::Pool>) -> io::Result<()> {
         let armed = BLOCKING_FAIL_AFTER.get().is_some_and(|remaining| {
             BLOCKING_FAIL_AFTER.set(remaining.checked_sub(1));
@@ -669,19 +670,19 @@ mod tests {
     #[test]
     fn test_blocking_reservation_before_close_remains_counted_until_release() {
         let pool = Arc::new(blocking::Pool::default());
-        let worker_pool = pool.clone();
+        let holder_pool = pool.clone();
         let (reserved, reserving) = mpsc::channel();
         let (release, released) = mpsc::channel();
 
-        let worker = thread::spawn(move || {
-            let reservation = worker_pool.reserve().unwrap();
+        let holder = thread::spawn(move || {
+            let reservation = holder_pool.reserve().unwrap();
             reserved.send(()).unwrap();
             released.recv_timeout(TEST_TIMEOUT).unwrap();
             drop(reservation);
         });
 
-        // Close only after the worker owns a reservation. Closure rejects new
-        // reservations while retaining responsibility for this worker.
+        // Close only after the holder thread owns a reservation. Closure
+        // refuses new reservations and keeps counting this one.
         reserving.recv_timeout(TEST_TIMEOUT).unwrap();
         pool.close();
         assert_eq!(pool.state().reservations, 1);
@@ -702,18 +703,18 @@ mod tests {
         // Releasing the last reservation permits the pool wait to finish.
         release.send(()).unwrap();
         completion.recv_timeout(TEST_TIMEOUT).unwrap();
-        worker.join().unwrap();
+        holder.join().unwrap();
         waiter.join().unwrap();
 
         assert_eq!(pool.state().reservations, 0);
     }
 
     #[test]
-    fn test_blocking_closure_before_reservation_rejects_without_tracking() {
+    fn test_blocking_closure_before_reservation_refuses_without_counting() {
         let pool = Arc::new(blocking::Pool::default());
         pool.close();
-        let worker_pool = pool.clone();
-        thread::spawn(move || assert!(worker_pool.reserve().is_none()))
+        let holder_pool = pool.clone();
+        thread::spawn(move || assert!(holder_pool.reserve().is_none()))
             .join()
             .unwrap();
 
@@ -721,10 +722,10 @@ mod tests {
         pool.wait();
     }
 
-    /// A blocking spawn whose factory returns after shutdown closes registration
-    /// and before the supervision tree is aborted neither starts a thread nor
-    /// queues its task, aborts its subtree, and drops unpolled on its caller before
-    /// releasing its reservation.
+    /// A blocking spawn whose factory returns after shutdown closes the
+    /// blocking pool and before the supervision tree is aborted neither starts
+    /// a thread nor queues its task, aborts its subtree, and drops unpolled on
+    /// its caller before releasing its reservation.
     #[test]
     fn test_blocking_launch_refused_between_close_and_abort() {
         for catch in [false, true] {
@@ -790,7 +791,7 @@ mod tests {
                                     }
 
                                     let (entered, entering) = oneshot::channel();
-                                    let workers = context.shared.blocking.clone();
+                                    let pool = context.shared.blocking.clone();
                                     let child = context.child("refused").shared(true);
                                     let label =
                                         Label::task(child.name.clone(), Execution::Shared(true));
@@ -803,7 +804,7 @@ mod tests {
 
                                     let publisher = thread::spawn(move || {
                                         let caller = thread::current().id();
-                                        let drop_workers = workers.clone();
+                                        let drop_pool = pool.clone();
                                         let drop_running = running.clone();
                                         let drop_count = drops.clone();
                                         let task_polled = polled.clone();
@@ -818,7 +819,7 @@ mod tests {
                                                     running: drop_running,
                                                     sibling: Some(sibling),
                                                     check: Some(move || {
-                                                        let state = drop_workers.state();
+                                                        let state = drop_pool.state();
                                                         assert_eq!(
                                                             (
                                                                 state.reservations,
@@ -860,7 +861,7 @@ mod tests {
                                         assert!(!polled.load(Ordering::SeqCst));
                                         assert_eq!(running.get(), 0);
                                         {
-                                            let state = workers.state();
+                                            let state = pool.state();
                                             assert_eq!(
                                                 (
                                                     state.reservations,
@@ -902,9 +903,9 @@ mod tests {
                     .await
                     .unwrap();
 
-                // Handle completion can precede worker cleanup. Wait for the
-                // reservation to be released before checking another spawn for
-                // accumulated reservations.
+                // Handle completion can precede the blocking worker's cleanup.
+                // Wait for the reservation, released after that cleanup, before
+                // checking another spawn for accumulated reservations.
                 poll_fn(|cx| {
                     if context.shared.blocking.state().reservations == 0 {
                         Poll::Ready(())
@@ -931,7 +932,7 @@ mod tests {
     fn test_concurrent_blocking_tasks_perform_storage_io() {
         let cfg = config().with_worker_threads(NZUsize!(2));
         let directory = cfg.storage_directory().clone();
-        let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        let (pool, shared) = Runner::new(cfg).start(|context| async move {
             // Hold every task until all have started, so each runs on a thread of
             // its own.
             let tasks = 8;
@@ -973,9 +974,10 @@ mod tests {
             )
         });
 
-        // The blocking I/O worker stopped and released its services before the
-        // runner returned.
-        let state = registry.state();
+        // Every blocking thread exited and every reservation was released, and
+        // the runner's shared services, the blocking I/O worker's reference
+        // included, were released before the runner returned.
+        let state = pool.state();
         assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
         assert!(shared.upgrade().is_none());
         fs::remove_dir_all(directory).unwrap();
@@ -1285,7 +1287,7 @@ mod tests {
         let (socket, _peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
         let fd: Arc<OwnedFd> = Arc::new(socket.into());
-        let (registry, shared) = Runner::new(cfg).start(move |context| async move {
+        let (pool, shared) = Runner::new(cfg).start(move |context| async move {
             // One task finishes before shutdown, leaving an escaped receive and a
             // dropped sync write behind.
             let completed_fd = fd.clone();
@@ -1364,7 +1366,7 @@ mod tests {
         });
 
         assert_eq!(drops.load(Ordering::SeqCst), 64);
-        let state = registry.state();
+        let state = pool.state();
         assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
         assert!(state.idle.is_empty() && state.queue.is_empty());
         assert!(shared.upgrade().is_none());
@@ -1630,7 +1632,7 @@ mod tests {
 
     #[test]
     fn test_failed_blocking_io_worker_destroys_a_discarded_request_and_its_observer_separately() {
-        // Bytes whose destruction is recorded, then fails.
+        /// Bytes whose destruction is recorded, then fails.
         struct FailingBytes(Arc<AtomicBool>);
 
         impl AsRef<[u8]> for FailingBytes {
@@ -1646,7 +1648,7 @@ mod tests {
             }
         }
 
-        // A waker that counts its wakes and fails each.
+        /// A waker that counts its wakes and fails each.
         #[derive(Default)]
         struct FailingWaker(AtomicUsize);
 
@@ -1892,10 +1894,10 @@ mod tests {
 
         // Every task and blocking thread is gone, but the runner cannot return
         // while the blocking I/O worker lives.
-        let (release, registry, shared) = received.recv_timeout(TEST_TIMEOUT).unwrap();
+        let (release, pool, shared) = received.recv_timeout(TEST_TIMEOUT).unwrap();
         spin_until(
             || {
-                let state = registry.state();
+                let state = pool.state();
                 state.closed && state.reservations == 0 && state.threads == 0
             },
             "the blocking threads' exit",
@@ -2015,9 +2017,10 @@ mod tests {
                 .await
                 .unwrap();
 
-            // The task's end released the receive's ticket, which reports closure
-            // at once, while the held worker has not applied the release. The
-            // handle can complete before the task's worker closes.
+            // The task's end released the receive's ticket, which reports
+            // closure at once, while the held worker has not applied the
+            // release. The handle can complete before the blocking worker
+            // closes.
             until_blocking(&context, |state| state.reservations == 0).await;
             let mut recv = recv;
             assert!(matches!(
@@ -2050,8 +2053,8 @@ mod tests {
                 .unwrap();
 
             // The task ended before the result was observed, so the operation
-            // reports closure, as one registered on a worker that closes does. The
-            // handle can complete before the task's worker closes.
+            // reports closure, as one registered on a worker that closes does.
+            // The handle can complete before the blocking worker closes.
             until_blocking(&context, |state| state.reservations == 0).await;
             assert!(matches!(recv.await, Err(Error::Closed)));
         });
@@ -2225,8 +2228,9 @@ mod tests {
 
             until_blocking_idle(&context).await;
 
-            // The next task runs on the same thread. The first task's accept must
-            // observe its closed worker rather than reach the new one.
+            // The next task runs on the same thread. The first task's accept
+            // reports closure, since destroying the first root released it,
+            // rather than reach the second root's proxy.
             let second = context
                 .child("second")
                 .shared(true)
@@ -2254,7 +2258,9 @@ mod tests {
                     .await;
                     assert!(polled.is_err());
 
-                    // The renewed worker serves this task's own I/O and sleeps.
+                    // The renewed worker's new timers serve this task's sleeps,
+                    // and its root's proxy hands the task's I/O to the blocking
+                    // I/O worker.
                     let (blob, _) = context.open("partition", b"second").await.unwrap();
                     blob.write_at(0, b"second", WriteOptions::SYNC)
                         .await
@@ -2348,7 +2354,7 @@ mod tests {
             // Queue a task without taking the thread from the idle list, as a spawn
             // that took another thread leaves it, and wake the thread, as its
             // keep-alive or a late notification does.
-            let workers = &context.shared.blocking;
+            let pool = &context.shared.blocking;
             let (entered, entering) = oneshot::channel();
             let (release, released) = mpsc::channel::<()>();
             let launch = Launch {
@@ -2357,11 +2363,11 @@ mod tests {
                     released.recv_timeout(TEST_TIMEOUT).unwrap();
                 }),
                 shared: context.shared.clone(),
-                reservation: workers.reserve().unwrap(),
+                reservation: pool.reserve().unwrap(),
             };
 
             {
-                let mut state = workers.state();
+                let mut state = pool.state();
                 assert_eq!(state.idle.len(), 1);
                 state.queue.push_back(launch);
                 state.idle[0].unpark();
@@ -2369,7 +2375,7 @@ mod tests {
 
             // The thread runs the task, so it is no longer listed idle.
             entering.await.unwrap();
-            assert!(workers.state().idle.is_empty());
+            assert!(pool.state().idle.is_empty());
             release.send(()).unwrap();
             until_blocking_idle(&context).await;
         });
@@ -2699,7 +2705,7 @@ mod tests {
         // keep-alive passed.
         let cfg = config().with_blocking_keep_alive(NZDuration!(Duration::from_secs(60)));
         let start = Instant::now();
-        let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        let (pool, shared) = Runner::new(cfg).start(|context| async move {
             let handles: Vec<_> = (0..4)
                 .map(|_| context.child("blocking").shared(true).spawn(|_| async {}))
                 .collect();
@@ -2718,7 +2724,7 @@ mod tests {
 
         // Every blocking thread released its services before the runner returned.
         assert!(start.elapsed() < Duration::from_secs(30));
-        let state = registry.state();
+        let state = pool.state();
         assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
         assert!(state.idle.is_empty() && state.queue.is_empty());
         assert!(shared.upgrade().is_none());
@@ -2756,18 +2762,18 @@ mod tests {
 
         // The held thread has not exited, so the runner cannot return, although
         // every task has finished.
-        let registry = received.recv_timeout(TEST_TIMEOUT).unwrap();
+        let pool = received.recv_timeout(TEST_TIMEOUT).unwrap();
         pausing.recv_timeout(TEST_TIMEOUT).unwrap();
         thread::sleep(Duration::from_millis(50));
         assert!(!runner.is_finished());
         {
-            let state = registry.state();
+            let state = pool.state();
             assert_eq!((state.reservations, state.slots, state.threads), (0, 0, 1));
         }
 
         release.send(()).unwrap();
         drop(runner.join().unwrap());
-        assert_eq!(registry.state().threads, 0);
+        assert_eq!(pool.state().threads, 0);
     }
 
     #[test]
@@ -2871,18 +2877,17 @@ mod tests {
         }));
 
         let panic = result.expect_err("an uncaught blocking worker failure must fail the runner");
-        assert!(
-            extract_panic_message(&*panic).contains("injected pool worker failure during shutdown")
-        );
+        assert!(extract_panic_message(&*panic).contains("injected worker failure"));
     }
 
-    /// A blocking thread keeps serving sleeps and I/O on the same OS thread after a
-    /// caught task panic, which its worker survives, and after a worker callback
-    /// failure, which replaces its worker.
+    /// A blocking thread keeps running tasks that sleep and perform I/O after a
+    /// caught task panic, which its blocking worker survives, and after a
+    /// worker callback failure, which replaces its blocking worker.
     #[test]
     fn test_failed_blocking_worker_is_replaced_on_its_thread() {
         Runner::new(config().with_catch_panics(true)).start(|context| async move {
-            // Each task's worker serves its sleeps and I/O.
+            // Each task's sleeps use its blocking worker's timers, and its I/O
+            // goes through its proxy to the blocking I/O worker.
             let blocking = |label: &'static str| {
                 context
                     .child(label)
@@ -2911,8 +2916,8 @@ mod tests {
             assert_eq!(blocking("after_panic").await.unwrap(), first);
             until_blocking_idle(&context).await;
 
-            // A failed callback fails the task's worker, and the thread runs the
-            // next task on a new one.
+            // A failed callback fails the blocking worker, and the thread runs
+            // the next task on a new one.
             let failed = context.child("failed").shared(true).spawn(|_| async {
                 Local::current()
                     .unwrap()
@@ -2989,7 +2994,7 @@ mod tests {
             .with_min_blocking_threads(2)
             .with_blocking_keep_alive(NZDuration!(Duration::from_millis(10)));
 
-        let (registry, shared) = Runner::new(cfg).start(|context| async move {
+        let (pool, shared) = Runner::new(cfg).start(|context| async move {
             // The runner started the minimum before its root, and it waits idle
             // before any blocking task is spawned.
             assert_eq!(context.shared.blocking.state().slots, 2);
@@ -3037,7 +3042,7 @@ mod tests {
         });
 
         // Shutdown stopped the idle minimum, which released the runner's services.
-        let state = registry.state();
+        let state = pool.state();
         assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
         assert!(state.idle.is_empty());
         assert!(shared.upgrade().is_none());
@@ -3073,8 +3078,8 @@ mod tests {
 
     #[test]
     fn test_minimum_blocking_thread_creation_failure_fails_the_runner() {
-        // Record the thread's unwind state when the unbuilt root is destroyed, and
-        // fail that destruction unless it unwinds.
+        /// Record the thread's unwind state when the unbuilt root is destroyed,
+        /// and fail that destruction unless it unwinds.
         struct FailingObserver(Arc<Mutex<Option<bool>>>);
 
         impl Drop for FailingObserver {
@@ -3111,8 +3116,8 @@ mod tests {
         assert_eq!(*state.lock(), Some(false));
 
         // Shutdown stopped the thread that started and freed every number.
-        let registry = BLOCKING_KEPT.take().expect("a blocking pool must be kept");
-        let state = registry.state();
+        let pool = BLOCKING_KEPT.take().expect("a blocking pool must be kept");
+        let state = pool.state();
         assert_eq!((state.slots, state.threads, state.reservations), (0, 0, 0));
         assert!(state.idle.is_empty());
         assert!(state.numbers.iter().all(|taken| !taken));

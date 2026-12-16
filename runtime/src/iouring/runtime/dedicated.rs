@@ -1,7 +1,8 @@
 //! Dedicated workers and their launch gate.
 //!
-//! Each dedicated task runs on an OS thread of its own (`iou-dedicated`) with
-//! its own io_uring ring as the root of a solo [`Worker`] via [`Launch::run`].
+//! Each dedicated task runs as the root of its dedicated worker, a solo
+//! [`Worker`] with an io_uring ring of its own, on a thread named
+//! `iou-dedicated`, through [`Launch::run`].
 //!
 //! [`Gate`] counts every live dedicated task from before its factory runs
 //! until its cleanup and failure publication finish, so shutdown waits for
@@ -42,21 +43,21 @@ impl Gate {
         self.state.lock()
     }
 
-    /// Reserve a dedicated task before its factory runs, unless dedicated
-    /// registration has closed.
+    /// Reserve a dedicated task before its factory runs, unless the gate has
+    /// closed.
     pub(super) fn reserve(self: &Arc<Self>) -> Option<Reservation> {
         let mut state = self.state.lock();
         if state.closed {
             return None;
         }
 
-        // Closing registration under this same lock cannot miss an accepted
+        // Closing the gate under this same lock cannot miss an accepted
         // reservation.
         state.live += 1;
         Some(Reservation(self.clone()))
     }
 
-    /// Commit a reserved dedicated launch unless registration has closed.
+    /// Commit a reserved dedicated launch unless the gate has closed.
     fn commit(&self) -> bool {
         !self.state.lock().closed
     }
@@ -100,8 +101,10 @@ impl Drop for Reservation {
     }
 }
 
-/// Transfer a reserved dedicated task and its cleanup to a new thread, unless
-/// dedicated registration has closed.
+/// Transfer a reserved dedicated task and its cleanup to a new `iou-dedicated`
+/// thread. Returns `Err(launch)` without starting a thread if the dedicated
+/// gate has closed, so the caller can abort its subtree and destroy it
+/// unpolled. Panics in the caller if the thread cannot be created.
 pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservation>> {
     if !launch.shared.dedicated.commit() {
         return Err(launch);
