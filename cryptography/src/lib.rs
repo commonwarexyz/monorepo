@@ -63,11 +63,16 @@ commonware_macros::stability_scope!(ALPHA {
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
 
+    pub mod hash;
+
     pub mod keccak256;
     pub use crate::keccak256::{CoreKeccak256, Keccak256};
 
     pub mod lthash;
     pub use crate::lthash::LtHash;
+
+    pub mod sha3_256;
+    pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
 
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
@@ -1057,6 +1062,11 @@ mod tests {
     #[test]
     fn test_sha256_hasher_multiple_runs() {
         test_hasher_multiple_runs::<Sha256>();
+    }
+
+    #[test]
+    fn test_sha3_256_hasher_multiple_runs() {
+        test_hasher_multiple_runs::<Sha3_256>();
     }
 
     #[test]

@@ -3317,12 +3317,14 @@ mod tests {
             // With every blob read failing, a prefetch of frames in two sealed blobs fails once
             // for each offsets blob it reads, and warms no frame.
             cache.clear();
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 read_rate: Some(probability!(1.0)),
                 ..Default::default()
-            };
+            });
             journal.prefetch(&[1, 150]).await;
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let failures: u64 = context
                 .encode()
                 .lines()
@@ -3720,15 +3722,17 @@ mod tests {
                 .await
                 .unwrap();
             drop(blob);
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 remove_rate: Some(probability!(1.0)),
                 ..Default::default()
-            };
+            });
 
             let result =
                 Journal::<_, u64>::init(context.child("interrupted"), config.clone()).await;
             assert!(matches!(result, Err(Error::Runtime(_))), "{result:?}");
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let journal = Journal::<_, u64>::init(context.child("retry"), config)
                 .await
                 .unwrap();
@@ -4258,7 +4262,7 @@ mod tests {
                         count.store(0, std::sync::atomic::Ordering::Relaxed);
                         // The reopen discards the offsets left unsynced by the commit, so recovery
                         // must rebuild them.
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             write_rate: Some(deterministic::WriteConfig {
                                 failure_rate: probability!(1.0),
                                 retention_rate,
@@ -4266,7 +4270,7 @@ mod tests {
                             }),
                             reopen_flush_rate: probability!(0.0),
                             ..Default::default()
-                        };
+                        });
                         assert!(
                             Recovery::<_, Counted>::open(context.child("faulted"), cfg, None)
                                 .await
@@ -4280,7 +4284,9 @@ mod tests {
                     });
 
                 deterministic::Runner::from(checkpoint).start(|context| async move {
-                    *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                    context
+                        .storage()
+                        .set_config(deterministic::FaultConfig::default());
                     let cfg = config();
                     let checkpoint =
                         Checkpoint::open(context.child("checkpoint"), &cfg.offsets_partition())
@@ -4330,7 +4336,7 @@ mod tests {
                             }
                             _ = journal.sync().await.unwrap();
                             let rate = commonware_utils::Probability::new(numerator, 10).unwrap();
-                            *context.storage_fault_config().write() = deterministic::FaultConfig {
+                            context.storage().set_config(deterministic::FaultConfig {
                                 sync_rate: (kind == 0).then_some(rate),
                                 remove_rate: (kind == 1).then_some(rate),
                                 resize_rate: (kind == 2).then_some(deterministic::ResizeConfig {
@@ -4338,7 +4344,7 @@ mod tests {
                                     partial_rate: rate,
                                 }),
                                 ..Default::default()
-                            };
+                            });
 
                             // The failed initializer is consumed. Inspect only freshly opened
                             // storage.
@@ -4347,8 +4353,9 @@ mod tests {
                                 .is_ok()
                         });
                     deterministic::Runner::from(checkpoint).start(|context| async move {
-                        *context.storage_fault_config().write() =
-                            deterministic::FaultConfig::default();
+                        context
+                            .storage()
+                            .set_config(deterministic::FaultConfig::default());
                         let cfg = Config {
                             partition: "capped-faults".into(),
                             items_per_section: NZU64!(5),
@@ -4943,14 +4950,14 @@ mod tests {
             (journal, _) = journal.append(&0).await.unwrap();
 
             // The flush inside start_sync fails.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(1.0),
                     retention_rate: probability!(0.0),
                     mode: deterministic::PartialWriteMode::Prefix,
                 }),
                 ..Default::default()
-            };
+            });
             assert!(matches!(journal.start_sync().await, Err(Error::Runtime(_))));
         });
     }
@@ -5974,9 +5981,11 @@ mod tests {
                 .unwrap();
             assert!(journal.0.offsets.reader().try_read_sync(target).is_none());
 
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             let (journal, pruned) = journal.prune(target).await.unwrap();
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             assert!(pruned);
             assert_eq!(journal.bounds(), target..37);
             assert_eq!(journal.read(target).await.unwrap(), items[target as usize]);
@@ -6028,14 +6037,16 @@ mod tests {
             assert!(journal.0.offsets.reader().try_read_sync(20).is_none());
 
             // Pruning to the boundary again, or below it, moves nothing.
-            context.storage_fault_config().write().read_rate = Some(probability!(1.0));
+            context.storage().set_read_rate(Some(probability!(1.0)));
             for target in [20, 5] {
                 let pruned;
                 (journal, pruned) = journal.prune(target).await.unwrap();
                 assert!(!pruned);
                 assert_eq!(journal.bounds(), 20..37);
             }
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             assert_eq!(journal.read(20).await.unwrap(), items[20]);
             journal.destroy().await.unwrap();
         });
@@ -8056,7 +8067,7 @@ mod tests {
         executor.start(|context| async move {
             // Discard unsynced offsets on reopen so recovery must handle offsets ending behind the
             // pruned data boundary.
-            context.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+            context.storage().set_reopen_flush_rate(probability!(0.0));
             let cfg = Config {
                 partition: "recovery-prune-offsets-end-behind".into(),
                 items_per_section: NZU64!(10),
@@ -9625,7 +9636,7 @@ mod tests {
             drop(journal);
 
             // Keep unsynced writes and drop unsynced resizes at the crash.
-            *context.storage_fault_config().write() = deterministic::FaultConfig {
+            context.storage().set_config(deterministic::FaultConfig {
                 write_rate: Some(deterministic::WriteConfig {
                     failure_rate: probability!(0.0),
                     retention_rate: probability!(1.0),
@@ -9636,7 +9647,7 @@ mod tests {
                     partial_rate: probability!(0.0),
                 }),
                 ..Default::default()
-            };
+            });
             let journal = Journal::<_, u64>::init_at_most(context.child("cap"), cfg(), BOUND)
                 .await
                 .unwrap();
@@ -9647,7 +9658,9 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let journal = Journal::<_, u64>::init(context.child("recover"), cfg())
                 .await
                 .unwrap();
@@ -10439,10 +10452,10 @@ mod tests {
                 let journal = journal.sync().await.unwrap();
                 drop(journal);
 
-                *context.storage_fault_config().write() = deterministic::FaultConfig {
+                context.storage().set_config(deterministic::FaultConfig {
                     sync_rate: Some(probability!(1.0)),
                     ..Default::default()
-                };
+                });
                 assert!(
                     Journal::<_, u64>::init_at_size(context.child("reset"), cfg, 7)
                         .await
@@ -10452,7 +10465,9 @@ mod tests {
         });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = Config {
                 partition,
                 items_per_section: NZU64!(5),
@@ -10502,16 +10517,18 @@ mod tests {
 
                 // Fail the offsets metadata sync inside `stage_clear_intent` so `clear_to_size`
                 // aborts before any data is cleared. The reset intent never becomes durable.
-                *context.storage_fault_config().write() = deterministic::FaultConfig {
+                context.storage().set_config(deterministic::FaultConfig {
                     sync_rate: Some(probability!(1.0)),
                     ..Default::default()
-                };
+                });
                 assert!(journal.0.clear_to_size(17).await.is_err());
             }
         });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = Config {
                 partition,
                 items_per_section: NZU64!(5),
@@ -10562,16 +10579,18 @@ mod tests {
                 // Let `stage_clear_intent` (a metadata sync) persist the reset intent, but fail the
                 // subsequent `data.clear()` (a blob remove) so `clear_to_size` aborts after the
                 // intent is durable but before the data is cleared.
-                *context.storage_fault_config().write() = deterministic::FaultConfig {
+                context.storage().set_config(deterministic::FaultConfig {
                     remove_rate: Some(probability!(1.0)),
                     ..Default::default()
-                };
+                });
                 assert!(journal.0.clear_to_size(17).await.is_err());
             }
         });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
-            *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+            context
+                .storage()
+                .set_config(deterministic::FaultConfig::default());
             let cfg = Config {
                 partition,
                 items_per_section: NZU64!(5),
@@ -12771,7 +12790,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             // Pin the reopen that discards unsynced writes, so it shows only the synced items.
-            context.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+            context.storage().set_reopen_flush_rate(probability!(0.0));
 
             // Make three items durable.
             let pending = PendingSyncs::default();

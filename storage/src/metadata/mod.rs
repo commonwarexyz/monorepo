@@ -403,12 +403,12 @@ mod tests {
 
                         // Fail removals at random until one destroy stops between its two copy
                         // removals.
-                        *context.storage_fault_config().write() = FaultConfig {
+                        context.storage().set_config(FaultConfig {
                             remove_rate: Some(probability!(0.5)),
                             ..Default::default()
-                        };
+                        });
                         let failed = metadata.destroy().await.is_err();
-                        *context.storage_fault_config().write() = FaultConfig::default();
+                        context.storage().set_config(FaultConfig::default());
                         failed
                             && context
                                 .scan(PARTITION)

@@ -229,8 +229,21 @@ where
     /// At most one barrier is active, and blocks finalized while it runs are covered by a later
     /// barrier. A marshal acknowledgement is released only once its block is durable. If shutdown
     /// interrupts a barrier, processing stops and every pending acknowledgement is cancelled.
+    ///
+    /// The floor prefetch the processor starts reads throughout, including while a proposal
+    /// builds or a block finalizes.
+    pub async fn run(self) {
+        // The floor prefetch never completes, so serving decides when this returns.
+        let warm = self.processor.warm();
+        select! {
+            _ = warm => {},
+            _ = self.serve() => {},
+        }
+    }
+
+    /// Serves requests for [`Self::run`].
     #[boxed]
-    pub async fn run(mut self) {
+    async fn serve(mut self) {
         let mut pending_prune = None;
         let mut actions = VecDeque::new();
         let mut verifications = Verifications::new(
@@ -917,6 +930,20 @@ mod tests {
         Box<dyn std::any::Any>,
         Handle<()>,
     ) {
+        spawn_gated_application_over(context, prefix, app, test_databases()).await
+    }
+
+    /// Like [`spawn_gated_application`], over `databases`.
+    async fn spawn_gated_application_over(
+        context: &deterministic::Context,
+        prefix: &str,
+        app: GatedApp,
+        databases: TestDatabases,
+    ) -> (
+        Mailbox<deterministic::Context, GatedApp>,
+        Box<dyn std::any::Any>,
+        Handle<()>,
+    ) {
         let mut signing = context.child("signing");
         let scheme =
             scheme_mocks::fixture(&mut signing, b"gated-application", 1).schemes[0].clone();
@@ -931,7 +958,7 @@ mod tests {
         .await;
         let processor = Processor::new(
             app,
-            test_databases(),
+            databases,
             anchor(0, 0),
             StatefulMetrics::new(context),
             None,
@@ -2617,6 +2644,60 @@ mod tests {
             assert!(proposal.await.is_none());
             drop(databases.await);
             drop(acquiring);
+            actor.abort();
+        });
+    }
+
+    /// A floor prefetch that a verification starts while a proposal builds runs before the build
+    /// finishes.
+    #[test]
+    fn floor_prefetch_runs_while_proposal_builds() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let (verify_gate, _, verify_release) = application_gate();
+            verify_release
+                .send(())
+                .expect("verification gate must be open");
+            let (proposal_gate, proposal_started, proposal_release) = application_gate();
+            let app = GatedApp {
+                process_gates: Arc::new(Mutex::new(VecDeque::from([verify_gate]))),
+                proposal_gate: Arc::new(Mutex::new(Some(proposal_gate))),
+                process_valid: true,
+                observed_contexts: Arc::default(),
+            };
+            let control = FlushControl::default();
+            let databases = Shared::new("test", TestDb::gated(control.clone()));
+            let (mut mailbox, _marshal, actor) =
+                spawn_gated_application_over(&context, "propose-prefetch", app, databases).await;
+            let mut verifier = mailbox.clone();
+
+            let genesis = TestBlock::new(0, 0);
+            let mut proposal = Box::pin(mailbox.propose(
+                (
+                    context.child("propose"),
+                    TestBlock::child(&genesis, 2).context(),
+                ),
+                ancestry::from_iter([digested(genesis.clone())]),
+                (),
+            ));
+            assert!(poll!(&mut proposal).is_pending());
+            proposal_started.await.expect("proposal should start");
+
+            // Verifying a block starts the prefetch of its children's floors.
+            let block = TestBlock::child(&genesis, 1);
+            assert!(
+                verifier
+                    .verify(
+                        (context.child("verify"), block.context()),
+                        ancestry::from_iter([digested(block), digested(genesis)]),
+                    )
+                    .await
+            );
+            control.prefetched_at_least(1).await;
+
+            proposal_release
+                .send(())
+                .expect("proposal should remain active");
+            let _ = proposal.await;
             actor.abort();
         });
     }

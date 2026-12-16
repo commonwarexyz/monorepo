@@ -32,7 +32,6 @@ use commonware_macros::stability_scope;
 #[macro_use]
 mod macros;
 
-mod network;
 mod process;
 mod storage;
 
@@ -70,6 +69,8 @@ stability_scope!(BETA {
 
     mod limiter;
     pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
+    pub mod network;
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
@@ -179,6 +180,8 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
+        /// The resource is closed. Network and storage operations return this
+        /// error when the runtime revokes the local handle.
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -587,6 +590,9 @@ stability_scope!(BETA {
         type Listener: Listener;
 
         /// Bind to the given socket address.
+        ///
+        /// Returns [`Error::Closed`] if the runtime revoked this network and
+        /// [`Error::BindFailed`] if the address cannot be bound.
         fn bind(
             &self,
             socket: SocketAddr,
@@ -2427,6 +2433,30 @@ mod tests {
             let result = join!(before, after);
             assert!(result.0.is_ok());
             assert!(result.1.is_ok());
+        });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_bind_after_stop<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Network,
+    {
+        runner.start(|context| async move {
+            // Keep a listener open across cooperative shutdown.
+            let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = context.bind(loopback).await.unwrap();
+            let occupied = listener.local_addr().unwrap();
+            context.child("stop").stop(0, None).await.unwrap();
+
+            // The original binding still conflicts and a free port still works.
+            assert!(matches!(
+                context.bind(occupied).await,
+                Err(Error::BindFailed)
+            ));
+            context.bind(loopback).await.unwrap();
         });
     }
 

@@ -32,7 +32,9 @@
 //! A lookup scans every value of its key, so a key with `M` values costs O(M) per lookup whether or
 //! not its partition has spilled. Every index that resolves collisions pays this scan, including
 //! the flat `crate::index::ordered::Index`. `M` stays near 1 only when the indexed `P + N`-byte
-//! prefix is well-distributed, so use enough prefix bytes and high-entropy keys.
+//! prefix is well-distributed, so use enough prefix bytes and high-entropy keys. With `P=3`,
+//! [`FourCap`](crate::translator::FourCap) (3 + 4 = 7 bytes, stored as `u32`) is typically
+//! adequate and saves 4 bytes per entry over [`EightCap`](crate::translator::EightCap).
 //!
 //! A caller-held cursor can temporarily grow an inline partition to or past the spill threshold.
 //! The next index mutation of that partition spills it before access. `insert_and_retain` performs

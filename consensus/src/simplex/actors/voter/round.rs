@@ -3,7 +3,7 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Artifact, Finalization, Notarization, Nullification, Proposal},
+        types::{Artifact, Finalization, Notarization, Nullification, Nullify, Proposal},
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
@@ -13,13 +13,12 @@ use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
 use std::time::{Duration, SystemTime};
 use tracing::{Span, debug, info_span};
 
-/// Our nullify or finalize vote for a round, and the round-local timeouts
-/// that can still fire.
+/// The local decision for this round and the timeouts that can still fire.
 ///
 /// No honest participant votes both nullify and finalize in a single view (see
 /// [Same-Term Vote Safety](crate::simplex#same-term-vote-safety)). Neither
 /// vote is retracted, so a round never returns to [Decision::Pending].
-enum Decision {
+enum Decision<S: Scheme> {
     /// Neither vote broadcast. The leader and certification deadlines are
     /// armed on view entry. [Round::next_timeout] ignores the leader deadline
     /// once a proposal is known (which can happen before view entry) and the
@@ -30,25 +29,30 @@ enum Decision {
         certification: Option<SystemTime>,
         latch: Option<(SystemTime, TimeoutReason)>,
     },
-    /// Nullify vote broadcast. Only the retry deadline can fire, and
-    /// [Round::next_timeout] schedules it on the first poll after each vote.
-    Nullify { retry: Option<SystemTime> },
-    /// Finalize vote broadcast. No round-local timeout can fire.
+    /// The round timed out. Retries reuse the signed vote, including after journal replay. A node
+    /// that cannot sign still waits for the retry deadline.
+    Nullify {
+        /// The original vote, absent for a verifier or an exhausted signer.
+        vote: Option<Box<Nullify<S>>>,
+        /// The next poll sets this deadline after a timeout, a retry or replay.
+        retry: Option<SystemTime>,
+    },
+    /// The round chose to finalize. No round-local timeout can fire.
     Finalize,
 }
 
-impl Decision {
-    /// Returns true if neither vote was broadcast.
+impl<S: Scheme> Decision<S> {
+    /// Returns whether the round can still choose between nullify and finalize.
     const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
     }
 
-    /// Returns true if we broadcast a nullify vote.
+    /// Returns whether the round timed out, even if this node could not sign.
     const fn is_nullify(&self) -> bool {
         matches!(self, Self::Nullify { .. })
     }
 
-    /// Returns true if we broadcast a finalize vote.
+    /// Returns whether the round chose to finalize.
     const fn is_finalize(&self) -> bool {
         matches!(self, Self::Finalize)
     }
@@ -109,7 +113,7 @@ pub struct Round<S: Scheme, D: Digest> {
 
     proposal: ProposalSlot<D>,
 
-    decision: Decision,
+    decision: Decision<S>,
 
     // Same-term stall anchor armed by `Self::set_deadlines`. Unlike the
     // round-local timeouts, it survives both local votes and is only
@@ -467,8 +471,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Completes the local proposal flow after the automaton returns a payload.
     ///
-    /// Returns `true` if the slot holds the proposal, `false` if we already broadcast nullify
-    /// or the slot holds a different proposal (e.g., a certificate for it arrived first).
+    /// Returns `false` if the round timed out or the slot holds a different proposal, for example
+    /// from a certificate that arrived first.
     pub fn proposed(&mut self, now: SystemTime, proposal: Proposal<D>) -> bool {
         if self.decision.is_nullify() {
             return false;
@@ -482,9 +486,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Completes peer proposal verification after the automaton returns.
     ///
-    /// Returns `true` if the slot was updated, `false` if we already broadcast nullify
-    /// or the slot was in an invalid state (e.g., we received a certificate for a
-    /// conflicting proposal).
+    /// Returns `false` if the round timed out or the slot cannot accept the result, for example
+    /// after a certificate for a conflicting proposal arrives.
     pub fn verified(&mut self) -> bool {
         if self.decision.is_nullify() {
             return false;
@@ -553,15 +556,12 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.stall_deadline = stall_deadline;
     }
 
-    /// Latches the first explicit timeout for this round, pinning the moment it
-    /// expired. Later latches preserve the original deadline and reason, and
-    /// latching is ignored once we vote nullify (retry cadence governs the
-    /// round from then on) or finalize (no round-local timeout can fire).
+    /// Records the first explicit timeout while the decision is pending. Later requests preserve
+    /// its deadline and reason. After a timeout, only the retry deadline can fire. Finalize
+    /// disables all round-local timeouts.
     ///
-    /// When allowed, a latched timeout makes [`Self::next_timeout`] fire
-    /// immediately (and stably across polls, carrying the latched reason)
-    /// without touching any deadline: in particular, the stall deadline anchors
-    /// term-level stall protection and must not be reset by a per-view timeout.
+    /// When allowed, [`Self::next_timeout`] reports the latched reason immediately on every poll. A
+    /// per-view timeout leaves the term-wide stall deadline intact.
     pub const fn latch_timeout(&mut self, now: SystemTime, reason: TimeoutReason) {
         if let Decision::Pending { latch, .. } = &mut self.decision
             && latch.is_none()
@@ -570,18 +570,30 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
     }
 
-    /// Returns a nullify vote if we should timeout/retry.
-    ///
-    /// Returns `Some(true)` if this is a retry (we've already broadcast nullify before),
-    /// `Some(false)` if this is the first timeout for this round, and `None` if we
-    /// should not timeout (e.g. because we have already finalized).
-    pub const fn construct_nullify(&mut self) -> Option<bool> {
-        if self.decision.is_finalize() {
-            return None;
+    /// Returns `(is_retry, vote)`. The first timeout signs the vote. Retries use the cached vote,
+    /// including one restored by replay. Returns `None` if the round chose to finalize or this node
+    /// cannot sign.
+    pub fn construct_nullify(&mut self) -> Option<(bool, Nullify<S>)>
+    where
+        S: crate::simplex::scheme::Scheme<D>,
+    {
+        match &mut self.decision {
+            Decision::Finalize => None,
+            Decision::Nullify { vote, retry } => {
+                *retry = None;
+                vote.as_deref().cloned().map(|v| (true, v))
+            }
+            Decision::Pending { .. } => {
+                // Leaving `Pending` lets a listener or an exhausted signer back off even when it
+                // has no vote to send.
+                let vote = Nullify::sign::<D>(&self.scheme, self.round);
+                self.decision = Decision::Nullify {
+                    vote: vote.clone().map(Box::new),
+                    retry: None,
+                };
+                vote.map(|v| (false, v))
+            }
         }
-        let retry = self.decision.is_nullify();
-        self.decision = Decision::Nullify { retry: None };
-        Some(retry)
     }
 
     /// Returns the next round-local timeout and its reason.
@@ -598,9 +610,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         let certified = self.is_certified();
         match &mut self.decision {
             Decision::Finalize => None,
-            // Schedule the retry on the first poll after a nullify broadcast
-            // (this also covers rounds restored from replay).
-            Decision::Nullify { retry } => {
+
+            // Start the retry interval on the first poll, including after replay.
+            Decision::Nullify { retry, .. } => {
                 let deadline = *retry.get_or_insert_with(|| now + retry_interval);
                 Some((deadline, TimeoutReason::Retry))
             }
@@ -745,9 +757,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns true if [Self::construct_notarize] would yield a proposal,
     /// without marking it broadcast.
     pub const fn can_construct_notarize(&self) -> bool {
-        // Ensure we haven't already broadcast a notarize vote or nullify vote.
-        // Even if we've already seen a notarization, we are still willing to
-        // broadcast our notarize vote in case someone is recording our activity.
+        // A timeout closes the round to new notarize votes. An observed notarization still permits
+        // one local vote so peers can record our activity.
         //
         // Requiring a verified proposal prevents us from voting for a proposal if
         // we have observed equivocation (where the proposal would be set to
@@ -770,11 +781,10 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Returns a proposal candidate for finalization if we're ready to vote.
     ///
-    /// Marks that we've broadcast our finalize vote to prevent duplicates.
+    /// Reserves the finalize decision before signing so the round cannot vote twice.
     pub fn construct_finalize(&mut self) -> Option<&Proposal<D>> {
-        // Ensure we haven't already broadcast a finalize vote or nullify vote.
-        // The nullify check is the never-healing base case of same-term vote
-        // safety (see the module documentation).
+        // A timeout permanently rules out finalizing this view. This is the base case of same-term
+        // vote safety.
         if !self.decision.is_pending() {
             return None;
         }
@@ -828,7 +838,10 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                     !self.decision.is_finalize(),
                     "replayed nullify conflicts with local finalize"
                 );
-                self.decision = Decision::Nullify { retry: None };
+                self.decision = Decision::Nullify {
+                    vote: Some(Box::new(nullify.clone())),
+                    retry: None,
+                };
             }
             Artifact::Finalize(finalize) => {
                 assert!(
@@ -1503,7 +1516,7 @@ mod tests {
         round.set_leader(Participant::new(1));
 
         // Time out before the proposal arrives.
-        assert_eq!(round.construct_nullify(), Some(false));
+        assert!(matches!(round.construct_nullify(), Some((false, _))));
 
         // A peer notarization and successful certification would otherwise
         // allow a finalize vote.
@@ -1572,7 +1585,10 @@ mod tests {
             None,
         );
         round.latch_timeout(start, TimeoutReason::Inactivity);
-        assert_eq!(round.construct_nullify(), Some(false));
+        let (is_retry, first_vote) = round
+            .construct_nullify()
+            .expect("the first timeout must produce a nullify vote");
+        assert!(!is_retry);
         assert!(round.construct_finalize().is_none());
 
         // Later deadlines and latches are ignored, and the retry is scheduled
@@ -1593,8 +1609,8 @@ mod tests {
             first
         );
 
-        // A retry nullify reschedules from the next poll.
-        assert_eq!(round.construct_nullify(), Some(true));
+        // A retry reuses the vote and starts a new interval at the next poll.
+        assert_eq!(round.construct_nullify(), Some((true, first_vote)));
         assert_eq!(
             round.next_timeout(start + Duration::from_secs(30), retry, true),
             Some((start + Duration::from_secs(35), TimeoutReason::Retry))
