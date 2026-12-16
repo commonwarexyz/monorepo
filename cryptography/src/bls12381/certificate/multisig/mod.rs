@@ -2152,18 +2152,17 @@ mod tests {
         aggregates_reject_malformed_and_cancelling::<MinSig>();
     }
 
-    /// Cancelling keys (P and -P, both with valid PoPs) must yield identical verdicts across every
-    /// subset of known terms, and an identity aggregate must be rejected for every mask.
-    fn aggregates_known_invariance_with_cancelling_keys<V: Variant>() {
-        use crate::bls12381::primitives::ops;
-        use commonware_math::algebra::Additive;
-
-        let mut rng = test_rng();
+    fn setup_cancelling_signers<V: Variant>(
+        rng: &mut impl CryptoRng,
+    ) -> (
+        Vec<Scheme<ed25519::PublicKey, V>>,
+        Scheme<ed25519::PublicKey, V>,
+    ) {
         let identity_keys: Vec<_> = (0..3)
-            .map(|_| Ed25519PrivateKey::random(&mut rng).public_key())
+            .map(|_| Ed25519PrivateKey::random(&mut *rng).public_key())
             .collect();
-        let sk0 = Private::random(&mut rng);
-        let sk1 = Private::random(&mut rng);
+        let sk0 = Private::random(&mut *rng);
+        let sk1 = Private::random(&mut *rng);
         let sk2 = sk1.expose(|s| Private::new(Scalar::zero() - s));
         let consensus_keys = [sk0, sk1, sk2];
         let participants: BiMap<ed25519::PublicKey, V::Public> = identity_keys
@@ -2187,6 +2186,66 @@ mod tests {
             })
             .collect();
         let verifier = Scheme::<ed25519::PublicKey, V>::verifier(NAMESPACE, participants);
+        (schemes, verifier)
+    }
+
+    fn splitting_zero_accepts_two_transcripts<V: Variant>() {
+        let mut rng = test_rng();
+        let (schemes, verifier) = setup_cancelling_signers::<V>(&mut rng);
+        let signers: Vec<_> = schemes
+            .iter()
+            .map(|scheme| scheme.me().unwrap().index())
+            .collect();
+
+        // The aggregate carries only the honest signature. The other two keys have valid PoPs,
+        // but their contributions cancel whenever they are listed for the same subject.
+        let honest = schemes[0].sign::<Sha256Digest>(subject(0)).unwrap();
+        let aggregate = verifier.aggregate(non_empty![&honest]).unwrap();
+        let aggregate =
+            Lazy::<aggregate::Signature<V>>::decode_cfg(aggregate.encode(), &()).unwrap();
+
+        for (subjects, expected) in [
+            ([0, 1, 1], true),
+            ([0, 2, 2], true),
+            ([0, 1, 2], false),
+            ([1, 2, 2], false),
+        ] {
+            let terms: [Term<'_, _, Sha256Digest>; 3] = core::array::from_fn(|i| Term {
+                signer: signers[i],
+                subject: subject(subjects[i]),
+                known: None,
+            });
+
+            assert_eq!(
+                verifier.verify_aggregates(
+                    &mut rng,
+                    &[Item::Aggregate {
+                        terms: &terms,
+                        aggregate: &aggregate,
+                    }],
+                    &Sequential,
+                ),
+                [expected],
+                "subjects {subjects:?}",
+            );
+        }
+    }
+
+    #[test]
+    fn test_splitting_zero_min_pk() {
+        splitting_zero_accepts_two_transcripts::<MinPk>();
+    }
+
+    #[test]
+    fn test_splitting_zero_min_sig() {
+        splitting_zero_accepts_two_transcripts::<MinSig>();
+    }
+
+    /// Cancelling keys (P and -P, both with valid PoPs) must yield identical verdicts across every
+    /// subset of known terms, and an identity aggregate must be rejected for every mask.
+    fn aggregates_known_invariance_with_cancelling_keys<V: Variant>() {
+        let mut rng = test_rng();
+        let (schemes, verifier) = setup_cancelling_signers::<V>(&mut rng);
         let delta = V::Signature::generator() * &Scalar::random(&mut rng);
 
         // Check both shapes: (1) cancelling pair on subject(1) + honest on subject(0),
