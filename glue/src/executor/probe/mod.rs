@@ -51,6 +51,10 @@
 //! the bound and the block height. It runs one lookup at a time and queues at most one
 //! request per peer. Each validator has a place in the queue. The channel quota limits
 //! how often each peer can ask.
+//!
+//! # Rollout
+//!
+//! Upgrade serving validators first. Older probes block peers that send bounded requests.
 
 mod actor;
 pub use actor::{Config, Probe};

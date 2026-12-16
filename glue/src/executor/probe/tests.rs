@@ -569,6 +569,60 @@ fn the_next_bounded_sample_includes_a_late_floor() {
 }
 
 #[test]
+fn a_late_floor_for_a_lower_bound_gives_way_to_a_fresh_floor() {
+    deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+        let validators = Validators::start(&mut context, 4).await;
+        for source in &validators.sources[1..3] {
+            source.set(validators.checkpoint(5, 50, None));
+        }
+        let first = validators
+            .sampler
+            .sample_at(Some(OutputIndex::new(5)))
+            .await
+            .unwrap();
+        assert!(first.floors.is_empty());
+
+        // The slow peer answers the first request after the sample completes.
+        type Message = wire::Message<ed25519::Scheme, Executed, Floor>;
+        let late = Message::ResponseAt(wire::Response::new(validators.checkpoint(3, 30, Some(5))));
+        let mut slow = validators.senders[3].clone();
+        let sampler = Recipients::One(validators.participants[0].clone());
+        slow.send(sampler.clone(), late.encode(), false);
+
+        // The slow peer's request follows its reply on the same link. A served request
+        // confirms that the sampler has already handled the reply.
+        validators.sources[0].set(validators.checkpoint(5, 50, None));
+        slow.send(
+            sampler,
+            Message::RequestAt(OutputIndex::new(5)).encode(),
+            false,
+        );
+        while validators.metric(&context, "requests_served") == 0 {
+            context.sleep(Duration::from_millis(1)).await;
+        }
+
+        // Each later sample needs the slow peer's reply, which now carries a newer floor.
+        // The first of them can still return the floor kept for the lower bound.
+        validators
+            .oracle
+            .remove_link(
+                validators.participants[1].clone(),
+                validators.participants[0].clone(),
+            )
+            .await
+            .unwrap();
+        validators.sources[3].set(validators.checkpoint(5, 50, Some(15)));
+        let bound = OutputIndex::new(15);
+        let second = validators.sampler.sample_at(Some(bound)).await.unwrap();
+        assert_eq!(second.certificate.item.height, Height::new(5));
+
+        // The bound is stable. The next sample returns the fresh floor.
+        let third = validators.sampler.sample_at(Some(bound)).await.unwrap();
+        assert_eq!(third.floors, vec![Floor(15)]);
+    });
+}
+
+#[test]
 fn invalid_checkpoints_block_their_senders_and_unverifiable_ones_are_ignored() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
         let validators = Validators::start(&mut context, 10).await;

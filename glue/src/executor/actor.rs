@@ -132,20 +132,16 @@ struct Delivered<A> {
 
 /// The preparations of inputs ahead of their execution in the current run.
 ///
-/// Every input with a running or finished preparation is final and not yet delivered, so marshal
-/// delivers it later unless a floor skips it, which it never does once the chain has a base. Its
-/// entry is released once the input finishes executing or is acknowledged without executing, so
-/// the entries are bounded by the final inputs marshal has not delivered.
+/// Limit speculation to one acknowledgement window. Ordered inputs can still start
+/// preparations when that window fills. Marshal bounds them by its own delivery window.
 struct Preparations<D> {
     /// Preparations, running or finished, of inputs that have not settled, by input digest.
     prepared: HashMap<D, Handle<()>>,
     /// The newest inputs that settled, by starting to execute or being acknowledged without
     /// executing, oldest first.
     ///
-    /// After a restart, marshal redelivers inputs from its acknowledgement floor, at most an
-    /// acknowledgement window below the applied cursor, and may report them final first. The
-    /// executor seeds this with the inputs of that window, and keeping that many settled inputs
-    /// keeps such reports from preparing inputs that will not execute.
+    /// Ordered deliveries can overtake final reports in the separate queue. Remember the
+    /// last acknowledgement window to suppress reports for inputs that already executed.
     settled: VecDeque<D>,
     /// The members of `settled`.
     recent: HashSet<D>,
@@ -194,8 +190,8 @@ impl<D: Copy + Eq + Hash> Preparations<D> {
 
 /// Executes a finalized stream of inputs into a chain of blocks.
 ///
-/// Marshal must deliver every input after the applied one, once and in index order. The executor
-/// does not follow a floor installed on marshal.
+/// Marshal must deliver every input after the applied one in index order. A floor change can
+/// repeat deliveries or skip inputs through the applied index.
 ///
 /// See the [module documentation](super).
 pub struct Executor<E, X, L, R, T, A, S>
@@ -312,25 +308,6 @@ where
             Opened::Syncing(target) => (VecDeque::new(), target),
         };
         let applied = store.applied();
-        let mut preparations = Preparations::new(ack_window);
-        if !line.is_empty() {
-            // Marshal redelivers the inputs from its acknowledgement floor, which trails the
-            // applied cursor by at most an acknowledgement window, and may report them final
-            // before it does. They are acknowledged without executing, so none is prepared.
-            let oldest = applied
-                .get()
-                .saturating_sub(ack_window.get() as u64 - 1)
-                .max(1);
-            for height in oldest..=applied.get() {
-                if let Some(input) = store
-                    .get(Height::new(height))
-                    .await
-                    .and_then(|block| block.input())
-                {
-                    preparations.settle(input);
-                }
-            }
-        }
         let (inputs, inbox) = actor_mailbox::new(context.child("inbox"), mailbox_size);
         let (finals_sender, finals) = actor_mailbox::new(context.child("finals"), mailbox_size);
         let (sender, mailbox) = actor_mailbox::new(context.child("mailbox"), mailbox_size);
@@ -370,7 +347,7 @@ where
             inputs: VecDeque::new(),
             execution: None,
             delivered: VecDeque::new(),
-            preparations,
+            preparations: Preparations::new(ack_window),
             pruned: Height::zero(),
             subscribers: BTreeMap::new(),
             restores: Vec::new(),
@@ -431,7 +408,15 @@ where
             },
             // Served last, so execution, acknowledgements, and ordered inputs always win.
             input = next_final(&mut self.finals) => match input {
-                Some(input) => self.prepare(input),
+                Some(Final { input, after }) => {
+                    // A floor can skip inputs through the applied cursor. Check where marshal
+                    // was when it sent the hint, even if ordered delivery has since caught up.
+                    if after >= self.store.applied().get()
+                        && self.preparations.prepared.len() < self.preparations.capacity.get()
+                    {
+                        self.prepare(input);
+                    }
+                },
                 None => self.finals = None,
             },
         }
@@ -1128,12 +1113,12 @@ where
 }
 
 /// Waits for the next input reported final, or forever once marshal dropped every [`Inbox`].
-async fn next_final<I>(finals: &mut Option<Receiver<Final<I>>>) -> Option<Digested<I>>
+async fn next_final<I>(finals: &mut Option<Receiver<Final<I>>>) -> Option<Final<I>>
 where
     I: Block,
 {
     match finals {
-        Some(finals) => finals.recv().await.map(|Final(input)| input),
+        Some(finals) => finals.recv().await,
         None => future::pending().await,
     }
 }

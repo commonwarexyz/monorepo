@@ -35,22 +35,21 @@
 //!
 //! Inputs execute one at a time, in order, so an input often waits for earlier ones to be ordered
 //! and executed. [`Execute::prepare`] lets the application use that wait, for example to read the
-//! storage an input will touch into a cache. The executor prepares an input, on a task of its
-//! own, at most once per run:
+//! storage an input will touch into a cache. Once the chain has a base, the executor prepares
+//! inputs that queue behind other inputs. Each input is prepared at most once per run.
+//! The executor can also prepare an input as soon as marshal
+//! reports it final, before it is ordered (see [`Reported::Final`]).
 //!
-//! - as soon as marshal reports it final, before it is ordered (see [`Reported::Final`]); or
-//! - otherwise, when marshal delivers it in order behind inputs that have not executed.
+//! The executor serves final reports only when it has no other work. It keeps up to one
+//! acknowledgement window of speculative preparations and can discard reports under load.
+//! A floor can skip inputs through the applied cursor. Final reports carry no input index,
+//! so the executor ignores reports sent before ordered delivery reaches that cursor. This
+//! also applies after a restart. Ordered inputs can still start preparation when the window
+//! fills.
 //!
-//! It does not prepare an input that starts executing as soon as it arrives, one marshal reports
-//! after it started executing, one that marshal may redeliver at or below the applied cursor,
-//! which is acknowledged without executing, or any input while the chain has no base. A
-//! preparation still running once its input finishes executing, or is acknowledged without
-//! executing, is aborted.
-//!
-//! Preparation never delays execution, delivery, or acknowledgements: final inputs arrive on an
-//! ingress of their own, which the executor serves only when it has nothing else to do, and each
-//! costs it one spawn. Nothing about preparation is persisted: after a restart, the inputs marshal
-//! reports final again are prepared again.
+//! Preparation runs on a separate task. Execution and acknowledgement never wait for it.
+//! The executor aborts any remaining work when it acknowledges an input without executing it.
+//! Preparations do not persist across restarts.
 //!
 //! # Checkpoints
 //!
@@ -224,9 +223,9 @@ where
     /// inputs that have not executed in the current run (see the
     /// [module documentation](self#preparation)). Preparation is only a hint: it may run late,
     /// concurrently with the execution of `input` or of other inputs, more than once across
-    /// restarts, or not at all, and it may be aborted at any await point, as it is once `input`
-    /// finishes executing. Execution never waits for it, so it must not affect any execution's
-    /// result. A preparation whose work is CPU-heavy should run it on a
+    /// restarts, or not at all. The executor can abort it at any await point
+    /// and aborts it when `input` finishes executing. Execution never waits for preparation,
+    /// so it must not affect any execution's result. Run CPU-heavy work on a
     /// [`shared`](commonware_runtime::Spawner::shared) task.
     ///
     /// All work belongs in the returned future, which runs on the preparation's own task.

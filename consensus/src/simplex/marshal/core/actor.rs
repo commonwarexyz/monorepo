@@ -1376,7 +1376,14 @@ where
 
         if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
             self.floor.set_pending(finalization, installed, None);
-            return self.ingest(block, buffer, application, resolver).await.0;
+            let anchored;
+            (self, anchored) = self.ingest(block, buffer, application, resolver).await;
+            // Only a bounded install can reject a local anchor.
+            assert!(
+                anchored || checkpoint.is_some(),
+                "failed to ingest pending floor anchor"
+            );
+            return self;
         }
 
         // Only an unconditional floor owns dispatch before its block arrives.
@@ -1462,6 +1469,9 @@ where
 
         // All local, buffer and resolver arrivals meet here. A rejected checkpoint leaves
         // independent finalization and subscription work for the same block intact.
+        //
+        // For coded blocks, check the parent digest against the commitment in the consensus
+        // context.
         if let Some((bound, commit)) = installed.as_mut().and_then(|reply| reply.guard.take()) {
             let height = block.height();
             if height <= self.floor.processed_height()
