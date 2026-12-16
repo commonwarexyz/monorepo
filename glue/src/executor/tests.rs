@@ -1364,7 +1364,7 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
             checkpoint: true,
             ..Parts::default()
         };
-        let (executor, _inbox, mailbox) = parts.start(&context).await;
+        let (executor, mut inbox, mailbox) = parts.start(&context).await;
         let earlier = certified(3, 1, 94);
         assert!(mailbox.sync_to(earlier.clone()).await);
         until(&context, || *parts.adder.synced.lock() == vec![3]).await;
@@ -1374,13 +1374,22 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
         }
         assert!(mailbox.sync_to(base.clone()).await);
         until(&context, || *parts.adder.resumed.lock() == vec![9]).await;
+
+        // Apply past the next checkpoint without certifying it. The applied
+        // cursor and the oldest archive entry now lie outside its interval.
+        let mut waiters = report(&mut inbox, &[(10, 2), (11, 3), (12, 1)]);
+        until(&context, || parts.consumer.heights() == vec![10, 11, 12]).await;
+        for height in 10..=12 {
+            parts.consumer.apply(height);
+        }
+        until_acknowledged(&context, &mut waiters[2]).await;
         executor.abort();
         let _ = executor.await;
 
         // The archive retains the first target at block 3. The continuous chain
         // starts at block 9, so the first vote after restart must be for block 11.
         let restarted = context.child("before_certification");
-        let (executor, mut inbox, mailbox) = parts.start(&restarted).await;
+        let (executor, _inbox, mailbox) = parts.start(&restarted).await;
         let checkpoints = TestCheckpoints::new(mailbox, NZU64!(4));
         let first = checkpoints.first();
         assert_eq!(checkpoints.height(first), Some(Height::new(3)));
@@ -1446,7 +1455,6 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
         )
         .start(channel);
 
-        let mut waiters = report(&mut inbox, &[(10, 2), (11, 3)]);
         let tip = child(&child(&base, 2), 3);
         let item = Item {
             epoch: Epoch::zero(),
@@ -1480,9 +1488,6 @@ fn checkpoint_driver_votes_above_a_proofless_sync_base() {
         assert_eq!(block.height(), Height::new(11));
         assert_eq!(block.digest(), tip.digest());
 
-        parts.consumer.apply(10);
-        parts.consumer.apply(11);
-        until_acknowledged(&context, &mut waiters[1]).await;
         driver.abort();
         let _ = driver.await;
         executor.abort();
