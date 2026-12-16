@@ -1,7 +1,7 @@
 //! SHA3-256 with the FIPS 202 domain suffix.
 
 use crate::{
-    Permute, SHAKE256, Sha3, Shake, WORDS, hash_parts, permute_hybrid, permute_many,
+    Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
@@ -104,16 +104,48 @@ impl<S: Simd> Operation<S> for Pair<'_> {
         }
 
         // Short messages need only this permutation.
-        finish(
-            &mut states,
-            self.out,
+        for state in states.iter_mut() {
+            state.pad_block(SHA3_SUFFIX);
+        }
+        for chunk in states.chunks_mut(S::U64_LANES) {
+            permute_group(simd, chunk);
+        }
+        for (state, dst) in states.iter().zip(self.out.iter_mut()) {
+            copy_bytes(&state.state, 0, dst);
+        }
+    }
+}
+
+struct PermuteGroup<'a>(&'a mut [Shake<RATE>]);
+
+impl<S: Simd> Operation<S> for PermuteGroup<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        permute_group(simd, self.0);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        const { assert!(S::U64_LANES == 2) };
+
+        // Run a third message on the integer pipeline alongside the vector pair.
+        let [a, b, c] = self.0 else {
+            return permute_group(simd, self.0);
+        };
+        let mut pair = core::array::from_fn(
             #[inline(always)]
-            |group| {
-                for chunk in group.chunks_mut(S::U64_LANES) {
-                    permute_group(simd, chunk);
-                }
-            },
+            |i| simd.u64_load(&[a.state[i], b.state[i]]),
         );
+        permute_hybrid(simd, &mut pair, &mut c.state);
+        for (i, vector) in pair.into_iter().enumerate() {
+            a.state[i] = simd.u64_extract::<0>(vector);
+            b.state[i] = simd.u64_extract::<1>(vector);
+        }
     }
 }
 
@@ -127,13 +159,7 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        // Keep the gather and scatter in the backend's target-feature scope.
-        self.run::<S, LANES>(
-            simd,
-            S::U64_LANES,
-            #[inline(always)]
-            |states| permute_group(simd, states),
-        );
+        self.run::<S, LANES>(simd, S::U64_LANES);
     }
 
     #[inline(always)]
@@ -142,38 +168,13 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
         S: ArmV9,
     {
         const { assert!(S::U64_LANES == 2) };
-
-        // Run a third message on the integer pipeline alongside the vector pair.
-        self.run::<S, 3>(
-            simd,
-            3,
-            #[inline(always)]
-            |states| {
-                let [a, b, c] = states else {
-                    return permute_group(simd, states);
-                };
-                let mut pair = [simd.u64_splat(0); WORDS];
-                for ((slot, &aw), &bw) in pair.iter_mut().zip(&a.state).zip(&b.state) {
-                    *slot = simd.u64_load(&[aw, bw]);
-                }
-                permute_hybrid(simd, &mut pair, &mut c.state);
-                for (i, vector) in pair.into_iter().enumerate() {
-                    a.state[i] = simd.u64_extract::<0>(vector);
-                    b.state[i] = simd.u64_extract::<1>(vector);
-                }
-            },
-        );
+        self.run::<S, 3>(simd, 3);
     }
 }
 
 impl<M: AsRef<[u8]>> Many<'_, M> {
     #[inline(always)]
-    fn run<S: Simd, const N: usize>(
-        self,
-        simd: S,
-        width: usize,
-        permute: impl Fn(&mut [Shake<RATE>]),
-    ) {
+    fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
             // Use the single-state backend for a lone message.
             if let [input] = inputs {
@@ -198,34 +199,37 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
                         .absorb_block(input)
                         .expect("each input has a full block");
                 }
-                permute(states);
+                simd.execute(PermuteGroup(states));
             }
 
             // Finish longer messages individually before sharing the padded permutation.
             for (state, input) in states.iter_mut().zip(sources) {
                 state.absorb(simd, input);
             }
-            finish(states, out, &permute);
+            for state in states.iter_mut() {
+                state.pad_block(SHA3_SUFFIX);
+            }
+            simd.execute(PermuteGroup(states));
+
+            // The digest occupies the first four words in little-endian order.
+            for (state, dst) in states.iter().zip(out) {
+                copy_bytes(&state.state, 0, dst);
+            }
         }
     }
 }
 
 #[inline(always)]
-fn finish(
-    states: &mut [Shake<RATE>],
-    out: &mut [[u8; 32]],
-    permute: impl FnOnce(&mut [Shake<RATE>]),
-) {
-    // Every message needs one final permutation, including an exact multiple of the rate.
-    for state in states.iter_mut() {
-        state.pad_block(SHA3_SUFFIX);
+fn gather_word<S: Simd>(
+    simd: S,
+    states: &[Shake<RATE>],
+    row: &mut [u64; LANES],
+    i: usize,
+) -> S::U64 {
+    for (word, state) in row.iter_mut().zip(states) {
+        *word = state.state[i];
     }
-    permute(states);
-
-    // The digest occupies the first four words in little-endian order.
-    for (state, dst) in states.iter().zip(out) {
-        copy_bytes(&state.state, 0, dst);
-    }
+    simd.u64_load(row)
 }
 
 /// Each vector holds one word from every message. Ignore the unused lanes of the last group.
@@ -233,15 +237,36 @@ fn finish(
 fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
     const { assert!(S::U64_LANES <= LANES) };
 
-    // Gather the same word from each state.
+    // Gather the same word from each state directly into the array without zeroing it first or
+    // going through core::array::try_from_fn (which can stay out of line on aarch64).
     let mut row = [0; LANES];
-    let mut vectors = [simd.u64_splat(0); WORDS];
-    for (i, vector) in vectors.iter_mut().enumerate() {
-        for (word, state) in row.iter_mut().zip(states.iter()) {
-            *word = state.state[i];
-        }
-        *vector = simd.u64_load(&row);
-    }
+    let mut vectors = [
+        gather_word(simd, states, &mut row, 0),
+        gather_word(simd, states, &mut row, 1),
+        gather_word(simd, states, &mut row, 2),
+        gather_word(simd, states, &mut row, 3),
+        gather_word(simd, states, &mut row, 4),
+        gather_word(simd, states, &mut row, 5),
+        gather_word(simd, states, &mut row, 6),
+        gather_word(simd, states, &mut row, 7),
+        gather_word(simd, states, &mut row, 8),
+        gather_word(simd, states, &mut row, 9),
+        gather_word(simd, states, &mut row, 10),
+        gather_word(simd, states, &mut row, 11),
+        gather_word(simd, states, &mut row, 12),
+        gather_word(simd, states, &mut row, 13),
+        gather_word(simd, states, &mut row, 14),
+        gather_word(simd, states, &mut row, 15),
+        gather_word(simd, states, &mut row, 16),
+        gather_word(simd, states, &mut row, 17),
+        gather_word(simd, states, &mut row, 18),
+        gather_word(simd, states, &mut row, 19),
+        gather_word(simd, states, &mut row, 20),
+        gather_word(simd, states, &mut row, 21),
+        gather_word(simd, states, &mut row, 22),
+        gather_word(simd, states, &mut row, 23),
+        gather_word(simd, states, &mut row, 24),
+    ];
     permute_many(simd, &mut vectors);
 
     // Restore each state for the next block or digest extraction.
