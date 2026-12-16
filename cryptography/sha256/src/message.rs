@@ -445,8 +445,8 @@ pub fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
         && op.len() >= 56
         && let Ok(pos) = (*pos).try_into()
     {
-        // Fixed updates encode a tag, key, optional next key and value. Keeping
-        // the lengths constant lets the compiler pack the last block directly.
+        // The tag, key and value take 65 bytes. Ordered updates append a 32-byte
+        // next key. These fixed lengths let the compiler pack the last block directly.
         if let Ok(data) = (*op).try_into() {
             return dispatch(Run(Positioned::<[u8; 65]>(pos, data)));
         }

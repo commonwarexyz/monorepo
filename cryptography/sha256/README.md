@@ -16,7 +16,7 @@ features disabled, it uses the target features enabled at compile time.
 - `hash_pair_parts` interleaves two matching Merkle parents. Other shapes hash
   independently.
 - `hash_many` writes one digest per input in order. Equal-length neighbors can
-  share a schedule. The caller supplies the output slice.
+  share a padding layout. The caller supplies the output slice.
 
 The `commonware_cryptography::sha256::native::Sha256` adapter implements
 `commonware_cryptography::Hasher`. Its `Strategy` can distribute independent
