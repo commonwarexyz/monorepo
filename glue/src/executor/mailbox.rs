@@ -13,7 +13,15 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digested, Digestible};
 use commonware_utils::{Acknowledgement as _, channel::oneshot};
-use std::{collections::VecDeque, future::Future, num::NonZeroUsize};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 /// Checks verified evidence before archiving a new block and returns its digest afterward.
 pub(super) struct Subscriber<B: Digestible> {
@@ -40,13 +48,18 @@ where
 }
 
 /// An input that is final but not yet delivered in the finalized stream.
-pub(super) struct Final<I: Block>(pub(super) Digested<I>);
+pub(super) struct Final<I: Block> {
+    pub input: Digested<I>,
+    /// Index of the last ordered delivery when marshal sent this hint.
+    pub after: u64,
+}
 
-/// Keeps every report, in order.
+/// Keep only the newest overflow hint when the ready queue fills.
 impl<I: Block> Policy for Final<I> {
     type Overflow = VecDeque<Self>;
 
     fn handle(overflow: &mut Self::Overflow, input: Self) {
+        overflow.clear();
         overflow.push_back(input);
     }
 }
@@ -102,7 +115,7 @@ pub(super) enum Message<B: Digestible> {
     /// More validators than can be faulty signed a block other than the executed one at
     /// `height`.
     Diverged { height: Height },
-    /// Offers `block`, which a checkpoint certifies, as a state sync target, and answers whether
+    /// Offers `block` as a verified state sync target and answers whether
     /// the chain still has no base.
     Target {
         block: Digested<B>,
@@ -138,6 +151,7 @@ impl<B: Digestible> Policy for Message<B> {
 pub struct Inbox<U: Delivery> {
     sender: Sender<Input<U::Block, U::Acknowledgement>>,
     finals: Sender<Final<U::Block>>,
+    last_index: Arc<AtomicU64>,
 }
 
 impl<U: Delivery> Clone for Inbox<U> {
@@ -145,16 +159,21 @@ impl<U: Delivery> Clone for Inbox<U> {
         Self {
             sender: self.sender.clone(),
             finals: self.finals.clone(),
+            last_index: self.last_index.clone(),
         }
     }
 }
 
 impl<U: Delivery> Inbox<U> {
-    pub(super) const fn new(
+    pub(super) fn new(
         sender: Sender<Input<U::Block, U::Acknowledgement>>,
         finals: Sender<Final<U::Block>>,
     ) -> Self {
-        Self { sender, finals }
+        Self {
+            sender,
+            finals,
+            last_index: Arc::default(),
+        }
     }
 }
 
@@ -163,13 +182,19 @@ impl<U: Delivery> Reporter for Inbox<U> {
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match activity.reported() {
-            Reported::Finalized(input) => self.sender.enqueue(Input(input)),
+            Reported::Finalized(input) => {
+                self.last_index.store(input.index.get(), Ordering::Relaxed);
+                self.sender.enqueue(Input(input))
+            }
             // The executor executes every input on its own, so boundaries carry nothing for it.
             Reported::Boundary(boundary) => {
                 boundary.acknowledgement.acknowledge();
                 Feedback::Ok
             }
-            Reported::Final(input) => self.finals.enqueue(Final(input)),
+            Reported::Final(input) => self.finals.enqueue(Final {
+                input,
+                after: self.last_index.load(Ordering::Relaxed),
+            }),
             Reported::Advisory => Feedback::Ok,
         }
     }
@@ -187,7 +212,7 @@ pub struct Stopped;
 pub struct Mailbox<B: Block> {
     sender: Sender<Message<B>>,
     ack_window: NonZeroUsize,
-    /// The epoch of every input.
+    /// The epoch for new checkpoints.
     epoch: Epoch,
 }
 
@@ -214,7 +239,7 @@ impl<B: Block> Mailbox<B> {
         }
     }
 
-    /// Returns the epoch of every input.
+    /// Returns the epoch for new checkpoints.
     pub(super) const fn epoch(&self) -> Epoch {
         self.epoch
     }
@@ -254,8 +279,7 @@ impl<B: Block> Mailbox<B> {
         self.sender.enqueue(Message::Diverged { height })
     }
 
-    /// Offers `block`, which a checkpoint certifies, as the target of the state sync that gives a
-    /// chain without a base its base.
+    /// Offers a verified `block` as a state sync target when the chain has no base.
     ///
     /// Verify every target before offering it. The checkpoint driver can sign a
     /// retained target contiguous with the installed base, even if the executor

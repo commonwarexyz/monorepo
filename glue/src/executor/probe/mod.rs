@@ -8,22 +8,26 @@
 //!
 //! # Protocol
 //!
-//! A sample sends a request to every validator. Each validator answers with its newest
-//! checkpoint. The reply includes the certificate, the executed block and an optional floor.
-//! Only verified checkpoints count toward the sample. Marshal checks floors separately.
+//! A sample sends a request to every validator. A validator answers an ordinary request
+//! from a cached reply, which can be older than its newest checkpoint until the cache
+//! refreshes. It answers a request with a resume bound by reading its source. The reply
+//! includes the certificate, the executed block and an optional floor. Only verified
+//! checkpoints count toward the sample. The probe can keep a requested floor even if
+//! the certificate fails verification. Marshal authenticates the floor at installation.
+//!
 //! The probe checks committee membership and verifies the certificate for the
-//! expected epoch, block digest and checkpoint height. A peer whose reply is malformed or
-//! names another block is blocked; a reply whose certificate does not verify is ignored, since it
-//! may come from a validator set this node does not know. At most one reply counts per peer. Once
-//! `f + 1` validators have replied, the highest checkpoint is selected. If too few reply, the
-//! validators that have not replied are asked again after `retry_timeout`.
+//! expected epoch, block digest and checkpoint height. The probe blocks a peer that sends a
+//! malformed reply or names a different block. At most one reply counts per peer.
+//! After `f + 1` valid replies, the probe selects the highest checkpoint. If too few
+//! validators reply, the probe retries the others after `retry_timeout`.
 //!
 //! # Why the sample is `f + 1`
 //!
 //! A certificate is self-certifying: any checkpoint that verifies names a block the validators
 //! agreed on. A Byzantine peer can still replay an old one to drag a joining node far behind. At
 //! most `f` of `f + 1` repliers are faulty, so the selected checkpoint is at least as recent as the
-//! honest reply in the sample, which may date from the sample's first request.
+//! honest reply in the sample, which may date from the sample's first request or from that
+//! validator's cache.
 //!
 //! Validators sign the epoch, checkpoint index and block digest. Use a unique checkpoint
 //! namespace for each incarnation of the executed chain.
@@ -42,7 +46,7 @@
 //!
 //! # Serving
 //!
-//! The probe serves the newest checkpoint from its [`Source`]. [`Local`] pairs the block
+//! The probe builds replies from the newest checkpoint in its [`Source`]. [`Local`] pairs the block
 //! and proof from [`Checkpoints`](super::Checkpoints) with a floor from marshal. A node
 //! without a certified checkpoint stays silent.
 //!
@@ -51,6 +55,9 @@
 //! the bound and the block height. It runs one lookup at a time and queues at most one
 //! request per peer. Each validator has a place in the queue. The channel quota limits
 //! how often each peer can ask.
+//!
+//! Upgrade serving validators before using bounded requests. A probe that does not
+//! recognize the request tag blocks the sender.
 
 mod actor;
 pub use actor::{Config, Probe};

@@ -167,13 +167,21 @@ where
     Certificate<S, B::Digest>: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        if u.arbitrary()? {
-            return Ok(Self::Request);
+        let variant = u.int_in_range(0..=3u8)?;
+        match variant {
+            0 => return Ok(Self::Request),
+            1 => return Ok(Self::RequestAt(u.arbitrary()?)),
+            _ => {}
         }
-        Ok(Self::Response(Response {
+        let response = Response {
             certificate: u.arbitrary()?,
             block: Arc::new(u.arbitrary()?),
             floor: u.arbitrary()?,
-        }))
+        };
+        Ok(if variant == 2 {
+            Self::Response(response)
+        } else {
+            Self::ResponseAt(response)
+        })
     }
 }

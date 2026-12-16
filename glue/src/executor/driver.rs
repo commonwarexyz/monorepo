@@ -211,18 +211,23 @@ impl Peer {
 /// The [`window`](Config::window) starts at the first scheduled block the
 /// committee can sign in the retained chain. Each durable match moves it past
 /// that checkpoint. Validators retry votes until a certificate covers them.
-/// A node asks one validator per retry for a proof that advances its window.
+/// Each retry selects the next validator for a repair request. The driver skips
+/// itself and retries pending requests to other validators.
 ///
 /// State sync can install a block without its proof. If validators then have
 /// disjoint windows, a validator can ask its peers to vote for its first
 /// checkpoint. A peer that retains the block can return its vote even when
-/// the checkpoint lies above its own window. Each retry sends up to one reply
-/// per validator. If a send fails, the next retry resumes there while the
-/// messages stay in the window.
+/// the checkpoint lies above its own window. The driver queues validator replies
+/// until the next retry and sends at most one per validator per retry. After a
+/// refused send, the next retry starts at the same position if it still exists.
+/// Otherwise it starts with the reply. A window change can move another vote
+/// into that position.
 ///
 /// Progress requires a quorum that reaches a common scheduled block and
 /// continues to exchange votes and proofs. Use a separate channel per epoch.
-/// Allow enough bandwidth for fresh votes, retries, requests and replies.
+/// Each retry can send a peer one reply, one request and one message per pending
+/// vote. Budget the per-peer message quota for this burst and for fresh votes.
+/// Allow enough bandwidth for the encoded votes and proofs.
 ///
 /// If a proof is ahead of the window, the driver tracks that checkpoint alongside the
 /// window until execution reaches it. Keeping the first such proof lets a slow executor
@@ -239,9 +244,12 @@ impl Peer {
 ///
 /// For each registered checkpoint the executor checks the evidence already verified
 /// by the driver before it archives or delivers that block. Earlier blocks in the
-/// interval may already have reached the consumer. The driver checks again before
-/// signing and reports later conflicts asynchronously. A restart loses pending
-/// evidence. Peers retry active votes and serve their newest durable proof.
+/// interval may already have reached the consumer. For a registered checkpoint,
+/// the driver checks the evidence again before signing. For a request above the
+/// window, the driver signs the retained digest only if the position still has
+/// no slot and no durable checkpoint covers it. The driver reports later conflicts
+/// asynchronously. A restart loses pending evidence. Peers retry active votes
+/// and serve their newest durable proof.
 pub struct CheckpointDriver<E, S, B, K, T>
 where
     E: Spawner + CryptoRng + Clock,
@@ -1169,6 +1177,10 @@ mod tests {
                     retry_timeout: NZDuration!(Duration::from_millis(100)),
                 },
             );
+            // Earlier sync targets can still exist below the retained range.
+            driver.first = NEWEST;
+            driver.request(participants[1].clone(), Height::zero(), &mut sender);
+            assert!(matches!(driver.peers[1].reply, Reply::Idle));
             driver.request(participants[1].clone(), NEWEST, &mut sender);
             assert!(driver.lookups.next_completed().now_or_never().is_none());
             let Some(Request::Block { height, response }) = requests.recv().await else {
@@ -1495,6 +1507,71 @@ mod tests {
 
             assert_eq!(digest().await.unwrap(), Some(matched.item.digest));
             assert_eq!(node.diverged.lock().as_slice(), &[height]);
+        });
+    }
+
+    #[test]
+    fn blocks_the_forger_and_keeps_the_vote_that_triggered_verification() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            let validators = Validators::new(&mut context).await;
+            let participants = &validators.fixture.participants;
+            let node = validators.start(&context, 0..1, 0).await.pop().unwrap();
+            let local = &participants[0];
+            let target = Recipients::One(local.clone());
+            validators.link(local, 1..4).await;
+            let mut peers = Vec::new();
+            for peer in &participants[1..4] {
+                peers.push(
+                    validators
+                        .oracle
+                        .control(peer.clone())
+                        .register(CHANNEL, QUOTA)
+                        .await
+                        .unwrap(),
+                );
+            }
+
+            // Wait for the local vote. Peer 1 claims the same item with a signature
+            // for another checkpoint.
+            let votes = validators.votes(0);
+            let local_vote = Message::Ack(votes[0].clone()).encode();
+            let (forger, receiver) = &mut peers[0];
+            while receiver.recv().await.unwrap().1 != local_vote[..] {}
+            let mut forged = validators.votes(1).swap_remove(1);
+            forged.item = votes[0].item.clone();
+            forger.send(target.clone(), Message::Ack(forged).encode(), false);
+
+            // The link preserves order. An answer to the next request confirms
+            // the driver processed the forgery before peer 2 triggers the batch.
+            let request = Message::<TestScheme, sha256::Digest>::Request(Height::new(2));
+            forger.send(target.clone(), request.encode(), false);
+            let reply = Message::Ack(validators.votes(2).swap_remove(0)).encode();
+            while receiver.recv().await.unwrap().1 != reply[..] {}
+            assert!(validators.oracle.blocked().await.unwrap().is_empty());
+
+            peers[1].0.send(
+                target.clone(),
+                Message::Ack(votes[2].clone()).encode(),
+                false,
+            );
+            while validators.oracle.blocked().await.unwrap().is_empty() {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            let expected = [(local.clone(), participants[1].clone())];
+            assert_eq!(validators.oracle.blocked().await.unwrap(), expected);
+            assert_eq!(node.latest(), None);
+
+            // Peer 3 completes quorum only if the driver kept peer 2's vote.
+            peers[2]
+                .0
+                .send(target, Message::Ack(votes[3].clone()).encode(), false);
+            while node.latest().is_none() {
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            let proof = node.checkpoints.latest().unwrap();
+            assert_eq!(proof.item, votes[0].item);
+            assert!(proof.verify(&mut context, &validators.fixture.verifier, &Sequential));
+            assert_eq!(validators.oracle.blocked().await.unwrap(), expected);
         });
     }
 

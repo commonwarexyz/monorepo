@@ -2330,6 +2330,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
  "commonware-macros",
  "commonware-p2p",
  "commonware-parallel",

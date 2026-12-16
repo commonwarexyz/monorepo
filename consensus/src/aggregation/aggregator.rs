@@ -35,12 +35,18 @@ pub type BatchResult<S, D> = (Option<Activity<S, D>>, Vec<Participant>);
 /// Collects acknowledgments and certificates for one epoch and height.
 ///
 /// Discard the aggregator after it returns an [Activity]. The caller owns retries and persistence.
+///
+/// Use one vote method per aggregator, either [Self::ack] or [Self::optimistic_ack].
+/// [Self::ack] verifies only its own vote, so it cannot report the signers of invalid
+/// votes that [Self::optimistic_ack] deferred.
 pub struct Aggregator<S: Scheme<D>, D: Digest> {
     epoch: Epoch,
     height: Height,
     scheme: S,
     quorum: usize,
     max_faults: usize,
+    // The vote method of the first call: true for optimistic_ack, false for ack.
+    optimistic: Option<bool>,
     state: State<S, D>,
 }
 
@@ -98,6 +104,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
             scheme: scheme.clone(),
             quorum,
             max_faults,
+            optimistic: None,
             state: State::Early(Arc::new(Mutex::new(Early {
                 acks: BTreeMap::new(),
                 equivocators: BTreeSet::new(),
@@ -193,6 +200,10 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Checks a direct vote from an authenticated sender. Ignores votes outside this
     /// checkpoint and votes that cannot add evidence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this aggregator received a vote through [Self::optimistic_ack].
     pub fn ack(
         &mut self,
         rng: &mut impl CryptoRng,
@@ -205,12 +216,17 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 
     /// Collects a direct vote from an authenticated sender.
     ///
-    /// After local execution, batchable schemes defer verification of matching votes
-    /// until enough distinct signers can form a quorum. Returns the activity, if any,
-    /// and the signer indices rejected by batch verification, including votes collected
-    /// by earlier calls. Votes received before local execution and dissenting votes are
-    /// verified immediately, as in [Self::ack]. An immediate matching vote verified by
-    /// [Self::ack] replaces a pending vote from the same signer.
+    /// Use this method for every vote if you choose batch verification. After [Self::local],
+    /// batchable schemes defer verification of matching votes until enough distinct signers
+    /// can form a quorum. The aggregator checks early votes and dissent immediately.
+    ///
+    /// An immediate error applies to `sender`. If batch verification fails, the aggregator
+    /// keeps valid votes and returns the rejected signer indices in [BatchResult]. These
+    /// can include `sender` and signers from earlier calls.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this aggregator received a vote through [Self::ack].
     pub fn optimistic_ack(
         &mut self,
         rng: &mut impl CryptoRng,
@@ -231,6 +247,12 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         strategy: &impl Strategy,
         invalid: Option<&mut Vec<Participant>>,
     ) -> Result<Option<Activity<S, D>>, Error> {
+        let optimistic = invalid.is_some();
+        assert_eq!(
+            *self.optimistic.get_or_insert(optimistic),
+            optimistic,
+            "an aggregator accepts votes through one method"
+        );
         if ack.item.epoch != self.epoch || ack.item.height != self.height {
             return Ok(None);
         }
@@ -319,7 +341,6 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                         })),
                     );
                 }
-                pending.remove(&signer);
                 acks.insert(signer, ack);
                 Ok(self.certify(strategy))
             }
@@ -385,7 +406,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aggregation::scheme::ed25519;
+    use crate::aggregation::scheme::{ed25519, secp256r1};
     use commonware_cryptography::{
         Hasher as _, Sha256, certificate::mocks::Fixture, ed25519::PublicKey, sha256::Digest,
     };
@@ -550,6 +571,132 @@ mod tests {
         let (activity, invalid) = submit(2, dissent).unwrap();
         assert!(invalid.is_empty());
         assert!(matches!(activity, Some(Activity::Diverged(local)) if local == item(0)));
+    }
+
+    #[test]
+    fn optimistic_ack_defers_verification_until_pending_votes_reach_a_quorum() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 7);
+        let scheme = &f.schemes[0];
+        let mut c = aggregator(scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+
+        let mut submit = |index: usize, forged: bool| {
+            let mut ack = Ack::sign(&f.schemes[index], item(u8::from(forged))).unwrap();
+            ack.item = item(0);
+            c.optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap()
+        };
+
+        // Four of the five votes in a quorum do not start verification.
+        for (index, forged) in [(1, true), (2, true), (3, false)] {
+            let (activity, invalid) = submit(index, forged);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+
+        // The fifth vote starts the batch. The batch reports each forged vote, including
+        // the vote that started it, and no valid signer.
+        let (activity, invalid) = submit(4, true);
+        assert!(activity.is_none());
+        assert_eq!(invalid, [1, 2, 4].map(Participant::from_usize));
+
+        // The batch retained the valid vote, so three more votes complete the quorum.
+        for index in [1, 2] {
+            let (activity, invalid) = submit(index, false);
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+        let (activity, invalid) = submit(4, false);
+        assert!(invalid.is_empty());
+        let Some(Activity::Certified(proof)) = activity else {
+            panic!("five valid votes form a quorum");
+        };
+        assert_eq!(proof.item, item(0));
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    #[test]
+    fn optimistic_ack_verifies_immediately_without_a_batch() {
+        let mut rng = test_rng();
+
+        // A batchable scheme has no local digest to match before local execution.
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        assert!(matches!(
+            c.optimistic_ack(&mut rng, &f.participants[1], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        for index in [1, 2] {
+            let ack = Ack::sign(&f.schemes[index], item(0)).unwrap();
+            let (activity, invalid) = c
+                .optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap();
+            assert!(activity.is_none());
+            assert!(invalid.is_empty());
+        }
+        assert!(matches!(
+            c.local(item(0).digest, &Sequential),
+            Some(Activity::Certified(proof)) if proof.item == item(0)
+        ));
+
+        // A scheme without batch verification checks each vote on arrival.
+        let f = secp256r1::fixture(&mut rng, NAMESPACE, 4);
+        let scheme = &f.schemes[0];
+        let mut c = Aggregator::new(item(0).epoch, item(0).height, scheme);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+        let mut forged = Ack::sign(&f.schemes[1], item(1)).unwrap();
+        forged.item = item(0);
+        assert!(matches!(
+            c.optimistic_ack(&mut rng, &f.participants[1], forged, &Sequential),
+            Err(Error::InvalidAck)
+        ));
+        let mut outcome = None;
+        for index in [1, 2] {
+            assert!(outcome.is_none());
+            let ack = Ack::sign(&f.schemes[index], item(0)).unwrap();
+            let (activity, invalid) = c
+                .optimistic_ack(&mut rng, &f.participants[index], ack, &Sequential)
+                .unwrap();
+            assert!(invalid.is_empty());
+            outcome = activity;
+        }
+        let Some(Activity::Certified(proof)) = outcome else {
+            panic!("two peers and our vote form a quorum");
+        };
+        assert!(proof.verify(&mut rng, scheme, &Sequential));
+    }
+
+    // Our vote, one deferred vote and one immediate vote would reach the quorum of three,
+    // but the immediate method cannot verify the deferred vote or report its signer.
+    fn mixed(optimistic_first: bool) {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut c = aggregator(&f.schemes[0]);
+        assert!(c.local(item(0).digest, &Sequential).is_none());
+        for (index, optimistic) in [(1, optimistic_first), (2, !optimistic_first)] {
+            let ack = Ack::sign(&f.schemes[index], item(0)).unwrap();
+            let sender = &f.participants[index];
+            if optimistic {
+                let _ = c.optimistic_ack(&mut rng, sender, ack, &Sequential);
+            } else {
+                let _ = c.ack(&mut rng, sender, ack, &Sequential);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "an aggregator accepts votes through one method")]
+    fn ack_after_optimistic_ack_panics() {
+        mixed(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "an aggregator accepts votes through one method")]
+    fn optimistic_ack_after_ack_panics() {
+        mixed(false);
     }
 
     #[test]

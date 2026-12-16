@@ -332,7 +332,7 @@ where
         install.proof = Some((proof, fact));
     }
 
-    /// Fails the install in progress, leaving state unchanged, and stops fetching its boundary.
+    /// Rejects the floor and stops fetching its boundary.
     pub(super) fn reject(&mut self, reason: &'static str) {
         let Some(install) = self.install.take() else {
             return;

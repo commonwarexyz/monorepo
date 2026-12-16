@@ -722,6 +722,24 @@ impl<C: Fixture> Harness<C> {
         &mut self,
         index: usize,
     ) -> Result<(), crate::multimmit::marshal::OpenError> {
+        self.launch(index, None).await
+    }
+
+    /// Starts node `index` with its broadcast engine held, so marshal's broadcast-buffer lookups
+    /// stay pending. Firing or dropping the returned sender drops the engine without starting it,
+    /// and each pending lookup then finds nothing.
+    #[cfg(test)]
+    pub(super) async fn start_with_held_buffer(&mut self, index: usize) -> oneshot::Sender<()> {
+        let (release, held) = oneshot::channel();
+        self.launch(index, Some(held)).await.unwrap();
+        release
+    }
+
+    async fn launch(
+        &mut self,
+        index: usize,
+        held: Option<oneshot::Receiver<()>>,
+    ) -> Result<(), crate::multimmit::marshal::OpenError> {
         assert!(self.nodes[index].is_none(), "node is running");
         let launch = self.launches[index];
         self.launches[index] += 1;
@@ -777,7 +795,13 @@ impl<C: Fixture> Harness<C> {
             buffer.clone(),
         )
         .await?;
-        let broadcast = broadcast_engine.start(broadcast_network);
+        let broadcast = match held {
+            None => broadcast_engine.start(broadcast_network),
+            Some(held) => context.child("held_broadcast").spawn(move |_| async move {
+                let _ = held.await;
+                drop((broadcast_engine, broadcast_network));
+            }),
+        };
         let (resolver_engine, resolver) = p2p::Engine::new(
             context.child("resolver"),
             p2p::Config {

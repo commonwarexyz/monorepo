@@ -7,20 +7,39 @@ use crate::{
     executor::driver::Message as Wire,
 };
 use commonware_codec::Decode as _;
-use commonware_consensus::multimmit::{
-    config::Protocol,
-    epoch::{Candidate, Checkpoint, CheckpointConfig as EpochConfig, Error, PriorParticipation},
-    marshal::{
-        epochs::Epochs,
-        handoff::{Delivery as Boundary, Handoff},
+use commonware_consensus::{
+    aggregation::scheme::Scheme,
+    multimmit::{
+        checkpoint,
+        config::Protocol,
+        epoch::{
+            Candidate, Checkpoint, CheckpointConfig as EpochConfig, Error, PriorParticipation,
+        },
+        faults::N5f1Nullification,
+        marshal::{
+            epochs::Epochs,
+            handoff::{Delivery as Boundary, Handoff},
+        },
+        mocks::{Committee, Ed25519, Fixture as _},
+        scheme::Generic,
+        types::TransactionBlockHeader,
     },
-    mocks::{Committee, Ed25519, Fixture as _},
-    scheme::Generic,
-    types::TransactionBlockHeader,
 };
-use commonware_cryptography::certificate::Verifier as _;
+use commonware_cryptography::{
+    Signer as _,
+    bls12381::{
+        dkg::feldman_desmedt::deal,
+        primitives::{sharing::Mode, variant::MinSig},
+    },
+};
+use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 use commonware_storage::metadata::{self, Metadata};
-use commonware_utils::{Faults, N3f1, ordered::Set, sequence::U64, test_rng};
+use commonware_utils::{
+    TryCollect as _,
+    ordered::{BiMap, Quorum as _, Set},
+    sequence::U64,
+    test_rng,
+};
 
 const OLD: Epoch = Epoch::new(7);
 const NEXT: Epoch = Epoch::new(8);
@@ -74,19 +93,37 @@ async fn replay(context: &deterministic::Context) -> Replay {
     .unwrap()
 }
 
-fn checkpoint_verifier(committee: &Committee<Ed25519>) -> TestScheme {
+/// Returns Ed25519 checkpoint schemes for the committee's network identities.
+fn signers(committee: &Committee<Ed25519>) -> Fixture<TestScheme> {
     let names = Set::try_from(committee.identities.clone()).unwrap();
-    TestScheme::verifier(NAMESPACE, names.into())
+    Fixture {
+        participants: committee.identities.clone(),
+        private_keys: committee.network_keys.clone(),
+        schemes: committee
+            .network_keys
+            .iter()
+            .map(|key| TestScheme::signer(NAMESPACE, names.clone().into(), key.clone()).unwrap())
+            .collect(),
+        verifier: TestScheme::verifier(NAMESPACE, names.into()),
+    }
 }
 
-fn checkpoint_signer(committee: &Committee<Ed25519>, index: usize) -> TestScheme {
-    let names = Set::try_from(committee.identities.clone()).unwrap();
-    TestScheme::signer(
-        NAMESPACE,
-        names.into(),
-        committee.network_keys[index].clone(),
-    )
-    .unwrap()
+fn old_authority<V>(verifier: V) -> Authority<V> {
+    Authority {
+        epoch: OLD,
+        heights: BASE..=BASE,
+        interval: INTERVAL,
+        verifier,
+    }
+}
+
+fn certify<S: Scheme<Digest>>(fixture: &Fixture<S>, item: Item<Digest>) -> Certificate<S, Digest> {
+    let quorum = fixture.verifier.participants().quorum::<S::Faults>() as usize;
+    let votes = fixture.schemes[..quorum]
+        .iter()
+        .map(|scheme| Ack::sign(scheme, item.clone()).unwrap())
+        .collect::<Vec<_>>();
+    Certificate::from_acks(&fixture.verifier, non_empty![@&votes], &Sequential).unwrap()
 }
 
 fn retained(
@@ -131,12 +168,12 @@ fn retained(
     Some(OutputIndex::new(BASE.get()))
 }
 
-async fn certify_tip(
+async fn certify_tip<S: Scheme<Digest, Name = PublicKey>>(
     context: &mut deterministic::Context,
-    checkpoints: &TestCheckpoints,
-    next: &Committee<Ed25519>,
+    checkpoints: &Checkpoints<S, Total>,
+    next: &Fixture<S>,
     digest: Digest,
-) -> Certificate<TestScheme, Digest> {
+) -> Certificate<S, Digest> {
     const QUOTA: Quota = Quota::per_second(NonZeroU32::MAX);
     const CHANNEL: u64 = 0;
     const LINK: Link = Link {
@@ -148,21 +185,22 @@ async fn certify_tip(
     let (network, oracle) = Network::new_with_peers(
         context.child("network"),
         simulated::Config {
-            max_size: 1024,
-            max_peers_per_set: NZUsize!(next.identities.len()),
+            max_size: 4096,
+            max_peers_per_set: NZUsize!(next.participants.len()),
             disconnect_on_block: true,
             tracked_peer_sets: NZUsize!(1),
         },
-        next.identities.clone(),
+        next.participants.clone(),
     )
     .await;
     network.start();
-    let local = next.identities[0].clone();
+    let local = next.participants[0].clone();
     let control = oracle.control(local.clone());
     let channel = control.register(CHANNEL, QUOTA).await.unwrap();
-    let quorum = N3f1::quorum(next.identities.len() as u32) as usize;
+    let scheme = next.schemes[0].clone();
+    let quorum = scheme.participants().quorum::<S::Faults>() as usize;
     let mut channels = Vec::new();
-    for peer in &next.identities[1..quorum] {
+    for peer in &next.participants[1..quorum] {
         oracle
             .add_link(local.clone(), peer.clone(), LINK)
             .await
@@ -180,7 +218,6 @@ async fn certify_tip(
         );
     }
 
-    let scheme = checkpoint_signer(next, 0);
     let codec = scheme.certificate_codec_config();
     let driver = CheckpointDriver::new(
         context.child("driver"),
@@ -204,7 +241,7 @@ async fn certify_tip(
     loop {
         let (peer, message) = channels[0].1.recv().await.unwrap();
         assert_eq!(peer, local);
-        if let Wire::<TestScheme, Digest>::Ack(ack) = Wire::decode_cfg(message, &codec).unwrap() {
+        if let Wire::<S, Digest>::Ack(ack) = Wire::decode_cfg(message, &codec).unwrap() {
             assert_eq!(ack.item, item);
             assert!(ack.verify(context, &scheme, &Sequential));
             break;
@@ -212,8 +249,8 @@ async fn certify_tip(
     }
     // Supply exactly the remaining votes. No peer sends a certificate that could advance the window.
     for (index, (sender, _)) in channels.iter_mut().enumerate() {
-        let ack = Ack::sign(&checkpoint_signer(next, index + 1), item.clone()).unwrap();
-        let message = Wire::<TestScheme, Digest>::Ack(ack).encode();
+        let ack = Ack::sign(&next.schemes[index + 1], item.clone()).unwrap();
+        let message = Wire::<S, Digest>::Ack(ack).encode();
         assert_eq!(
             sender.send(Recipients::One(local.clone()), message, false),
             vec![local.clone()]
@@ -224,7 +261,7 @@ async fn certify_tip(
     assert_eq!(proof.item, item);
     assert_eq!(block.height(), Height::new(5));
     assert_eq!(block.digest(), digest);
-    assert!(proof.verify(context, &checkpoint_verifier(next), &Sequential));
+    assert!(proof.verify(context, &next.verifier, &Sequential));
     driver.abort();
     let _ = driver.await;
     proof
@@ -340,10 +377,7 @@ impl<A> Run<A> {
     async fn replay(&mut self, context: &deterministic::Context, applied: u64, through: u64) {
         let adder = &self.parts.adder;
         until(context, || *adder.resumed.lock() == vec![applied]).await;
-        assert_eq!(
-            *adder.synced.lock(),
-            if applied == 1 { vec![1] } else { vec![] }
-        );
+        assert!(adder.synced.lock().is_empty());
         let consumer = &self.parts.consumer;
         // Resend the full retained prefix. Only unapplied inputs reach the consumer.
         for index in 2..=through {
@@ -363,13 +397,31 @@ impl<A> Run<A> {
     }
 }
 
-#[test]
-fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
+/// Each committee signs checkpoints with its own scheme. The predecessor's certificate pins the
+/// base and the successor's certificate survives a restart.
+fn rotates<O: Scheme<Digest, Name = PublicKey>, N: Scheme<Digest, Name = PublicKey>>(
+    schemes: impl FnOnce(&committee::Fixture) -> (Fixture<O>, Fixture<N>),
+) {
     let runner = deterministic::Runner::new(
         deterministic::Config::default().with_timeout(Some(Duration::from_secs(5))),
     );
-    let (trusted, recovery) = runner.start_and_recover(|mut context| async move {
+    let ((trusted, successor), recovery) = runner.start_and_recover(|mut context| async move {
         let mut fixture = committee::Fixture::with_payment();
+        let (predecessor, successor) = schemes(&fixture);
+        assert!(
+            predecessor
+                .verifier
+                .participants()
+                .iter()
+                .eq(&fixture.old.identities)
+        );
+        assert!(
+            successor
+                .verifier
+                .participants()
+                .iter()
+                .eq(&fixture.next.identities)
+        );
         let genesis = Digested::compute(Adder::default().genesis().await, &Sequential).await;
         let base = child(&genesis, 1);
         let item = Item {
@@ -377,18 +429,8 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             height: Height::zero(),
             digest: base.digest(),
         };
-        let quorum = N3f1::quorum(fixture.old.identities.len() as u32) as usize;
-        let votes = (0..quorum)
-            .map(|i| Ack::sign(&checkpoint_signer(&fixture.old, i), item.clone()).unwrap())
-            .collect::<Vec<_>>();
-        let verifier = checkpoint_verifier(&fixture.old);
-        let proof = Certificate::from_acks(&verifier, non_empty![@&votes], &Sequential).unwrap();
-        let authority = Authority {
-            epoch: OLD,
-            heights: BASE..=BASE,
-            interval: INTERVAL,
-            verifier,
-        };
+        let proof = certify(&predecessor, item);
+        let authority = old_authority(predecessor.verifier.clone());
         let offer = (base.inner().clone(), proof.encode());
         let inputs = (2..=THROUGH.get())
             .map(|amount| Input {
@@ -444,6 +486,19 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             .put_sync(U64::new(THROUGH.get()), payment)
             .await
             .unwrap();
+        // The successor's verifier cannot authenticate the predecessor's proof.
+        let pinned = pinned
+            .certified(
+                candidate,
+                offer.clone(),
+                |base, c| retained(&replay, old, base, c),
+                &old_authority(successor.verifier.clone()),
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert!(pinned.get().is_none());
         let pinned = pinned
             .certified(
                 candidate,
@@ -471,12 +526,41 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             handoff.pending(),
             Some(Boundary::Payment { index: THROUGH, .. })
         ));
-        Trusted {
+        // The selected opening and retained base are valid only for the next executor.
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, OLD).await;
+        let (_executor, _attach) = executor.start_replay();
+        assert!(
+            TestCheckpoints::successor(chain.clone(), INTERVAL, handoff.selected().checkpoint())
+                .is_none()
+        );
+        assert!(
+            !pinned
+                .seed(&chain, &handoff, |base, c| retained(&replay, old, base, c))
+                .await
+        );
+        assert_eq!(chain.join_progress().await, Some(JoinProgress::Waiting));
+
+        let trusted = Trusted {
             old: fixture.old.config,
             verifier: fixture.old.verifier,
             next: fixture.next,
-        }
+        };
+        (trusted, successor)
     });
+
+    // Crash after the seed is durable, before delivering any replay inputs.
+    let restart = trusted.clone();
+    let (_, recovery) =
+        deterministic::Runner::from(recovery).start_and_recover(|context| async move {
+            let run = restart.reopen(&context).await;
+            until(&context, || *run.parts.adder.resumed.lock() == vec![1]).await;
+            assert_eq!(*run.parts.adder.synced.lock(), vec![1]);
+            assert!(run.parts.consumer.heights().is_empty());
+        });
 
     // Crash once inside the frozen prefix and once after applying the payment
     // but before recording its handoff acknowledgement.
@@ -514,11 +598,12 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
                 ..
             } = run;
             let opening = handoff.selected().checkpoint().clone();
-            let aligned = TestCheckpoints::successor(chain.clone(), NZU64!(5), &opening).unwrap();
+            let aligned =
+                Checkpoints::<N, Total>::successor(chain.clone(), NZU64!(5), &opening).unwrap();
             assert_eq!(aligned.first(), Height::new(1));
             assert_eq!(aligned.height(Height::new(1)), Some(Height::new(9)));
             let checkpoints =
-                TestCheckpoints::successor(chain.clone(), INTERVAL, &opening).unwrap();
+                Checkpoints::<N, Total>::successor(chain.clone(), INTERVAL, &opening).unwrap();
             assert_eq!(checkpoints.first(), Height::new(2));
             assert!(checkpoints.latest().is_none());
             let payment = handoff.pending().unwrap();
@@ -546,7 +631,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
             let proof = certify_tip(
                 &mut context,
                 &checkpoints,
-                next,
+                &successor,
                 parts.consumer.block(5).digest(),
             )
             .await;
@@ -561,7 +646,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
                 .await
                 .unwrap();
             pinned.destroy().await.unwrap();
-            (checkpoint_verifier(next), proof, bounds)
+            (successor.verifier, proof, bounds)
         });
 
     deterministic::Runner::from(recovery).start(|mut context| async move {
@@ -573,7 +658,7 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
         let _executor = executor.start(parts.marshal.clone());
         let history = history(&context, bounds).await;
         let opening = history.get(&U64::new(NEXT.get())).unwrap();
-        let mut checkpoints = TestCheckpoints::successor(chain, INTERVAL, opening).unwrap();
+        let mut checkpoints = Checkpoints::<N, Total>::successor(chain, INTERVAL, opening).unwrap();
         checkpoints
             .restore(&mut context, &verifier, &Sequential)
             .await
@@ -585,6 +670,107 @@ fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
         assert_eq!(block.inner().total, 15);
         assert_eq!(*parts.adder.resumed.lock(), vec![5]);
         assert!(parts.adder.synced.lock().is_empty());
+    });
+}
+
+#[test]
+#[should_panic(expected = "stored checkpoint does not certify the retained block")]
+fn restore_rejects_a_successor_signature_at_a_predecessor_position() {
+    deterministic::Runner::timed(Duration::from_secs(5)).start(|mut context| async move {
+        let (next, selected) = committee::Fixture::with_payment().open(|_| true).unwrap();
+        let parts = Parts {
+            checkpoint: true,
+            ..Parts::default()
+        };
+        let (executor, _inbox, chain) = parts.init_in::<Marshal>(&context, NEXT).await;
+        let _executor = executor.start(parts.marshal.clone());
+        let mut checkpoints =
+            TestCheckpoints::successor(chain.clone(), INTERVAL, selected.checkpoint()).unwrap();
+        assert_eq!(checkpoints.first(), Height::new(2));
+
+        let base = certified(3, 2, 100);
+        let item = Item {
+            epoch: NEXT,
+            height: Height::new(1),
+            digest: base.digest(),
+        };
+        let schemes = signers(&next);
+        let proof = certify(&schemes, item);
+        assert!(proof.verify(&mut context, &schemes.verifier, &Sequential));
+        assert!(chain.sync_to_with_proof(base, proof.encode()).await);
+        checkpoints
+            .restore(&mut context, &schemes.verifier, &Sequential)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn disjoint_successor_replays_the_frozen_prefix_and_restores_its_checkpoint() {
+    rotates(|fixture| (signers(&fixture.old), signers(&fixture.next)));
+}
+
+#[test]
+fn post_quantum_successor_pins_a_threshold_bls_checkpoint_and_restores_its_own() {
+    rotates(|fixture| {
+        let old = &fixture.old;
+        let names = Set::try_from(old.identities.clone()).unwrap();
+        let (output, shares) =
+            deal::<MinSig, _, N5f1Nullification>(test_rng(), Mode::NonZeroCounter, names.clone())
+                .unwrap();
+        let public = output.public();
+        let predecessor = Fixture {
+            participants: old.identities.clone(),
+            private_keys: old.network_keys.clone(),
+            schemes: shares
+                .into_iter()
+                .map(|(_, share)| {
+                    checkpoint::Scheme::signer(NAMESPACE, names.clone(), public.clone(), share)
+                        .unwrap()
+                })
+                .collect(),
+            verifier: checkpoint::Scheme::verifier(NAMESPACE, names, public.clone()),
+        };
+
+        let next = &fixture.next;
+        let keys = (0..next.identities.len() as u64)
+            .map(PrivateKey::<FnDsa512>::from_seed)
+            .collect::<Vec<_>>();
+        let roster = |keys: &[PrivateKey<FnDsa512>]| -> BiMap<_, _> {
+            next.identities
+                .iter()
+                .cloned()
+                .zip(keys.iter().map(|key| key.public_key()))
+                .try_collect()
+                .unwrap()
+        };
+        let mapping = roster(&keys);
+        let successor = Fixture {
+            participants: next.identities.clone(),
+            private_keys: next.network_keys.clone(),
+            schemes: keys
+                .iter()
+                .map(|key| {
+                    checkpoint::fn_dsa::Scheme::signer(NAMESPACE, mapping.clone(), key.clone())
+                        .unwrap()
+                })
+                .collect(),
+            verifier: checkpoint::fn_dsa::Scheme::verifier(NAMESPACE, mapping),
+        };
+
+        let item = Item {
+            epoch: NEXT,
+            height: Height::new(2),
+            digest: Digest::EMPTY,
+        };
+        let vote = Ack::sign(&successor.schemes[0], item).unwrap();
+        let mut rng = test_rng();
+        assert!(vote.verify(&mut rng, &successor.verifier, &Sequential));
+        let mut swapped = keys;
+        swapped.swap(0, 1);
+        let wrong = checkpoint::fn_dsa::Scheme::verifier(NAMESPACE, roster(&swapped));
+        assert!(!vote.verify(&mut rng, &wrong, &Sequential));
+        (predecessor, successor)
     });
 }
 

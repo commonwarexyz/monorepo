@@ -230,9 +230,9 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
 
     /// Verifies and installs a newer floor, resuming delivery after it.
     ///
-    /// Fails with [`Error::Rejected`], leaving marshal unchanged, when the floor does not verify,
-    /// is not newer than the installed one, or is behind the acknowledged output.
-    /// Dropping the future cancels the install until it starts storing the floor.
+    /// Marshal rejects a floor that fails verification, does not advance the installed floor
+    /// or falls behind the acknowledged output. Rejection leaves the resume index in place.
+    /// Dropping the future cancels an install that has not started storing the floor.
     pub async fn install_floor(&self, floor: Floor<S, H::Digest>) -> Result<(), Error> {
         self.request(|reply| Message::Install {
             floor,

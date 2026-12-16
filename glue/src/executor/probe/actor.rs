@@ -555,8 +555,11 @@ async fn next_refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::probe::tests::Validators;
-    use commonware_cryptography::ed25519::PublicKey;
+    use crate::executor::probe::tests::{Executed, Floor, TestScheme, Validators};
+    use commonware_cryptography::{
+        Signer as _,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZDuration, NZUsize};
@@ -635,6 +638,69 @@ mod tests {
                     .height,
                 Height::new(3)
             );
+        });
+    }
+
+    #[test]
+    fn outsiders_cannot_fill_the_bounded_request_queue_against_validators() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let validators = Validators::start(&mut context, 4).await;
+            let (mut probe, _mailbox) = Probe::new(Config {
+                context: context.child("queued"),
+                scheme: validators.schemes[0].clone(),
+                strategy: Sequential,
+                blocker: validators
+                    .oracle
+                    .control(validators.participants[0].clone()),
+                block_codec: (),
+                floor_codec: (),
+                retry_timeout: NZDuration!(Duration::from_millis(100)),
+                max_response_size: NZUsize!(1024 * 1024),
+                mailbox_size: NZUsize!(16),
+            });
+            let mut sender = validators.senders[0].clone();
+            let source = validators.sources[0].clone();
+            let interval = source.interval();
+            let request =
+                wire::Message::<TestScheme, Executed, Floor>::RequestAt(OutputIndex::new(5))
+                    .encode();
+
+            // Outsiders take one slot per validator. The next outsider is dropped.
+            let outsiders = validators.participants.len() as u64;
+            for seed in 0..=outsiders {
+                let outsider = PrivateKey::from_seed(1_000 + seed).public_key();
+                probe
+                    .receive(
+                        outsider,
+                        IoBuf::from(request.clone()),
+                        &mut sender,
+                        &source,
+                        interval,
+                    )
+                    .await;
+            }
+            assert_eq!(probe.pending.len(), validators.participants.len());
+            assert_eq!(probe.lookups.len(), validators.participants.len());
+
+            // A validator still gets one slot. Its retry cannot displace the pending bound.
+            let member = validators.participants[1].clone();
+            for bound in [5, 7] {
+                let request = wire::Message::<TestScheme, Executed, Floor>::RequestAt(
+                    OutputIndex::new(bound),
+                );
+                probe
+                    .receive(
+                        member.clone(),
+                        IoBuf::from(request.encode()),
+                        &mut sender,
+                        &source,
+                        interval,
+                    )
+                    .await;
+            }
+            assert!(probe.pending.contains(&member));
+            assert_eq!(probe.lookups.len(), validators.participants.len() + 1);
+            assert_eq!(probe.lookups.back(), Some(&(member, OutputIndex::new(5))));
         });
     }
 }

@@ -28,9 +28,13 @@ const CLOSING: Epoch = Epoch::new(7);
 const NS: &[u8] = b"_COMMONWARE_GLUE_CHECKPOINT_HANDOFF_TEST";
 
 fn checkpoint(block: Executed) -> (Authority<Reader>, (Executed, Bytes)) {
+    checkpoint_at(Epoch::new(5), block)
+}
+
+fn checkpoint_at(epoch: Epoch, block: Executed) -> (Authority<Reader>, (Executed, Bytes)) {
     let f = bls12381_threshold::fixture::<MinSig, _>(&mut test_rng(), NS, 4);
     let item = Item {
-        epoch: Epoch::new(5),
+        epoch,
         height: block.height(),
         digest: block.digest(),
     };
@@ -227,11 +231,25 @@ fn before_the_first_checkpoint_genesis_requires_full_replay_custody() {
         let fixture = committee::Fixture::new();
         let pins = open(context).await;
         let genesis = Executed::new(0, 4);
-        let pins = pins
+        let mut pins = pins
             .genesis(&fixture.candidate, genesis.clone(), |_, _| None)
             .await
             .unwrap();
         assert!(pins.get().is_none());
+        // Full custody cannot make a later block or another epoch's candidate eligible.
+        let foreign =
+            committee::candidate(&fixture.next, fixture.next.config.genesis().tips().to_vec());
+        assert_ne!(foreign.epoch(), CLOSING);
+        for (candidate, offer) in [
+            (&fixture.candidate, Executed::new(1, 4)),
+            (&foreign, genesis.clone()),
+        ] {
+            pins = pins
+                .genesis(candidate, offer, |_, _| Some(OutputIndex::zero()))
+                .await
+                .unwrap();
+            assert!(pins.get().is_none());
+        }
         let pins = pins
             .genesis(
                 &fixture.candidate,
@@ -258,6 +276,48 @@ fn before_the_first_checkpoint_genesis_requires_full_replay_custody() {
             })
             .unwrap();
         pins.destroy().await.unwrap();
+    });
+}
+
+#[test]
+fn a_checkpoint_inside_the_payment_tail_cannot_pin() {
+    Runner::default().start(|mut context| async move {
+        let fixture = committee::Fixture::with_payment();
+        let candidate = &fixture.candidate;
+        let frozen = candidate.through() - candidate.tail_len();
+        assert_eq!((frozen, candidate.tail_len()), (3, 1));
+        let (tail_authority, tail) = checkpoint(Executed::new(candidate.through(), 10));
+        let (last_authority, last) = checkpoint(Executed::new(frozen, 11));
+
+        // The proof and custody are valid. The block is the selected payment output.
+        let pins = open(context.child("pins"))
+            .await
+            .certified(
+                candidate,
+                tail,
+                |_, _| Some(OutputIndex::zero()),
+                &tail_authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert!(pins.get().is_none());
+
+        // The last frozen block can be the base.
+        let pins = pins
+            .certified(
+                candidate,
+                last.clone(),
+                |_, _| Some(OutputIndex::zero()),
+                &last_authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pins.get(), Some(&(last.0, Some(last.1))));
+        assert!(pins.holds(candidate, |_, _| Some(OutputIndex::zero())));
     });
 }
 
@@ -324,5 +384,74 @@ fn only_eligible_offers_can_set_the_first_pin() {
         let pins = certify(pins, base.clone(), &base_authority).await;
         let pins = certify(pins, newer, &newer_authority).await;
         assert_eq!(pins.get(), Some(&(base.0, Some(base.1))));
+    });
+}
+
+#[test]
+fn offers_outside_the_closing_epoch_or_frozen_prefix_cannot_pin() {
+    Runner::default().start(|mut context| async move {
+        let fixture = committee::Fixture::new();
+        let old = &fixture.old;
+        let mut tips = old.config.genesis().tips().to_vec();
+        tips[0] = old
+            .transaction_header(ChainId::new(0), Digest::from([11; 32]))
+            .block_ref::<Sha256>();
+        let candidate = committee::candidate(old, tips);
+        assert_eq!((candidate.through(), candidate.tail_len()), (1, 0));
+        let foreign =
+            committee::candidate(&fixture.next, fixture.next.config.genesis().tips().to_vec());
+        assert_ne!(foreign.epoch(), CLOSING);
+        let (candidate, foreign): (&Candidate<Digest>, &Candidate<Digest>) = (&candidate, &foreign);
+
+        let base = Executed::new(0, 10);
+        let last = Executed::child(&base, 11);
+        let beyond = Executed::child(&last, 12);
+        let mut pins = open(context.child("pins")).await;
+        let control = Pin::open(
+            context.child("control"),
+            "control".into(),
+            CLOSING,
+            (),
+            1024,
+        )
+        .await
+        .unwrap();
+        let mut certify =
+            async |pins: Pin<Context, Executed>,
+                   candidate: &Candidate<Digest>,
+                   (authority, pair): (Authority<Reader>, (Executed, Bytes))| {
+                pins.certified(
+                    candidate,
+                    pair,
+                    |_, _| Some(OutputIndex::zero()),
+                    &authority,
+                    &mut context,
+                    &Sequential,
+                )
+                .await
+                .unwrap()
+            };
+
+        // Each offer carries a valid proof and full custody.
+        for (candidate, offer) in [
+            (foreign, checkpoint(base.clone())),
+            (candidate, checkpoint_at(CLOSING.next(), base.clone())),
+            (candidate, checkpoint(beyond)),
+        ] {
+            pins = certify(pins, candidate, offer).await;
+            assert!(pins.get().is_none());
+        }
+
+        // The closing committee can certify the base.
+        let control = certify(control, candidate, checkpoint_at(CLOSING, base.clone())).await;
+        assert_eq!(control.get().map(|(block, _)| block), Some(&base));
+
+        // The last frozen block can be the base.
+        let pins = certify(pins, candidate, checkpoint(last.clone())).await;
+        assert_eq!(pins.get().map(|(block, _)| block), Some(&last));
+        assert!(pins.holds(candidate, |_, _| Some(OutputIndex::zero())));
+        // The pin does not cover a shorter frozen prefix or another epoch's candidate.
+        assert!(!pins.holds(&fixture.candidate, |_, _| unreachable!()));
+        assert!(!control.holds(foreign, |_, _| unreachable!()));
     });
 }
