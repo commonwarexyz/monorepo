@@ -14,12 +14,13 @@ import subprocess
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import cache
 from itertools import islice
 from pathlib import Path
 
 import yaml
+from ci_cache import rebuild_seconds
 
 TIMER = ".github/workflows/ci-time.yml"
 # Require these established workflows in historical samples when they ran on this head.
@@ -53,12 +54,8 @@ def expected_workflows(event, action):
         if config and config.keys() - {"types"}:
             continue
         if event == "pull_request":
-            # Marking a draft ready reuses the workflows from its last push.
-            actions = {action}
-            if action == "ready_for_review":
-                actions.add("synchronize")
             types = (config or {}).get("types", ["opened", "synchronize", "reopened"])
-            if not actions.intersection(types):
+            if action not in types:
                 continue
         expected.add(str(path))
     return expected
@@ -89,7 +86,7 @@ def pages(path, key):
         page += 1
 
 
-def critical_path(workflow, jobs):
+def critical_path(workflow, jobs, credits=None):
     """Each matrix finishes with its slowest shard. A join waits for its last parent."""
     definitions = workflow["jobs"]
     # The jobs API returns expanded display names, without job IDs or needs.
@@ -97,16 +94,21 @@ def critical_path(workflow, jobs):
     for key, job in definitions.items():
         parts = re.split(r"\$\{\{.*?\}\}", job.get("name", key))
         pattern = ".*".join(map(re.escape, parts))
-        if "strategy" in job and "name" not in job:
+        if "matrix" in job.get("strategy", {}) and "name" not in job:
             pattern += r" \(.+\)"
         patterns[key] = re.compile(pattern)
 
     durations = {}
+    winners = {}
     for job in jobs:
-        if job["conclusion"] in ("skipped", "cancelled"):
+        if job["conclusion"] == "skipped":
             continue
         name = job["name"]
+        if job["conclusion"] in (None, "cancelled", "timed_out"):
+            raise ValueError(f"Incomplete job {name!r}")
         matches = [key for key, pattern in patterns.items() if pattern.fullmatch(name)]
+        literals = [key for key in matches if definitions[key].get("name", key) == name]
+        matches = literals or matches
         if len(matches) != 1:
             raise ValueError(f"Cannot identify job {name!r}")
         key = matches[0]
@@ -116,7 +118,12 @@ def critical_path(workflow, jobs):
         end = datetime.fromisoformat(job["completed_at"])
         if end < start:
             raise ValueError(f"Invalid timing for {name!r}")
-        durations[key] = max(durations.get(key, 0), int((end - start).total_seconds()))
+        duration = int((end - start).total_seconds()) - (credits or {}).get(
+            job["id"], 0
+        )
+        if key not in durations or duration > durations[key]:
+            winners[key] = job
+            durations[key] = duration
 
     @cache
     def finish(key):
@@ -128,7 +135,8 @@ def critical_path(workflow, jobs):
 
     if not durations:
         raise ValueError("No timed jobs in workflow")
-    return max(finish(key) for key in durations)
+    duration, chain = max(finish(key) for key in durations)
+    return duration, [(key, winners[key]) for key in chain if key in winners]
 
 
 def measure(run, current):
@@ -140,9 +148,43 @@ def measure(run, current):
         file = api(f"contents/{path}?ref={run['head_sha']}")
         source = base64.b64decode(file["content"])
     workflow = yaml.load(source, Loader=yaml.BaseLoader)
-    jobs = pages(f"actions/runs/{run['id']}/jobs?filter=latest", "jobs")
-    seconds, chain = critical_path(workflow, jobs)
-    return seconds, f"{Path(path).stem} / {' -> '.join(chain)}"
+    jobs = list(pages(f"actions/runs/{run['id']}/jobs?filter=latest", "jobs"))
+    return path, (workflow, jobs)
+
+
+def longest(group, credits=None):
+    def path(entry):
+        name, (workflow, jobs) = entry
+        seconds, chain = critical_path(workflow, jobs, credits)
+        return seconds, name, chain
+
+    return max(map(path, group.items()), key=lambda item: item[0])
+
+
+def describe(result):
+    seconds, path, chain = result
+    return f"{seconds}s on `{Path(path).stem} / {' -> '.join(key for key, _ in chain)}`"
+
+
+def adjusted_path(group, past):
+    # Re-evaluate all shards and paths after each adjustment. A cache miss must
+    # never cover up a second slow job, or remove time spent actually testing.
+    credits = {}
+    while True:
+        result = longest(group, credits)
+        _, path, chain = result
+        for _, job in chain:
+            if job["id"] in credits:
+                continue
+            peers = (
+                peer for sample in past if path in sample for peer in sample[path][1]
+            )
+            credit = rebuild_seconds(job, peers)
+            if credit:
+                credits[job["id"]] = credit
+                break
+        else:
+            return result, credits
 
 
 def history(current, active):
@@ -151,6 +193,11 @@ def history(current, active):
     required = BASELINE_WORKFLOWS.intersection(active)
     groups = defaultdict(dict)
     event = current["event"]
+    # Successful sibling workflows can belong to a group that failed CI Time
+    # or was evicted. Only landed queue heads can set the next merge's budget.
+    landed = None
+    if event == "merge_group":
+        landed = {commit["sha"] for commit in api("commits?sha=main&per_page=100")}
     # GitHub limits filtered searches to 1,000 results. Freeze the window on reruns.
     runs = pages(
         f"actions/runs?event={event}&status=success&created=%3C{current['created_at']}",
@@ -161,6 +208,7 @@ def history(current, active):
         if (
             branch == current["head_branch"]
             or sha == current["head_sha"]
+            or (landed is not None and sha not in landed)
             or path not in active
             or not run["head_repository"]
             or run["head_repository"]["id"] != run["repository"]["id"]
@@ -175,12 +223,14 @@ def history(current, active):
             yield group
 
 
-def siblings(current, expected, draft):
+def siblings(current, fresh, reused):
     """Wait for all workflows on this head, regardless of completion order."""
     query = f"actions/runs?event={current['event']}&head_sha={current['head_sha']}"
-    while True:
+    # Sibling workflows can register a little before this one. A previous run on
+    # a reopened PR or a force-push back to this SHA must not satisfy the check.
+    earliest = datetime.fromisoformat(current["created_at"]) - timedelta(minutes=2)
+    for attempt in range(660):
         group = {}
-        cancelled = set()
         pending = set()
         for run in pages(query, "workflow_runs"):
             path = run["path"]
@@ -190,35 +240,39 @@ def siblings(current, expected, draft):
                 or not run["head_repository"]
                 or run["head_repository"]["id"] != current["head_repository"]["id"]
                 or run["head_branch"] != current["head_branch"]
+                or (
+                    path not in reused
+                    and datetime.fromisoformat(run["created_at"]) < earliest
+                )
+                or run["conclusion"] == "cancelled"
             ):
-                continue
-            if run["conclusion"] == "cancelled":
-                cancelled.add(path)
                 continue
             if run["status"] != "completed":
                 pending.add(path)
-            # A skipped draft run can be visible before its ready_for_review replacement.
-            if (
-                run["conclusion"] == "skipped"
-                and not draft
-                and path in BASELINE_WORKFLOWS
-            ):
+            if run["conclusion"] == "skipped" and path in BASELINE_WORKFLOWS:
                 continue
             if path not in group or run["id"] > group[path]["id"]:
                 group[path] = run
-        pending.update(expected - group.keys())
-        if pending and pending <= cancelled - group.keys():
-            raise RuntimeError(
-                f"CI runs cancelled without replacement: {sorted(pending)}"
-            )
-        if not pending:
+        # Allow replacements to register after cancellations or draft skips.
+        missing = (fresh | reused) - group.keys()
+        if missing and attempt >= 20:
+            raise RuntimeError(f"No live CI runs after ten minutes: {sorted(missing)}")
+        if not missing and not pending:
+            failed = [
+                p
+                for p, run in group.items()
+                if run["conclusion"] not in ("success", "skipped")
+            ]
+            if failed:
+                raise RuntimeError(
+                    f"Cannot measure incomplete CI. Rerun {sorted(failed)} and then CI Time."
+                )
             return {
-                path: run
-                for path, run in group.items()
-                if run["conclusion"] != "skipped"
+                p: run for p, run in group.items() if run["conclusion"] == "success"
             }
-        print(f"Waiting for {sorted(pending)}", flush=True)
+        print(f"Waiting for {sorted(pending | missing)}", flush=True)
         time.sleep(30)
+    raise RuntimeError("Timed out waiting for CI")
 
 
 def check(seconds, samples):
@@ -234,43 +288,59 @@ def main():
     current = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}")
     payload = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     expected = expected_workflows(current["event"], payload["action"])
-    group = siblings(
-        current, expected, payload.get("pull_request", {}).get("draft", False)
-    )
-
+    reused = set()
+    if payload["action"] == "ready_for_review":
+        reused = expected_workflows("pull_request", "synchronize") - expected
+    # Collect history while the current jobs run to keep it off the critical path.
     samples = {}
+    comparisons = {}
     with ThreadPoolExecutor(max_workers=4) as pool:
-        seconds, chain = max(pool.map(lambda run: measure(run, True), group.values()))
-        for past in islice(history(current, group.keys()), SAMPLES + 3):
+        for past in islice(history(current, expected | reused), 30):
             sha = next(iter(past.values()))["head_sha"]
             try:
-                duration, path = max(
-                    pool.map(lambda run: measure(run, False), past.values())
-                )
+                sample = dict(pool.map(lambda run: measure(run, False), past.values()))
+                result = longest(sample)
             except (ValueError, yaml.YAMLError, subprocess.SubprocessError) as error:
                 print(f"Discarding incomplete baseline {sha}: {error}", flush=True)
                 continue
-            print(f"{sha}: {duration}s ({path})", flush=True)
-            samples[sha] = duration
-            if len(samples) == SAMPLES:
+            print(f"{sha}: {describe(result)}", flush=True)
+            comparisons[sha] = sample
+            if len(comparisons) == SAMPLES:
                 break
 
+    # Apply the same rule to both sides. A wave of cold builds in the history
+    # must not inflate the threshold for subsequent changes.
+    for sha, sample in comparisons.items():
+        adjusted, _ = adjusted_path(sample, comparisons.values())
+        samples[sha] = adjusted[0]
+    group = siblings(current, expected, reused)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        measured = dict(pool.map(lambda run: measure(run, True), group.values()))
+    raw = longest(measured)
+    result, credits = adjusted_path(measured, comparisons.values())
+    seconds = result[0]
     baseline, failed = check(seconds, list(samples.values()))
+    advisory = current["event"] == "pull_request"
     summary = (
-        f"## CI wall-clock time\n\n"
-        f"**{seconds}s** ({seconds / baseline - 1:+.1%}) on `{chain}`. "
+        f"## CI wall-clock time ({'advisory' if advisory else 'merge queue'})\n\n"
+        f"Measured {describe(raw)}.\n\n"
+        f"Compared {describe(result)} ({seconds / baseline - 1:+.1%}). "
         f"Limit: {baseline * 1.2:.1f}s (+20%).\n\n"
         f"Queue-free critical path, compared with the 75th percentile "
         f"({baseline}s) of {len(samples)} successful `{current['event']}` runs.\n\n"
         + ", ".join(f"`{sha[:8]}` {value}s" for sha, value in samples.items())
     )
+    for job_id, credit in credits.items():
+        summary += f"\n\nJob {job_id} had a cold compiler cache. Excluded {credit}s of excess Cargo build time."
     print(summary)
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as out:
         print(summary, file=out)
     if failed:
-        raise SystemExit(
-            "::error::CI wall-clock time exceeds the baseline by more than 20%"
-        )
+        message = "CI wall-clock time exceeds the baseline by more than 20%"
+        if advisory:
+            print(f"::warning::{message}")
+        else:
+            raise SystemExit(f"::error::{message}")
 
 
 if __name__ == "__main__":

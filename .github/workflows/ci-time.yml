@@ -34,6 +34,10 @@ jobs:
         working-directory: .github/scripts
         run: uv run --with-requirements check_ci_time.py test_check_ci_time.py
       - name: Wait for all workflows and check CI wall-clock time
+        # Drafts lack the full suite. Ready PRs give early feedback before the merge queue
+        # runs the full platform matrix on the proposed merge commit.
+        if: github.event_name == 'merge_group' || !github.event.pull_request.draft
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: .github/scripts/check_ci_time.py
