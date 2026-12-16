@@ -247,7 +247,14 @@ jobs:
       with:
         tool: cargo-nextest@0.9.152
     - name: Build and archive tests
-      run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
+      run: |
+        args=()
+        # On Apple Silicon, the storage test binary's symbol table pushes it past 2 GiB
+        # into dyld's shared cache region. It aborts before nextest can list the tests.
+        if [[ "$RUNNER_OS" == macOS ]]; then
+          args+=(--config 'profile.test.package.commonware-storage.strip="symbols"')
+        fi
+        cargo nextest archive "${args[@]}" --archive-file "$RUNNER_TEMP/tests.tar.zst"
     - name: Upload tests
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
