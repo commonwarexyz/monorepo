@@ -229,6 +229,8 @@ where
     line: VecDeque<Digested<X::Block>>,
     /// The state sync that gives a chain without a base its base, once a target is known.
     syncing: Option<Syncing<X::Block>>,
+    /// The base already reported to `Execute::certified` by a sync in this run.
+    installed: Option<Height>,
     /// Index of the next input marshal will deliver.
     expected: Height,
     /// Inputs awaiting execution, in index order, or, while the chain has no base, the inputs the
@@ -346,6 +348,7 @@ where
             strategy,
             line,
             syncing: None,
+            installed: None,
             expected: applied.next(),
             inputs: VecDeque::new(),
             execution: None,
@@ -376,8 +379,8 @@ where
         spawn_cell!(self.context, self.run())
     }
 
-    /// Starts replay before the successor marshal can open. After the executor
-    /// acknowledges the last boundary input, activate the successor and pass its
+    /// Starts replay before the successor marshal can open. After the application
+    /// acknowledges the boundary, activate the successor and pass its
     /// marshal to the returned function before delivering live inputs.
     /// Repeat any prune request made before attachment.
     ///
@@ -733,6 +736,7 @@ where
             self.admit(input, false).await;
         }
 
+        self.installed = Some(height);
         self.execute.certified(base);
     }
 
@@ -783,7 +787,9 @@ where
         }
         self.store.checkpoint(height, certificate.proof).await;
         (certificate.publish)(&block);
-        self.execute.certified(block);
+        if self.installed != Some(height) {
+            self.execute.certified(block);
+        }
         Ok(())
     }
 

@@ -163,14 +163,27 @@ fn invalid_offers_cannot_reserve_a_candidate() {
         let fixture = committee::Fixture::new();
         let candidate = &fixture.candidate;
         let (mut authority, pair) = checkpoint(Executed::new(0, 10));
-        let mut pins = open(context.child("pins")).await;
+        let len = pair.1.len();
+        let small = Pin::open(context.child("small"), "small".into(), CLOSING, (), len - 1)
+            .await
+            .unwrap()
+            .certified(
+                candidate,
+                pair.clone(),
+                |_, _| unreachable!(),
+                &authority,
+                &mut context,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        assert!(small.get().is_none());
+
+        let open_exact = |ctx| Pin::<_, Executed>::open(ctx, "exact".into(), CLOSING, (), len);
+        let mut pins = open_exact(context.child("pins")).await.unwrap();
         let mut altered = pair.clone();
         altered.0 = Executed::new(0, 11);
-        for offer in [
-            altered,
-            (pair.0.clone(), Bytes::new()),
-            (pair.0.clone(), Bytes::from(vec![0; 1025])),
-        ] {
+        for offer in [altered, (pair.0.clone(), Bytes::new())] {
             pins = pins
                 .certified(
                     candidate,
@@ -222,6 +235,9 @@ fn invalid_offers_cannot_reserve_a_candidate() {
             .await
             .unwrap();
         assert_eq!(pins.get(), Some(&(pair.0.clone(), Some(pair.1.clone()))));
+        drop(pins);
+        let reopened = open_exact(context.child("reopened")).await.unwrap();
+        assert_eq!(reopened.get(), Some(&(pair.0, Some(pair.1))));
     });
 }
 

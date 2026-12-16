@@ -281,10 +281,9 @@ impl<B: Block> Mailbox<B> {
 
     /// Offers a verified `block` as a state sync target when the chain has no base.
     ///
-    /// Verify every target before offering it. The checkpoint driver can sign a
-    /// retained target contiguous with the installed base, even if the executor
-    /// skipped execution of that block during sync. Only a higher target moves
-    /// the sync forward. Returns whether the chain still has no base.
+    /// Verify every target before offering it. The driver can sign the installed base
+    /// even if the executor skipped execution of that block. Only a higher target
+    /// moves the sync forward. Returns whether the chain still has no base.
     ///
     /// This offer carries only the block. Use [`probe::join`](fn@super::probe::join) to retain its certificate
     /// so the executor can serve the checkpoint and prune earlier blocks after installation.

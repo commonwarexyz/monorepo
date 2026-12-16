@@ -237,7 +237,7 @@ where
             return;
         }
         if self.asked.requests_head(&block) {
-            // A caller's single-block request now also serves the order.
+            // The order or floor now depends on this caller's request.
             if !speculative {
                 self.public_fetches.remove(&Key::Blocks {
                     head: block,
@@ -246,19 +246,28 @@ where
             }
             return;
         }
-        // A public fetch can borrow even the last block's credit while the order is idle.
-        // Reclaim it for progress, leaving the caller parked for the next free slot.
         let bytes = self.limits.max_block_bytes.get() as u64;
         if speculative && !self.admits(bytes.saturating_mul(2)) {
             return;
         }
         if !self.admits(bytes) {
-            let Some(key) = self
+            // Reclaim borrowed credit first. A verified floor can also displace an order
+            // or hint request outside the boundary. The order retries on its next turn.
+            let wanted = |head| {
+                self.install
+                    .as_ref()
+                    .is_some_and(|install| install.wants(head))
+            };
+            let public = self
                 .public_fetches
                 .iter()
-                .find(|key| matches!(key, Key::Blocks { .. }))
                 .copied()
-            else {
+                .find(|key| matches!(key, Key::Blocks { head, .. } if !wanted(*head)));
+            let key = match (public, want) {
+                (None, Want::Floor) => self.asked.outside_boundary(wanted),
+                _ => public,
+            };
+            let Some(key) = key else {
                 return;
             };
             self.cancel_request(key);

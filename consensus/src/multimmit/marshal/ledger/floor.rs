@@ -108,7 +108,7 @@ pub(super) struct Install<S: Scheme, D: Digest> {
     proof: Option<super::Proven<S, D>>,
     /// The caller's bound and commit signal, until the install commits.
     fence: Option<Fence>,
-    /// The missing blocks last requested on the paths to the boundary.
+    /// The missing blocks last requested on the paths to the boundary, in chain order.
     wanted: Vec<BlockRef<D>>,
     reply: Reply<OutputIndex>,
 }
@@ -129,7 +129,7 @@ impl<S: Scheme, D: Digest> Install<S, D> {
 
     /// Returns whether the install is waiting for `block`.
     pub(super) fn wants(&self, block: BlockRef<D>) -> bool {
-        self.wanted.contains(&block)
+        self.wanted.binary_search(&block).is_ok()
     }
 
     /// Returns whether the install started storing its floor. It then runs to completion.

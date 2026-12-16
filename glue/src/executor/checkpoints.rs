@@ -160,7 +160,8 @@ impl<S: Scheme, B: Block> Checkpoints<S, B> {
 
     /// Wait for the base and authenticate its retained proof. Use the same verifier when
     /// execution reaches a newer target the sync left in the archive.
-    /// Returns the first scheduled checkpoint with a retained or future block.
+    /// Returns the first checkpoint this committee can sign at or above the
+    /// first retained block of the executed chain.
     pub(super) async fn restore(
         &mut self,
         rng: &mut (impl CryptoRng + Supervisor),
@@ -268,6 +269,7 @@ impl<E: Context, B: Block + Codec> Pin<E, B> {
     /// genesis must match the pin. Other pins require [super::Start::Checkpoint].
     /// Returns false if custody or the epoch check fails, genesis is missing
     /// or different, or the executor cannot commit to reaching the base.
+    /// Seeding can succeed while state sync is still in progress.
     /// After activation, restart from the successor's own store without seeding.
     pub async fn seed(
         &self,
