@@ -311,7 +311,7 @@ impl<S: Scheme> Generic<S> {
                         if vote.body().round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                        signed.push((OrdinarySubject::vote(vote.signer(), vote.body()), vote.attestation()));
                         if vote.body().leader() == digested.digest() {
                             if !vote.body().valid_for(digested) {
                                 return Err(Error::Transcript);
@@ -329,7 +329,7 @@ impl<S: Scheme> Generic<S> {
                         if novote.round() != leader.round() {
                             return Err(Error::Transcript);
                         }
-                        signed.push((OrdinarySubject::novote(novote.round()), novote.attestation()));
+                        signed.push((OrdinarySubject::novote(novote.signer(), novote.round()), novote.attestation()));
                         novoters.push(novote.signer());
                     }
                 }
@@ -390,7 +390,7 @@ impl<S: Scheme> Generic<S> {
                     return Err(Error::Transcript);
                 }
                 tally_votes.push((vote.signer(), vote.body().clone()));
-                signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
+                signed.push((OrdinarySubject::vote(vote.signer(), vote.body()), vote.attestation()));
             }
 
             let aggregate = self.aggregate(rng, signed, verification, strategy)?;

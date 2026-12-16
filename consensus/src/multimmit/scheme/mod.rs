@@ -38,14 +38,16 @@
 //! # Namespaces
 //!
 //! A deployment picks one globally unique base namespace. Every signed subject kind signs under
-//! the base namespace followed by its own suffix (for example `_VOTE` or `_DA_VOTE`), so a
+//! the base namespace followed by its own suffix (for example `_VOTE_V2` or `_DA_VOTE`), so a
 //! signature for one kind never verifies as another. [`Namespace`] holds the derived namespaces.
 //!
 //! # Signed messages
 //!
 //! Every subject signs the canonical encoding of its object: a transaction-block header, a leader
 //! block, a vote body, or the round of a novote or nullify share. Each encoding starts with the
-//! object's epoch.
+//! object's epoch. Votes and novotes append the signer's committee index as a big-endian `u32`.
+//! Distinct signers thus contribute distinct messages even when they cast the same ballot.
+//! This prevents opposite BLS keys from cancelling a pair of votes or novotes.
 //!
 //! # Signing slots
 //!
@@ -72,7 +74,7 @@ use crate::{
     },
     types::{Epoch, Height, Round},
 };
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
     Digest, PublicKey,
@@ -82,7 +84,7 @@ use commonware_cryptography::{
     },
     sha256,
 };
-use commonware_utils::{Faults, N5f1, union};
+use commonware_utils::{Faults, N5f1, Participant, union};
 use core::{fmt::Debug, hash::Hash};
 use num_traits::ToPrimitive;
 
@@ -106,8 +108,8 @@ pub use generic::{Error, Generic};
 const TRANSACTION_BLOCK_SUFFIX: &[u8] = b"_TRANSACTION_BLOCK";
 const LEADER_BLOCK_SUFFIX: &[u8] = b"_LEADER_BLOCK";
 const DA_VOTE_SUFFIX: &[u8] = b"_DA_VOTE";
-const VOTE_SUFFIX: &[u8] = b"_VOTE";
-const NOVOTE_SUFFIX: &[u8] = b"_NOVOTE";
+const VOTE_SUFFIX: &[u8] = b"_VOTE_V2";
+const NOVOTE_SUFFIX: &[u8] = b"_NOVOTE_V2";
 const NULLIFY_SUFFIX: &[u8] = b"_NULLIFY";
 const PROOF_OF_KNOWLEDGE_SUFFIX: &[u8] = b"_PROOF_OF_KNOWLEDGE";
 
@@ -185,13 +187,16 @@ enum Ordinary {
         round: Round,
         encoded: Bytes,
     },
-    NoVote(Round),
+    NoVote {
+        round: Round,
+        signer: Participant,
+    },
 }
 
 /// A subject signed with an ordinary key: a transaction-block header, a leader block, a vote
 /// body, or a novote round.
 ///
-/// Its kind selects the namespace, and its message is the canonical encoding of the signed object.
+/// Its kind selects the namespace. Votes and novotes bind the signer in their signed bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrdinarySubject(Ordinary);
 
@@ -211,15 +216,23 @@ impl OrdinarySubject {
         })
     }
 
-    pub(crate) fn vote<D: Digest>(body: &VoteBody<D>) -> Self {
+    pub(crate) fn vote<D: Digest>(signer: Participant, body: &VoteBody<D>) -> Self {
         Self(Ordinary::Vote {
             round: body.round(),
-            encoded: body.encode(),
+            encoded: Self::encode_with_signer(body, signer),
         })
     }
 
-    pub(crate) const fn novote(round: Round) -> Self {
-        Self(Ordinary::NoVote(round))
+    pub(crate) const fn novote(signer: Participant, round: Round) -> Self {
+        Self(Ordinary::NoVote { round, signer })
+    }
+
+    fn encode_with_signer(message: &impl Encode, signer: Participant) -> Bytes {
+        let signer = signer.get().to_be_bytes();
+        let mut encoded = BytesMut::with_capacity(message.encode_size() + signer.len());
+        message.write(&mut encoded);
+        encoded.extend_from_slice(&signer);
+        encoded.freeze()
     }
 }
 
@@ -231,7 +244,7 @@ impl CertificateSubject for OrdinarySubject {
             Ordinary::TransactionBlock { .. } => &derived.transaction_block,
             Ordinary::LeaderBlock { .. } => &derived.leader_block,
             Ordinary::Vote { .. } => &derived.vote,
-            Ordinary::NoVote(_) => &derived.novote,
+            Ordinary::NoVote { .. } => &derived.novote,
         }
     }
 
@@ -240,7 +253,7 @@ impl CertificateSubject for OrdinarySubject {
             Ordinary::TransactionBlock { encoded, .. }
             | Ordinary::LeaderBlock { encoded, .. }
             | Ordinary::Vote { encoded, .. } => encoded.clone(),
-            Ordinary::NoVote(round) => round.encode(),
+            Ordinary::NoVote { round, signer } => Self::encode_with_signer(round, *signer),
         }
     }
 }
@@ -251,7 +264,7 @@ impl Epochable for OrdinarySubject {
             Ordinary::TransactionBlock { epoch, .. } => *epoch,
             Ordinary::LeaderBlock { round, .. }
             | Ordinary::Vote { round, .. }
-            | Ordinary::NoVote(round) => round.epoch(),
+            | Ordinary::NoVote { round, .. } => round.epoch(),
         }
     }
 }

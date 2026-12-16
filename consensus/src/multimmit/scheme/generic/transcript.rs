@@ -43,7 +43,7 @@ where
         let body = tally.vote(leader, signer, config)?;
         entries.push(Entry {
             signer,
-            subject: OrdinarySubject::vote(&body),
+            subject: OrdinarySubject::vote(signer, &body),
         });
         votes.designated.push((signer, body));
     }
@@ -69,19 +69,20 @@ where
     for signer in certificate.novoters().iter() {
         entries.push(Entry {
             signer,
-            subject: OrdinarySubject::novote(leader.round()),
+            subject: OrdinarySubject::novote(signer, leader.round()),
         });
     }
     for vote in certificate.conflicting_votes() {
         if vote.leader() == leader_digest {
             return Err(Error::Transcript);
         }
+        let signer = vote.signer();
         let body = vote.vote_body(leader.round())?;
         entries.push(Entry {
-            signer: vote.signer(),
-            subject: OrdinarySubject::vote(&body),
+            signer,
+            subject: OrdinarySubject::vote(signer, &body),
         });
-        votes.conflicting.push((vote.signer(), body));
+        votes.conflicting.push((signer, body));
     }
     entries.sort_by_key(|entry| entry.signer);
     if !(config.view_quorum()..=config.vqc_max_messages()).contains(&entries.len())

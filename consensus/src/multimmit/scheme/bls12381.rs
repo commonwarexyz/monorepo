@@ -3,8 +3,9 @@
 //!
 //! This is Multimmit's default suite:
 //!
-//! - ordinary keys sign BLS multi-signatures ([`ordinary`]), so a V-QC or L-QC aggregates its
-//!   transcript into one signature that verifies with one pairing per distinct message;
+//! - ordinary keys sign BLS multi-signatures ([`ordinary`]), so a V-QC or L-QC carries one
+//!   aggregate signature. An individual certificate check uses a message pairing per signer
+//!   because the signed vote or novote includes the signer's index;
 //! - data-availability certificates at `n-2f` come from one of two DA roles:
 //!   - [`Threshold`] (the default): an `n-2f` threshold sharing produces constant-size
 //!     certificates ([`da`]); or

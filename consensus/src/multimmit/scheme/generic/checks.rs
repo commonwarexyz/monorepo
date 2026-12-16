@@ -109,12 +109,12 @@ pub(super) fn aggregate_check<'k, S: Scheme, D: Digest>(
         let (signer, subject, attestation) = match *message {
             Verified::Vote(vote) => (
                 vote.signer(),
-                OrdinarySubject::vote(vote.body()),
+                OrdinarySubject::vote(vote.signer(), vote.body()),
                 vote.attestation(),
             ),
             Verified::NoVote(novote) => (
                 novote.signer(),
-                OrdinarySubject::novote(novote.round()),
+                OrdinarySubject::novote(novote.signer(), novote.round()),
                 novote.attestation(),
             ),
             // Certificates discharge leader-block anchors, never aggregate transcripts.
@@ -210,7 +210,7 @@ impl<S: Scheme> Generic<S> {
     pub(super) fn vote_checks<'k, D: Digest>(&self, vote: &'k Vote<S, D>) -> Option<Checks<'k, S>> {
         self.ensure_vote_body(vote.body()).ok()?;
         Some(Checks::ordinary(
-            OrdinarySubject::vote(vote.body()),
+            OrdinarySubject::vote(vote.signer(), vote.body()),
             vote.attestation(),
         ))
     }
@@ -218,7 +218,7 @@ impl<S: Scheme> Generic<S> {
     pub(super) fn novote_checks<'k>(&self, novote: &'k NoVote<S>) -> Option<Checks<'k, S>> {
         self.ensure_epoch(novote.round().epoch()).ok()?;
         Some(Checks::ordinary(
-            OrdinarySubject::novote(novote.round()),
+            OrdinarySubject::novote(novote.signer(), novote.round()),
             novote.attestation(),
         ))
     }

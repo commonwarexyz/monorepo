@@ -66,7 +66,8 @@ impl<S: Scheme> Generic<S> {
         /// Signs a vote body.
         fn sign_vote<D: Digest>(&self, body: VoteBody<D>) -> Result<Vote<S, D>, Error> {
             self.ensure_vote_body(&body)?;
-            let attestation = self.sign_ordinary(OrdinarySubject::vote(&body))?;
+            let signer = self.me().ok_or(Error::VerifierOnly)?;
+            let attestation = self.sign_ordinary(OrdinarySubject::vote(signer, &body))?;
             Ok(Vote::new(body, attestation))
         }
     }
@@ -74,7 +75,9 @@ impl<S: Scheme> Generic<S> {
     mocks_pub! {
         /// Signs an abstention for `round`.
         fn sign_novote(&self, round: Round) -> Result<NoVote<S>, Error> {
-            let attestation = self.sign_ordinary(OrdinarySubject::novote(round))?;
+            self.ensure_epoch(round.epoch())?;
+            let signer = self.me().ok_or(Error::VerifierOnly)?;
+            let attestation = self.sign_ordinary(OrdinarySubject::novote(signer, round))?;
             Ok(NoVote::new(round, attestation)?)
         }
     }
