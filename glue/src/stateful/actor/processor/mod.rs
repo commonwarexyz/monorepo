@@ -53,7 +53,7 @@ use std::{
     future::{Future, pending, poll_fn},
     pin::pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     task::{Poll, Waker},
@@ -474,6 +474,30 @@ impl<T: Clone> Pruning<T> {
     }
 }
 
+/// A build can fail before the runtime finishes dropping its application clone.
+/// The actor needs both the first error and a wakeup independent of task completion.
+#[derive(Default)]
+pub(super) struct BuildFailure {
+    message: OnceLock<String>,
+    pub(super) ready: Notify,
+}
+
+impl BuildFailure {
+    fn record(&self, message: String) {
+        if self.message.set(message).is_ok() {
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) fn check(&self, context: &impl Spawner) {
+        if let Some(message) = self.message.get()
+            && context.stopped().now_or_never().is_none()
+        {
+            panic!("{message}");
+        }
+    }
+}
+
 /// Speculative execution and finalized-state application for a running stateful actor.
 pub(super) struct Processor<E, A>
 where
@@ -483,6 +507,7 @@ where
     /// The database set, absent once a mutation was interrupted.
     databases: Option<A::Databases>,
     execution: Execution<E, A>,
+    build_failure: Arc<BuildFailure>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
     publisher: Publisher<SnapshotsOf<A::Databases, E>>,
 }
@@ -517,6 +542,7 @@ where
                 warmer: Arc::default(),
             },
             databases: Some(databases),
+            build_failure: Arc::default(),
             pruning,
             publisher,
         }
@@ -534,6 +560,7 @@ where
         Verifier {
             app: self.app.clone(),
             execution: self.execution.clone(),
+            build_failure: self.build_failure.clone(),
         }
     }
 
@@ -781,6 +808,9 @@ where
                 self.execution.readers.clone(),
             )
             .await;
+
+        // A build can fail during reconstruction or capture. Check before any member mutates.
+        self.build_failure.check(context);
 
         // A request can arrive while one member is still applying the block.
         self.publisher.begin_apply();
@@ -1535,11 +1565,12 @@ mod tests {
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::oneshot, non_empty_range, range::NonEmptyRange, sync::Mutex,
     };
-    use futures::{StreamExt, task::ArcWake};
+    use futures::{FutureExt as _, StreamExt, task::ArcWake};
     use std::{
         collections::{BTreeMap, VecDeque},
         future::Future,
         num::NonZeroUsize,
+        panic::AssertUnwindSafe,
         pin::Pin,
         sync::{
             Arc,
@@ -2295,7 +2326,7 @@ mod tests {
             self.processor
                 .verifier()
                 .build(
-                    (context.child("actor"), Default::default()),
+                    context.child("actor"),
                     Sequential,
                     consensus_context(parent.digest(), view),
                     BoxedAncestry::new(marshal_ancestry::from_iter([digested(parent.clone())])),
@@ -2725,6 +2756,47 @@ mod tests {
                 .expect("finalized hook should remain active");
             let Applied { barrier, .. } = finalize.await;
             assert_durable(barrier).await;
+        });
+    }
+
+    #[test]
+    fn build_failure_during_capture_prevents_apply() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Pause the admitted finalization at the last application call before mutation.
+            let mut harness = Harness::new(context).await;
+            let block = harness
+                .stage_pending_child(&Block::genesis(), View::new(1))
+                .await;
+            let (gate, entered, resume) = apply_gate();
+            harness.processor.app.capture_probe =
+                Some(ApplicationProbe::new(block.digest(), [gate]));
+            let failure = harness.processor.build_failure.clone();
+            let reader = harness.processor.readers();
+            let mut finalize =
+                std::pin::pin!(AssertUnwindSafe(harness.finalize(block)).catch_unwind());
+            select! {
+                _ = &mut finalize => panic!("finalization must wait for capture"),
+                result = entered => result.unwrap(),
+            }
+
+            // Resume capture directly, without another trip through the actor's select loop.
+            let message = "proposal failed during capture";
+            failure.record(message.into());
+            resume.send(()).unwrap();
+            let error = finalize
+                .await
+                .expect_err("capture must surface the build failure");
+            assert_eq!(error.downcast_ref::<String>().unwrap(), message);
+            assert!(
+                reader
+                    .read()
+                    .await
+                    .unwrap()
+                    .get(&counter_key())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
         });
     }
 

@@ -25,7 +25,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digested, Digestible};
 use commonware_macros::{boxed, select, select_loop};
 use commonware_parallel::Strategy;
-use commonware_runtime::{ContextCell, Spawner, telemetry::metrics::GaugeExt};
+use commonware_runtime::{ContextCell, Spawner, poll_once, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{
     Acknowledgement as _, Array,
@@ -317,7 +317,10 @@ where
             let Some(barrier) = until_stopped(context, processor.start_sync()).await else {
                 return;
             };
-            let Some(durable) = until_stopped(context, barrier.durable()).await else {
+            let mut flush = std::pin::pin!(barrier.durable());
+            let Some(durable) = until_stopped(context, &mut flush).await else {
+                // Shutdown cancels the acknowledgements but cannot hide a ready failure.
+                let _ = poll_once(flush);
                 return;
             };
             if !durable {
@@ -931,9 +934,12 @@ mod tests {
 
     /// Stopping while the handoff flush is pending ends the handoff. Marshal's acknowledgement is
     /// cancelled and completion is not recorded.
-    #[test]
-    fn stopping_during_handoff_flush_cancels_ack() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+    #[rstest::rstest]
+    fn stopping_during_handoff_flush_cancels_ack(#[values(false, true)] failed: bool) {
+        let config = deterministic::Config::new()
+            .with_timeout(Some(Duration::from_secs(10)))
+            .with_catch_panics(true);
+        deterministic::Runner::new(config).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let control = FlushControl::default();
             let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
@@ -950,13 +956,17 @@ mod tests {
                     )),
                 )
             });
-            let _held = control.next_flush().await;
 
-            let stopper = context.child("stopper");
-            let stop = context.child("stop").spawn(|_| async move {
-                stopper.stop(0, None).await.expect("runtime should stop");
-            });
-            transition.await.expect("the handoff must end on stop");
+            // Make shutdown and any storage failure visible in the same poll.
+            let held = control.next_flush().await;
+            let mut stop = std::pin::pin!(context.child("stopper").stop(0, None));
+            assert!(poll!(&mut stop).is_pending());
+            if failed {
+                held.send(Err(RuntimeError::WriteFailed)).unwrap();
+                assert!(matches!(transition.await, Err(RuntimeError::Exited)));
+            } else {
+                transition.await.expect("the handoff must end on stop");
+            }
             assert!(
                 waiter.await.is_err(),
                 "a stopped handoff must cancel marshal's acknowledgement",
@@ -966,7 +976,7 @@ mod tests {
                 0,
                 "a stopped handoff must not report completion",
             );
-            stop.await.expect("stop task should finish");
+            stop.await.expect("runtime should stop");
 
             // A recorded completion would skip peer sync on restart.
             let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
