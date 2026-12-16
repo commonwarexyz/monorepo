@@ -135,12 +135,8 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
     }
 
     /// Supplying a value inserts it on a miss. A hit always returns the original values.
-    fn get_mut_slot(
-        &mut self,
-        i: usize,
-        sub: &[u8],
-        value: Option<V>,
-    ) -> Option<Cursor<'_, T::Key, V, G, C>> {
+    fn cursor(&mut self, key: &[u8], value: Option<V>) -> Option<Cursor<'_, T::Key, V, G, C>> {
+        let (i, sub) = partition_index_and_sub_key::<P>(key);
         let key = self.translator.transform(sub);
         let partition = &mut self.partitions[i];
         if let Some(value) = value {
@@ -228,9 +224,13 @@ impl<T: Translator, V: Send + Sync, const P: usize> PartitionRange for RangeInde
         if let Some((i, entries)) = sub_keys_of_partition::<P, _>(entries) {
             let partition = &mut self.index.partitions[i - self.offset];
             let items = entries.len();
-            let (keys, values) = entries
-                .map(|(sub, value)| (self.index.translator.transform(sub), value))
-                .unzip();
+            // Reserve exactly the entry count so sparse partitions do not get spare slots.
+            let mut keys = Vec::with_capacity(items);
+            let mut values = Vec::with_capacity(items);
+            for (sub, value) in entries {
+                keys.push(self.index.translator.transform(sub));
+                values.push(value);
+            }
             let distinct = partition.fill(keys, values);
             self.index.state.keys.inc_by(distinct as GaugeValue);
             self.index.state.items.inc_by(items as GaugeValue);
@@ -317,10 +317,9 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
                     );
                 }
                 if let Some(&(ahead, _, _)) = order.get(j + ROOT_AHEAD) {
-                    let tree = self.partitions[ahead].heads();
-                    if !tree.is_leaf() {
-                        tree.prefetch_root(PREFETCH_LINES);
-                    }
+                    self.partitions[ahead]
+                        .heads()
+                        .prefetch_children(PREFETCH_LINES);
                 }
                 if let Some(&(ahead, key, _)) = order.get(j + KEYS_AHEAD) {
                     self.partitions[ahead].heads().prefetch_keys(&key);
@@ -343,8 +342,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.get_mut_slot(i, sub, None)
+        self.cursor(key, None)
     }
 
     fn get_mut_or_insert<'a>(
@@ -352,8 +350,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         key: &[u8],
         value: Self::Value,
     ) -> Option<Self::Cursor<'a>> {
-        let (i, sub) = partition_index_and_sub_key::<P>(key);
-        self.get_mut_slot(i, sub, Some(value))
+        self.cursor(key, Some(value))
     }
 
     fn insert(&mut self, key: &[u8], value: Self::Value) {
@@ -645,7 +642,7 @@ mod tests {
     #[test_traced]
     fn test_cursor_growth_does_not_split_a_key() {
         deterministic::Runner::default().start(|context| async move {
-            // Replay can append many collisions through one cursor on a full leaf.
+            // A cursor can append many collisions without growing a full leaf.
             let mut index = new_split_index(context);
             index.insert(&[1, 1], 0);
             index.insert(&[1, 3], 300);
@@ -729,69 +726,6 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_worker_splits_count_once() {
-        deterministic::Runner::default().start(|context| async move {
-            // One split leaves a partial batch. The next publishes both.
-            assert_eq!(WORKER_METRICS_BATCH.get(), 2);
-            let mut full = new_split_index(context);
-            let mut worker = full.new_range(0, full.partition_count());
-            for prefix in [1, 2] {
-                for key in 0..3 {
-                    worker
-                        .index
-                        .get_mut_or_insert(&[prefix, key], u64::from(key));
-                }
-                assert_eq!(full.state.splits.get(), if prefix == 1 { 0 } else { 2 });
-            }
-
-            // Draining a partition does not undo its split. Installing it must not
-            // count the surviving partition's split a second time.
-            for key in 0..3 {
-                worker.index.remove(&[2, key]);
-            }
-            full.install_range(worker);
-            assert_eq!(full.split_partitions(), 1);
-            assert_eq!(full.state.splits.get(), 2);
-            assert_eq!((full.keys(), full.items(), full.pruned()), (3, 3, 3));
-        });
-    }
-
-    #[test_traced]
-    fn test_worker_publishes_metrics_in_batches() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut full = new_split_index(context);
-            let mut worker = full.new_range(0, full.partition_count());
-            let metrics = |index: &Index<WideOneCap<512>, u64, 1>| {
-                (
-                    index.keys(),
-                    index.items(),
-                    index.pruned(),
-                    index.state.splits.get(),
-                )
-            };
-
-            // Extra values count toward the item batch only.
-            worker.index.get_mut_or_insert(&[1, 1], 1);
-            {
-                let mut cursor = worker.index.get_mut_or_insert(&[1, 1, 2], 2).unwrap();
-                while cursor.next().is_some() {}
-                cursor.insert(2);
-                cursor.insert(3);
-            }
-            assert_eq!(metrics(&full), (0, 2, 0, 0));
-            worker.index.get_mut_or_insert(&[1, 2], 4);
-            assert_eq!(metrics(&full), (2, 4, 0, 0));
-
-            // One split and the last prune remain unpublished until installation.
-            worker.index.get_mut_or_insert(&[1, 3], 5);
-            worker.index.get_mut(&[1, 1]).unwrap().retain(|_| false);
-            assert_eq!(metrics(&full), (2, 2, 2, 0));
-            full.install_range(worker);
-            assert_eq!(metrics(&full), (2, 2, 3, 1));
-        });
-    }
-
     /// A range load must preserve the insertion order of colliding values
     /// in both single-leaf and multi-leaf partitions.
     #[test_traced]
@@ -819,14 +753,20 @@ mod tests {
                 &[],
                 &[(&[0x82], 13)],
             ];
+            // Workers publish both gauges after every two nonempty loads.
+            // Empty loads do nothing. Installation publishes the last partial batch.
+            assert_eq!(WORKER_METRICS_BATCH.get(), 2);
+            let published = [(0, 0), (7, 10), (7, 10), (7, 10)];
             let mut range = loaded.new_range(0x80, 3);
-            for entries in loads {
+            for (entries, counts) in loads.into_iter().zip(published) {
                 range.load(entries.iter().copied());
+                assert_eq!((loaded.keys(), loaded.items()), counts);
                 for &(key, value) in entries {
                     inserted.insert(key, value);
                 }
             }
             loaded.install_range(range);
+            assert_eq!((loaded.keys(), loaded.items(), loaded.pruned()), (8, 11, 0));
             assert_eq!(loaded.keys(), inserted.keys());
             assert_eq!(loaded.items(), inserted.items());
             assert_eq!(loaded.split_partitions(), 1);
@@ -901,7 +841,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_basic() {
+    fn test_basic() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             assert_eq!(index.keys(), 0);
@@ -941,7 +881,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_cursor_find() {
+    fn test_cursor_find() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             let key = b"test_key";
@@ -975,7 +915,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_get_many_and_partitions() {
+    fn test_get_many_and_partitions() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             // "ab"/"abX" share a partition+translated key; "zz" is a different partition.
@@ -995,7 +935,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_get_many_matches_get() {
+    fn test_get_many_matches_get() {
         // Compare the batched search with both scalar and SIMD point lookups.
         check_get_many_matches_get(TwoCap);
         check_get_many_matches_get(FourCap);
@@ -1037,7 +977,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_insert_and_retain() {
+    fn test_insert_and_retain() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             // Keep both: new value appends to the run.
@@ -1062,7 +1002,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_remove() {
+    fn test_remove() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             index.insert(b"k", 1u64);
@@ -1084,7 +1024,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_ordered() {
+    fn test_ordered() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
             assert!(index.first_translated_key().is_none());
@@ -1139,7 +1079,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_soa_ordered_exhaustive_traversal() {
+    fn test_ordered_exhaustive_traversal() {
         deterministic::Runner::default().start(|context| async move {
             let mut index = new_index(context);
 
@@ -1157,7 +1097,7 @@ mod tests {
             let value_of = |k: &[u8; 2]| ((k[0] as u64) << 8) | k[1] as u64;
             let n = keys.len();
 
-            // Insert scrambled to exercise sorted-array maintenance regardless of insertion order.
+            // Traversal must yield sorted keys even when insertion order is scrambled.
             let mut scrambled = keys.clone();
             scrambled.reverse();
             scrambled.rotate_left(5);

@@ -110,6 +110,12 @@ impl<K: Ord + Copy + Send + Sync, V: Send + Sync, G: GaugeHandle, C: CounterHand
                 self.index.items.inc();
                 self.state = State::NeedNext { from: offset + 2 };
             }
+            // A surviving head already owns the slot. Only a deleted key needs
+            // to go through tree insertion again.
+            State::Done if self.slot.is_some() => {
+                self.partition.tail_mut(self.key).push_back(value);
+                self.index.items.inc();
+            }
             State::Done => self.index.insert(self.partition, self.key, value),
         }
     }

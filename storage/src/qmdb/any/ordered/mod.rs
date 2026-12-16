@@ -907,10 +907,11 @@ mod test {
                     let mut active = BTreeSet::new();
                     let value = Sha256::fill(1);
 
-                    // Exercise conflicts within a translated key, neighboring index entries, and
-                    // distinct partitions. Insert out of order so conflict order cannot be assumed.
+                    // Keep a and b in the same translated key even with P=1 and TwoCap.
+                    // Insert b first so the collision order differs from key order.
                     let a = neighbor_key([0x20, 0x20, 0x20]);
-                    let b = neighbor_key([0x20, 0x20, 0x60]);
+                    let mut b = a;
+                    b.0[3] = 0x60;
                     let c = neighbor_key([0x20, 0x60, 0x20]);
                     let d = neighbor_key([0x60, 0x20, 0x20]);
                     let min = Sha256::fill(0);
@@ -923,7 +924,7 @@ mod test {
                         vec![(min, Some(value)), (max, Some(value)), (b, Some(value))],
                         vec![(a, None), (b, None), (c, None), (min, None), (max, None)],
                     ];
-                    let mut queries = vec![max];
+                    let mut queries = vec![max, b];
                     for i in [0, 0x20, 0x40, 0x60, 0xFF] {
                         for j in [0, 0x20, 0x40, 0x60, 0xFF] {
                             for k in [0, 0x20, 0x40, 0x60, 0xFF] {
@@ -2193,11 +2194,10 @@ mod test {
         #[values(Mode::Error, Mode::Cancel, Mode::Reorder)] mode: Mode,
     ) {
         deterministic::Runner::default().start(|context| async move {
-            // Production batches take either path, because the index iterators of `OrderedIndex`
-            // report an unknown size hint while those of the partitioned ordered index report an
-            // exact one. This test passes an exact-size slice, so the 30 case runs on the small
-            // collector and the larger cases on the unordered path. Error and Reorder batches must
-            // finish before the timeout, and a Cancel batch must still be pending when it fires.
+            // Both ordered indexes can return an unknown upper bound on a hit, which selects
+            // the unordered collector. An exact-size slice exercises both collectors here.
+            // The 30-location case uses the small collector and larger cases use the unordered
+            // one. Error and Reorder must finish before the timeout. Cancel must still be pending.
             let (db, locs, state) = make_db(context.child("db"), count, mode).await;
             let mut read = Box::pin(db.fetch_all_updates(locs.iter().copied()));
             let result = commonware_macros::select! {

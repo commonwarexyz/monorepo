@@ -77,22 +77,12 @@ impl<K, V> BPlusTree<K, V> {
         self.root.last()
     }
 
-    /// Visit values in ascending key order.
-    pub fn for_each_value(&self, mut f: impl FnMut(&V)) {
-        self.root.for_each_value(&mut f);
-    }
-
-    /// Hint the cache lines holding the root's entries, up to `lines` per array.
+    /// Prefetch up to `lines` cache lines of the root's children. A single
+    /// leaf has no children, so only [Self::prefetch_keys] needs to hint it.
     #[inline]
-    pub fn prefetch_root(&self, lines: usize) {
-        match &self.root {
-            Node::Leaf { keys, values } => {
-                prefetch::prefetch_lines(keys.as_ptr(), keys.len(), lines);
-                prefetch::prefetch_lines(values.as_ptr(), values.len(), lines);
-            }
-            Node::Branch(children) => {
-                prefetch::prefetch_lines(children.as_ptr(), children.len(), lines);
-            }
+    pub fn prefetch_children(&self, lines: usize) {
+        if let Node::Branch(children) = &self.root {
+            prefetch::prefetch_lines(children.as_ptr(), children.len(), lines);
         }
     }
 }
@@ -249,6 +239,7 @@ impl<K, V> Node<K, V> {
         }
     }
 
+    #[cfg(test)]
     fn for_each_value(&self, f: &mut impl FnMut(&V)) {
         match self {
             Self::Leaf { values, .. } => values.iter().for_each(f),
@@ -471,8 +462,8 @@ fn split_insert<T>(left: &mut Vec<T>, pos: usize, value: T) -> Vec<T> {
         return right;
     }
 
-    // The right half needs one more slot than split_off would allocate.
-    // Place the new entry as we move the suffix so each element moves once.
+    // Allocate the right sibling at full capacity to avoid growing it during
+    // this insert. Place the new entry while moving the suffix only once.
     let mut right = Vec::with_capacity(left.len());
     let mut suffix = left.drain(mid..);
     right.extend(suffix.by_ref().take(pos - mid));
@@ -508,7 +499,7 @@ mod tests {
                 let min = if root { 0 } else { max / 2 };
                 assert!((min..=max).contains(&keys.len()));
                 assert_eq!(keys.len(), values.len());
-                assert!(keys.is_sorted());
+                assert!(keys.is_sorted_by(|a, b| a < b));
                 0
             }
             Node::Branch(children) => {
@@ -534,9 +525,10 @@ mod tests {
         assert_eq!(tree.is_empty(), expected.is_empty());
         assert_eq!(tree.first_key_value(), expected.first_key_value());
         assert_eq!(tree.last_key_value(), expected.last_key_value());
-        let mut seen = Vec::new();
-        tree.for_each_value(|v| seen.push(*v));
-        assert!(seen.iter().eq(expected.values()));
+        let mut values = expected.values();
+        tree.root
+            .for_each_value(&mut |v| assert_eq!(Some(v), values.next()));
+        assert_eq!(values.next(), None);
 
         // A cursor must be able to reuse the returned slot in the same leaf.
         for key in 0..=end {
@@ -558,13 +550,21 @@ mod tests {
     fn test_from_sorted() {
         let leaf = Node::<u32, u64>::LEAF_CAPACITY;
         let branch = Node::<u32, u64>::BRANCH_CAPACITY;
-        for n in [0, 1, leaf, leaf + 1, leaf * branch, leaf * branch + 1] {
+        // Bulk loading adds a level only when the previous one is full.
+        for (n, depth) in [
+            (0, 0),
+            (1, 0),
+            (leaf, 0),
+            (leaf + 1, 1),
+            (leaf * branch, 1),
+            (leaf * branch + 1, 2),
+        ] {
             let n = u32::try_from(n).unwrap();
             let keys = (0..n).collect();
             let values = (0..n).map(u64::from).collect();
             let mut tree = BPlusTree::from_sorted(keys, values);
             let mut expected = (0..n).map(|k| (k, u64::from(k))).collect();
-            check_node(&tree.root, true);
+            assert_eq!(check_node(&tree.root, true), depth);
             check_map(&tree, &expected, n);
 
             // Bulk-loaded nodes must also tolerate splits and merges.

@@ -10,8 +10,8 @@
 //! `cargo bench -p commonware-storage --bench index_scale -- 500000000`. With no args it runs the
 //! default 20M/100M tier, but only with `COMMONWARE_BENCH_FULL=1` (`just bench-full`), so a bare
 //! `cargo bench` does nothing. Non-numeric args restrict which variants run by name, e.g.
-//! `-- 1000000000 partitioned_ordered_3` runs only the SoA index at 1B (the heavy flat baselines
-//! would need ~40+ GB at that size).
+//! `-- 1000000000 partitioned_ordered_3_fourcap` runs only the P=3 ordered index with FourCap
+//! at 1B keys (the flat baselines would need over 40 GB at that size).
 //!
 //! `-- 39062500 partitioned_ordered_2_fourcap` gives the same mean occupancy as
 //! 10 billion uniform keys at P=3. It exercises leaf growth with 256 times fewer
