@@ -18,18 +18,16 @@
 //!   the ordering), so an attacker can grind the key suffix to flood one partition with distinct
 //!   translated keys. Spilling bounds flooding M keys from O(M^2) to O(M log M).
 //! - *Honest high-occupancy growth at low `P`.* With few partitions a uniform workload fills them: a
-//!   `P=1` index (256 partitions) is guaranteed to spill once it holds more than 256*1023 = 261,888
-//!   entries, `P=2` past ~67M, while `P=3`'s 16.8M partitions push this past ~17B (so P=3 is
+//!   `P=1` index (256 partitions) is guaranteed to spill once it holds more than 256*511 = 130,816
+//!   entries, `P=2` past ~33M, while `P=3`'s 16.8M partitions push this past ~8.5B (so P=3 is
 //!   effectively unreachable under honest load).
 //!
 //! A partition also fills when one key collects many values, from keys that collide on the full
 //! prefix or from repeated inserts of one key. The spill covers this too. It triggers on the total
 //! value count, so a single over-full key still converts the partition and keeps inserts for the
 //! partition's other keys cheap. Values append to the end of a key's run. In the single-key case
-//! this makes inline inserts append-only, and after spilling the first value of each key lives
-//! inline in a `BTreeMap<K, V>` while colliding values append to an auxiliary overflow map
-//! (remaining empty with zero heap allocations in the collision-free case). Other inline inserts
-//! may shift later key runs, but the spill threshold bounds this cost.
+//! this makes inline inserts append-only, and after spilling they remain append-only in the run's
+//! `Vec`. Other inline inserts may shift later key runs, but the spill threshold bounds this cost.
 //!
 //! A lookup scans every value of its key, so a key with `M` values costs O(M) per lookup whether or
 //! not its partition has spilled. Every index that resolves collisions pays this scan, including
@@ -45,13 +43,11 @@
 mod cursor;
 mod handle;
 mod partition;
-mod spilled;
 
 pub use self::cursor::Cursor;
 use self::{
     handle::{CounterHandle, GaugeHandle},
     partition::Partition,
-    spilled::{SpilledPartition, ValueRun},
 };
 use crate::{
     index::{
@@ -66,16 +62,17 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZU32, prefetch};
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{BTreeMap, HashMap, btree_map, hash_map},
     num::NonZeroU32,
+    ops::Bound,
 };
 
 /// Sorted-array length at which a partition converts to a `BTreeMap`, bounding the O(occupancy)
 /// insert memmove to O(log occupancy). A partition reaches this from adversarial distinct-key
-/// grinding or from honest growth once partitions fill: a spill is guaranteed past 256*1023 =
-/// 261,888 entries at `P=1`, past ~67M at `P=2`, and only past ~17B at `P=3` (so P=3 effectively
-/// never spills under honest load). See the module docs.
-pub(crate) const SPILL_THRESHOLD: usize = 1024;
+/// grinding or from honest growth once partitions fill: a spill is guaranteed past 256*511 = 130,816
+/// entries at `P=1`, past ~33M at `P=2`, and only past ~8.5B at `P=3` (so P=3 effectively never
+/// spills under honest load). See the module docs.
+pub(crate) const SPILL_THRESHOLD: usize = 512;
 
 /// The number of updates to each of a parallel-build worker's metrics that it batches into one
 /// update of the full index's metric. Until the worker's range is installed, the full index lacks
@@ -106,10 +103,9 @@ pub struct Index<T: Translator, V: Send + Sync, const P: usize, G = Gauge, C = C
     partitions: Box<[Partition<T::Key, V>]>,
 
     /// Partitions that have spilled out of their sorted arrays (reached `SPILL_THRESHOLD` entries),
-    /// keyed by partition index; each stores singleton values inline in a `BTreeMap<T::Key, V>`
-    /// with colliding values in an auxiliary overflow map. Empty until a partition fills, whether
-    /// from honest growth at low `P` or adversarial grinding.
-    spilled: HashMap<usize, SpilledPartition<T::Key, V>>,
+    /// keyed by partition index; each maps translated keys to their value runs. Empty until a
+    /// partition fills, whether from honest growth at low `P` or adversarial grinding.
+    spilled: HashMap<usize, BTreeMap<T::Key, Vec<V>>>,
 
     /// Sorted-array length at which a partition spills to `spilled`; [SPILL_THRESHOLD] in
     /// production, lowered by tests to exercise spilling cheaply.
@@ -178,7 +174,11 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
                 f(v);
             }
             if let Some(inner) = self.spilled_partition(p) {
-                inner.for_each_value(&mut f);
+                for vals in inner.values() {
+                    for v in vals {
+                        f(v);
+                    }
+                }
             }
         }
     }
@@ -188,14 +188,14 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         if self.partitions[i].len() < self.threshold {
             return;
         }
-        let inner = SpilledPartition::from_sorted(self.partitions[i].drain());
+        let inner: BTreeMap<T::Key, Vec<V>> = self.partitions[i].drain_runs().into_iter().collect();
         self.spilled.insert(i, inner);
         self.spills.inc();
     }
 
-    /// The spilled representation of partition `i`, or `None` if `i` has not spilled. The
-    /// empty-map check skips hashing `i` in the common case where no partition has ever spilled.
-    fn spilled_partition(&self, i: usize) -> Option<&SpilledPartition<T::Key, V>> {
+    /// The `BTreeMap` of spilled partition `i`, or `None` if `i` has not spilled. The empty-map
+    /// check skips hashing `i` in the common case where no partition has ever spilled.
+    fn spilled_partition(&self, i: usize) -> Option<&BTreeMap<T::Key, Vec<V>>> {
         if self.spilled.is_empty() {
             return None;
         }
@@ -204,28 +204,31 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
 
     /// The values for translated key `k` in partition `i` (empty if absent), from whichever
     /// representation the partition currently uses.
-    fn partition_values(&self, i: usize, k: &T::Key) -> ValueRun<'_, V> {
+    fn partition_values(&self, i: usize, k: &T::Key) -> &[V] {
         if !self.partitions[i].is_empty() {
-            return ValueRun::slice(self.partitions[i].values(k));
+            return self.partitions[i].values(k);
         }
         self.spilled_partition(i)
-            .map_or(ValueRun::empty(), |inner| inner.values(k))
+            .and_then(|inner| inner.get(k))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Values of the smallest key in partition `i` (None if the partition is empty).
-    fn partition_first(&self, i: usize) -> Option<ValueRun<'_, V>> {
-        self.partitions[i]
-            .first_values()
-            .map(ValueRun::slice)
-            .or_else(|| self.spilled_partition(i)?.first())
+    fn partition_first(&self, i: usize) -> Option<&[V]> {
+        self.partitions[i].first_values().or_else(|| {
+            self.spilled_partition(i)?
+                .first_key_value()
+                .map(|(_, v)| v.as_slice())
+        })
     }
 
     /// Values of the largest key in partition `i` (None if the partition is empty).
-    fn partition_last(&self, i: usize) -> Option<ValueRun<'_, V>> {
-        self.partitions[i]
-            .last_values()
-            .map(ValueRun::slice)
-            .or_else(|| self.spilled_partition(i)?.last())
+    fn partition_last(&self, i: usize) -> Option<&[V]> {
+        self.partitions[i].last_values().or_else(|| {
+            self.spilled_partition(i)?
+                .last_key_value()
+                .map(|(_, v)| v.as_slice())
+        })
     }
 
     /// Whether the index currently holds no keys.
@@ -234,19 +237,23 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
     }
 
     /// Values of the smallest key strictly greater than `k` in partition `i`.
-    fn partition_next_after(&self, i: usize, k: &T::Key) -> Option<ValueRun<'_, V>> {
-        self.partitions[i]
-            .next_values_after(k)
-            .map(ValueRun::slice)
-            .or_else(|| self.spilled_partition(i)?.next_after(k))
+    fn partition_next_after(&self, i: usize, k: &T::Key) -> Option<&[V]> {
+        self.partitions[i].next_values_after(k).or_else(|| {
+            self.spilled_partition(i)?
+                .range((Bound::Excluded(*k), Bound::Unbounded))
+                .next()
+                .map(|(_, v)| v.as_slice())
+        })
     }
 
     /// Values of the largest key strictly less than `k` in partition `i`.
-    fn partition_prev_before(&self, i: usize, k: &T::Key) -> Option<ValueRun<'_, V>> {
-        self.partitions[i]
-            .prev_values_before(k)
-            .map(ValueRun::slice)
-            .or_else(|| self.spilled_partition(i)?.prev_before(k))
+    fn partition_prev_before(&self, i: usize, k: &T::Key) -> Option<&[V]> {
+        self.partitions[i].prev_values_before(k).or_else(|| {
+            self.spilled_partition(i)?
+                .range((Bound::Unbounded, Bound::Excluded(*k)))
+                .next_back()
+                .map(|(_, v)| v.as_slice())
+        })
     }
 
     /// Number of partitions currently spilled to the side-table.
@@ -331,7 +338,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         }
 
         // Partition i is empty. If it's because it has spilled, serve or create the key in its
-        // spilled map.
+        // `BTreeMap`.
         if let Some(inner) = self.spilled_partition(i) {
             if inner.contains_key(&k) {
                 return Some(Cursor::spilled(
@@ -343,7 +350,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
                     &mut self.pruned,
                 ));
             }
-            self.spilled.get_mut(&i).unwrap().push(k, value);
+            self.spilled.get_mut(&i).unwrap().insert(k, vec![value]);
             self.keys.inc();
             self.items.inc();
             return None;
@@ -548,7 +555,8 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             }
             values
         };
-        let mut slots = [ValueRun::empty(); SEARCH_AHEAD];
+        let empty: &[V] = &[];
+        let mut slots = [empty; SEARCH_AHEAD];
         for (slot, probe) in slots.iter_mut().zip(&order) {
             *slot = search(probe);
         }
@@ -576,7 +584,7 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             if let Some(ahead) = order.get(j + SEARCH_AHEAD) {
                 *slot = search(ahead);
             }
-            for value in values.iter() {
+            for value in values {
                 visit(key_idx, value);
             }
         }
@@ -612,12 +620,16 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             return;
         }
 
-        // Route into the spilled partition.
+        // Route into the spilled partition's `BTreeMap`.
         if !self.spilled.is_empty()
             && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
         {
-            if partition.get_mut().push(k, value) {
-                self.keys.inc();
+            match partition.get_mut().entry(k) {
+                btree_map::Entry::Occupied(mut run) => run.get_mut().push(value),
+                btree_map::Entry::Vacant(run) => {
+                    run.insert(vec![value]);
+                    self.keys.inc();
+                }
             }
             self.items.inc();
             return;
@@ -664,19 +676,18 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
             self.pruned.inc_by(n as u64);
             return;
         }
-        // Partition i is empty here; if spilled, remove from its spilled map (and drop the
+        // Partition i is empty here; if spilled, remove from its `BTreeMap` (and drop the
         // partition entry, reverting to an empty sorted array, once its last key is gone).
         if !self.spilled.is_empty()
             && let hash_map::Entry::Occupied(mut partition) = self.spilled.entry(i)
+            && let Some(vals) = partition.get_mut().remove(&k)
         {
-            let n = partition.get_mut().remove_key(&k);
-            if n > 0 {
-                self.keys.dec();
-                self.items.dec_by(n as i64);
-                self.pruned.inc_by(n as u64);
-                if partition.get().is_empty() {
-                    partition.remove();
-                }
+            let n = vals.len();
+            self.keys.dec();
+            self.items.dec_by(n as i64);
+            self.pruned.inc_by(n as u64);
+            if partition.get().is_empty() {
+                partition.remove();
             }
         }
     }
@@ -1636,97 +1647,6 @@ mod tests {
                 assert_eq!(it.next(), Some(&prev), "prev at {i}");
                 assert_eq!(it.next(), None);
             }
-        });
-    }
-
-    #[test_traced]
-    fn test_spill_collisions_cursor_nav_and_remove() {
-        deterministic::Runner::default().start(|context| async move {
-            let mut index = new_index_spilling(context);
-
-            // Spill partition 0x10 with two colliding runs (keys 0x01 and 0x02).
-            let k1 = [0x10, 0x01];
-            let k2 = [0x10, 0x02];
-            index.insert(&k1, 10);
-            index.insert(&k1, 20); // crosses threshold 2 -> spills with k1 colliding
-            assert_eq!(index.spilled_count(), 1);
-            index.insert(&k1, 30);
-            index.insert(&k2, 100);
-            index.insert(&k2, 200);
-            assert_eq!(index.keys(), 2);
-            assert_eq!(index.items(), 5);
-
-            // Ordered navigation returns full (head + overflow) runs in order.
-            assert_eq!(
-                index
-                    .first_translated_key()
-                    .unwrap()
-                    .copied()
-                    .collect::<Vec<_>>(),
-                vec![10, 20, 30]
-            );
-            assert_eq!(
-                index
-                    .last_translated_key()
-                    .unwrap()
-                    .copied()
-                    .collect::<Vec<_>>(),
-                vec![100, 200]
-            );
-            let (it, wrapped) = index.next_translated_key(&k1).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.copied().collect::<Vec<_>>(), vec![100, 200]);
-            let (it, wrapped) = index.prev_translated_key(&k2).unwrap();
-            assert!(!wrapped);
-            assert_eq!(it.copied().collect::<Vec<_>>(), vec![10, 20, 30]);
-
-            // Cursor update on head (offset 0), active insert after head (into overflow front),
-            // and update on an overflow element.
-            {
-                let mut cursor = index.get_mut(&k1).unwrap();
-                assert_eq!(cursor.next().copied(), Some(10));
-                cursor.update(11);
-                cursor.insert(15); // inserted at offset 1; next() must skip to 20
-                assert_eq!(cursor.next().copied(), Some(20));
-                cursor.update(22);
-                assert_eq!(cursor.next().copied(), Some(30));
-                assert_eq!(cursor.next(), None);
-                cursor.insert(40); // appended at Done
-            }
-            assert_eq!(
-                index.get(&k1).copied().collect::<Vec<_>>(),
-                vec![11, 15, 22, 30, 40]
-            );
-            assert_eq!(index.items(), 7);
-
-            // Cursor delete of head promotes overflow[0], and retain drops both head and tail items.
-            index.retain(&k1, |&v| v == 15 || v == 40);
-            assert_eq!(index.get(&k1).copied().collect::<Vec<_>>(), vec![15, 40]);
-            assert_eq!(index.items(), 4);
-            assert_eq!(index.pruned(), 3);
-
-            // Removing k2 drops both its head and overflow values and updates metrics.
-            index.remove(&k2);
-            assert_eq!(index.keys(), 1);
-            assert_eq!(index.items(), 2);
-            assert_eq!(index.pruned(), 5);
-            assert_eq!(index.spilled_count(), 1);
-
-            // Drain the last key through a cursor (de-spilling the partition), then re-insert at
-            // State::Done through the same cursor.
-            {
-                let mut cursor = index.get_mut(&k1).unwrap();
-                assert_eq!(cursor.next().copied(), Some(15));
-                cursor.delete();
-                assert_eq!(cursor.next().copied(), Some(40));
-                cursor.delete();
-                assert_eq!(cursor.next(), None);
-                cursor.insert(99);
-            }
-            assert_eq!(index.keys(), 1);
-            assert_eq!(index.items(), 1);
-            assert_eq!(index.pruned(), 7);
-            assert_eq!(index.get(&k1).copied().collect::<Vec<_>>(), vec![99]);
         });
     }
 }

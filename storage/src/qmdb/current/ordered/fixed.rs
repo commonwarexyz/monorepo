@@ -40,7 +40,7 @@ pub mod partitioned {
     //! - [p64k::Db] for 65,536 partitions (P=2)
     //!
     //! `p256` suits smaller datasets, but its partitions spill to a `BTreeMap` once the index holds
-    //! more than 261,888 entries (see [`crate::index::partitioned::ordered`]). Prefer `p64k` to
+    //! more than 130,816 entries (see [`crate::index::partitioned::ordered`]). Prefer `p64k` to
     //! keep ordered access mostly inline at larger scale.
     //!
     //! [Any's counterpart]: crate::qmdb::any::ordered::fixed::partitioned

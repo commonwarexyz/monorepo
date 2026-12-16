@@ -9,12 +9,11 @@
 use super::{
     handle::{CounterHandle, GaugeHandle},
     partition::Partition,
-    spilled::SpilledPartition,
 };
 use crate::index::Cursor as CursorTrait;
 use commonware_runtime::telemetry::metrics::{Counter, Gauge};
 use std::{
-    collections::{HashMap, hash_map},
+    collections::{BTreeMap, HashMap, btree_map, hash_map},
     ops::Range,
 };
 
@@ -45,11 +44,10 @@ enum Backing<'a, K: Ord + Copy, V> {
         key: K,
         run: Range<usize>,
     },
-    /// Spilled partition: the key's values live in the side-table's [`SpilledPartition`],
-    /// re-resolved on each access (spilling is the rare case, so the extra descent is off the hot
-    /// path).
+    /// Spilled partition: the key's values live in the side-table's `BTreeMap`, re-resolved on each
+    /// access (spilling is the rare case, so the extra descent is off the hot path).
     Spilled {
-        spilled: &'a mut HashMap<usize, SpilledPartition<K, V>>,
+        spilled: &'a mut HashMap<usize, BTreeMap<K, Vec<V>>>,
         partition: usize,
         key: K,
     },
@@ -64,7 +62,10 @@ impl<K: Ord + Copy, V> Backing<'_, K, V> {
                 spilled,
                 partition,
                 key,
-            } => spilled.get(partition).map_or(0, |inner| inner.run_len(key)),
+            } => spilled
+                .get(partition)
+                .and_then(|inner| inner.get(key))
+                .map_or(0, Vec::len),
         }
     }
 
@@ -76,10 +77,10 @@ impl<K: Ord + Copy, V> Backing<'_, K, V> {
                 spilled,
                 partition,
                 key,
-            } => spilled
+            } => &spilled
                 .get(partition)
-                .expect("active cursor must reference a present partition")
-                .get_at(key, off),
+                .and_then(|inner| inner.get(key))
+                .expect("active cursor must reference a present key")[off],
         }
     }
 
@@ -94,8 +95,8 @@ impl<K: Ord + Copy, V> Backing<'_, K, V> {
             } => {
                 spilled
                     .get_mut(partition)
-                    .expect("active cursor must reference a present partition")
-                    .set_at(key, off, value);
+                    .and_then(|inner| inner.get_mut(key))
+                    .expect("active cursor must reference a present key")[off] = value;
             }
         }
     }
@@ -118,10 +119,16 @@ impl<K: Ord + Copy, V> Backing<'_, K, V> {
                 spilled,
                 partition,
                 key,
-            } => spilled
-                .entry(*partition)
-                .or_default()
-                .insert_at(*key, off, value),
+            } => match spilled.entry(*partition).or_default().entry(*key) {
+                btree_map::Entry::Occupied(mut run) => {
+                    run.get_mut().insert(off, value);
+                    false
+                }
+                btree_map::Entry::Vacant(run) => {
+                    run.insert(vec![value]);
+                    true
+                }
+            },
         }
     }
 
@@ -142,11 +149,16 @@ impl<K: Ord + Copy, V> Backing<'_, K, V> {
                 let hash_map::Entry::Occupied(mut part) = spilled.entry(*partition) else {
                     unreachable!("active cursor must reference a present partition")
                 };
-                if !part.get_mut().remove_at(key, off) {
+                let btree_map::Entry::Occupied(mut run) = part.get_mut().entry(*key) else {
+                    unreachable!("active cursor must reference a present key")
+                };
+                run.get_mut().remove(off);
+                if !run.get().is_empty() {
                     return false;
                 }
-                // Removed the key's last value; de-spill the partition (back to an empty sorted
-                // array) if that was its last key.
+                // Removed the key's last value; drop the key, and de-spill the partition (back to an
+                // empty sorted array) if that was its last key.
+                run.remove();
                 if part.get().is_empty() {
                     part.remove();
                 }
@@ -192,9 +204,9 @@ impl<'a, K: Ord + Copy, V, G, C> Cursor<'a, K, V, G, C> {
         }
     }
 
-    /// A cursor over a key's values held in a spilled partition.
+    /// A cursor over a key's values held in a spilled partition's `BTreeMap`.
     pub(super) const fn spilled(
-        spilled: &'a mut HashMap<usize, SpilledPartition<K, V>>,
+        spilled: &'a mut HashMap<usize, BTreeMap<K, Vec<V>>>,
         partition: usize,
         key: K,
         keys: &'a mut G,
