@@ -292,29 +292,26 @@ where
     /// block's state is cached before the future resolves.
     ///
     /// ```text
-    ///   this future (the actor's task)             application task (child of `context`)
-    ///   ------------------------------             ---------------------------------------
-    ///   fork batches from the parent
-    ///   spawn ---------------------------------->  prepare or propose on its own clone,
-    ///   await the task                             with the batches, ancestry and input
-    ///   assert commitments, parent and round  <--  Proposed, or an error
-    ///   compute the block digest
-    ///   check and insert in the cache (no await in between)
+    /// actor                              supervised child
+    /// fork from the parent
+    /// spawn with batches and ancestry -> prepare or propose on a clone
+    /// check parent, round, commitments <- proposal
+    /// hash the block
+    /// check the branch and cache the result in one poll
     /// ```
     ///
-    /// Caller cancellation aborts the child and checks its result. At mailbox closure
-    /// or an interrupted flush, the actor checks completed results and leaves unfinished
-    /// calls to the supervisor.
+    /// Caller cancellation aborts the child and checks its result. At mailbox closure or an
+    /// interrupted flush, the actor checks recorded failures without waiting for unfinished builds.
     ///
-    /// Returns [`PrepareBatchesError::Stale`] if a finalization invalidated the parent,
-    /// the application's batches, or the built state. Returns [`PrepareBatchesError::Invalid`] if the
-    /// application reports an invalid execution, and [`PrepareBatchesError::Closed`] if the
-    /// databases close or the application task is interrupted. `context` supervises the
-    /// task and reports runtime shutdown.
+    /// - [`PrepareBatchesError::Stale`] indicates that finalization invalidated the fork.
+    /// - [`PrepareBatchesError::Invalid`] reports an invalid execution.
+    /// - [`PrepareBatchesError::Closed`] ends the request if a database closes or the child is
+    ///   interrupted.
     ///
-    /// Panics if the application panics, if it proposes a block that does not build on the
-    /// parent, does not carry the requested round, or whose state does not match its commitments,
-    /// or if it fails fatally while the runtime is still running.
+    /// # Panics
+    ///
+    /// Panics if the application panics, returns a fatal error during normal operation, or builds a
+    /// block with the wrong parent, round or state commitments.
     pub(in crate::stateful::actor) async fn build<T: Strategy>(
         self,
         (context, failure): (E, Arc<OnceLock<String>>),

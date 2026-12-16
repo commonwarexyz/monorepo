@@ -188,10 +188,9 @@ where
 
 /// Serves proposals, verifications, and finalizations against the live database set.
 ///
-/// The loop handles one mailbox message, prune, or barrier completion at a time. Verifications
-/// and proposals run as requests it polls wherever it waits, and a build's application call
-/// runs in a task of its own. A finalized block is therefore applied, made durable, published,
-/// and acknowledged while the application verifies or builds.
+/// The loop handles one message, prune or durability barrier at a time. It polls speculative
+/// requests while it waits. Proposal builds run in child tasks, so the actor can apply and
+/// acknowledge finalized blocks while a build runs.
 pub(super) struct Processing<E, A, V, T, N>
 where
     A: Application<E>,
@@ -380,9 +379,8 @@ where
                     response.send_lossy(self.processor.readers());
                 }
                 Step::Prune(prune) => {
-                    // A prune runs only once no barrier is active and its target is durable. It
-                    // removes only history below that target, which no branch descending from the
-                    // anchor reads, so requests and builds keep running.
+                    // Live branches descend from the anchor and only read history the prune
+                    // retains. They can keep running while the actor prunes.
                     assert!(
                         durability.barrier.is_none() && durability.covers(prune.barrier_height),
                         "prune must wait for a completed barrier covering its target",
@@ -2825,15 +2823,18 @@ mod tests {
             });
             select! {
                 result = started => result.expect("build must start"),
-                _ = &mut actor => panic!("actor ended before the build"),
+                _ = &mut actor => panic!("build must start before the actor exits"),
             }
 
             // Stop the caller without giving the actor a turn to abort the build.
             caller.abort();
             assert!(caller.await.is_err());
-            let (build, span) = observed.lock().take().expect("application context");
+            let (build, span) = observed
+                .lock()
+                .take()
+                .expect("build must record its context");
             let helper = build.child("helper").spawn(|_| async {});
-            helper.await.expect("the build still owns its helpers");
+            helper.await.expect("build helpers must stay live");
             assert!(build.name().attributes.contains(&("round".into(), round)));
             assert_eq!(span.metadata().unwrap().name(), expected_span);
 
@@ -2937,7 +2938,7 @@ mod tests {
             assert!(poll!(&mut proposal).is_pending());
             select! {
                 _ = entered => {},
-                _ = &mut actor => panic!("actor ended before the build"),
+                _ = &mut actor => panic!("build must start before the actor exits"),
             }
             assert_eq!(application_tasks(&context), (1, 0));
 
@@ -2950,7 +2951,7 @@ mod tests {
             }
             assert!(
                 matches!(poll!(&mut actor), Poll::Ready(Err(_))),
-                "actor ignored a completed application panic"
+                "actor must surface a completed application panic"
             );
         });
     }
@@ -2978,10 +2979,13 @@ mod tests {
                     Err(ExecutionError::Fatal("failure before cleanup".into()))
                 })
                 .with_build_cleanup(move || {
-                    let (started, gate) = cleanup.lock().take().expect("one proposal");
+                    let (started, gate) = cleanup
+                        .lock()
+                        .take()
+                        .expect("only one proposal must enter cleanup");
                     started.send(()).unwrap();
                     gate.recv_timeout(Duration::from_secs(30))
-                        .expect("actor blocked on cleanup");
+                        .expect("actor must exit without waiting for cleanup");
                 });
             let control = FlushControl::default();
             let databases = Single::from(TestDb::gated(control.clone()));
@@ -2996,7 +3000,7 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
             let flush = select! {
                 release = control.next_flush() => release,
-                _ = &mut actor => panic!("actor ended before the flush"),
+                _ = &mut actor => panic!("flush must start before the actor exits"),
             };
             let mut proposer = mailbox.clone();
             let mut proposal = Box::pin(proposer.propose(
@@ -3007,7 +3011,7 @@ mod tests {
             assert!(poll!(&mut proposal).is_pending());
             select! {
                 result = entered => result.expect("build clone must reach cleanup"),
-                _ = &mut actor => panic!("actor ended before cleanup"),
+                _ = &mut actor => panic!("cleanup must start before the actor exits"),
             }
 
             // Wake the actor with a flush result or a new block while cleanup is parked.
@@ -3029,11 +3033,13 @@ mod tests {
 
             // Neither the pending acknowledgement nor a new apply may pass the failure.
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
-            let result = result.expect("actor acknowledged a block after the build failed");
+            let result = result.expect("actor must stop before acknowledging another block");
             assert!(receipt.await.is_err());
             assert!(proposal.await.is_none());
-            let error = result.expect_err("actor lost the application failure");
-            let message = error.downcast_ref::<String>().expect("build diagnostic");
+            let error = result.expect_err("actor must surface the application failure");
+            let message = error
+                .downcast_ref::<String>()
+                .expect("build failure must carry a message");
             let expected = if panics {
                 "application panicked"
             } else {
@@ -3071,7 +3077,7 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
             let release = select! {
                 release = control.next_flush() => release,
-                _ = &mut actor => panic!("actor ended before the flush"),
+                _ = &mut actor => panic!("flush must start before the actor exits"),
             };
             let mut verifier = mailbox.clone();
             let (unavailable, gate, _) = GatedAncestry::new([digested(two.clone())]);
@@ -3088,7 +3094,7 @@ mod tests {
             assert!(poll!(&mut proposal).is_pending());
             select! {
                 _ = entered => {},
-                _ = &mut actor => panic!("actor ended before the build"),
+                _ = &mut actor => panic!("build must start before the actor exits"),
             }
             assert_eq!(application_tasks(&context), (1, 0));
             assert!(!gate.lock().wakers.is_empty());
@@ -3099,8 +3105,10 @@ mod tests {
             let result = actor.await;
             assert!(receipt.await.is_err());
             if fatal {
-                let error = result.expect_err("actor lost the completed failure");
-                let message = error.downcast_ref::<String>().expect("build diagnostic");
+                let error = result.expect_err("actor must surface the completed failure");
+                let message = error
+                    .downcast_ref::<String>()
+                    .expect("build failure must carry a message");
                 assert!(message.contains("injected build failure"), "{message}");
             } else {
                 result.expect("an interrupted flush must stop cleanly");
@@ -3569,7 +3577,7 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(outgoing.clone()), acknowledgement));
             waiter
                 .await
-                .expect("finalization should be acknowledged during the build");
+                .expect("finalization must be acknowledged during the build");
 
             // The parent verifies and certifies from its processed state, still during the build.
             let optimistic = deferred.verify(parent.context(), parent.digest()).await;
@@ -3759,7 +3767,7 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(winner), acknowledgement));
             winner_release
                 .send(())
-                .expect("winner processing should remain active");
+                .expect("the winner must still be processing");
             waiter
                 .await
                 .expect("finalized winner should be acknowledged");
@@ -3768,7 +3776,7 @@ mod tests {
             // The losing parent's processing ends on a branch that lost.
             losing_release
                 .send(())
-                .expect("losing processing should remain active");
+                .expect("the losing block must still be processing");
             assert!(!verify_losing.await, "competing branch must be rejected");
 
             // The child continues from its parent's finalized state.

@@ -259,16 +259,13 @@ where
 
     /// Returns read-only handles to the database set once startup completes.
     ///
-    /// Resolves after state sync, if it runs, hands off the database set. After startup, each call
-    /// resolves when the actor reaches it in mailbox order. The readers observe applied state as
-    /// [`Stateful`](super::Stateful) finalizes blocks.
+    /// After recovery or state sync, the actor answers subscriptions in mailbox order. Each
+    /// [`Reader`](crate::stateful::db::Reader) sees applied state. Members of a database set apply
+    /// separately, so two members can report different heights.
     ///
-    /// Each read guard taken through these readers delays the next finalization, and every
-    /// verification or build read queued behind it, until it drops (see
-    /// [`Reader`](crate::stateful::db::Reader)). Members of a multi-database set apply
-    /// separately, so reads of two members can observe different heights. Once the actor stops,
-    /// reads return [`Closed`](crate::stateful::db::Closed). The readers do not keep the
-    /// databases open.
+    /// Hold a read guard for one storage call. A mutation waits for existing guards, and later
+    /// reads queue behind the mutation. Idle readers keep no database open. New reads return
+    /// [`Closed`](crate::stateful::db::Closed) once the actor stops.
     ///
     /// # Panics
     ///

@@ -100,33 +100,30 @@
 //! [`Finality::Candidate`] blocks. Each recovered state is retained once its processing
 //! completes, even if the request is later cancelled, and it answers the block's own verification.
 //!
-//! Recovery processes one block at a time. A finalization joins processing of its own
-//! block. Other work can delay a mutation for one storage call, such as merkleization.
-//! A request keeps its blocks if finalization overtakes replay. It compares its path
-//! at the new anchor and rejects a known conflict. A verification can check an older
-//! block against canonical history. A proposal on an older parent declines.
-//! Pruning removes history below a durable target that no descendant of the finalized
-//! tip needs.
+//! Recovery processes one block at a time. If finalization overtakes replay, the request checks its
+//! path against the new anchor. A conflict rules the branch out. Verification can compare older
+//! blocks with canonical history. A proposal on an older parent declines.
 //!
-//! After recovering its parent, a proposal builds on an application clone in its own
-//! task. A build and a mutation can wait for each other at a storage call. A build can
-//! finish if its parent becomes the finalized tip. If it loses its branch, the database
-//! can reject a stale batch and the cache rejects an incompatible parent even when the
-//! two branches produced identical database state.
+//! After recovery, a proposal builds on an application clone in its own task. Finalizing its parent
+//! preserves the build. If the branch loses, storage can reject stale batches. The actor also
+//! checks the parent digest because sibling blocks can produce identical state.
+//!
+//! Finalization joins processing of its own block. Other work can delay a mutation while it holds a
+//! read guard for a storage call, such as merkleization. Pruning removes history below a durable
+//! target that descendants of the finalized tip can safely discard.
 //!
 //! [`Application::process`] may receive uncertified ancestors and must reject any that are
 //! permanently invalid.
 //!
 //! # Failures
 //!
-//! [`Stateful`] panics on a proposed block whose state, parent, or round does not match (see
-//! [`Application::propose`]), on a finalized block that cannot be processed
-//! or reproduced, on skipped heights, on a successor whose parent is not the applied tip, or on
-//! a conflicting block at the tip's height. It also panics on state sync, storage, or metadata
-//! failures, or if marshal cannot return a block needed for local recovery.
-//! If marshal stops before confirming the state sync floor, the actor exits
-//! with the plan still in progress. See [database failures](db#failures) for
-//! the storage contract.
+//! [`Stateful`] panics if a proposal violates the parent, round or state requirements of
+//! [`Application::propose`]. It also panics if a finalized block skips a height, names the wrong
+//! parent, conflicts with the tip at the same height or fails to reproduce its committed state.
+//!
+//! State sync, storage and metadata failures are fatal, as is a missing block during local
+//! recovery. If marshal stops before confirming a state sync floor, the actor exits with the plan
+//! still in progress. See [database failures](db#failures).
 //!
 //! # Compatibility
 //!
@@ -262,19 +259,14 @@ pub struct Input<Upstream, Provider> {
 /// seals additional intermediate QMDB batches, keep those alive while descendants can
 /// still need them for [merkleization](commonware_storage::qmdb#batch-validity).
 ///
-/// The method and finality determine which application instance handles a call.
+/// [`Stateful`] keeps one instance for [`capture`](Self::capture), [`finalized`](Self::finalized)
+/// and [`process`](Self::process) with [`Finality::Finalized`]. Each [`prepare`](Self::prepare),
+/// [`propose`](Self::propose) and [`Finality::Candidate`] processing call gets its own clone for
+/// the duration of the call.
 ///
-/// * [`prepare`](Self::prepare), [`propose`](Self::propose), and [`process`](Self::process) for
-///   a [`Finality::Candidate`] run on a clone of their own, which is dropped when the call ends.
-/// * [`capture`](Self::capture), [`finalized`](Self::finalized), and
-///   [`process`](Self::process) for a [`Finality::Finalized`] block run on the instance
-///   [`Stateful`] keeps.
-///
-/// The clones are taken from a template that [`Stateful`] captures from the kept instance when
-/// it starts processing, after any state sync handoff. Later writes to instance-local
-/// fields stay with that instance. State that must cross calls, such as a mempool cursor,
-/// belongs behind a handle the clones share (for example an [`Arc`](std::sync::Arc)),
-/// in the [`Provider`](Self::Provider), or in the databases.
+/// The actor takes the template for these clones when processing starts, after any state sync
+/// handoff. Later changes to instance fields stay local. Share data such as a mempool cursor
+/// through an [`Arc`](std::sync::Arc), the [`Provider`](Self::Provider) or the databases.
 pub trait Application<E>: Clone + Send + 'static {
     /// The verifier of consensus certificates, shared with the marshal supplied through
     /// [`Config::marshal`](crate::stateful::Config::marshal).
@@ -317,12 +309,10 @@ pub trait Application<E>: Clone + Send + 'static {
     /// Builds a block on top of the provided parent ancestry before the parent certifies, or
     /// declines with [`Handoff::Wait`].
     ///
-    /// Like [`propose`](Self::propose), including its requirements on the returned block and its
-    /// merkleized state, on overlap with finalization, and on cancellation. A
-    /// [`Handoff::Vote`] or [`Handoff::Stage`] reaches consensus once the actor accepts
-    /// the built state into its cache. If the parent lost its branch, the actor declines.
-    /// See [`commonware_consensus::Application::prepare`] for the trust an early vote
-    /// places in the outgoing leader. The default declines.
+    /// Follow the block, state, concurrency and cancellation rules of [`propose`](Self::propose).
+    /// The actor forwards [`Handoff::Vote`] or [`Handoff::Stage`] after caching the result. It
+    /// declines if the parent lost its branch. See [`commonware_consensus::Application::prepare`]
+    /// for the trust an early vote places in the outgoing leader. The default declines.
     ///
     /// # Panics
     ///
@@ -353,26 +343,22 @@ pub trait Application<E>: Clone + Send + 'static {
     /// that task, so helpers spawned from it share the build's lifetime. Yield regularly or
     /// offload long stretches of CPU work so the runtime can schedule finalization.
     ///
-    /// Reads and merkleization wait while [`Stateful`] mutates a database. A mutation waits
-    /// for the one storage call the build has in flight. Read through the provided batches
-    /// without holding database locks (see [`db::Reader::read`]).
+    /// Read through the supplied batches without holding a database lock (see
+    /// [`db::Reader::read`]). Reads and merkleization wait for a mutation, and a mutation waits for
+    /// active storage calls.
     ///
-    /// Finalizing the parent leaves the batches valid. Finalizing a competing block makes later
-    /// reads and merkleization fail on batches whose chain the databases are no longer on, and
-    /// the error must reach [`Stateful`] as [`ExecutionError::Stale`], which the [`From`]
-    /// conversion from QMDB errors does. Storage cannot tell apart sibling blocks that leave the
-    /// databases in the same state, so a build on a losing branch can also complete, and
-    /// [`Stateful`] then discards its result and declines.
+    /// Finalizing the parent preserves the batches. A competing finalization can invalidate them.
+    /// Propagate stale reads and merkleizations as [`ExecutionError::Stale`] using the [`From`]
+    /// conversion for QMDB errors. Siblings can produce identical database state, so [`Stateful`]
+    /// also checks ancestry and discards a build on a losing branch.
     ///
-    /// The caller may cancel this future before it completes, and [`Stateful`] drops it when the
-    /// actor stops, so implementations must be cancellation-safe. A dropped call must leave the
-    /// application's own state consistent.
+    /// The caller or actor shutdown can cancel a build. Leave application state consistent if the
+    /// future is dropped.
     ///
     /// # Panics
     ///
-    /// [`Stateful`] panics if this call panics, or if the returned block does not name the
-    /// parent it was built on, does not carry the requested round, or has merkleized state that
-    /// does not match its [`sync_targets`](Self::sync_targets).
+    /// [`Stateful`] panics if this call panics or the returned block has the wrong parent, round or
+    /// [`sync_targets`](Self::sync_targets) for its state.
     fn propose(
         &mut self,
         context: (E, Self::Context),
@@ -446,9 +432,9 @@ pub trait Application<E>: Clone + Send + 'static {
     /// pre-apply state. Capture owned values for [`finalized`](Self::finalized), which receives
     /// the returned value after the batches are applied.
     ///
-    /// [`Stateful`] handles no other message while this future or [`finalized`](Self::finalized) is
-    /// pending (requests and builds already running keep running). Keep this capture cheap, and
-    /// spawn expensive follow-on work from [`finalized`](Self::finalized) instead of awaiting it.
+    /// While this hook or [`finalized`](Self::finalized) runs, [`Stateful`] defers new messages.
+    /// Active requests and builds can still progress. Keep capture short and spawn expensive work
+    /// from `finalized`.
     ///
     /// # Panics
     ///

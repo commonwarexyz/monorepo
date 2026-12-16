@@ -1143,7 +1143,7 @@ impl Application<deterministic::Context> for GatedMultiApp {
                     .readers
                     .lock()
                     .clone()
-                    .expect("a guarded build needs the database readers");
+                    .expect("a guarded build must have database readers");
                 let guard = readers.0.read().await?;
                 BuildGates::<MultiReaders>::park(&self.build.guarded).await;
                 drop(guard);
@@ -2533,10 +2533,8 @@ fn build_on_losing_branch_goes_stale_on_qmdb(#[case] step: BuildStep) {
     });
 }
 
-/// On a keyed QMDB, a build parked between two batch reads completes after its own parent is
-/// applied. Its remaining read and its merkleize succeed on the same batches, its state equals
-/// a fresh execution on the applied state, and its block later applies as finalized from the
-/// cached state.
+/// Apply the parent between two reads on the same keyed QMDB batch. The build must finish with the
+/// same state as a fresh execution and finalization must reuse that state.
 #[test]
 fn build_completes_across_parent_finalization_on_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
@@ -2631,7 +2629,7 @@ fn build_completes_across_parent_finalization_on_qmdb() {
         assert_eq!(
             build.reconstructions.load(Ordering::SeqCst),
             0,
-            "no finalized block may be reconstructed",
+            "finalization must reuse the cached state",
         );
         let committed = ManagedDb::sync_target(&*databases.read().await.unwrap());
         let expected = <App as Application<deterministic::Context>>::sync_targets(&blocks[2]);
@@ -2698,7 +2696,7 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
             assert!(
                 certification
                     .await
-                    .expect("priming certification result missing"),
+                    .expect("certification must return a verdict"),
             );
         }
 
@@ -2747,9 +2745,8 @@ fn build_on_losing_branch_goes_stale_on_multi_qmdb(#[case] step: BuildStep) {
     });
 }
 
-/// On full and compact QMDBs, a build that merkleized its state before its branch lost returns
-/// that state after its parent and then a competing block are finalized. QMDB refused nothing,
-/// so the cache refuses the state, and the proposal declines.
+/// The build finishes merkleization before its branch loses, so both databases accept its batches.
+/// After finalizing the parent and a competing child, the cache must reject the completed build.
 #[test]
 fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
@@ -2789,7 +2786,7 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
             assert!(
                 certification
                     .await
-                    .expect("priming certification result missing"),
+                    .expect("certification must return a verdict"),
             );
         }
 
@@ -2848,10 +2845,8 @@ fn build_merkleized_before_losing_is_refused_by_the_cache_on_multi_qmdb() {
     });
 }
 
-/// On full and compact QMDBs, a build parked between two batch reads completes after its own
-/// parent is applied. Its remaining read and its merkleize succeed on the same batches, its
-/// state equals a fresh execution on the applied state, and its block later applies as
-/// finalized from the cached state.
+/// Apply the parent between two reads on the same full and compact QMDB batches. The build must
+/// match a fresh execution and finalization must reuse its cached state.
 #[test]
 fn build_completes_across_parent_finalization_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
@@ -2891,7 +2886,7 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
             assert!(
                 certification
                     .await
-                    .expect("priming certification result missing"),
+                    .expect("certification must return a verdict"),
             );
         }
 
@@ -2943,7 +2938,7 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
         assert_eq!(
             build.reconstructions.load(Ordering::SeqCst),
             0,
-            "no finalized block may be reconstructed",
+            "finalization must reuse the cached state",
         );
         let committed = committed_multi_targets(&databases).await;
         let expected =
@@ -2958,11 +2953,9 @@ fn build_completes_across_parent_finalization_on_multi_qmdb() {
     });
 }
 
-/// On full and compact QMDBs, a finalized block that arrives while a build holds a database read
-/// guard waits for that guard and no longer. A storage call of a batch holds such a guard while
-/// it runs, and the test application holds one directly, since a real call cannot be parked from
-/// outside. The block applies once the guard drops, while the build is parked again holding
-/// nothing, and the build then ends as its branch decides.
+/// A build holds a read guard across the start of finalization. On both full and compact QMDBs,
+/// apply waits for the guard and then proceeds while the build is still parked. The build's parent
+/// determines whether the result is usable.
 #[rstest]
 #[case::competing_block(false)]
 #[case::own_parent(true)]
@@ -3007,7 +3000,7 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
         assert!(
             certification
                 .await
-                .expect("priming certification result missing"),
+                .expect("certification must return a verdict"),
         );
 
         // The build is the second block when its own parent is finalized, and a sibling of the
@@ -3099,9 +3092,8 @@ fn apply_waits_for_a_read_guard_held_by_a_build_on_multi_qmdb(#[case] parent_fin
     });
 }
 
-/// On full and compact QMDBs, a prune that runs while a build is parked does not break the
-/// build, which descends from the finalized tip. The build completes on the batches it forked
-/// before the prune, and its block later applies as finalized from the cached state.
+/// A build on the finalized tip must survive pruning on both databases. It finishes on the original
+/// batches and finalization reuses the cached result.
 #[test]
 fn build_completes_across_prune_on_multi_qmdb() {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
@@ -3147,7 +3139,7 @@ fn build_completes_across_prune_on_multi_qmdb() {
             assert!(
                 certification
                     .await
-                    .expect("priming certification result missing"),
+                    .expect("certification must return a verdict"),
             );
         }
 
@@ -3188,7 +3180,7 @@ fn build_completes_across_prune_on_multi_qmdb() {
         assert_eq!(
             build.reconstructions.load(Ordering::SeqCst),
             0,
-            "no finalized block may be reconstructed",
+            "finalization must reuse the cached state",
         );
         let committed = committed_multi_targets(&databases).await;
         let expected =

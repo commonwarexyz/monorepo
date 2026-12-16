@@ -7,24 +7,16 @@
 //! the application's `finalized` hook returns, so descendants can fork from it while the
 //! databases change.
 //!
-//! - In an ordinary task, the [`Application`] builds proposals on batches forked
-//!   from the parent's cached state, or from the applied databases when the parent is the branch
-//!   anchor. The built block must name that parent and carry the requested round, its state must
-//!   match its commitments, and the state is cached. A build runs beside finalization. If a
-//!   competing block is finalized first, storage refuses the build's batches or the cache
-//!   refuses its state, and the proposal declines.
-//! - Verify: [`Application::process`] processes the block on its parent's state as a
-//!   [`Finality::Candidate`]. The block is valid if the application accepts it and the result
-//!   matches its commitments. A cached state answers later verifications of its block.
-//! - Recovery: when a parent's state is not cached (for example after a restart), the parent and
-//!   its missing ancestors are processed in height order as candidates, starting above the
-//!   nearest cached ancestor or the branch anchor. A recovered state is cached only if it matches
-//!   its block's commitments. Concurrent requests that need the same block's state, including a
-//!   verification of that block, share one processing call.
-//! - If a block is still processing, its finalization joins that
-//!   processing and reuses the result. It discards competing branches before the first wait.
-//!   A finalization that starts a barrier publishes snapshots before its finalization hook runs.
-//!   The caller coordinates durability, so one database barrier can cover several finalizations.
+//! - The [`Application`] builds a proposal in a child task. The actor checks its parent, round and
+//!   state commitments before caching it. If the parent loses its branch, storage or the cache
+//!   rejects the proposal.
+//! - [`Application::process`] verifies a block as a [`Finality::Candidate`] on its parent's state.
+//!   A successful result must match the block's commitments. Later verifications can reuse it.
+//! - To recover a missing parent, replay candidates in height order from the nearest cached
+//!   ancestor or the branch anchor. Requests for the same block share one processing call.
+//! - Finalization discards competing branches before waiting for the winner's processing. If it
+//!   starts a durability barrier, it publishes snapshots before the `finalized` hook. One barrier
+//!   can cover several finalizations.
 
 use crate::stateful::{
     Application, ExecutionError, Finality, Proposed, PruneConfig,

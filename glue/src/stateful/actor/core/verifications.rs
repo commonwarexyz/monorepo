@@ -3,9 +3,9 @@
 //! Each request keeps its path to known state as finalization advances. It processes one block at a
 //! time and checks for conflicts before using a shared result.
 //!
-//! Once its parent is ready, a proposal builds in a supervised child. Losing its parent
-//! declines the build. A finalization waits for its own block's processing and any storage
-//! call it needs, while independent builds and verifications keep running.
+//! A proposal builds in a supervised child task once its parent is ready. Finalization can proceed
+//! alongside independent requests. It waits for its own block's processing and any storage calls
+//! that hold a read guard.
 
 use super::mailbox::{AncestrySlot, Proposal, ProposalRequest, Verification};
 use crate::stateful::{
