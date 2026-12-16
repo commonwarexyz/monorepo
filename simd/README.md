@@ -274,6 +274,7 @@ values such as `u64` or a buffer, rather than backend-specific vector types:
 ```rust
 use commonware_simd::{Operation, Simd, dispatch};
 
+#[derive(Clone, Copy)]
 struct Add(u64, u64);
 
 impl<S: Simd> Operation<S> for Add {
@@ -373,7 +374,10 @@ Two cases sit outside plain stateless child operations:
   or `arm_v9` on the outer `Operation` only to forward that `const` into one
   shared `fn run<S: Simd, const L: usize>(...)`. If the width is only a loop
   bound inside a fixed buffer, a child `Operation` returning `usize`
-  constant-folds away and needs no outer override.
+  constant-folds away and needs no outer override. Because that width helper
+  returns a backend-specific count, test the enclosing operation with
+  `check_consistent` rather than the helper; the enclosing operation must
+  produce the same result at every width.
 - **Profile-specific live register state**: If profiles keep different lane
   orders in the same `Simd` register type (such as SHA-NI's permuted chaining
   words in `[S::U32x4; 2]`), wrap that type in a private newtype and convert at
@@ -385,13 +389,23 @@ Two cases sit outside plain stateless child operations:
 ### Testing
 
 When testing an operation, check both that it agrees across backends and that it
-matches an independent reference implementation.
+matches an independent reference implementation. The testing helpers
+`check_consistent`, `check_dispatch`, and `test_dispatch` are `ALPHA`.
 
 Use `check_consistent` in a fuzz test to compare all emulated backends. Using
 the `Add` operation above:
 
 ```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
 # use commonware_simd::{Operation, Simd};
+# #[derive(Clone, Copy)]
 # struct Add(u64, u64);
 # impl<S: Simd> Operation<S> for Add {
 #     type Output = u64;
@@ -410,6 +424,7 @@ minifuzz::test(|u| {
     check_consistent(|| Add(a, b));
     Ok(())
 });
+# }
 ```
 
 The factory must create equivalent inputs each time, including fresh mutable
@@ -418,11 +433,19 @@ These checks exercise different lane counts and specialized algorithm paths;
 agreement alone does not prove that the algorithm is correct.
 
 For deterministic unit tests whose input is `Copy` (typically a shared
-reference `&Op`), `check_dispatch` runs every emulated backend plus the native
+reference `&Op`), `check_dispatch` runs every emulated backend plus the
 backend selected by `dispatch`, asserts that all results match, and returns
 the result:
 
 ```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
 # use commonware_simd::{Operation, Simd};
 # #[derive(Clone, Copy)]
 # struct Add(u64, u64);
@@ -437,12 +460,22 @@ the result:
 use commonware_simd::check_dispatch;
 
 assert_eq!(check_dispatch(Add(u64::MAX, 1)), 0);
+# }
 ```
 
 Use `test_dispatch` to compare the portable scalar result against a reference:
 
 ```rust
+# #[cfg(not(any(
+#     commonware_stability_BETA,
+#     commonware_stability_GAMMA,
+#     commonware_stability_DELTA,
+#     commonware_stability_EPSILON,
+#     commonware_stability_RESERVED
+# )))] // ALPHA
+# {
 # use commonware_simd::{Operation, Simd};
+# #[derive(Clone, Copy)]
 # struct Add(u64, u64);
 # impl<S: Simd> Operation<S> for Add {
 #     type Output = u64;
@@ -457,6 +490,7 @@ use commonware_simd::test_dispatch;
 for (a, b) in [(0, 0), (1, 2), (u64::MAX, 1), (u64::MAX, u64::MAX)] {
     assert_eq!(test_dispatch(Add(a, b)), a.wrapping_add(b));
 }
+# }
 ```
 
 `test_dispatch` always uses scalar emulation, so consumer test results are
@@ -478,11 +512,14 @@ Passing a backend token to an ordinary helper does not give that helper the same
 target features.
 
 Annotate hot shared SIMD helpers and every closure invoked inside a kernel with
-`#[inline(always)]` so they inline into that target-feature scope. An
-unannotated closure passed to `core::array::from_fn`, `[T; N]::map`, or an
-iterator combinator compiles without the kernel's target features if LLVM does
-not inline it; prefer explicit loops or `#[inline(always)]` closures. Scalar
-helpers and independently scoped kernels can remain function calls.
+`#[inline(always)]` so they inline into that target-feature scope. Closures
+passed to `core::array::from_fn`, `[T; N]::map`, iterator combinators, or
+`&closure` adapters (`FnOnce::call_once`) also route through standard-library
+wrappers that LLVM can leave out of line with baseline target features even when
+the closure itself is `#[inline(always)]`; prefer explicit loops, direct array
+initialization, or child `Operation`s in hot paths and verify in release
+assembly. Scalar helpers and independently scoped kernels can remain function
+calls.
 
 Nested `simd.execute` calls re-enter the backend's `#[target_feature]` entry
 point, which is marked `#[inline]`. Because the enclosing `Operation` already
