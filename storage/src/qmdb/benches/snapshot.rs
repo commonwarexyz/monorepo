@@ -1,12 +1,13 @@
 //! Benchmarks the serving snapshot a QMDB database captures once per durability barrier.
 //!
-//! Each cycle models a node publishing a snapshot before every sync.
+//! Each cycle follows Glue's QMDB finalization order. Sync submission flushes the
+//! pages capture needs. The actor publishes without waiting for durability.
 //!
 //! ```text
-//! apply x batches -> snapshot -> keep the newest held snapshots -> start_sync -> await -> prune
+//! apply x batches -> start_sync -> snapshot -> publish -> await sync -> prune
 //! ```
 //!
-//! `op` selects capture, the first apply after it, or submission of the next sync.
+//! `op` selects capture, the first apply after it, or sync submission.
 //! `held` counts the snapshots kept across that step. Zero drops each snapshot
 //! immediately and one keeps just the newest.
 //!
@@ -553,6 +554,13 @@ async fn cycle<S: Subject>(
         }
     }
 
+    // Submit the sync before capture so full and partial pages flush together.
+    let start = Instant::now();
+    let (subject, handle) = subject.start_sync().await;
+    if op == Op::Sync {
+        reported = start.elapsed();
+    }
+
     // Capture and publish, keeping the newest `held` snapshots.
     let (subject, snapshot, elapsed) = subject.snapshot().await;
     if op == Op::Capture {
@@ -563,12 +571,7 @@ async fn cycle<S: Subject>(
         snapshots.pop_front();
     }
 
-    // Start the sync, then wait for it outside the reported time.
-    let start = Instant::now();
-    let (subject, handle) = subject.start_sync().await;
-    if op == Op::Sync {
-        reported = start.elapsed();
-    }
+    // Wait for durability outside the reported time.
     handle.await.unwrap();
     (subject.prune().await, reported)
 }
