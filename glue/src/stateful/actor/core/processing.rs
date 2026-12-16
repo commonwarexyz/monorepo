@@ -5456,7 +5456,7 @@ mod tests {
             // Block 1 becomes durable, and block 2's successor sync starts.
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
-            waiter1.await.expect("block 1 acknowledgement");
+            waiter1.await.expect("block 1 must be acknowledged");
             let release = control.next_flush().await;
 
             // Block 3 fills the retention window, scheduling a prune at block 1. The prune
@@ -5465,7 +5465,7 @@ mod tests {
             let _ = mailbox.report(Update::Block(digested(block3), acknowledgement));
             control.applied_at_least(3).await;
             let _ = release.send(Ok(()));
-            waiter2.await.expect("block 2 acknowledgement");
+            waiter2.await.expect("block 2 must be acknowledged");
             control.pruned_at_least(1).await;
             assert_eq!(control.pruned.lock().clone(), vec![1]);
 
@@ -5483,7 +5483,7 @@ mod tests {
             // The successor sync covers block 3, and the prune published nothing of its own.
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
-            waiter3.await.expect("block 3 acknowledgement");
+            waiter3.await.expect("block 3 must be acknowledged");
             assert_eq!(publications(&context), 4);
         });
     }
@@ -5511,7 +5511,7 @@ mod tests {
             ));
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
-            waiter1.await.expect("block 1 acknowledgement");
+            waiter1.await.expect("block 1 must be acknowledged");
 
             // Block 2 fills the retention window, scheduling a prune at block 1, and starts its
             // own flush. Startup, block 1's sync, and block 2's sync have published.
@@ -5524,12 +5524,12 @@ mod tests {
             assert_eq!(publications(&context), 3);
             assert!(
                 control.pruned.lock().is_empty(),
-                "the prune waits for the active flush"
+                "pruning must wait for the active flush"
             );
 
             // Once block 2 is durable, the prune runs and publishes on its own.
             let _ = release.send(Ok(()));
-            waiter2.await.expect("block 2 acknowledgement");
+            waiter2.await.expect("block 2 must be acknowledged");
             control.pruned_at_least(1).await;
             assert_eq!(control.pruned.lock().clone(), vec![1]);
             while publications(&context) < 4 {
@@ -5580,7 +5580,7 @@ mod tests {
             // publishes block 2's snapshots when it starts, ahead of its own flush.
             let release = control.next_flush().await;
             let _ = release.send(Ok(()));
-            waiter1.await.expect("block 1 acknowledgement");
+            waiter1.await.expect("block 1 must be acknowledged");
 
             let release = control.next_flush().await;
             assert_eq!(
@@ -5590,7 +5590,7 @@ mod tests {
             );
             assert!(poll!(&mut waiter2).is_pending());
             release.send(Ok(())).unwrap();
-            waiter2.await.expect("block 2 acknowledgement");
+            waiter2.await.expect("block 2 must be acknowledged");
         });
     }
 

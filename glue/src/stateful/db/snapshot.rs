@@ -62,9 +62,8 @@ impl Metrics {
 /// Publishes the latest snapshots to its [`Subscriber`]s, on the schedule described in
 /// [Serving](crate::stateful::db#serving).
 ///
-/// Only the [`Stateful`](crate::stateful::Stateful) actor publishes. Pass the publisher in its
-/// config, and hand the subscriber, or for a set of several databases each of its
-/// [members](Subscriber::members), to the resolver that serves that database.
+/// Give the publisher to [`Stateful`](crate::stateful::Stateful) and the subscriber to the
+/// resolver. For a set of databases, give each resolver its own [member](Subscriber::members).
 pub struct Publisher<S> {
     /// The cell subscribers take the served snapshots from.
     cell: Arc<Cell<S>>,
@@ -124,8 +123,7 @@ impl<S> Publisher<S> {
 
 impl<S> Drop for Publisher<S> {
     fn drop(&mut self) {
-        // Without a publisher the served snapshots would only grow staler. Clear
-        // the cell so reads decline instead.
+        // Wake waiting requests and release the published snapshots.
         self.cell.replace(None);
         self.cell.metrics.height.set(-1);
     }
@@ -186,8 +184,7 @@ impl<S, M> Subscriber<S, M> {
     /// The latest published snapshots, or `None` before the first publish or
     /// after the publisher drops.
     ///
-    /// A held snapshot keeps the storage it was captured from, even across later prunes, so drop
-    /// it once the read is done.
+    /// Drop snapshots after use so pruned storage can be reclaimed.
     pub fn latest(&self) -> Option<M>
     where
         M: Clone,

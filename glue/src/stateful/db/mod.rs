@@ -82,14 +82,13 @@
 //!
 //! # Serving
 //!
-//! [`p2p`] resolvers serve peers from snapshots that [`Stateful`](super::Stateful) publishes
-//! through a [`Publisher`], never from the live databases. The actor captures every database at
-//! one applied height. It publishes the set at startup, on receiving the synced databases,
-//! when a barrier starts, and after pruning. Served state can run ahead of disk because
-//! peers verify everything they fetch against a finalized root, so a crash only delays re-serving
-//! finalized state until replay catches up. Served state can also trail the applied tip by up to
-//! one in-flight barrier. From the start of apply until publication, a miss can retry once
-//! against the latest available set after a publication.
+//! [`Stateful`](super::Stateful) publishes snapshots of the whole set at one applied height through
+//! a [`Publisher`]. It publishes at startup, at state sync handoff, when a barrier starts and after
+//! pruning. Blocks applied during a barrier become visible when the next barrier starts.
+//!
+//! [`p2p`] resolvers can serve a snapshot before it is durable because peers verify the data
+//! against a finalized root. After a crash, replay restores that state. A read that starts during
+//! an unpublished apply can retry once after publication.
 //!
 //! # Failures
 //!
@@ -499,8 +498,8 @@ impl Barrier {
         }
     }
 
-    /// Resolves `true` once every deferred sync completes, or `false` if runtime shutdown aborts
-    /// or closes a sync handle.
+    /// Returns `true` if every sync succeeds. A closed or aborted sync returns `false` unless
+    /// another sync fails.
     ///
     /// # Panics
     ///
@@ -618,13 +617,11 @@ pub trait DatabaseSet<E>: Clone + Send + Sync + 'static {
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn apply(&self, batches: Self::Merkleized) -> impl Future<Output = ()> + Send;
 
-    /// Captures a snapshot of every checkpoint applied before this call and starts persisting
-    /// them.
+    /// Captures the applied state of every member and starts persisting it.
     ///
-    /// The snapshots reflect the applied state immediately, ahead of durability. The returned
-    /// [`Barrier`] resolves once that state is durable in every database. Batches applied while
-    /// it is pending are not covered and need a later finalization. The barrier must be awaited
-    /// before finalizing again.
+    /// The snapshots are usable immediately. Await the returned [`Barrier`] before finalizing
+    /// again. It covers only the batches applied before this call. Later batches need a new
+    /// barrier.
     ///
     /// See [Mutation Safety](DatabaseSet#mutation-safety) for cancellation requirements.
     fn finalize(&self) -> impl Future<Output = (Self::Snapshots, Barrier)> + Send;

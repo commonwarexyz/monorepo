@@ -1,9 +1,8 @@
-//! Late-joiner state sync of a compact member while barriers span several blocks.
+//! Late-joiner state sync with mixed and all-compact database sets.
 //!
-//! Servers serve the snapshots they publish when a barrier starts, so their served state can trail
-//! the finalized tip by a barrier. These tests slow every barrier, run a mixed set (full +
-//! compact) and an all-compact set under the same barrier delay and acknowledgement window, and
-//! check whether a late joiner converges.
+//! Servers publish snapshots when a barrier starts. Delaying the barrier lets the finalized tip
+//! advance beyond the published state. Both layouts use the same delays and acknowledgement
+//! windows.
 
 use super::{
     NUM_VALIDATORS,
@@ -95,7 +94,7 @@ fn now_ms(clock: &impl Clock) -> u64 {
     clock
         .current()
         .duration_since(UNIX_EPOCH)
-        .expect("simulated clock is past the epoch")
+        .expect("simulated time must be at or after the epoch")
         .as_millis() as u64
 }
 
@@ -578,8 +577,7 @@ impl<L: Layout> ServingEngine<L> {
     }
 }
 
-/// Builds and starts one validator for layout `$layout`. A macro rather than a generic body so
-/// every actor sees the layout's concrete types.
+/// Start a validator with concrete actor types for `$layout`.
 macro_rules! serving_engine {
     ($layout:ty) => {
         impl EngineDefinition for ServingEngine<$layout> {
@@ -597,6 +595,7 @@ macro_rules! serving_engine {
 
             fn max_message_size(&self) -> u32 {
                 let participants = u32::try_from(self.schemes.len()).unwrap();
+
                 // Both QMDB sync actors share one muxed channel, so its payload bound is the sync
                 // bound for the wider of the two operations plus the subchannel prefix.
                 let op = fixed::Operation::<mmr::Family, sha256::Digest, sha256::Digest>::SIZE.max(
@@ -699,13 +698,13 @@ macro_rules! serving_engine {
                     archive_config(&partition_prefix, "finalizations", page_cache.clone(), ()),
                 )
                 .await
-                .expect("failed to initialize finalizations archive");
+                .expect("finalization archive must open");
                 let finalized_blocks = prunable::Archive::init(
                     context.child("finalized_blocks"),
                     archive_config(&partition_prefix, "blocks", page_cache.clone(), ()),
                 )
                 .await
-                .expect("failed to initialize blocks archive");
+                .expect("block archive must open");
 
                 let genesis_block = <$layout as Layout>::genesis();
                 let startup = context.child("stateful_startup");
@@ -724,7 +723,7 @@ macro_rules! serving_engine {
                 });
                 probe.start(probe_network);
                 if should_state_sync {
-                    let finalization = probe_mailbox.subscribe().await.expect("probe stopped");
+                    let finalization = probe_mailbox.subscribe().await.expect("probe must deliver a finalization");
                     plan = plan.set_floor(finalization).await;
                 }
 
@@ -759,6 +758,7 @@ macro_rules! serving_engine {
                     crate::stateful::db::SnapshotsOf<SlowSet<$layout>, Ctx>,
                 >::new(&publication_context);
                 let (snapshot_subscriber_a, snapshot_subscriber_b) = snapshot_subscriber.members();
+
                 // One resolver per member, each typed by the snapshot it serves.
                 let (qmdb_actor_a, qmdb_mailbox_a) = qmdb_resolver::Actor::new(
                     context.child("qmdb_resolver_a"),
@@ -851,7 +851,7 @@ macro_rules! serving_engine {
 
                 // Wait for the initial floor block before starting the joiner.
                 if should_state_sync {
-                    let finalization = sync_floor.expect("sync floor missing");
+                    let finalization = sync_floor.expect("joiner must have a sync floor");
                     marshal_mailbox
                         .subscribe_by_commitment(
                             finalization.proposal.payload,
@@ -990,14 +990,11 @@ where
 /// The joiner must finish before a server announces a tip this far past its starting height.
 const BOUND: u64 = 60;
 
-/// A late joiner converges, with answers for both members, for a mixed set as for an all-compact
-/// one, even when barriers span several blocks.
+/// A late joiner must get answers for both members and converge within [`BOUND`] blocks in both the
+/// mixed and all-compact layouts.
 ///
-/// The joiner must finish before servers finalize [`BOUND`] blocks past the height it started
-/// syncing from. A server applies at most an acknowledgement window of blocks per barrier, so once
-/// a barrier lasts about that many block intervals every server trails a joiner's targets and it
-/// converges only by chance, for any layout (a 250 ms barrier with a window of 4 is at that edge
-/// here). The combinations stay clear of it.
+/// Longer barriers use a wider acknowledgement window so servers can keep applying blocks while a
+/// sync is in flight.
 #[test_group("slow")]
 #[test]
 fn late_joiner_converges() {
@@ -1015,18 +1012,18 @@ fn late_joiner_converges() {
                     "{layout} delay={delay_ms}ms window={max_pending_acks} seed={seed}: {outcome:?}"
                 );
                 let Some((_, _, servers)) = outcome.synced else {
-                    panic!("joiner did not converge ({case})");
+                    panic!("joiner must converge ({case})");
                 };
                 let start = outcome
                     .sync_start
-                    .expect("a converged joiner started syncing");
+                    .expect("joiner must record its sync start");
                 assert!(
                     servers < start + BOUND,
-                    "joiner converged past the bound ({case})"
+                    "joiner must converge within the block limit ({case})"
                 );
                 assert!(
                     outcome.served.iter().all(|served| *served > 0),
-                    "a member got no answers ({case})"
+                    "each member must serve a response ({case})"
                 );
             }
         }

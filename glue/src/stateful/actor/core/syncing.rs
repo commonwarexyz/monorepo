@@ -296,7 +296,7 @@ where
                         // prune needs at least one more block than that.
                         assert!(
                             barrier.is_none() && prune.is_none(),
-                            "a handoff block cannot start a barrier or schedule a prune"
+                            "handoff must defer barriers and pruning"
                         );
                         completed_height = block.height();
                     }

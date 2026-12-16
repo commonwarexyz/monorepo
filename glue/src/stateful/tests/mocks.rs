@@ -85,7 +85,7 @@ impl CallGate {
                         release: release_rx,
                     })
                     .is_none(),
-                "gate already installed",
+                "only one gate must be installed at a time",
             );
         });
         (started_rx, release)
@@ -103,8 +103,9 @@ impl CallGate {
 thread_local! {
     /// Single-use gate consumed as the next batch enters the database.
     static APPLY_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
-    /// Single-use gate consumed by the next [`TestDb`] snapshot capture. Parks an actor's
-    /// startup publish between database recovery and mailbox polling.
+
+    /// Pause the next [`TestDb`] snapshot, including the startup publication before mailbox
+    /// polling.
     static SNAPSHOT_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
 }
 
@@ -222,6 +223,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     type Error = Infallible;
     type Config = ();
     type SyncTarget = u64;
+
     /// The applied height and the latest prune target at capture.
     type Snapshot = (u64, Option<u64>);
 

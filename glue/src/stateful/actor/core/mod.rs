@@ -635,7 +635,7 @@ mod tests {
             let actor = stateful.start();
             startup_started
                 .await
-                .expect("startup should reach the snapshot publish before processing");
+                .expect("startup must start snapshot capture before processing");
 
             // Fill the single ready slot and reliable overflow with independently owned ancestries.
             let owners = [

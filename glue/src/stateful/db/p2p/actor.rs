@@ -1134,7 +1134,7 @@ mod tests {
 
             let payload = response_rx
                 .await
-                .expect("response should be available after publication");
+                .expect("publication must release the waiting request");
             assert!(!payload.is_empty());
         });
     }
@@ -1177,7 +1177,7 @@ mod tests {
                 assert!(actor.serves.next_completed().now_or_never().is_none());
                 assert!(
                     source.buffer.try_lock().is_ok(),
-                    "the failed read still holds the buffer needed by the retry",
+                    "a failed read must release the buffer before retrying",
                 );
                 publisher.publish(Height::new(1), source);
             }
@@ -1245,7 +1245,7 @@ mod tests {
             };
             assert!(
                 format!("{err:?}").contains("BlobAlreadyOpen"),
-                "unexpected error: {err:?}"
+                "the snapshot must keep the blob open: {err:?}"
             );
 
             // Start the actor on a simulated network and wait for the serve to run.
