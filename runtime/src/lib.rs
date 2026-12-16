@@ -2440,6 +2440,27 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_bind_after_stop<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Network,
+    {
+        runner.start(|context| async move {
+            // Keep a listener open across cooperative shutdown.
+            let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = context.bind(loopback).await.unwrap();
+            let occupied = listener.local_addr().unwrap();
+            context.child("stop").stop(0, None).await.unwrap();
+
+            // The original binding still conflicts and a free port still works.
+            assert!(matches!(context.bind(occupied).await, Err(Error::BindFailed)));
+            context.bind(loopback).await.unwrap();
+        });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_multiple_signals<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
