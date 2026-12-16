@@ -834,6 +834,33 @@ mod tests {
         check_pair::<FaestEm256s, FaestEm256f>();
     }
 
+    /// A 512 MiB suffix leaves the low 32 bits of the message's bit length unchanged.
+    /// See [FAEST-9](https://ngcc.dev/nist/reports/FAEST-9.html).
+    #[commonware_macros::test_group("slow")]
+    #[test]
+    fn rejects_512_mib_message_extension() {
+        const PREFIX: &[u8] = b"HELLO";
+
+        fn check<V: Variant>(extended: &[u8]) {
+            // The same signature must authenticate only the original message.
+            let signer = PrivateKey::<V>::from_seed(0);
+            let verifier = signer.public_key();
+            let signature = signer.sign(b"test", PREFIX);
+            assert!(verifier.verify(b"test", PREFIX, &signature));
+            assert!(!verifier.verify(b"test", extended, &signature));
+        }
+
+        // Keep the signed prefix intact and mark both ends of the suffix.
+        let mut extended = vec![0; PREFIX.len() + (1 << 29)];
+        extended[..PREFIX.len()].copy_from_slice(PREFIX);
+        extended[PREFIX.len()] = 0xa5;
+        *extended.last_mut().unwrap() = 0x5a;
+
+        // FAEST-128 uses SHAKE128. The two larger key sizes use SHAKE256.
+        check::<Faest128s>(&extended);
+        check::<Faest192f>(&extended);
+    }
+
     /// Reject malformed lengths, modified transcript fields and noncanonical padding.
     #[test]
     fn adversarial_signature_rejections() {

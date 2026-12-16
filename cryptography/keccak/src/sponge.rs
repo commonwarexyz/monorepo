@@ -347,6 +347,24 @@ mod tests {
     use core::array;
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
+    #[commonware_macros::test_group("slow")]
+    #[test]
+    fn shake_output_past_512_mib() {
+        // A single read must fill the suffix even when the bit count exceeds u32::MAX.
+        const OFFSET: usize = 1 << 29;
+        let mut output = vec![0; OFFSET + 16];
+        Shake::<SHAKE256>::new().finish().read(&mut output);
+
+        // Python hashlib.shake_256(b"").digest((1 << 29) + 16)[-16:]
+        assert_eq!(
+            &output[OFFSET..],
+            &[
+                0x0d, 0x2f, 0xf3, 0x0c, 0x31, 0xea, 0xb1, 0xbb, 0x8d, 0xc7, 0x56, 0x35, 0x91, 0xb7,
+                0xad, 0x00,
+            ]
+        );
+    }
+
     #[test]
     fn domain_padding_and_stream_boundaries() {
         // Cover word boundaries and the different rates used by SHA3 and SHAKE.

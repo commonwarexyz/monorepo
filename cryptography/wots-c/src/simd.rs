@@ -1495,6 +1495,17 @@ mod tests {
                 );
             }
             assert_eq!(digest, expected);
+
+            // Flipping any digest bit must change the digit sum or set a forbidden high bit.
+            for bit in 0..self.n * 8 {
+                let mut changed = digest;
+                changed[bit / 8] ^= 1 << (bit % 8);
+                assert_ne!(
+                    extract_digits(&changed, self.n, self.w, &mut [0; MAX_L]),
+                    Some(self.target_sum),
+                    "changing bit {bit} left the digest admissible"
+                );
+            }
         }
     }
 
