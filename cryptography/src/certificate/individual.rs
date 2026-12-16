@@ -759,103 +759,17 @@ impl<S: Signature> Read for Certificate<S> {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_certificate_individual {
-    (
-        batch,
-        $name:literal,
-        $subject:ty,
-        $namespace:ty,
-        $faults:ty,
-        $private_key:ty
-        $(, $param:ident: $bound:path)?
-    ) => {
-        $crate::impl_certificate_individual!(
-            @impl batch;
-            $name,
-            $subject,
-            $namespace,
-            $faults,
-            $private_key
-            $(, $param: $bound)?
-        );
+    ($name:literal, $($args:tt)*) => {
+        $crate::impl_certificate_individual!(single, $name, $($args)*);
+    };
+    (@mode single, single { $($single:tt)* } batch { $($batch:tt)* }) => {
+        $($single)*
+    };
+    (@mode batch, single { $($single:tt)* } batch { $($batch:tt)* }) => {
+        $($batch)*
     };
     (
-        $name:literal,
-        $subject:ty,
-        $namespace:ty,
-        $faults:ty,
-        $private_key:ty
-        $(, $param:ident: $bound:path)?
-    ) => {
-        $crate::impl_certificate_individual!(
-            @impl single;
-            $name,
-            $subject,
-            $namespace,
-            $faults,
-            $private_key
-            $(, $param: $bound)?
-        );
-    };
-    (@verify_aggregates single, $self:ident, $rng:ident, $items:ident, $strategy:ident) => {{
-        let _ = $rng;
-        $self.generic.verify_aggregates($items, $strategy)
-    }};
-    (@verify_aggregates batch, $self:ident, $rng:ident, $items:ident, $strategy:ident) => {
-        $self.generic.verify_aggregates_batch($rng, $items, $strategy)
-    };
-    (@verify_certificate single, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {{
-        let _ = $strategy;
-        $self
-            .generic
-            .verify_certificate::<Self, _>($rng, $subject, $certificate)
-    }};
-    (@verify_certificate batch, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {
-        $self.generic.verify_certificate_batch::<Self, _>(
-            $rng,
-            $subject,
-            $certificate,
-            $strategy,
-        )
-    };
-    (@verify_certificates single) => {};
-    (@verify_certificates batch) => {
-        fn verify_certificates<'a, R, D>(
-            &self,
-            rng: &mut R,
-            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-            strategy: &impl commonware_parallel::Strategy,
-        ) -> $crate::certificate::__private::Vec<bool>
-        where
-            R: rand_core::CryptoRng,
-            D: $crate::Digest,
-        {
-            $crate::certificate::bisect(certificates, |range| {
-                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
-                    .expect("bisection ranges are non-empty");
-                self.generic
-                    .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)
-            })
-        }
-    };
-    (@verify_attestations single, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {{
-        let _ = $strategy;
-        $self
-            .generic
-            .verify_attestations($rng, $subject, $attestations)
-    }};
-    (@verify_attestations batch, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {
-        $self
-            .generic
-            .verify_attestations_batch($rng, $subject, $attestations, $strategy)
-    };
-    (@is_batchable single) => {
-        false
-    };
-    (@is_batchable batch) => {
-        true
-    };
-    (
-        @impl $mode:ident;
+        $mode:ident,
         $name:literal,
         $subject:ty,
         $namespace:ty,
@@ -1009,11 +923,42 @@ macro_rules! impl_certificate_individual {
                 D: $crate::Digest,
             {
                 $crate::impl_certificate_individual!(
-                    @verify_certificate $mode, self, rng, subject, certificate, strategy
+                    @mode $mode,
+                    single {{
+                        let _ = strategy;
+                        self.generic.verify_certificate::<Self, _>(rng, subject, certificate)
+                    }}
+                    batch {
+                        self.generic
+                            .verify_certificate_batch::<Self, _>(rng, subject, certificate, strategy)
+                    }
                 )
             }
 
-            $crate::impl_certificate_individual!(@verify_certificates $mode);
+            $crate::impl_certificate_individual!(
+                @mode $mode,
+                single {}
+                batch {
+                    fn verify_certificates<'a, R, D>(
+                        &self,
+                        rng: &mut R,
+                        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+                        strategy: &impl commonware_parallel::Strategy,
+                    ) -> $crate::certificate::__private::Vec<bool>
+                    where
+                        R: rand_core::CryptoRng,
+                        D: $crate::Digest,
+                    {
+                        $crate::certificate::bisect(certificates, |range| {
+                            let range =
+                                commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
+                                    .expect("bisection ranges are non-empty");
+                            self.generic
+                                .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)
+                        })
+                    }
+                }
+            );
 
             fn max_certificate_size(participants: u32) -> usize {
                 $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_certificate_size(participants)
@@ -1083,7 +1028,15 @@ macro_rules! impl_certificate_individual {
                 I: IntoIterator<Item = $crate::certificate::Attestation<Self>>,
             {
                 $crate::impl_certificate_individual!(
-                    @verify_attestations $mode, self, rng, subject, attestations, strategy
+                    @mode $mode,
+                    single {{
+                        let _ = strategy;
+                        self.generic.verify_attestations(rng, subject, attestations)
+                    }}
+                    batch {
+                        self.generic
+                            .verify_attestations_batch(rng, subject, attestations, strategy)
+                    }
                 )
             }
 
@@ -1123,7 +1076,7 @@ macro_rules! impl_certificate_individual {
             }
 
             fn is_batchable() -> bool {
-                $crate::impl_certificate_individual!(@is_batchable $mode)
+                $crate::impl_certificate_individual!(@mode $mode, single { false } batch { true })
             }
         }
 
@@ -1161,7 +1114,14 @@ macro_rules! impl_certificate_individual {
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                $crate::impl_certificate_individual!(@verify_aggregates $mode, self, rng, items, strategy)
+                $crate::impl_certificate_individual!(
+                    @mode $mode,
+                    single {{
+                        let _ = rng;
+                        self.generic.verify_aggregates(items, strategy)
+                    }}
+                    batch { self.generic.verify_aggregates_batch(rng, items, strategy) }
+                )
             }
 
             fn max_aggregate_size(terms: u32) -> usize {
