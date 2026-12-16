@@ -152,7 +152,10 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
                 let [a, b, c] = states else {
                     return permute_group(simd, states);
                 };
-                let mut pair = core::array::from_fn(|i| simd.u64_load(&[a.state[i], b.state[i]]));
+                let mut pair = [simd.u64_splat(0); WORDS];
+                for ((slot, &aw), &bw) in pair.iter_mut().zip(&a.state).zip(&b.state) {
+                    *slot = simd.u64_load(&[aw, bw]);
+                }
                 permute_hybrid(simd, &mut pair, &mut c.state);
                 for (i, vector) in pair.into_iter().enumerate() {
                     a.state[i] = simd.u64_extract::<0>(vector);
@@ -232,12 +235,13 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
 
     // Gather the same word from each state.
     let mut row = [0; LANES];
-    let mut vectors = core::array::from_fn::<_, WORDS, _>(|i| {
+    let mut vectors = [simd.u64_splat(0); WORDS];
+    for (i, vector) in vectors.iter_mut().enumerate() {
         for (word, state) in row.iter_mut().zip(states.iter()) {
             *word = state.state[i];
         }
-        simd.u64_load(&row)
-    });
+        *vector = simd.u64_load(&row);
+    }
     permute_many(simd, &mut vectors);
 
     // Restore each state for the next block or digest extraction.

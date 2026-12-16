@@ -152,23 +152,27 @@ impl<const RATE: usize> Shake<RATE> {
 
     /// Absorbs another part of the input.
     pub fn update(&mut self, input: &[u8]) {
-        self.absorb_with(input, |state| dispatch(Permute(state)));
+        dispatch(Absorb { shake: self, input });
     }
 
     /// Absorbs another part of the input on the caller's SIMD backend.
     #[inline]
     pub fn absorb<S: Simd>(&mut self, simd: S, input: &[u8]) {
-        self.absorb_with(input, |state| simd.execute(Permute(state)));
+        simd.execute(Absorb { shake: self, input });
     }
 
-    #[inline]
-    fn absorb_with(&mut self, mut input: &[u8], mut permute: impl FnMut(&mut [u64; WORDS])) {
+    #[inline(always)]
+    fn absorb_with<S: Simd, const VECTORS: bool>(&mut self, simd: S, mut input: &[u8]) {
         // Complete any block left by the preceding input.
         if self.absorbed != 0 {
             let Some(state) = self.absorb_block(&mut input) else {
                 return;
             };
-            permute(state);
+            if VECTORS {
+                Permute(state).vectors(simd);
+            } else {
+                permute(state);
+            }
         }
 
         // Every full block starts at word zero and has a fixed number of words.
@@ -177,7 +181,11 @@ impl<const RATE: usize> Shake<RATE> {
             for (word, bytes) in self.state.iter_mut().zip(block.as_chunks::<8>().0) {
                 *word ^= u64::from_le_bytes(*bytes);
             }
-            permute(&mut self.state);
+            if VECTORS {
+                Permute(&mut self.state).vectors(simd);
+            } else {
+                permute(&mut self.state);
+            }
         }
 
         // A partial block stays open for more input or padding.
@@ -257,23 +265,117 @@ impl<const RATE: usize> Drop for Squeeze<RATE> {
 
 impl<const RATE: usize> ZeroizeOnDrop for Squeeze<RATE> {}
 
+struct Absorb<'a, const RATE: usize> {
+    shake: &'a mut Shake<RATE>,
+    input: &'a [u8],
+}
+
+impl<S: Simd, const RATE: usize> Operation<S> for Absorb<'_, RATE> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        if S::U64_LANES == 1 {
+            self.shake.absorb_with::<S, true>(simd, self.input);
+        } else {
+            self.shake.absorb_with::<S, false>(simd, self.input);
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.shake.absorb_with::<S, true>(simd, self.input);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        self.shake.absorb_with::<S, false>(simd, self.input);
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        self.shake.absorb_with::<S, true>(simd, self.input);
+    }
+}
+
+struct Read<'a, const RATE: usize> {
+    squeeze: &'a mut Squeeze<RATE>,
+    output: &'a mut [u8],
+}
+
+impl<S: Simd, const RATE: usize> Operation<S> for Read<'_, RATE> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        if S::U64_LANES == 1 {
+            self.squeeze.read_with::<S, true>(simd, self.output);
+        } else {
+            self.squeeze.read_with::<S, false>(simd, self.output);
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        self.squeeze.read_with::<S, true>(simd, self.output);
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        self.squeeze.read_with::<S, false>(simd, self.output);
+    }
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        self.squeeze.read_with::<S, true>(simd, self.output);
+    }
+}
+
 impl<const RATE: usize> Squeeze<RATE> {
     /// Fills `output` from the current position in the SHAKE stream.
     pub fn read(&mut self, output: &mut [u8]) {
-        self.read_with(output, |state| dispatch(Permute(state)));
+        dispatch(Read {
+            squeeze: self,
+            output,
+        });
     }
 
     /// Fills `output` on the caller's SIMD backend.
     #[inline]
     pub fn squeeze<S: Simd>(&mut self, simd: S, output: &mut [u8]) {
-        self.read_with(output, |state| simd.execute(Permute(state)));
+        simd.execute(Read {
+            squeeze: self,
+            output,
+        });
     }
 
     #[inline(always)]
-    fn read_with(&mut self, mut output: &mut [u8], mut next: impl FnMut(&mut [u64; WORDS])) {
+    fn read_with<S: Simd, const VECTORS: bool>(&mut self, simd: S, mut output: &mut [u8]) {
         while !output.is_empty() {
             if self.squeezed == RATE {
-                next(&mut self.state);
+                if VECTORS {
+                    Permute(&mut self.state).vectors(simd);
+                } else {
+                    permute(&mut self.state);
+                }
                 self.squeezed = 0;
             }
             let (block, rest) = output.split_at_mut(output.len().min(RATE - self.squeezed));
@@ -309,7 +411,11 @@ impl<const N: usize> Sha3<'_, N> {
         for part in self.parts {
             state.absorb(simd, part);
         }
-        state.digest(self.output, |a| simd.execute(Permute(a)));
+        state.digest(
+            self.output,
+            #[inline(always)]
+            |a| simd.execute(Permute(a)),
+        );
     }
 }
 
