@@ -197,48 +197,62 @@ fn test_rolling_prune_needs_no_write_and_does_not_block_the_next_receipt(#[case]
     });
 }
 
-/// A deferred marker leaves the live suffix recoverable up to the last completed sync.
+/// Only a real retirement defers the boundary marker. Both cases must recover every
+/// acknowledged append, including one made after the prune.
+#[rstest]
+#[case::retired(true)]
+#[case::gap(false)]
 #[test_traced]
-fn test_reopen_partly_pruned_section_with_an_unfinished_append() {
+fn test_reopen_partly_pruned_section_with_an_unfinished_append(#[case] wrote_zero: bool) {
     let (_, checkpoint) =
-        deterministic::Runner::default().start_and_recover(|context| async move {
-            // Hide the first of two durable records without deleting the section.
+        deterministic::Runner::default().start_and_recover(move |context| async move {
+            // The same floor either hides index 0 or crosses a gap.
             let pending = PendingSyncs::default();
             let delayed = DelayedSyncContext {
                 inner: context,
                 pending: pending.clone(),
             };
-            let archive = Records::init(delayed, config()).await.unwrap();
-            let archive = archive.put(0, U64::new(0), &10).await.unwrap();
+            let mut archive = Records::init(delayed, config()).await.unwrap();
+            if wrote_zero {
+                archive = archive.put(0, U64::new(0), &10).await.unwrap();
+            }
             let archive = drive_pending_syncs(&pending, archive.put_sync(1, U64::new(1), &11))
                 .await
                 .unwrap();
             let archive = archive.prune(1).await.unwrap();
             assert_eq!(archive.first_index(), Some(1));
 
-            // A blocking sync in section 4 starts only its index and value syncs.
+            // Acknowledge a new record in section 0 before writing to its successor.
+            let (archive, receipt) = archive.put_start_sync(2, U64::new(2), &12).await.unwrap();
+            drive_pending_syncs(&pending, receipt).await.unwrap();
+
+            // Section 4 always needs two data syncs. Only the gap permits a marker for 0.
             let before = pending.starts();
             let archive = drive_pending_syncs(&pending, archive.put_sync(4, U64::new(4), &14))
                 .await
                 .unwrap();
-            assert_eq!(pending.starts() - before, 2);
+            assert_eq!(pending.starts() - before, if wrote_zero { 2 } else { 3 });
 
             // Crash before the next append to section 0 is acknowledged.
             let (_archive, mut receipt) =
-                archive.put_start_sync(2, U64::new(2), &12).await.unwrap();
+                archive.put_start_sync(3, U64::new(3), &13).await.unwrap();
             assert!(futures::poll!(&mut receipt).is_pending());
         });
 
-    // Recovery checks the whole unmarked section. The in-memory prune boundary resets.
-    deterministic::Runner::from(checkpoint).start(|context| async move {
+    // The in-memory floor resets. The acknowledged write survives with or without a marker.
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
         let archive = Records::init(context, config()).await.unwrap();
-        for index in [0, 1, 4] {
+        assert_eq!(
+            archive.get(Identifier::Index(0)).await.unwrap(),
+            wrote_zero.then_some(10)
+        );
+        for index in [1, 2, 4] {
             assert_eq!(
                 archive.get(Identifier::Index(index)).await.unwrap(),
                 Some(10 + index)
             );
         }
-        assert_eq!(archive.get(Identifier::Index(2)).await.unwrap(), None);
+        assert_eq!(archive.get(Identifier::Index(3)).await.unwrap(), None);
     });
 }
 

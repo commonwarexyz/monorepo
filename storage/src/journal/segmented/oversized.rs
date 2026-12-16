@@ -923,13 +923,15 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             );
         }
 
-        // Defer marker updates while a metadata sync is in flight. A later sync can publish
-        // completed boundaries for sections it omits. An empty flush can publish all of them.
+        // Keep completed proofs until the previous metadata sync finishes. An empty
+        // flush can publish them all, including the partly pruned section's marker.
         if !marker_pending {
             let publish = tracking
                 .barriers
                 .iter_mut()
-                .filter(|(section, _)| !sections.contains(section) && Some(**section) != defer_marker)
+                .filter(|(section, _)| {
+                    !sections.contains(section) && Some(**section) != defer_marker
+                })
                 .map(|(&section, barrier)| (section, barrier.boundary()))
                 .collect::<Vec<_>>();
             if tracking.stage_markers(publish) {
@@ -1082,7 +1084,8 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok(self)
     }
 
-    /// Submit the archive's index and value removals as a single ordered batch.
+    /// Submit the archive's index and value removals as one ordered batch.
+    /// Return the latest batch, preserving `after` when no sections were released.
     pub(crate) async fn start_prune(
         self,
         min: u64,
@@ -1654,7 +1657,10 @@ mod tests {
             journal = journal.sync_all().await.unwrap();
 
             // Prune persists the staged floors before a clean start can observe the marker.
-            let (journal, _) = journal.start_sync_tracked(&BTreeSet::new(), None).await.unwrap();
+            let (journal, _) = journal
+                .start_sync_tracked(&BTreeSet::new(), None)
+                .await
+                .unwrap();
             assert!(
                 journal
                     .tracking
@@ -2041,7 +2047,10 @@ mod tests {
                             .unwrap();
                     }
                     journal = journal.sync_all().await.unwrap();
-                    let (next, sync) = journal.start_sync_tracked(&BTreeSet::new(), None).await.unwrap();
+                    let (next, sync) = journal
+                        .start_sync_tracked(&BTreeSet::new(), None)
+                        .await
+                        .unwrap();
                     journal = next.finish_sync(join_syncs(sync.writes)).await.unwrap();
                     if let Some(marker) = &journal.tracking.as_ref().unwrap().marker_sync_pending {
                         marker.clone().await.unwrap();

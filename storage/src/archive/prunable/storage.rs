@@ -387,6 +387,15 @@ impl<E: Context, K: Array, V: CodecShared> Clone for View<E, K, V> {
     }
 }
 
+/// Each batch waits for its predecessor and inherits any failure. Awaiting the latest
+/// result therefore covers every deletion the archive has submitted.
+async fn finish_removals(latest: Option<Removal>) -> Result<(), Error> {
+    if let Some(removal) = latest {
+        removal.await.map_err(crate::journal::Error::Runtime)?;
+    }
+    Ok(())
+}
+
 /// The archive's state, boxed so the public [Archive] handle stays pointer-sized.
 struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     items_per_section: u64,
@@ -394,13 +403,14 @@ struct Inner<T: Translator, E: Context, K: Array, V: CodecShared> {
     /// Combined index + value storage with crash recovery.
     oversized: Oversized<E, Record<K>, V>,
 
-    /// Sections written since the last sync request.
+    /// Sections written since the last flush. Each contributes once to the sync
+    /// count when the journal submits its writes.
     pending: BTreeSet<u64>,
 
     /// Individual data writes that a later sync must still cover.
     outstanding: Vec<SyncCompletion>,
 
-    /// The last batch covers every earlier deletion through its predecessor.
+    /// The archive keeps the latest batch even if the caller drops its handle.
     removal: Option<Removal>,
 
     /// Retired journal positions in the section containing the view's prune floor.
@@ -758,10 +768,9 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         debug!(min, "pruning archive");
         let mut removed = 0;
         if start > previous {
-            (self.oversized, self.removal) = self
-                .oversized
-                .start_prune(start, self.removal.take())
-                .await?;
+            // Storage can finish the batch inline. Report a failure before returning the archive.
+            (self.oversized, self.removal) =
+                self.oversized.start_prune(start, self.removal).await?;
             self.check_removal()?;
 
             // Keep pending writes and duplicates for the remaining sections.
@@ -935,9 +944,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
 
     /// See [crate::archive::Archive::destroy].
     async fn destroy(self) -> Result<(), Error> {
-        if let Some(removal) = self.removal {
-            removal.await.map_err(crate::journal::Error::Runtime)?;
-        }
+        // Surface any deletion failure before destroying the recovery markers.
+        finish_removals(self.removal).await?;
         Ok(self.oversized.destroy().await?)
     }
 
@@ -1030,15 +1038,13 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     /// earlier indices in the first retained section.
     pub async fn prune(mut self, min: u64) -> Result<Self, Error> {
         self.0 = self.0.prune(min).await?;
-        if let Some(removal) = self.0.removal.take() {
-            removal.await.map_err(crate::journal::Error::Runtime)?;
-        }
+        finish_removals(self.0.removal.take()).await?;
         Ok(self)
     }
 
-    /// Hide records as in [Self::prune] and return a [Removal] for all whole sections
-    /// released through this call, even when `min` does not advance. Dropping the handle
-    /// does not cancel deletion. A restart can expose sections still awaiting deletion.
+    /// Hide records as in [Self::prune]. The returned [Removal] covers this and all earlier
+    /// deletions, even when `min` does not advance. Dropping the handle does not cancel
+    /// deletion. A restart can expose sections still awaiting deletion.
     ///
     /// Writes to open sections can sync while deletion is pending. Opening a new section
     /// or reopening the archive through the same storage waits behind the batch.
@@ -1057,13 +1063,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
 
     /// Wait for all submitted deletions. A failure is fatal to the archive.
     pub async fn wait_for_removals(&self) -> Result<(), Error> {
-        if let Some(removal) = &self.0.removal {
-            removal
-                .clone()
-                .await
-                .map_err(crate::journal::Error::Runtime)?;
-        }
-        Ok(())
+        finish_removals(self.0.removal.clone()).await
     }
 
     /// Select a single flushed candidate for `key` without I/O. The read checks the full key

@@ -130,6 +130,34 @@ where
             .expect("failed to prune certified blocks");
         self
     }
+
+    /// Destroy this epoch only after all four view archives have finished pruning.
+    async fn destroy(self) {
+        let Self {
+            verified_blocks: vb,
+            notarized_blocks: nb,
+            certified_blocks: cb,
+            notarizations: nv,
+            finalizations: fv,
+        } = self;
+
+        // A failed deletion in one view archive must surface before destroying any
+        // other archive in this epoch. Height pruning already waits for deletion.
+        futures::try_join!(
+            vb.wait_for_removals(),
+            nb.wait_for_removals(),
+            nv.wait_for_removals(),
+            fv.wait_for_removals(),
+        )
+        .expect("view sections must be removed before epoch teardown");
+
+        // The manager raises the persisted floor only after all five destroys succeed.
+        vb.destroy().await.expect("failed to destroy vb");
+        nb.destroy().await.expect("failed to destroy nb");
+        cb.destroy().await.expect("failed to destroy cb");
+        nv.destroy().await.expect("failed to destroy nv");
+        fv.destroy().await.expect("failed to destroy fv");
+    }
 }
 
 /// Manages prunable caches and their metadata.
@@ -777,38 +805,12 @@ where
     /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
     /// expose a retained section's prefix or a section whose deletion was interrupted.
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
-        // Remove and close prunable archives from older epochs
+        // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
-        let old_epochs: Vec<Epoch> = self
-            .caches
-            .keys()
-            .copied()
-            .filter(|epoch| *epoch < new_floor)
-            .collect();
-        for epoch in old_epochs.iter() {
-            let Cache {
-                verified_blocks: vb,
-                notarized_blocks: nb,
-                certified_blocks: cb,
-                notarizations: nv,
-                finalizations: fv,
-            } = self.caches.remove(epoch).unwrap();
-
-            // A failed deletion in one view archive must surface before destroying any
-            // other archive in this epoch. Height pruning already waits for deletion.
-            futures::try_join!(
-                vb.wait_for_removals(),
-                nb.wait_for_removals(),
-                nv.wait_for_removals(),
-                fv.wait_for_removals(),
-            )
-            .expect("view sections must be removed before epoch teardown");
-
-            vb.destroy().await.expect("failed to destroy vb");
-            nb.destroy().await.expect("failed to destroy nb");
-            cb.destroy().await.expect("failed to destroy cb");
-            nv.destroy().await.expect("failed to destroy nv");
-            fv.destroy().await.expect("failed to destroy fv");
+        while let Some(entry) = self.caches.first_entry()
+            && *entry.key() < new_floor
+        {
+            entry.remove().destroy().await;
         }
 
         // Update metadata if necessary
