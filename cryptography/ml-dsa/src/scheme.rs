@@ -451,7 +451,7 @@ variant!(
 );
 
 // The variants on the implementation of this crate, which `native` exports.
-commonware_macros::stability_scope!(WIP {
+commonware_macros::stability_scope!(ALPHA {
     pub(crate) mod native {
         use super::*;
 
@@ -1180,7 +1180,7 @@ mod tests {
         MlDsa65RustCrypto,
         MlDsa87RustCrypto
     );
-    commonware_macros::stability_scope!(WIP {
+    commonware_macros::stability_scope!(ALPHA {
         variant_tests!(
             native,
             crate::native::MlDsa44,

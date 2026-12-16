@@ -11,12 +11,12 @@
 //!   -------------------------------------------------   -----------------   ----------------   -----------------
 //!   MlDsa44, MlDsa65, MlDsa87                           x86_64 or aarch64   aws-lc             BETA, with std
 //!   MlDsa44, MlDsa65, MlDsa87                           any other           the ml-dsa crate   BETA, with alloc
-//!   native::MlDsa44, native::MlDsa65, native::MlDsa87   any                 this crate         WIP, with alloc
+//!   native::MlDsa44, native::MlDsa65, native::MlDsa87   any                 this crate         ALPHA, with alloc
 //! ```
 //!
-//! The platform variants, [certificate] module and [impl_certificate_ml_dsa!] macro are available
-//! at `BETA`. RustCrypto supplies the `ml-dsa` backend. The separate native variants require `WIP`.
-//! Workspace builds include `WIP`, and dependents get `ALPHA` and higher levels by default.
+//! The crate root exposes the platform variants, [certificate] and [impl_certificate_ml_dsa!] at
+//! `BETA`. RustCrypto supplies the `ml-dsa` backend. Default builds also include the `ALPHA` native
+//! variants. Use `native::MlDsa65` to select the native implementation of ML-DSA-65.
 //!
 //! The native implementation uses the [CPU profiles of commonware-simd](commonware_simd). With
 //! `commonware-simd/std`, it selects a profile at runtime. Otherwise it uses the CPU features
@@ -120,7 +120,7 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-commonware_macros::stability_scope!(WIP {
+commonware_macros::stability_scope!(ALPHA {
     pub mod native;
 
     #[cfg(feature = "fuzz")]
@@ -133,10 +133,7 @@ commonware_macros::stability_scope!(WIP {
         feature = "std",
         test,
         not(any(target_arch = "x86_64", target_arch = "aarch64")),
-        all(
-            commonware_stability_WIP,
-            not(any(commonware_stability_ALPHA, commonware_stability_BETA))
-        )
+        not(commonware_stability_BETA)
     ),
     not(any(
         commonware_stability_GAMMA,
@@ -152,10 +149,7 @@ commonware_macros::stability_scope!(BETA, cfg(any(
     feature = "std",
     test,
     not(any(target_arch = "x86_64", target_arch = "aarch64")),
-    all(
-        commonware_stability_WIP,
-        not(any(commonware_stability_ALPHA, commonware_stability_BETA))
-    )
+    not(commonware_stability_BETA)
 )) {
     #[cfg(not(feature = "std"))]
     extern crate alloc;
