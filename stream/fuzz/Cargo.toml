@@ -16,11 +16,14 @@ unused_dependencies = "allow"
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-runtime.workspace = true
 commonware-stream = { workspace = true, features = ["arbitrary"] }
+commonware-stream-wots-c.workspace = true
 commonware-utils.workspace = true
 futures.workspace = true
 libfuzzer-sys.workspace = true
+rand_core.workspace = true
 
 [[bin]]
 name = "transport"
@@ -53,6 +56,13 @@ bench = false
 [[bin]]
 name = "stream_recv_frame"
 path = "fuzz_targets/stream_recv_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wots_c_stream"
+path = "fuzz_targets/wots_c_stream.rs"
 test = false
 doc = false
 bench = false

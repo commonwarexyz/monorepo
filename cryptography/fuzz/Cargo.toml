@@ -23,6 +23,8 @@ bytes.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std", "arbitrary", "fuzz"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std", "arbitrary"] }
+commonware-cryptography-slh-dsa = { workspace = true, features = ["std", "arbitrary"] }
+commonware-cryptography-wots-c = { workspace = true, features = ["std", "arbitrary"] }
 commonware-formatting = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["std", "test-utils"] }
@@ -330,6 +332,27 @@ bench = false
 [[bin]]
 name = "fn_dsa_differential"
 path = "fuzz_targets/fn_dsa_differential.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wots_c_operations"
+path = "fuzz_targets/wots_c_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "slh_dsa_operations"
+path = "fuzz_targets/slh_dsa_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wots_c_consensus"
+path = "fuzz_targets/wots_c_consensus.rs"
 test = false
 doc = false
 bench = false

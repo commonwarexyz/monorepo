@@ -2362,6 +2362,8 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-cryptography-fn-dsa",
+ "commonware-cryptography-slh-dsa",
+ "commonware-cryptography-wots-c",
  "commonware-formatting",
  "commonware-math",
  "commonware-parallel",
@@ -3039,11 +3041,14 @@ dependencies = [
  "arbitrary",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-wots-c",
  "commonware-runtime",
  "commonware-stream",
+ "commonware-stream-wots-c",
  "commonware-utils",
  "futures",
  "libfuzzer-sys",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
