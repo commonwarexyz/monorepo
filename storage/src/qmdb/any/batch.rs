@@ -777,98 +777,76 @@ impl<'a, K: Key> Shadow<'a, K> {
     }
 }
 
-/// Resolve unresolved input slots against ancestor diffs, preserving final results by original
-/// input slot. The caller keeps `pending` in input order so the database reads that follow can do
-/// the same.
+/// Return results in input order and pass only misses to the database. Each worker owns the
+/// same range of keys, results and optional staging slots. A deletion ends the search.
 ///
-/// A deletion resolves its slot to `None`. For each slot an active entry resolves, `value_at` is
-/// invoked (serially, in `pending` order) with the slot, the entry's location and its
-/// `base_old_loc`, and returns the value of the update at that location. Staged reads record the
-/// ancestor resolution in the same call.
-fn resolve_pending_from_diffs<'a, K, F: Family, V, S: Strategy>(
-    pending: &[PendingRead<'a, K>],
-    diffs: &[&'a DiffSlice<K, F>],
-    strategy: &S,
-    resolved: &mut [bool],
-    results: &mut [Option<V>],
-    mut value_at: impl FnMut(usize, Location<F>, Option<Location<F>>) -> V,
-) where
-    K: Ord + Sync,
-{
-    if pending.is_empty() || diffs.is_empty() {
-        return;
-    }
-
-    let resolve = |chunk: &[PendingRead<'a, K>]| -> Vec<(usize, &'a DiffEntry<F>)> {
-        chunk
-            .iter()
-            .filter_map(|pending| {
-                diffs
-                    .iter()
-                    .find_map(|diff| lookup_sorted(diff, pending.key))
-                    .map(|entry| (pending.slot, entry))
-            })
-            .collect()
-    };
-    let shards = strategy.run_batches(pending.len(), NonZeroUsize::MIN, 1, |batches| {
-        batches.map_collect_vec(|ranges| ranges, |range| resolve(&pending[range]))
-    });
-
-    for (slot, entry) in shards.into_iter().flatten() {
-        resolved[slot] = true;
-        results[slot] = match *entry {
-            DiffEntry::Active { loc, base_old_loc } => Some(value_at(slot, loc, base_old_loc)),
-            DiffEntry::Deleted { .. } => None,
-        };
-    }
-}
-
-/// Resolve `keys` against a local source (`local` returns `Some` when it owns the key, with the
-/// inner `Option` distinguishing a value from a delete) and then against `diffs`, returning
-/// per-slot results and the slots that still need database reads.
-///
-/// `value_at` is invoked with each slot an active diff entry resolves and returns the value of the
-/// update the entry names (see [`resolve_pending_from_diffs`]). It is not invoked for a slot that
-/// `local` resolves.
-fn resolve_reads<'a, K, F: Family, V, S: Strategy>(
-    keys: &'a [impl Borrow<K>],
-    local: impl Fn(&K) -> Option<Option<V>>,
+/// ```text
+/// slot       local mutation -> nearest diff -> database
+/// value      clone             value_at        pending
+/// deletion   None              None
+/// ```
+fn resolve_reads<'a, K, F: Family, V, R, S: Strategy>(
+    keys: &'a [impl Borrow<K> + Sync],
+    local: impl Fn(&K) -> Option<Option<V>> + Sync,
     diffs: &[&DiffSlice<K, F>],
     strategy: &S,
-    value_at: impl FnMut(usize, Location<F>, Option<Location<F>>) -> V,
+    mut staged: Option<&mut [R]>,
+    value_at: impl Fn(Location<F>, Option<Location<F>>, Option<&mut R>) -> V + Sync,
 ) -> UncommittedReadResolution<'a, K, V>
 where
     K: Ord + Sync,
-    V: Clone,
+    V: Clone + Send,
+    R: Send,
 {
-    let mut results = vec![None; keys.len()];
-    let mut pending = Vec::with_capacity(keys.len());
-
-    for (i, key) in keys.iter().enumerate() {
-        let key = key.borrow();
-        if let Some(value) = local(key) {
-            results[i] = value;
-        } else {
-            pending.push(PendingRead { slot: i, key });
+    // Binary search bounds the cost of sparse reads even when the keys arrive in order.
+    let resolve = |range: Range<usize>, values: &mut [Option<V>], mut stage: Option<&mut [R]>| {
+        let mut pending = Vec::with_capacity(range.len());
+        for (i, slot) in range.enumerate() {
+            let key = keys[slot].borrow();
+            if let Some(value) = local(key) {
+                values[i] = value;
+                continue;
+            }
+            match diffs.iter().find_map(|diff| lookup_sorted(diff, key)) {
+                Some(DiffEntry::Active { loc, base_old_loc }) => {
+                    let record = stage.as_deref_mut().map(|slots| &mut slots[i]);
+                    values[i] = Some(value_at(*loc, *base_old_loc, record));
+                }
+                Some(DiffEntry::Deleted { .. }) => {}
+                None => pending.push(PendingRead { slot, key }),
+            }
         }
-    }
+        pending
+    };
 
-    // With no pending slot or no diff to consult, the diffs resolve nothing, and every pending
-    // slot still needs a database read.
-    if pending.is_empty() || diffs.is_empty() {
-        return (results, pending);
-    }
-    let mut resolved = vec![false; keys.len()];
-    resolve_pending_from_diffs(
-        &pending,
-        diffs,
-        strategy,
-        &mut resolved,
-        &mut results,
-        value_at,
-    );
-
-    pending.retain(|pending| !resolved[pending.slot]);
+    // Only the pending reads need to be joined. Batch order preserves their input order.
+    let mut results = vec![None; keys.len()];
+    let pending = strategy.run_batches(keys.len(), NonZeroUsize::MIN, 1, |batches| {
+        let mut rest = results.as_mut_slice();
+        if batches.is_whole() {
+            return resolve(0..keys.len(), rest, staged);
+        }
+        let parts = batches.map_collect_vec(
+            |ranges| {
+                ranges.into_iter().map(move |range| {
+                    let len = range.len();
+                    let values = rest.split_off_mut(..len).expect("batch fits in results");
+                    let slots = staged.as_mut().map(|slots| {
+                        slots
+                            .split_off_mut(..len)
+                            .expect("batch fits in staged reads")
+                    });
+                    (range, values, slots)
+                })
+            },
+            |(range, values, slots)| resolve(range, values, slots),
+        );
+        let mut pending = Vec::with_capacity(parts.iter().map(Vec::len).sum());
+        for part in parts {
+            pending.extend(part);
+        }
+        pending
+    });
     (results, pending)
 }
 
@@ -2225,19 +2203,28 @@ where
         self.mutations.is_empty() && self.base.parent().is_none()
     }
 
-    /// Resolve keys against this batch's mutations and ancestor diffs, returning partial
-    /// results and the unresolved slots that still need database reads.
-    ///
-    /// `on_update` is invoked for each slot an ancestor's update resolves, with the slot, its
-    /// resolved location and the update, so staged reads can record ancestor resolutions. Slots
-    /// resolved by this batch's mutations or by an ancestor's deletion do not report.
+    /// Record the location and cached payload only for updates read from a retained diff.
     fn resolve_uncommitted_reads<'a>(
         &self,
-        keys: &'a [impl Borrow<U::Key>],
+        keys: &'a [impl Borrow<U::Key> + Sync],
         strategy: &S,
         db_size: Location<F>,
-        mut on_update: impl FnMut(usize, StagedLoc<F>, &U),
+        resolutions: Option<&mut [StagedResolution<F, U>]>,
     ) -> UncommittedReadResolution<'a, U::Key, U::Value> {
+        // A batch with no speculative writes can pass every key straight to the database.
+        if self.reads_committed_only() {
+            let pending = keys
+                .iter()
+                .enumerate()
+                .map(|(slot, key)| PendingRead {
+                    slot,
+                    key: key.borrow(),
+                })
+                .collect();
+            return (vec![None; keys.len()], pending);
+        }
+
+        // All workers must see the same boundary even if an applied ancestor is dropped.
         let parent = self.base.parent();
         let diffs: Vec<_> =
             parent.map_or_else(Vec::new, |parent| parent.read_diffs(db_size).collect());
@@ -2246,11 +2233,14 @@ where
             |key| self.mutations.get(key).cloned(),
             &diffs,
             strategy,
-            |slot, loc, base_old_loc| {
+            resolutions,
+            |loc, base_old_loc, slot| {
                 let update = parent
                     .expect("a batch that reads ancestor diffs must have a parent")
                     .update_at(loc);
-                on_update(slot, StagedLoc::Ancestor { loc, base_old_loc }, update);
+                if let Some(slot) = slot {
+                    *slot = Some((StagedLoc::Ancestor { loc, base_old_loc }, update.cached()));
+                }
                 update.value().clone()
             },
         )
@@ -2330,7 +2320,7 @@ where
         }
 
         let (mut results, unresolved) =
-            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, |_, _, _| {});
+            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, None);
         Self::fill_committed_reads(
             unresolved,
             db,
@@ -2407,12 +2397,8 @@ where
         // journal re-read, and per-key re-resolution through the ancestors, and that cost grows
         // with ancestor overlap. The cached payload comes from the resolved update (see
         // `MerkleizedBatch::update_at`).
-        let (mut results, unresolved) = self.resolve_uncommitted_reads(
-            keys,
-            db.strategy(),
-            db.bounds().end,
-            |slot, loc, update| resolutions[slot] = Some((loc, update.cached())),
-        );
+        let (mut results, unresolved) =
+            self.resolve_uncommitted_reads(keys, db.strategy(), db.bounds().end, Some(resolutions));
         Self::fill_committed_reads(
             unresolved,
             db,
@@ -3445,14 +3431,14 @@ where
             return Ok(Vec::new());
         }
 
-        let diffs: Vec<_> = self.read_diffs(db.bounds().end).skip(1).collect();
-        let value_at = |loc| self.update_at(loc).value().clone();
+        let diffs: Vec<_> = self.read_diffs(db.bounds().end).collect();
         let (mut results, unresolved) = resolve_reads(
             keys,
-            |key| lookup_sorted(self.diff.as_slice(), key).map(|entry| entry.loc().map(value_at)),
+            |_| None,
             &diffs,
             db.strategy(),
-            |_, loc, _| value_at(loc),
+            None::<&mut [()]>,
+            |loc, _, _| self.update_at(loc).value().clone(),
         );
 
         if !unresolved.is_empty() {
@@ -9143,15 +9129,9 @@ pub(crate) mod tests {
         });
     }
 
-    /// Resolves pending reads against two ancestor diffs on `strategy` and checks the results.
-    ///
-    /// The nearest diff holding a key wins, a deletion resolves its key to `None` even when an
-    /// older diff holds an update, and a key absent from both diffs stays unresolved. Slots without
-    /// a pending read stay untouched, and `value_at` sees the slots that updates resolve, each
-    /// with its entry's locations, in pending order.
+    /// Compare each output slot and the ordered database misses across batch shapes.
     fn check_pending_resolution(strategy: &Explorer) {
-        // Each update's value is its location, which is what `value_at` below returns, and its
-        // base location is one more.
+        // The nearest update wins. Deleting a key shadows all older updates.
         let active = |value: u64| DiffEntry::<mmr::Family>::Active {
             loc: Location::new(value),
             base_old_loc: Some(Location::new(value + 1)),
@@ -9172,57 +9152,49 @@ pub(crate) mod tests {
             _ => None,
         };
 
-        // Pending reads occupy the odd slots, so the even ones must come back untouched.
-        let keys = [9u64, 1, 2, 1, 4, 0, 8, 3, 9, 5, 6];
-        for len in [0, 1, 2, 3, 7, 11] {
-            let pending: Vec<PendingRead<'_, u64>> = keys[..len]
-                .iter()
-                .enumerate()
-                .map(|(i, key)| PendingRead {
-                    slot: 2 * i + 1,
-                    key,
-                })
-                .collect();
-            let mut resolved = vec![false; 2 * len + 1];
-            let mut results = vec![Some(u64::MAX); 2 * len + 1];
-            let mut hits = Vec::new();
-            resolve_pending_from_diffs(
-                &pending,
+        // Interleave local hits with repeated ancestor reads, deletions and misses.
+        let keys = [9u64, 1, 2, 1, 4, 0, 8, 3, 9, 5, 6, 2, 3];
+        let local = |key: &u64| match key {
+            0 => Some(Some(100)),
+            5 => Some(None),
+            _ => None,
+        };
+        for len in [0, 1, 2, 3, 7, keys.len()] {
+            let keys = &keys[..len];
+            let mut staged = vec![None; len];
+            let (values, pending) = resolve_reads(
+                keys,
+                local,
                 &[&near, &far],
                 strategy,
-                &mut resolved,
-                &mut results,
-                |slot, loc, base_old_loc| {
-                    hits.push((slot, *loc, base_old_loc.map(|loc| *loc)));
+                Some(&mut staged),
+                |loc, base_old_loc, slot| {
+                    *slot.unwrap() = Some((*loc, base_old_loc.map(|loc| *loc)));
                     *loc
                 },
             );
 
-            let mut expected_hits = Vec::new();
-            for pending in &pending {
-                let slot = pending.slot;
-                let value = expected(*pending.key);
-                assert_eq!(
-                    resolved[slot],
-                    value.is_some(),
-                    "slot {slot} of {len} reads must resolve exactly when a diff holds its key"
-                );
-                assert_eq!(
-                    results[slot],
-                    value.unwrap_or(Some(u64::MAX)),
-                    "slot {slot} of {len} reads must hold the nearest update's value or be untouched"
-                );
-                if let Some(Some(value)) = value {
-                    expected_hits.push((slot, value, Some(value + 1)));
+            // Only ancestor updates record a location. Local hits and deletions skip the DB.
+            let mut misses = Vec::new();
+            for (slot, key) in keys.iter().enumerate() {
+                let from_diff = if local(key).is_none() {
+                    expected(*key)
+                } else {
+                    None
+                };
+                let resolved = local(key).or(from_diff);
+                if resolved.is_none() {
+                    misses.push((slot, *key));
                 }
-            }
-            for slot in (0..=2 * len).step_by(2) {
-                assert!(!resolved[slot]);
-                assert_eq!(results[slot], Some(u64::MAX));
+                assert_eq!(values[slot], resolved.flatten());
+                assert_eq!(
+                    staged[slot],
+                    from_diff.flatten().map(|loc| (loc, Some(loc + 1)))
+                );
             }
             assert_eq!(
-                hits, expected_hits,
-                "value_at must see every update resolving one of {len} reads, in pending order"
+                pending.iter().map(|p| (p.slot, *p.key)).collect::<Vec<_>>(),
+                misses
             );
         }
     }
