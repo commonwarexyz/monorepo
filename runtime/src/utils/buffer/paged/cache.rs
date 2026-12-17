@@ -8,8 +8,8 @@
 //!
 //! A contiguous read copies the cached prefix first. If the rest fits on one page, it joins
 //! an in-flight read or fetches that page alone. For a longer suffix, consecutive missing pages
-//! share one [Blob::read_at]. Gaps and multi-range reads use [Blob::read_many] to fetch only
-//! the pages no reader has claimed.
+//! share one [Blob::read_at]. Gaps and explicit batches use [Blob::read_many] to fetch only
+//! the pages no reader has claimed, even when a batch contains just one range.
 //!
 //! The batch validates and caches each page as it arrives and delivers it to waiting readers.
 //! The read that started the batch receives every page and waits for the batch to end, so a
@@ -1055,12 +1055,11 @@ impl CacheRef {
         &self,
         blob: &Arc<B>,
         blob_id: u64,
-        ranges: impl IntoIterator<Item = (T, u64), IntoIter: ExactSizeIterator>,
+        ranges: impl IntoIterator<Item = (T, u64)>,
+        coalesce: bool,
     ) -> Result<(), Error> {
         // Split every range at page boundaries. Copy resident pieces now, before this call's own
         // insertions can evict their pages.
-        let ranges = ranges.into_iter();
-        let single = ranges.len() == 1;
         let mut waiting = Vec::new();
         {
             let cache = self.cache.read();
@@ -1128,10 +1127,10 @@ impl CacheRef {
                 let (physical, pieces): (Vec<_>, Vec<_>) = unread.into_iter().unzip();
                 let pages: Vec<_> = pieces.iter().map(|pieces| pieces[0].0).collect();
 
-                // A cached or in-flight page can leave a gap in a contiguous read.
-                // Only combine the remaining pages when they still form one run.
+                // One range can hold several adjacent journal records. Keep a batch's
+                // page requests separate so storage can fetch them in parallel.
                 let last = pages.len() - 1;
-                let request = if single && pages[last] - pages[0] == Widen::widen(last) {
+                let request = if coalesce && pages[last] - pages[0] == Widen::widen(last) {
                     let (offset, page_len) = physical[0];
                     BatchRequest::Contiguous { offset, page_len }
                 } else {
@@ -1400,7 +1399,9 @@ impl CacheRef {
     ) -> Result<(), Error> {
         let (page_num, offset_in_page, remaining) = Cache::locate(self.page_size, offset);
         if buf.len() > remaining {
-            return self.read_after_misses(blob, blob_id, [(buf, offset)]).await;
+            return self
+                .read_after_misses(blob, blob_id, [(buf, offset)], true)
+                .await;
         }
         trace!(page_num, blob_id, "page fault");
 
@@ -2014,7 +2015,7 @@ impl PageLease {
         if pruned.is_empty() {
             return self
                 .cache_ref
-                .read_after_misses(blob, self.id, ranges)
+                .read_after_misses(blob, self.id, ranges, false)
                 .await;
         }
         ranges.retain(|(buf, _)| !buf.is_empty());
@@ -2029,7 +2030,8 @@ impl PageLease {
         }
         futures::try_join!(
             uncached,
-            self.cache_ref.read_after_misses(blob, self.id, ranges),
+            self.cache_ref
+                .read_after_misses(blob, self.id, ranges, false),
         )?;
         Ok(())
     }
@@ -2714,7 +2716,7 @@ mod tests {
                 .map(|(buf, (offset, _))| (buf.as_mut_slice(), offset))
                 .collect();
             cache_ref
-                .read_after_misses(&blob, 0, pending)
+                .read_after_misses(&blob, 0, pending, false)
                 .await
                 .unwrap();
             assert_eq!(recordings.snapshot().reads.len(), 5);
@@ -2750,6 +2752,7 @@ mod tests {
                             3 * PAGE_SIZE_U64 + page as u64 - 1,
                         ),
                     ],
+                    false,
                 )
                 .await
                 .unwrap();
@@ -2778,7 +2781,7 @@ mod tests {
                 .map(|(buf, offset)| (buf.as_mut_slice(), offset))
                 .collect();
             assert!(matches!(
-                cache_ref.read_after_misses(&blob, 0, pending).await,
+                cache_ref.read_after_misses(&blob, 0, pending, false).await,
                 Err(Error::InvalidChecksum)
             ));
             let mut buf = [0u8; 1];
@@ -2795,7 +2798,7 @@ mod tests {
                 .map(|(buf, offset)| (buf.as_mut_slice(), offset))
                 .collect();
             cache_ref
-                .read_after_misses(&blob, 0, pending)
+                .read_after_misses(&blob, 0, pending, false)
                 .await
                 .unwrap();
             assert_eq!(bufs, [[0], [2]]);
@@ -3142,7 +3145,7 @@ mod tests {
             .collect();
         cache_ref.read_cached_many(0, &mut ranges);
         if !ranges.is_empty() {
-            cache_ref.read_after_misses(blob, 0, ranges).await?;
+            cache_ref.read_after_misses(blob, 0, ranges, false).await?;
         }
         Ok(buf)
     }
@@ -4127,7 +4130,7 @@ mod tests {
             for (id, page) in started {
                 let mut buf = [0u8; 1];
                 let ranges = vec![(buf.as_mut_slice(), page * PAGE_SIZE_U64)];
-                let mut read = pin!(cache_ref.read_after_misses(&blob, id, ranges));
+                let mut read = pin!(cache_ref.read_after_misses(&blob, id, ranges, false));
                 assert!(poll!(read.as_mut()).is_pending());
             }
             assert_idle(&cache_ref);
@@ -6634,6 +6637,17 @@ mod tests {
             let snapshot = recordings.snapshot();
             assert_eq!(snapshot.reads, [ReadOptions::DONT_CACHE]);
             assert!(snapshot.batches.is_empty());
+
+            // A journal can merge adjacent records into one range. Its batch still
+            // submits the four pages together so they can complete independently.
+            lease.cache_ref().clear();
+            recordings.clear();
+            let len = view.size as usize - 7;
+            let mut buf = vec![0; len];
+            let hits = view.read_ranges_into(&mut buf, &[(7, len)]).await.unwrap();
+            assert_eq!(hits, 0);
+            assert_eq!(buf, filled_bytes(&tail, 7, len));
+            assert_eq!(recordings.snapshot().batches, [4]);
         });
     }
 
