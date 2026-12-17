@@ -396,7 +396,6 @@ where
     where
         C::Item: 'static,
     {
-        let ancestors = batch.inner.retain_ancestors();
         let mem = self.merkle.view();
         let hasher = self.hasher.clone();
         let strategy = self.strategy().clone();
@@ -404,7 +403,6 @@ where
             .spawn(items.len(), move |_| {
                 let merkleized = batch.add_many(items).merkleize(&mem);
                 let root = merkleized.root(&hasher, inactive_peaks)?;
-                drop(ancestors);
                 Ok((merkleized, root))
             })
             .await
@@ -727,12 +725,16 @@ where
         Ok((self, Location::new(loc)))
     }
 
-    /// Apply a batch to the journal.
+    /// Apply `batch` and any of its unapplied ancestors to the journal.
     ///
-    /// A batch is valid if the journal has not been modified since the batch
-    /// chain was created, or if only ancestors of this batch have been applied.
-    /// Already-committed ancestors are skipped automatically.
-    /// Applying a batch from a different fork returns an error.
+    /// # Errors
+    ///
+    /// - Returns [`Error::Merkle`] with [`merkle::Error::StaleBatch`] if the journal is not at
+    ///   the chain's base or an ancestor's tip (for example, after a different fork or `batch`
+    ///   itself was applied).
+    /// - Returns [`Error::Merkle`] with [`merkle::Error::AncestorDropped`] if an unapplied
+    ///   ancestor's items or Merkle record are missing from `batch`.
+    /// - Returns [`Error::Journal`] if appending the items fails.
     pub async fn apply_batch(
         mut self,
         batch: &MerkleizedBatch<F, H, C::Item, S>,
@@ -740,11 +742,11 @@ where
         // Validate before appending any item, so a rejected batch writes nothing.
         let start = self.merkle.mem().validate_batch(&batch.inner)?;
 
-        // Items are collected from the ancestors still reachable through the journal batch
-        // chain, while the inner batch retains the record of every ancestor that was unapplied
-        // when it was merkleized. The item list can therefore be shorter, but both lists end at
-        // this batch's parent, so the ancestors still to replay are the newest `remaining`
-        // entries of each. Reject the batch before appending anything if their items are gone.
+        // `batch.ancestor_items` holds still-alive ancestors (walked via weak parent links), while
+        // `batch.inner` holds ancestors that were unapplied at merkleize time. Because the two
+        // lists can differ in length, index `ancestor_items` from the back: when `remaining > 0`,
+        // both lists end at the same newest ancestor, so we need the last `remaining` entries of
+        // `ancestor_items`. Reject before appending if any of them were dropped.
         let remaining = batch.inner.ancestor_count() - start;
         let first = batch.ancestor_items.len().checked_sub(remaining).ok_or(
             merkle::Error::AncestorDropped {
@@ -4963,8 +4965,9 @@ mod tests {
         executor.start(test_apply_batch_empty_child_after_parent_inner::<mmb::Family>);
     }
 
-    /// A descendant must be rejected with `AncestorDropped` when an ancestor's journal batch was
-    /// dropped before the descendant was merkleized, even though its Merkle batch was retained.
+    /// A descendant must be rejected with `AncestorDropped` when an unapplied ancestor's journal
+    /// batch was dropped before the descendant was merkleized, even though its Merkle record was
+    /// retained.
     async fn test_apply_batch_rejects_dropped_journal_ancestor_inner<F: Family + PartialEq>(
         context: Context,
     ) {
@@ -4981,8 +4984,8 @@ mod tests {
         let root = journal_root(&journal);
         let size = journal.size();
 
-        // In the chain A -> B -> C, A's Merkle batch outlives its journal batch, so C retains
-        // A's Merkle data but not A's items.
+        // In the chain A -> B -> C, A is dropped while unapplied, so C still inherits A's Merkle
+        // record from B but lacks A's journal items.
         let a = journal
             .new_batch()
             .add(create_operation::<F>(10))
@@ -4991,7 +4994,6 @@ mod tests {
             .new_batch()
             .add(create_operation::<F>(20))
             .merkleize(journal.merkle.mem());
-        let a_merkle = Arc::clone(&a.inner);
         drop(a);
         let c = b
             .new_batch()
@@ -5009,7 +5011,6 @@ mod tests {
             ),
             "applying C must fail with AncestorDropped, got {result:?}"
         );
-        drop(a_merkle);
 
         // Reopening recovers the state from before the rejected batch.
         let journal = create_empty_journal::<F>(context.child("reopen"), "dropped-items").await;
@@ -5848,9 +5849,9 @@ mod tests {
         executor.start(test_merkleize_after_committed_prefix_dropped_inner::<mmb::Family>);
     }
 
-    /// A detached merkleization job owns the full ancestor chain after its waiter is dropped.
+    /// A detached merkleization job completes after its waiter and an ancestor are dropped.
     #[test_traced("INFO")]
-    fn test_merkleize_retains_ancestors_after_cancellation() {
+    fn test_merkleize_completes_after_cancellation() {
         deterministic::Runner::default().start(|context| async move {
             let pool = Rayon::new(ThreadPoolBuilder::new(NZUsize!(2))).unwrap();
             let strategy = Explorer::parallel(&pool);
@@ -5886,7 +5887,6 @@ mod tests {
             let b_batch = a.new_batch().add_many(b_items);
             let b = b_batch.merkleize(journal.merkle.mem());
 
-            let ancestor = Arc::downgrade(&a.inner);
             let c_batch = b.new_batch();
             drop(b);
 
@@ -5897,7 +5897,6 @@ mod tests {
             drop(merkleize);
             drop(a);
 
-            assert!(ancestor.upgrade().is_some());
             drop(release);
             assert!(
                 clean_drop
@@ -5905,7 +5904,6 @@ mod tests {
                     .expect("detached merkleization did not finish"),
                 "detached merkleization panicked"
             );
-            assert!(ancestor.upgrade().is_none());
         });
     }
 
