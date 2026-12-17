@@ -87,11 +87,11 @@ arbitrary = [
 	"dep:arbitrary",
 	"dep:commonware-conformance",
 ]
-# Exports bcmalloc's statistics as runtime metrics when commonware-allocator's
-# bcmalloc is the global allocator. This turns on the allocator's per-heap
+# Exports mailloc's statistics as runtime metrics when commonware-allocator's
+# mailloc is the global allocator. This turns on the allocator's per-heap
 # counters for the whole binary.
-bcmalloc = [
-	"commonware-allocator/bcmalloc-metrics",
+mailloc = [
+	"commonware-allocator/mailloc-metrics",
 	"dep:commonware-allocator",
 ]
 external = [ "pin-project" ]

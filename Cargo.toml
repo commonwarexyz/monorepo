@@ -2,10 +2,10 @@
 members = [
     "actor",
     "allocator",
-    "allocator/bcmalloc/bench",
-    "allocator/bcmalloc/bench-apps",
-    "allocator/bcmalloc/bench-data",
-    "allocator/bcmalloc/cabi",
+    "allocator/mailloc/bench",
+    "allocator/mailloc/bench-apps",
+    "allocator/mailloc/bench-data",
+    "allocator/mailloc/cabi",
     "bench",
     "broadcast",
     "clearing",
@@ -144,7 +144,7 @@ clap = "4.6.1"
 colored = "3.1.1"
 commonware-actor = { version = "2026.11.0", path = "actor" }
 commonware-allocator = { version = "2026.11.0", path = "allocator", default-features = false }
-commonware-allocator-bcmalloc-bench-data = { version = "2026.11.0", path = "allocator/bcmalloc/bench-data" }
+commonware-allocator-mailloc-bench-data = { version = "2026.11.0", path = "allocator/mailloc/bench-data" }
 commonware-bench = { version = "2026.11.0", path = "bench" }
 commonware-broadcast = { version = "2026.11.0", path = "broadcast" }
 commonware-clearing = { version = "2026.11.0", path = "clearing" }
@@ -290,10 +290,10 @@ debug = "line-tables-only"
 # "release" although they incur some performance penalty.
 overflow-checks = true
 
-# The build behind bcmalloc's benchmarks.json, which its benchmark recipes and C
+# The build behind mailloc's benchmarks.json, which its benchmark recipes and C
 # library use: one codegen unit, fat LTO and no overflow checks, as the
 # allocators it is compared with are built.
-[profile.bcmalloc]
+[profile.mailloc]
 inherits = "release"
 codegen-units = 1
 lto = "fat"
@@ -302,7 +302,7 @@ overflow-checks = false
 
 # snmalloc-sys 0.7 builds snmalloc as a CMake Debug build at -O0 whenever its
 # build script sees debug info enabled.
-[profile.bcmalloc.package.snmalloc-sys]
+[profile.mailloc.package.snmalloc-sys]
 debug = false
 
 [profile.release-with-debug]
