@@ -1,9 +1,11 @@
 # Unified three-phase GST and network-fault model
 
 This spec covers `consensus/fuzz/experimental/core` and
-`consensus/fuzz/experimental/simplex`. The first part states the model. The
-second part says how the harness implements it and where the implementation
-differs from the model, with the reason for each difference.
+`consensus/fuzz/experimental/simplex`. Its Marshal section also covers the
+single-epoch headroom contract in `consensus/fuzz/experimental/marshal`. The
+first part states the model. The second part says how the harness implements it
+and where the implementation differs from the model, with the reason for each
+difference.
 
 ## The idea
 
@@ -175,7 +177,45 @@ finishes before `GST`, the run does one of two things:
   global maximum within the post-GST recovery window. Where the run has a
   minimum target, the view must also reach it.
 
-### 6. Properties and verification
+### 6. Marshal single-epoch headroom
+
+This contract applies to the shared Standard and Coding disrupter runner. It
+keeps the epoch length, the maximum required height of 19, the input format and
+the configurations that permit a liveness check unchanged. Multi-epoch progress
+is outside this contract.
+
+**Phase 1 and headroom:**
+
+- A run with checked liveness, slow links and no crash ends its fault phase at
+  the fixed GST or when the highest honest delivered height reaches 17,
+  whichever comes first; GST wins a tie. The trigger leaves heights 18 and 19
+  for fresh post-GST progress.
+- A safety-only slow run keeps its fixed GST. It has no liveness measurement
+  that needs headroom, and its complete slow-fault schedule remains safety
+  coverage.
+- Every crash run keeps its fixed GST, including a compound run with both slow
+  links and a crash. This preserves the planned post-restart cut hold.
+- A run without a fixed GST keeps its early completion when every honest node
+  reaches its required height. That early completion has no post-GST verdict.
+  If the run reaches `FAULT_PHASE` first, it heals and enters phase 2 below.
+
+**Phase 2 and measurement:**
+
+- The run heals first, including the fault-budget barrier, and then reads each
+  honest node's delivery baseline.
+- Decoded inputs have `required <= 19`. Directed controls with a larger
+  `required` keep the existing impossible-target behavior and stay outside the
+  measured and unmeasured outcome counts.
+- A checked run excludes a node whose baseline is at least 19. Every remaining
+  node must reach a target strictly above its baseline, without exceeding 19.
+- A non-empty watch set is a measured outcome, whether its bounded wait passes
+  or fails. A post-GST stall remains a failure.
+- An empty watch set is an unmeasured outcome with reason `saturated`. Count it
+  and report it with the excluded heights. It is not a successful liveness
+  measurement. Continue with the safety checks.
+- A safety-only run does not enter the measured or unmeasured liveness counts.
+
+### 7. Properties and verification
 
 The model removes these defects:
 
@@ -186,7 +226,8 @@ The model removes these defects:
   quorum met a one-second GST;
 - slow-link spells that conflicted with adaptive partitions or crashes;
 - link degradation tied to one committee shape, and heals that assumed a full
-  mesh.
+  mesh;
+- Marshal post-GST targets already met at the single-epoch ceiling.
 
 The verification suite:
 
@@ -200,6 +241,10 @@ The verification suite:
    They also check that faults really execute in Phase 1.
 4. Determinism checks (`run(x) == run(x)`) and empty-input equivalence
    (`wrapped(empty) == unwrapped(empty)`).
+5. Marshal pure tests cover the phase-1 policy, the height-17 wait, watch-set
+   filtering and the counted unmeasured outcome. Existing planted controls
+   cover a checked post-GST stall and an unhealed compound fault. Live fuzz
+   runs and repeatability checks cover the changed runner paths.
 
 ## Implementation
 
@@ -217,6 +262,7 @@ The verification suite:
 | Post-GST liveness | `simplex/src/lib.rs`: `end_fault_phase` (target), `join_finalizers`, `post_gst_window` |
 | Shared runners | `simplex/src/lib.rs`: `standard_faults`, used by `run_standard_once_with` and `run_audited_standard_once_with` |
 | Compound | `simplex/src/compound.rs`: `prepare` (one barrier at the run's GST; clogs fitted to it) |
+| Marshal single-epoch headroom | `marshal/src/marshal/end_to_end/runner.rs`: phase-1 policy, height-17 wait, post-heal watch set, measured/unmeasured counters and saturated report |
 
 The timing of a Standard run with a network fault:
 
@@ -259,13 +305,16 @@ The timing of a Standard run with a network fault:
    - Those that build their network with `setup_network` or
      `setup_network_with_keys` share the degradation predicate.
    - Ghost keeps `gst_of` and `reach_gst`, which heal over a full mesh.
-   - Marshal and Glue keep their own GST.
+   - Glue keeps its own GST. Marshal keeps its own fixed GST except for the
+     checked slow-no-crash headroom trigger in section 6.
    - The Marshal compound runner keeps the gated clog onset (`clog::gated`,
-     `ONSET_FALLBACK`, `FaultEnvelope::run_gated`).
+     `ONSET_FALLBACK`, `FaultEnvelope::run_gated`). A compound run with a crash
+     keeps its fixed GST; one with slow links and no crash can use the headroom
+     trigger.
    - Legacy `slow::gst` keeps the underlying links for the callers that still
      use it (Marshal and Ghost).
-   - Marshal and Glue can adopt the primitives above in their own changes. The
-     single-epoch headroom rule of section 4 applies when they do.
+   - Glue can adopt the primitives above in its own change. Marshal's partial
+     adoption uses the single-epoch contract in section 6.
 4. **A trusted continuation has no fault schedule.** It applies its base's
    faults at its release and checks only safety, so it has no lead-in, no fault
    phase and no heal.

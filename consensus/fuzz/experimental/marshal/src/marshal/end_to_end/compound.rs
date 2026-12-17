@@ -8,8 +8,9 @@
 //! `_crash` target runs it: a cut from the end of the lead-in, an honest node
 //! on a side without a quorum crashed and restarted on its own storage before
 //! GST, its votes and finalizations judged at the crash and at the restart
-//! (the durability bracket). A run with a crash or slow links lasts until GST,
-//! [`FAULT_PHASE`] after setup; every clog ends by then.
+//! (the durability bracket). A run with a crash or safety-only slow links lasts
+//! until GST, [`FAULT_PHASE`] after setup; a checked slow run without a crash
+//! can heal at the epoch-headroom trigger. Every clog ends by the fixed GST.
 //!
 //! Before the run `prepare` builds the run's [`FaultBudget`] of four
 //! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
