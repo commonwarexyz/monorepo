@@ -136,15 +136,11 @@ where
 
     /// Quota for handshake attempts originating from a single IP address.
     ///
-    /// A source can start each attempt with a full IP quota by using a fresh IPv6 address.
-    /// Addresses in the same subnet share [Config::allowed_handshake_rate_per_subnet].
-    ///
-    /// To cap the number of handshakes concurrently attempted for a single IP, set this to
-    /// [Config::handshake_timeout].
+    /// To cap the number of handshakes concurrently attempted for a single
+    /// IP, set this to [Config::handshake_timeout].
     pub allowed_handshake_rate_per_ip: Quota,
 
-    /// Quota for handshake attempts originating from a single IP subnet (/24 for IPv4, /48 for
-    /// IPv6). An IPv4-mapped IPv6 address uses its IPv4 /24.
+    /// Quota for handshake attempts originating from a single IP subnet.
     ///
     /// Only attempts within [Config::allowed_handshake_rate_per_ip] count against this quota.
     pub allowed_handshake_rate_per_subnet: Quota,

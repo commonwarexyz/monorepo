@@ -462,7 +462,6 @@
 //! - `max_concurrent_handshakes`: The maximum number of concurrent handshake attempts allowed.
 //! - `allowed_handshake_rate_per_ip`: The rate limit for handshake attempts originating from a single IP address.
 //! - `allowed_handshake_rate_per_subnet`: The rate limit for handshake attempts originating from a single IP subnet.
-//!   Only attempts within `allowed_handshake_rate_per_ip` count against it.
 //! - `peer_connection_cooldown`: The per-peer rate limit for inbound and outbound connection reservations, expressed as a minimum cooldown between attempts.
 //! - `rate` (per channel): The same quota is enforced independently for inbound traffic on each
 //!   connection and outbound traffic to each recipient. A peer has one connection, and two while

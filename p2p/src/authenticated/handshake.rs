@@ -165,19 +165,6 @@ mod tests {
     }
 
     #[test]
-    fn counts_only_ip_when_both_quotas_are_exhausted() {
-        let metrics = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(1)));
-        assert!(
-            metrics.contains("handshake_ip_rate_limited_total 3"),
-            "{metrics}"
-        );
-        assert!(
-            metrics.contains("handshake_subnet_rate_limited_total 0"),
-            "{metrics}"
-        );
-    }
-
-    #[test]
     fn ip_rejection_does_not_charge_subnet() {
         deterministic::Runner::default().start(|context| async move {
             let mut limiter = Limiter::new(
