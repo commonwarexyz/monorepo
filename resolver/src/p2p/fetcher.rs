@@ -393,10 +393,10 @@ where
     /// quota keeps its place.
     ///
     /// If no submission succeeds for its selected peer, the fetcher wakes at the earliest future
-    /// key deadline, quota refill or retry deadline. After a local failure, the next pass is due
-    /// after the longer of `retry_delay` and 1 ms. The fetcher waits for an external change if it
-    /// has no deadline or if the pass starts at the clock limit and the next deadline is also at the
-    /// limit.
+    /// key deadline, quota refill or retry deadline. A local failure sets a retry deadline for the
+    /// pass after the longer of `retry_delay` and 1 ms. The fetcher waits for an external change if
+    /// it has no deadline or if the pass starts at the clock limit and the next deadline is also at
+    /// the limit.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -510,9 +510,7 @@ where
         }
 
         // Move the first key with a failed submission behind the other due keys, so the next pass
-        // tries them first. Its retry count does not change. Only the first key moves: if a later
-        // failed key moved too, the two would keep their order and could fail the same way in
-        // every pass.
+        // tries them first. Its retry count does not change.
         if let Some(key) = &first_failed
             && sent.as_ref().is_none_or(|(sent, ..)| sent != key)
         {
