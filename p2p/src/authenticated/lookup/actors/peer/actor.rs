@@ -654,11 +654,11 @@ mod tests {
     }
 
     /// Checks that the receiver admits two pings without a wait and holds a third, with the data
-    /// behind it, until the next cell. The quota allows a burst of two and refills one cell every
-    /// 15 seconds.
+    /// behind it, until the next cell, and that it admits a later pair after both cells refill.
+    /// The quota allows a burst of two and refills one cell every 15 seconds.
     #[test]
     fn test_ping_quota_admits_a_burst_of_two() {
-        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
             let peer = PrivateKey::from_seed(1).public_key();
             let cfg = default_peer_config(context.child("config"));
             let (peer_actor, _mailbox, _relay) =
@@ -701,6 +701,15 @@ mod tests {
             AppReceiver::recv(&mut app_rx).await.unwrap();
             assert!(context.current() >= start + Duration::from_secs(15));
             assert!(context.current() < start + Duration::from_secs(16));
+
+            // Both cells refill, so a later pair does not wait either.
+            context.sleep(Duration::from_secs(31)).await;
+            let start = context.current();
+            ping();
+            ping();
+            data();
+            AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert!(context.current() < start + Duration::from_secs(1));
         });
     }
 

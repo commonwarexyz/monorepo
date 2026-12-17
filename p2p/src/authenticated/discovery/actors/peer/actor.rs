@@ -1794,8 +1794,9 @@ mod tests {
         });
     }
 
-    /// Checks that a throttled `NamedPeers` message is counted as rate limited under its own
-    /// label rather than under the label of `Peers`.
+    /// Checks that `Peers` and `NamedPeers` share one quota and that a throttled `NamedPeers`
+    /// message is counted as rate limited under its own label rather than under the label of
+    /// `Peers`.
     #[test]
     fn test_named_peers_rate_limited_under_own_label() {
         deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -1825,18 +1826,19 @@ mod tests {
             send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
             assert_keyed(&keyed(&mut tracker).await, &greeting);
 
-            // The first two messages take both cells of the burst, so the third waits for the
-            // limiter.
-            for _ in 0..3 {
-                send(
-                    &mut remote,
-                    types::Payload::NamedPeers(types::NamedPeers {
-                        index: 0,
-                        named: Vec::new(),
-                    }),
-                )
-                .await;
+            // Two `Peers` messages take both cells of the shared burst, so the `NamedPeers`
+            // message waits for the limiter.
+            for _ in 0..2 {
+                send(&mut remote, types::Payload::Peers(Vec::new())).await;
             }
+            send(
+                &mut remote,
+                types::Payload::NamedPeers(types::NamedPeers {
+                    index: 0,
+                    named: Vec::new(),
+                }),
+            )
+            .await;
             context.sleep(Duration::from_secs(1)).await;
 
             let named_peers = metrics::Message::new_named_peers(&remote_pk);
