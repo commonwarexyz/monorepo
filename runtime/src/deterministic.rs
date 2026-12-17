@@ -2652,6 +2652,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn detached_sync_failure_notifies_controller_at_settlement() {
+        Runner::seeded(2).orchestrate(|world| async move {
+            let host = world.host(Ipv4Addr::LOCALHOST.into());
+            let ctx = host.context();
+            let oracle = ctx.storage();
+            let (blob, _) = ctx.open("p", b"key").await.unwrap();
+            let mut failed = oracle.park_on_sync_failure();
+            oracle.set_sync_rate(Some(probability!(1.0)));
+            // The accepted write outlives the caller and keeps its sync policy.
+            assert!(
+                blob.write_at(0, b"a", WriteOptions::SYNC)
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(failed.try_recv().is_err());
+            oracle.set_config(FaultConfig::in_call_order());
+            let data = blob.read_at(0, 1, ReadOptions::default()).await.unwrap();
+            assert_eq!(data.coalesce(), b"a"[..]);
+            assert_eq!(failed.try_recv(), Ok(()));
+            host.crash();
+        });
+    }
+
     #[rstest::rstest]
     #[case::sync("sync")]
     #[case::start_sync("start_sync")]

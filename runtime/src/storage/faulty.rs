@@ -127,8 +127,9 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 /// Configuration for deterministic storage fault injection and for the order in which storage
 /// mutations take effect.
 ///
-/// Injected failures return [Error::Io] for every operation, including `sync`, `start_sync`, and
-/// `resize`. [Config::default] injects no faults, reorders pending mutations, and makes a dropped
+/// Injected failures return [Error::Io] unless a deterministic controller has armed
+/// `park_on_sync_failure` to park the affected operations instead of returning a sync error.
+/// [Config::default] injects no faults, reorders pending mutations, and makes a dropped
 /// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
 /// clear faults keeps them.
@@ -149,7 +150,7 @@ pub struct Config {
     /// Failure and byte-retention configuration for `write_at` operations.
     pub write_rate: Option<WriteConfig>,
 
-    /// Failure rate for `sync` and `start_sync` operations. Injected failures return [Error::Io].
+    /// Failure rate for `sync`, `start_sync` and the sync phase of a durable write.
     pub sync_rate: Option<Probability>,
 
     /// Failure and partial-failure configuration for `resize` operations. Injected failures return
@@ -167,7 +168,8 @@ pub struct Config {
     ///
     /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
     /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
-    /// reads, syncs, opens, removes, and scans never pend. A deferred mutation is accepted on its
+    /// the reordering policy never defers reads, syncs, opens, removes, or scans.
+    /// A deferred mutation is accepted on its
     /// first poll with the fault policy active at that call and takes effect at a later point
     /// chosen from the shared RNG: a poll of its own future, or a later storage call that drives
     /// pending mutations. Concurrent pending mutations therefore take effect in any order, and
@@ -333,17 +335,20 @@ impl SyncGate {
         rx
     }
 
+    fn parks(&self, result: &Result<(), Error>) -> bool {
+        self.0.get().is_some()
+            && matches!(result, Err(Error::Io(error)) if error.get_ref().is_some_and(|cause| cause.is::<SyncFailure>()))
+    }
+
+    fn take(&self) -> Option<oneshot::Sender<()>> {
+        self.0.get()?.lock().take()
+    }
+
     // Notify only after releasing the mutation queue and the gate. A controller
     // can synchronously reenter storage when its waker runs.
     async fn observe(&self, result: Result<(), Error>) -> Result<(), Error> {
-        if let Err(Error::Io(error)) = &result
-            && error
-                .get_ref()
-                .is_some_and(|cause| cause.is::<SyncFailure>())
-            && let Some(gate) = self.0.get()
-        {
-            let sender = gate.lock().take();
-            if let Some(sender) = sender {
+        if self.parks(&result) {
+            if let Some(sender) = self.take() {
                 let _ = sender.send(());
             }
             return std::future::pending().await;
@@ -475,6 +480,17 @@ struct Accepted {
     result: Arc<OnceLock<Result<(), Error>>>,
     /// Keep retired byte owners until the driver releases its storage locks.
     retired: Vec<IoBufs>,
+    /// A later storage call can settle a write whose issuer has gone away.
+    failure: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        // Completed work is retired outside the mutation and namespace locks.
+        if let Some(sender) = self.failure.take() {
+            let _ = sender.send(());
+        }
+    }
 }
 
 /// One queue serializes fault selection and application for a host's memory blobs.
@@ -525,6 +541,9 @@ fn settle(
         {
             Poll::Ready((result, retired)) => {
                 mutation.retired.extend(retired);
+                if ctx.gate.parks(&result) {
+                    mutation.failure = ctx.gate.take();
+                }
                 mutation
                     .result
                     .set(result)
@@ -1093,6 +1112,7 @@ impl<B: crate::Blob> Blob<B> {
             work: mutation,
             result: result.clone(),
             retired,
+            failure: None,
         });
         poll_fn(|cx| {
             // A crash must see the operation either before selection or after

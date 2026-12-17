@@ -88,8 +88,10 @@ fn invalid_state_ends_run() {
 A failed run returns no checkpoint. To keep peers running through a simulated
 failure, use `Runner::orchestrate` and call `Host::crash` from outside the target
 host. Use `Host::restart` to create a fresh incarnation with its durable state.
-For example, the controller can await `ctx.storage().park_on_sync_failure()` after
-arming it and starting the workload on that host.
+To simulate an injected sync failure, call
+`let failed = ctx.storage().park_on_sync_failure();` once before starting the
+workload on that host. In the controller, await `failed` and crash the host when
+the notification arrives. Arm a fresh receiver after each restart.
 
 Tokio and io_uring abort the process on an escaping task panic. Test these
 failures in a subprocess. See `src/utils/guard/tests.rs` for the shared cases.

@@ -53,9 +53,12 @@ impl Oracle {
     /// controller on the first one. This covers `sync`, `start_sync` and the
     /// sync phase of a durable write. Other failures still return errors.
     ///
-    /// The controller must run outside the affected host and crash it to cancel
-    /// the parked work. The gate lasts for this incarnation, even if the
-    /// receiver is dropped. A restart creates a fresh, unarmed gate.
+    /// Run the workload on the affected host. A controller on a different host
+    /// can await the receiver and crash the affected host to cancel its tasks.
+    /// A parked future polled elsewhere must be cancelled separately. A durable
+    /// write that settles after its caller is dropped still triggers notification.
+    /// The gate lasts for this incarnation, even if the receiver is dropped.
+    /// A restart creates a fresh, unarmed gate.
     ///
     /// # Panics
     ///
