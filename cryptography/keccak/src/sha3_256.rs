@@ -118,6 +118,18 @@ impl<S: Simd> Operation<S> for Pair<'_> {
 
 struct PermuteGroup<'a>(&'a mut [Shake<RATE>]);
 
+impl PermuteGroup<'_> {
+    #[inline(always)]
+    fn run<S: Simd>(self, simd: S) {
+        // With all eight states present, the gather can store whole rows without a mask.
+        if self.0.len() == LANES {
+            permute_group(simd, self.0);
+        } else {
+            simd.execute(self);
+        }
+    }
+}
+
 impl<S: Simd> Operation<S> for PermuteGroup<'_> {
     type Output = ();
 
@@ -199,7 +211,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
                         .absorb_block(input)
                         .expect("each input has a full block");
                 }
-                simd.execute(PermuteGroup(states));
+                PermuteGroup(states).run(simd);
             }
 
             // Finish longer messages individually before sharing the padded permutation.
@@ -209,7 +221,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
             for state in states.iter_mut() {
                 state.pad_block(SHA3_SUFFIX);
             }
-            simd.execute(PermuteGroup(states));
+            PermuteGroup(states).run(simd);
 
             // The digest occupies the first four words in little-endian order.
             for (state, dst) in states.iter().zip(out) {
