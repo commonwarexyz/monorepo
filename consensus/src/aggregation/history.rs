@@ -9,6 +9,8 @@ use crate::types::{Epoch, Height, Participant};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use rand_core::CryptoRng;
+#[cfg(not(target_arch = "wasm32"))]
+use std::num::NonZeroU8;
 use std::{collections::BTreeMap, num::NonZeroUsize, ops::RangeInclusive};
 
 /// Tracks a contiguous range of checkpoints for one committee.
@@ -123,6 +125,30 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
                     self.window.get(&height),
                     Some(Slot::Certified { durable: true, .. })
                 ))
+    }
+
+    // A proof can arrive before its height has been checked on disk.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn needs_proof(
+        &self,
+        epoch: Epoch,
+        height: Height,
+        checked: Option<Height>,
+    ) -> bool {
+        epoch == self.epoch
+            && Some(height) <= checked
+            && matches!(self.window.get(&height), Some(Slot::Collecting(_)))
+    }
+
+    // Keep live replies small. Only send a full batch below the first gap.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn reply_end(&self, height: Height, limit: NonZeroU8) -> Height {
+        height
+            .get()
+            .checked_add(u64::from(limit.get()) - 1)
+            .map(Height::new)
+            .filter(|end| self.range.contains(end) && self.first().is_none_or(|first| *end < first))
+            .unwrap_or(height)
     }
 
     /// Returns local votes for broadcast or retry.

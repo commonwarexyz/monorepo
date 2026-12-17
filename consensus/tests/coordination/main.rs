@@ -3,6 +3,7 @@
 
 mod adversarial;
 mod archive;
+mod batches;
 mod driver;
 mod notices;
 mod quota;

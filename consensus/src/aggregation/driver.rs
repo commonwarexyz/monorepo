@@ -8,7 +8,7 @@
 //! Votes, requests and proofs have separate quotas. A request names an epoch
 //! and height. A delayed proof remains useful as long as that position is missing.
 //! Reserve capacity for each honest peer on all three channels. Size messages for
-//! the largest encoded vote and certificate of the committee.
+//! the largest encoded vote and proof reply of the committee.
 //!
 //! Each round requests up to one missing proof per authority. Each authority
 //! answers at most once per peer per round. Only queue replies for proofs that are
@@ -21,7 +21,7 @@
 use super::{
     History,
     scheme::Scheme,
-    types::{Ack, Certificate},
+    types::{Ack, Certificate, Item},
 };
 use crate::types::{Epoch, Height};
 use bytes::Bytes;
@@ -37,6 +37,7 @@ use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
+    num::NonZeroU8,
     pin::pin,
 };
 use thiserror::Error;
@@ -124,7 +125,7 @@ pub enum Packet<N> {
     Vote(N, Bytes),
     /// An exact proof request.
     Request(N, Bytes),
-    /// A certificate from a peer.
+    /// A proof reply encoded according to [Outbound::PROOFS_PER_REPLY].
     Proof(N, Bytes),
     /// Retry outstanding work and serve queued replies.
     Retry,
@@ -136,6 +137,15 @@ pub enum Packet<N> {
 pub trait Outbound: Send {
     /// Authenticated peer identity.
     type Name: Array;
+
+    /// Maximum certificates per reply. All peers must agree on this setting.
+    /// One uses a native [Certificate]. Larger limits use a nonempty encoded
+    /// vector of certificates. Size the channel for the largest such vector.
+    /// The driver includes a full group only within the durable prefix.
+    /// Budget up to this many archive reads per outgoing reply and signature
+    /// checks per incoming reply. A group larger than the receiving window
+    /// wastes bandwidth.
+    const PROOFS_PER_REPLY: NonZeroU8 = NonZeroU8::MIN;
 
     /// Broadcast a local vote.
     fn broadcast(&mut self, message: Bytes) -> impl Future<Output = ()> + Send;
@@ -339,12 +349,26 @@ where
                 if serve {
                     for (peer, demand) in std::mem::take(&mut replies) {
                         let height = demand.height();
-                        let proof = archive
-                            .get(height)
-                            .await
-                            .map_err(Error::Storage)?
-                            .ok_or(Error::Archive(height))?;
-                        if !self.outbound.reply(peer.clone(), || proof.encode()).await {
+                        let read = async |h| {
+                            archive
+                                .get(h)
+                                .await
+                                .map_err(Error::Storage)?
+                                .ok_or(Error::Archive(h))
+                        };
+                        let limit = O::PROOFS_PER_REPLY;
+                        let accepted = if limit == NonZeroU8::MIN {
+                            let proof = read(height).await?;
+                            self.outbound.reply(peer.clone(), || proof.encode()).await
+                        } else {
+                            let end = window.reply_end(height, limit);
+                            let mut proofs = Vec::with_capacity(usize::from(limit.get()));
+                            for position in height.get()..=end.get() {
+                                proofs.push(read(Height::new(position)).await?);
+                            }
+                            self.outbound.reply(peer.clone(), || proofs.encode()).await
+                        };
+                        if !accepted {
                             // Preserve the oldest request until the quota refills.
                             replies.insert(peer, demand);
                         }
@@ -504,28 +528,46 @@ where
                     (peer, Demand::Request(height))
                 }
                 Packet::Proof(peer, bytes) => {
-                    let mut header = Copying(bytes.as_ref());
-                    let Ok((epoch, height)) = <(Epoch, Height)>::read_cfg(&mut header, &((), ()))
-                    else {
+                    let limit = usize::from(O::PROOFS_PER_REPLY.get());
+                    let decoded = if limit == 1 {
+                        let mut header = Copying(bytes.as_ref());
+                        let Ok((epoch, height)) =
+                            <(Epoch, Height)>::read_cfg(&mut header, &((), ()))
+                        else {
+                            self.outbound.block(peer).await;
+                            continue;
+                        };
+                        if !window.needs_proof(epoch, height, checked) {
+                            continue;
+                        }
+                        let cfg = window.scheme.certificate_codec_config();
+                        Certificate::<S, D>::decode_cfg(bytes, &cfg)
+                            .map(|proof| (Some(proof), Vec::new()))
+                    } else {
+                        let cfg = window.scheme.certificate_codec_config();
+                        Vec::<Certificate<S, D>>::decode_cfg(bytes, &((1..=limit).into(), cfg))
+                            .map(|proofs| (None, proofs))
+                    };
+                    let Ok((single, batch)) = decoded else {
                         self.outbound.block(peer).await;
                         continue;
                     };
-                    if epoch != window.epoch
-                        || Some(height) > checked
-                        || !window.missing().any(|h| h == height)
-                    {
-                        continue;
-                    }
-                    let cfg = window.scheme.certificate_codec_config();
-                    let Ok(proof) = Certificate::<S, D>::decode_cfg(bytes, &cfg) else {
-                        self.outbound.block(peer).await;
-                        continue;
-                    };
-                    let digest = proof.item.digest;
-                    if window.certificate(rng, proof, &self.strategy).is_err() {
-                        self.outbound.block(peer).await;
-                    } else if local(height).await.is_some_and(|d| d != digest) {
-                        return Err(Error::Diverged(height));
+                    for proof in single.into_iter().chain(batch) {
+                        let Item {
+                            epoch,
+                            height,
+                            digest,
+                        } = proof.item;
+                        if limit > 1 && !window.needs_proof(epoch, height, checked) {
+                            continue;
+                        }
+                        if window.certificate(rng, proof, &self.strategy).is_err() {
+                            self.outbound.block(peer).await;
+                            break;
+                        }
+                        if local(height).await.is_some_and(|d| d != digest) {
+                            return Err(Error::Diverged(height));
+                        }
                     }
                     continue;
                 }
