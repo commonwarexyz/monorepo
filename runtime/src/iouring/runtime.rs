@@ -1060,9 +1060,8 @@ impl crate::Spawner for Context {
                 };
                 if let Err(launch) = dedicated::launch(launch) {
                     // A refusal after closure follows the caller's panic
-                    // boundary. Cancel descendants and finish metrics before
-                    // destroying captures.
-                    parent.abort();
+                    // boundary. The unpolled task cancels descendants and
+                    // finishes metrics before it destroys its captures.
                     drop(launch);
                 }
             }
@@ -1075,9 +1074,8 @@ impl crate::Spawner for Context {
                 };
                 if let Err(launch) = blocking.submit(launch) {
                     // A refusal after closure follows the caller's panic
-                    // boundary. Cancel descendants and finish metrics before
-                    // destroying captures.
-                    parent.abort();
+                    // boundary. The unpolled task cancels descendants and
+                    // finishes metrics before it destroys its captures.
                     drop(launch);
                 }
             }
@@ -1086,9 +1084,8 @@ impl crate::Spawner for Context {
                     Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool))
                 {
                     // A refusal after closure follows the caller's panic
-                    // boundary. Cancel descendants and finish metrics before
-                    // destroying captures.
-                    parent.abort();
+                    // boundary. The unpolled task cancels descendants and
+                    // finishes metrics before it destroys its captures.
                     task.clear();
                 }
             }

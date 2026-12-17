@@ -99,6 +99,17 @@ impl Drop for TaskGuard {
     }
 }
 
+/// A task's cleanup guard and its future until the first poll.
+///
+/// Fields drop in declaration order, so a task destroyed unpolled closes supervision and
+/// finishes its metric before it destroys the future, whose captures may observe both.
+struct Unpolled<F> {
+    /// Cleanup run first.
+    guard: TaskGuard,
+    /// The user future, destroyed after the guard.
+    cell: F,
+}
+
 /// Closes supervision and finishes metrics if task construction unwinds.
 ///
 /// A spawn holds this guard while running the user's task factory, then
@@ -246,6 +257,10 @@ where
         // and a proof that the task is `Send` stops at the cell.
         let cell = cell::FutureCell::new(f);
 
+        // Captured separately, the guard and the cell would drop in an order Rust does not
+        // specify if the task is destroyed before its first poll. One value fixes that order.
+        let unpolled = Unpolled { guard, cell };
+
         // Add abort support and cleanup around the cell.
         //
         // Both live in a single async block (and the function is marked #[inline(always)])
@@ -254,7 +269,10 @@ where
         let task = async move {
             // Cancellation can destroy the user future during this poll. Close
             // its supervision subtree even if that destruction unwinds.
-            let _guard = guard;
+            let Unpolled {
+                guard: _guard,
+                cell,
+            } = unpolled;
 
             // Only this task's wakers poll this block, so the wrapper can skip re-registering
             // an unchanged one. The future is dropped at the end of this statement, before its
