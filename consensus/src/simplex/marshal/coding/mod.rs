@@ -98,11 +98,11 @@ mod tests {
                     block::encode_block,
                     harness::{
                         self, BLOCKS_PER_EPOCH, CodingB, CodingCtx, CodingHarness, D,
-                        EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, QUORUM, S, TEST_QUOTA,
-                        TestHarness, UNRELIABLE_LINK, Unheld, V, answer_parent_request,
-                        default_leader, genesis_commitment, held_marshal, make_coding_block,
-                        opened_cache_epochs, proposed_without_marshal, setup_network_links,
-                        setup_network_with_participants, take_proposed,
+                        EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S,
+                        Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
+                        answer_parent_request, default_leader, genesis_commitment, held_marshal,
+                        make_coding_block, opened_cache_epochs, proposed_without_marshal,
+                        setup_network_links, setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
                     verifying::{
@@ -136,8 +136,12 @@ mod tests {
         Clock, Metrics, Runner, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
+        mocks::{
+            DelayedSyncContext, PendingSyncs, drive_pending_syncs, next_pending_sync,
+            release_next_pending_syncs,
+        },
         telemetry::metrics::{
-            MetricsExt as _,
+            MetricsExt as _, has_metric_value,
             histogram::{Buckets, Timed},
         },
         utils::reschedule,
@@ -942,6 +946,208 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LocalCandidate {
+        Same,
+        OtherBlock,
+        OtherRoot,
+        SameAfterProposal,
+    }
+
+    /// The notarization finds B while a local verification is waiting for a block.
+    /// A competing proposal A at the same round must remain distinct.
+    #[rstest]
+    #[case::matching(LocalCandidate::Same)]
+    #[case::verifying_a(LocalCandidate::OtherBlock)]
+    #[case::different_coding_root(LocalCandidate::OtherRoot)]
+    #[case::stored_a_first(LocalCandidate::SameAfterProposal)]
+    #[test_traced("WARN")]
+    fn test_notarization_during_coded_verification(#[case] local: LocalCandidate) {
+        const PREFIX: &str = "notarized-during-verify";
+        let proposed_a = matches!(local, LocalCandidate::SameAfterProposal);
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, proof, a, b, first), checkpoint) =
+            runner.start_and_recover(move |mut context| async move {
+                // Make two proposals for the same parent, leader and round.
+                let Fixture {
+                    schemes,
+                    participants,
+                    ..
+                } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let provider = ConstantProvider::new(schemes[0].clone());
+                let (ctx, b) = missing_candidate(participants[1].clone());
+                let round = ctx.round;
+                let a: TestCodedBlock = encode_block(
+                    make_coding_block(ctx.clone(), genesis_block().digest(), Height::new(1), 101),
+                    coding_config_for_participants(NUM_VALIDATORS as u16),
+                );
+                assert_ne!(a.commitment(), b.commitment());
+                let proof = CodingHarness::make_notarization(
+                    Proposal::new(round, View::zero(), b.commitment()),
+                    &schemes,
+                    QUORUM,
+                );
+
+                // Let genesis and any earlier proposal finish before holding the cache syncs.
+                let buffer = harness::HeldBlocks::default();
+                let (certs, blocks) =
+                    <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+                let writes = PendingSyncs::default();
+                let cache = DelayedSyncContext {
+                    inner: context.child("cache"),
+                    pending: writes.clone(),
+                };
+                let app = Application::<CodingB>::manual_ack();
+                let marshal = drive_pending_syncs(&writes, async {
+                    let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                        &cache,
+                        certs,
+                        blocks,
+                        test_config(PREFIX, provider.clone()),
+                        app.clone(),
+                        Some(buffer.clone()),
+                    )
+                    .await;
+                    assert_eq!(app.acknowledged().await, Height::zero());
+                    while marshal.mailbox.get_processed().await
+                        != Some(Processed::Block(Height::zero()))
+                    {
+                        reschedule().await;
+                    }
+                    if proposed_a {
+                        let (ack, rx) = oneshot::channel();
+                        assert!(
+                            marshal
+                                .mailbox
+                                .proposed(round, a.clone(), Recipients::All, ack)
+                                .accepted()
+                        );
+                        rx.await.unwrap().await.unwrap();
+                    }
+                    marshal
+                })
+                .await;
+
+                // Register the local wait before B arrives. The buffer only answers lookups,
+                // so reporting the notarization is what wakes a matching subscription.
+                let mailbox = &marshal.mailbox;
+                let mut wrapper = child_proposer(
+                    context.child("wrapper"),
+                    mailbox.clone(),
+                    schemes[0].clone(),
+                );
+                let winner = b.commitment();
+                let candidate = match local {
+                    LocalCandidate::Same | LocalCandidate::SameAfterProposal => winner,
+                    LocalCandidate::OtherBlock => a.commitment(),
+                    LocalCandidate::OtherRoot => TestCommitment::from((
+                        b.digest(),
+                        a.commitment().root(),
+                        winner.context(),
+                        winner.config(),
+                    )),
+                };
+                let verify_b = matches!(
+                    local,
+                    LocalCandidate::Same | LocalCandidate::SameAfterProposal
+                );
+                assert_eq!(candidate == winner, verify_b);
+                let _verify = wrapper.verify(ctx, candidate).await;
+                let original = proposed_a.then(|| a.commitment());
+                assert_eq!(
+                    mailbox.get_verified(round).await.map(|v| v.commitment()),
+                    original
+                );
+                buffer.insert(b.clone());
+                assert!(
+                    wrapper
+                        .report(Activity::Notarization(proof.clone()))
+                        .accepted()
+                );
+                let _ = mailbox.get_processed().await;
+
+                // Release the proof's index and value. The block precedes any trailing
+                // recovery marker for A, which can finish independently.
+                //
+                // proof index + value -> block index + value -> optional marker
+                //       release              hold one               release
+                release_next_pending_syncs(&writes, 2);
+                let held = next_pending_sync(&writes);
+                writes.unblock();
+                held.blocked.await.unwrap();
+                let mut verdict = wrapper.certify(round, b.commitment()).await;
+                select! {
+                    early = &mut verdict => {
+                        panic!("certification completed before the block sync with {early:?}")
+                    },
+                    _ = context.sleep(Duration::from_secs(1)) => {}
+                }
+                held.release.send(Ok(())).unwrap();
+                assert!(verdict.await.unwrap());
+                assert!(marshal.resolver.fetches().is_empty());
+
+                // Count records, including competing candidates under the same index.
+                let first = original.or_else(|| verify_b.then(|| b.commitment()));
+                assert_eq!(
+                    mailbox.get_verified(round).await.map(|v| v.commitment()),
+                    first
+                );
+                let metrics = context.encode();
+                assert!(has_metric_value(
+                    &metrics,
+                    "cache_verified_keys_tracked",
+                    u64::from(proposed_a) + u64::from(verify_b)
+                ));
+                assert!(has_metric_value(
+                    &metrics,
+                    "cache_notarized_keys_tracked",
+                    u64::from(!verify_b)
+                ));
+                (provider, proof, a, b, first)
+            });
+
+        // Reopen without a buffer. Round lookup keeps the first local candidate,
+        // while peers must receive the block matching the proof, even when it came second.
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let (certs, blocks) = <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+            let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                &context,
+                certs,
+                blocks,
+                test_config(PREFIX, provider),
+                Application::default(),
+                None,
+            )
+            .await;
+            let mailbox = &marshal.mailbox;
+            let round = proof.proposal.round;
+            assert_eq!(
+                mailbox.get_verified(round).await.map(|v| v.commitment()),
+                first
+            );
+            assert_eq!(mailbox.get_block(&a.digest()).await.is_some(), proposed_a);
+            assert_eq!(
+                mailbox.get_block(&b.digest()).await.unwrap().commitment(),
+                b.commitment()
+            );
+            let (response, rx) = oneshot::channel();
+            assert!(
+                marshal
+                    .resolver
+                    .enqueue(handler::Message::Produce {
+                        key: handler::Key::Notarized { round },
+                        response,
+                    })
+                    .accepted()
+            );
+            assert_eq!(rx.await.unwrap(), (proof, b).encode());
+        });
     }
 
     #[test_traced("WARN")]
