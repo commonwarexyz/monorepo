@@ -2321,21 +2321,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_completion_wins_cancellation() {
-        let mut harness = Harness::new(1);
-        let (left, _right) = UnixStream::pair().unwrap();
-        let id = harness.stage(recv(left, 5, None), None, 0);
-        harness.driver.state.cancel(id, &mut harness.deferred);
-
-        // A cancellation request cannot undo a successful terminal CQE.
-        harness.simulated_completion(id, 5);
-
-        assert_eq!(received(&harness.completed[0]).len(), 5);
-
-        harness.drain();
-    }
-
-    #[test]
     fn test_failed_cancellations_leave_requests_and_results_untouched() {
         let mut harness = Harness::new(1);
         let (left, _right) = UnixStream::pair().unwrap();

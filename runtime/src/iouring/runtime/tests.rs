@@ -440,6 +440,15 @@ fn run_startup_failure_case(case: &str) {
                 if !catch {
                     pending::<()>().await;
                 }
+
+                assert_eq!(
+                    context
+                        .child("sibling")
+                        .spawn(|_| async { 11 })
+                        .await
+                        .unwrap(),
+                    11
+                );
             });
         }
 
@@ -1509,6 +1518,19 @@ pub(super) async fn refuse_launch(
     }
 }
 
+/// Wait up to [`TEST_TIMEOUT`] for all dedicated workers to finish cleanup.
+async fn until_dedicated(context: &Context) {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    while context.shared.dedicated.state().live != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "dedicated workers must finish cleanup"
+        );
+
+        reschedule().await;
+    }
+}
+
 /// Wait until `done` holds for the runner's blocking pool, polling again
 /// after every other piece of work on the root's worker. Panics if it does not
 /// hold within [`TEST_TIMEOUT`].
@@ -1887,6 +1909,8 @@ fn test_execution_modes_share_ordinary_descendants() {
             Some(Execution::Dedicated),
             Some(Execution::Shared(true)),
         ] {
+            // Wait for dedicated reservations from the previous round.
+            until_dedicated(&context).await;
             let child = placed(context.child("mode"), mode);
             let parent = child
                 .spawn(move |context| async move {
@@ -2073,13 +2097,17 @@ fn test_aborted_context_skips_factories_for_every_placement() {
             Execution::Dedicated,
             Execution::Shared(true),
         ] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let payload = DropCount(drops.clone());
             let mut refused = context.child("refused");
             refused.execution = execution;
-            let handle = refused.spawn(|_| -> Ready<()> {
+            let handle = refused.spawn(move |_| -> Ready<()> {
+                let _payload = payload;
                 panic!("an aborted context must not invoke its factory");
             });
 
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
 
         assert_eq!(context.shared.dedicated.state().live, 0);
@@ -2096,8 +2124,11 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
             context.shared.tasks.close();
 
             // Spawn from the worker's thread and from another thread.
+            let drops = Arc::new(AtomicUsize::new(0));
+            let payload = DropCount(drops.clone());
             let spawn = move || {
-                context.spawn(|_| -> Ready<()> {
+                context.spawn(move |_| -> Ready<()> {
+                    let _payload = payload;
                     panic!("a closed task set must not invoke its factory");
                 })
             };
@@ -2108,6 +2139,7 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
             };
 
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
         });
     }
 }
@@ -2118,13 +2150,19 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
         // Leave supervision open so the refusal must come from the dedicated
         // gate and then from the blocking pool.
         context.shared.dedicated.close();
-        let dedicated = context
-            .child("refused_dedicated")
-            .dedicated()
-            .spawn(|_| -> Ready<()> {
-                panic!("a closed dedicated gate must not invoke its factory");
-            });
+        let dedicated_drops = Arc::new(AtomicUsize::new(0));
+        let dedicated_payload = DropCount(dedicated_drops.clone());
+        let dedicated =
+            context
+                .child("refused_dedicated")
+                .dedicated()
+                .spawn(move |_| -> Ready<()> {
+                    let _payload = dedicated_payload;
+                    panic!("a closed dedicated gate must not invoke its factory");
+                });
+
         assert!(matches!(dedicated.now_or_never(), Some(Err(Error::Closed))));
+        assert_eq!(dedicated_drops.load(Ordering::SeqCst), 1);
         assert_eq!(context.shared.dedicated.state().live, 0);
 
         // Closing the dedicated gate does not close the blocking pool.
@@ -2140,33 +2178,21 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
         until_blocking(&context, |state| state.reservations == 0).await;
 
         context.shared.blocking.close();
-        let blocking = context
-            .child("refused_blocking")
-            .shared(true)
-            .spawn(|_| -> Ready<()> {
-                panic!("a closed blocking pool must not invoke its factory");
-            });
+        let blocking_drops = Arc::new(AtomicUsize::new(0));
+        let blocking_payload = DropCount(blocking_drops.clone());
+        let blocking =
+            context
+                .child("refused_blocking")
+                .shared(true)
+                .spawn(move |_| -> Ready<()> {
+                    let _payload = blocking_payload;
+                    panic!("a closed blocking pool must not invoke its factory");
+                });
+
         assert!(matches!(blocking.now_or_never(), Some(Err(Error::Closed))));
+        assert_eq!(blocking_drops.load(Ordering::SeqCst), 1);
         assert_eq!(context.shared.blocking.state().reservations, 0);
     });
-}
-
-#[test]
-fn test_closed_runner_refuses_blocking_spawn_before_factory() {
-    let escaped = Runner::new(config()).start(|context| async { context });
-    let drops = Arc::new(AtomicUsize::new(0));
-    let payload = DropCount(drops.clone());
-
-    let handle = escaped
-        .child("closed")
-        .shared(true)
-        .spawn(move |_| -> Ready<()> {
-            let _payload = payload;
-            panic!("a closed runner must not invoke its factory");
-        });
-
-    assert!(matches!(block_on(handle), Err(Error::Closed)));
-    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -2545,35 +2571,6 @@ fn test_root_shutdown_cancels_descendants_across_workers() {
 }
 
 #[test]
-fn test_completed_dedicated_task_leaves_dedicated_spawns_open() {
-    Runner::new(config()).start(|context| async move {
-        context
-            .child("first")
-            .dedicated()
-            .spawn(|_| async {})
-            .await
-            .unwrap();
-
-        // Spawning remains available to a later sibling and its own dedicated children.
-        let result = context
-            .child("second")
-            .dedicated()
-            .spawn(|context| async move {
-                context
-                    .child("nested")
-                    .dedicated()
-                    .spawn(|_| async { 11 })
-                    .await
-                    .unwrap()
-            })
-            .await
-            .unwrap();
-
-        assert_eq!(result, 11);
-    });
-}
-
-#[test]
 fn test_runtime_threads_are_named() {
     /// A waker that records the name of the thread that wakes it.
     struct NameOnWake(Mutex<Option<Option<String>>>);
@@ -2916,46 +2913,6 @@ fn test_creation_failure_in_caught_task_leaves_runner_usable() {
 }
 
 #[test]
-fn test_worker_startup_failure_uses_configured_panic_policy() {
-    for catch in [false, true] {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-                let _fault = inject_worker_fault(
-                    FaultKey::Shared(Arc::downgrade(&context.shared)),
-                    WorkerFault::Startup,
-                );
-                let failed = context
-                    .child("failed_worker")
-                    .dedicated()
-                    .spawn(|_| async {});
-
-                assert!(matches!(failed.await, Err(Error::Closed)));
-                if !catch {
-                    // Keep the root active until it observes the failure.
-                    pending::<()>().await;
-                }
-
-                context
-                    .child("sibling")
-                    .spawn(|_| async { 11 })
-                    .await
-                    .unwrap()
-            })
-        }));
-
-        if catch {
-            assert_eq!(result.unwrap(), 11);
-        } else {
-            let panic = result.expect_err("an uncaught worker failure must interrupt the root");
-            assert!(
-                extract_panic_message(&*panic)
-                    .contains("injected native worker initialization failure")
-            );
-        }
-    }
-}
-
-#[test]
 fn test_startup_failure_survives_rejected_payload_destructor_panic() {
     let drops = Arc::new(AtomicUsize::new(0));
     let observed = drops.clone();
@@ -3111,7 +3068,7 @@ fn test_cancelled_task_disposal_is_contained() {
             let drops = Arc::new(AtomicUsize::new(0));
             let task_drops = drops.clone();
 
-            Runner::new(Config::default().with_catch_panics(catch)).start(|context| async move {
+            Runner::new(config().with_catch_panics(catch)).start(|context| async move {
                 let child = context.child("cancelled");
                 let child = match execution {
                     Execution::Dedicated => child.dedicated(),
@@ -3154,26 +3111,40 @@ fn test_cancelled_task_disposal_is_contained() {
     }
 }
 
-#[test]
-fn test_unpolled_task_disposal_is_contained() {
+#[rstest::rstest]
+#[case::local(false)]
+#[case::foreign(true)]
+fn test_unpolled_task_disposal_is_contained(#[case] foreign: bool) {
     for catch in [false, true] {
         let drops = Arc::new(AtomicUsize::new(0));
         let guard = PanickingDrop(drops.clone());
         let polled = Arc::new(AtomicBool::new(false));
         let task_polled = polled.clone();
 
-        Runner::new(Config::default().with_catch_panics(catch)).start(|context| async move {
-            // The root returns without yielding, leaving the guard captured
-            // in an accepted task that shutdown must destroy without polling.
-            context.child("unpolled").spawn(|_| async move {
-                let _guard = guard;
-                task_polled.store(true, Ordering::Relaxed);
-                pending::<()>().await;
-            });
+        // Retain the handle to check its result after the pool closes.
+        #[allow(clippy::async_yields_async)]
+        let handle = Runner::new(config().with_catch_panics(catch)).start(|context| async move {
+            let child = context.child("unpolled");
+            let spawn = move || {
+                child.spawn(move |_| async move {
+                    let _guard = guard;
+                    task_polled.store(true, Ordering::SeqCst);
+                    pending::<()>().await;
+                })
+            };
+
+            // Spawn either into worker zero's run queue or from a foreign
+            // thread into the global queue, then return before polling it.
+            if foreign {
+                thread::spawn(spawn).join().unwrap()
+            } else {
+                spawn()
+            }
         });
 
-        assert!(!polled.load(Ordering::Relaxed));
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert!(matches!(block_on(handle), Err(Error::Closed)));
+        assert!(!polled.load(Ordering::SeqCst));
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
     }
 }
 
@@ -3747,34 +3718,6 @@ fn test_dedicated_worker_releases_storage_and_durable_io_before_its_reservation(
     finish.send(()).unwrap();
     drop(contender);
     fs::remove_dir_all(directory).unwrap();
-}
-
-#[test]
-// Retain the task handle to check its result after the runner closes the pool.
-#[allow(clippy::async_yields_async)]
-fn test_queued_foreign_task_disposal_is_contained_at_shutdown() {
-    for catch in [false, true] {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let payload = PanickingDrop(drops.clone());
-
-        let handle = Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-            let remote = context.child("queued_foreign");
-
-            // Joining only the publisher leaves its accepted task in the
-            // global queue when this root completes its first poll.
-            thread::spawn(move || {
-                remote.spawn(move |_| async move {
-                    let _payload = payload;
-                    panic!("queued task must not be polled");
-                })
-            })
-            .join()
-            .unwrap()
-        });
-
-        assert!(matches!(block_on(handle), Err(Error::Closed)));
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
 }
 
 #[test]

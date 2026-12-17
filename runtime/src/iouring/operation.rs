@@ -1059,19 +1059,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_forwarded_receive_cancelled_after_promotion() {
-        runner().start(|_| async {
-            let (fd, _peer) = socket();
-            let mut operation = recv(fd, None);
-            assert!(poll!(&mut operation).is_pending());
-            let operation = poll_on_foreign_thread(operation, Waker::noop().clone());
-            reschedule().await;
-            thread::spawn(move || drop(operation)).join().unwrap();
-            drained().await;
-        });
-    }
-
-    #[test]
     fn test_forwarded_write_finishes_after_drop() {
         for promoted in [false, true] {
             runner().start(|context| async move {
@@ -1133,39 +1120,52 @@ pub mod tests {
 
     #[test]
     fn test_foreign_drop_releases_registration() {
-        for (in_flight, poll_first) in [(false, false), (false, true), (true, false), (true, true)]
-        {
-            runner().start(|_| async {
-                let (fd, _peer) = socket();
-                let mut operation = recv(fd, None);
-                assert!(poll!(&mut operation).is_pending());
+        runner().start(|_| async {
+            for in_flight in [false, true] {
+                for promoted in [None, Some(false), Some(true)] {
+                    let (fd, _peer) = socket();
+                    let mut operation = recv(fd, None);
+                    assert!(poll!(&mut operation).is_pending());
 
-                // A queued receive retires locally. A staged receive must wait
-                // for its operation CQE after cancellation.
-                if in_flight {
-                    reschedule().await;
-                }
-
-                thread::spawn(move || {
-                    if poll_first {
-                        assert!(
-                            operation
-                                .poll_unpin(&mut Context::from_waker(Waker::noop()))
-                                .is_pending()
-                        );
+                    // A queued receive retires locally. A staged receive must
+                    // wait for its operation CQE after cancellation.
+                    if in_flight {
+                        reschedule().await;
                     }
-                    // Destruction must release the original registration whether
-                    // or not its observer has moved to another thread.
-                    drop(operation);
-                })
-                .join()
-                .unwrap();
 
-                // The owner must process the foreign message and finish any
-                // kernel cancellation before the registration can retire.
-                drained().await;
-            });
-        }
+                    // Drop unforwarded, immediately after queueing forwarding,
+                    // or after the owner has promoted the observer.
+                    match promoted {
+                        None => {
+                            thread::spawn(move || drop(operation)).join().unwrap();
+                        }
+                        Some(false) => {
+                            thread::spawn(move || {
+                                assert!(
+                                    operation
+                                        .poll_unpin(&mut Context::from_waker(Waker::noop()))
+                                        .is_pending()
+                                );
+
+                                drop(operation);
+                            })
+                            .join()
+                            .unwrap();
+                        }
+                        Some(true) => {
+                            let operation =
+                                poll_on_foreign_thread(operation, Waker::noop().clone());
+                            reschedule().await;
+                            thread::spawn(move || drop(operation)).join().unwrap();
+                        }
+                    }
+
+                    // The owner must process the foreign message and finish any
+                    // kernel cancellation before the registration can retire.
+                    drained().await;
+                }
+            }
+        });
     }
 
     thread_local! {
