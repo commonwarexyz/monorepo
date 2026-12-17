@@ -545,6 +545,28 @@ mod tests {
         task::{Wake, Waker},
     };
 
+    /// A waker whose destruction runs a callback.
+    struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl OnDrop {
+        /// A waker that runs `callback` when its last copy is destroyed.
+        fn waker(callback: impl FnOnce() + Send + 'static) -> Waker {
+            Waker::from(Arc::new(Self(Mutex::new(Some(Box::new(callback))))))
+        }
+    }
+
+    // The destructor performs the callback, which Waker::noop cannot model.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for OnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            (self.0.get_mut().take().unwrap())();
+        }
+    }
+
     #[test]
     fn test_proxy_prunes_tickets_that_no_operation_holds() {
         // An operation still holds every eighth ticket.
@@ -602,23 +624,6 @@ mod tests {
     /// channel.
     #[test]
     fn test_proxied_poll_discards_a_result_sent_after_release() {
-        /// A waker whose destruction runs a callback. The channel destroys the
-        /// waker it holds when a poll brings another, after that poll has
-        /// checked the ticket.
-        struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
-
-        // The destructor performs the callback, which Waker::noop cannot model.
-        #[allow(clippy::manual_noop_waker)]
-        impl Wake for OnDrop {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        impl Drop for OnDrop {
-            fn drop(&mut self) {
-                (self.0.get_mut().take().unwrap())();
-            }
-        }
-
         let (sender, receiver) = oneshot::channel();
         let ticket = Arc::new(Ticket::new());
         let mut proxied = Proxied(Some(Handoff {
@@ -628,14 +633,14 @@ mod tests {
         }));
 
         // The first poll leaves this waker in the channel. The second replaces
-        // it, so the registering root ends and the worker then completes the
-        // request while that poll is inside the channel.
-        let interleaved = move || {
+        // it, after it has checked the ticket, so the registering root ends and
+        // the worker then completes the request while that poll is inside the
+        // channel.
+        let waker = OnDrop::waker(move || {
             assert!(ticket.release());
             assert!(sender.send(Ok(RequestOutput::Sync(Ok(())))).is_ok());
-        };
+        });
 
-        let waker = Waker::from(Arc::new(OnDrop(Mutex::new(Some(Box::new(interleaved))))));
         let polled = proxied.poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         drop(waker);

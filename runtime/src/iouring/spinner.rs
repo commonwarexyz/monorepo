@@ -237,7 +237,8 @@ mod tests {
 
     /// A calibrated spinner with `cfg`.
     fn spinner() -> Spinner {
-        Spinner::new(&cfg(), || false)
+        static BASE: std::sync::OnceLock<Spinner> = std::sync::OnceLock::new();
+        BASE.get_or_init(|| Spinner::new(&cfg(), || false)).clone()
     }
 
     #[test]
