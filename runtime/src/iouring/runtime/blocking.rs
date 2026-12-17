@@ -199,6 +199,8 @@ pub(super) struct State {
     /// Tasks waiting in the FIFO. Together with running tasks these can
     /// claim a thread before a newly submitted close.
     queued_tasks: usize,
+    /// Leading tasks already skipped while looking for storage at the task limit.
+    task_prefix: usize,
     /// Blocking threads that have not finished their final cleanup, including
     /// those that have given up their slot.
     pub(super) threads: usize,
@@ -363,6 +365,14 @@ impl Pool {
             return Ok(());
         }
 
+        // At the task limit an idle thread can only run storage. The
+        // next thread to finish a task checks the queue before parking.
+        let max = shared.cfg.max_blocking_threads.get() as usize;
+        if state.running == max && matches!(launch, Work::Task(_)) {
+            state.enqueue(launch);
+            return Ok(());
+        }
+
         if let Some(unparker) = state.idle.pop() {
             state.enqueue(launch);
             drop(state);
@@ -370,7 +380,6 @@ impl Pool {
             return Ok(());
         }
 
-        let max = shared.cfg.max_blocking_threads.get() as usize;
         // Count queued launches too. A thread woken for one of them
         // can take a task that waits synchronously for this job.
         let tasks = state.running + state.queued_tasks;
@@ -471,10 +480,18 @@ impl Pool {
 
         loop {
             if state.running == cfg.max_blocking_threads.get() as usize {
-                if let Some(index) = state.queue.iter().position(|w| !matches!(w, Work::Task(_))) {
-                    return state.queue.remove(index);
+                // Only a front pop can shorten the prefix. Neither a
+                // storage job nor a close taken at shutdown is in it.
+                while matches!(state.queue.get(state.task_prefix), Some(Work::Task(_))) {
+                    state.task_prefix += 1;
+                }
+
+                let index = state.task_prefix;
+                if let Some(work) = state.queue.remove(index) {
+                    return Some(work);
                 }
             } else if let Some(work) = state.queue.pop_front() {
+                state.task_prefix = state.task_prefix.saturating_sub(1);
                 if matches!(work, Work::Task(_)) {
                     state.queued_tasks -= 1;
                     state.running += 1;
@@ -2165,6 +2182,51 @@ mod tests {
 
             let next = spawn(&context, |_| async { thread::current().id() });
             assert_eq!(next.await.unwrap(), later);
+        });
+    }
+
+    /// At the task limit only storage can use an idle thread. When the
+    /// first task ends, the next one must still leave storage reachable.
+    #[test]
+    fn test_saturated_pool_skips_waiting_tasks() {
+        Runner::new(config().with_max_blocking_threads(NZU32!(1))).start(|context| async move {
+            let (release, first) = hold_thread(&context).await;
+            let pool = &context.shared.blocking;
+
+            // Stand in for the idle storage thread so an incorrect wake
+            // cannot race the assertion by immediately parking again.
+            let parker = Parker::new();
+            let seen = parker.observe();
+            pool.state().idle.push(parker.unparker());
+            let (entered, entering) = oneshot::channel();
+            let (finish, finished) = mpsc::channel();
+            let second = spawn(&context, move |_| async move {
+                entered.send(()).unwrap();
+                finished.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+
+            pool.state().withdraw(&parker);
+            assert_eq!(parker.observe(), seen);
+
+            let third = spawn(&context, |_| async {});
+            let storage = || {
+                let (sent, received) = mpsc::channel();
+                context
+                    .shared
+                    .submit_job(move |result| sent.send(result).unwrap());
+                received.recv_timeout(TEST_TIMEOUT).unwrap().unwrap();
+            };
+
+            storage();
+            assert_eq!(pool.state().task_prefix, 2);
+            release.send(()).unwrap();
+            first.await.unwrap();
+            entering.await.unwrap();
+            storage();
+            assert_eq!(pool.state().task_prefix, 1);
+            finish.send(()).unwrap();
+            second.await.unwrap();
+            third.await.unwrap();
         });
     }
 
