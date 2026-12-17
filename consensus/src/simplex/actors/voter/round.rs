@@ -3,14 +3,17 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Artifact, Finalization, Notarization, Nullification, Nullify, Proposal},
+        types::{Artifact, Finalization, Notarization, Nullification, Proposal},
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
 use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tracing::{Span, debug, info_span};
 
 /// The local decision for this round and the timeouts that can still fire.
@@ -18,7 +21,7 @@ use tracing::{Span, debug, info_span};
 /// No honest participant votes both nullify and finalize in a single view (see
 /// [Same-Term Vote Safety](crate::simplex#same-term-vote-safety)). Neither
 /// vote is retracted, so a round never returns to [Decision::Pending].
-enum Decision<S: Scheme> {
+enum Decision {
     /// Neither vote broadcast. The leader and certification deadlines are
     /// armed on view entry. [Round::next_timeout] ignores the leader deadline
     /// once a proposal is known (which can happen before view entry) and the
@@ -31,17 +34,12 @@ enum Decision<S: Scheme> {
     },
     /// The round timed out. Retries reuse the signed vote, including after journal replay. A node
     /// that cannot sign still waits for the retry deadline.
-    Nullify {
-        /// The original vote, absent for a verifier or an exhausted signer.
-        vote: Option<Box<Nullify<S>>>,
-        /// The next poll sets this deadline after a timeout, a retry or replay.
-        retry: Option<SystemTime>,
-    },
+    Nullify { retry: Option<SystemTime> },
     /// The round chose to finalize. No round-local timeout can fire.
     Finalize,
 }
 
-impl<S: Scheme> Decision<S> {
+impl Decision {
     /// Returns whether the round can still choose between nullify and finalize.
     const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
@@ -101,7 +99,7 @@ pub struct Round<S: Scheme, D: Digest> {
     // (see `Self::proposed`). An optimistic leader proposes before it enters
     // the view, so latency samples anchor here when set.
     proposed_at: Option<SystemTime>,
-    scheme: S,
+    scheme: Arc<S>,
 
     round: Rnd,
 
@@ -113,7 +111,7 @@ pub struct Round<S: Scheme, D: Digest> {
 
     proposal: ProposalSlot<D>,
 
-    decision: Decision<S>,
+    decision: Decision,
 
     // Same-term stall anchor armed by `Self::set_deadlines`. Unlike the
     // round-local timeouts, it survives both local votes and is only
@@ -138,7 +136,7 @@ pub struct Round<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Round<S, D> {
-    pub const fn new(scheme: S, round: Rnd) -> Self {
+    pub const fn new(scheme: Arc<S>, round: Rnd) -> Self {
         Self {
             entered_at: None,
             proposed_at: None,
@@ -570,30 +568,15 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
     }
 
-    /// Returns `(is_retry, vote)`. The first timeout signs the vote. Retries use the cached vote,
-    /// including one restored by replay. Returns `None` if the round chose to finalize or this node
-    /// cannot sign.
-    pub fn construct_nullify(&mut self) -> Option<(bool, Nullify<S>)>
-    where
-        S: crate::simplex::scheme::Scheme<D>,
-    {
-        match &mut self.decision {
-            Decision::Finalize => None,
-            Decision::Nullify { vote, retry } => {
-                *retry = None;
-                vote.as_deref().cloned().map(|v| (true, v))
-            }
-            Decision::Pending { .. } => {
-                // Leaving `Pending` lets a listener or an exhausted signer back off even when it
-                // has no vote to send.
-                let vote = Nullify::sign::<D>(&self.scheme, self.round);
-                self.decision = Decision::Nullify {
-                    vote: vote.clone().map(Box::new),
-                    retry: None,
-                };
-                vote.map(|v| (false, v))
-            }
+    /// Reserves the nullify decision and returns whether this is a retry.
+    /// Even a listener or exhausted signer must back off after a timeout.
+    pub const fn reserve_nullify(&mut self) -> Option<bool> {
+        if self.decision.is_finalize() {
+            return None;
         }
+        let retry = self.decision.is_nullify();
+        self.decision = Decision::Nullify { retry: None };
+        Some(retry)
     }
 
     /// Returns the next round-local timeout and its reason.
@@ -612,7 +595,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
             Decision::Finalize => None,
 
             // Start the retry interval on the first poll, including after replay.
-            Decision::Nullify { retry, .. } => {
+            Decision::Nullify { retry } => {
                 let deadline = *retry.get_or_insert_with(|| now + retry_interval);
                 Some((deadline, TimeoutReason::Retry))
             }
@@ -838,10 +821,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                     !self.decision.is_finalize(),
                     "replayed nullify conflicts with local finalize"
                 );
-                self.decision = Decision::Nullify {
-                    vote: Some(Box::new(nullify.clone())),
-                    retry: None,
-                };
+                self.decision = Decision::Nullify { retry: None };
             }
             Artifact::Finalize(finalize) => {
                 assert!(
@@ -898,7 +878,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(1), View::new(10));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let requested = View::new(3);
 
         assert!(round.request(requested));
@@ -920,7 +900,7 @@ mod tests {
         let at = |secs: u64| t0 + Duration::from_secs(secs);
 
         // Never started: no sample.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         assert!(round.elapsed_since_start(at(5)).is_none());
         assert!(round.elapsed_since_entry(at(5)).is_none());
 
@@ -939,7 +919,7 @@ mod tests {
 
         // Optimistic leader: proposing before entering the view anchors the
         // sample at the proposal.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let proposal = Proposal::new(round_info, View::new(9), Sha256Digest::from([1u8; 32]));
         assert!(round.proposed(at(2), proposal.clone()));
         assert!(round.elapsed_since_entry(at(3)).is_none());
@@ -956,7 +936,7 @@ mod tests {
 
         // Normal leader: the proposal anchors the sample even when the view
         // was entered first, not whichever timestamp is earlier.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         round.mark_entered(at(1));
         assert!(round.proposed(at(3), proposal));
         assert_eq!(
@@ -990,7 +970,7 @@ mod tests {
             Sha256Digest::from([2u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal_a.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal_a.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1047,7 +1027,7 @@ mod tests {
             Sha256Digest::from([2u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal_a.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal_a.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1121,7 +1101,7 @@ mod tests {
         let proposal_y = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
 
         // We are participant 1, and participant 0 is the equivocating leader.
-        let mut round = Round::new(schemes[1].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[1].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
@@ -1169,7 +1149,7 @@ mod tests {
         let proposal_y = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
 
         // We are participant 1, and participant 0 is the equivocating leader.
-        let mut round = Round::new(schemes[1].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[1].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
@@ -1220,7 +1200,7 @@ mod tests {
             Sha256Digest::from([1u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1252,7 +1232,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([9u8; 32]));
 
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // Recover a certificate built entirely from remote votes.
@@ -1291,7 +1271,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([10u8; 32]));
 
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // Recover a certificate built entirely from remote votes.
@@ -1368,8 +1348,8 @@ mod tests {
         )
         .expect("finalization");
 
-        // Replay messages and verify broadcast flags
-        let mut round = Round::new(local_scheme, round);
+        // Recovered votes and certificates both suppress duplicate publication.
+        let mut round = Round::new(Arc::new(local_scheme), round);
         round.set_leader(Participant::new(0));
         round.replay(&Artifact::Notarize(notarize_local));
         assert!(round.broadcast_notarize);
@@ -1400,7 +1380,7 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([40u8; 32]));
         let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round_info).expect("nullify");
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
         round.replay(&Artifact::Nullify(nullify));
         round.replay(&Artifact::Finalize(finalize));
@@ -1417,7 +1397,7 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([40u8; 32]));
         let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round_info).expect("nullify");
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
         round.replay(&Artifact::Finalize(finalize));
         round.replay(&Artifact::Nullify(nullify));
@@ -1440,7 +1420,7 @@ mod tests {
         let notarize_local = Notarize::sign(&local_scheme, proposal.clone()).expect("notarize");
 
         // Replay the local notarize into a fresh round.
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         round.replay(&Artifact::Notarize(notarize_local));
 
@@ -1478,7 +1458,7 @@ mod tests {
     }
 
     #[test]
-    fn construct_nullify_blocked_by_finalize() {
+    fn reserve_nullify_blocked_by_finalize() {
         let mut rng = test_rng();
         let namespace = b"ns";
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, namespace, 4);
@@ -1493,12 +1473,11 @@ mod tests {
         let finalize_local = Finalize::sign(&local_scheme, proposal).expect("finalize");
 
         // Replay finalize and verify nullify is blocked
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         round.replay(&Artifact::Finalize(finalize_local));
 
-        // Check that construct_nullify returns None
-        assert!(round.construct_nullify().is_none());
+        assert!(round.reserve_nullify().is_none());
     }
 
     /// Our nullify vote blocks a later finalize vote for the same view, even
@@ -1512,11 +1491,11 @@ mod tests {
         } = ed25519::fixture(&mut rng, namespace, 4);
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(1));
 
         // Time out before the proposal arrives.
-        assert!(matches!(round.construct_nullify(), Some((false, _))));
+        assert_eq!(round.reserve_nullify(), Some(false));
 
         // A peer notarization and successful certification would otherwise
         // allow a finalize vote.
@@ -1546,7 +1525,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(5), View::new(2));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let start = SystemTime::UNIX_EPOCH;
         let latched = start + Duration::from_secs(1);
         let leader = start + Duration::from_secs(10);
@@ -1574,7 +1553,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(5), View::new(2));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let start = SystemTime::UNIX_EPOCH;
         let retry = Duration::from_secs(5);
 
@@ -1585,10 +1564,7 @@ mod tests {
             None,
         );
         round.latch_timeout(start, TimeoutReason::Inactivity);
-        let (is_retry, first_vote) = round
-            .construct_nullify()
-            .expect("the first timeout must produce a nullify vote");
-        assert!(!is_retry);
+        assert_eq!(round.reserve_nullify(), Some(false));
         assert!(round.construct_finalize().is_none());
 
         // Later deadlines and latches are ignored, and the retry is scheduled
@@ -1609,8 +1585,8 @@ mod tests {
             first
         );
 
-        // A retry reuses the vote and starts a new interval at the next poll.
-        assert_eq!(round.construct_nullify(), Some((true, first_vote)));
+        // A retry starts a new interval at the next poll.
+        assert_eq!(round.reserve_nullify(), Some(true));
         assert_eq!(
             round.next_timeout(start + Duration::from_secs(30), retry, true),
             Some((start + Duration::from_secs(35), TimeoutReason::Retry))
@@ -1627,7 +1603,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1648,7 +1624,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1695,7 +1671,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([7u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.proposed(std::time::UNIX_EPOCH, proposal.clone()));
 
@@ -1731,7 +1707,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1777,7 +1753,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1823,7 +1799,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(1));
 
         // Notarize a proposal the round has never seen, so the slot takes it
@@ -1860,7 +1836,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
 
@@ -1902,7 +1878,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1936,7 +1912,7 @@ mod tests {
         assert!(round.construct_finalize().is_some());
 
         // Our finalize vote blocks a later nullify vote.
-        assert!(round.construct_nullify().is_none());
+        assert!(round.reserve_nullify().is_none());
     }
 
     #[test]
@@ -2005,7 +1981,7 @@ mod tests {
         proposal: &Proposal<Sha256Digest>,
         leader: Participant,
     ) -> Round<TestScheme, Sha256Digest> {
-        let mut round = Round::new(schemes[0].clone(), proposal.round);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), proposal.round);
         round.set_leader(leader);
         let votes: Vec<_> = schemes
             .iter()

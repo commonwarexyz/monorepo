@@ -27,6 +27,7 @@ use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     mem::{replace, take},
+    sync::Arc,
     time::{Duration, SystemTime},
 };
 use tracing::{Span, debug, warn};
@@ -161,7 +162,8 @@ pub struct Config<S: certificate::Scheme, L: Elector<S>> {
 /// is handled by the [crate::simplex::actors::batcher].
 pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> {
     context: E,
-    scheme: S,
+    // Individual signature schemes own the committee keys. Share one roster across all views.
+    scheme: Arc<S>,
     elector: L,
     epoch: Epoch,
 
@@ -180,6 +182,10 @@ pub struct State<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D:
     /// Monotone cursor for the oldest entered, unfinalized view (the anchor of
     /// the stall timeout). See [`Self::next_stall_timeout`].
     stall_anchor: View,
+
+    /// Only the current view can retry a timeout. Replay restores the signed
+    /// vote so a retry never spends a second signing slot.
+    nullify_vote: Option<Box<Nullify<S>>>,
 
     /// Views for which we have voted to nullify.
     ///
@@ -267,7 +273,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let lookahead = Lookahead::new(&cfg.elector.terms());
         Self {
             context,
-            scheme: cfg.scheme,
+            scheme: Arc::new(cfg.scheme),
             elector: cfg.elector,
             epoch: cfg.epoch,
             lookahead,
@@ -281,6 +287,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             genesis: None,
             views: BTreeMap::new(),
             stall_anchor: GENESIS_VIEW,
+            nullify_vote: None,
             nullify_views: BTreeSet::new(),
             nullification_views: BTreeSet::new(),
             failed_certifications: BTreeSet::new(),
@@ -395,6 +402,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         round.open_span();
         round.set_deadlines(leader_deadline, certification_deadline, stall_deadline);
         self.view = view;
+        self.nullify_vote = None;
 
         // Update metrics
         let _ = self.current_view.try_set(view.get());
@@ -440,7 +448,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     fn create_round(&mut self, view: View) -> &mut Round<S, D> {
         self.views
             .entry(view)
-            .or_insert_with(|| Round::new(self.scheme.clone(), Rnd::new(self.epoch, view)))
+            .or_insert_with(|| Round::new(Arc::clone(&self.scheme), Rnd::new(self.epoch, view)))
     }
 
     /// Returns the root span for `view`, or `MISSING_SPAN` if the view is not
@@ -547,18 +555,21 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let (is_retry, nullify, leader) = {
-            let round = self.create_round(view);
-            let (is_retry, nullify) = round.construct_nullify()?;
-            (is_retry, nullify, round.leader().cloned())
-        };
+        let round = self.views.get_mut(&view).expect("current round must exist");
+        if round.reserve_nullify()? {
+            return Some((true, self.nullify_vote.as_deref()?.clone()));
+        }
+
+        // Signing can fail after the timeout has reserved the decision.
+        let vote = Nullify::sign::<D>(self.scheme.as_ref(), Rnd::new(self.epoch, view))?;
+        self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
-        if !is_retry && let Some(leader) = leader {
+        if let Some(leader) = round.leader() {
             self.timeouts
                 .get_or_create(&Timeout::new(&leader.key, reason))
                 .inc();
         }
-        Some((is_retry, nullify))
+        Some((false, vote))
     }
 
     /// Returns the best certificate to help peers enter the current view.
@@ -748,7 +759,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
         // later attempt either.
-        Notarize::sign(&self.scheme, candidate)
+        Notarize::sign(self.scheme.as_ref(), candidate)
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -796,7 +807,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         // The finalize decision stands even if a verifier or exhausted signer cannot sign.
-        Finalize::sign(&self.scheme, candidate)
+        Finalize::sign(self.scheme.as_ref(), candidate)
     }
 
     /// Construct a notarization certificate once the round has quorum.
@@ -888,7 +899,11 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// never advances the view.
     pub fn replay(&mut self, artifact: &Artifact<S, D>) {
         if let Artifact::Nullify(n) = artifact {
+            // A lower view's nullification can skip this vote's view during replay.
             self.nullify_views.insert(n.view());
+            if n.view() == self.view {
+                self.nullify_vote = Some(Box::new(n.clone()));
+            }
         }
         if let Artifact::Nullification(n) = artifact {
             self.nullification_views.insert(n.view());
@@ -3449,11 +3464,23 @@ mod tests {
                     .is_none()
             );
 
-            // Observe a nullification for current view, which advances us to the next view.
+            // A timeout keeps its vote until the view changes.
+            let (retry, vote) = state
+                .construct_nullify(current, TimeoutReason::LeaderTimeout)
+                .unwrap();
+            assert!(!retry);
+            assert_eq!(
+                state.construct_nullify(current, TimeoutReason::Retry),
+                Some((true, vote))
+            );
+
+            // The vote remains journaled, but only the decision is needed in the old round.
             let current_round = Rnd::new(Epoch::new(4), current);
             let current_nullification = build_nullification(&verifier, &schemes, current_round);
             assert!(state.add_nullification(current_nullification));
             assert_eq!(state.current_view(), next);
+            assert!(state.nullify_vote.is_none());
+            assert!(state.nullify_views.contains(&current));
 
             // Past views remain ineligible even if they have a nullification certificate.
             assert!(
