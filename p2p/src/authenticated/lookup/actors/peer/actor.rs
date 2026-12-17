@@ -652,9 +652,9 @@ mod tests {
         });
     }
 
-    /// Checks that the receiver admits two pings at once and holds a third, with the data behind
-    /// it, until the next cell. The quota allows a burst of two and refills one cell every 15
-    /// seconds.
+    /// Checks that the receiver admits two pings without a wait and holds a third, with the data
+    /// behind it, until the next cell. The quota allows a burst of two and refills one cell every
+    /// 15 seconds.
     #[test]
     fn test_ping_quota_admits_a_burst_of_two() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
@@ -699,6 +699,7 @@ mod tests {
             data();
             AppReceiver::recv(&mut app_rx).await.unwrap();
             assert!(context.current() >= start + Duration::from_secs(15));
+            assert!(context.current() < start + Duration::from_secs(16));
         });
     }
 

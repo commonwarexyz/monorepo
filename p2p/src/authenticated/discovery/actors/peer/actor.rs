@@ -160,6 +160,8 @@ where
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let label = metrics::Message::new_bit_vec(&peer);
         let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
+
+        // Peers and NamedPeers share one quota
         let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let mut peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
@@ -295,7 +297,6 @@ where
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
-                            // Peers and NamedPeers share one quota
                             peers_throttle.receive().await;
 
                             // Verify each info under the key its name is
@@ -307,7 +308,6 @@ where
                             tracker.keyed(peers);
                         }
                         types::Payload::NamedPeers(peers) => {
-                            // Peers and NamedPeers share one quota
                             peers_throttle
                                 .receive_as(&received_named_peers, &limited_named_peers)
                                 .await;
@@ -1845,9 +1845,9 @@ mod tests {
         });
     }
 
-    /// Checks that the receiver admits bit vectors at 0, 12 and 16 seconds at once and holds the
-    /// one at 24 seconds until 30 seconds. The quota allows a burst of two and refills one cell
-    /// every 15 seconds.
+    /// Checks that the receiver admits bit vectors sent at 0, 12 and 16 seconds without a wait and
+    /// holds the one sent at 24 seconds until 30 seconds. The quota allows a burst of two and
+    /// refills one cell every 15 seconds.
     #[test]
     fn test_bit_vec_quota_admits_a_burst_of_two() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
