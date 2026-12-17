@@ -128,9 +128,14 @@
 //! On shutdown, the runner refuses new tasks, including dedicated and blocking
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
-//! Dedicated and blocking tasks still running can register I/O until they end.
-//! A first uncached read can await a direct descriptor before registering
-//! its reads. Registered storage writes, syncs, and resizes run to completion
+//! Running dedicated and blocking tasks can still register ring I/O until
+//! they end. Once the blocking pool closes, a dedicated task gets
+//! [`crate::Error::Closed`] for new opens, scans, removals and reopen flushes.
+//! A first uncached read on that task falls back to buffered I/O if it cannot
+//! submit the direct open. Blocking tasks can still run uncontended foreground
+//! storage operations inline.
+//!
+//! Registered storage writes, syncs, and resizes run to completion
 //! even if dropped while queued. Dropping a pending read or network operation
 //! or closing its worker requests cancellation.
 //!
