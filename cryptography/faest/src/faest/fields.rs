@@ -1,165 +1,64 @@
 //! Binary extension fields GF(2^m) and GF(2) linear algebra for FAEST v3.0.
 //!
-//! The x86v4c backend uses PCLMULQDQ for individual products and VPCLMULQDQ for
-//! groups of four. NEON and Armv9 use PMULL. The portable path has a fixed schedule.
+//! Every backend uses `Simd::clmul_u64` (PCLMULQDQ on x86-64-v3, PMULL on NEON/Armv9, and a
+//! fixed-schedule loop on `EmulatedScalar`). The x86v4c backend adds four-wide VPCLMULQDQ.
 
-use commonware_simd::{ClMul, Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{Simd, X86V4C};
 use zeroize::Zeroize;
 
-/// Backend providing 64x64 -> 128-bit carry-less multiplication.
-pub(crate) trait ClmulEngine: Copy {
-    /// Computes two independent 64x64 -> 128-bit carry-less products.
-    fn clmul64x2(self, a: [u64; 2], b: [u64; 2]) -> [(u64, u64); 2];
+/// Carry-less multiplication backend over a [`Simd`] token.
+pub(crate) trait ClmulBackend: Copy {
+    /// Computes the 128-bit carry-less product `(lo, hi)` of `a` and `b`.
+    fn clmul64(self, a: u64, b: u64) -> (u64, u64);
 
-    /// Computes three independent 64x64 -> 128-bit carry-less products.
-    fn clmul64x3(self, a: [u64; 3], b: [u64; 3]) -> [(u64, u64); 3];
-
-    /// Multiplies one word by all four words of a 256-bit polynomial.
-    fn clmul64x4(self, a: u64, b: [u64; 4]) -> [(u64, u64); 4];
-}
-
-/// Kernel parameterized by a [ClmulEngine] for single-dispatch SIMD execution.
-pub(crate) trait ClmulKernel {
-    type Output;
-    fn run<E: ClmulEngine>(self, eng: E) -> Self::Output;
-}
-
-struct ClmulAdapter<K>(K);
-
-impl<S: Simd, K: ClmulKernel> Operation<S> for ClmulAdapter<K> {
-    type Output = K::Output;
-
-    fn portable(self, _simd: S) -> Self::Output {
-        // The emulated carry-less multiply stops at the top set bit. FAEST
-        // multiplies secret operands and must process all 64 bits.
-        self.0.run(PortableClmul)
-    }
-
+    /// Multiplies `a` by each word of `b`, returning four `(lo, hi)` pairs.
     #[inline(always)]
-    fn x86_v4c(self, simd: S) -> Self::Output
-    where
-        S: X86V4C,
-    {
-        self.0.run(HwClmul(simd))
-    }
-
-    #[inline(always)]
-    fn neon(self, simd: S) -> Self::Output
-    where
-        S: Neon,
-    {
-        self.0.run(HwClmul(simd))
-    }
-}
-
-/// Runs `kernel` with the carry-less multiplication backend selected for this CPU.
-#[inline(always)]
-pub(crate) fn dispatch_clmul<K: ClmulKernel>(kernel: K) -> K::Output {
-    dispatch(ClmulAdapter(kernel))
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PortableClmul;
-
-/// Constant-time 64x64 -> 128-bit carry-less multiplication using 4-bit masked steps.
-///
-/// Precomputing `a0 = a`, `a1 = a << 1`, `a2 = a << 2`, `a3 = a << 3` lets each iteration
-/// process 4 bits of `b` in parallel without lookup tables or secret-dependent branches.
-#[inline(always)]
-fn clmul64_portable(a: u64, b: u64) -> (u64, u64) {
-    let a0 = u128::from(a);
-    let a1 = a0 << 1;
-    let a2 = a0 << 2;
-    let a3 = a0 << 3;
-    let mut prod = 0u128;
-    let mut i = 0u32;
-    while i < 64 {
-        let nib = (b >> i) & 0x0f;
-        let m0 = 0u128.wrapping_sub(u128::from(nib & 1));
-        let m1 = 0u128.wrapping_sub(u128::from((nib >> 1) & 1));
-        let m2 = 0u128.wrapping_sub(u128::from((nib >> 2) & 1));
-        let m3 = 0u128.wrapping_sub(u128::from((nib >> 3) & 1));
-        let term = (a0 & m0) ^ (a1 & m1) ^ (a2 & m2) ^ (a3 & m3);
-        prod ^= term << i;
-        i += 4;
-    }
-    (prod as u64, (prod >> 64) as u64)
-}
-
-impl ClmulEngine for PortableClmul {
-    #[inline(always)]
-    fn clmul64x2(self, a: [u64; 2], b: [u64; 2]) -> [(u64, u64); 2] {
-        [clmul64_portable(a[0], b[0]), clmul64_portable(a[1], b[1])]
-    }
-
-    #[inline(always)]
-    fn clmul64x3(self, a: [u64; 3], b: [u64; 3]) -> [(u64, u64); 3] {
+    fn clmul64x4(self, a: u64, b: [u64; 4]) -> [(u64, u64); 4] {
         [
-            clmul64_portable(a[0], b[0]),
-            clmul64_portable(a[1], b[1]),
-            clmul64_portable(a[2], b[2]),
+            self.clmul64(a, b[0]),
+            self.clmul64(a, b[1]),
+            self.clmul64(a, b[2]),
+            self.clmul64(a, b[3]),
         ]
+    }
+}
+
+/// Uses [`Simd::clmul_u64`] for individual 64x64 carry-less products.
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarClmul<S: Simd>(pub S);
+
+impl<S: Simd> ClmulBackend for ScalarClmul<S> {
+    #[inline(always)]
+    fn clmul64(self, a: u64, b: u64) -> (u64, u64) {
+        let p = self.0.clmul_u64(a, b);
+        (p as u64, (p >> 64) as u64)
+    }
+}
+
+/// Uses VPCLMULQDQ to batch four 64x64 carry-less products on `X86V4C`.
+#[derive(Clone, Copy)]
+pub(crate) struct V4cClmul<S: X86V4C>(pub S);
+
+impl<S: X86V4C> ClmulBackend for V4cClmul<S> {
+    #[inline(always)]
+    fn clmul64(self, a: u64, b: u64) -> (u64, u64) {
+        let p = self.0.clmul_u64(a, b);
+        (p as u64, (p >> 64) as u64)
     }
 
     #[inline(always)]
     fn clmul64x4(self, a: u64, b: [u64; 4]) -> [(u64, u64); 4] {
+        const { assert!(S::U64_LANES == 8) };
+        let x = self.0.u64_splat(a);
+        let y = self.0.u64_load(&[b[0], 0, b[1], 0, b[2], 0, b[3], 0]);
+        let products = self.0.u64_clmul::<0, 0>(x, y);
+        let mut words = [0; 8];
+        self.0.u64_store(products, &mut words);
         [
-            clmul64_portable(a, b[0]),
-            clmul64_portable(a, b[1]),
-            clmul64_portable(a, b[2]),
-            clmul64_portable(a, b[3]),
-        ]
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct HwClmul<S: ClMul>(pub S);
-
-impl<S: ClMul> ClmulEngine for HwClmul<S> {
-    #[inline(always)]
-    fn clmul64x2(self, a: [u64; 2], b: [u64; 2]) -> [(u64, u64); 2] {
-        let p0 = self.0.clmul_u64(a[0], b[0]);
-        let p1 = self.0.clmul_u64(a[1], b[1]);
-        [
-            (p0 as u64, (p0 >> 64) as u64),
-            (p1 as u64, (p1 >> 64) as u64),
-        ]
-    }
-
-    #[inline(always)]
-    fn clmul64x3(self, a: [u64; 3], b: [u64; 3]) -> [(u64, u64); 3] {
-        let p0 = self.0.clmul_u64(a[0], b[0]);
-        let p1 = self.0.clmul_u64(a[1], b[1]);
-        let p2 = self.0.clmul_u64(a[2], b[2]);
-        [
-            (p0 as u64, (p0 >> 64) as u64),
-            (p1 as u64, (p1 >> 64) as u64),
-            (p2 as u64, (p2 >> 64) as u64),
-        ]
-    }
-
-    #[inline(always)]
-    fn clmul64x4(self, a: u64, b: [u64; 4]) -> [(u64, u64); 4] {
-        // VPCLMULQDQ multiplies the low words of four 128-bit lanes at once.
-        if S::U64_LANES == 8 {
-            let x = self.0.u64_splat(a);
-            let y = self.0.u64_load(&[b[0], 0, b[1], 0, b[2], 0, b[3], 0]);
-            let products = self.0.u64_clmul::<0, 0>(x, y);
-            let mut words = [0; 8];
-            self.0.u64_store(products, &mut words);
-            return core::array::from_fn(|i| (words[2 * i], words[2 * i + 1]));
-        }
-
-        // A 128-bit register holds a single product.
-        let p0 = self.0.clmul_u64(a, b[0]);
-        let p1 = self.0.clmul_u64(a, b[1]);
-        let p2 = self.0.clmul_u64(a, b[2]);
-        let p3 = self.0.clmul_u64(a, b[3]);
-        [
-            (p0 as u64, (p0 >> 64) as u64),
-            (p1 as u64, (p1 >> 64) as u64),
-            (p2 as u64, (p2 >> 64) as u64),
-            (p3 as u64, (p3 >> 64) as u64),
+            (words[0], words[1]),
+            (words[2], words[3]),
+            (words[4], words[5]),
+            (words[6], words[7]),
         ]
     }
 }
@@ -240,15 +139,15 @@ pub(crate) trait BinaryField: Copy + Default + Zeroize {
     /// Coefficients of a polynomial product before reduction modulo the field polynomial.
     type Product: Default + AsMut<[u64]> + IntoIterator<Item = u64>;
 
-    fn product<E: ClmulEngine>(self, rhs: Self, eng: E) -> Self::Product;
+    fn product<E: ClmulBackend>(self, rhs: Self, eng: E) -> Self::Product;
     fn reduce(product: Self::Product) -> Self;
 
     #[inline(always)]
-    fn mul<E: ClmulEngine>(self, rhs: Self, eng: E) -> Self {
+    fn mul<E: ClmulBackend>(self, rhs: Self, eng: E) -> Self {
         Self::reduce(self.product(rhs, eng))
     }
 
-    fn mul_64<E: ClmulEngine>(self, rhs: u64, eng: E) -> Self;
+    fn mul_64<E: ClmulBackend>(self, rhs: u64, eng: E) -> Self;
     fn square(self) -> Self;
     fn mul_bit(self, bit: u8) -> Self;
 
@@ -267,7 +166,7 @@ pub(crate) trait BinaryField: Copy + Default + Zeroize {
     }
 
     #[inline(always)]
-    fn byte_combine<E: ClmulEngine>(x: &[Self], eng: E) -> Self {
+    fn byte_combine<E: ClmulBackend>(x: &[Self], eng: E) -> Self {
         // Reduction is linear over GF(2), so all seven products share one reduction.
         let mut acc = Self::Product::default();
         for (alpha, &xi) in Self::ALPHA.iter().zip(&x[1..8]) {
@@ -319,7 +218,7 @@ pub(crate) trait BinaryField: Copy + Default + Zeroize {
     }
 
     #[inline(always)]
-    fn byte_combine_sq<E: ClmulEngine>(x: &[Self], eng: E) -> Self {
+    fn byte_combine_sq<E: ClmulBackend>(x: &[Self], eng: E) -> Self {
         let sq = Self::sq_bit(x);
         Self::byte_combine(&sq, eng)
     }
@@ -463,11 +362,10 @@ impl BinaryField for Bf128 {
     type Product = [u64; 4];
 
     #[inline(always)]
-    fn product<E: ClmulEngine>(self, rhs: Self, eng: E) -> Self::Product {
-        let [p00, p11, pm] = eng.clmul64x3(
-            [self.0[0], self.0[1], self.0[0] ^ self.0[1]],
-            [rhs.0[0], rhs.0[1], rhs.0[0] ^ rhs.0[1]],
-        );
+    fn product<E: ClmulBackend>(self, rhs: Self, eng: E) -> Self::Product {
+        let p00 = eng.clmul64(self.0[0], rhs.0[0]);
+        let p11 = eng.clmul64(self.0[1], rhs.0[1]);
+        let pm = eng.clmul64(self.0[0] ^ self.0[1], rhs.0[0] ^ rhs.0[1]);
         let mid0 = pm.0 ^ p00.0 ^ p11.0;
         let mid1 = pm.1 ^ p00.1 ^ p11.1;
         [p00.0, p00.1 ^ mid0, p11.0 ^ mid1, p11.1]
@@ -480,8 +378,9 @@ impl BinaryField for Bf128 {
     }
 
     #[inline(always)]
-    fn mul_64<E: ClmulEngine>(self, rhs: u64, eng: E) -> Self {
-        let [p0, p1] = eng.clmul64x2([self.0[0], self.0[1]], [rhs, rhs]);
+    fn mul_64<E: ClmulBackend>(self, rhs: u64, eng: E) -> Self {
+        let p0 = eng.clmul64(self.0[0], rhs);
+        let p1 = eng.clmul64(self.0[1], rhs);
         let mut c = [p0.0, p0.1 ^ p1.0, p1.1];
         reduce_pentanomial::<2, 3, 1, 2, 7>(&mut c);
         Self([c[0], c[1]])
@@ -635,12 +534,18 @@ impl BinaryField for Bf192 {
     type Product = [u64; 6];
 
     #[inline(always)]
-    fn product<E: ClmulEngine>(self, rhs: Self, eng: E) -> Self::Product {
+    fn product<E: ClmulBackend>(self, rhs: Self, eng: E) -> Self::Product {
         let a = self.0;
         let b = rhs.0;
-        let [p00, p01, p02] = eng.clmul64x3([a[0]; 3], b);
-        let [p10, p11, p12] = eng.clmul64x3([a[1]; 3], b);
-        let [p20, p21, p22] = eng.clmul64x3([a[2]; 3], b);
+        let p00 = eng.clmul64(a[0], b[0]);
+        let p01 = eng.clmul64(a[0], b[1]);
+        let p02 = eng.clmul64(a[0], b[2]);
+        let p10 = eng.clmul64(a[1], b[0]);
+        let p11 = eng.clmul64(a[1], b[1]);
+        let p12 = eng.clmul64(a[1], b[2]);
+        let p20 = eng.clmul64(a[2], b[0]);
+        let p21 = eng.clmul64(a[2], b[1]);
+        let p22 = eng.clmul64(a[2], b[2]);
         [
             p00.0,
             p00.1 ^ p01.0 ^ p10.0,
@@ -658,8 +563,10 @@ impl BinaryField for Bf192 {
     }
 
     #[inline(always)]
-    fn mul_64<E: ClmulEngine>(self, rhs: u64, eng: E) -> Self {
-        let [p0, p1, p2] = eng.clmul64x3(self.0, [rhs; 3]);
+    fn mul_64<E: ClmulBackend>(self, rhs: u64, eng: E) -> Self {
+        let p0 = eng.clmul64(self.0[0], rhs);
+        let p1 = eng.clmul64(self.0[1], rhs);
+        let p2 = eng.clmul64(self.0[2], rhs);
         let mut c = [p0.0, p0.1 ^ p1.0, p1.1 ^ p2.0, p2.1];
         reduce_pentanomial::<3, 4, 1, 2, 7>(&mut c);
         Self([c[0], c[1], c[2]])
@@ -834,7 +741,7 @@ impl BinaryField for Bf256 {
     type Product = [u64; 8];
 
     #[inline(always)]
-    fn product<E: ClmulEngine>(self, rhs: Self, eng: E) -> Self::Product {
+    fn product<E: ClmulBackend>(self, rhs: Self, eng: E) -> Self::Product {
         let a = self.0;
         let b = rhs.0;
         let mut c = [0u64; 8];
@@ -855,7 +762,7 @@ impl BinaryField for Bf256 {
     }
 
     #[inline(always)]
-    fn mul_64<E: ClmulEngine>(self, rhs: u64, eng: E) -> Self {
+    fn mul_64<E: ClmulBackend>(self, rhs: u64, eng: E) -> Self {
         let [p0, p1, p2, p3] = eng.clmul64x4(rhs, self.0);
         let mut c = [p0.0, p0.1 ^ p1.0, p1.1 ^ p2.0, p2.1 ^ p3.0, p3.1];
         reduce_pentanomial::<4, 5, 2, 5, 10>(&mut c);
@@ -882,7 +789,7 @@ impl BinaryField for Bf256 {
 
 /// Computes FAEST-128 leaf universal hash in GF(2^384) modulo X^384 + X^12 + X^3 + X^2 + 1.
 #[inline(always)]
-pub(crate) fn leaf_hash_128_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
+pub(crate) fn leaf_hash_128_with<E: ClmulBackend>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
     let mut u = [0u64; 6];
     for (i, w) in u.iter_mut().enumerate() {
         *w = u64::from_le_bytes(uhash[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -896,7 +803,9 @@ pub(crate) fn leaf_hash_128_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: 
     for chunk in [0usize, 2, 4] {
         let u0 = u[chunk];
         let u1 = u[chunk + 1];
-        let [p00, p11, pm] = eng.clmul64x3([u0, u1, u0 ^ u1], [x0[0], x0[1], x0_sum]);
+        let p00 = eng.clmul64(u0, x0[0]);
+        let p11 = eng.clmul64(u1, x0[1]);
+        let pm = eng.clmul64(u0 ^ u1, x0_sum);
         let mid0 = pm.0 ^ p00.0 ^ p11.0;
         let mid1 = pm.1 ^ p00.1 ^ p11.1;
         c[chunk] ^= p00.0;
@@ -912,7 +821,7 @@ pub(crate) fn leaf_hash_128_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: 
 }
 
 #[inline(always)]
-pub(crate) fn leaf_hash_192_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
+pub(crate) fn leaf_hash_192_with<E: ClmulBackend>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
     let mut u = [0u64; 9];
     for (i, w) in u.iter_mut().enumerate() {
         *w = u64::from_le_bytes(uhash[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -924,7 +833,9 @@ pub(crate) fn leaf_hash_192_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: 
     ];
     let mut c = [0u64; 12];
     for i in 0..9 {
-        let [p0, p1, p2] = eng.clmul64x3([u[i]; 3], x0);
+        let p0 = eng.clmul64(u[i], x0[0]);
+        let p1 = eng.clmul64(u[i], x0[1]);
+        let p2 = eng.clmul64(u[i], x0[2]);
         c[i] ^= p0.0;
         c[i + 1] ^= p0.1 ^ p1.0;
         c[i + 2] ^= p1.1 ^ p2.0;
@@ -938,7 +849,7 @@ pub(crate) fn leaf_hash_192_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: 
 }
 
 #[inline(always)]
-pub(crate) fn leaf_hash_256_with<E: ClmulEngine>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
+pub(crate) fn leaf_hash_256_with<E: ClmulBackend>(h: &mut [u8], uhash: &[u8], x: &[u8], eng: E) {
     let mut u = [0u64; 12];
     for (i, w) in u.iter_mut().enumerate() {
         *w = u64::from_le_bytes(uhash[i * 8..(i + 1) * 8].try_into().unwrap());
@@ -1119,7 +1030,7 @@ pub(crate) fn bf2_poly_mul(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{Operation, Simd, check_consistent};
+    use commonware_simd::Simd;
     use core::array;
 
     /// Compare field products and leaf hashes across the SIMD backends.
@@ -1142,52 +1053,43 @@ mod tests {
         let x: [u8; 128] = array::from_fn(|i| (i as u8).wrapping_mul(53).wrapping_add(3));
 
         // Compare field products and leaf hashes at all three security levels.
-        check_consistent(|| {
-            struct FieldCheck {
-                a: [u64; 4],
-                b: [u64; 4],
-                uh: [u8; 96],
-                x: [u8; 128],
+        struct FieldCheck {
+            a: [u64; 4],
+            b: [u64; 4],
+            uh: [u8; 96],
+            x: [u8; 128],
+        }
+        impl FieldCheck {
+            fn run<E: ClmulBackend>(&self, eng: E) -> ([u64; 9], [u8; 48], [u8; 72], [u8; 96]) {
+                let m128 = Bf128([self.a[0], self.a[1]]).mul(Bf128([self.b[0], self.b[1]]), eng);
+                let m192 = Bf192([self.a[0], self.a[1], self.a[2]])
+                    .mul(Bf192([self.b[0], self.b[1], self.b[2]]), eng);
+                let m256 = Bf256(self.a).mul(Bf256(self.b), eng);
+                let mut h128 = [0u8; 48];
+                let mut h192 = [0u8; 72];
+                let mut h256 = [0u8; 96];
+                leaf_hash_128_with(&mut h128, &self.uh[..48], &self.x[..64], eng);
+                leaf_hash_192_with(&mut h192, &self.uh[..72], &self.x[..96], eng);
+                leaf_hash_256_with(&mut h256, &self.uh[..96], &self.x[..128], eng);
+                let words = [
+                    m128.0[0], m128.0[1], m192.0[0], m192.0[1], m192.0[2], m256.0[0], m256.0[1],
+                    m256.0[2], m256.0[3],
+                ];
+                (words, h128, h192, h256)
             }
-            impl FieldCheck {
-                fn run<E: ClmulEngine>(&self, eng: E) -> ([u64; 9], [u8; 48], [u8; 72], [u8; 96]) {
-                    let m128 =
-                        Bf128([self.a[0], self.a[1]]).mul(Bf128([self.b[0], self.b[1]]), eng);
-                    let m192 = Bf192([self.a[0], self.a[1], self.a[2]])
-                        .mul(Bf192([self.b[0], self.b[1], self.b[2]]), eng);
-                    let m256 = Bf256(self.a).mul(Bf256(self.b), eng);
-                    let mut h128 = [0u8; 48];
-                    let mut h192 = [0u8; 72];
-                    let mut h256 = [0u8; 96];
-                    leaf_hash_128_with(&mut h128, &self.uh[..48], &self.x[..64], eng);
-                    leaf_hash_192_with(&mut h192, &self.uh[..72], &self.x[..96], eng);
-                    leaf_hash_256_with(&mut h256, &self.uh[..96], &self.x[..128], eng);
-                    let words = [
-                        m128.0[0], m128.0[1], m192.0[0], m192.0[1], m192.0[2], m256.0[0],
-                        m256.0[1], m256.0[2], m256.0[3],
-                    ];
-                    (words, h128, h192, h256)
-                }
+        }
+        impl<S: Simd> commonware_simd::Operation<S> for &FieldCheck {
+            type Output = ([u64; 9], [u8; 48], [u8; 72], [u8; 96]);
+            fn portable(self, simd: S) -> Self::Output {
+                self.run(ScalarClmul(simd))
             }
-            impl<S: Simd> Operation<S> for FieldCheck {
-                type Output = ([u64; 9], [u8; 48], [u8; 72], [u8; 96]);
-                fn portable(self, _simd: S) -> Self::Output {
-                    self.run(PortableClmul)
-                }
-                fn x86_v4c(self, simd: S) -> Self::Output
-                where
-                    S: X86V4C,
-                {
-                    self.run(HwClmul(simd))
-                }
-                fn neon(self, simd: S) -> Self::Output
-                where
-                    S: Neon,
-                {
-                    self.run(HwClmul(simd))
-                }
+            fn x86_v4c(self, simd: S) -> Self::Output
+            where
+                S: X86V4C,
+            {
+                self.run(V4cClmul(simd))
             }
-            FieldCheck { a, b, uh, x }
-        });
+        }
+        commonware_simd::check_dispatch(&FieldCheck { a, b, uh, x });
     }
 }

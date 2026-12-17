@@ -5,7 +5,7 @@
 
 use super::{
     fields::{
-        ClmulEngine, ClmulKernel, dispatch_clmul, get_bit, leaf_hash_128_with, leaf_hash_192_with,
+        ClmulBackend, ScalarClmul, V4cClmul, get_bit, leaf_hash_128_with, leaf_hash_192_with,
         leaf_hash_256_with,
     },
     params::{IV_SIZE, MAX_LAMBDA_BYTES, Params},
@@ -108,11 +108,9 @@ fn leaf_hash_batch(
         lambda: usize,
     }
 
-    impl ClmulKernel for LeafHashBatch<'_> {
-        type Output = ();
-
+    impl LeafHashBatch<'_> {
         #[inline(always)]
-        fn run<E: ClmulEngine>(self, eng: E) {
+        fn run<E: ClmulBackend>(self, eng: E) {
             let lb = self.lambda / 8;
             let com_size = 3 * lb;
             let prg_stride = 4 * lb;
@@ -130,7 +128,24 @@ fn leaf_hash_batch(
         }
     }
 
-    dispatch_clmul(LeafHashBatch {
+    impl<S: commonware_simd::Simd> commonware_simd::Operation<S> for LeafHashBatch<'_> {
+        type Output = ();
+
+        #[inline(always)]
+        fn portable(self, simd: S) {
+            self.run(ScalarClmul(simd));
+        }
+
+        #[inline(always)]
+        fn x86_v4c(self, simd: S)
+        where
+            S: commonware_simd::X86V4C,
+        {
+            self.run(V4cClmul(simd));
+        }
+    }
+
+    commonware_simd::dispatch(LeafHashBatch {
         sd_out,
         com_out,
         prg_buf,
