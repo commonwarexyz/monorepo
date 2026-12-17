@@ -1,5 +1,6 @@
 {
-  "range-383-middle-34-opaque-4-to-37-byte-operations": "108363",
-  "singleton-383-last-opaque-12-byte-operation": "15544",
-  "sparse-383-three-opaque-4-25-12-byte-operations": "78467"
+  "range-383-full-opaque-4-to-37-byte-operations": "1018274",
+  "range-383-middle-34-opaque-4-to-37-byte-operations": "103556",
+  "singleton-383-last-opaque-12-byte-operation": "10397",
+  "sparse-383-three-opaque-4-25-12-byte-operations": "67387"
 }

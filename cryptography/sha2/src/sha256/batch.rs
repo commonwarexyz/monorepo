@@ -1,9 +1,6 @@
 //! Single-threaded hashing of independent messages.
 
-use super::{
-    IV, check_length, compress_many_x86_v4c,
-    message::{Arm, Intel, Kernel, Portable, equal},
-};
+use super::{IV, check_length, compress_many_x86_v4c, message::equal};
 use crate::batch::for_each_group;
 use commonware_simd::{
     Neon, Operation, Simd, X86V4C, dispatch,
@@ -32,7 +29,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
     #[inline(never)]
     fn portable(self, _: S) {
         for (&message, dst) in self.inputs.iter().zip(self.out) {
-            *dst = equal::<_, Portable, 1>(EmulatedScalar, [message])[0];
+            *dst = equal::<_, 1>(EmulatedScalar, [message])[0];
         }
     }
 
@@ -47,7 +44,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
         if self.inputs.len() >= minimum {
             wide(simd, self.inputs, self.out);
         } else {
-            narrow::<_, Intel>(simd, self.inputs, self.out);
+            narrow(simd, self.inputs, self.out);
         }
     }
 
@@ -60,22 +57,22 @@ impl<S: Simd> Operation<S> for Group<'_> {
         let (quads, tail) = self.inputs.as_chunks::<4>();
         let (dst, rest) = self.out.as_chunks_mut::<4>();
         for (quad, dst) in quads.iter().zip(dst) {
-            *dst = equal::<_, Arm, 4>(simd, *quad);
+            *dst = equal::<_, 4>(simd, *quad);
         }
-        narrow::<_, Arm>(simd, tail, rest);
+        narrow(simd, tail, rest);
     }
 }
 
 /// Interleave two SHA instruction streams, then take an odd tail on its own.
 #[inline(always)]
-fn narrow<S: Simd, K: Kernel<S>>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
+fn narrow<S: Simd>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     let (pairs, tail) = messages.as_chunks::<2>();
     let (dst, last) = out.as_chunks_mut::<2>();
     for (pair, dst) in pairs.iter().zip(dst) {
-        *dst = equal::<_, K, 2>(simd, *pair);
+        *dst = equal::<_, 2>(simd, *pair);
     }
     if let [input] = tail {
-        last[0] = equal::<_, K, 1>(simd, [input])[0];
+        last[0] = equal::<_, 1>(simd, [input])[0];
     }
 }
 
@@ -87,29 +84,79 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     inputs[..messages.len()].copy_from_slice(messages);
     let len = inputs[0].len();
     check_length(len as u64);
-    let mut state = IV.map(|w| simd.u32_splat(w));
+    let mut state = [simd.u32_splat(0); 8];
+    for (dst, &w) in state.iter_mut().zip(&IV) {
+        *dst = simd.u32_splat(w);
+    }
 
-    // Spell out the rows to keep the loads in the AVX-512 target-feature scope.
+    // Expand each row inline to keep every load in the AVX-512 target-feature scope.
     macro_rules! rows {
-        ($load:expr) => {{
-            let load_row = $load;
+        ($m:ident => $body:expr) => {{
             [
-                load_row(inputs[0]),
-                load_row(inputs[1]),
-                load_row(inputs[2]),
-                load_row(inputs[3]),
-                load_row(inputs[4]),
-                load_row(inputs[5]),
-                load_row(inputs[6]),
-                load_row(inputs[7]),
-                load_row(inputs[8]),
-                load_row(inputs[9]),
-                load_row(inputs[10]),
-                load_row(inputs[11]),
-                load_row(inputs[12]),
-                load_row(inputs[13]),
-                load_row(inputs[14]),
-                load_row(inputs[15]),
+                {
+                    let $m = inputs[0];
+                    $body
+                },
+                {
+                    let $m = inputs[1];
+                    $body
+                },
+                {
+                    let $m = inputs[2];
+                    $body
+                },
+                {
+                    let $m = inputs[3];
+                    $body
+                },
+                {
+                    let $m = inputs[4];
+                    $body
+                },
+                {
+                    let $m = inputs[5];
+                    $body
+                },
+                {
+                    let $m = inputs[6];
+                    $body
+                },
+                {
+                    let $m = inputs[7];
+                    $body
+                },
+                {
+                    let $m = inputs[8];
+                    $body
+                },
+                {
+                    let $m = inputs[9];
+                    $body
+                },
+                {
+                    let $m = inputs[10];
+                    $body
+                },
+                {
+                    let $m = inputs[11];
+                    $body
+                },
+                {
+                    let $m = inputs[12];
+                    $body
+                },
+                {
+                    let $m = inputs[13];
+                    $body
+                },
+                {
+                    let $m = inputs[14];
+                    $body
+                },
+                {
+                    let $m = inputs[15];
+                    $body
+                },
             ]
         }};
     }
@@ -119,7 +166,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
     // Load a row per input and transpose once per block.
     let full = len / 64;
     for i in 0..full {
-        let rows = rows!(|m: &[u8]| simd.u32_load_be(&m[i * 64..]));
+        let rows = rows!(m => simd.u32_load_be(&m[i * 64..]));
         state = compress_many_x86_v4c(simd, &state, transpose_16x16(simd, rows));
     }
 
@@ -132,7 +179,7 @@ fn wide<S: X86V4C>(simd: S, messages: &[&[u8]], out: &mut [[u8; 32]]) {
         let mut pad = [0; 64];
         pad[rem] = 0x80;
         let pad = simd.u8_load(&pad);
-        let rows = rows!(|m: &[u8]| {
+        let rows = rows!(m => {
             let data = simd.u8_load_partial(&m[full * 64..]);
             simd.u8_as_u32(simd.u8_shuffle128(simd.u8_or(data, pad), mask))
         });

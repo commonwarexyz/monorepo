@@ -77,6 +77,7 @@ commonware_macros::stability_scope!(BETA {
     pub mod prefetch;
     pub mod probability;
     pub use probability::Probability;
+    pub mod radix;
     pub mod range;
     pub mod sampling;
 

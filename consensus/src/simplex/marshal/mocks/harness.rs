@@ -64,7 +64,7 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Quota, Runner, Spawner, Storage, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
+    mocks::{DeferredRemoveContext, DelayedSyncContext, PendingSyncs, next_pending_sync},
     telemetry::metrics::{
         MetricsExt as _,
         histogram::{Buckets, Timed},
@@ -232,12 +232,14 @@ pub(crate) type HeldMarshal<V> = mailbox::Receiver<Message<S, V, K>>;
 
 /// Returns a marshal mailbox that no actor serves and the receiver that holds its messages.
 ///
-/// A request sent through the mailbox stays unanswered until the test answers it.
+/// The reader task is absent, so even height lookups reach the held actor mailbox.
 pub(crate) fn held_marshal<V: Variant>(
     context: deterministic::Context,
 ) -> (Mailbox<S, V>, HeldMarshal<V>) {
-    let (sender, receiver) = mailbox::new(context, NZUsize!(16));
-    (Mailbox::new(sender, NZUsize!(1)), receiver)
+    let (sender, receiver) = mailbox::new(context.child("actor"), NZUsize!(16));
+    let (reader, _) = mailbox::new(context.child("reader"), NZUsize!(1));
+    let mailbox = Mailbox::new(sender, reader, NZUsize!(1));
+    (mailbox, receiver)
 }
 
 /// Receives the next message, which must hand a proposal to marshal at its lock-in broadcast,
@@ -408,8 +410,7 @@ pub struct ValidatorSetup<H: TestHarness, Ver: Verifier = S> {
 }
 
 impl<H: TestHarness, Ver: Verifier> ValidatorSetup<H, Ver> {
-    /// Aborts the marshal actor and releases the validator's storage, as a crash would, so a
-    /// later setup can reopen the same partition.
+    /// Aborts and joins the marshal actor to simulate a validator crash.
     pub async fn crash(self) {
         self.actor_handle.abort();
         let _ = self.actor_handle.await;
@@ -3553,12 +3554,8 @@ pub fn genesis_emitted_once<H: TestHarness>() {
         );
         assert!(setup.application.blocks().contains_key(&Height::zero()));
 
-        // Let marshal persist the height-zero acknowledgement before restart.
-        context.sleep(Duration::from_millis(10)).await;
-        setup.actor_handle.abort();
-        drop(setup.mailbox);
-        drop(setup.extra);
-        context.sleep(Duration::from_millis(10)).await;
+        // Restart from the durable genesis acknowledgement.
+        setup.crash().await;
 
         let restart = H::setup_validator_with(
             context
@@ -3852,9 +3849,12 @@ pub fn prune_finalized_archives<H: TestHarness>() {
             );
         }
 
+        // Each processed query runs on the actor after the preceding prune.
+        let processed = Some(Processed::Block(Height::new(20)));
+
         // Requests above the processed height are ignored.
         mailbox.prune(Height::new(25));
-        context.sleep(Duration::from_millis(50)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..=20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_some(),
@@ -3864,7 +3864,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning keeps the requested height and removes older sections.
         mailbox.prune(Height::new(10));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 1..10u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),
@@ -3889,7 +3889,7 @@ pub fn prune_finalized_archives<H: TestHarness>() {
 
         // Pruning at the processed height keeps the processed block.
         mailbox.prune(Height::new(20));
-        context.sleep(Duration::from_millis(100)).await;
+        assert_eq!(mailbox.get_processed().await, processed);
         for i in 10..20u64 {
             assert!(
                 mailbox.get_block(Height::new(i)).await.is_none(),
@@ -4172,9 +4172,9 @@ pub fn reject_stale_block_delivery_after_floor_update<H: TestHarness>() {
             no_handles.as_mut_slice(),
         )
         .await;
-        // Barrier: mailbox messages are FIFO, so this confirms `set_floor`
-        // has been processed before we re-enable the delayed delivery path.
-        let _ = victim_mailbox.get_finalization(floor).await;
+
+        // Wait for the actor to handle `set_floor` before restoring delayed delivery.
+        let _ = victim_mailbox.get_processed().await;
 
         // Restore attacker -> victim traffic so delayed resolver responses can arrive.
         oracle
@@ -5581,7 +5581,12 @@ pub fn finalize_same_height_different_views<H: TestHarness>() {
         // Test that a validator receiving BOTH finalizations handles it correctly
         H::report_finalization(&mut handles[0].mailbox, finalization_v2.clone()).await;
         H::report_finalization(&mut handles[1].mailbox, finalization_v1.clone()).await;
-        context.sleep(Duration::from_millis(100)).await;
+
+        // A height lookup can hit the original certificate before the actor handles
+        // the second report. Each actor answers this request in mailbox order.
+        for handle in &handles {
+            let _ = handle.mailbox.get_processed().await;
+        }
 
         // Validator 0 should still have the original finalization (v1)
         let fin0_after = handles[0]
@@ -6644,6 +6649,96 @@ pub fn cache_finalization_syncs(metrics: &str) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// A verified write acknowledged while an older view section awaits deletion must survive
+/// a crash. Its finalization alone must then be enough to deliver the block.
+pub fn restart_during_view_prune<H: TestHarness>() {
+    // Park only the actor's cache deletions. The finalized stores run normally.
+    const PREFIX: &str = "restart-during-view-prune";
+    let start = async |context: &deterministic::Context, provider: P| {
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(context, PREFIX).await;
+        let (storage, deletes) = DeferredRemoveContext::new(context.child("marshal"));
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let config = Config {
+            prunable_items_per_section: NZU64!(4),
+            view_retention: ViewDelta::new(1),
+            ..actor_config::<H>(PREFIX, provider, NZUsize!(1))
+        };
+        let marshal = start_actor::<H, _, _, _>(
+            &storage,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        (marshal, application, deletes)
+    };
+
+    // Start at genesis with an application that acknowledges one block at a time.
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, retired, next), checkpoint) = runner.start_and_recover(async |mut context| {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(schemes[0].clone());
+        let (mut marshal, application, deletes) = start(&context, provider.clone()).await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+
+        // Acknowledging view 6 prunes behind view 5, keeping one earlier view.
+        //
+        // views     1 2 3 | 4 5 6 7
+        //           prune | retain
+        let [processed @ .., next] = finalized_chain::<H, 7>(&schemes);
+        let retired = Round::new(Epoch::zero(), View::new(3));
+        for pair @ (block, finalization) in &processed {
+            assert!(deletes.is_empty());
+            assert!(
+                marshal
+                    .mailbox
+                    .verified(finalization.round(), block.clone().into())
+                    .await
+            );
+            H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+            assert_processed_block_is_covered(&context, &marshal, &application, pair).await;
+        }
+
+        // The verified block and finalization batches stay parked through the next receipt.
+        assert_eq!(deletes.len(), 2);
+        assert!(marshal.mailbox.get_verified(retired).await.is_none());
+        assert!(
+            marshal
+                .mailbox
+                .verified(next.1.round(), next.0.clone().into())
+                .await
+        );
+        assert_eq!(deletes.len(), 2);
+        (provider, retired, next)
+    });
+
+    deterministic::Runner::from(checkpoint).start(async |context| {
+        // The old section reappears without rolling back application progress.
+        let (mut marshal, application, _) = start(&context, provider).await;
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(6)))
+        );
+        assert!(marshal.mailbox.get_verified(retired).await.is_some());
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_verified(next.1.round())
+                .await
+                .map(application_encoding::<H>),
+            Some(application_encoding::<H>(next.0.clone().into()))
+        );
+
+        // Supply only the certificate. Processing the recovered block prunes the old view again.
+        H::report_finalization(&mut marshal.mailbox, next.1.clone()).await;
+        assert_processed_block_is_covered(&context, &marshal, &application, &next).await;
+        assert!(marshal.mailbox.get_verified(retired).await.is_none());
+    });
 }
 
 /// Runs the interrupted-sync restore for a finalization that consensus reported. The crash

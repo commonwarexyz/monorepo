@@ -3009,19 +3009,12 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_spawn_blocking<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
+    fn test_spawn_blocking<R: Runner>(#[case] runner: R)
+    where
         R::Context: Spawner,
     {
         runner.start(|context| async move {
-            let context = match execution {
-                Execution::Dedicated => context.dedicated(),
-                Execution::Shared(blocking) => context.shared(blocking),
-            };
-
-            let handle = context.spawn(|_| async move { 42 });
+            let handle = context.shared(true).spawn(|_| async move { 42 });
             let result = handle.await;
             assert!(matches!(result, Ok(42)));
         });

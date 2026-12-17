@@ -76,6 +76,7 @@ commonware-bench.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 rstest.workspace = true
 serde_json.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [features]
 default = []

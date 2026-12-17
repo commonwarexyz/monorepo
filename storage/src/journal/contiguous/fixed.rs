@@ -148,12 +148,12 @@ use super::{
     checkpoint::Checkpoint,
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error, authenticated,
         contiguous::{Many, Mutable, metrics::Metrics},
         decode_sync,
-        durability::Barrier,
+        durability::{Barrier, sync_handle},
     },
 };
 use bytes::Bytes;
@@ -161,11 +161,11 @@ use commonware_codec::{
     CodecFixedShared, Copying, DecodeExt as _, Error as CodecError, ReadExt as _, Viewing,
 };
 use commonware_runtime::{
-    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
+    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, Widen, futures::try_join_all};
-use futures::{FutureExt as _, Stream};
+use futures::Stream;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, btree_map::Entry},
@@ -458,7 +458,7 @@ pub(super) struct Inner<E: Context, A> {
     metrics: Arc<Metrics<E>>,
 
     /// The known-durable size of the journal.
-    barrier: Barrier,
+    barrier: Barrier<2>,
 
     _phantom: PhantomData<A>,
 }
@@ -1286,12 +1286,12 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// Begin durably persisting the data blobs.
     pub(super) async fn start_data_sync(
         mut self: Box<Self>,
-    ) -> Result<(Box<Self>, Handle<()>), Error> {
-        let (blobs, handle) = self.blobs.start_sync().await?;
+    ) -> Result<(Box<Self>, [Option<SyncCompletion>; 2]), Error> {
+        let (blobs, writes) = self.blobs.start_syncs().await?;
         self.blobs = blobs;
-        let completion: SyncCompletion = handle.boxed().shared();
-        self.barrier.record(self.retained.end, completion.clone());
-        Ok((self, Handle::from_future(completion)))
+        self.barrier
+            .record_writes(self.retained.end, writes.clone());
+        Ok((self, writes))
     }
 
     /// Begin raising the recovery watermark toward `size`, capped at the barrier.
@@ -1314,11 +1314,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = journal.barrier.boundary();
         let (journal, watermark) = journal.start_watermark_sync(size).await?;
 
-        // Completion requires the data and any watermark advance this call started to be durable.
-        let handle = Handle::from_future(async move {
-            data.await?;
-            watermark.await
-        });
+        // A watermark for an earlier prefix can fail while this call's data is pending.
+        let handle = sync_handle(data.into_iter().flatten().chain([watermark.share_sync()]));
         Ok((journal, handle))
     }
 
@@ -1999,6 +1996,25 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         warm.run()
     }
 
+    /// Add to `warm`, as far as `budget` allows, each blob's bytes from the first of `positions`
+    /// (strictly increasing) through the last.
+    pub(super) fn push_spans(
+        &self,
+        positions: &[u64],
+        warm: &mut super::blobs::Warm<E::Blob>,
+        budget: &mut super::blobs::Budget,
+    ) {
+        let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
+        for (run, blob, first) in self.immutable_runs(positions) {
+            let (lo, hi) = (positions[run.start], positions[run.end - 1]);
+            let span = (
+                (lo - first).saturating_mul(item_size),
+                (hi - lo + 1).saturating_mul(item_size),
+            );
+            warm.push(blob, [span], budget);
+        }
+    }
+
     /// Validate a position to be read. It must lie within the readable range.
     const fn validate_readable(&self, pos: u64) -> Result<(), Error> {
         if pos >= self.retained.end {
@@ -2416,7 +2432,6 @@ impl<E: Context, A: CodecFixedShared> Mutable for Journal<E, A> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<E: Context, A: CodecFixedShared + 'static> super::Snapshottable for Journal<E, A> {
     type Reader = Reader<'static, E, A>;
 

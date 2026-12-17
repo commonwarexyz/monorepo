@@ -136,7 +136,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
 
         Some(Attestation {
             signer: *index,
-            signature: signature.into(),
+            signature: Lazy::encoded(signature),
         })
     }
 
@@ -255,7 +255,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
 
         Ok(Certificate {
             signers,
-            signature: Lazy::from(signature),
+            signature: Lazy::encoded(signature),
         })
     }
 

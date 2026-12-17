@@ -28,7 +28,7 @@
 
 #[commonware_macros::stability(ALPHA)]
 use super::manager::stored_names;
-use super::manager::{Config as ManagerConfig, Manager, WriteFactory};
+use super::manager::{Config as ManagerConfig, Manager, SectionSyncs, WriteFactory};
 use crate::{
     Context,
     journal::{Error, frame},
@@ -38,20 +38,22 @@ use bytes::Buf as _;
 use bytes::Bytes;
 use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
 use commonware_cryptography::{Crc32, crc32};
-#[cfg(any(test, feature = "test-utils"))]
-use commonware_runtime::WriteOptions;
-#[commonware_macros::stability(ALPHA)]
-use commonware_runtime::buffer::Snapshot;
-// Shared by the ALPHA reader and the test-only corrupt_frame helper.
 #[cfg_attr(
+    // Tests also need storage access to corrupt frames without the standalone reader API.
     not(any(test, feature = "test-utils")),
     commonware_macros::stability(ALPHA)
 )]
-use commonware_runtime::{Blob, ReadOptions, Storage};
-use commonware_runtime::{BufMut, Error as RError, Handle};
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use commonware_runtime::Storage;
+#[cfg(any(test, feature = "test-utils"))]
+use commonware_runtime::WriteOptions;
+use commonware_runtime::{Blob, BufMut, Error as RError, Handle, ReadOptions, buffer::Snapshot};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
+use zstd::zstd_safe::compress_bound;
 
 /// Physical overhead appended to every frame: the CRC32 of the frame's data.
 pub(crate) const CHECKSUM_SIZE: usize = crc32::Digest::SIZE;
@@ -128,21 +130,18 @@ fn coalesced_runs(
 
 /// An owned read-only view of one Glob section with a fixed byte extent.
 ///
-/// Appends do not extend this reader's bounds. Dropping the glob or removing its section does
-/// not invalidate the reader, so a removed or pruned section's blob stays open, holding its file
-/// descriptor and disk space, until every clone of the reader drops. Truncating into its extent
-/// makes reads of the affected bytes unspecified; callers must finish those reads before reusing
-/// their locations. While a reader
-/// is alive, reopening its section (for example through [Recovery::init]) fails with
-/// [RError::BlobAlreadyOpen] unless the section was removed first. Clone a reader to share it.
-#[commonware_macros::stability(ALPHA)]
+/// The reader keeps its original bounds across appends, removal and glob drop. Finish reads before
+/// truncating or reusing their byte ranges.
+///
+/// Drop all readers before reopening a retained section through [Recovery::init] to avoid
+/// [RError::BlobAlreadyOpen]. A removed section keeps its file descriptor and disk space until the
+/// last handle drops.
 pub struct Reader<B: Blob, V: Codec> {
     snapshot: Snapshot<B>,
     compressed: bool,
     codec_config: V::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
@@ -153,7 +152,6 @@ impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob, V: CodecShared> Reader<B, V> {
     /// Open an existing section for reading without Glob recovery.
     ///
@@ -161,6 +159,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     /// opening, and keep the captured bytes unchanged while reading. For an appendable glob, use
     /// [Glob::snapshot] instead. Missing sections return [Error::SectionOutOfRange] without
     /// creating a blob.
+    #[commonware_macros::stability(ALPHA)]
     pub async fn open(
         context: &impl Storage<Blob = B>,
         cfg: Config<V::Cfg>,
@@ -225,6 +224,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     ///
     /// Coalesced reads are limited to `max_batch_bytes`. A single frame larger than this
     /// budget is read alone.
+    #[commonware_macros::stability(ALPHA)]
     pub async fn get_many(
         &self,
         locations: &[(u64, u32)],
@@ -290,18 +290,49 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         })
     }
 
+    /// Reserve the exact batch size for uncompressed values. Compressed frames reserve
+    /// the zstd bound and checksum one frame at a time.
+    fn frame_buffer(&self, values: &[&V]) -> Result<Vec<u8>, Error> {
+        if self.compression.is_some() {
+            return Ok(Vec::new());
+        }
+
+        // Each indexed length includes its checksum. The entire buffer must fit in one Vec.
+        let mut capacity = 0usize;
+        for value in values {
+            let size = value
+                .encode_size()
+                .checked_add(CHECKSUM_SIZE)
+                .and_then(|len| u32::try_from(len).ok())
+                .ok_or(Error::ValueTooLarge)?;
+            capacity = capacity
+                .checked_add(size as usize)
+                .filter(|&len| len <= isize::MAX as usize)
+                .ok_or(Error::SizeOverflow)?;
+        }
+        Ok(Vec::with_capacity(capacity))
+    }
+
     /// Append the frame of `value` to `out`, returning the frame size.
     ///
-    /// A frame is the value's codec output (zstd-compressed at `compression`, if any) followed
-    /// by the CRC32 of those bytes.
-    fn frame(compression: Option<u8>, value: &V, out: &mut Vec<u8>) -> Result<u32, Error> {
+    /// A frame is the value's codec output (optionally zstd-compressed) followed by the CRC32
+    /// of those bytes.
+    fn frame(&self, value: &V, out: &mut Vec<u8>) -> Result<u32, Error> {
+        // The buffer must fit the compression bound. Only the stored length must fit the index.
         let start = out.len();
-        if let Some(level) = compression {
-            frame::compress_into(level, &value.encode(), out)?;
+        if let Some(level) = self.compression {
+            let encoded = value.encode();
+            let max_frame_len = compress_bound(encoded.len())
+                .checked_add(CHECKSUM_SIZE)
+                .filter(|&len| len <= isize::MAX as usize - start)
+                .ok_or(Error::SizeOverflow)?;
+            out.reserve(max_frame_len);
+            frame::compress_into(level, &encoded, out)?;
         } else {
-            out.reserve(value.encode_size() + CHECKSUM_SIZE);
             value.write(out);
         }
+
+        // Checksum only this frame's stored payload.
         let checksum = Crc32::checksum(&out[start..]);
         out.put_u32(checksum);
         u32::try_from(out.len() - start).map_err(|_| Error::ValueTooLarge)
@@ -330,31 +361,29 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 
     /// See [Glob::append].
     async fn append(&mut self, section: u64, value: &V) -> Result<(u64, u32), Error> {
-        let mut frame = Vec::new();
-        let size = Self::frame(self.compression, value, &mut frame)?;
+        let mut frame = self.frame_buffer(&[value])?;
+        let size = self.frame(value, &mut frame)?;
         let offset = self.write_frames(section, frame).await?;
         Ok((offset, size))
     }
 
     /// See [Glob::append_many].
     #[commonware_macros::stability(ALPHA)]
-    async fn append_many<'a>(
+    async fn append_many(
         &mut self,
         section: u64,
-        values: impl IntoIterator<Item = &'a V>,
-    ) -> Result<Vec<(u64, u32)>, Error>
-    where
-        V: 'a,
-    {
-        let values = values.into_iter();
-        let mut frames = Vec::new();
-        let mut locations = Vec::with_capacity(values.size_hint().0);
+        values: Vec<&V>,
+    ) -> Result<Vec<(u64, u32)>, Error> {
+        if values.is_empty() {
+            return Err(Error::EmptyAppend);
+        }
+
+        // Record offsets relative to the batch until the writer assigns its starting offset.
+        let mut frames = self.frame_buffer(&values)?;
+        let mut locations = Vec::with_capacity(values.len());
         for value in values {
             let start = frames.len() as u64;
-            locations.push((start, Self::frame(self.compression, value, &mut frames)?));
-        }
-        if locations.is_empty() {
-            return Err(Error::EmptyAppend);
+            locations.push((start, self.frame(value, &mut frames)?));
         }
 
         // The write rejects a batch whose end overflows, so no frame offset can.
@@ -407,7 +436,6 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     }
 
     /// See [Glob::capture].
-    #[commonware_macros::stability(ALPHA)]
     fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         let writer = self
             .manager
@@ -545,14 +573,11 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     /// Returns each value's `(offset, size)` in input order, or [Error::EmptyAppend] for no
     /// values.
     #[commonware_macros::stability(ALPHA)]
-    pub(super) async fn append_many<'a>(
+    pub(super) async fn append_many(
         mut self,
         section: u64,
-        values: impl IntoIterator<Item = &'a V>,
-    ) -> Result<(Self, Vec<(u64, u32)>), Error>
-    where
-        V: 'a,
-    {
+        values: Vec<&V>,
+    ) -> Result<(Self, Vec<(u64, u32)>), Error> {
         let locations = self.0.append_many(section, values).await?;
         Ok((self, locations))
     }
@@ -572,7 +597,6 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a missing section.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(self, section: u64) -> Result<(Self, Reader<E::Blob, V>), Error> {
         let (glob, handle) = self.start_sync(section).await?;
         let reader = glob.capture(section)?;
@@ -582,9 +606,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// The reader reads the blob directly, so it needs every value of `section` flushed: returns
-    /// [Error::SectionNotFlushed] while any is buffered.
-    #[commonware_macros::stability(ALPHA)]
+    /// Returns [Error::SectionNotFlushed] if any values are still buffered. The reader reads
+    /// directly from the blob.
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
     }
@@ -619,6 +642,16 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         Ok((self, handle))
     }
 
+    /// Keep the section identities for pairing index and value receipts.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        let writes;
+        (self.0.manager, writes) = self.0.manager.start_syncs(sections).await?;
+        Ok((self, writes))
+    }
+
     /// Sync all sections to disk.
     pub async fn sync_all(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync_all().await?;
@@ -628,6 +661,16 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     /// Get the current size of a section (including buffered data).
     pub fn size(&self, section: u64) -> Result<u64, Error> {
         self.0.size(section)
+    }
+
+    /// Add released sections to the archive's ordered removal batch.
+    pub(super) async fn release(
+        mut self,
+        min: u64,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        Ok(self)
     }
 
     /// Remove sections below `min` and reject access to them until restart.
@@ -778,7 +821,7 @@ pub async fn corrupt_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::Encode as _;
+    use commonware_codec::{Buf, Encode as _, EncodeSize, Error as CodecError, Read, Write};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner, Supervisor as _, deterministic,
@@ -789,6 +832,7 @@ mod tests {
     };
     use commonware_utils::{NZUsize, probability};
     use rand::Rng as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use zstd::bulk::compress;
 
     /// Open every value section.
@@ -843,7 +887,7 @@ mod tests {
                     .unwrap();
                 recordings.clear();
                 let (glob, locations) = glob
-                    .append_many(7, values.iter())
+                    .append_many(7, values.iter().collect())
                     .await
                     .expect("batch append failed");
                 assert_eq!(recordings.snapshot().writes.len(), 1);
@@ -927,7 +971,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let glob = init_glob::<_, u32>(context, test_cfg()).await.unwrap();
             assert!(matches!(
-                glob.append_many(0, std::iter::empty()).await,
+                glob.append_many(0, Vec::new()).await,
                 Err(Error::EmptyAppend)
             ));
         });
@@ -945,7 +989,7 @@ mod tests {
                 let glob = init_glob::<_, [u8; 64]>(context.child("glob"), cfg.clone())
                     .await
                     .unwrap();
-                let (glob, _) = glob.append_many(0, values.iter()).await.unwrap();
+                let (glob, _) = glob.append_many(0, values.iter().collect()).await.unwrap();
                 let (glob, _, _) = glob.append(0, &values[0]).await.unwrap();
                 drop(glob.sync(0).await.unwrap());
 
@@ -1540,6 +1584,30 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_compressed_frame_reserves_checksum() {
+        deterministic::Runner::default().start(|context| async move {
+            // Exercise the frame writer shared by single and batched appends.
+            let cfg = Config {
+                compression: Some(3),
+                ..test_cfg()
+            };
+            let glob = init_glob(context, cfg).await.unwrap();
+
+            // Leave the buffer one byte short of the largest frame, including its checksum.
+            let value = [0u8; 64];
+            let max_frame_len = compress_bound(value.encode_size()) + CHECKSUM_SIZE;
+            let mut frames = Vec::with_capacity(max_frame_len);
+            let start = frames.capacity() - (max_frame_len - 1);
+            frames.resize(start, 0);
+
+            // The stored frame fits, so only the full reservation forces the buffer to grow.
+            glob.0.frame(&value, &mut frames).unwrap();
+            assert!(frames.len() - start < max_frame_len);
+            assert!(frames.capacity() - start >= max_frame_len);
+        });
+    }
+
+    #[test_traced]
     fn test_glob_compressed_entries_match_reference_format() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
@@ -1854,6 +1922,88 @@ mod tests {
             assert!(matches!(result, Err(Error::ChecksumMismatch(_, _))));
 
             glob.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    #[derive(Debug, Default)]
+    struct CountingValue {
+        value: u32,
+        reported_size: Option<usize>,
+        size_calls: AtomicUsize,
+        writes: AtomicUsize,
+    }
+
+    impl EncodeSize for CountingValue {
+        fn encode_size(&self) -> usize {
+            self.size_calls.fetch_add(1, Ordering::Relaxed);
+            self.reported_size
+                .unwrap_or_else(|| self.value.encode_size())
+        }
+    }
+
+    impl Write for CountingValue {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.value.write(buf);
+        }
+    }
+
+    impl Read for CountingValue {
+        type Cfg = ();
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &()) -> Result<Self, CodecError> {
+            Ok(Self {
+                value: u32::read_cfg(buf, cfg)?,
+                ..Self::default()
+            })
+        }
+    }
+
+    #[test_traced]
+    fn test_append_many_uncompressed_sizes_once_and_rejects_oversized_frame() {
+        deterministic::Runner::default().start(|context| async move {
+            // A single append sizes its value once.
+            let glob = init_glob(context.child("glob"), test_cfg())
+                .await
+                .expect("Failed to init glob");
+            let single = CountingValue::default();
+            let (glob, _, _) = glob.append(1, &single).await.unwrap();
+            assert_eq!(single.size_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(single.writes.load(Ordering::Relaxed), 1);
+
+            // Every value in the batch is sized and written once.
+            let values: Vec<_> = (0..12u32)
+                .map(|value| CountingValue {
+                    value,
+                    ..Default::default()
+                })
+                .collect();
+            let (glob, locations) = glob
+                .append_many(1, values.iter().collect())
+                .await
+                .expect("append_many failed");
+            assert_eq!(locations.len(), values.len());
+            for (value, &(offset, size)) in values.iter().zip(&locations) {
+                assert_eq!(value.size_calls.load(Ordering::Relaxed), 1);
+                assert_eq!(value.writes.load(Ordering::Relaxed), 1);
+                assert_eq!(glob.get(1, offset, size).await.unwrap().value, value.value);
+            }
+
+            // The checksum pushes the second frame past u32::MAX. Stop before writing the first.
+            let first = CountingValue::default();
+            let oversized = CountingValue {
+                reported_size: Some(u32::MAX as usize),
+                ..Default::default()
+            };
+            let batch = vec![&first, &oversized, &oversized];
+            assert!(matches!(
+                glob.append_many(1, batch).await,
+                Err(Error::ValueTooLarge)
+            ));
+            assert_eq!(first.size_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(oversized.size_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(first.writes.load(Ordering::Relaxed), 0);
+            assert_eq!(oversized.writes.load(Ordering::Relaxed), 0);
         });
     }
 }

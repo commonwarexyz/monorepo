@@ -6,7 +6,7 @@
 //! slab of registrations and a hierarchical wheel of their deadlines
 //! ([`Wheel`] with 1024 ns ticks), plus a published bound that is never later
 //! than their earliest live firing time. The pool owns every pool worker's
-//! timers, so that peers can reach them, and a dedicated worker owns private
+//! timers, so that peers can reach them, and a solo worker owns private
 //! ones.
 //!
 //! Three types divide the state. [`Timers`] is the shared part: the lock, the
@@ -20,7 +20,7 @@
 //! worker, acting through its [`WorkerTimers`].
 //!
 //! Timers count time in nanoseconds since their origin, an instant given at
-//! their creation. A pool's timers share the pool's origin, and a dedicated
+//! their creation. A pool's timers share the pool's origin, and a solo
 //! worker's take the instant of their creation. Registration converts a
 //! deadline to that count, zero for one before the origin, which is due at
 //! once, and the wheel rounds it up to its firing time, never before the
@@ -91,7 +91,7 @@
 //! stored waker's identity and is of one of two kinds. One is a runtime
 //! task's waker. The other is the waker that the polling thread's worker
 //! polls its root with, which serves the runner's root future and the task of
-//! a dedicated worker, and which gives a registration an identity only when
+//! a solo worker, and which gives a registration an identity only when
 //! that thread stores it. Only the sleep writes its registration's waker, and
 //! every other party that ends a waiting registration whose sleep can still
 //! poll it (expiry, rescue, closure) advances the timers' epoch inside its
@@ -183,7 +183,7 @@
 //! is held. An owner that is still draining a backlog keeps it, since a
 //! rescuer's wakes join the rescuer's run queue, and a run queue they overflow
 //! moves its newest runnables, such as a task that has just requeued itself,
-//! behind the backlog in the global queue. A dedicated worker's timers are
+//! behind the backlog in the global queue. A solo worker's timers are
 //! private, so no peer checks them.
 //!
 //! A parked worker, or one spinning idle before it parks, runs no service pass
@@ -340,11 +340,22 @@ impl ServiceClock {
         Self { now, stale: false }
     }
 
+    /// Read the clock, shifted by any test offset on this thread.
+    #[inline]
+    fn read_clock() -> Instant {
+        let now = Instant::now();
+
+        #[cfg(test)]
+        let now = now + tests::clock_offset();
+
+        now
+    }
+
     /// Read the clock as the new service time, which is no longer stale, and
     /// return it.
     #[inline]
     pub fn sample(&mut self) -> Instant {
-        self.now = Instant::now();
+        self.now = Self::read_clock();
         self.stale = false;
         self.now
     }
@@ -373,7 +384,7 @@ impl ServiceClock {
         // After an idle wait the clock decides, and its reading becomes the
         // current service time for the first polls that follow.
         if self.stale {
-            self.now = Instant::now();
+            self.now = Self::read_clock();
             self.stale = false;
             return deadline <= self.now;
         }
@@ -384,7 +395,7 @@ impl ServiceClock {
         // to be ahead without a clock read.
         let now = self.now;
         deadline <= now
-            || (!created.is_some_and(|created| now <= created) && deadline <= Instant::now())
+            || (!created.is_some_and(|created| now <= created) && deadline <= Self::read_clock())
     }
 }
 
@@ -748,6 +759,7 @@ impl Timers {
     fn lock(&self) -> MutexGuard<'_, Registrations> {
         #[cfg(test)]
         tests::count_lock();
+
         self.guard()
     }
 
@@ -1451,6 +1463,7 @@ pub mod tests {
     use futures::{FutureExt as _, poll};
     use std::{
         cell::Cell,
+        marker::PhantomData,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             OnceLock, Weak,
@@ -1529,6 +1542,34 @@ pub mod tests {
     thread_local! {
         /// Locks taken by [`Timers::lock`] on this thread.
         static LOCKS: Cell<usize> = const { Cell::new(0) };
+
+        /// Offset added to [`ServiceClock`] readings on this thread.
+        static CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// Resets this thread's [`ServiceClock`] offset on drop.
+    pub struct ClockReset(PhantomData<*const ()>);
+
+    impl Drop for ClockReset {
+        fn drop(&mut self) {
+            CLOCK_OFFSET.set(Duration::ZERO);
+        }
+    }
+
+    /// Keep a guard on the caller's stack that resets this thread's
+    /// [`ServiceClock`] offset when the test scope exits.
+    pub const fn reset_clock_on_drop() -> ClockReset {
+        ClockReset(PhantomData)
+    }
+
+    /// Shift [`ServiceClock`] readings on this thread forward by `offset`.
+    pub fn advance_clock(offset: Duration) {
+        CLOCK_OFFSET.set(CLOCK_OFFSET.get() + offset);
+    }
+
+    /// Offset added to [`ServiceClock`] readings on this thread.
+    pub(super) fn clock_offset() -> Duration {
+        CLOCK_OFFSET.get()
     }
 
     impl ServiceClock {
@@ -1536,7 +1577,7 @@ pub mod tests {
         /// first poll does.
         fn current(&mut self) -> Instant {
             if self.stale {
-                self.now = Instant::now();
+                self.now = Self::read_clock();
                 self.stale = false;
             }
             self.now
@@ -1553,6 +1594,11 @@ pub mod tests {
         /// The cached bound.
         const fn next(&self) -> u64 {
             self.next
+        }
+
+        /// Postpone this worker's checks of its peers' timers.
+        pub fn defer_rescue_until(&mut self, deadline: Instant) {
+            self.rescue_at = deadline;
         }
 
         /// Register a timer that is already due, at the timers' origin, so the
