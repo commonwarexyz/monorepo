@@ -226,7 +226,7 @@ pub mod fuzz {
         sample::fuzz::{reference_matrix, reference_noise},
     };
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
 
     /// The inputs of one stream.
     #[derive(Debug)]
@@ -365,7 +365,7 @@ pub mod fuzz {
                         .map(|_| Input::arbitrary(u))
                         .collect::<arbitrary::Result<Vec<_>>>()?;
                     let expected: Vec<Output> = streams.iter().map(Input::expected).collect();
-                    assert_eq!(commonware_simd::check_dispatch(&Streams(streams)), expected);
+                    assert_eq!(check_dispatch(&Streams(streams)), expected);
                 }
             }
             Ok(())

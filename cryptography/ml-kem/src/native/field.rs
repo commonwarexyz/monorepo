@@ -142,6 +142,7 @@ pub fn reduce<S: Simd>(simd: S, a: S::U16) -> S::U16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_simd::check_dispatch;
 
     #[test]
     fn constants() {
@@ -189,7 +190,7 @@ mod tests {
     /// passes lanes below `10q` only.
     #[test]
     fn every_lane_reduces() {
-        let reduced = commonware_simd::check_dispatch(&Reduce);
+        let reduced = check_dispatch(&Reduce);
         for (a, reduced) in (0..=u16::MAX).zip(reduced) {
             assert_eq!(reduced, a % Q, "lane {a}");
         }
@@ -203,7 +204,7 @@ mod tests {
     #[test]
     fn every_product() {
         for w in 0..Q {
-            let products = commonware_simd::check_dispatch(&MulShoup(w));
+            let products = check_dispatch(&MulShoup(w));
             for (a, product) in (0..1 << 15).zip(products) {
                 assert!(
                     product < 2 * Q && product % Q == mul(a % Q, w),

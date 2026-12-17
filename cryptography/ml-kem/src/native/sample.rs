@@ -689,6 +689,7 @@ pub mod fuzz {
 
     use super::*;
     use arbitrary::{Arbitrary, Unstructured};
+    use commonware_simd::check_dispatch;
     use sha3::{
         Shake128, Shake256,
         digest::{ExtendableOutput as _, Update as _, XofReader as _},
@@ -873,17 +874,17 @@ pub mod fuzz {
                     }
                     let block = bytes.as_chunks::<8>().0;
                     let block = core::array::from_fn(|word| u64::from_le_bytes(block[word]));
-                    let coefficients = commonware_simd::check_dispatch(&Reject { block, room });
+                    let coefficients = check_dispatch(&Reject { block, room });
                     assert_eq!(coefficients, kept[..room.min(kept.len())]);
                 }
                 Self::Binomial2 => {
                     let words = sums(u, N, 2)?;
-                    let poly = commonware_simd::check_dispatch(&Binomial2(words.clone()));
+                    let poly = check_dispatch(&Binomial2(words.clone()));
                     assert_eq!(poly.0.as_slice(), reference_binomial(&bytes(&words), 2));
                 }
                 Self::Binomial3 => {
                     let words = sums(u, N / 2, 3)?;
-                    let coefficients = commonware_simd::check_dispatch(&Binomial3(words.clone()));
+                    let coefficients = check_dispatch(&Binomial3(words.clone()));
                     assert_eq!(coefficients, reference_binomial(&bytes(&words), 3));
                 }
             }

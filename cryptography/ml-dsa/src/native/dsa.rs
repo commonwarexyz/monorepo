@@ -496,7 +496,7 @@ pub mod fuzz {
     use super::*;
     use crate::native::{MlDsa44, MlDsa65, MlDsa87};
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
     use core::marker::PhantomData;
 
     /// Generates a key from a seed, signs a message, and verifies the signature and the signature
@@ -552,7 +552,7 @@ pub mod fuzz {
         /// Checks that every backend agrees, accepts the signature, and rejects the signature with
         /// one bit flipped.
         fn check(self) {
-            let (public_key, signature, valid, changed) = commonware_simd::check_dispatch(&self);
+            let (public_key, signature, valid, changed) = check_dispatch(&self);
             assert_eq!(public_key.len(), P::PUBLIC_KEY);
             assert_eq!(signature.len(), P::SIGNATURE);
             assert!(valid, "a signature must verify under its key");
@@ -624,7 +624,7 @@ pub mod fuzz {
         /// Checks that every backend agrees and rejects the signature. Accepting it would take a
         /// forgery.
         fn check(self) {
-            let valid = commonware_simd::check_dispatch(&self);
+            let valid = check_dispatch(&self);
             assert!(!valid, "a signature of arbitrary bytes must not verify");
         }
     }

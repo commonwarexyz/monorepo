@@ -618,7 +618,7 @@ pub mod fuzz {
     use super::*;
     use crate::native::poly::fuzz::{poly, polys};
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
 
     /// FIPS 203, Algorithm 9.
     fn reference_forward(f: &mut [u16; N]) {
@@ -774,14 +774,14 @@ pub mod fuzz {
             match self {
                 Self::Forward => {
                     let input = poly(u, Q)?;
-                    let output = commonware_simd::check_dispatch(&Forward(input.clone()));
+                    let output = check_dispatch(&Forward(input.clone()));
                     let mut expected = input.0;
                     reference_forward(&mut expected);
                     assert_eq!(output.0, expected);
                 }
                 Self::Inverse => {
                     let input = poly(u, Q)?;
-                    let output = commonware_simd::check_dispatch(&Inverse(input.clone()));
+                    let output = check_dispatch(&Inverse(input.clone()));
                     let mut expected = input.0;
                     reference_inverse(&mut expected);
                     assert_eq!(output.0, expected.map(|value| field::mul(value, field::R)));
@@ -790,8 +790,7 @@ pub mod fuzz {
                     let terms = u.int_in_range(0..=MAX_TERMS)?;
                     let scaled = u.arbitrary()?;
                     let (a, b) = (polys(u, terms, Q)?, polys(u, terms, Q)?);
-                    let output =
-                        commonware_simd::check_dispatch(&Dot(a.clone(), b.clone(), scaled));
+                    let output = check_dispatch(&Dot(a.clone(), b.clone(), scaled));
                     let unscale = if scaled {
                         1
                     } else {
@@ -808,7 +807,7 @@ pub mod fuzz {
                 }
                 Self::Multiply => {
                     let (a, b) = (poly(u, Q)?, poly(u, Q)?);
-                    let product = commonware_simd::check_dispatch(&Multiply(a.clone(), b.clone()));
+                    let product = check_dispatch(&Multiply(a.clone(), b.clone()));
                     assert_eq!(product.0, schoolbook(&a.0, &b.0));
                 }
             }

@@ -97,7 +97,7 @@ pub mod fuzz {
 
     use super::*;
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
 
     /// Draws a polynomial with every coefficient below `bound`.
     ///
@@ -168,8 +168,7 @@ pub mod fuzz {
                 Self::Arithmetic => {
                     let len = u.int_in_range(0..=2)?;
                     let (a, b) = (polys(u, len, Q)?, polys(u, len, Q)?);
-                    let (sum, difference) =
-                        commonware_simd::check_dispatch(&Arithmetic(a.clone(), b.clone()));
+                    let (sum, difference) = check_dispatch(&Arithmetic(a.clone(), b.clone()));
                     for (((a, b), sum), difference) in a.iter().zip(&b).zip(&sum).zip(&difference) {
                         for i in 0..N {
                             assert_eq!(sum.0[i], (a.0[i] + b.0[i]) % Q);

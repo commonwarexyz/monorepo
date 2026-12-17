@@ -326,6 +326,7 @@ mod tests {
     use super::*;
     use crate::slh_dsa::{ADRS_LEN, MAX_N};
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use core::array;
 
     struct RunJobs {
@@ -396,7 +397,7 @@ mod tests {
 
     fn check_jobs(job: &RunJobs) {
         let n = job.pk_seed.len();
-        let got = commonware_simd::check_dispatch(job);
+        let got = check_dispatch(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
             assert_eq!(
                 got[..n],
