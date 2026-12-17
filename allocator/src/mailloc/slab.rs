@@ -389,13 +389,15 @@ impl<'a> Owned<'a> {
         //
         //     slots 62..130    word 0    word 1    word 2
         //     bits to set      62..64    0..64     0..2
-        for i in start / 64..end.div_ceil(64) {
+        let mut i = start / 64;
+        while i < end.div_ceil(64) {
             let below = start.saturating_sub(i * 64);
             let above = (i * 64 + 64).saturating_sub(end);
             let mask = (u64::MAX << below) & (u64::MAX >> above);
             let word = &slab.bits[i];
             debug_assert_eq!(word.get() & mask, 0, "a block came back twice");
             word.set(word.get() | mask);
+            i += 1;
         }
         slab.free_len.set(slab.free_len.get() + count as u32);
         slab.cursor.set(slab.cursor.get().min((start / 64) as u16));
