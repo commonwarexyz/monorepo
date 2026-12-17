@@ -1015,7 +1015,7 @@ pub(crate) fn bf2_poly_mul(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::Simd;
+    use commonware_simd::{Simd, check_dispatch};
     use core::array;
 
     /// Compare field products and leaf hashes across the SIMD backends.
@@ -1064,6 +1064,6 @@ mod tests {
                 (words, h128, h192, h256)
             }
         }
-        commonware_simd::check_dispatch(&FieldCheck { a, b, uh, x });
+        check_dispatch(&FieldCheck { a, b, uh, x });
     }
 }
