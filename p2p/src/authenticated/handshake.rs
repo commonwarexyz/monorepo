@@ -173,7 +173,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limits_both() {
+    fn counts_only_ip_when_both_quotas_are_exhausted() {
         let metrics = check_rate_limits(Quota::per_hour(NZU32!(1)), Quota::per_hour(NZU32!(1)));
         assert!(
             metrics.contains("handshake_ip_rate_limited_total 3"),
