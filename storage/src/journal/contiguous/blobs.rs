@@ -585,6 +585,11 @@ impl Budget {
         })
     }
 
+    /// Whether [Self::admit] has skipped a range, after which it skips every later one.
+    pub(super) const fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
     /// consecutive ranges once. Once a range does not fit, every later range is skipped.
     pub(super) fn admit<B: RBlob>(

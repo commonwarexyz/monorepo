@@ -1950,6 +1950,25 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         warm.run()
     }
 
+    /// Add to `warm`, as far as `budget` allows, each blob's bytes from the first of `positions`
+    /// (strictly increasing) through the last.
+    pub(super) fn push_spans(
+        &self,
+        positions: &[u64],
+        warm: &mut super::blobs::Warm<E::Blob>,
+        budget: &mut super::blobs::Budget,
+    ) {
+        let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
+        for (run, blob, first) in self.immutable_runs(positions) {
+            let (lo, hi) = (positions[run.start], positions[run.end - 1]);
+            let span = (
+                (lo - first).saturating_mul(item_size),
+                (hi - lo + 1).saturating_mul(item_size),
+            );
+            warm.push(blob, [span], budget);
+        }
+    }
+
     /// Validate a position to be read. It must lie within the readable range.
     const fn validate_readable(&self, pos: u64) -> Result<(), Error> {
         if pos >= self.retained.end {

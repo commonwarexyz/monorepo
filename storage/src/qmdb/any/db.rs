@@ -11,7 +11,7 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::Candidates as _, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -436,8 +436,9 @@ where
     }
 
     /// Return a future that reads the first `candidates` operations at or above `floor` that this
-    /// database counts as active into the page cache, so a later batch can raise the floor without
-    /// storage I/O. A `floor` below the inactivity floor reads from the inactivity floor.
+    /// database counts as active, and possibly the inactive operations between them, into the page
+    /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
+    /// inactivity floor reads from the inactivity floor.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
     /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
@@ -452,15 +453,15 @@ where
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
         let candidates = candidates.min(self.active_keys);
-        let mut locations = Vec::with_capacity(candidates);
-        (&self.bitmap).fill(
-            floor.max(self.inactivity_floor_loc),
+        let mut positions = Vec::with_capacity(candidates);
+        fill_from(
+            &self.bitmap,
+            *floor.max(self.inactivity_floor_loc),
             *self.log.size(),
             candidates,
-            &mut locations,
+            &mut positions,
         );
-        let positions: Vec<u64> = locations.iter().map(|loc| **loc).collect();
-        self.log.prefetch(&positions)
+        self.log.prefetch_dense(&positions)
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
