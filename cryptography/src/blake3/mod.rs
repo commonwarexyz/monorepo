@@ -1,7 +1,8 @@
 //! BLAKE3 implementation of the [Hasher] trait.
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
-//! The final batch also hashes any trailing bytes.
+//! The final batch also hashes any trailing bytes. [Hasher::hash_strided] can hash independent
+//! messages up to one chunk wide with the standalone BLAKE3 kernel.
 //!
 //! # Example
 //! ```rust
@@ -98,6 +99,27 @@ impl Hasher for Blake3 {
         crate::hash_batches(messages, 1, strategy, |batch| {
             batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect()
         })
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn strided_layout(len: usize) -> Option<crate::StridedLayout> {
+        if len > commonware_cryptography_blake3::CHUNK_LEN {
+            return None;
+        }
+
+        // AVX-512 interleaves two groups of sixteen. Armv9 pairs two vectors with a scalar.
+        crate::strided::Width {
+            x86_v4c: 32,
+            arm_v9: 9,
+        }
+        .layout(len, 4)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
+        crate::strided::hash_32::<Self, 32>(buffer, stride, len, out, |messages, hashes| {
+            commonware_cryptography_blake3::hash_many_equal(messages, len, hashes);
+        });
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
