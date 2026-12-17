@@ -340,11 +340,20 @@ impl ServiceClock {
         Self { now, stale: false }
     }
 
+    /// Read the clock, shifted by any test offset on this thread.
+    #[inline]
+    fn read_clock() -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + tests::clock_offset();
+        now
+    }
+
     /// Read the clock as the new service time, which is no longer stale, and
     /// return it.
     #[inline]
     pub fn sample(&mut self) -> Instant {
-        self.now = Instant::now();
+        self.now = Self::read_clock();
         self.stale = false;
         self.now
     }
@@ -373,7 +382,7 @@ impl ServiceClock {
         // After an idle wait the clock decides, and its reading becomes the
         // current service time for the first polls that follow.
         if self.stale {
-            self.now = Instant::now();
+            self.now = Self::read_clock();
             self.stale = false;
             return deadline <= self.now;
         }
@@ -384,7 +393,7 @@ impl ServiceClock {
         // to be ahead without a clock read.
         let now = self.now;
         deadline <= now
-            || (!created.is_some_and(|created| now <= created) && deadline <= Instant::now())
+            || (!created.is_some_and(|created| now <= created) && deadline <= Self::read_clock())
     }
 }
 
@@ -1451,6 +1460,7 @@ pub mod tests {
     use futures::{FutureExt as _, poll};
     use std::{
         cell::Cell,
+        marker::PhantomData,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             OnceLock, Weak,
@@ -1529,6 +1539,34 @@ pub mod tests {
     thread_local! {
         /// Locks taken by [`Timers::lock`] on this thread.
         static LOCKS: Cell<usize> = const { Cell::new(0) };
+
+        /// Offset added to [`ServiceClock`] readings on this thread.
+        static CLOCK_OFFSET: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    /// Resets this thread's [`ServiceClock`] offset on drop.
+    pub struct ClockReset(PhantomData<*const ()>);
+
+    impl Drop for ClockReset {
+        fn drop(&mut self) {
+            CLOCK_OFFSET.set(Duration::ZERO);
+        }
+    }
+
+    /// Keep a guard on the caller's stack that resets this thread's
+    /// [`ServiceClock`] offset when the test scope exits.
+    pub const fn reset_clock_on_drop() -> ClockReset {
+        ClockReset(PhantomData)
+    }
+
+    /// Shift [`ServiceClock`] readings on this thread forward by `offset`.
+    pub fn advance_clock(offset: Duration) {
+        CLOCK_OFFSET.set(CLOCK_OFFSET.get() + offset);
+    }
+
+    /// Offset added to [`ServiceClock`] readings on this thread.
+    pub(super) fn clock_offset() -> Duration {
+        CLOCK_OFFSET.get()
     }
 
     impl ServiceClock {
@@ -1536,7 +1574,7 @@ pub mod tests {
         /// first poll does.
         fn current(&mut self) -> Instant {
             if self.stale {
-                self.now = Instant::now();
+                self.now = Self::read_clock();
                 self.stale = false;
             }
             self.now
