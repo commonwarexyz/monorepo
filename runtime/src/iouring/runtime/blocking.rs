@@ -520,6 +520,7 @@ impl IoWorker {
     pub(super) fn start(shared: &Arc<Shared>, failures: &Panicker, parker: Parker) -> Self {
         #[cfg(test)]
         let _fault = super::tests::before_blocking_io(shared);
+
         let stop = Arc::new(AtomicBool::new(false));
         let thread = Resident::BlockingIo(stop.clone()).start(shared, failures, parker);
         Self {
@@ -545,8 +546,10 @@ impl IoWorker {
         };
         self.stop.store(true, Ordering::Release);
         let _ = self.mailbox.send(Message::WakeRoot);
+
         #[cfg(test)]
         tests::before_io_join();
+
         thread
             .join()
             .expect("blocking I/O worker catches all failures");

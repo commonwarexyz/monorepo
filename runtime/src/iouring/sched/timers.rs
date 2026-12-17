@@ -344,8 +344,10 @@ impl ServiceClock {
     #[inline]
     fn read_clock() -> Instant {
         let now = Instant::now();
+
         #[cfg(test)]
         let now = now + tests::clock_offset();
+
         now
     }
 
@@ -757,6 +759,7 @@ impl Timers {
     fn lock(&self) -> MutexGuard<'_, Registrations> {
         #[cfg(test)]
         tests::count_lock();
+
         self.guard()
     }
 

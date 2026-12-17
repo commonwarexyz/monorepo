@@ -829,8 +829,10 @@ impl RingWait {
 
         loop {
             let result = ring.register_sync_cancel(RING_WAIT);
+
             #[cfg(test)]
             let result = tests::cancel_failure(ring).map_or(result, Err);
+
             match result {
                 Ok(()) => return,
                 Err(error) => match error.raw_os_error() {

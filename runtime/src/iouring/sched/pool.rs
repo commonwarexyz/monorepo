@@ -409,6 +409,7 @@ impl Pool {
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
         tests::before_overflow(self);
+
         self.inject_batch(batch.chain(iter::once(runnable)));
     }
 

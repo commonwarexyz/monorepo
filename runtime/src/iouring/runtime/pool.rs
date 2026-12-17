@@ -100,6 +100,7 @@ impl Threads {
     ) {
         #[cfg(test)]
         let _fault = super::tests::before_pool_worker(shared, index);
+
         let handle = Resident::Pool(index as u32).start(shared, failures, parker);
         self.handles.push(handle);
     }
