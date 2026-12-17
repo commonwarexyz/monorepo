@@ -100,15 +100,14 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The verifier of the certificates consensus produces.
     type Verifier: Verifier;
 
-    /// Reads finalizations by height while the store accepts writes.
+    /// Reads by height without waiting for writes or blocking them.
     type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
 
     /// Error returned when storing, retrieving, or pruning finalizations.
     type Error: Error + Send + Sync + 'static;
 
-    /// Returns a reader of this store's finalizations by height.
-    ///
-    /// Each read uses the view available when the read starts, even on a long-lived reader.
+    /// Returns a reusable reader. Each read observes the effects of syncs and prunes
+    /// completed before it started.
     fn reader(&self) -> Self::Reader;
 
     /// Buffer a finalization certificate for storage, keyed by height and block digest.
@@ -212,15 +211,14 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// by the digest the caller established.
     type Block: Block + Codec;
 
-    /// Reads blocks by height while the store accepts writes.
+    /// Reads by height without waiting for writes or blocking them.
     type Reader: BlockReader<Block = Self::Block>;
 
     /// Error returned when storing, retrieving, or pruning blocks.
     type Error: Error + Send + Sync + 'static;
 
-    /// Returns a reader of this store's blocks by height.
-    ///
-    /// Each read uses the view available when the read starts, even on a long-lived reader.
+    /// Returns a reusable reader. Each read observes the effects of syncs and prunes
+    /// completed before it started.
     fn reader(&self) -> Self::Reader;
 
     /// Prepare an owned read without starting I/O. Its result must match [get](Self::get)
