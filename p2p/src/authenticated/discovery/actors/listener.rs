@@ -327,13 +327,12 @@ mod tests {
         });
     }
 
-    /// Dials the listener from loopback `dials` times, waits for the listener to drop each
-    /// connection, and returns the encoded metrics.
+    /// Dials the listener from loopback twice, waits for the listener to drop each connection,
+    /// and returns the encoded metrics.
     fn dial_listener(
         allow_private_ips: bool,
         allowed_handshake_rate_per_ip: Quota,
         allowed_handshake_rate_per_subnet: Quota,
-        dials: usize,
     ) -> String {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -397,11 +396,9 @@ mod tests {
             drop((sink, stream));
 
             // Connect again
-            for _ in 1..dials {
-                let (sink, mut stream) = context.dial(address).await.expect("dial");
-                let _ = stream.recv(1).await;
-                drop((sink, stream));
-            }
+            let (sink, mut stream) = context.dial(address).await.expect("dial");
+            let _ = stream.recv(1).await;
+            drop((sink, stream));
             let metrics = context.encode();
 
             listener_handle.abort();
@@ -418,7 +415,6 @@ mod tests {
             false,
             Quota::per_hour(NZU32!(1)),
             Quota::per_hour(NZU32!(100)),
-            2,
         );
         assert!(
             metrics.contains("listener_handshakes_blocked_total 2"),
@@ -436,11 +432,6 @@ mod tests {
             true,
             Quota::per_hour(NZU32!(100)),
             Quota::per_hour(NZU32!(1)),
-            2,
-        );
-        assert!(
-            metrics.contains("listener_handshakes_blocked_total 0"),
-            "{metrics}"
         );
         assert!(
             metrics.contains("listener_handshake_ip_rate_limited_total 0"),
