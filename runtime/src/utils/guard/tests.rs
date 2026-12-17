@@ -54,6 +54,24 @@ pub(crate) fn assert_aborts(case: &str, marker: &str, run: impl FnOnce()) {
     assert!(stderr.contains(marker), "{case}: {stderr}");
 }
 
+// A native poll must abort before an owning await drops the failed future.
+// Exit with a distinct status in place of a destructor that could block.
+struct FailedPoll;
+
+impl Future for FailedPoll {
+    type Output = ();
+
+    fn poll(self: std::pin::Pin<&mut Self>, _: &mut std::task::Context<'_>) -> Poll<()> {
+        panic!("escaped raw poll")
+    }
+}
+
+impl Drop for FailedPoll {
+    fn drop(&mut self) {
+        std::process::exit(86);
+    }
+}
+
 struct FailOnDrop;
 
 impl Drop for FailOnDrop {
@@ -134,6 +152,9 @@ where
     assert_aborts("root_poll", "escaped root poll", || {
         R::default().start(|_| async { panic!("escaped root poll") });
     });
+    assert_aborts("raw_root", "escaped raw poll", || {
+        R::default().start(|_| FailedPoll);
+    });
     assert_aborts("root_drop", "escaped destructor panic", || {
         R::default().start(|_| {
             let guard = FailOnDrop;
@@ -161,6 +182,9 @@ where
             })
             .join()
             .unwrap();
+        });
+        run("raw_child", "escaped raw poll", |child| {
+            drop(child.spawn(|_| FailedPoll));
         });
         run("detached", "escaped detached poll", |child| {
             drop(child.spawn(|_| async { panic!("escaped detached poll") }));

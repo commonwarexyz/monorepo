@@ -461,7 +461,7 @@ impl crate::Runner for Runner {
         guard::run(|| {
             let root = {
                 let _enter = runtime.enter();
-                Box::pin(f(context))
+                guard::task(Box::pin(f(context)))
             };
             let output = runtime.block_on(async {
                 // Destroy the root while it can still admit tasks.
@@ -541,7 +541,9 @@ impl crate::Spawner for Context {
 
         // A foreign caller can spawn outside the runner's own stack.
         guard::run(|| {
-            let (task, handle) = Handle::init(|| f(self), metric, parent);
+            // Guard the user's poll before the owning await can destroy a failed
+            // future. Also cover the wrapper that publishes results and releases admission.
+            let (task, handle) = Handle::init(|| guard::task(f(self)), metric, parent);
             let f = guard::task(async move {
                 let _task_guard = task_guard;
                 task.await;

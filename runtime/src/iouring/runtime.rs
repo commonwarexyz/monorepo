@@ -945,7 +945,8 @@ impl crate::Spawner for Context {
         // User construction runs on the caller with no runtime borrow or lock.
         // Keep the reservation until publication or disposal on this thread.
         guard::run(|| {
-            let (future, handle) = Handle::init(|| f(self), metric, parent);
+            // Abort a failed poll before cancellation can drop the failed future.
+            let (future, handle) = Handle::init(|| guard::task(f(self)), metric, parent);
 
             // A dedicated or blocking worker polls the future as its root. An
             // ordinary spawn becomes a task of the pool.
