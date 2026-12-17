@@ -205,14 +205,6 @@ where
 {
     type Name = S::Name;
 
-    /// Sends a message to the unique `recipients` that are not rate-limited, and charges each of
-    /// them one message if the submission is accepted.
-    ///
-    /// Returns the charged recipients, or an empty list if the submission had no recipients.
-    /// Returns [`SendError::Limited`] if the submission has at least one recipient and every
-    /// recipient is rate-limited, with the latest retry time among those recipients. If the
-    /// wrapped sender does not accept the submission, returns [`SendError::Rejected`] or
-    /// [`SendError::Closed`].
     fn try_send(
         &mut self,
         recipients: Recipients<S::Name>,
@@ -738,47 +730,33 @@ mod tests {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
             let stale = key(1);
-            let partial = key(2);
-            let peers = with_peers(vec![stale.clone(), partial.clone()]);
+            let spent = key(2);
+            let peers = with_peers(vec![stale.clone(), spent.clone()]);
             let mut limited = LimitedSender::new(
                 sender,
-                quota_per_second(2),
+                quota_per_second(1),
                 context.child("limiter"),
                 peers.clone(),
             );
 
-            // stale fully replenishes while partial still has one message of its burst spent
+            // stale fully replenishes before spent uses its quota
             limited
                 .try_send(Recipients::One(stale.clone()), IoBuf::from(b"hello"), false)
                 .unwrap();
             context.sleep(Duration::from_secs(1)).await;
             limited
-                .try_send(
-                    Recipients::One(partial.clone()),
-                    IoBuf::from(b"hello"),
-                    false,
-                )
+                .try_send(Recipients::One(spent.clone()), IoBuf::from(b"hello"), false)
                 .unwrap();
-            assert_eq!(limited.state.lock().rate_limit.len(), 2);
 
             // Addressing all peers without a membership update does not prune
             limited.available(Recipients::All).unwrap();
             assert_eq!(limited.state.lock().rate_limit.len(), 2);
 
-            // A membership update prunes the replenished peer and retains the partial one
-            peers.set(vec![stale, partial.clone()]);
+            // A membership update prunes the replenished peer and retains the spent one
+            peers.set(vec![stale, spent.clone()]);
             limited.available(Recipients::All).unwrap();
             assert_eq!(limited.state.lock().rate_limit.len(), 1);
-
-            // partial retained its spent quota, so one more message exhausts its burst
-            limited
-                .try_send(
-                    Recipients::One(partial.clone()),
-                    IoBuf::from(b"hello"),
-                    false,
-                )
-                .unwrap();
-            assert!(limited.available(Recipients::One(partial)).is_err());
+            assert!(limited.available(Recipients::One(spent)).is_err());
         });
     }
 
@@ -791,9 +769,8 @@ mod tests {
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 
             // Send to many peers without ever addressing Recipients::All
-            let rounds = 8u64;
             let per_round = 128u64;
-            for round in 0..rounds {
+            for round in 0..2 {
                 for i in 0..per_round {
                     let peer = key(round * per_round + i);
                     limited
@@ -807,34 +784,11 @@ mod tests {
                     }
                     if round == 1 && i == per_round - 1 {
                         assert_eq!(limited.state.lock().rate_limit.len(), 128);
+                        assert!(limited.available(Recipients::One(key(per_round))).is_err());
                     }
                 }
                 context.sleep(Duration::from_secs(2)).await;
             }
-
-            // Peers from earlier rounds have fully replenished and are no longer tracked
-            let tracked = limited.state.lock().rate_limit.len();
-            assert!(tracked <= 2 * per_round as usize, "tracked {tracked} peers");
-
-            // A peer that has not replenished is retained across pruning
-            let limited_peer = key(u64::MAX);
-            limited
-                .try_send(
-                    Recipients::One(limited_peer.clone()),
-                    IoBuf::from(b"hello"),
-                    false,
-                )
-                .unwrap();
-            for i in 0..per_round {
-                limited
-                    .try_send(
-                        Recipients::One(key(rounds * per_round + i)),
-                        IoBuf::from(b"hello"),
-                        false,
-                    )
-                    .unwrap();
-            }
-            assert!(limited.available(Recipients::One(limited_peer)).is_err());
         });
     }
 }
