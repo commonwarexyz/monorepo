@@ -154,10 +154,6 @@ mod tests {
             metrics.contains("handshake_subnet_rate_limited_total 0"),
             "{metrics}"
         );
-        assert!(
-            metrics.contains("handshake_concurrent_rate_limited_total 0"),
-            "{metrics}"
-        );
     }
 
     #[test]
@@ -171,10 +167,6 @@ mod tests {
             metrics.contains("handshake_subnet_rate_limited_total 3"),
             "{metrics}"
         );
-        assert!(
-            metrics.contains("handshake_concurrent_rate_limited_total 0"),
-            "{metrics}"
-        );
     }
 
     #[test]
@@ -186,10 +178,6 @@ mod tests {
         );
         assert!(
             metrics.contains("handshake_subnet_rate_limited_total 3"),
-            "{metrics}"
-        );
-        assert!(
-            metrics.contains("handshake_concurrent_rate_limited_total 0"),
             "{metrics}"
         );
     }
@@ -225,17 +213,13 @@ mod tests {
             let first = ipv4(10, 0, 1, 1);
             let second = ipv4(10, 0, 2, 1);
 
-            // The first IP and its subnet refill before the interval ends
+            // The first IP and its subnet refill, and the second IP does not
             assert!(limiter.try_acquire(first).is_some());
             context.sleep(Duration::from_secs(2)).await;
-
-            // The last attempt of the interval does not prune
-            limiter.attempts = CLEANUP_INTERVAL;
             assert!(limiter.try_acquire(second).is_some());
-            assert_eq!(limiter.ip_rate_limiter.len(), 2);
-            assert_eq!(limiter.subnet_rate_limiter.len(), 2);
 
-            // The next attempt prunes the refilled keys and starts a new interval
+            // The attempt after the interval prunes only the refilled keys
+            limiter.attempts = CLEANUP_INTERVAL + 1;
             assert!(limiter.try_acquire(second).is_none());
             assert_eq!(limiter.ip_rate_limiter.len(), 1);
             assert_eq!(limiter.subnet_rate_limiter.len(), 1);

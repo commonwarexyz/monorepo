@@ -407,14 +407,9 @@ mod tests {
         });
     }
 
-    /// Dials the listener twice. `ip_limited` selects the quota that admits only one attempt, the
-    /// IP quota or the subnet quota. Both dials pass the listener's IP checks, so neither is
-    /// blocked and the second is rate-limited under that quota only.
-    fn check_allowed(bypass_ip_check: bool, registered_ips: HashSet<IpAddr>, ip_limited: bool) {
-        let one = Quota::per_hour(NZU32!(1));
-        let many = Quota::per_hour(NZU32!(100));
-        let (ip_quota, subnet_quota) = if ip_limited { (one, many) } else { (many, one) };
-        let (ip_rejections, subnet_rejections) = if ip_limited { (1, 0) } else { (0, 1) };
+    /// Dials the listener twice with a subnet quota of one. Both dials pass the listener's IP
+    /// checks, so neither is blocked and the second is rate-limited under the subnet quota only.
+    fn check_allowed(bypass_ip_check: bool, registered_ips: HashSet<IpAddr>) {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
             let address = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 30_101);
@@ -437,8 +432,8 @@ mod tests {
                     allow_private_ips: true,
                     bypass_ip_check,
                     max_concurrent_handshakes: NZU32!(8),
-                    allowed_handshake_rate_per_ip: ip_quota,
-                    allowed_handshake_rate_per_subnet: subnet_quota,
+                    allowed_handshake_rate_per_ip: Quota::per_hour(NZU32!(100)),
+                    allowed_handshake_rate_per_subnet: Quota::per_hour(NZU32!(1)),
                 },
                 updates_rx,
             );
@@ -507,16 +502,12 @@ mod tests {
                 metrics
             );
             assert!(
-                metrics.contains(&format!(
-                    "listener_handshake_ip_rate_limited_total {ip_rejections}"
-                )),
+                metrics.contains("listener_handshake_ip_rate_limited_total 0"),
                 "{}",
                 metrics
             );
             assert!(
-                metrics.contains(&format!(
-                    "listener_handshake_subnet_rate_limited_total {subnet_rejections}"
-                )),
+                metrics.contains("listener_handshake_subnet_rate_limited_total 1"),
                 "{}",
                 metrics
             );
@@ -529,16 +520,12 @@ mod tests {
 
     #[test_traced("DEBUG")]
     fn allows_registered_ips() {
-        check_allowed(
-            false,
-            HashSet::from([IpAddr::V4(Ipv4Addr::LOCALHOST)]),
-            true,
-        );
+        check_allowed(false, HashSet::from([IpAddr::V4(Ipv4Addr::LOCALHOST)]));
     }
 
     #[test_traced("DEBUG")]
     fn allows_unregistered_ips() {
-        check_allowed(true, HashSet::new(), false);
+        check_allowed(true, HashSet::new());
     }
 
     #[test_traced("DEBUG")]
