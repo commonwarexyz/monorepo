@@ -772,7 +772,7 @@ enum Move<F: Family> {
 }
 
 /// Streaming equivalent of [`resolve_in_ancestors`] for an ascending sequence of queries:
-/// one cursor per key-sorted diff advances through nearby entries and skips long gaps.
+/// one cursor per key-sorted diff advances through the entries in order.
 /// Diffs must be ordered closest-first (the first hit wins).
 pub(crate) struct DiffCursors<'a, K, F: Family> {
     diffs: Vec<(&'a DiffSlice<K, F>, usize)>,
@@ -793,6 +793,15 @@ impl<'a, K: Ord, F: Family> DiffCursors<'a, K, F> {
     /// Panics on any out-of-order query that would return a wrong result (the cursor has
     /// already advanced past an entry at or above the query).
     pub(crate) fn resolve(&mut self, key: &K) -> Option<&'a DiffEntry<F>> {
+        self.resolve_inner::<true>(key)
+    }
+
+    /// Like [`Self::resolve`], but scan linearly when queries cover the diffs densely.
+    pub(crate) fn resolve_linear(&mut self, key: &K) -> Option<&'a DiffEntry<F>> {
+        self.resolve_inner::<false>(key)
+    }
+
+    fn resolve_inner<const SKIP_GAPS: bool>(&mut self, key: &K) -> Option<&'a DiffEntry<F>> {
         for (diff, cursor) in &mut self.diffs {
             assert!(
                 *cursor == 0 || diff[*cursor - 1].0 < *key,
@@ -800,9 +809,8 @@ impl<'a, K: Ord, F: Family> DiffCursors<'a, K, F> {
             );
             // Dense queries usually hit the next few entries. Skip long gaps (including
             // the first gap of each worker) without scanning the rest of a sparse diff.
-            let rest = &diff[*cursor..];
-            if rest.get(8).is_some_and(|(k, _)| k < key) {
-                *cursor += rest.partition_point(|(k, _)| k < key);
+            if SKIP_GAPS && diff[*cursor..].get(8).is_some_and(|(k, _)| k < key) {
+                *cursor += diff[*cursor..].partition_point(|(k, _)| k < key);
             } else {
                 while *cursor < diff.len() && diff[*cursor].0 < *key {
                     *cursor += 1;
@@ -5386,14 +5394,15 @@ pub(crate) mod tests {
             queries.sort_unstable();
 
             let mut cursors = DiffCursors::new(diffs.iter().map(|d| d.as_slice()));
+            let mut linear = DiffCursors::new(diffs.iter().map(|d| d.as_slice()));
             for q in queries {
-                let expected = diffs.iter().find_map(|d| lookup_sorted(d.as_slice(), &q));
-                let actual = cursors.resolve(&q);
-                assert_eq!(
-                    expected.map(DiffEntry::loc),
-                    actual.map(DiffEntry::loc),
-                    "query {q} diverged"
-                );
+                let expected = diffs
+                    .iter()
+                    .find_map(|d| lookup_sorted(d.as_slice(), &q))
+                    .map(DiffEntry::loc);
+                for actual in [cursors.resolve(&q), linear.resolve_linear(&q)] {
+                    assert_eq!(expected, actual.map(DiffEntry::loc), "query {q} diverged");
+                }
             }
         }
     }
