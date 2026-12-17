@@ -110,19 +110,23 @@ Clabby</a></div>
         through the network and storage stack. When we compared our
         buffer pool with allocating directly through
         <code>mimalloc</code>, most of our journal and paged-cache
-        benchmarks landed within 2%. We deleted the pool, which left the
-        global allocator in charge of deciding where every freed buffer
-        goes next.</p>
-        <p>Deleting the pool removed a layer of complexity, but it also
-        exposed the limits of leaving everything to an off-the-shelf
-        allocator. Many general-purpose allocators thread free lists
-        through the freed blocks themselves, pulling cache lines across
-        cores on remote frees. Others hold onto memory long after a
-        burst ends, or scatter allocations across 2 MiB huge pages so
-        whole pages rarely come back. Because they map new arenas as a
-        process grows, they also cannot enforce a hard upfront memory
-        ceiling without falling back to fresh OS mappings, and shipping
-        one in Rust meant maintaining a vendored C build.</p>
+        benchmarks landed <a
+        href="https://github.com/commonwarexyz/monorepo/issues/4975">within
+        2%</a>. We <a
+        href="https://github.com/commonwarexyz/monorepo/pull/5277">deleted
+        the pool</a>, which left the global allocator in charge of
+        deciding where every freed buffer goes next.</p>
+        <p>Deleting the pool saved us from threading a pool through
+        every Rust API that allocates I/O buffers, but it also exposed
+        the limits of leaving everything to an off-the-shelf allocator.
+        Many general-purpose allocators thread free lists through the
+        freed blocks themselves, pulling cache lines across cores on
+        remote frees. Others hold onto memory long after a burst ends,
+        or scatter allocations across 2 MiB huge pages so whole pages
+        rarely come back. Because they map new arenas as a process
+        grows, they also cannot enforce a hard upfront memory ceiling
+        without falling back to fresh OS mappings, and shipping one in
+        Rust meant maintaining a vendored C build.</p>
         <p>So we built <a
         href="https://github.com/commonwarexyz/monorepo/tree/main/allocator/src/bcmalloc"><code>bcmalloc</code></a>,
         a pure-Rust allocator that takes its address space in one
