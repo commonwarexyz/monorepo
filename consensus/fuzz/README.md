@@ -57,6 +57,9 @@ MINIFUZZ_BRANCH=0x... cargo test -p commonware-consensus minifuzz_ed25519_connec
 
 #### Continuous Fuzzing
 
+`cargo fuzz` sets `RUSTFLAGS` on its own, so first export
+`RUSTFLAGS="--cfg commonware_stability_WIP"` (see [FUZZING.md](../../FUZZING.md)).
+
 The `consensus` target runs the shared Simplex property plan across signature schemes:
 ```bash
 cargo fuzz run consensus

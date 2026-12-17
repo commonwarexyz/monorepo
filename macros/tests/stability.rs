@@ -224,6 +224,13 @@ fn test_wip_follows_wip_cfg() {
     assert_eq!(WIP_SCOPE_COMPILED, expected);
 }
 
+/// A build inside the repository, where these tests run, carries the marker that lets
+/// `commonware-macros` reject a build with no stability cfg.
+#[test]
+fn test_repository_build_is_marked() {
+    const { assert!(cfg!(commonware_stability_required)) };
+}
+
 #[test]
 fn test_alpha_is_default() {
     let expected = !cfg!(any(

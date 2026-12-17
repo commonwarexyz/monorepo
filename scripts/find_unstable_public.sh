@@ -191,6 +191,7 @@ else
     echo "  - stability_scope!(LEVEL { ... }) for groups of items"
     echo "  - stability_mod!(LEVEL, pub mod name) for modules"
     echo "  - Manual #[cfg(not(any(..., commonware_stability_RESERVED)))] for #[macro_export] macros"
+    echo "    (a WIP macro also requires commonware_stability_WIP, see commonware_macros::stability)"
     echo ""
     echo "See README.md for stability level definitions."
 fi
