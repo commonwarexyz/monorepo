@@ -16,8 +16,7 @@
 //!
 //! A blocking worker has no driver. Registration there hands the request
 //! to the blocking I/O worker, and the operation observes it through a
-//! [`Proxied`] (see [`proxy`]). A read that moves while opening its direct
-//! descriptor uses the same handoff to reach its original worker.
+//! [`Proxied`] (see [`proxy`]).
 //!
 //! [`proxy`]: super::engine::proxy
 
@@ -60,13 +59,13 @@ enum State {
     Done,
 }
 
-/// The worker that began a read whose descriptor is still being opened.
-/// Keeping a weak mailbox preserves its identity without keeping it alive.
+/// Identifies the driver that should admit a request across polls.
+/// The weak mailbox lets the worker shut down before registration.
 pub(crate) struct Origin(Weak<Mailbox>);
 
 impl Origin {
-    /// Preserve ring identity across descriptor preparation. Blocking tasks
-    /// prepare inline and register through their proxy in the same poll.
+    /// Capture the current worker's mailbox if it owns a driver.
+    /// Return `None` on a ringless worker or outside the runtime.
     pub(crate) fn capture() -> Option<Self> {
         Local::with_current(|local| {
             local
@@ -75,8 +74,12 @@ impl Origin {
         })
     }
 
-    /// A read that moved during preparation still belongs to its first worker.
-    /// On that worker, use normal admission so batches register together.
+    /// Register on the captured worker, or on the current worker if no
+    /// origin was captured.
+    ///
+    /// On a different thread, send the request through the origin's mailbox.
+    /// If that worker has exited, the operation reports [Error::Closed].
+    /// Local registration follows [Operation::register] and requires a worker.
     #[inline]
     pub(crate) fn register(origin: Option<&Self>, request: Request) -> Operation {
         if let Some(Self(mailbox)) = origin

@@ -230,16 +230,21 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         file.set_len(0)
             .map_err(|e| Error::BlobResizeFailed(partition.clone(), hex(name), e.into()))?;
         file.seek(SeekFrom::Start(0))?;
-        #[cfg(all(test, target_os = "linux"))]
+
+        #[cfg(test)]
         generation.pending.checkpoint("truncate");
+
         #[cfg(test)]
         if let Some(len) = generation.pending.test.fail_creation_after.lock().take() {
             file.write_all(&region[..len.min(region.len())])?;
             return Err(Error::Closed);
         }
+
         file.write_all(&region)?;
-        #[cfg(all(test, target_os = "linux"))]
+
+        #[cfg(test)]
         generation.pending.checkpoint("write");
+
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))
@@ -326,11 +331,15 @@ pub(crate) mod tests {
     use futures::{FutureExt, TryStreamExt as _};
     use std::sync::Arc;
 
+    /// Every byte round-trips through its canonical lowercase filename.
+    /// Reject malformed names instead of mapping two filenames to one blob.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn test_decode_name() {
         let bytes: Vec<_> = (0..=255).collect();
+
         assert_eq!(super::decode_name(&super::hex(&bytes)), Some(bytes));
+
         for invalid in ["a", "012", "aB", "Ab", "0x12", " 1", "1 ", "é", "aa\n0"] {
             assert_eq!(super::decode_name(invalid), None, "{invalid:?}");
         }

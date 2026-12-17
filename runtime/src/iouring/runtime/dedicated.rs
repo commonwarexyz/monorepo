@@ -253,17 +253,26 @@ mod tests {
         let waiter = Runner::new(config()).start(|context| async move {
             let reservation = context.shared.dedicated.reserve().unwrap();
             let waiting = arm_waiter();
+
             thread::spawn(move || {
+                // Enqueue only after the runner is waiting on our reservation.
+                // The close must wake that wait before the factory can finish.
                 waiting.recv_timeout(TEST_TIMEOUT).unwrap();
+
                 let (send, receive) = mpsc::channel();
                 context.shared.retire(move || {
                     let _ = send.send(());
                 });
+
+                // Release the reservation on timeout too, so the runner can
+                // return and report a missed wake.
                 let result = receive.recv_timeout(TEST_TIMEOUT);
                 drop(reservation);
+
                 result.unwrap();
             })
         });
+
         waiter.join().unwrap();
     }
 

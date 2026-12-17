@@ -1,10 +1,5 @@
 //! Handing I/O requests to a worker through its mailbox.
 //!
-//! A read that moves during direct descriptor preparation goes to the worker
-//! that first polled it. [`Proxied::register_on`] sends the admission straight
-//! to that worker. Only the operation can release the ticket because the read
-//! belongs to the original worker, independent of the task that resumes it.
-//!
 //! A blocking worker has no ring, since the kernel resources of a ring
 //! must not grow with blocking concurrency. Its root carries a [`Scope`], which
 //! keeps a proxy on the thread for as long as the root lives. Registration
@@ -397,8 +392,8 @@ pub struct Proxied(
 struct Handoff {
     /// The owning worker, without extending its lifetime.
     mailbox: Weak<Mailbox>,
-    /// The request's identity, released by the operation's drop or by the end
-    /// of the registering root, whichever comes first.
+    /// The operation releases the ticket on drop. A proxy that registered
+    /// the request can also release it when its root ends.
     ticket: Arc<Ticket>,
     /// The observation path.
     receiver: oneshot::Receiver<Result<RequestOutput, Error>>,
@@ -414,8 +409,11 @@ impl Proxied {
         Self::handoff(request, send)
     }
 
-    /// Send a read that moved during preparation to its original worker.
-    /// Bypass the current thread's proxy even if a blocking task resumed it.
+    /// Send an admission directly to the specified worker. Return `None` if
+    /// the worker is gone or its mailbox is closed.
+    ///
+    /// The current thread's proxy never sees the ticket, so ending its root
+    /// cannot cancel this operation.
     pub fn register_on(request: Request, mailbox: &Weak<Mailbox>) -> Option<Self> {
         Self::handoff(request, |admission| {
             mailbox.upgrade()?.send(Message::admit(admission)).ok()?;

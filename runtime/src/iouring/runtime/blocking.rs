@@ -19,12 +19,21 @@
 //! task ends, and takes a new mailbox and new timers before the thread waits
 //! for the next task. A worker that fails is replaced by a new one.
 //!
-//! Storage jobs and task launches share one submission order. A blocking
-//! task can wait synchronously for a job, even through another task.
-//! If all task slots are taken, storage can start one more ringless
-//! thread. Any thread can take the next task when a task slot is free.
-//! While all slots are taken a thread skips launches to serve storage
-//! in order. No task needs to yield or poll another task's work.
+//! # Storage
+//!
+//! A storage job is a synchronous closure. It runs on the same threads as
+//! blocking tasks, without a task root or an I/O proxy. Once admitted, the
+//! job finishes even if its caller is cancelled.
+//!
+//! A blocking task keeps its thread while waiting. With one task slot, a
+//! task waiting for a child to open a file would deadlock if the open also
+//! needed a task slot. When all slots are taken, the pool can start one
+//! extra ringless thread. It skips queued tasks and runs storage in order.
+//! With a free task slot, threads take the oldest work of either kind.
+//!
+//! A final descriptor close can arrive after task and job admission ends,
+//! even as the last I/O worker retires requests. Shutdown drains those
+//! closes without starting new threads.
 //!
 //! # Blocking I/O
 //!
@@ -818,6 +827,23 @@ mod tests {
         thread::{self, ThreadId},
         time::Duration,
     };
+
+    impl Shared {
+        /// Hold a thread in a storage job without using a user task slot.
+        /// The returned sender releases it after the test inspects the queue.
+        pub(crate) async fn pause_storage(self: &Arc<Self>) -> mpsc::Sender<()> {
+            let (entered, entering) = oneshot::channel();
+            let (release, wait) = mpsc::channel();
+            self.submit_job(move |admitted| {
+                admitted.unwrap();
+                entered.send(()).unwrap();
+                wait.recv_timeout(TEST_TIMEOUT).unwrap();
+            });
+
+            entering.await.unwrap();
+            release
+        }
+    }
 
     impl blocking::Queue {
         /// Count all work still waiting for a thread.
@@ -2010,40 +2036,31 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A burst can share a thread already servicing storage, but a user task
-    /// queued ahead of a close can claim that thread and wait for the close.
+    /// Closes can share a thread running a storage job. A thread running
+    /// a user task might itself be waiting for a close.
     #[test]
     fn test_closes_share_a_worker_unless_a_task_can_claim_it() {
         Runner::new(config()).start(|context| async move {
-            let (entered, entering) = oneshot::channel();
-            let (release, wait) = mpsc::channel();
-            context.shared.submit_job(move |admitted| {
-                admitted.unwrap();
-                entered.send(()).unwrap();
-                wait.recv_timeout(TEST_TIMEOUT).unwrap();
-            });
-            entering.await.unwrap();
+            // One storage thread is guaranteed to come back for the closes.
+            // Keep it busy until the whole burst is in the queue.
+            let release = context.shared.pause_storage().await;
             for _ in 0..64 {
                 context.shared.retire(|| {});
             }
+
             {
                 let state = context.shared.blocking.state();
                 assert_eq!((state.threads, state.queue.len()), (1, 64));
             }
+
             release.send(()).unwrap();
             until_blocking_idle(&context).await;
 
-            let (entered, entering) = oneshot::channel();
-            let (release, wait) = mpsc::channel();
-            let busy = context
-                .child("busy")
-                .shared(true)
-                .spawn(move |_| async move {
-                    entered.send(()).unwrap();
-                    wait.recv_timeout(TEST_TIMEOUT).unwrap();
-                });
-            entering.await.unwrap();
+            // Give the same thread to a task that only the close can release.
+            // The pool must start another thread to break the dependency.
+            let (release, busy) = hold_thread(&context).await;
             context.shared.retire(move || release.send(()).unwrap());
+
             busy.await.unwrap();
         });
     }
@@ -2055,24 +2072,24 @@ mod tests {
         Runner::new(config().with_max_blocking_threads(NZU32!(1))).start(|context| async move {
             let (blob, _) = context.open("p", b"blob").await.unwrap();
             blob.write_at(0, b"ok", WriteOptions::SYNC).await.unwrap();
-            let (entered, entering) = oneshot::channel();
-            let (release, wait) = mpsc::channel();
-            context.shared.submit_job(move |admitted| {
-                admitted.unwrap();
-                entered.send(()).unwrap();
-                wait.recv_timeout(TEST_TIMEOUT).unwrap();
-            });
-            entering.await.unwrap();
 
+            // Keep the descriptor job queued so every first poll observes
+            // the same unopened descriptor.
+            let release = context.shared.pause_storage().await;
             let mut reads: Vec<_> = (0..16)
                 .map(|_| Box::pin(blob.read_at(0, 2, ReadOptions::DONT_CACHE)))
                 .collect();
             for read in &mut reads {
                 assert!(futures::poll!(read).is_pending());
             }
+
             assert_eq!(context.shared.blocking.state().queue.len(), 1);
+
+            // Cancel the submitter before any job can run. The other readers
+            // must still receive the result and register their own reads.
             drop(reads.remove(0));
             release.send(()).unwrap();
+
             for read in reads {
                 assert_eq!(read.await.unwrap().coalesce().as_ref(), b"ok");
             }
@@ -2085,14 +2102,21 @@ mod tests {
     fn test_storage_thread_start_failure() {
         let closed = Arc::new(AtomicBool::new(false));
         let observed = closed.clone();
+
         Runner::new(config().with_min_blocking_threads(0)).start(|context| async move {
+            // Running the scan inline would report a missing partition.
+            // The caller must see the thread launch error instead.
             {
                 let _fault = inject_worker_fault(
                     FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
                     WorkerFault::Launch,
                 );
+
                 assert!(matches!(context.scan("missing").await, Err(Error::Io(_))));
             }
+
+            // A close has no caller to handle rejection. Leave it queued
+            // with no worker and no later submission to retry the launch.
             let _fault = inject_worker_fault(
                 FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
                 WorkerFault::Launch,
@@ -2101,8 +2125,11 @@ mod tests {
             context
                 .shared
                 .retire(move || worker.store(true, Ordering::Release));
+
             assert!(!closed.load(Ordering::Acquire));
         });
+
+        // The runner must finish the deferred close before returning.
         assert!(observed.load(Ordering::Acquire));
     }
 
@@ -2113,6 +2140,8 @@ mod tests {
             Runner::new(config().with_min_blocking_threads(0)).start(|context| async move {
                 let workers = &context.shared.blocking;
                 let reservation = workers.reserve().unwrap();
+
+                // Leave the close for shutdown by failing the only launch.
                 let (send, receive) = mpsc::channel();
                 let _fault = inject_worker_fault(
                     FaultKey::Blocking(Arc::downgrade(workers)),
@@ -2121,13 +2150,20 @@ mod tests {
                 context.shared.retire(move || {
                     let _ = send.send(());
                 });
+
                 assert_eq!(workers.state().threads, 0);
+
+                // Model a factory that cannot finish until the close releases
+                // its hold. Release the reservation even on timeout so a
+                // regression fails the test without hanging the runner.
                 thread::spawn(move || {
                     let result = receive.recv_timeout(TEST_TIMEOUT);
                     drop(reservation);
+
                     result.unwrap();
                 })
             });
+
         waiter.join().unwrap();
     }
 
@@ -2136,18 +2172,25 @@ mod tests {
     fn test_closed_registry_drains_without_new_threads() {
         let finished = Arc::new(AtomicUsize::new(0));
         let count = finished.clone();
+
         Runner::new(config().with_min_blocking_threads(0)).start(|context| async move {
             let workers = &context.shared.blocking;
             workers.close();
+
+            // Model a burst of last references released by worker cleanup
+            // after shutdown has stopped accepting new tasks.
             for _ in 0..64 {
                 let count = count.clone();
                 context.shared.retire(move || {
                     count.fetch_add(1, Ordering::Relaxed);
                 });
             }
+
             let state = workers.state();
             assert_eq!((state.threads, state.queue.len()), (0, 64));
         });
+
+        // The runner drained every close without starting a helper.
         assert_eq!(finished.load(Ordering::Relaxed), 64);
     }
 
@@ -2218,6 +2261,9 @@ mod tests {
             };
             let job = || blocking::Work::Job(Box::new(|_| {}));
             let close = || blocking::Work::Close(Box::new(|_| {}));
+
+            // Mix all three kinds so taking an eligible item can leave
+            // older work at the front of either of the other queues.
             let mut queue = blocking::Queue::default();
             for work in [
                 task(),
@@ -2240,9 +2286,11 @@ mod tests {
             assert!(matches!(queue.pop(false), Some(blocking::Work::Close(_))));
 
             // Shutdown can take the last close past a task and a job.
-            // The skipped work retains its order.
             assert!(queue.take_close().is_some());
             assert!(queue.take_close().is_none());
+
+            // The skipped work retains its order. Once only a task remains,
+            // the spare has nothing to do until a task slot opens.
             assert!(matches!(queue.pop(true), Some(blocking::Work::Task(_))));
             assert!(matches!(queue.pop(true), Some(blocking::Work::Job(_))));
             assert!(queue.pop(false).is_none());
@@ -2264,6 +2312,9 @@ mod tests {
             let parker = Parker::new();
             let seen = parker.observe();
             pool.state().idle.push(parker.unparker());
+
+            // The second task has no slot. Enqueuing it must leave the
+            // spare asleep and available for storage.
             let (entered, entering) = oneshot::channel();
             let (finish, finished) = mpsc::channel();
             let second = spawn(&context, move |_| async move {
@@ -2272,8 +2323,11 @@ mod tests {
             });
 
             pool.state().withdraw(&parker);
+
             assert_eq!(parker.observe(), seen);
 
+            // A synchronous wait here also prevents the driver from making
+            // progress on behalf of the blocking pool.
             let third = spawn(&context, |_| async {});
             let storage = || {
                 let (sent, received) = mpsc::channel();
@@ -2283,13 +2337,20 @@ mod tests {
                 received.recv_timeout(TEST_TIMEOUT).unwrap().unwrap();
             };
 
+            // Storage bypasses both queued tasks without starting either.
             storage();
+
             assert_eq!(pool.state().queue.tasks.len(), 2);
+
+            // Transfer the only task slot. The spare must still serve
+            // storage while the third task waits.
             release.send(()).unwrap();
             first.await.unwrap();
             entering.await.unwrap();
             storage();
+
             assert_eq!(pool.state().queue.tasks.len(), 1);
+
             finish.send(()).unwrap();
             second.await.unwrap();
             third.await.unwrap();

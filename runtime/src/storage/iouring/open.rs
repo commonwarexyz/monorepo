@@ -75,6 +75,8 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
+        // The last request has finished. Publish its durability state now
+        // so a successor can proceed independently of descriptor cleanup.
         if let Some(sender) = self.promise.take() {
             self.pending.settle(
                 &self.key,
@@ -85,6 +87,8 @@ impl Drop for Shared {
         }
 
         if let Some(pool) = crate::iouring::storage_pool() {
+            // Preserve field drop order in the job. Held drops the buffered
+            // file and then the directory hold, so the direct file goes first.
             let direct = self.direct.take();
             let held = self.file.take();
             pool.retire(move || drop((direct, held)));
@@ -218,6 +222,7 @@ impl Shared {
             return Err(error);
         }
         let dirty = self.tracker.is_dirty();
+
         #[cfg(test)]
         if !dirty {
             self.tracker.skip_sync();
@@ -225,6 +230,7 @@ impl Shared {
             self.tracker.poison(&error);
             return Err(error);
         }
+
         Ok(dirty)
     }
 
@@ -256,10 +262,12 @@ impl Shared {
     fn complete(&self) -> Result<(), Error> {
         #[cfg(test)]
         self.pending.before_complete();
+
         let (partition, name) = &self.key;
         let result = self
             .sync_data()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()));
+
         #[cfg(test)]
         let result = self.pending.take_flush_failure().map_or(result, Err);
 
@@ -267,10 +275,12 @@ impl Shared {
         if let Err(error) = &result {
             self.tracker.poison(error);
         }
+
         #[cfg(test)]
         if result.is_ok() {
             self.pending.completed();
         }
+
         result
     }
 
@@ -293,21 +303,29 @@ impl Shared {
             if let Some(ready) = self.direct_status() {
                 return ready;
             }
+            // Only the reader that installs the receiver submits a job.
+            // Later readers can join it before the job even starts.
             let submit = opening.is_none();
             let wait = opening.get_or_insert_with(|| SharedFuture::new(receive));
             (wait.clone(), submit)
         };
+
         if submit {
             let shared = self.clone();
             pool.submit_job(move |admitted| {
                 let ready = admitted.is_ok() && shared.open_direct().is_some();
+
+                // A transient error leaves the descriptor undecided. Allow
+                // the next reader to retry, dropping the waiter outside the lock.
                 let wait = shared.opening.lock().take();
                 drop(wait);
+
                 // Release the job's file reference before waking any reader.
                 drop(shared);
                 let _ = send.send(ready);
             });
         }
+
         // A reader can move to an executor with a depleted cooperative
         // budget. It must not postpone an already delivered result.
         tokio::task::unconstrained(wait).await.unwrap_or(false)

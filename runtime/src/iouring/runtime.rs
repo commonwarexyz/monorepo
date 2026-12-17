@@ -862,9 +862,9 @@ impl TaskMetrics {
 /// Runner-wide services shared by every worker.
 pub struct Shared {
     /// Validated configuration, immutable after startup.
-    pub cfg: Config,
+    cfg: Config,
     /// Scheduling state of the pool workers.
-    pub pool: Arc<Pool>,
+    pool: Arc<Pool>,
     /// User-visible metrics registry.
     registry: Registry,
     /// Task counters and running gauges.

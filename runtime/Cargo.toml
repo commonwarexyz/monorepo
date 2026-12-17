@@ -121,8 +121,3 @@ path = "src/telemetry/metrics/benches/bench.rs"
 name = "iobuf"
 harness = false
 path = "src/iobuf/benches/bench.rs"
-
-[[bench]]
-name = "storage_namespace"
-harness = false
-path = "src/storage/benches/namespace.rs"

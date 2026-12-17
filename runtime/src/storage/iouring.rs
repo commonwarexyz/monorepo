@@ -8,13 +8,15 @@
 //! instead. Requests stay on that worker, which forwards completion through a channel when their
 //! futures are polled on another thread. The blocking I/O worker always forwards it. Storage and
 //! blob handles retain no ring identity and can move between workers. Moving a future does not keep
-//! its original worker alive. Empty reads and writes return without touching the ring. Pool workers
-//! dispatch namespace sequences, direct opens, predecessor flushes and closes to the blocking
-//! pool. Dedicated, blocking and foreign callers can run uncontended calls inline. Jobs finish
-//! when their callers stop waiting. The kernel runs every resize on an io-wq thread. A later
-//! operation on the same open can complete before a pending resize. On XFS, for example, a
-//! write issued while a truncation is pending, or after its future was dropped, lands first
-//! and is then truncated.
+//! its original worker alive. Empty reads and writes return without touching the ring.
+//!
+//! Pool workers dispatch namespace operations, direct opens, predecessor flushes and closes
+//! to the blocking pool. Dedicated, blocking and foreign callers can run uncontended calls
+//! inline. A submitted job runs to completion even if its caller stops waiting.
+//!
+//! The kernel runs every resize on an io-wq thread. A later operation on the same open can
+//! complete before a pending resize. On XFS, for example, a write issued while a truncation
+//! is pending, or after its future was dropped, lands first and is then truncated.
 //!
 //! Registered requests retain the open they were issued through, with its file, directory hold, and
 //! durability debt. Dropping a caller never releases them while the kernel can still access the
@@ -193,43 +195,66 @@ impl Storage {
         self.runtime.get().map_or_else(storage_pool, Weak::upgrade)
     }
 
-    /// Reserve a turn on the first poll. The scheduler owns a contended
-    /// wait so abandoning the caller cannot hold up later operations.
+    /// Reserve the next namespace turn on the first poll and run `job` once
+    /// the preceding operation releases its turn.
+    ///
+    /// The caller waits only for the result. The scheduler owns a queued wait
+    /// and the job owns the acquired turn, so neither depends on the caller
+    /// being polled again. A job that unlinks a file can leave it in the
+    /// second argument to close after releasing the turn.
     async fn dispatch<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Self, &mut Option<File>) -> Result<T, Error> + Send + 'static,
     ) -> Result<T, Error> {
         let storage = self.clone();
         let (send, receive) = oneshot::channel();
+
+        // Only a job that owns the turn needs a blocking thread. Keep the
+        // storage directory held until the whole sequence finishes.
         let run = move |turn: OwnedAsyncMutexGuard<()>| {
             let work = move |admitted: Result<(), Error>| {
+                // Rejection runs this closure on the submitting thread.
+                // Return the admission error without touching the filesystem.
                 let mut unlinked = None;
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     admitted?;
                     job(&storage, &mut unlinked)
                 }));
+
                 if let Some(file) = unlinked {
+                    // The directory sync has finished. Reclaiming the file's
+                    // blocks can be slow and needs no namespace protection.
                     drop(turn);
+
                     #[cfg(test)]
                     storage.pending.before_close();
+
                     drop(file);
                     let _ = send.send(result);
                 } else {
-                    // Drop an undelivered open before the next generation.
+                    // A failed send drops the undelivered blob here. Release
+                    // its claim on the name before another open can see it.
                     let _ = send.send(result);
                     drop(turn);
                 }
             };
+
+            // Check the thread that acquired the turn. A queued wait resumes
+            // on a pool worker even if a blocking task submitted it.
             if let Some(pool) = storage_pool() {
                 pool.submit_job(work);
             } else {
+                // A blocking caller can use the thread it already occupies.
                 work(Ok(()));
             }
         };
 
+        // Avoid allocating a waiter on the uncontended path.
         if let Ok(turn) = self.turns.clone().try_lock_owned() {
             run(turn);
         } else {
+            // The first poll enters the mutex's FIFO. Deferring it to the
+            // scheduler would let a later submission take this turn.
             let mut turn = Box::pin(self.turns.clone().lock_owned());
             match futures::poll!(&mut turn) {
                 Poll::Ready(turn) => run(turn),
@@ -240,6 +265,8 @@ impl Storage {
             }
         }
 
+        // Shutdown can discard a queued wait. A job that ran delivers its
+        // result or resumes its panic here on the caller's thread.
         match receive.await.map_err(|_| Error::Closed)? {
             Ok(result) => result,
             Err(panic) => resume_unwind(panic),
@@ -259,8 +286,10 @@ impl Storage {
         if let Some(name) = name {
             // Open the directory for the sync below before the blob can take a descriptor.
             let dir = open_partition_dir(&path, partition, name)?;
+
             #[cfg(test)]
             self.pending.checkpoint("dir");
+
             // Distinguish a missing blob from other filesystem failures.
             *unlinked =
                 super::unlink(&path.join(hex(name))).map_err(|error| match error.kind() {
@@ -270,8 +299,10 @@ impl Storage {
 
             // Retire the removed name before the directory sync makes the removal durable.
             self.pending.forget(partition, Some(name));
+
             #[cfg(test)]
             self.pending.checkpoint("unlink");
+
             return sync_open_dir(&dir, &path);
         }
 
@@ -283,8 +314,10 @@ impl Storage {
 
         // Retire the removed names before the directory sync makes the removal durable.
         self.pending.forget(partition, None);
+
         #[cfg(test)]
         self.pending.checkpoint("rmdir");
+
         sync_dir(&self.storage_directory)
     }
 }
@@ -306,21 +339,23 @@ impl crate::Storage for Storage {
             let partition = partition.as_str();
             let name = name.as_slice();
 
-            // Construct the full path
             let path = storage.storage_directory.join(partition).join(hex(name));
             let parent = path
                 .parent()
                 .ok_or_else(|| Error::PartitionMissing(partition.into()))?;
 
-            // Opening with O_CREAT also handles a new blob in an existing partition.
+            // Try O_CREAT first so opening in an existing partition costs
+            // no extra directory lookup. Only a missing parent needs mkdir.
             let mut options = File::options();
             options.read(true).write(true).create(true).truncate(false);
             let mut file = match options.open(&path) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
                     fs::create_dir_all(parent)
                         .map_err(|_| Error::PartitionCreationFailed(partition.into()))?;
+
                     #[cfg(test)]
                     storage.pending.checkpoint("mkdir");
+
                     options.open(&path)
                 }
                 Err(error) if error.kind() == ErrorKind::NotADirectory => {
@@ -329,15 +364,17 @@ impl crate::Storage for Storage {
                 result => result,
             }
             .map_err(|e| Error::BlobOpenFailed(partition.into(), hex(name), e.into()))?;
+
             #[cfg(test)]
             storage.pending.checkpoint("open");
 
             let raw_len = file.metadata()?.len();
+
             #[cfg(test)]
             storage.pending.checkpoint("stat");
 
-            // Handle the header. Existing blobs have their header read. New blobs and blobs left
-            // torn by an interrupted creation get a fresh header written.
+            // Recover the layout of a complete header. A missing or torn
+            // header starts a new incarnation of the name.
             let existing = resolve_header(
                 &mut file,
                 raw_len,
@@ -350,9 +387,11 @@ impl crate::Storage for Storage {
             #[cfg(test)]
             storage.pending.checkpoint("resolved");
 
-            // Claim the name for this open. A fresh header starts a new incarnation.
+            // Claim the name while we still hold the turn. A predecessor
+            // may have outstanding requests even after its last handle drops.
             let (generation, wait, owed) =
                 storage.pending.admit(partition, name, existing.is_some())?;
+
             #[cfg(test)]
             storage.pending.checkpoint("admit");
 
@@ -367,9 +406,12 @@ impl crate::Storage for Storage {
                     // the partition directory existing in the namespace does not imply its
                     // entry is durable.
                     sync_dir(parent)?;
+
                     #[cfg(test)]
                     storage.pending.checkpoint("parent");
+
                     sync_dir(&storage.storage_directory)?;
+
                     #[cfg(test)]
                     storage.pending.checkpoint("root");
 
@@ -390,6 +432,7 @@ impl crate::Storage for Storage {
                     .len()
                     .checked_sub(data_offset)
                     .ok_or(Error::ReadFailed)?;
+
                 #[cfg(test)]
                 storage.pending.checkpoint("final_stat");
             }
@@ -397,6 +440,7 @@ impl crate::Storage for Storage {
             let blob = Blob::new(file, storage.hold.clone(), data_offset, generation);
             Ok::<_, Error>((blob, logical_len, blob_version, wait, owed))
         });
+
         let (blob, logical_len, blob_version, wait, owed) = open.await?;
 
         // Waiting for a registered write must occupy neither the namespace
@@ -416,8 +460,10 @@ impl crate::Storage for Storage {
         let name = name.map(<[u8]>::to_vec);
         self.dispatch(move |storage, unlinked| {
             let result = storage.remove_locked(&partition, name.as_deref(), unlinked);
+
             #[cfg(test)]
             storage.pending.checkpoint("synced");
+
             result
         })
         .await
@@ -543,8 +589,9 @@ impl Blob {
 
     /// Open the direct descriptor on first use for a nonempty uncached read.
     ///
-    /// Capture the owner only on the cold path. Rejection or a temporary
-    /// failure to open the descriptor selects buffered I/O for this read.
+    /// Only the first open can suspend before registration. If the future
+    /// moves during that wait, the worker that first polled it must still
+    /// own the read. A failed open selects buffered I/O on that same worker.
     async fn prepare_direct_read(
         &self,
         options: ReadOptions,
@@ -561,7 +608,7 @@ impl Blob {
         (self.shared.prepare_direct().await, origin)
     }
 
-    /// Register a read of the `len` bytes at physical `offset` on the current worker.
+    /// Register a read of `len` bytes at physical `offset` on the first polling worker.
     ///
     /// An empty range succeeds without a request, because a read of no bytes completes with 0 and a
     /// read reports 0 as the end of the blob. When `direct` is set, a range with a representable
@@ -594,8 +641,8 @@ impl Blob {
         RangeRead::Pending(Origin::register(origin, Request::ReadAt(request)))
     }
 
-    /// Register a read of every physical range of a batch on the current worker, returning the
-    /// reads in range order.
+    /// Register every range on the batch's first polling worker, returning
+    /// the reads in range order.
     ///
     /// Every read is registered before this returns, so none waits for its handle to be polled.
     async fn register_all(&self, ranges: &[(u64, usize)], options: ReadOptions) -> Vec<RangeRead> {
@@ -1893,6 +1940,8 @@ mod tests {
         });
     }
 
+    /// Opening an existing blob or creating its sibling skips mkdir. Opening
+    /// the first blob in a missing partition still creates the directory.
     #[test]
     fn test_open_only_creates_missing_partitions() {
         let (storage, directory) = create_test_storage();
@@ -1902,8 +1951,10 @@ mod tests {
             // Observe the next mkdir without holding up its blocking thread.
             let (mut mkdir, release) = storage.pending.pause_at("mkdir");
             drop(release);
+
             drop(storage.open("existing", b"first").await.unwrap());
             drop(storage.open("existing", b"second").await.unwrap());
+
             assert!(futures::poll!(&mut mkdir).is_pending());
 
             drop(storage.open("missing", b"first").await.unwrap());
@@ -3040,6 +3091,8 @@ mod tests {
         });
     }
 
+    /// Dropping the caller at any filesystem boundary leaves the job in charge
+    /// of completing the sequence and handing the turn to the next operation.
     #[test]
     fn test_cancel_namespace_steps() {
         let (storage, dir) = create_test_storage();
@@ -3057,18 +3110,23 @@ mod tests {
                 "final_stat",
                 "resolved",
             ] {
+                // Exercise header resolution on a reopen. All other cases
+                // start with a missing partition and create a fresh header.
                 if step == "resolved" {
                     drop(storage.open(step, b"blob").await.unwrap());
                 }
+
                 let (entered, release) = storage.pending.pause_at(step);
                 let mut open = Box::pin(storage.open(step, b"blob"));
                 commonware_macros::select! {
                     result = entered => result.unwrap(),
                     _ = &mut open => panic!("operation missed the checkpoint"),
                 }
-                // The wait continues even if its caller disappears.
+
+                // Cancel both the active open and a scan queued behind it.
                 let mut waiting = Box::pin(storage.scan(step));
                 assert!(futures::poll!(&mut waiting).is_pending());
+
                 drop(waiting);
                 drop(open);
                 release.send(()).unwrap();
@@ -3080,6 +3138,9 @@ mod tests {
                 assert_eq!(fs::metadata(path).unwrap().len(), u64::from(BLOB_PAGE_SIZE));
                 assert_eq!(storage.open(step, b"blob").await.unwrap().1, 0);
             }
+
+            // A scan after cancellation must see the removed name or
+            // partition gone, even when cancellation preceded the unlink.
             for step in ["dir", "unlink", "synced", "rmdir"] {
                 drop(storage.open(step, b"blob").await.unwrap());
                 let name = (step != "rmdir").then_some(b"blob".as_slice());
@@ -3089,8 +3150,10 @@ mod tests {
                     result = entered => result.unwrap(),
                     _ = &mut remove => panic!("operation missed the checkpoint"),
                 }
+
                 drop(remove);
                 release.send(()).unwrap();
+
                 if name.is_some() {
                     assert!(storage.scan(step).await.unwrap().is_empty());
                 } else {
@@ -3116,6 +3179,8 @@ mod tests {
                 .await
                 .unwrap();
             drop(blob);
+
+            // Stop the reopen after it takes responsibility for the debt.
             let (entered, entering) = oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             *storage.pending.test.before_complete.lock() = Some((entered, gate));
@@ -3124,10 +3189,13 @@ mod tests {
                 result = entering => result.unwrap(),
                 _ = &mut reopen => panic!("expected the flush to pause"),
             }
+
+            // Inject failure after cancellation so only the job can publish it.
             drop(reopen);
             let settling = storage.pending.outstanding();
             *storage.pending.test.fail_flush.lock() = Some(Error::WriteFailed);
             release.send(()).unwrap();
+
             assert_eq!(settling, 1);
             for _ in 0..2 {
                 assert!(matches!(
@@ -3141,6 +3209,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A blob that outlives its runner keeps the directory locked until the
+    /// foreign thread dropping it has closed both descriptors.
     #[test]
     fn test_foreign_last_drop() {
         let (storage, dir) = create_test_storage();
@@ -3155,13 +3225,17 @@ mod tests {
             storage.remove("partition", Some(b"foreign")).await.unwrap();
             blob
         });
+
+        // Leave the escaped blob as the only owner of the directory hold.
         drop(storage);
         let contender = File::options().write(true).open(dir.join(".hold")).unwrap();
         assert!(matches!(
             contender.try_lock(),
             Err(fs::TryLockError::WouldBlock)
         ));
+
         thread::spawn(move || drop(blob)).join().unwrap();
+
         assert_eq!(
             removed_descriptors(&dir.join("partition").join(hex(b"foreign"))),
             0
@@ -3170,6 +3244,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A cancelled removal does not keep the namespace locked during close.
     #[test]
     fn test_cancelled_close_releases_namespace() {
         let (storage, dir) = create_test_storage();
@@ -3182,6 +3257,7 @@ mod tests {
                 _ = &mut remove => panic!("close did not pause"),
             }
             drop(remove);
+
             // A directory walk can take the lock even while close is paused.
             assert!(storage.scan("partition").await.unwrap().is_empty());
             release.send(()).unwrap();
@@ -3190,6 +3266,8 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Shutdown finishes an unobserved unlink and closes every descriptor
+    /// before releasing the storage directory.
     #[test]
     fn test_shutdown_drains_cancelled_remove_and_close() {
         let (storage, dir) = create_test_storage();
@@ -3204,27 +3282,16 @@ mod tests {
             }
             drop(remove);
             drop(blob);
+
             // Let the job finish as the root exits. No task observes its result.
             drop(release);
         });
+
         contender.try_lock().unwrap();
         let path = dir.join("partition").join(hex(b"shutdown"));
         assert!(!path.exists());
         assert_eq!(removed_descriptors(&path), 0);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    /// Hold the only storage thread inside a job without occupying a task slot.
-    async fn pause_storage() -> std::sync::mpsc::Sender<()> {
-        let (entered, entering) = oneshot::channel();
-        let (release, gate) = std::sync::mpsc::channel();
-        storage_pool().unwrap().submit_job(move |admitted| {
-            admitted.unwrap();
-            entered.send(()).unwrap();
-            gate.recv_timeout(Duration::from_secs(10)).unwrap();
-        });
-        entering.await.unwrap();
-        release
     }
 
     /// The queued close is the last owner of both removed descriptors and the directory hold.
@@ -3244,21 +3311,29 @@ mod tests {
             storage.remove("partition", Some(b"queued")).await.unwrap();
             drop(storage);
 
-            let release = pause_storage().await;
+            // Keep the close queued while we inspect both the open files
+            // and the lock, without retaining any handle ourselves.
+            let release = storage_pool().unwrap().pause_storage().await;
             drop(blob);
+
             assert_eq!(removed_descriptors(&path), 2);
             assert!(matches!(
                 contender.try_lock(),
                 Err(fs::TryLockError::WouldBlock)
             ));
+
             release.send(()).unwrap();
             (path, contender)
         });
+
+        // The runner has drained the queued close.
         assert_eq!(removed_descriptors(&path), 0);
         contender.try_lock().unwrap();
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Storage can progress with every blocking task slot occupied, without
+    /// admitting another user task beyond the configured limit.
     #[test]
     fn test_storage_with_full_blocking_pool() {
         let cfg = iouring::Config::default()
@@ -3266,6 +3341,8 @@ mod tests {
             .with_max_blocking_threads(NZU32!(1));
         let dir = cfg.storage_directory().clone();
         iouring::Runner::new(cfg).start(|ctx| async move {
+            // Hold the only slot in a synchronous wait. The task cannot
+            // poll a storage future or help the pool drain jobs.
             let (entered, entering) = oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
             let busy = ctx.child("busy").shared(true).spawn(move |_| async move {
@@ -3273,6 +3350,7 @@ mod tests {
                 gate.recv_timeout(Duration::from_secs(10)).unwrap();
             });
             entering.await.unwrap();
+
             let (ran, mut started) = oneshot::channel();
             let next = ctx.child("queued").shared(true).spawn(move |_| async move {
                 ran.send(()).unwrap();
@@ -3286,6 +3364,7 @@ mod tests {
                 ));
                 assert!(futures::poll!(&mut started).is_pending());
             }
+
             release.send(()).unwrap();
             busy.await.unwrap();
             next.await.unwrap();
@@ -3294,6 +3373,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A caller that stops polling a queued open cannot stall a later scan.
     #[test]
     fn test_abandoned_directory_wait() {
         let (storage, dir) = create_test_storage();
@@ -3304,9 +3384,13 @@ mod tests {
                 result = entered => result.unwrap(),
                 _ = &mut first => panic!("open missed the checkpoint"),
             }
+
+            // Poll the second open exactly once while the first has the turn.
+            // Keep both futures alive and await only the scan that follows.
             let mut second = Box::pin(storage.open("p", b"two"));
             assert!(futures::poll!(&mut second).is_pending());
             release.send(()).unwrap();
+
             commonware_macros::select! {
                 names = storage.scan("p") => assert_eq!(names.unwrap().len(), 2),
                 _ = ctx.sleep(Duration::from_secs(10)) => panic!("directory wait stalled"),
@@ -3315,12 +3399,15 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A panic reaches the caller and leaves the next namespace turn usable.
     #[test]
     fn test_directory_job_panic_releases_turn() {
         let (storage, dir) = create_test_storage();
         iouring::Runner::default().start(|_| async {
             let job = storage.dispatch::<()>(|_, _| panic!("directory job"));
+
             assert!(AssertUnwindSafe(job).catch_unwind().await.is_err());
+
             assert!(matches!(
                 storage.scan("p").await,
                 Err(Error::PartitionMissing(_))
@@ -4238,7 +4325,7 @@ mod tests {
                 blob.write_at(0, b"abc", WriteOptions::SYNC).await.unwrap();
 
                 // Keep the descriptor job queued until every read has yielded.
-                let release = pause_storage().await;
+                let release = storage_pool().unwrap().pause_storage().await;
 
                 let mut reads = Box::pin(async move {
                     let opts = ReadOptions::DONT_CACHE;

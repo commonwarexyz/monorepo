@@ -45,7 +45,7 @@ pub struct Deferred {
     /// Results whose observation has ended.
     pub outputs: Vec<RequestOutput>,
     /// Buffers and descriptors no longer used by the kernel.
-    pub(in crate::iouring) resources: Vec<RetiredResources>,
+    pub resources: Vec<RetiredResources>,
     /// Detached sync notifications without I/O output.
     pub completions: Vec<Completion>,
     /// Forwarded I/O output or worker-closure errors.
