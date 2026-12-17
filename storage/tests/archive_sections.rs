@@ -9,7 +9,7 @@ use commonware_runtime::{
     mocks::{
         DeferredRemoveContext, DeferredRemoves, DelayedOpenContext, DelayedSyncContext, Gates,
         MutationFaultContext, MutationFaults, PendingSyncs, RecordingContext, SyncFaultContext,
-        drive_pending_syncs, fail_pending_syncs,
+        drive_pending_syncs, fail_pending_syncs, next_pending_sync,
     },
 };
 use commonware_storage::{
@@ -285,6 +285,84 @@ fn test_only_the_partly_pruned_section_defers_its_marker() {
         assert_eq!(markers.get(&U64::new(0)), None);
         assert_eq!(markers.get(&U64::new(4)), Some(&1));
         assert_eq!(markers.get(&U64::new(8)), None);
+    });
+}
+
+/// A prune that races marker publication must wait for it before clearing the marker.
+#[rstest]
+#[case::published(false)]
+#[case::failed(true)]
+#[test_traced]
+fn test_prune_waits_for_marker_publication(#[case] fail: bool) {
+    let runner = deterministic::Runner::timed(Duration::from_secs(10));
+    let (_, checkpoint) = runner.start_and_recover(move |context| async move {
+        // Sync the data, then start publishing the partly pruned section's marker.
+        let pending = PendingSyncs::default();
+        let (storage, deletes) = DeferredRemoveContext::new(DelayedSyncContext {
+            inner: context.child("storage"),
+            pending: pending.clone(),
+        });
+        let archive = Records::init(storage.child("archive"), config())
+            .await
+            .unwrap();
+        let archive = drive_pending_syncs(&pending, archive.put_sync(0, U64::new(0), &10))
+            .await
+            .unwrap();
+        let (archive, _) = archive.start_prune(1).await.unwrap();
+        let (archive, _) = archive.start_sync().await.unwrap();
+        let publish = next_pending_sync(&pending);
+
+        // Only the prune polls the outstanding publication. Hold the clearing sync separately.
+        pending.arm();
+        let clear = next_pending_sync(&pending);
+        let prune = context
+            .child("prune")
+            .spawn(move |_| archive.start_prune(4));
+        publish.blocked.await.unwrap();
+        assert_eq!(pending.calls(), 0);
+        assert!(deletes.is_empty());
+
+        // A failed publication must stop both the clear and the deletion.
+        if fail {
+            publish
+                .release
+                .send(Err(RuntimeError::WriteFailed))
+                .unwrap();
+            assert!(matches!(
+                prune.await.unwrap(),
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RuntimeError::WriteFailed
+                )))
+            ));
+            assert_eq!(pending.calls(), 0);
+            assert!(deletes.is_empty());
+            return;
+        }
+
+        // The marker must be durably cleared before either file can be removed.
+        publish.release.send(Ok(())).unwrap();
+        clear.blocked.await.unwrap();
+        assert!(deletes.is_empty());
+        clear.release.send(Ok(())).unwrap();
+        let (_, removal) = prune.await.unwrap().unwrap();
+        assert_eq!(deletes.len(), 1);
+        deletes.release(&storage.inner).await;
+        removal.await.unwrap();
+    });
+
+    // Check both files before recovery can discard an orphan, then reopen the archive.
+    deterministic::Runner::from(checkpoint).start(move |context| async move {
+        for partition in ["keys", "values"] {
+            assert_eq!(
+                context.scan(partition).await.unwrap().len(),
+                usize::from(fail)
+            );
+        }
+        let archive = Records::init(context, config()).await.unwrap();
+        assert_eq!(
+            archive.get(Identifier::Index(0)).await.unwrap(),
+            fail.then_some(10)
+        );
     });
 }
 
