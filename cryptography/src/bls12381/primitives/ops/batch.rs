@@ -298,7 +298,7 @@ where
     R: CryptoRng,
     V: Variant,
 {
-    let (indexed, mut invalid) = IndexedClaims::build(claims, strategy);
+    let (indexed, mut invalid) = IndexedClaims::prepare(claims, strategy);
     if indexed.signatures.is_empty() {
         return invalid;
     }
@@ -429,7 +429,7 @@ impl<V: Variant> IndexedClaims<V> {
     ///
     /// Returns the indexed pending claims together with the indices of structurally invalid claims
     /// (and cancelled claims with non-zero signatures).
-    fn build(claims: &[Claim<'_, V>], strategy: &impl Strategy) -> (Self, Vec<usize>) {
+    fn prepare(claims: &[Claim<'_, V>], strategy: &impl Strategy) -> (Self, Vec<usize>) {
         let term_count: usize = claims.iter().map(|claim| claim.terms.len()).sum();
         // Keys repeat across claims (committee members sign many claims), so distinct keys are
         // usually bounded by the larger of the claim count and the widest claim.
@@ -1356,7 +1356,7 @@ mod tests {
                 terms: &claim.terms,
             })
             .collect();
-        let (indexed, invalid) = IndexedClaims::build(&borrowed, &Sequential);
+        let (indexed, invalid) = IndexedClaims::prepare(&borrowed, &Sequential);
         assert!(invalid.is_empty());
         assert_eq!(indexed.hms.len(), distinct);
 
