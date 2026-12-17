@@ -35,6 +35,8 @@
 //! come home.
 
 use crate::mailloc::{cache::CacheLine, size_class::Class};
+#[cfg(target_arch = "x86_64")]
+use commonware_simd::{Operation, Simd, X86V4C};
 use core::{cell::Cell, ptr};
 
 /// A free block seen as a link, which is how a single block travels to its owner's inbox. Blocks
@@ -43,6 +45,68 @@ use core::{cell::Cell, ptr};
 #[repr(C)]
 pub(crate) struct Block {
     pub(crate) next: *mut Self,
+}
+
+/// Checks a proposed run without reading the blocks themselves.
+#[derive(Clone, Copy)]
+struct InRange<'a> {
+    blocks: &'a [*mut Block],
+    start: usize,
+    bytes: usize,
+}
+
+impl InRange<'_> {
+    fn check(self) -> bool {
+        // A fork can leave the shared dispatcher's OnceLock waiting for a thread that
+        // only exists in the parent. Check CPU features without taking that lock.
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
+        if let Some(simd) = commonware_simd::native::NativeX86V4C::new() {
+            return simd.execute(self);
+        }
+        self.scalar()
+    }
+
+    fn scalar(self) -> bool {
+        // Combining the comparisons without short-circuiting lets the compiler vectorize them.
+        self.blocks.iter().fold(true, |ok, block| {
+            ok & (block.addr().wrapping_sub(self.start) < self.bytes)
+        })
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl<S: Simd> Operation<S> for InRange<'_> {
+    type Output = bool;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> bool {
+        self.scalar()
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> bool
+    where
+        S: X86V4C,
+    {
+        // Each vector covers eight pointers. Addresses below the start wrap past the limit.
+        let base = simd.u64_splat(self.start as u64);
+        let (groups, tail) = self.blocks.as_chunks::<8>();
+        for group in groups {
+            let mut offsets = group.map(|block| block.addr() as u64);
+            let delta = simd.u64_sub(simd.u64_load(&offsets), base);
+            simd.u64_store(delta, &mut offsets);
+            if offsets
+                .into_iter()
+                .any(|offset| offset >= self.bytes as u64)
+            {
+                return false;
+            }
+        }
+
+        // Check the remaining pointers without reading past the slice.
+        tail.iter()
+            .all(|block| block.addr().wrapping_sub(self.start) < self.bytes)
+    }
 }
 
 /// The most blocks a slab holds, which is a 64 KiB slab of 16-byte blocks.
@@ -65,8 +129,12 @@ pub(crate) enum List {
 
 /// The descriptor of one slab. See the [module documentation](self).
 ///
+/// Declaration order keeps the counters and the first two bitmap words in one 64-byte
+/// cache line. Two words cover a whole slab of 512-byte blocks.
+///
 /// An all-zero descriptor is a valid, unused one, which is what lets the region hand out
 /// descriptors straight from zeroed memory.
+#[repr(C)]
 pub(crate) struct Slab {
     _line: [CacheLine; 0],
     next: Cell<*const Self>,
@@ -276,13 +344,72 @@ impl<'a> Owned<'a> {
         slab.cursor.set(slab.cursor.get().min(word as u16));
     }
 
+    /// Returns a contiguous prefix to this slab. A miss leaves the bitmap unchanged.
+    ///
+    /// # Safety
+    ///
+    /// The first block must belong to this slab. All blocks must be distinct, in use and
+    /// of this slab's class. The caller gives up the returned prefix.
+    pub(crate) unsafe fn push_contiguous(self, blocks: &[*mut Block]) -> Option<usize> {
+        // Probe the ends of one bitmap word's worth of blocks to predict a run.
+        let probe = blocks.get(63)?.addr();
+        let first = blocks[0].addr();
+        let class = self.class();
+        let size = class.block_size();
+        if first.abs_diff(probe) != 63 * size {
+            return None;
+        }
+
+        // Clip the candidate to the slab in the direction the blocks appear to run.
+        let slab = self.0;
+        let base = self.start().addr();
+        let index = class.index_of(first - base);
+        let (start, end) = if first > probe {
+            ((index + 1).saturating_sub(blocks.len()), index + 1)
+        } else {
+            (
+                index,
+                (index + blocks.len()).min(slab.capacity.get() as usize),
+            )
+        };
+        let count = end - start;
+
+        // The caller gives us distinct blocks of one size. If n addresses fit into
+        // n slots, every slot must be present, in any order.
+        let range = InRange {
+            blocks: &blocks[..count],
+            start: base + start * size,
+            bytes: count * size,
+        };
+        if !range.check() {
+            return None;
+        }
+
+        // Preserve bits outside the run, including when both ends fall in one word.
+        //
+        //     slots 62..130    word 0    word 1    word 2
+        //     bits to set      62..64    0..64     0..2
+        for i in start / 64..end.div_ceil(64) {
+            let below = start.saturating_sub(i * 64);
+            let above = (i * 64 + 64).saturating_sub(end);
+            let mask = (u64::MAX << below) & (u64::MAX >> above);
+            let word = &slab.bits[i];
+            debug_assert_eq!(word.get() & mask, 0, "a block came back twice");
+            word.set(word.get() | mask);
+        }
+        slab.free_len.set(slab.free_len.get() + count as u32);
+        slab.cursor.set(slab.cursor.get().min((start / 64) as u16));
+        Some(count)
+    }
+
     /// Takes back `first` and any following blocks in `rest` that belong to this slab, and
     /// returns how many blocks from `rest` were taken.
     ///
     /// # Safety
     ///
-    /// `first` and the leading blocks of this slab in `rest` must be distinct in-use blocks of
-    /// `class` that nobody will use again.
+    /// `span` must be the size of this slab in bytes and `first` must belong to it. That block
+    /// and the leading blocks of this slab in `rest` must be distinct in-use blocks of `class`
+    /// that nobody will use again.
     #[inline(always)]
     pub(crate) unsafe fn push_run(
         self,
@@ -292,7 +419,9 @@ impl<'a> Owned<'a> {
         rest: &[*mut Block],
     ) -> usize {
         let slab = self.0;
-        let start = slab.start.get().addr();
+
+        // Slabs are aligned to their size, so any block gives the base.
+        let start = first.addr() & !(span - 1);
         let recip = class.reciprocal();
         let first_idx = (((first.addr() - start) as u64 * recip) >> 32) as usize;
         let mut word = first_idx / 64;
@@ -430,7 +559,7 @@ impl<'a> Owned<'a> {
 mod tests {
     use super::*;
     use crate::mailloc::testing::Buffer;
-    use core::mem::{align_of, size_of};
+    use core::mem::{align_of, offset_of, size_of};
     use std::vec::Vec;
 
     #[test]
@@ -438,6 +567,11 @@ mod tests {
         let line = align_of::<CacheLine>();
         assert_eq!(align_of::<Slab>(), line);
         assert_eq!(size_of::<Slab>() % line, 0);
+
+        // A 512-byte block's bit and the counters fit in the first cache line.
+        let bits = offset_of!(Slab, bits);
+        assert!(offset_of!(Slab, filled) < bits);
+        assert!(bits + 2 * size_of::<u64>() <= 64);
     }
 
     #[test]
@@ -536,6 +670,89 @@ mod tests {
                     offsets(&expected, theirs[0]),
                     "{size}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn a_contiguous_return_sets_only_the_bits_it_covers() {
+        // A 96-byte class leaves a partial word at the end of the slab.
+        let fixture = Fixture::new(96);
+        let blocks = fixture.take(usize::MAX);
+        let other = Fixture::new(96);
+        let next = other.take(1)[0].cast();
+
+        // Cover exact words, partial words and both directions across a slab boundary.
+        for (range, reverse) in [
+            (64..128, false),
+            (57..208, true),
+            (0..141, true),
+            (521..blocks.len(), false),
+        ] {
+            let expected = &blocks[range.clone()];
+            let mut batch: Vec<*mut Block> = expected.iter().map(|p| p.cast()).collect();
+            if reverse {
+                batch.reverse();
+            }
+            batch.swap(3, 10);
+            if (reverse && range.start == 0) || (!reverse && range.end == blocks.len()) {
+                batch.push(next);
+            }
+
+            // SAFETY: both slabs have distinct live blocks of the same class. Each iteration
+            // takes the returned blocks back out before the next one.
+            let taken = unsafe { fixture.owned().push_contiguous(&batch) };
+            assert_eq!(taken, Some(expected.len()));
+            assert_eq!(fixture.owned().check(), expected.len());
+            assert_eq!(fixture.take(usize::MAX), expected);
+        }
+    }
+
+    #[test]
+    fn a_hole_in_a_run_leaves_the_slab_unchanged() {
+        // Leave room on each side for a block of this slab outside the proposed run.
+        let fixture = Fixture::new(96);
+        let blocks = fixture.take(usize::MAX);
+        let other = Fixture::new(96);
+        let mut batch: Vec<*mut Block> = blocks[80..155].iter().map(|p| p.cast()).collect();
+
+        // Keep the endpoints in place but leave a hole in a vector or the tail.
+        for outside in [blocks[79], blocks[155], other.take(1)[0]] {
+            for i in [1, 7, 8, 64, 73] {
+                let saved = core::mem::replace(&mut batch[i], outside.cast());
+                // SAFETY: these are distinct live blocks and the first belongs to this slab.
+                let taken = unsafe { fixture.owned().push_contiguous(&batch) };
+                assert_eq!(taken, None);
+                assert_eq!(fixture.owned().check(), 0);
+                batch[i] = saved;
+            }
+        }
+    }
+
+    #[test]
+    fn the_range_check_compares_the_whole_address() {
+        // Two full vectors and one pointer exercise both paths.
+        let start = 1usize << 20;
+        let mut blocks: [*mut Block; 17] =
+            core::array::from_fn(|i| ptr::without_provenance_mut(start + 96 * i));
+        let len = 96 * blocks.len();
+
+        // A pointer 4 GiB away has the right low bits. None of these pointers is dereferenced.
+        for i in 0..blocks.len() {
+            for offset in [0, len - 1, len, usize::MAX, 1 << 32] {
+                blocks[i] = ptr::without_provenance_mut(start.wrapping_add(offset));
+                let range = InRange {
+                    blocks: &blocks,
+                    start,
+                    bytes: len,
+                };
+                assert_eq!(range.check(), offset < len);
+                #[cfg(target_arch = "x86_64")]
+                {
+                    assert_eq!(commonware_simd::test_dispatch(range), offset < len);
+                    commonware_simd::check_consistent(|| range);
+                }
+                blocks[i] = ptr::without_provenance_mut(start + 96 * i);
             }
         }
     }

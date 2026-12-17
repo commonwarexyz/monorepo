@@ -812,6 +812,14 @@ impl HeapData {
         unsafe { self.private.bins.get_unchecked(class.index()) }
     }
 
+    /// The chunk map gives the bin offset directly, even for a block from another heap.
+    #[inline(always)]
+    const fn bin_for_entry(&self, entry: Entry) -> &Bin {
+        // SAFETY: a slab entry records the byte offset of its class's bin. A huge
+        // entry has offset zero, which selects the first bin.
+        unsafe { &*self.private.bins.as_ptr().byte_add(entry.bin_offset()) }
+    }
+
     /// Pops a block off the bin of `class`.
     #[inline(always)]
     fn pop(&self, class: Class) -> Option<*mut Block> {
@@ -942,30 +950,37 @@ impl HeapData {
                     .cast()
             }
             // SAFETY: forwarded.
-            Some(Request::Huge { chunks, align }) => unsafe { self.alloc_whole(chunks, align) },
+            Some(Request::Huge { chunks, align }) => unsafe { self.alloc_whole(chunks, align) }.0,
             None => ptr::null_mut(),
         }
     }
 
-    /// Allocates a block of whole chunks, out of line so that the saves of registers that it needs
-    /// stay off the path of small blocks in [`alloc_general`](Self::alloc_general).
+    /// Allocates a block of whole chunks and reports whether it already reads as zeros.
+    /// Both the size and alignment are in chunks. Returns null if there is no room.
     ///
     /// # Safety
     ///
-    /// The caller must hold the claim on this slot.
+    /// The caller must hold the claim on this slot. The run must be nonempty and the
+    /// alignment a power of two no larger than 64 chunks.
     #[inline(never)]
-    unsafe fn alloc_whole(&self, chunks: usize, align: usize) -> *mut u8 {
-        // SAFETY: the claim keeps the region alive.
-        let region = unsafe { self.region() };
-        let block = self.alloc_huge(region, chunks, align);
-        if !block.is_null() {
-            return block;
+    unsafe fn alloc_whole(&self, chunks: usize, align: usize) -> (*mut u8, bool) {
+        // The heap has the base address, so a cache hit never needs the region.
+        for kept in &self.private.kept {
+            let block = kept.get();
+            // The alignment is a power of two, and a mask saves a division on every reuse.
+            if block.chunks == chunks && block.first & (align - 1) == 0 {
+                kept.set(Kept::NONE);
+                // The next kept block of this size has been asked for, so it stays a while.
+                self.mark_kept_reused(chunks);
+                count!(self, HugeCacheHits, 1);
+                self.note_huge_alloc(chunks);
+                let base = self.private.base.get();
+                return (base.wrapping_add(block.first << CHUNK_SHIFT), false);
+            }
         }
-        // The region looks full, but this heap may be sitting on empty slabs. Give them back and
-        // retry.
-        // SAFETY: the caller holds the claim.
-        unsafe { self.flush(region) };
-        self.alloc_huge(region, chunks, align)
+
+        // SAFETY: forwarded.
+        unsafe { self.claim_whole(chunks, align) }
     }
 
     /// Fills the empty bin of `class` and pops a block, or returns null if the region is out of
@@ -1192,14 +1207,8 @@ impl HeapData {
                 block
             }
             Some(Request::Huge { chunks, align }) => {
-                // SAFETY: the claim keeps the region alive.
-                let region = unsafe { self.region() };
-                let (mut block, mut zeroed) = self.alloc_huge_zeroed(region, chunks, align);
-                if block.is_null() {
-                    // SAFETY: the caller holds the claim.
-                    unsafe { self.flush(region) };
-                    (block, zeroed) = self.alloc_huge_zeroed(region, chunks, align);
-                }
+                // SAFETY: the caller holds the claim and classification checked the alignment.
+                let (block, zeroed) = unsafe { self.alloc_whole(chunks, align) };
                 #[cfg(feature = "mailloc-metrics")]
                 if !block.is_null() && zeroed {
                     count!(self, ZeroedFresh, 1);
@@ -1484,8 +1493,7 @@ impl HeapData {
     /// As for [`dealloc`](Self::dealloc), and `entry` must be the entry of the block's chunk.
     #[inline(always)]
     pub(crate) unsafe fn free_entry(&self, block: *mut Block, entry: Entry) {
-        // SAFETY: entries hold the offset of a bin in the array.
-        let bin = unsafe { &*self.private.bins.as_ptr().byte_add(entry.bin_offset()) };
+        let bin = self.bin_for_entry(entry);
         #[cfg(feature = "mailloc-metrics")]
         bin.frees.add(1);
         // Testing the owner first keeps the common case, a block of this heap, on one branch that
@@ -1603,14 +1611,13 @@ impl HeapData {
         }
     }
 
-    /// Gives blocks of `class` that this heap holds back: blocks of its own slabs to the slab, and
-    /// the others to their owners, through the outboxes or, if `directly`, on their own. Blocks
-    /// that follow each other in one slab look the slab up once.
+    /// Returns blocks to local slabs and sends the rest to their owners through the outboxes
+    /// or, if `directly`, on their own.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim, and the blocks must be distinct in-use blocks of `class`
-    /// that are given up.
+    /// that are given up. A block of another heap must be [reusable anywhere](reusable_anywhere).
     unsafe fn give_back(
         &self,
         region: &Region<'_>,
@@ -1620,24 +1627,40 @@ impl HeapData {
     ) {
         let id = self.private.id.get();
         let span = class.slab_chunks() << CHUNK_SHIFT;
+        let anywhere = self.bin(class).anywhere.get();
         let mut rest = blocks;
+        let mut check_runs = blocks.len() >= 64;
+
+        // Only a bin that accepts other heaps' blocks needs the chunk map to find the owner.
         while let Some((&block, more)) = rest.split_first() {
-            let owner = self.entry_of(block.cast()).owner();
-            if owner != id {
-                // SAFETY: forwarded, and the first of the blocks is `block`, which is `owner`'s.
-                let given = unsafe { self.give_away(region, class, rest, owner, directly) };
-                rest = &rest[given..];
-                continue;
+            if anywhere {
+                let owner = self.entry_of(block.cast()).owner();
+                if owner != id {
+                    // SAFETY: forwarded. The map gives the owner of the first block.
+                    let given = unsafe { self.give_away(region, class, rest, owner, directly) };
+                    rest = &rest[given..];
+                    continue;
+                }
             }
-            // SAFETY: the chunk map says the slab is ours.
+
+            // SAFETY: a local-only class has no foreign blocks in its bin or spills.
+            // For other classes the chunk map gave us this heap's id.
             let slab = unsafe {
                 region
                     .slab_of(NonNull::new_unchecked(block.cast()), class)
                     .owned()
             };
-            // SAFETY: `block` and the leading blocks of this slab in `more` are distinct in-use
-            // blocks of `class`.
-            let extra = unsafe { slab.push_run(class, span, block, more) };
+
+            // Stop probing at the first miss. Interleaved slabs then cost at most one
+            // extra scan of the batch.
+            // SAFETY: the first block belongs to the slab and the batch is distinct and in use.
+            let extra = if check_runs && let Some(count) = unsafe { slab.push_contiguous(rest) } {
+                count - 1
+            } else {
+                check_runs = false;
+                // SAFETY: the same preconditions hold on a miss.
+                unsafe { slab.push_run(class, span, block, more) }
+            };
             self.settle(region, slab);
             rest = &more[extra..];
         }
@@ -1698,10 +1721,13 @@ impl HeapData {
     /// Returns a block of one of this heap's slabs to the slab, and moves or releases the slab as
     /// its occupancy says.
     ///
+    /// Keep the full-bin path out of line so that filing a group of blocks can unroll.
+    ///
     /// # Safety
     ///
     /// The caller must hold the claim, and the block must be an in-use block of one of this heap's
     /// slabs of `class`, which is given up.
+    #[inline(never)]
     unsafe fn free_to_slab(&self, region: &Region<'_>, block: *mut Block, class: Class) {
         // SAFETY: the chunk map says the slab is ours, and the caller gives the block up.
         let slab = unsafe {
@@ -1997,7 +2023,7 @@ impl HeapData {
             let next = unsafe { (*raw).next };
             if node.addr() & SINGLE != 0 {
                 // SAFETY: a single node is an in-use block of one of our slabs.
-                unsafe { self.file(region, raw) };
+                unsafe { self.file(region, raw, self.entry_of(raw.cast())) };
             } else {
                 let message = raw.cast::<Message>();
                 // SAFETY: as above, a message holds `count` blocks of our slabs, of `class` unless
@@ -2008,7 +2034,20 @@ impl HeapData {
                         (*message).count as usize,
                     );
                     match (*message).class {
-                        MIXED => blocks.iter().for_each(|&block| self.file(region, block)),
+                        MIXED => {
+                            // Look up four entries before updating the bins. Each block
+                            // keeps its slab live until we file it.
+                            let (groups, tail) = blocks.as_chunks::<4>();
+                            for group in groups {
+                                let entries = group.map(|block| self.entry_of(block.cast()));
+                                for (&block, entry) in group.iter().zip(entries) {
+                                    self.file(region, block, entry);
+                                }
+                            }
+                            for &block in tail {
+                                self.file(region, block, self.entry_of(block.cast()));
+                            }
+                        }
                         class => self.file_run(region, Class::from_index(class as usize), blocks),
                     }
                     if directly {
@@ -2057,16 +2096,16 @@ impl HeapData {
     /// # Safety
     ///
     /// The caller must hold the claim, and the block must be an in-use block of one of this heap's
-    /// slabs, which is given up.
-    unsafe fn file(&self, region: &Region<'_>, block: *mut Block) {
+    /// slabs, which is given up. `entry` must be the block's chunk map entry.
+    #[inline(always)]
+    unsafe fn file(&self, region: &Region<'_>, block: *mut Block, entry: Entry) {
         count!(self, BlocksFiled, 1);
-        let entry = self.entry_of(block.cast());
         debug_assert_eq!(
             entry.owner(),
             self.private.id.get(),
             "a block was sent to the wrong heap"
         );
-        if !self.push(entry.class(), block) {
+        if !Self::push_to(self.bin_for_entry(entry), block) {
             // SAFETY: forwarded.
             unsafe { self.free_to_slab(region, block, entry.class()) };
         }
@@ -2331,39 +2370,34 @@ impl HeapData {
         }
     }
 
-    /// Allocates a run of `chunks` whole chunks that starts on a multiple of `align` chunks, at
-    /// most 64, returning null if there is no room.
-    pub(crate) fn alloc_huge(&self, region: &Region<'_>, chunks: usize, align: usize) -> *mut u8 {
-        self.alloc_huge_zeroed(region, chunks, align).0
-    }
+    /// Claims a run from the region on a cache miss. Keeping the retry out of line
+    /// saves the cache hit from having to preserve registers across a flush.
+    ///
+    /// # Safety
+    ///
+    /// As for [`alloc_whole`](Self::alloc_whole).
+    #[inline(never)]
+    unsafe fn claim_whole(&self, chunks: usize, align: usize) -> (*mut u8, bool) {
+        // Whole runs pack together on huge pages once the heap is big. A run at
+        // least a huge page long can use one regardless of heap size.
+        // SAFETY: the claim keeps the region alive.
+        let region = unsafe { self.region() };
+        let claim = || {
+            let huge = chunks >= HUGE_PAGE_CHUNKS || self.is_big();
+            let part = region.part(self.private.node.get(), huge);
+            region.alloc_chunks_zeroed(chunks, align, 0, part)
+        };
 
-    /// As [`alloc_huge`](Self::alloc_huge), and also tells whether the block reads as zeros.
-    fn alloc_huge_zeroed(
-        &self,
-        region: &Region<'_>,
-        chunks: usize,
-        align: usize,
-    ) -> (*mut u8, bool) {
-        for kept in &self.private.kept {
-            let block = kept.get();
-            // The alignment is a power of two, and a mask saves a division on every reuse.
-            if block.chunks == chunks && block.first & (align - 1) == 0 {
-                kept.set(Kept::NONE);
-                // The next kept block of this size has been asked for, so it stays a while.
-                self.mark_kept_reused(chunks);
-                count!(self, HugeCacheHits, 1);
-                self.note_huge_alloc(chunks);
-                return (region.chunk_ptr(block.first), false);
-            }
-        }
-        // A block of whole chunks is a buffer or an arena that most programs touch all of, and
-        // such blocks pack next to each other, so they use huge pages once the heap is big. One of
-        // a huge page or more is worth it whatever the size of the heap.
-        let huge = chunks >= HUGE_PAGE_CHUNKS || self.is_big();
-        let part = region.part(self.private.node.get(), huge);
-        let Some((first, zeroed)) = region.alloc_chunks_zeroed(chunks, align, 0, part) else {
+        // A flush may free enough chunks for the request and change the heap's size.
+        let Some((first, zeroed)) = claim().or_else(|| {
+            // SAFETY: the caller holds the claim.
+            unsafe { self.flush(region) };
+            claim()
+        }) else {
             return (ptr::null_mut(), false);
         };
+
+        // Publish the length so a free without a layout can return the whole run.
         self.note_huge_alloc(chunks);
         region.set_huge(first, chunks);
         (region.chunk_ptr(first), zeroed)
@@ -3397,6 +3431,31 @@ mod tests {
     }
 
     #[test]
+    fn a_mixed_message_returns_each_block_to_its_bin() {
+        // These seven classes go home on both architectures. One message has a full
+        // group of four and a tail of three.
+        let test = TestRegion::new(16, 2);
+        let region = test.region();
+        let (owner, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let blocks = [16, 24, 32, 40, 48, 56, 72].map(|size| {
+            let layout = layout(size, 8);
+            let block = owner.alloc(layout).unwrap();
+            // SAFETY: the owner allocated this block with this layout and gives it up.
+            unsafe { other.dealloc(block, layout) };
+            (block, layout)
+        });
+
+        // Each block should be the next allocation of its size.
+        other.flush();
+        // SAFETY: the owner holds the claim and no other operation is in progress.
+        assert!(unsafe { owner.data.read_mail(&region, false) });
+        for (block, layout) in blocks {
+            assert_eq!(owner.alloc(layout), Some(block));
+        }
+        owner.validate();
+    }
+
+    #[test]
     fn a_message_for_another_heap_posts_what_the_outbox_holds() {
         let test = TestRegion::new(16, 3);
         let region = test.region();
@@ -3562,6 +3621,39 @@ mod tests {
         );
         heap.flush();
         assert_eq!(used(&region), 0, "a flush gives kept blocks back");
+    }
+
+    #[test]
+    fn a_zeroed_run_reuses_a_dirty_block_and_retries_after_flushing_it() {
+        // Even a small over-aligned request occupies two whole chunks.
+        let test = TestRegion::new(4, 1);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let aligned = layout(8, 2 * CHUNK_SIZE);
+        let block = heap.alloc(aligned).unwrap();
+        // SAFETY: the block is live with this layout until the free.
+        unsafe {
+            block.as_ptr().write(1);
+            heap.dealloc(block, aligned);
+        }
+
+        // Reuse must clear the cached block before handing it out.
+        let reused = heap.alloc_zeroed(aligned).unwrap();
+        assert_eq!(reused, block);
+        // SAFETY: the zeroed allocation is live with this layout until the free.
+        unsafe {
+            assert_eq!(reused.as_ptr().read(), 0);
+            reused.as_ptr().write(1);
+            heap.dealloc(reused, aligned);
+        }
+
+        // A run the size of the region can only fit after the cache is flushed.
+        assert_eq!(used(&region), 2 * CHUNK_SIZE);
+        let whole = heap.alloc_zeroed(layout(4 * CHUNK_SIZE, 8)).unwrap();
+        let offset = block.as_ptr().addr() - whole.as_ptr().addr();
+        // SAFETY: the whole region is now one live, zeroed allocation.
+        let bytes = unsafe { slice::from_raw_parts(whole.as_ptr(), 4 * CHUNK_SIZE) };
+        assert_eq!(bytes[offset], 0);
     }
 
     #[test]

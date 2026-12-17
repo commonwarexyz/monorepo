@@ -1671,6 +1671,7 @@ version = "2026.11.0"
 dependencies = [
  "cc",
  "commonware-macros",
+ "commonware-simd",
  "libc",
  "loom",
 ]

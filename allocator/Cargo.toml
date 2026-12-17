@@ -25,6 +25,9 @@ commonware-macros = { workspace = true, features = ["std"] }
 libc = { workspace = true, optional = true }
 loom = { workspace = true, optional = true }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+commonware-simd = { workspace = true, features = ["std"], optional = true }
+
 [build-dependencies]
 cc.workspace = true
 
@@ -44,7 +47,7 @@ large-objects-4mb = []
 # `mimalloc` module docs.
 local-dynamic-tls = []
 # Build mailloc, the allocator in the `mailloc` module.
-mailloc = [ "dep:libc" ]
+mailloc = [ "dep:commonware-simd", "dep:libc" ]
 # Implement the standard library's `Allocator` trait for mailloc's
 # `Mailloc` and `Heap`. The trait needs Rust 1.100.
 mailloc-allocator-api = [ "mailloc" ]
