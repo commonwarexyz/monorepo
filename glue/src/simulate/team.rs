@@ -8,10 +8,11 @@ use super::{
 };
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{AbortOnDrop, Handle, Spawner as _, Supervisor as _, deterministic};
-use commonware_utils::channel::mpsc;
+use commonware_utils::{channel::mpsc, sync::Mutex};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::Ipv6Addr,
+    sync::Arc,
 };
 use tracing::info;
 
@@ -41,15 +42,16 @@ pub struct Team<D: EngineDefinition> {
 struct Isolation<N> {
     world: deterministic::World,
     hosts: BTreeMap<N, deterministic::Host>,
-    // Dropping a controller cancels it before a new incarnation can run.
-    controllers: BTreeMap<N, Controller>,
-    faults: deterministic::FaultConfig,
-    failed: mpsc::UnboundedSender<(N, u32)>,
+    watchers: BTreeMap<N, AbortOnDrop<()>>,
+    faults: Arc<Mutex<Faults<N>>>,
 }
 
-struct Controller {
-    storage: deterministic::storage::Oracle,
-    _watcher: AbortOnDrop<()>,
+// A property check can suspend the plan while a schedule changes the fault
+// policy or a watcher crashes a validator. Both must take effect immediately.
+struct Faults<N> {
+    config: deterministic::FaultConfig,
+    live: BTreeMap<N, (u32, deterministic::storage::Oracle)>,
+    crashes: u64,
 }
 
 impl<D: EngineDefinition> Team<D> {
@@ -68,28 +70,51 @@ impl<D: EngineDefinition> Team<D> {
     pub(super) fn isolate(
         &mut self,
         world: deterministic::World,
-        faults: deterministic::FaultConfig,
-        failed: mpsc::UnboundedSender<(D::Name, u32)>,
+        config: deterministic::FaultConfig,
     ) {
         self.isolation = Some(Isolation {
             world,
             hosts: BTreeMap::new(),
-            controllers: BTreeMap::new(),
-            faults,
-            failed,
+            watchers: BTreeMap::new(),
+            faults: Arc::new(Mutex::new(Faults {
+                config,
+                live: BTreeMap::new(),
+                crashes: 0,
+            })),
         });
     }
 
-    pub(super) fn set_faults(&mut self, faults: deterministic::FaultConfig) {
-        let isolation = self.isolation.as_mut().expect("isolated validators");
-        for controller in isolation.controllers.values() {
-            controller.storage.set_config(faults.clone());
+    pub(super) fn fault_updater(
+        &self,
+        ctx: &deterministic::Context,
+    ) -> impl Fn(deterministic::FaultConfig) + Send + 'static + use<D> {
+        let faults = self.isolation.as_ref().map(|i| i.faults.clone());
+        let shared = ctx.storage();
+        move |config| {
+            let Some(faults) = &faults else {
+                shared.set_config(config);
+                return;
+            };
+            let mut faults = faults.lock();
+            for (_, storage) in faults.live.values() {
+                storage.set_config(config.clone());
+            }
+            faults.config = config;
         }
-        isolation.faults = faults;
     }
 
-    pub(super) fn crash_if_current(&mut self, name: &D::Name, incarnation: u32) -> bool {
-        self.restart_counts.get(name) == Some(&incarnation) && self.crash(name)
+    pub(super) fn sync_crashes(&self) -> u64 {
+        self.isolation
+            .as_ref()
+            .map_or(0, |i| i.faults.lock().crashes)
+    }
+
+    fn active(&self, name: &D::Name) -> bool {
+        self.handles.contains_key(name)
+            && self
+                .isolation
+                .as_ref()
+                .is_none_or(|i| i.faults.lock().live.contains_key(name))
     }
 
     /// Start a single validator. Registers channels, calls init, start.
@@ -115,7 +140,8 @@ impl<D: EngineDefinition> Team<D> {
             .position(|p| p == &name)
             .expect("participant not found");
         let validator_ctx = if let Some(isolation) = &mut self.isolation {
-            isolation.controllers.remove(&name);
+            isolation.watchers.remove(&name);
+            isolation.faults.lock().live.remove(&name);
             let host = if let Some(host) = isolation.hosts.get(&name) {
                 host.restart()
             } else {
@@ -127,7 +153,7 @@ impl<D: EngineDefinition> Team<D> {
             };
             // The controller awaits initialization inline. Arm sync failures
             // only once it can service a crash notification.
-            let mut faults = isolation.faults.clone();
+            let mut faults = isolation.faults.lock().config.clone();
             faults.sync_rate = None;
             host.storage().set_config(faults);
             host.child("validator")
@@ -169,25 +195,35 @@ impl<D: EngineDefinition> Team<D> {
         if let Some(isolation) = &mut self.isolation {
             let host = isolation.hosts[&name].clone();
             let fault = storage.park_on_sync_failure();
-            storage.set_config(isolation.faults.clone());
-            let failed = isolation.failed.clone();
-            let validator = name.clone();
             let incarnation = *restart_count;
-            // The plan can be awaiting a reply from the stalled validator.
-            // Crash from an independent controller task to release that wait.
+            let faults = isolation.faults.clone();
+            {
+                let mut state = faults.lock();
+                storage.set_config(state.config.clone());
+                state.live.insert(name.clone(), (incarnation, storage));
+            }
+            let validator = name.clone();
+            // A property may be awaiting a reply from the stalled validator.
+            // Crash from an independent task and publish membership and count
+            // together, before any observer can take another snapshot.
             let watcher = ctx.child("sync_failure").spawn(move |_| async move {
-                if fault.await.is_ok() {
-                    host.crash();
-                    let _ = failed.send((validator, incarnation));
+                if fault.await.is_err() {
+                    return;
                 }
+                {
+                    let mut state = faults.lock();
+                    if !matches!(state.live.get(&validator), Some((n, _)) if *n == incarnation) {
+                        return;
+                    }
+                    state.live.remove(&validator);
+                    state.crashes += 1;
+                }
+                host.crash();
+                info!(target: "simulator", ?validator, "sync failure crashed validator");
             });
-            isolation.controllers.insert(
-                name.clone(),
-                Controller {
-                    storage,
-                    _watcher: watcher.abort_on_drop(),
-                },
-            );
+            isolation
+                .watchers
+                .insert(name.clone(), watcher.abort_on_drop());
         }
 
         // Start engine
@@ -236,7 +272,10 @@ impl<D: EngineDefinition> Team<D> {
     pub fn crash(&mut self, name: &D::Name) -> bool {
         self.handles.remove(name).is_some_and(|handle| {
             if let Some(isolation) = &mut self.isolation {
-                isolation.controllers.remove(name);
+                isolation.watchers.remove(name);
+                if isolation.faults.lock().live.remove(name).is_none() {
+                    return false;
+                }
                 isolation.hosts[name].crash();
             } else {
                 handle.abort();
@@ -263,18 +302,22 @@ impl<D: EngineDefinition> Team<D> {
     pub fn active_states(&self) -> Vec<&D::State> {
         self.handles
             .keys()
-            .filter_map(|name| self.states.get(name))
+            .filter_map(|name| self.active_state(name))
             .collect()
     }
 
     /// Get the names of all currently active validators.
     pub fn active_names(&self) -> Vec<D::Name> {
-        self.handles.keys().cloned().collect()
+        self.handles
+            .keys()
+            .filter(|name| self.active(name))
+            .cloned()
+            .collect()
     }
 
     /// Get a validator's inspectable state if it is currently active.
     pub fn active_state(&self, name: &D::Name) -> Option<&D::State> {
-        if !self.handles.contains_key(name) {
+        if !self.active(name) {
             return None;
         }
         self.states.get(name)
