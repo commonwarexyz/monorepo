@@ -5818,7 +5818,7 @@ pub type ActorConfig<H> = Config<
 ///
 /// A case opens the stores, seeds them through [`Blocks`] and [`Certificates`], wraps them if
 /// it needs to hold or observe their calls, and passes them to [`start_actor`].
-pub trait Stores<H: TestHarness> {
+pub trait Stores<H: TestHarness, E = deterministic::Context> {
     /// The store of finalizations by height.
     type Certificates: Certificates<BlockDigest = D, Commitment = H::Commitment, Verifier = S>;
 
@@ -5827,7 +5827,7 @@ pub trait Stores<H: TestHarness> {
 
     /// Opens both stores under `partition_prefix`.
     fn open(
-        context: &deterministic::Context,
+        context: &E,
         partition_prefix: &str,
     ) -> impl Future<Output = (Self::Certificates, Self::Blocks)> + Send;
 }
@@ -5835,15 +5835,11 @@ pub trait Stores<H: TestHarness> {
 /// Prunable archives with ten heights per section.
 pub struct Prunable;
 
-impl<H: TestHarness> Stores<H> for Prunable {
-    type Certificates =
-        prunable::Archive<EightCap, deterministic::Context, D, Finalization<S, H::Commitment>>;
-    type Blocks = prunable::Archive<EightCap, deterministic::Context, D, StoredBlock<H>>;
+impl<H: TestHarness, E: commonware_storage::Context> Stores<H, E> for Prunable {
+    type Certificates = prunable::Archive<EightCap, E, D, Finalization<S, H::Commitment>>;
+    type Blocks = prunable::Archive<EightCap, E, D, StoredBlock<H>>;
 
-    async fn open(
-        context: &deterministic::Context,
-        partition_prefix: &str,
-    ) -> (Self::Certificates, Self::Blocks) {
+    async fn open(context: &E, partition_prefix: &str) -> (Self::Certificates, Self::Blocks) {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         let certificates = prunable::Archive::init(
             context.child("finalizations_by_height"),
@@ -7844,34 +7840,53 @@ pub fn block_waits_for_durable_finalization_above_it<H: TestHarness>() {
     });
 }
 
-/// A marshal whose cache and metadata syncs a case can hold, started on a block archive that
-/// records its calls.
+type SyncRelease = oneshot::Sender<Result<(), commonware_runtime::Error>>;
+
+/// A marshal with independent controls for cache and finalized archive syncs.
 struct HeldSyncRun<H: TestHarness> {
     /// The running actor.
     marshal: Marshal<H>,
     /// Holds the dispatched blocks until the case acknowledges them.
     application: Application<H::ApplicationBlock>,
-    /// The syncs of the storage that marshal opens itself.
-    pending: PendingSyncs,
+    /// The syncs of the round cache and stream metadata.
+    cache: PendingSyncs,
+    /// The syncs of the two finalized archives.
+    archives: PendingSyncs,
     /// The puts and gets the block archive received.
     operations: Arc<Mutex<Vec<Op>>>,
 }
 
 impl<H: TestHarness> HeldSyncRun<H> {
-    /// Starts marshal on a context whose syncs can be held. Only the storage that marshal opens
-    /// itself, its cache and its metadata, goes through that context. The two finalized stores
-    /// sync freely.
-    async fn start(context: &deterministic::Context, partition_prefix: &str, provider: P) -> Self {
-        let (certificates, blocks) = <Prunable as Stores<H>>::open(context, partition_prefix).await;
+    /// Start at genesis with a chain of unreported finalizations.
+    async fn start<const N: usize>(
+        context: &mut deterministic::Context,
+        partition_prefix: &str,
+    ) -> (Self, [Finalized<H>; N]) {
+        // Give the archives a separate gate from the actor's own storage.
+        let archives = PendingSyncs::default();
+        archives.unblock();
+        let (certificates, blocks) = <Prunable as Stores<H, _>>::open(
+            &DelayedSyncContext {
+                inner: context.child("archives"),
+                pending: archives.clone(),
+            },
+            partition_prefix,
+        )
+        .await;
         let blocks = Recording::new(blocks, |_| 0);
         let operations = blocks.ops();
-        let pending = PendingSyncs::default();
-        pending.unblock();
+        let cache = PendingSyncs::default();
+        cache.unblock();
+
+        // Acknowledge genesis before the case reports any certificates.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(context, NAMESPACE, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(schemes[0].clone());
         let application = Application::<H::ApplicationBlock>::manual_ack();
         let marshal = start_actor::<H, _, _, _>(
             &DelayedSyncContext {
                 inner: context.child("held"),
-                pending: pending.clone(),
+                pending: cache.clone(),
             },
             certificates,
             blocks,
@@ -7881,12 +7896,43 @@ impl<H: TestHarness> HeldSyncRun<H> {
         )
         .await;
         assert_eq!(application.acknowledged().await, Height::zero());
-        Self {
+        let run = Self {
             marshal,
             application,
-            pending,
+            cache,
+            archives,
             operations,
+        };
+        (run, finalized_chain::<H, N>(&schemes))
+    }
+
+    /// Pause the first block's archive sync and the second certificate's cache sync.
+    async fn hold_overlapping_syncs(
+        &mut self,
+        one: &Finalized<H>,
+        two: &Finalized<H>,
+    ) -> (SyncRelease, SyncRelease) {
+        // Make both blocks available before reporting either finalization.
+        let mailbox = &mut self.marshal.mailbox;
+        for (block, certificate) in [one, two] {
+            assert!(
+                mailbox
+                    .verified(certificate.round(), block.clone().into())
+                    .await
+            );
         }
+
+        // Wait for each write to reach its own gate.
+        self.archives.arm();
+        let first = next_pending_sync(&self.archives);
+        H::report_finalization(mailbox, one.1.clone()).await;
+        first.blocked.await.unwrap();
+        self.cache.arm();
+        let second = next_pending_sync(&self.cache);
+        H::report_finalization(mailbox, two.1.clone()).await;
+        second.blocked.await.unwrap();
+        assert!(self.application.pending_ack_heights().is_empty());
+        (first.release, second.release)
     }
 
     /// Returns whether the block archive received a put at `height`.
@@ -7903,14 +7949,8 @@ impl<H: TestHarness> HeldSyncRun<H> {
 pub fn reported_finalization_sync_precedes_block_write<H: TestHarness>() {
     const PREFIX: &str = "reported-finalization-sync";
     deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
-        // Create the validator set and one finalized block, and start marshal on a block
-        // archive that records the puts and gets it receives.
-        let Fixture { schemes, .. } =
-            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-        let [finalized] = finalized_chain::<H, 1>(&schemes);
+        let (mut run, [finalized]) = HeldSyncRun::<H>::start::<1>(&mut context, PREFIX).await;
         let (block, finalization) = &finalized;
-        let provider = ConstantProvider::new(schemes[0].clone());
-        let mut run = HeldSyncRun::<H>::start(&context, PREFIX, provider).await;
 
         // Make the block available locally, so handling its finalization needs no fetch.
         assert!(
@@ -7934,8 +7974,8 @@ pub fn reported_finalization_sync_precedes_block_write<H: TestHarness>() {
 
         // Hold the next sync and report the finalization. Marshal starts syncing the
         // finalization into its cache and must wait there before it writes the block.
-        run.pending.arm();
-        let sync = next_pending_sync(&run.pending);
+        run.cache.arm();
+        let sync = next_pending_sync(&run.cache);
         H::report_finalization(&mut run.marshal.mailbox, finalization.clone()).await;
         select! {
             entered = sync.blocked => {
@@ -7960,6 +8000,65 @@ pub fn reported_finalization_sync_precedes_block_write<H: TestHarness>() {
         assert_processed_block_is_covered(&context, &run.marshal, &run.application, &finalized)
             .await;
         assert!(run.wrote_block(H::height(block)));
+    });
+}
+
+/// The second certificate must hold back its own block and tip, even as block 1 dispatches.
+pub fn dispatch_while_next_finalization_syncs<H: TestHarness>() {
+    const PREFIX: &str = "dispatch-during-cache-sync";
+    deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
+        // Hold both writes with room to deliver block 1.
+        let (mut run, [one, two]) = HeldSyncRun::<H>::start::<2>(&mut context, PREFIX).await;
+        let (archive, cache) = run.hold_overlapping_syncs(&one, &two).await;
+
+        // Releasing only the archive must deliver exactly block 1.
+        archive.send(Ok(())).unwrap();
+        select! {
+            height = run.application.acknowledged() => assert_eq!(height, H::height(&one.0)),
+            _ = context.sleep(Duration::from_secs(1)) => {
+                panic!("block 1 waited for the next certificate")
+            },
+        }
+        assert_eq!(
+            run.application.tip(),
+            Some((H::height(&one.0), H::digest(&one.0)))
+        );
+        assert!(!run.wrote_block(H::height(&two.0)));
+
+        // The second certificate now permits its block write and delivery.
+        cache.send(Ok(())).unwrap();
+        assert_processed_block_is_covered(&context, &run.marshal, &run.application, &two).await;
+    });
+}
+
+/// A stopped archive worker must not hide a failure from the concurrent certificate write.
+pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
+    let runner = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_catch_panics(true)
+            .with_timeout(Some(Duration::from_secs(15))),
+    );
+    runner.start(|mut context| async move {
+        // Both writes are waiting when the archive worker stops.
+        let (mut run, [one, two]) =
+            HeldSyncRun::<H>::start::<2>(&mut context, "archive-shutdown").await;
+        let (archive, cache) = run.hold_overlapping_syncs(&one, &two).await;
+
+        // Leave the cache pending or make its error ready before the actor runs.
+        drop(archive);
+        if failed {
+            cache
+                .send(Err(commonware_runtime::Error::WriteFailed))
+                .unwrap();
+        }
+        let result = run.marshal.handle.await;
+        if failed {
+            assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
+        } else {
+            result.expect("a pending cache write must not prevent shutdown");
+        }
+        assert!(run.application.pending_ack_heights().is_empty());
+        assert_eq!(run.application.tip().unwrap().0, H::height(&one.0));
     });
 }
 
