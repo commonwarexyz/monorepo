@@ -142,18 +142,19 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
             );
 
             // Subtracting `q` sets bit 31 of the difference for a candidate below `q`. `keep` has
-            // no other bit set, so the top bits of its bytes count the candidates to keep.
+            // no other bit set, so bit `4i + 3` of `top_bits` marks candidate `i` to keep.
             let below = simd.u32_sub(candidates, simd.u32_splat(Q));
             let keep = simd.u32_and(below, simd.u32_load(untested));
             let kept = simd.u32_compress(candidates, keep);
             let top_bits = simd.u8_movemask(simd.u32_as_u8(keep));
 
-            accepted += write(
-                simd,
-                kept,
-                top_bits.count_ones() as usize,
-                &mut self.coefficients[accepted..],
-            );
+            // Add each half-byte's top bit to its neighbor so each byte holds 0..=2, then sum the
+            // eight bytes into the top byte. x86v4c does not enable POPCNT, so this takes fewer
+            // instructions than `count_ones`.
+            let pairs = ((top_bits >> 3) + (top_bits >> 7)) & 0x0f0f_0f0f_0f0f_0f0f;
+            let count = (pairs.wrapping_mul(0x0101_0101_0101_0101) >> 56) as usize;
+
+            accepted += write(simd, kept, count, &mut self.coefficients[accepted..]);
         }
         accepted
     }
@@ -170,14 +171,22 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         // Each 16-byte load supplies twelve candidate bytes. Back up the final
         // load so it ends at the block boundary.
         let widen = simd.u8_load(&Self::WIDEN);
-        let mut maximum = simd.u32_splat(0);
-        let mut store = |input: &[u8], indices, output: &mut [u32]| {
+        #[inline(always)]
+        fn store<S: Neon>(
+            simd: S,
+            input: &[u8],
+            indices: S::U8,
+            output: &mut [u32],
+            maximum: &mut S::U32,
+        ) {
             let bytes = simd.u8_table(simd.u8_load(input));
             let words = simd.u8_as_u32(simd.u8_table_lookup(bytes, indices));
             let candidates = simd.u32_and(words, simd.u32_splat(0x7f_ffff));
-            maximum = simd.u32_max(maximum, candidates);
+            *maximum = simd.u32_max(*maximum, candidates);
             simd.u32_store(candidates, output);
-        };
+        }
+
+        let mut maximum = simd.u32_splat(0);
 
         /// Number of three-byte candidates in one SHAKE128 block.
         const FULL: usize = SHAKE128 / 3;
@@ -190,17 +199,19 @@ impl<S: Simd> Operation<S> for RejectUniform<'_> {
         let n = if let Some(out) = self.coefficients.first_chunk_mut::<FULL>() {
             let (last, rest) = out.as_chunks_mut::<4>().0.split_last_mut().unwrap();
             for (i, output) in rest.iter_mut().enumerate() {
-                store(&self.block[i * 12..], widen, output);
+                store(simd, &self.block[i * 12..], widen, output, &mut maximum);
             }
             store(
+                simd,
                 &self.block[SHAKE128 - 16..],
                 simd.u8_load(&Self::WIDEN_LAST),
                 last,
+                &mut maximum,
             );
             FULL
         } else if let Some(out) = self.coefficients.first_chunk_mut::<LAST>() {
             for (i, output) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                store(&self.block[i * 12..], widen, output);
+                store(simd, &self.block[i * 12..], widen, output, &mut maximum);
             }
             LAST
         } else {
@@ -363,8 +374,10 @@ impl<S: Simd, const L: usize> Operation<S> for Matrix<'_, '_, '_, L> {
 
         // Each group shares the matrix seed. The column and row identify an independent stream.
         for (group, polys) in self.rows.as_flattened_mut().chunks_mut(STREAMS).enumerate() {
-            let suffixes: [_; STREAMS] =
-                core::array::from_fn(|i| Self::suffix(group * STREAMS + i));
+            let mut suffixes = [[0; 2]; STREAMS];
+            for (i, dst) in suffixes[..polys.len()].iter_mut().enumerate() {
+                *dst = Self::suffix(group * STREAMS + i);
+            }
             let batch = Batch::<SHAKE128>::new(self.rho, &suffixes[..polys.len()]);
             fill(
                 simd,
@@ -421,7 +434,10 @@ impl<S: Simd, const L: usize> Operation<S> for Matrix<'_, '_, '_, L> {
 
             // A singleton uses only the scalar state. Otherwise the first two
             // polynomials occupy the vector and an optional third uses the scalar.
-            let mut pair = prefix.map(|word| simd.u64_splat(word));
+            let mut pair = [simd.u64_splat(0); WORDS];
+            for (dst, &word) in pair.iter_mut().zip(&prefix) {
+                *dst = simd.u64_splat(word);
+            }
             pair[4] = simd.u64_load(&[suffix(first), suffix(first + 1)]);
             let mut third = prefix;
             third[4] = suffix(first + count - 1);

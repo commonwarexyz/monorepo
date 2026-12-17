@@ -132,9 +132,10 @@ impl<S: Simd> Operation<S> for Permute<'_> {
             }
             let second = active.trailing_zeros() as usize;
             active &= active - 1;
-            let mut vectors = core::array::from_fn(|i| {
-                simd.u64_load(&[self.words[i][first], self.words[i][second]])
-            });
+            let mut vectors = [simd.u64_splat(0); WORDS];
+            for (dst, row) in vectors.iter_mut().zip(self.words.iter()) {
+                *dst = simd.u64_load(&[row[first], row[second]]);
+            }
 
             // If a third state is available, advance it alongside the vector pair.
             if active == 0 {
