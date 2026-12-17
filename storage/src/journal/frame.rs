@@ -9,7 +9,10 @@ use commonware_codec::{
     Buf, Copying, Decode, Encode, EncodeSize, OwnedBytes, ReadExt as _, Write,
     varint::{MAX_U32_VARINT_SIZE, UInt},
 };
-use commonware_runtime::{Blob, Buf as _, IoBufMut, IoBufs, buffer::paged::Writer};
+use commonware_runtime::{
+    Blob, Buf as _, IoBufMut, IoBufs,
+    buffer::paged::{Sealed, Writer},
+};
 use commonware_utils::{Cached, Widen};
 use std::{future::Future, io::Cursor};
 use zstd::{
@@ -39,6 +42,26 @@ pub(super) trait FrameReader {
 }
 
 impl<B: Blob, Phase: Send + Sync> FrameReader for Writer<B, Phase> {
+    async fn read_up_to(
+        &self,
+        offset: u64,
+        len: usize,
+        buf: impl Into<IoBufMut> + Send,
+    ) -> Result<IoBufMut, Error> {
+        Self::read_up_to(self, offset, len, buf)
+            .await
+            .map(|(buf, _)| buf)
+            .map_err(Error::Runtime)
+    }
+
+    async fn read_at(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
+        Self::read_at(self, offset, len)
+            .await
+            .map_err(Error::Runtime)
+    }
+}
+
+impl<B: Blob> FrameReader for Sealed<B> {
     async fn read_up_to(
         &self,
         offset: u64,
