@@ -1,0 +1,23 @@
+[package]
+name = "commonware-allocator-mailloc-cabi"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "The C allocation interface of mailloc, as a library to preload."
+
+[lints]
+workspace = true
+
+[lib]
+name = "mailloc_c"
+crate-type = ["cdylib"]
+
+[dependencies]
+commonware-allocator = { workspace = true, features = ["mailloc"] }
+libc.workspace = true
+
+[features]
+# Counts allocations and slow-path events, and prints them at exit when MAILLOC_SHOW_METRICS is set.
+metrics = [ "commonware-allocator/mailloc-metrics" ]

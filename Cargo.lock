@@ -1676,11 +1676,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench"
+name = "commonware-allocator-fuzz"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
- "commonware-allocator-bcmalloc-bench-data",
+ "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-allocator-mailloc-bench"
+version = "2026.11.0"
+dependencies = [
+ "commonware-allocator",
+ "commonware-allocator-mailloc-bench-data",
  "libc",
  "serde_json",
  "snmalloc-rs",
@@ -1688,7 +1696,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench-apps"
+name = "commonware-allocator-mailloc-bench-apps"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
@@ -1710,7 +1718,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench-data"
+name = "commonware-allocator-mailloc-bench-data"
 version = "2026.11.0"
 dependencies = [
  "serde",
@@ -1718,19 +1726,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-cabi"
+name = "commonware-allocator-mailloc-cabi"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
  "libc",
-]
-
-[[package]]
-name = "commonware-allocator-fuzz"
-version = "2026.11.0"
-dependencies = [
- "commonware-allocator",
- "libfuzzer-sys",
 ]
 
 [[package]]

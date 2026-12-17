@@ -241,12 +241,12 @@ jobs:
           - { group: core, partition: 10, partitions: 12 }
           - { group: core, partition: 11, partitions: 12 }
           - { group: core, partition: 12, partitions: 12 }
-          # Allocator (bcmalloc) uses strict provenance (-Zmiri-strict-provenance).
-          - { group: bcmalloc, partition: 1, partitions: 5 }
-          - { group: bcmalloc, partition: 2, partitions: 5 }
-          - { group: bcmalloc, partition: 3, partitions: 5 }
-          - { group: bcmalloc, partition: 4, partitions: 5 }
-          - { group: bcmalloc, partition: 5, partitions: 5 }
+          # Allocator (mailloc) uses strict provenance (-Zmiri-strict-provenance).
+          - { group: mailloc, partition: 1, partitions: 5 }
+          - { group: mailloc, partition: 2, partitions: 5 }
+          - { group: mailloc, partition: 3, partitions: 5 }
+          - { group: mailloc, partition: 4, partitions: 5 }
+          - { group: mailloc, partition: 5, partitions: 5 }
           # Parallel uses Tree Borrows with leak checks disabled (crossbeam-epoch).
           - { group: parallel, partition: 1, partitions: 1 }
     steps:
@@ -277,8 +277,8 @@ jobs:
           core)
             just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
             ;;
-          bcmalloc)
-            just -f allocator/justfile bcmalloc-miri --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+          mailloc)
+            just -f allocator/justfile mailloc-miri --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
             ;;
           parallel)
             just miri-lenient -p commonware-parallel --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
