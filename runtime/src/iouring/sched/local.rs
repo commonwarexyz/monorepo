@@ -214,6 +214,21 @@ impl Local {
         f(None)
     }
 
+    /// Move the runnables a steal moved into this pool worker's run queue and
+    /// that it has not popped yet to the global queue, where any worker can
+    /// take them (see [`Pool::offer`]). Does nothing on a dedicated or
+    /// closing worker. With no stolen range in the run queue, this reads one
+    /// field.
+    #[inline]
+    pub fn offer_stolen(&mut self) {
+        if let Some(seat) = &mut self.seat
+            && !self.closing
+            && seat.ready.stolen() != 0
+        {
+            seat.pool.offer(&mut seat.ready);
+        }
+    }
+
     /// This worker's run queue and pool, for a runnable of the task set
     /// `owner`, when this worker is a pool worker that polls that set's tasks
     /// and is not closing. A closing worker polls nothing more, so it serves no
