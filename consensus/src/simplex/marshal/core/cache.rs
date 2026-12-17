@@ -593,31 +593,42 @@ where
         (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
     }
 
-    /// Add a finalization to the prunable archive.
-    ///
-    /// The blocking sync is intentional. A downstream application may write to
-    /// an external store once it observes a finalization's effects and then
-    /// assume the certificate is still readable from marshal after a restart.
-    /// Deferring this sync would silently break that recovery pattern.
+    /// Wait for the certificate to be durable before returning the cache.
     pub(crate) async fn put_finalization(
-        mut self,
+        self,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         finalization: &Finalization<S, V::Commitment>,
     ) -> Self {
+        let (cache, sync) = self.start_finalization(round, digest, finalization).await;
+        sync.await.expect("failed to sync finalization");
+        cache
+    }
+
+    /// Wait for the receipt before writing the block or reporting its tip. An application
+    /// can persist that update externally and rely on Marshal to recover the certificate
+    /// after a restart, even if the archive by height lost its write.
+    pub(super) async fn start_finalization(
+        mut self,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        finalization: &Finalization<S, V::Commitment>,
+    ) -> (Self, Handle<()>) {
         let view = round.view().get();
-        (self, _) = self
+        let handle;
+        (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                cache.finalizations = cache
+                let result = cache
                     .finalizations
-                    .put_sync(view, digest, finalization)
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to insert finalization: {e}"));
-                debug!(?round, "cached finalization");
-                (cache, ())
+                    .put_start_sync(view, digest, finalization)
+                    .await;
+                let handle;
+                (cache.finalizations, handle) =
+                    Self::handle_start_result(result, round, "finalization");
+                (cache, handle)
             })
             .await;
-        self
+        (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
     }
 
     /// Helper to debug cache sync start results.
