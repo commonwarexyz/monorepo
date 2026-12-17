@@ -61,11 +61,23 @@ impl<S: Simd, const WORDS: usize, const GROUPS: usize> KeyedBlocks<S, WORDS, GRO
     /// The first eight words of each lane are its [crate::keyed_hash] digest.
     #[inline(always)]
     pub fn hash(&self, tail: &[[S::U32; WORDS]; GROUPS]) -> [[S::U32; 16]; GROUPS] {
-        self.simd.execute(Compress(self, tail))
+        self.hash_prefix(tail)
+    }
+
+    /// Returns the first `N` little-endian words of each lane's output block.
+    /// `N` can range from zero through all 16 words of [Self::hash].
+    #[inline(always)]
+    pub fn hash_prefix<const N: usize>(
+        &self,
+        tail: &[[S::U32; WORDS]; GROUPS],
+    ) -> [[S::U32; N]; GROUPS] {
+        const { assert!(N <= 16) };
+        self.simd
+            .execute(Compress::<_, WORDS, GROUPS, N>(self, tail))
     }
 }
 
-struct Compress<'a, S: Simd, const W: usize, const G: usize>(
+struct Compress<'a, S: Simd, const W: usize, const G: usize, const N: usize>(
     &'a KeyedBlocks<S, W, G>,
     &'a [[S::U32; W]; G],
 );
@@ -112,18 +124,24 @@ macro_rules! compress {
         unroll_rounds!(round, state; messages);
 
         // The upper half of the output also depends on the original key.
-        for (v, key) in state.iter_mut().zip(&$op.0.keys) {
-            for i in 0..8 {
-                v[i] = $simd.u32_xor(v[i], v[8 + i]);
-                v[8 + i] = $simd.u32_xor(v[8 + i], key[i]);
+        let mut output = [[$simd.u32_splat(0); N]; G];
+        for ((group, v), key) in output.iter_mut().zip(&state).zip(&$op.0.keys) {
+            for (i, word) in group.iter_mut().enumerate() {
+                *word = if i < 8 {
+                    $simd.u32_xor(v[i], v[i + 8])
+                } else {
+                    $simd.u32_xor(v[i], key[i - 8])
+                };
             }
         }
-        state
+        output
     }};
 }
 
-impl<S: Simd, const W: usize, const G: usize> Operation<S> for Compress<'_, S, W, G> {
-    type Output = [[S::U32; 16]; G];
+impl<S: Simd, const W: usize, const G: usize, const N: usize> Operation<S>
+    for Compress<'_, S, W, G, N>
+{
+    type Output = [[S::U32; N]; G];
 
     #[inline(always)]
     fn portable(self, simd: S) -> Self::Output {
@@ -164,7 +182,20 @@ mod tests {
                     array::from_fn(|lane| factor.wrapping_mul((g * 16 + lane + w + 1) as u32))
                 })
             });
-            let output = kernel.hash(&tails.map(|group| group.map(|row| simd.u32_load(&row))));
+            let input = tails.map(|group| group.map(|row| simd.u32_load(&row)));
+            let output = kernel.hash(&input);
+
+            // Check a truncated result for every key, including the second group.
+            let prefix = kernel.hash_prefix::<4>(&input);
+            for (group, full) in prefix.iter().zip(&output) {
+                for (&short, &word) in group.iter().zip(full) {
+                    let mut got = [0; 16];
+                    let mut expected = [0; 16];
+                    simd.u32_store(short, &mut got);
+                    simd.u32_store(word, &mut expected);
+                    assert_eq!(got, expected);
+                }
+            }
 
             // Reconstruct each complete message independently of the vector layout.
             for g in 0..G {

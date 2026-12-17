@@ -4,7 +4,7 @@
 //! SHA-NI on x86v4c or SHA2 instructions on Arm. SHA3-256 uses 64-bit Keccak lanes. On Armv9 an
 //! extra state runs in integer registers alongside the two vector lanes.
 
-use crate::scheme::MAX_L;
+use crate::scheme::{MAX_L, Parameters as _, W16};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
@@ -339,6 +339,65 @@ struct WordGroup<S: Simd> {
     remaining: S::U32,
 }
 
+impl<S: Simd> WordGroup<S> {
+    #[inline(always)]
+    fn load<const BIG_ENDIAN: bool>(simd: S, jobs: &[ChainJob], words: usize) -> Self {
+        // Each row holds the same word from every active lane.
+        let mut nodes = [[0; MAX_U32_LANES]; 8];
+        let mut positions = [0; MAX_U32_LANES];
+        let mut remaining = [0; MAX_U32_LANES];
+        for (lane, job) in jobs.iter().enumerate() {
+            for (row, &bytes) in nodes[..words].iter_mut().zip(job.val.as_chunks::<4>().0) {
+                row[lane] = if BIG_ENDIAN {
+                    u32::from_be_bytes(bytes)
+                } else {
+                    u32::from_le_bytes(bytes)
+                };
+            }
+            positions[lane] = job.start_pos;
+            remaining[lane] = job.steps;
+        }
+
+        // Clear the temporary copy of the nodes after loading the vectors.
+        let mut values = [simd.u32_splat(0); 8];
+        for (dst, row) in values.iter_mut().zip(&nodes) {
+            *dst = simd.u32_load(row);
+        }
+        nodes.fill([0; MAX_U32_LANES]);
+        zeroize::optimization_barrier(&nodes);
+        Self {
+            nodes: values,
+            position: simd.u32_load(&positions),
+            remaining: simd.u32_load(&remaining),
+        }
+    }
+
+    #[inline(always)]
+    fn store<const BIG_ENDIAN: bool>(&mut self, simd: S, jobs: &mut [ChainJob], words: usize) {
+        // Ignore padding lanes when scattering the completed nodes.
+        for (w, &word) in self.nodes[..words].iter().enumerate() {
+            let mut row = [0; MAX_U32_LANES];
+            simd.u32_store(word, &mut row);
+            for (job, value) in jobs.iter_mut().zip(row) {
+                let bytes = if BIG_ENDIAN {
+                    value.to_be_bytes()
+                } else {
+                    value.to_le_bytes()
+                };
+                job.val[w * 4..w * 4 + 4].copy_from_slice(&bytes);
+            }
+        }
+
+        // Mark the jobs complete and erase the node vectors.
+        for job in jobs {
+            job.start_pos += job.steps;
+            job.steps = 0;
+        }
+        self.nodes.fill(simd.u32_splat(0));
+        zeroize::optimization_barrier(&self.nodes);
+    }
+}
+
 #[inline(always)]
 fn swap_bytes<S: Simd>(simd: S, word: S::U32) -> S::U32 {
     simd.u32_select(
@@ -405,10 +464,7 @@ fn word_chains<S: Simd, const GROUPS: usize, const BIG_ENDIAN: bool, K>(
         remaining: zero,
     }; GROUPS];
     for g in 0..GROUPS {
-        let mut nodes = [[0; MAX_U32_LANES]; 8];
         let mut key = [[0; MAX_U32_LANES]; 8];
-        let mut positions = [0; MAX_U32_LANES];
-        let mut remaining = [0; MAX_U32_LANES];
         for (lane, job) in jobs[g].iter().enumerate() {
             for (row, &bytes) in key.iter_mut().zip(job.key.as_chunks::<4>().0) {
                 row[lane] = if BIG_ENDIAN {
@@ -417,30 +473,11 @@ fn word_chains<S: Simd, const GROUPS: usize, const BIG_ENDIAN: bool, K>(
                     u32::from_le_bytes(bytes)
                 };
             }
-            for (row, &bytes) in nodes[..words].iter_mut().zip(job.val.as_chunks::<4>().0) {
-                row[lane] = if BIG_ENDIAN {
-                    u32::from_be_bytes(bytes)
-                } else {
-                    u32::from_le_bytes(bytes)
-                };
-            }
-            positions[lane] = job.start_pos;
-            remaining[lane] = job.steps;
         }
         for (dst, row) in keys[g].iter_mut().zip(&key) {
             *dst = simd.u32_load(row);
         }
-        let mut values = [zero; 8];
-        for (dst, row) in values.iter_mut().zip(&nodes) {
-            *dst = simd.u32_load(row);
-        }
-        nodes.fill([0; MAX_U32_LANES]);
-        zeroize::optimization_barrier(&nodes);
-        groups[g] = WordGroup {
-            nodes: values,
-            position: simd.u32_load(&positions),
-            remaining: simd.u32_load(&remaining),
-        };
+        groups[g] = WordGroup::load::<BIG_ENDIAN>(simd, jobs[g], words);
     }
 
     // Bind the cached compression state to this batch's keys.
@@ -483,26 +520,9 @@ fn word_chains<S: Simd, const GROUPS: usize, const BIG_ENDIAN: bool, K>(
         },
     );
 
-    // Ignore padding lanes and preserve the caller's job order.
+    // Preserve the caller's job order.
     for (group, jobs) in groups.iter_mut().zip(jobs) {
-        for (w, &word) in group.nodes[..words].iter().enumerate() {
-            let mut row = [0; MAX_U32_LANES];
-            simd.u32_store(word, &mut row);
-            for (job, value) in jobs.iter_mut().zip(row) {
-                let bytes = if BIG_ENDIAN {
-                    value.to_be_bytes()
-                } else {
-                    value.to_le_bytes()
-                };
-                job.val[w * 4..w * 4 + 4].copy_from_slice(&bytes);
-            }
-        }
-        for job in jobs {
-            job.start_pos += job.steps;
-            job.steps = 0;
-        }
-        group.nodes.fill(zero);
-        zeroize::optimization_barrier(&group.nodes);
+        group.store::<BIG_ENDIAN>(simd, jobs, words);
     }
 }
 
@@ -538,11 +558,89 @@ fn blake3_groups<S: Simd, const WORDS: usize, const GROUPS: usize>(
     );
 }
 
+/// Pair the longest chain with the shortest to minimize the largest pair sum.
+/// All chains share a public key tweak. Each still uses its own node and position.
+///
+/// ```text
+///    lengths      step 1 2 3 4 5
+///    A=4, B=0          A A A A -
+///    C=3, D=2          C C C D D
+///    E=2, F=2          E E F F -
+/// ```
+#[inline(always)]
+fn blake3_pairs<S: Simd>(simd: S, jobs: &mut [ChainJob]) {
+    // The shared tweak lets a lane switch chains without rebuilding the keyed state.
+    let zero = simd.u32_splat(0);
+    let mut key = [zero; 8];
+    for (word, &bytes) in key.iter_mut().zip(jobs[0].key.as_chunks::<4>().0) {
+        *word = simd.u32_splat(u32::from_le_bytes(bytes));
+    }
+    let kernel = KeyedBlocks::<S, 5>::new(simd, [key]);
+    let one = simd.u32_splat(1);
+
+    // The caller supplies chains in decreasing order of length.
+    let (long, short) = jobs.split_at_mut(W16::L / 2);
+    short.reverse();
+    for (a, b) in long
+        .chunks_mut(S::U32_LANES)
+        .zip(short.chunks_mut(S::U32_LANES))
+    {
+        let mut steps = 0;
+        for (left, right) in a.iter().zip(b.iter()) {
+            steps = steps.max(left.steps + right.steps);
+        }
+        let mut first = WordGroup::load::<false>(simd, a, 4);
+        let mut second = WordGroup::load::<false>(simd, b, 4);
+
+        // Each lane switches to its second chain after the first reaches its tip.
+        for _ in 0..steps {
+            let take_a = simd.u32_min(first.remaining, one);
+            let take_b = simd.u32_min(second.remaining, simd.u32_sub(one, take_a));
+            let mask = simd.u32_sub(zero, take_a);
+            let mut tail = [zero; 5];
+            for (w, word) in tail[..4].iter_mut().enumerate() {
+                *word = simd.u32_select(mask, first.nodes[w], second.nodes[w]);
+            }
+            tail[4] = simd.u32_select(mask, first.position, second.position);
+            let [hash] = kernel.hash_prefix::<4>(&[tail]);
+
+            // Discard the output of lanes that finished both chains.
+            for (group, take) in [(&mut first, take_a), (&mut second, take_b)] {
+                let mask = simd.u32_sub(zero, take);
+                for (node, &word) in group.nodes[..4].iter_mut().zip(&hash) {
+                    *node = simd.u32_select(mask, word, *node);
+                }
+                group.position = simd.u32_add(group.position, take);
+                group.remaining = simd.u32_sub(group.remaining, take);
+            }
+        }
+
+        // Leave each tip with its original job.
+        first.store::<false>(simd, a, 4);
+        second.store::<false>(simd, b, 4);
+    }
+    short.reverse();
+}
+
 impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     type Output = ();
 
     #[inline(always)]
     fn portable(mut self, simd: S) {
+        // A single W16 signature has one public tweak and variable chain lengths.
+        // A table needs every intermediate node in its original column.
+        if self.n == W16::N
+            && self.table.is_none()
+            && self.jobs.len() == W16::L
+            && self.jobs[0].steps != self.jobs[W16::L - 1].steps
+            && self.jobs.iter().all(
+                #[inline(always)]
+                |job| job.steps < W16::W as u32 && job.key == self.jobs[0].key,
+            )
+        {
+            return blake3_pairs(simd, self.jobs);
+        }
+
         // Two independent groups can share the same AVX-512 instruction schedule.
         let lanes = S::U32_LANES;
         let mut rest = self.jobs;
@@ -595,7 +693,29 @@ fn grouped_chains(
         heap_order = (0..jobs.len()).collect::<Vec<_>>();
         &mut heap_order
     };
-    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+
+    // W16 has only sixteen possible lengths. Count them to avoid sorting
+    // by comparisons. Only the public step counts determine the permutation.
+    if jobs.iter().all(|job| job.steps < W16::W as u32) {
+        let mut ends = [0; W16::W];
+        for job in jobs.iter() {
+            ends[job.steps as usize] += 1;
+        }
+
+        // Convert counts into exclusive ends, longest chains first.
+        let mut total = 0;
+        for end in ends.iter_mut().rev() {
+            total += *end;
+            *end = total;
+        }
+        for (i, job) in jobs.iter().enumerate() {
+            let end = &mut ends[job.steps as usize];
+            *end -= 1;
+            order[*end] = i;
+        }
+    } else {
+        order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+    }
 
     // Gather only the active jobs, preserving each chain's original position.
     let mut local;
@@ -639,8 +759,7 @@ pub(crate) fn blake3_run_chains(
 
     // Sorting cannot reduce the longest chain in a single group.
     let simd_lanes = dispatch(LanesOp);
-    let single_wave_32 = simd_lanes == 16 && n == 16 && jobs.len() == 32;
-    if jobs.len() <= simd_lanes || single_wave_32 {
+    if jobs.len() <= simd_lanes {
         dispatch(Blake3ChainsOp { jobs, n, table });
         return;
     }
@@ -1669,9 +1788,23 @@ mod tests {
             }
         }
 
-        // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
-        for count in [32usize, 35usize] {
-            let init = make_jobs(count, 16, true);
+        // Check one-key pairs, mixed tweaks, longer chains and a partial final group.
+        for (count, same_key, short) in [
+            (32, true, true),
+            (32, false, true),
+            (32, true, false),
+            (35, true, false),
+        ] {
+            let mut init = make_jobs(count, 16, same_key);
+            if short {
+                // Repeated lengths, zero-step chains and lanes that finish early.
+                for (i, job) in init.iter_mut().enumerate() {
+                    job.steps = [0, 2, 6, 6, 8, 11, 12, 15][i % 8];
+                    job.start_pos = ((i as u32) << 16) | (15 - job.steps);
+                }
+            }
+
+            // Check every backend and the grouping used by the public API.
             let (got_vals, _) = check_dispatch(&RunBlake3Chains {
                 jobs: &init,
                 n: 16,
@@ -1679,6 +1812,8 @@ mod tests {
             });
             let mut simd_jobs = init.clone();
             blake3_run_chains(&mut simd_jobs, 16, None);
+
+            // A scalar chain uses its own tweak and starts from its original position.
             for ((orig, got_api), got_emul) in init.iter().zip(&simd_jobs).zip(&got_vals) {
                 let mut cur = orig.val;
                 let mut next = [0u8; MAX_N];
@@ -1686,10 +1821,14 @@ mod tests {
                     blake3_chain_step_scalar(&orig.key, &cur, orig.start_pos + step, 16, &mut next);
                     cur = next;
                 }
+                assert_eq!(got_api.start_pos, orig.start_pos + orig.steps);
+                assert_eq!(got_api.steps, 0);
                 assert_eq!(&got_api.val[..16], &cur[..16]);
                 assert_eq!(&got_emul[..16], &cur[..16]);
             }
         }
+
+        // A table keeps the initial columns even when all chains share a key.
         let mut tbl32 = make_jobs(32, 16, true);
         for j in &mut tbl32 {
             j.start_pos = 0;
