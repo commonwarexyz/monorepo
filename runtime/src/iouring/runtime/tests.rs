@@ -655,6 +655,61 @@ pub(super) fn before_reservation_wait() {
     }
 }
 
+type ClosedGates = Arc<Mutex<Option<(bool, bool)>>>;
+
+thread_local! {
+    /// Record the two gate states when worker zero closes the task set.
+    static TASK_SET_CLOSED: RefCell<Option<ClosedGates>> = const { RefCell::new(None) };
+}
+
+pub(super) fn after_task_set_close(shared: &Shared) {
+    if let Some(observed) = TASK_SET_CLOSED.with(RefCell::take) {
+        *observed.lock() = Some((
+            shared.dedicated.state().closed,
+            shared.blocking.state().closed,
+        ));
+    }
+}
+
+/// Sends once when woken.
+struct ClosureWake(Mutex<Option<mpsc::Sender<()>>>);
+
+impl ArcWake for ClosureWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        if let Some(sender) = this.0.lock().take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+/// Waits, bounded, for the receive's closure wake when destroyed.
+struct AwaitClosure {
+    woken: mpsc::Receiver<()>,
+    done: mpsc::Sender<bool>,
+}
+
+impl Drop for AwaitClosure {
+    fn drop(&mut self) {
+        let woken = self.woken.recv_timeout(TEST_TIMEOUT).is_ok();
+        let _ = self.done.send(woken);
+    }
+}
+
+/// A timer callback that records its run and then fails its worker if `fail`.
+struct CatchUpWake {
+    /// Whether the callback ran.
+    ran: AtomicBool,
+    /// Whether the callback panics once it has recorded its run.
+    fail: bool,
+}
+
+impl ArcWake for CatchUpWake {
+    fn wake_by_ref(this: &Arc<Self>) {
+        this.ran.store(true, Ordering::SeqCst);
+        assert!(!this.fail, "injected pool worker callback failure");
+    }
+}
+
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
 /// on its futex or in its io_uring wait.
 fn is_waiting(pool: &Pool, index: u32) -> bool {
@@ -1568,6 +1623,21 @@ pub(super) fn thread_name() -> Option<String> {
 }
 
 #[test]
+fn test_context_fallible_rng_supplies_entropy() {
+    Runner::new(config()).start(|mut context| async move {
+        let words: [u32; 4] = std::array::from_fn(|_| context.try_next_u32().unwrap());
+        assert!(words.iter().any(|word| *word != words[0]));
+
+        let words: [u64; 4] = std::array::from_fn(|_| context.try_next_u64().unwrap());
+        assert!(words.iter().any(|word| *word != words[0]));
+
+        let mut bytes = [0x42; 32];
+        context.try_fill_bytes(&mut bytes).unwrap();
+        assert_ne!(bytes, [0x42; 32]);
+    });
+}
+
+#[test]
 fn test_config_validation_before_startup() {
     // The documented defaults are valid.
     let mut defaults = Config::default();
@@ -1955,6 +2025,16 @@ fn test_execution_modes_share_ordinary_descendants() {
                             .unwrap();
                     }
 
+                    // Spawning directly from the received context also starts
+                    // with ordinary placement.
+                    assert_eq!(
+                        context
+                            .spawn(|_| async { thread::current().id() })
+                            .await
+                            .unwrap(),
+                        ordinary
+                    );
+
                     parent
                 })
                 .await
@@ -1963,6 +2043,16 @@ fn test_execution_modes_share_ordinary_descendants() {
             assert_eq!(
                 parent == ordinary,
                 matches!(mode, None | Some(Execution::Shared(false)))
+            );
+
+            // Supervisor::child must reset placement on a configured context.
+            assert_eq!(
+                placed(context.child("configured"), mode)
+                    .child("ordinary_child")
+                    .spawn(|_| async { thread::current().id() })
+                    .await
+                    .unwrap(),
+                ordinary
             );
         }
     });
@@ -3553,6 +3643,46 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
     assert_eq!(gate.state().live, 0);
 }
 
+/// Worker zero closes its I/O before shutdown waits for dedicated tasks, so a
+/// dedicated task's destructor can wait for the closure of a receive that the
+/// root keeps registered on worker zero.
+#[test]
+fn test_dedicated_destructor_can_wait_for_pool_io_closure() {
+    let (done, observed) = mpsc::channel();
+    let kept = Runner::new(config()).start(|context| async move {
+        let (wake, woken) = mpsc::channel();
+        let (started, starting) = oneshot::channel();
+        context
+            .child("dedicated")
+            .dedicated()
+            .spawn(move |_| async move {
+                let _guard = AwaitClosure { woken, done };
+                started.send(()).unwrap();
+                pending::<()>().await;
+            });
+
+        starting.await.unwrap();
+
+        // Keep a silent receive past the root, so only worker zero closing its
+        // own I/O wakes the observer.
+        let (socket, peer) = UnixStream::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut recv = register_recv(Arc::new(socket.into()));
+        let signal = waker(Arc::new(ClosureWake(Mutex::new(Some(wake)))));
+        assert!(
+            recv.poll_unpin(&mut TaskContext::from_waker(&signal))
+                .is_pending()
+        );
+        (recv, peer)
+    });
+
+    drop(kept);
+    assert!(
+        observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+        "the dedicated destructor must observe the receive's closure"
+    );
+}
+
 #[test]
 fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
     /// Signal the end of root execution before letting a late failure publish.
@@ -4603,10 +4733,12 @@ fn test_remote_task_panic_respects_policy() {
 /// runner reads back every byte.
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
+    let directory = config().storage_directory().clone();
     let cfg = config()
         .with_worker_threads(NZUsize!(2))
         .with_ring_size(NZU32!(1))
-        .with_storage_queue_depth(NZU32!(1));
+        .with_storage_queue_depth(NZU32!(1))
+        .with_storage_directory(directory.clone());
     Runner::new(cfg.clone()).start(|context| async move {
         for actor in 0_u8..4 {
             let write = {
@@ -4636,6 +4768,8 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
         // The first writer runs once the root yields.
         reschedule().await;
     });
+
+    assert!(directory.join("retained").is_dir());
     Runner::new(cfg).start(|context| async move {
         for actor in 0_u8..4 {
             let (blob, size) = context.open("retained", &[actor]).await.unwrap();
@@ -5729,6 +5863,45 @@ fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
     drop(peer);
 }
 
+#[test]
+fn test_worker_applies_at_most_a_batch_of_messages_per_turn() {
+    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
+        let pool = &context.shared.pool;
+        let (release, held) = mpsc::channel();
+        let (_task, _) = spawn_elsewhere(&context, async move {
+            held.recv_timeout(TEST_TIMEOUT).unwrap();
+        });
+
+        let stale = stale_waiter();
+        for _ in 0..BATCH_SIZE {
+            assert!(pool.mailbox(1).send(Message::Cancel(stale)).is_ok());
+        }
+
+        let (forward, mut reply) = oneshot::channel();
+        assert!(
+            pool.mailbox(1)
+                .send(Message::Forward(stale, forward))
+                .is_ok()
+        );
+
+        let (checked, check) = oneshot::channel();
+        on_next_park(pool, 1, ParkPoint::AfterMessages, move || {
+            let pending = matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+            checked.send((pending, reply)).unwrap();
+        });
+
+        release.send(()).unwrap();
+
+        let (pending, reply) = check.await.unwrap();
+        assert!(
+            pending,
+            "the forward exceeded the first turn's message budget"
+        );
+
+        assert!(matches!(reply.await, Ok(Err(Error::Closed))));
+    });
+}
+
 /// A worker applies at most [`BATCH_SIZE`] messages a turn and takes a batch
 /// only into an empty scratch. A batch that starts while the worker still
 /// applies an earlier one notifies before the observation of the turn that
@@ -6692,6 +6865,74 @@ fn test_catch_up_callbacks_after_a_search_finds_work_run_with_no_search_count() 
     catch_up_callback_after_the_count_returns(CatchUp::AfterSearch);
 }
 
+/// A worker whose io_uring wait a notification refuses runs the kernel service
+/// its turn deferred to that wait, with that service's callbacks, before it
+/// polls again, and a callback that fails the worker then ends its drive
+/// without another poll.
+///
+/// The root holds a receive in the only worker's io_uring ring, so the turn
+/// after its first poll defers kernel service. Just before the worker waits, a
+/// hook registers a timer, already due, notifies the worker's word and makes
+/// the root ready. No peer can rescue the timer, so only the catch-up service
+/// of the refused wait can fire it before the root's next poll.
+#[rstest::rstest]
+#[case::callback_runs(false)]
+#[case::callback_fails(true)]
+fn test_refused_wait_catches_up_before_the_next_poll(#[case] fail: bool) {
+    let fired = Arc::new(CatchUpWake {
+        ran: AtomicBool::new(false),
+        fail,
+    });
+
+    // Whether the callback had run at every root poll after the first.
+    let repolls = Arc::new(Mutex::new(Vec::new()));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let (fired, repolls) = (fired.clone(), repolls.clone());
+        Runner::new(config()).start(|_| async move {
+            let (socket, _peer) = UnixStream::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let _recv = register_recv(Arc::new(socket.into()));
+            let mut hooked = false;
+            poll_fn(|cx| {
+                if mem::replace(&mut hooked, true) {
+                    repolls.lock().push(fired.ran.load(Ordering::SeqCst));
+                    return Poll::Ready(());
+                }
+
+                let (root, fired) = (cx.waker().clone(), fired.clone());
+                when_current_worker_waits(move || {
+                    assert_eq!(
+                        kernel_service(),
+                        (true, true),
+                        "the turn must defer its kernel service"
+                    );
+
+                    let local = Local::current().unwrap();
+                    local.borrow_mut().timers_mut().insert_due(waker(fired));
+                    local.borrow().mailbox().unparker.unpark();
+                    root.wake();
+                });
+
+                Poll::Pending
+            })
+            .await;
+        });
+    }));
+
+    let repolls = mem::take(&mut *repolls.lock());
+    if fail {
+        let panic = result.expect_err("the callback's failure must fail the runner");
+        assert!(extract_panic_message(&*panic).contains("injected pool worker callback failure"));
+        assert!(
+            repolls.is_empty(),
+            "the failed worker polled its root again"
+        );
+    } else {
+        result.unwrap();
+        assert_eq!(repolls, [true], "the root was polled before the catch-up");
+    }
+}
+
 /// A paged replay keeps reads in flight between fills. The task that issued them may end before
 /// they are observed, which closes its dedicated worker or releases them through its proxy,
 /// discarding their registrations whether they are still pending or have landed unobserved. The
@@ -6996,4 +7237,75 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
             spinner.await.unwrap();
         }
     });
+}
+
+/// Worker zero must close the dedicated gate and blocking pool before closing
+/// the ordinary task set, so any observer that sees task-set closure also sees
+/// dedicated and blocking spawns refused.
+#[test]
+fn test_gates_close_before_task_set() {
+    let observed = Arc::new(Mutex::new(None));
+    Runner::new(config()).start(|_| {
+        TASK_SET_CLOSED.with(|slot| *slot.borrow_mut() = Some(observed.clone()));
+        async {}
+    });
+
+    assert_eq!(*observed.lock(), Some((true, true)));
+}
+
+/// A sleep created during root construction whose deadline elapses before the
+/// drive loop starts must complete immediately on its first poll.
+#[test]
+fn test_expired_sleep_created_during_root_construction_completes_on_first_poll() {
+    Runner::new(config().with_worker_threads(NZUsize!(1))).start(|context| {
+        // Duration >= UNCHECKED_SLEEP (1 ms) keeps its creation instant, so the
+        // first poll relies on Worker::drive sampling the clock after build().
+        let duration = Duration::from_millis(2);
+        let mut sleep = Box::pin(context.sleep(duration));
+        let expires_by = Instant::now() + duration;
+        thread::sleep(expires_by.saturating_duration_since(Instant::now()));
+
+        async move {
+            assert!(
+                sleep.as_mut().now_or_never().is_some(),
+                "already-expired sleep created during root construction must complete on first poll"
+            );
+        }
+    });
+}
+
+/// Exiting Runner::start, normally or via panic, must finish the root task's
+/// running metric so retained contexts observe zero running root tasks.
+#[test]
+fn test_root_running_metric_finishes_on_exit() {
+    let context = Runner::new(config()).start(|context| async move { context });
+    assert_eq!(
+        context
+            .shared
+            .metrics
+            .tasks_running
+            .get_or_create(&Label::root())
+            .get(),
+        0
+    );
+
+    let gauge = Arc::new(Mutex::new(None::<raw::Gauge>));
+    let slot = gauge.clone();
+    let result = catch_unwind(AssertUnwindSafe(move || {
+        Runner::new(config()).start(move |context| async move {
+            *slot.lock() = Some(
+                context
+                    .shared
+                    .metrics
+                    .tasks_running
+                    .get_or_create(&Label::root())
+                    .clone(),
+            );
+
+            panic!("root failure for metric finish check");
+        });
+    }));
+
+    assert!(result.is_err());
+    assert_eq!(gauge.lock().as_ref().unwrap().get(), 0);
 }

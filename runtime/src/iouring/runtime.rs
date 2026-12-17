@@ -1546,6 +1546,8 @@ impl Worker {
             // drains the set. Closing again does nothing.
             if role.owns_runner() {
                 self.shared.tasks.close();
+                #[cfg(test)]
+                tests::after_task_set_close(&self.shared);
                 self.shared.pool.close();
             }
             local.begin_closing();
