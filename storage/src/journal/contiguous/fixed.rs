@@ -4403,9 +4403,8 @@ mod tests {
                 assert!(recordings.snapshot().reads.is_empty());
             }
 
-            // Once the tip buffers an unwritten full page (without filling the blob, which would
-            // seal it), replay goes through the page cache, which faults each missing page with
-            // DONT_CACHE regardless of the caller's policy.
+            // An unwritten full page keeps replay on the writer's view. Even under the
+            // default policy, the cache fetches the two full pages in one DONT_CACHE read.
             for i in 9..11 {
                 (journal, _) = journal
                     .append(&test_digest(i))
@@ -4424,17 +4423,17 @@ mod tests {
                 .await
                 .expect("failed to replay buffered tip");
                 pin_mut!(stream);
-                let (position, item) = stream
-                    .next()
-                    .await
-                    .expect("missing buffered replay item")
-                    .expect("failed to replay buffered item");
-                assert_eq!(position, 6);
-                assert_eq!(item, test_digest(6));
-                assert_eq!(
-                    recordings.snapshot().reads,
-                    vec![ReadOptions::DONT_CACHE, ReadOptions::DONT_CACHE]
-                );
+                for i in 6..11 {
+                    let (position, item) = stream
+                        .next()
+                        .await
+                        .expect("missing buffered replay item")
+                        .expect("failed to replay buffered item");
+                    assert_eq!(position, i);
+                    assert_eq!(item, test_digest(i));
+                }
+                assert!(stream.next().await.is_none());
+                assert_eq!(recordings.snapshot().reads, vec![ReadOptions::DONT_CACHE]);
             }
 
             journal.destroy().await.expect("failed to destroy journal");
