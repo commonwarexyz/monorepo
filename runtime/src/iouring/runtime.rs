@@ -917,6 +917,9 @@ impl<R> Launch<R> {
             run(&shared, TaskRoot { task: Some(task) })
         }));
 
+        // A startup failure, a retained worker failure, and an escaped panic
+        // are all reported like a task panic, so the catch_panics setting
+        // decides whether they interrupt the runner's root.
         let output = match result {
             Ok(Ok(output)) => Some(output),
             Ok(Err(panic)) | Err(panic) => {
@@ -1066,6 +1069,8 @@ impl crate::Spawner for Context {
                 }
             }
             Reserved::Blocking(reservation) => {
+                // Keep a handle to the blocking pool, since `shared` moves into
+                // the launch that the pool receives.
                 let blocking = shared.blocking.clone();
                 let launch = Launch {
                     task: Box::pin(future),
@@ -1445,6 +1450,9 @@ impl Worker {
         F: FnOnce() -> Fut,
         Fut: Future,
     {
+        // TLS is installed per root rather than at construction, since a
+        // blocking worker runs one root after another, and its cleanup clears
+        // TLS before the worker is renewed with a new Local for the next.
         self.scope = Some(Scope::install(self.local.clone()));
         let shared = self.shared.clone();
         let (mailbox, role) = {
@@ -1585,6 +1593,9 @@ impl Worker {
         let retirement = self.local.borrow().has_driver().then(|| RetirementGuard);
         self.begin_close();
 
+        // A pool worker drains the task set and passes the pool's shutdown
+        // barrier before it closes its mailbox, whose queued messages then join
+        // the inbox drained below.
         let role = self.local.borrow().role();
         if let Role::Pool(index) = role {
             self.cleanup_pool(index);
@@ -2058,6 +2069,9 @@ impl Resident {
             .spawn(move || self.run(shared, failures, parker, ready))
             .expect("resident worker thread must spawn");
 
+        // A worker that failed to start returns no handle to keep, so join its
+        // thread here rather than leave it detached, then resume its panic in
+        // the starter.
         match started.recv() {
             Ok(Ok(())) => handle,
             result => {
@@ -2092,6 +2106,9 @@ impl Resident {
             Self::BlockingIo(_) => (Role::Solo, Some(shared.blocking_io.clone())),
         };
 
+        // Readiness is sent only once the worker exists with its io_uring ring
+        // and TLS, which is when its root is built. The sender is kept until
+        // then, so a startup failure can be returned to the starter instead.
         let mut ready = Some(ready);
         let result = catch_unwind(AssertUnwindSafe(|| {
             let (mut worker, _) = Worker::run(
@@ -2101,6 +2118,10 @@ impl Resident {
                 mailbox,
                 || {
                     let _ = ready.take().unwrap().send(Ok(()));
+
+                    // The root only waits for its stop flag. Each stop sets the
+                    // flag before it sends this worker's mailbox a root wake,
+                    // so the poll after that wake sees the flag.
                     poll_fn(|_| match &self {
                         Self::Pool(_) if pool.is_stopped() => Poll::Ready(()),
                         Self::BlockingIo(stop) if stop.load(Ordering::Acquire) => Poll::Ready(()),
@@ -2110,6 +2131,9 @@ impl Resident {
                 None,
             )?;
 
+            // Report a failure that ended the drive loop before cleanup, since
+            // a pool worker's cleanup waits for the pool to close, which
+            // happens only once worker zero's root ends.
             if let Some(panic) = worker.take_panic() {
                 fail_runner(&failures, &pool, panic);
             }
@@ -2124,12 +2148,17 @@ impl Resident {
         };
 
         match ready {
+            // A worker that never started must keep worker zero's root from
+            // being built, so its failure goes to the starter, which resumes
+            // it. If the starter is gone, the unsent payload may panic on drop.
             Some(ready) => {
-                // If the starter is gone, the unsent payload may panic on drop.
                 if let Err(error) = ready.send(Err(panic)) {
                     mem::forget(error);
                 }
             }
+
+            // A failure during cleanup, or one that escaped the worker, reaches
+            // the runner the same way as one that ended the drive loop.
             None => fail_runner(&failures, &pool, panic),
         }
     }
@@ -2142,6 +2171,10 @@ impl Resident {
 /// thread.
 fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
     Panics::contain(|| failures.notify(panic));
+
+    // Worker zero closes its mailbox only in its cleanup, after its root has
+    // ended, and the runner then takes the failure from the channel once it has
+    // joined this worker, so a failed send loses nothing.
     let _ = pool.mailbox(0).send(Message::WakeRoot);
 }
 
@@ -2300,6 +2333,8 @@ impl crate::Runner for Runner {
         let context_shared = shared.clone();
         let context_tree = tree.clone();
 
+        // Both are filled by worker zero's root builder. The blocking I/O
+        // worker stays unset if startup fails before it starts.
         let mut threads = pool::Threads::default();
         let mut io = None;
 
@@ -2377,6 +2412,9 @@ impl crate::Runner for Runner {
                 worker.panics.run(|| io.stop());
             }
 
+            // Every pool worker and the blocking I/O worker have been joined,
+            // so a failure any of them sent after the root ended is in the
+            // channel now.
             if let Some(panic) = worker_failures.try_take() {
                 worker.panics.retain(panic);
             }
