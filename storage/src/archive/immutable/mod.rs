@@ -159,8 +159,8 @@ mod tests {
     use commonware_codec::{CodecShared, FixedSize as _};
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
     use commonware_runtime::{
-        Blob as _, Error as RError, Runner, Spawner as _, Storage as _, Supervisor as _,
-        WriteOptions,
+        Blob as _, Error as RError, Metrics as _, Runner, Spawner as _, Storage as _,
+        Supervisor as _, WriteOptions,
         buffer::paged::CacheRef,
         deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
         mocks::{
@@ -168,6 +168,7 @@ mod tests {
             next_pending_sync,
         },
         reschedule,
+        telemetry::metrics::{has_metric_value, metric_samples},
     };
     use commonware_utils::{
         Array, NZU8, NZU16, NZU32, NZU64, NZUsize, Widen, channel::oneshot, probability,
@@ -593,8 +594,19 @@ mod tests {
             });
             gated.blocked.await.unwrap();
 
+            // Count the parked read and a miss while the archive owns the counters.
+            assert_eq!(reader.get(6).await.unwrap(), None);
+            assert!(reader.has(1));
+            let metrics = context.encode();
+            assert!(has_metric_value(&metrics, "storage_gets_total", 2));
+            assert!(has_metric_value(&metrics, "storage_has_total", 1));
+
             // Dropping the archive turns every new read into a miss.
             drop(archive);
+            let metrics = context.encode();
+            for name in ["storage_gets_total", "storage_has_total"] {
+                assert_eq!(metric_samples(&metrics, name).count(), 0, "{name}");
+            }
             for index in 0..6 {
                 assert_eq!(reader.get(index).await.unwrap(), None);
                 assert!(!reader.has(index));

@@ -257,7 +257,7 @@ mod tests {
             release_next_pending_syncs, release_pending_syncs, with_last_budget_unit,
         },
         reschedule,
-        telemetry::metrics::has_metric_value,
+        telemetry::metrics::{has_metric_value, metric_samples},
     };
     use commonware_utils::{
         Array, NZU16, NZU64, NZUsize,
@@ -3741,7 +3741,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             // A translated key selects a candidate. Only its persisted key can prove a hit.
             let cfg = test_config("prepared-read", NZU64!(4), TwoCap);
-            let mut archive = Archive::init(context, cfg).await.unwrap();
+            let mut archive = Archive::init(context.child("storage"), cfg).await.unwrap();
             assert!(matches!(
                 archive.prepare_read_by_key(FIRST),
                 Lookup::Missing
@@ -3757,6 +3757,8 @@ mod tests {
                 panic!("one flushed candidate must yield a read");
             };
             assert_eq!(miss.await.unwrap(), None);
+            let (_, hit) = archive.prepare_read_by_index(1).unwrap();
+            assert_eq!(hit.await.unwrap(), 10);
 
             // Select both reads before any further writes, without polling either.
             let Lookup::Read(by_key) = archive.prepare_read_by_key(FIRST) else {
@@ -3764,6 +3766,15 @@ mod tests {
             };
             let (key, by_index) = archive.prepare_read_by_index(1).unwrap();
             assert_eq!(key, FIRST);
+
+            // Count the key collision and index hit. Neither pending read has started.
+            let metrics = context.encode();
+            assert!(has_metric_value(&metrics, "storage_gets_total", 2));
+            assert!(has_metric_value(
+                &metrics,
+                "storage_unnecessary_reads_total",
+                1
+            ));
 
             // A second candidate makes both selections ambiguous.
             archive = archive
@@ -4034,8 +4045,19 @@ mod tests {
             });
             gated.blocked.await.unwrap();
 
+            // Count the parked read and a miss while the archive owns the counters.
+            assert_eq!(reader.get(6).await.unwrap(), None);
+            assert!(reader.has(1));
+            let metrics = context.encode();
+            assert!(has_metric_value(&metrics, "storage_gets_total", 2));
+            assert!(has_metric_value(&metrics, "storage_has_total", 1));
+
             // Dropping the archive turns every new read into a miss.
             drop(archive);
+            let metrics = context.encode();
+            for name in ["storage_gets_total", "storage_has_total"] {
+                assert_eq!(metric_samples(&metrics, name).count(), 0, "{name}");
+            }
             for index in 0..6 {
                 assert_eq!(reader.get(index).await.unwrap(), None);
                 assert!(!reader.has(index));

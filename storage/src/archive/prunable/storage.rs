@@ -19,7 +19,7 @@ use crate::{
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
     BufMut, Error as RError, Handle, SyncCompletion,
-    telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
+    telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _, raw},
 };
 use commonware_utils::{Array, handles::Table, radix::Map};
 use std::{
@@ -1025,12 +1025,20 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
             .get(start / inner.items_per_section)
             .expect("a flushed candidate must have a published section")
             .clone();
-        inner.gets.inc();
+
+        // The caller can discard a candidate before starting the read.
+        let gets = inner.gets.metric().clone();
+        let unnecessary_reads = inner.unnecessary_reads.metric().clone();
         Lookup::Read(async move {
-            Ok(section
+            gets.inc();
+            let value = section
                 .records
                 .get(position, |entry| entry.key.as_ref() == key.as_ref())
-                .await?)
+                .await?;
+            if value.is_none() {
+                unnecessary_reads.inc();
+            }
+            Ok(value)
         })
     }
 
@@ -1054,11 +1062,11 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         let entry = inner.oversized.try_get_sync(section, position)?;
         let values = inner.oversized.capture_values(section).ok()?;
         let (offset, size) = entry.value_location();
-        inner.gets.inc();
-        Some((
-            entry.key,
-            async move { Ok(values.get(offset, size).await?) },
-        ))
+        let gets = inner.gets.metric().clone();
+        Some((entry.key, async move {
+            gets.inc();
+            Ok(values.get(offset, size).await?)
+        }))
     }
 
     /// Returns a shareable handle for reads by index.
@@ -1066,6 +1074,8 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
         Reader {
             latest: self.0.publisher.latest(),
             items_per_section: self.0.items_per_section,
+            gets: self.0.gets.metric().clone(),
+            has: self.0.has.metric().clone(),
         }
     }
 }
@@ -1092,6 +1102,10 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
 pub struct Reader<E: Context, K: Array, V: CodecShared> {
     latest: Latest<View<E, K, V>>,
     items_per_section: u64,
+
+    // Only the archive keeps the counters registered.
+    gets: raw::Counter,
+    has: raw::Counter,
 }
 
 impl<E: Context, K: Array, V: CodecShared> Clone for Reader<E, K, V> {
@@ -1099,6 +1113,8 @@ impl<E: Context, K: Array, V: CodecShared> Clone for Reader<E, K, V> {
         Self {
             latest: self.latest.clone(),
             items_per_section: self.items_per_section,
+            gets: self.gets.clone(),
+            has: self.has.clone(),
         }
     }
 }
@@ -1123,6 +1139,7 @@ impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
     /// If several values are stored at `index`, the first stored is returned.
     pub async fn get(&self, index: u64) -> Result<Option<V>, Error> {
         // Check the prune floor and locate the record in one published view.
+        self.gets.inc();
         let Some(view) = self.latest.load() else {
             return Ok(None);
         };
@@ -1138,6 +1155,7 @@ impl<E: Context, K: Array, V: CodecShared> Reader<E, K, V> {
 
     /// Check whether the reader sees a value stored at `index`.
     pub fn has(&self, index: u64) -> bool {
+        self.has.inc();
         self.latest
             .load()
             .is_some_and(|view| self.locate(&view, index).is_some())

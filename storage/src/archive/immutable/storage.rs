@@ -13,7 +13,7 @@ use crate::{
 use commonware_codec::{Buf, CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
     BufMut,
-    telemetry::metrics::{Counter, MetricsExt as _},
+    telemetry::metrics::{Counter, MetricsExt as _, raw},
 };
 use commonware_utils::{Array, bitmap::BitMap, radix::Map, sequence::prefixed_u64::U64};
 use futures::{TryFutureExt as _, try_join};
@@ -529,6 +529,8 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
         Reader {
             latest: self.0.publisher.latest(),
             items_per_section: self.0.items_per_section,
+            gets: self.0.gets.metric().clone(),
+            has: self.0.has.metric().clone(),
         }
     }
 }
@@ -553,6 +555,10 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
 pub struct Reader<E: Context, V: CodecShared> {
     latest: Latest<View<E, V>>,
     items_per_section: u64,
+
+    // Only the archive keeps the counters registered.
+    gets: raw::Counter,
+    has: raw::Counter,
 }
 
 impl<E: Context, V: CodecShared> Clone for Reader<E, V> {
@@ -560,6 +566,8 @@ impl<E: Context, V: CodecShared> Clone for Reader<E, V> {
         Self {
             latest: self.latest.clone(),
             items_per_section: self.items_per_section,
+            gets: self.gets.clone(),
+            has: self.has.clone(),
         }
     }
 }
@@ -576,6 +584,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
     pub async fn get(&self, index: u64) -> Result<Option<V>, Error> {
         // Hold the loaded view until the read ends, so the record and its value are read
         // through the same flush.
+        self.gets.inc();
         let Some(view) = self.latest.load() else {
             return Ok(None);
         };
@@ -600,6 +609,7 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
 
     /// Check whether the reader sees a value stored at `index`.
     pub fn has(&self, index: u64) -> bool {
+        self.has.inc();
         self.latest
             .load()
             .is_some_and(|view| self.lists(&view, index))
