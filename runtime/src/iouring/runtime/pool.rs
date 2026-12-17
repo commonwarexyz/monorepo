@@ -106,13 +106,15 @@ impl Threads {
 
     /// Join every worker thread. Each resident worker catches all failures
     /// inside [`Resident::run`] and publishes them through the runner's
-    /// worker-failure channel.
+    /// worker-failure channel, so no join fails. Should one fail anyway, every
+    /// other thread is still joined before this panics, so none is detached.
     pub(super) fn join(&mut self) {
+        let mut failed = false;
         for thread in self.handles.drain(..) {
-            thread
-                .join()
-                .expect("resident pool worker catches all failures");
+            failed |= thread.join().is_err();
         }
+
+        assert!(!failed, "resident pool worker catches all failures");
     }
 }
 
