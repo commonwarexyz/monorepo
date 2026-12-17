@@ -780,7 +780,7 @@ impl Unparker {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::{atomic::AtomicBool, mpsc};
 
     /// Bound real-thread rendezvous and notification waits.
     const TEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -903,6 +903,7 @@ pub mod tests {
             assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
             assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
         }
+
         let _restore = RestoreSignal(previous);
 
         // Signal this thread repeatedly once it arms, until it returns.
@@ -911,46 +912,66 @@ pub mod tests {
         let target = unsafe { libc::pthread_self() };
         let parker = Parker::new();
         let unparker = parker.unparker();
-        let done = Arc::new(AtomicBool::new(false));
-        let notifier = std::thread::spawn({
-            let unparker = unparker.clone();
-            let done = done.clone();
-            move || {
-                while !waiting(&unparker) {
-                    if done.load(Ordering::Acquire) {
-                        return;
-                    }
-                    std::thread::yield_now();
-                }
-                while !done.load(Ordering::Acquire) {
-                    // SAFETY: The parent thread owns this pthread identifier
-                    // and joins us before exiting or restoring its handler.
-                    unsafe {
-                        libc::pthread_kill(target, libc::SIGUSR2);
-                    }
-                    std::thread::yield_now();
-                }
-            }
-        });
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let first = parker.park(0, Some(deadline));
-        let interrupted = Instant::now() < deadline;
-        done.store(true, Ordering::Release);
-        notifier.join().unwrap();
+        let mut window = Duration::from_millis(20);
+        let deadline = loop {
+            assert!(
+                window <= TEST_TIMEOUT,
+                "signal must interrupt the wait before its deadline"
+            );
 
-        // The signal ended the wait early without counting as a notification.
-        assert!(
-            interrupted,
-            "signal must interrupt the wait before its deadline"
-        );
-        assert!(first.is_none());
-        assert!(!waiting(&unparker));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let done = Arc::new(AtomicBool::new(false));
+            let notifier = std::thread::spawn({
+                let unparker = unparker.clone();
+                let done = done.clone();
+                move || {
+                    ready_tx.send(()).unwrap();
+                    while !waiting(&unparker) {
+                        if done.load(Ordering::Acquire) {
+                            return;
+                        }
+
+                        std::thread::yield_now();
+                    }
+
+                    while !done.load(Ordering::Acquire) {
+                        // SAFETY: The parent thread owns this pthread ID and
+                        // joins us before exiting or restoring its handler.
+                        unsafe {
+                            libc::pthread_kill(target, libc::SIGUSR2);
+                        }
+
+                        std::thread::yield_now();
+                    }
+                }
+            });
+
+            // Park until a signal or the deadline ends the wait.
+            ready_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+            let deadline = Instant::now() + window;
+            let first = parker.park(0, Some(deadline));
+            let interrupted = Instant::now() < deadline;
+            done.store(true, Ordering::Release);
+            notifier.join().unwrap();
+
+            // The signal ended the wait without counting as a notification.
+            assert!(first.is_none());
+            assert!(!waiting(&unparker));
+            if interrupted {
+                break deadline;
+            }
+
+            // The deadline passed before a signal arrived, so retry with a
+            // longer window.
+            window *= 2;
+        };
 
         // Reuse the same deadline after EINTR. The next wait consumes only its
         // remaining interval and timeout still produces no spinner feedback.
         while Instant::now() < deadline {
             assert!(parker.park(0, Some(deadline)).is_none());
         }
+
         assert!(Instant::now() >= deadline);
         assert_eq!(word(&unparker), 0);
     }

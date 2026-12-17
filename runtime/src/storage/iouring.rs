@@ -302,12 +302,13 @@ impl crate::Storage for Storage {
         let result = self.remove_locked(partition, name, &mut unlinked);
         drop(guard);
 
-        // Closing the removed blob can free its blocks, which takes time. The close runs with
-        // the lock released, so namespace operations on other workers do not wait for it.
         #[cfg(test)]
         if unlinked.is_some() {
             self.pending.before_close();
         }
+
+        // Closing the removed blob can free its blocks, which takes time. The close runs with the
+        // lock released, so namespace operations on other workers do not wait for it.
         drop(unlinked);
         result
     }

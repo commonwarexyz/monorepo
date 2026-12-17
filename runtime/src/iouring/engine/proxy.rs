@@ -526,7 +526,7 @@ fn dispose(receiver: oneshot::Receiver<Result<RequestOutput, Error>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         IoBuf, IoBufs,
@@ -536,14 +536,61 @@ mod tests {
         },
         storage::{hold::Hold, iouring::open::Shared},
     };
+    use bytes::Bytes;
     use commonware_utils::{NZU32, sync::Mutex};
     use std::{
         env,
         fs::{self, File},
         os::{fd::OwnedFd, unix::net::UnixStream},
+        panic::{AssertUnwindSafe, catch_unwind},
         process,
         task::{Wake, Waker},
     };
+
+    /// Whether every ticket tracked on this blocking thread has been admitted
+    /// by the blocking I/O worker.
+    pub fn tickets_admitted() -> bool {
+        CURRENT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .expect("a blocking proxy must be installed")
+                .tickets
+                .iter()
+                .all(|ticket| ticket.id.get().is_some())
+        })
+    }
+
+    /// A waker whose destruction runs a callback.
+    struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+    impl OnDrop {
+        /// A waker that runs `callback` when its last copy is destroyed.
+        fn waker(callback: impl FnOnce() + Send + 'static) -> Waker {
+            Waker::from(Arc::new(Self(Mutex::new(Some(Box::new(callback))))))
+        }
+    }
+
+    // The destructor performs the callback, which Waker::noop cannot model.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for OnDrop {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            (self.0.get_mut().take().unwrap())();
+        }
+    }
+
+    /// A send of `bytes` on a socket whose peer is gone.
+    fn send_request(bytes: Bytes) -> Request {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        Request::Send(SendRequest {
+            fd: Arc::new(socket.into()),
+            write: IoBufs::from(IoBuf::from(bytes)).into(),
+            deadline: None,
+        })
+    }
 
     #[test]
     fn test_proxy_prunes_tickets_that_no_operation_holds() {
@@ -602,23 +649,6 @@ mod tests {
     /// channel.
     #[test]
     fn test_proxied_poll_discards_a_result_sent_after_release() {
-        /// A waker whose destruction runs a callback. The channel destroys the
-        /// waker it holds when a poll brings another, after that poll has
-        /// checked the ticket.
-        struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
-
-        // The destructor performs the callback, which Waker::noop cannot model.
-        #[allow(clippy::manual_noop_waker)]
-        impl Wake for OnDrop {
-            fn wake(self: Arc<Self>) {}
-        }
-
-        impl Drop for OnDrop {
-            fn drop(&mut self) {
-                (self.0.get_mut().take().unwrap())();
-            }
-        }
-
         let (sender, receiver) = oneshot::channel();
         let ticket = Arc::new(Ticket::new());
         let mut proxied = Proxied(Some(Handoff {
@@ -628,20 +658,61 @@ mod tests {
         }));
 
         // The first poll leaves this waker in the channel. The second replaces
-        // it, so the registering root ends and the worker then completes the
-        // request while that poll is inside the channel.
-        let interleaved = move || {
+        // it, after it has checked the ticket, so the registering root ends and
+        // the worker then completes the request while that poll is inside the
+        // channel.
+        let waker = OnDrop::waker(move || {
             assert!(ticket.release());
             assert!(sender.send(Ok(RequestOutput::Sync(Ok(())))).is_ok());
-        };
+        });
 
-        let waker = Waker::from(Arc::new(OnDrop(Mutex::new(Some(Box::new(interleaved))))));
         let polled = proxied.poll(&mut Context::from_waker(&waker));
         assert!(polled.is_pending());
         drop(waker);
 
+        // The second poll takes the result sent during it and discards it as
+        // sent after the release.
         let polled = proxied.poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Ready(Err(Error::Closed))));
+    }
+
+    /// Dropping an operation releases its request before it destroys the waker
+    /// of its last poll, so the release reaches the blocking I/O worker's
+    /// mailbox even when the waker's destructor panics. Dropping the proxy
+    /// scope sends no second release.
+    #[test]
+    fn test_proxied_drop_releases_before_destroying_a_panicking_waker() {
+        let mailbox = Arc::new(Mailbox::new(Parker::new().unparker()));
+        let scope = Scope::install(mailbox.clone());
+        let mut proxied = Proxied::register(send_request(Bytes::from_static(b"hi"))).unwrap();
+
+        // The channel keeps the only copy of the waker.
+        let waker = OnDrop::waker(|| panic!("waker destructor failed"));
+        assert!(proxied.poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker);
+
+        // The drop releases the request, then the waker's panic reaches the
+        // dropping thread.
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(proxied))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"waker destructor failed")
+        );
+
+        // The mailbox holds the admission followed by its release.
+        let mut messages = Vec::new();
+        assert!(mailbox.take(&mut messages));
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                mailbox::Message::Proxy(Message::Admit(_)),
+                mailbox::Message::Proxy(Message::Release(_))
+            ]
+        ));
+
+        // The ticket is already released, so the scope sends nothing more.
+        drop(scope);
+        assert!(!mailbox.has_mail());
     }
 
     /// Applying an admission admits it and records its waiter ID for a

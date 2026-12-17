@@ -101,3 +101,91 @@ impl Drop for Panics {
         mem::forget(self.first.take());
     }
 }
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::{
+        panic::panic_any,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
+
+    /// Panic payload that can raise one further panic during destruction.
+    pub struct PanicPayload {
+        /// Number of payloads destroyed, including an incorrectly dropped
+        /// secondary payload.
+        pub drops: Arc<AtomicUsize>,
+        /// Whether destruction should panic with a non-panicking replacement
+        /// payload.
+        pub panics: bool,
+    }
+
+    impl Drop for PanicPayload {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if self.panics {
+                panic_any(Self {
+                    drops: self.drops.clone(),
+                    panics: false,
+                });
+            }
+        }
+    }
+
+    /// [`Panics::contain`] returns the output of a call that does not panic.
+    /// For one that does, it destroys the payload once and leaks the payload of
+    /// any panic that destruction raises.
+    #[test]
+    fn test_contain_handles_panicking_payloads() {
+        assert_eq!(Panics::contain(|| 7), Some(7));
+
+        // On the second pass, destroying the payload panics again.
+        for panics in [false, true] {
+            let drops = Arc::new(AtomicUsize::new(0));
+            let payload = PanicPayload {
+                drops: drops.clone(),
+                panics,
+            };
+
+            assert!(Panics::contain(|| panic_any(payload)).is_none());
+
+            // Dispose of the original payload, but leave a secondary panic's
+            // payload untouched so destruction cannot start another failure.
+            assert_eq!(drops.load(Ordering::Relaxed), 1);
+        }
+    }
+
+    /// [`Panics`] keeps the first payload it retains and leaks every later one,
+    /// and dropping it leaks an unclaimed payload rather than destroying it.
+    #[test]
+    fn test_unreported_panic_payloads_are_not_destroyed() {
+        /// Detect destruction of payloads that panic accumulation must leave
+        /// untouched.
+        struct Dangerous;
+
+        impl Drop for Dangerous {
+            fn drop(&mut self) {
+                panic!("payload destructor must not run");
+            }
+        }
+
+        // The second payload would panic if destroyed.
+        let mut panics = Panics::default();
+        panics.retain(Box::new("first"));
+        panics.retain(Box::new(Dangerous));
+
+        // A later failure must preserve the original payload without dropping
+        // its own.
+        assert_eq!(
+            panics.take().unwrap().downcast_ref::<&str>(),
+            Some(&"first")
+        );
+
+        // Dropping the accumulator must also leave an unclaimed payload alone.
+        panics.retain(Box::new(Dangerous));
+        drop(panics);
+    }
+}

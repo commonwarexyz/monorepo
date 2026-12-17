@@ -331,6 +331,18 @@ pub mod tests {
         on_clone: Option<fn()>,
     }
 
+    thread_local! {
+        static INSTALL_DURING_CLONE: RefCell<Option<(WaiterId, Waker)>> = const { RefCell::new(None) };
+    }
+
+    fn install_during_clone() {
+        let (id, waker) = INSTALL_DURING_CLONE.with_borrow_mut(Option::take).unwrap();
+        Local::current()
+            .unwrap()
+            .borrow_mut()
+            .install_waker(id, waker);
+    }
+
     /// The one vtable of every waker [`Reentrant`] makes.
     ///
     /// A static has a single address, so `will_wake` finds every clone of one
@@ -632,6 +644,33 @@ pub mod tests {
                 assert_eq!(buffer.as_ref(), b"x");
             });
         }
+    }
+
+    /// When the clone a poll makes of its waker installs an equivalent waker
+    /// for the same operation, one waker is left over. The worker drops it in
+    /// its next deferred batch, not during the poll that displaced it.
+    #[test]
+    fn test_clone_installing_an_equivalent_waker_defers_the_extra_drop() {
+        runner().start(|_| async {
+            let (fd, _peer) = socket();
+            let mut operation = recv(fd, None);
+            let callbacks = Arc::new(Reentrant {
+                on_clone: Some(install_during_clone),
+                ..Reentrant::default()
+            });
+
+            // The poll's clone installs an equivalent waker for this operation
+            // outside the worker borrow.
+            INSTALL_DURING_CLONE.set(Some((operation.key(), callbacks.waker())));
+            let waker = callbacks.waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(operation.poll_unpin(&mut cx).is_pending());
+            assert_eq!(callbacks.drops.load(Ordering::Relaxed), 0);
+
+            // The next worker turn runs the deferred drop.
+            reschedule().await;
+            assert_eq!(callbacks.drops.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[test]
@@ -1059,19 +1098,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_forwarded_receive_cancelled_after_promotion() {
-        runner().start(|_| async {
-            let (fd, _peer) = socket();
-            let mut operation = recv(fd, None);
-            assert!(poll!(&mut operation).is_pending());
-            let operation = poll_on_foreign_thread(operation, Waker::noop().clone());
-            reschedule().await;
-            thread::spawn(move || drop(operation)).join().unwrap();
-            drained().await;
-        });
-    }
-
-    #[test]
     fn test_forwarded_write_finishes_after_drop() {
         for promoted in [false, true] {
             runner().start(|context| async move {
@@ -1131,41 +1157,59 @@ pub mod tests {
         });
     }
 
+    /// Dropping a receive on a foreign thread releases its registration on the
+    /// owning worker, whether the receive is queued or in flight and whether
+    /// its observer was never forwarded, had just queued forwarding, or was
+    /// already promoted by the owner.
     #[test]
     fn test_foreign_drop_releases_registration() {
-        for (in_flight, poll_first) in [(false, false), (false, true), (true, false), (true, true)]
-        {
-            runner().start(|_| async {
-                let (fd, _peer) = socket();
-                let mut operation = recv(fd, None);
-                assert!(poll!(&mut operation).is_pending());
+        runner().start(|_| async {
+            for in_flight in [false, true] {
+                for promoted in [None, Some(false), Some(true)] {
+                    let (fd, _peer) = socket();
+                    let mut operation = recv(fd, None);
+                    assert!(poll!(&mut operation).is_pending());
 
-                // A queued receive retires locally. A staged receive must wait
-                // for its operation CQE after cancellation.
-                if in_flight {
-                    reschedule().await;
-                }
-
-                thread::spawn(move || {
-                    if poll_first {
-                        assert!(
-                            operation
-                                .poll_unpin(&mut Context::from_waker(Waker::noop()))
-                                .is_pending()
-                        );
+                    // A queued receive retires locally. A staged receive must
+                    // wait for its operation CQE after cancellation.
+                    if in_flight {
+                        reschedule().await;
                     }
-                    // Destruction must release the original registration whether
-                    // or not its observer has moved to another thread.
-                    drop(operation);
-                })
-                .join()
-                .unwrap();
 
-                // The owner must process the foreign message and finish any
-                // kernel cancellation before the registration can retire.
-                drained().await;
-            });
-        }
+                    // Drop unforwarded, immediately after queueing forwarding,
+                    // or after the owner has promoted the observer.
+                    match promoted {
+                        None => {
+                            thread::spawn(move || drop(operation)).join().unwrap();
+                        }
+                        Some(false) => {
+                            thread::spawn(move || {
+                                assert!(
+                                    operation
+                                        .poll_unpin(&mut Context::from_waker(Waker::noop()))
+                                        .is_pending()
+                                );
+
+                                drop(operation);
+                            })
+                            .join()
+                            .unwrap();
+                        }
+                        Some(true) => {
+                            let operation =
+                                poll_on_foreign_thread(operation, Waker::noop().clone());
+
+                            reschedule().await;
+                            thread::spawn(move || drop(operation)).join().unwrap();
+                        }
+                    }
+
+                    // The owner must process the foreign message and finish any
+                    // kernel cancellation before the registration can retire.
+                    drained().await;
+                }
+            }
+        });
     }
 
     thread_local! {

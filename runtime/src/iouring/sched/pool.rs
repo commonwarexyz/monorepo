@@ -409,6 +409,7 @@ impl Pool {
     fn overflow(&self, batch: Overflow<'_, Runnable>, runnable: Runnable) {
         #[cfg(test)]
         tests::before_overflow(self);
+
         self.inject_batch(batch.chain(iter::once(runnable)));
     }
 
@@ -681,6 +682,12 @@ pub mod tests {
         #[must_use]
         pub fn pop(&self) -> Option<Runnable> {
             self.queues.global().pop()
+        }
+
+        /// Workers that have entered the pool and still need to finish polling
+        /// and draining.
+        pub fn active(&self) -> usize {
+            self.closing().active
         }
 
         /// Whether the global queue has closed.

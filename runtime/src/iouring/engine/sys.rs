@@ -1567,7 +1567,7 @@ pub mod tests {
     }
 
     /// What an enter asked of the kernel.
-    #[derive(Clone, Copy, Debug)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct EnterRecord {
         /// Minimum completion count to wait for.
         pub min_complete: u32,
@@ -1582,6 +1582,11 @@ pub mod tests {
     /// What this thread's latest enter asked of the kernel.
     pub fn last_enter() -> Option<EnterRecord> {
         LAST_ENTER.get()
+    }
+
+    /// Take what this thread's latest enter asked of the kernel.
+    pub fn take_last_enter() -> Option<EnterRecord> {
+        LAST_ENTER.take()
     }
 
     /// Fail this thread's next enter with `errno`, as a kernel that rejects
