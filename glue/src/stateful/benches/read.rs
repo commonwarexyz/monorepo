@@ -95,7 +95,6 @@ fn config() -> AnyConfig<EightCap, fixed::Config, Sequential> {
             replay_buffer: NZUsize!(1 << 20),
         },
         translator: EightCap,
-        init_cache: None,
         init_buffer: NZUsize!(1 << 20),
         init_concurrency: NZUsize!(1),
     }
