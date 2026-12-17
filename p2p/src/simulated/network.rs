@@ -1180,7 +1180,7 @@ struct Peer<N: Array> {
     tracker: Tracker<N>,
     // Revoke the old sender before closing its inbox can wake a receiver.
     mailboxes: BTreeMap<Channel, (RegistrationGuard, mpsc::UnboundedSender<NetworkMessage<N>>)>,
-    // Shared Recipients::All list, set when the first channel registration reaches its caller
+    // Shared list for `Recipients::All`. The first successful registration reply installs it.
     connected: Option<PeerList<N>>,
 }
 
@@ -1272,7 +1272,9 @@ mod tests {
     #[rstest::rstest]
     #[case::before_reply(false)]
     #[case::after_reply(true)]
-    fn test_canceled_registration_releases_peer_subscription(#[case] after_reply: bool) {
+    fn test_canceled_registration_installs_peer_list_only_if_reply_succeeds(
+        #[case] after_reply: bool,
+    ) {
         deterministic::Runner::default().start(|ctx| async move {
             let (mut network, oracle) = Network::new(
                 ctx.child("network"),
@@ -1306,8 +1308,8 @@ mod tests {
                 network.handle_ingress(message);
             }
 
-            // A registration that reaches its caller installs the peer list. A canceled
-            // request whose sender never reached the reply needs none.
+            // The network installs the list if it sends the reply, even when the caller drops the
+            // reply unread.
             assert_eq!(network.peers[&name].mailboxes.len(), 1);
             assert_eq!(network.peers[&name].connected.is_some(), after_reply);
         });

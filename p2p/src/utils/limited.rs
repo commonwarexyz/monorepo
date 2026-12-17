@@ -503,7 +503,7 @@ mod tests {
     }
 
     #[test]
-    fn send_all_uses_peer_list() {
+    fn send_all_with_empty_peer_list_submits_no_recipients() {
         Runner::default().start(|context| async move {
             let sender = MockSender::new();
             let peers = PeerList::default();

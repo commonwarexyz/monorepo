@@ -159,8 +159,8 @@ mod tests {
     use rstest::rstest;
     use std::time::Duration;
 
-    /// Checks that a channel registered before the router starts sends to the peers that connect
-    /// later, and stops sending to a peer once its last connection is released.
+    /// Checks that a channel registered before startup sees a peer when its first connection is
+    /// ready and stops listing it after its last connection closes.
     #[test]
     fn channel_registered_before_start_reads_connected_peers() {
         deterministic::Runner::default().start(|context| async move {

@@ -124,8 +124,9 @@ stability_scope!(BETA {
     /// Error returned when [`Sender::try_send`] does not submit a message.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
-        /// The submission has at least one recipient and every recipient is rate-limited. The
-        /// time is the latest retry time among those recipients.
+        /// The submission has at least one recipient and every recipient is rate-limited. A sender
+        /// that routes messages can replace the recipients, and the limit applies to the ones it
+        /// chose. The time is the latest retry time among them.
         #[error("all recipients are rate-limited (latest retry time {0:?})")]
         Limited(SystemTime),
         /// The sender declined the submission.
