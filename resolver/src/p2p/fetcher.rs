@@ -56,11 +56,11 @@ pub type ID = u64;
 /// The order in which pending keys are tried. Fields compare in declaration order.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Order {
-    /// Whether the key was already attempted. Fresh requests precede retries.
+    /// Whether the key has retry priority. Fresh keys come first.
     retry: bool,
     /// The earliest time the key may be attempted.
     deadline: SystemTime,
-    /// The key's arrival position. It orders keys of one class with equal deadlines.
+    /// The key's position in the queue. It orders keys of one class with equal deadlines.
     sequence: u64,
 }
 
@@ -385,15 +385,18 @@ where
     /// in selection order. On success, the key moves from pending to active. On failure, the key
     /// remains pending for retry.
     ///
-    /// Across all due keys, this call draws and tries each eligible peer at most once. A failed
-    /// submission excludes the peer for the rest of the scan. If the sender rejects or redirects
-    /// requests by content, later keys may never reach that peer.
+    /// Each pass tries each eligible peer at most once across all due keys. A rejection, a closed
+    /// sender or an accepted submission that omits the selected peer counts as a local failure.
+    /// After the pass, the fetcher moves the first key with a local failure that is still pending
+    /// behind the other due keys. It gives that key retry priority and the pass start time as its
+    /// deadline. This leaves the retry count and peer scores unchanged. A key skipped only for
+    /// quota keeps its place.
     ///
-    /// If no submission includes its selected peer, the fetcher schedules the next scan for the
-    /// earliest future key deadline, quota refill or retry deadline. Rejections cost no quota, so
-    /// failed submissions set a retry deadline after the longer of `retry_delay` and 1ms. The queue
-    /// waits for an external change if there is no deadline or if the scan starts at the clock
-    /// limit and the next deadline is also at the limit.
+    /// If no submission succeeds for its selected peer, the fetcher wakes at the earliest future
+    /// key deadline, quota refill or retry deadline. A local failure sets a retry deadline for the
+    /// pass after the longer of `retry_delay` and 1 ms. The fetcher waits for an external change if
+    /// it has no deadline or if the pass starts at the clock limit and the next deadline is also at
+    /// the limit.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -404,7 +407,9 @@ where
         // or failed submission, the queue waits for an external change.
         let now = self.context.current();
         let mut next_deadline: Option<SystemTime> = None;
-        let mut failed_submission = false;
+
+        // The first key with a failed submission in this pass, ignoring rate limits
+        let mut first_failed: Option<Key> = None;
 
         let mut sent = None;
         let mut tried = AHashSet::new();
@@ -494,12 +499,27 @@ where
                 // The submission failed or did not include the peer, so try the next peer
                 tried.insert(index);
                 self.requests_sent.inc(Status::Dropped);
-                failed_submission = true;
+                if first_failed.is_none() {
+                    first_failed = Some(key.clone());
+                }
                 debug!(?peer, ?result, "request not submitted to peer");
             }
             if sent.is_some() {
                 break;
             }
+        }
+
+        // Move the first key with a failed submission behind the other due keys, so the next pass
+        // tries them first. Its retry count does not change.
+        if let Some(key) = &first_failed
+            && sent.as_ref().is_none_or(|(sent, ..)| sent != key)
+        {
+            let order = Order {
+                retry: true,
+                deadline: now,
+                sequence: self.next_sequence(),
+            };
+            self.pending.put(key.clone(), order);
         }
 
         if let Some((key, id, peer, start)) = sent {
@@ -515,7 +535,7 @@ where
         // A failed submission adds a retry deadline. The delay has a minimum because a rejected or
         // closed submission spends no quota. A closed sender is retried in the same way: the engine
         // stops when its receiver closes.
-        if failed_submission {
+        if first_failed.is_some() {
             let delay = self.retry_delay.max(MIN_FAILED_SUBMISSION_DELAY);
             let retry = self.context.current().saturating_add_ext(delay);
             next_deadline = Some(next_deadline.map_or(retry, |next| next.min(retry)));
@@ -545,16 +565,22 @@ where
         self.waiter = Waiter::Ready;
     }
 
+    /// Takes the next pending sequence number.
+    const fn next_sequence(&mut self) -> u64 {
+        let sequence = self.pending_sequence;
+        self.pending_sequence = sequence
+            .checked_add(1)
+            .expect("pending sequence must not overflow");
+        sequence
+    }
+
     /// Enqueues `key` as a fresh request or a retry due at `deadline`.
     fn add_pending(&mut self, key: Key, retry: bool, deadline: SystemTime) {
         assert!(!self.pending.contains(&key));
 
         // Each key takes the next sequence number, so keys of the same class and deadline are
         // tried in arrival order.
-        let sequence = self.pending_sequence;
-        self.pending_sequence = sequence
-            .checked_add(1)
-            .expect("pending sequence must not overflow");
+        let sequence = self.next_sequence();
 
         // An earlier scan may have parked the fetcher or set a later deadline, and this key can
         // be servable sooner.
@@ -2237,8 +2263,9 @@ mod tests {
         });
     }
 
-    /// A scan with a failed submission and a rate-limited peer wakes at the earlier of the retry
-    /// and the refill.
+    /// A pass with a failed submission and a rate-limited peer wakes at the earlier of the retry
+    /// and the refill. If the refill comes first, the pass at the wake sends the key to the
+    /// refilled peer.
     #[test]
     fn test_failed_scan_wakes_at_earlier_of_retry_and_refill() {
         for (retry_delay, wake) in [
@@ -2253,9 +2280,12 @@ mod tests {
                 let limited_peer = PrivateKey::from_seed(1).public_key();
                 let rejecting_peer = PrivateKey::from_seed(2).public_key();
                 fetcher.reconcile(&[limited_peer.clone(), rejecting_peer.clone()]);
-                let accept = Arc::new(AtomicBool::new(true));
+                let state = Arc::new(RwLock::new(SendState {
+                    ready: [limited_peer.clone()].into_iter().collect(),
+                    ..Default::default()
+                }));
                 let mut sender = WrappedSender::new(limited::LimitedSender::new(
-                    Toggle(accept.clone()),
+                    RecordingSender(state),
                     Quota::per_second(NZU32!(1)),
                     context.child("rate_limiter"),
                     PeerList::default(),
@@ -2267,16 +2297,22 @@ mod tests {
                 let (id, peer) = send_next(&mut fetcher, &mut sender);
                 assert_eq!(fetcher.pop_missing(id, &peer), Some(MockKey(99)));
 
-                // Neither candidate can complete this scan: one is rate-limited and the other
+                // Neither candidate can complete this pass: one is rate-limited and the other
                 // rejects submission. The retry should use the earlier of the two deadlines.
-                accept.store(false, Ordering::SeqCst);
-                fetcher.add_targets(MockKey(1), [limited_peer, rejecting_peer]);
+                fetcher.add_targets(MockKey(1), [limited_peer.clone(), rejecting_peer]);
                 fetcher.add_ready(MockKey(1));
                 fetcher.fetch(&mut sender);
-                assert_eq!(
-                    fetcher.get_pending_deadline(),
-                    Some(context.current() + wake)
-                );
+                let deadline = context.current() + wake;
+                assert_eq!(fetcher.get_pending_deadline(), Some(deadline));
+
+                // The key is due at the refill, so the refilled peer accepts it.
+                if wake < retry_delay {
+                    context.sleep_until(deadline).await;
+                    fetcher.fetch(&mut sender);
+                    assert_eq!(fetcher.len_pending(), 0);
+                    let req = fetcher.requests.values().next().unwrap();
+                    assert_eq!((&req.key, &req.peer), (&MockKey(1), &limited_peer));
+                }
             });
         }
     }
@@ -3182,17 +3218,21 @@ mod tests {
     }
 
     /// Send availability and observed attempts for tests of local send failures.
-    #[derive(Debug)]
+    #[derive(Debug, Default)]
     struct SendState {
         /// Peers whose sends the mock accepts.
         ready: AHashSet<PublicKey>,
+        /// Keys and peers whose sends the mock rejects, even when the peer is ready.
+        rejected: AHashSet<(MockKey, PublicKey)>,
+        /// Retry time of a rate limit that the mock reports for every send while it is set.
+        limited: Option<SystemTime>,
         /// Every requested key and the peer it was sent to, in order, including failed sends.
         attempts: Vec<(MockKey, PublicKey)>,
         /// Whether unavailable peers report a closed sender instead of rejecting the send.
         closed: bool,
     }
 
-    /// Records every send and accepts only peers in the shared ready set.
+    /// Records every send and accepts only ready peers, except for rejected keys and peers.
     #[derive(Clone, Debug)]
     struct RecordingSender(Arc<RwLock<SendState>>);
 
@@ -3216,8 +3256,10 @@ mod tests {
 
             // Failed sends count as attempts too, making repeated visits to a peer observable.
             let mut state = self.0.write();
-            state.attempts.push((key, peer.clone()));
-            if state.ready.contains(&peer) {
+            let accept = state.ready.contains(&peer)
+                && !state.rejected.contains(&(key.clone(), peer.clone()));
+            state.attempts.push((key, peer));
+            if accept {
                 Unreliable::new(Feedback::Ok)
             } else if state.closed {
                 Unreliable::new(Feedback::Closed)
@@ -3236,7 +3278,10 @@ mod tests {
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> Result<Vec<Self::Name>, SendError> {
-            submit(self, recipients, message, priority)
+            // A rate-limited send still counts as an attempt
+            let limited = self.0.read().limited;
+            let result = submit(self, recipients, message, priority);
+            limited.map_or(result, |until| Err(SendError::Limited(until)))
         }
     }
 
@@ -3259,6 +3304,7 @@ mod tests {
                             ready: [peers[0].clone()].into_iter().collect(),
                             attempts: Vec::new(),
                             closed,
+                            ..Default::default()
                         }));
                         let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
@@ -3340,6 +3386,7 @@ mod tests {
                 ready: AHashSet::new(),
                 attempts: Vec::new(),
                 closed: false,
+                ..Default::default()
             }));
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
@@ -3387,6 +3434,7 @@ mod tests {
                 ready: AHashSet::new(),
                 attempts: Vec::new(),
                 closed: false,
+                ..Default::default()
             }));
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
@@ -3488,6 +3536,195 @@ mod tests {
                 Some(context.current() + fetcher.retry_delay)
             );
             assert_eq!(peer_weight(&fetcher, &peer), before);
+        });
+    }
+
+    /// Returns the key and peer of the only active request.
+    fn only_active(fetcher: &Fetcher<Context, PublicKey, MockKey>) -> (MockKey, PublicKey) {
+        assert_eq!(fetcher.len_active(), 1);
+        let req = fetcher.requests.values().next().unwrap();
+        (req.key.clone(), req.peer.clone())
+    }
+
+    /// A key whose submission fails locally moves behind the other due keys, so the next pass
+    /// sends a later key to the same peer. The later key can be fresh or a due retry.
+    #[test]
+    fn test_failed_key_yields_to_another_key_for_the_same_peer() {
+        for retry in [false, true] {
+            Runner::default().start(|context| async move {
+                let mut fetcher = create_test_fetcher(context.child("fetcher"));
+                let peer = PrivateKey::from_seed(1).public_key();
+                fetcher.reconcile(slice::from_ref(&peer));
+                let (a, b) = (MockKey(1), MockKey(2));
+                let state = Arc::new(RwLock::new(SendState {
+                    ready: [peer.clone()].into_iter().collect(),
+                    rejected: [(a.clone(), peer.clone())].into_iter().collect(),
+                    ..Default::default()
+                }));
+                let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+
+                // A is queued first. B is fresh, or a retry that comes due when the first pass
+                // starts. A retry B has the deadline that A takes in that pass and an earlier
+                // sequence number.
+                fetcher.add_ready(a.clone());
+                if retry {
+                    fetcher.add_retry(b.clone());
+                    context.sleep(fetcher.retry_delay).await;
+                } else {
+                    fetcher.add_ready(b.clone());
+                }
+
+                // The sender rejects A, so B finds no untried peer.
+                fetcher.fetch(&mut sender);
+                assert_eq!(state.read().attempts, [(a.clone(), peer.clone())]);
+                assert_eq!(fetcher.len_active(), 0);
+                assert_eq!(fetcher.len_pending(), 2);
+                let wake = context.current() + fetcher.retry_delay;
+                assert_eq!(fetcher.get_pending_deadline(), Some(wake));
+
+                // At the wake, B goes first and the peer accepts it. A stays pending, and no
+                // retry count changes.
+                context.sleep_until(wake).await;
+                fetcher.fetch(&mut sender);
+                assert_eq!(
+                    state.read().attempts,
+                    [(a.clone(), peer.clone()), (b.clone(), peer.clone())]
+                );
+                assert_eq!(only_active(&fetcher), (b.clone(), peer));
+                assert_eq!(fetcher.len_pending(), 1);
+                assert!(fetcher.pending.contains(&a));
+                assert_eq!(fetcher.retries.get(&a), None);
+                assert_eq!(fetcher.retries.get(&b).copied(), retry.then_some(1));
+            });
+        }
+    }
+
+    /// A key with a failed submission moves behind the other due keys even when the same pass
+    /// sends another key, so the next call can send a later key to the peer that failed.
+    #[test]
+    fn test_failed_key_moves_when_another_key_is_sent() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            let peers: Vec<_> = (1..=2)
+                .map(|seed| PrivateKey::from_seed(seed).public_key())
+                .collect();
+            fetcher.reconcile(&peers);
+            let (a, b, c) = (MockKey(1), MockKey(2), MockKey(3));
+            let state = Arc::new(RwLock::new(SendState {
+                ready: peers.iter().cloned().collect(),
+                rejected: [(a.clone(), peers[0].clone())].into_iter().collect(),
+                ..Default::default()
+            }));
+            let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+
+            // A and B target the first peer, and C targets the second.
+            for (key, peer) in [(&a, &peers[0]), (&c, &peers[1]), (&b, &peers[0])] {
+                fetcher.add_targets(key.clone(), [peer.clone()]);
+                fetcher.add_ready(key.clone());
+            }
+
+            // The sender rejects A and accepts C. The next call is due at once.
+            fetcher.fetch(&mut sender);
+            assert_eq!(
+                state.read().attempts,
+                [(a.clone(), peers[0].clone()), (c.clone(), peers[1].clone())]
+            );
+            assert_eq!(only_active(&fetcher), (c, peers[1].clone()));
+            assert_eq!(fetcher.get_pending_deadline(), Some(context.current()));
+
+            // Without waiting, the next call sends B to the first peer.
+            fetcher.fetch(&mut sender);
+            assert_eq!(state.read().attempts.len(), 3);
+            assert_eq!(
+                state.read().attempts.last(),
+                Some(&(b.clone(), peers[0].clone()))
+            );
+            assert_eq!(fetcher.len_active(), 2);
+            assert!(
+                fetcher
+                    .requests
+                    .values()
+                    .any(|req| req.key == b && req.peer == peers[0])
+            );
+            assert_eq!(fetcher.len_pending(), 1);
+            assert!(fetcher.pending.contains(&a));
+        });
+    }
+
+    /// Only the first key with a failed submission moves. A targets P. B targets P and Q, and the
+    /// sender rejects A on P and B on Q. If both keys moved in order, A would take P first in
+    /// every pass and B would never try P.
+    #[test]
+    fn test_only_first_failed_key_moves() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            let p = PrivateKey::from_seed(1).public_key();
+            let q = PrivateKey::from_seed(2).public_key();
+            fetcher.reconcile(&[p.clone(), q.clone()]);
+            let (a, b) = (MockKey(1), MockKey(2));
+            let state = Arc::new(RwLock::new(SendState {
+                ready: [p.clone()].into_iter().collect(),
+                rejected: [(a.clone(), p.clone())].into_iter().collect(),
+                ..Default::default()
+            }));
+            let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+            fetcher.add_targets(a.clone(), [p.clone()]);
+            fetcher.add_targets(b.clone(), [p.clone(), q.clone()]);
+            fetcher.add_ready(a.clone());
+            fetcher.add_ready(b.clone());
+
+            // A fails on P, so B can only try Q, where it fails too.
+            fetcher.fetch(&mut sender);
+            assert_eq!(
+                state.read().attempts,
+                [(a.clone(), p.clone()), (b.clone(), q.clone())]
+            );
+            assert_eq!(fetcher.len_active(), 0);
+            assert_eq!(fetcher.len_pending(), 2);
+
+            // At the wake, B goes first. It can try Q again before P accepts it.
+            state.write().attempts.clear();
+            context
+                .sleep_until(fetcher.get_pending_deadline().unwrap())
+                .await;
+            fetcher.fetch(&mut sender);
+            let attempts = state.read().attempts.clone();
+            assert!(
+                attempts == [(b.clone(), p.clone())]
+                    || attempts == [(b.clone(), q), (b.clone(), p.clone())],
+                "{attempts:?}"
+            );
+            assert_eq!(only_active(&fetcher), (b, p));
+            assert_eq!(fetcher.len_pending(), 1);
+            assert!(fetcher.pending.contains(&a));
+        });
+    }
+
+    /// A rate limit is not a failed submission. The pass tries the limited peer once for all keys,
+    /// keeps their order and wakes at the refill.
+    #[test]
+    fn test_rate_limited_peer_is_tried_once_and_keeps_order() {
+        Runner::default().start(|context| async move {
+            let mut fetcher = create_test_fetcher(context.child("fetcher"));
+            let peer = PrivateKey::from_seed(1).public_key();
+            fetcher.reconcile(slice::from_ref(&peer));
+            let refill = context.current() + Duration::from_secs(1);
+            let state = Arc::new(RwLock::new(SendState {
+                ready: [peer.clone()].into_iter().collect(),
+                limited: Some(refill),
+                ..Default::default()
+            }));
+            let mut sender = WrappedSender::new(RecordingSender(state.clone()));
+            let (a, b) = (MockKey(1), MockKey(2));
+            fetcher.add_ready(a.clone());
+            fetcher.add_ready(b);
+
+            fetcher.fetch(&mut sender);
+            assert_eq!(state.read().attempts, [(a.clone(), peer)]);
+            assert_eq!(fetcher.len_active(), 0);
+            assert_eq!(fetcher.len_pending(), 2);
+            assert_eq!(fetcher.get_pending_deadline(), Some(refill));
+            assert_eq!(fetcher.pending.peek().map(|(key, _)| key), Some(&a));
         });
     }
 }

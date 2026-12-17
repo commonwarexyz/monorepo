@@ -92,8 +92,11 @@
 //!
 //! # Mechanism
 //!
-//! All pending fresh keys are attempted before any pending retries. Fresh keys and retries are
-//! each ordered by their next attempt time.
+//! The resolver tries fresh keys before retries. Within each group it tries keys in order of their
+//! next attempt time, breaking ties in queue order. After each pass, the first key with a local
+//! submission failure that is still pending moves behind the other due keys. The resolver gives
+//! that key retry priority and sets its next attempt time to the start of the pass. A key skipped
+//! only for quota keeps its place.
 //!
 //! ## Peer Selection
 //!
@@ -127,10 +130,10 @@
 //! again, including after a transient failure.
 //!
 //! In one pass over the due keys, the resolver tries each eligible peer at most once. For each draw
-//! it chooses a mode with the probabilities above and samples from the remaining eligible peers. If
-//! a peer is over quota or the local sender rejects the request or has closed, the resolver tries
-//! another peer without changing scores or `r`. All eligible peers can participate again in the
-//! next pass.
+//! it chooses a mode with the probabilities above and samples from the remaining eligible peers. A
+//! submission fails locally if the sender rejects it, has closed or accepts it without the selected
+//! peer. After a local failure or a rate limit, the resolver tries another eligible peer without
+//! changing scores or `r`. The next pass can use all eligible peers again.
 //!
 //! Tracking a peer does not guarantee a connection. Sends to disconnected peers may be accepted
 //! locally and time out before a retry is scheduled.

@@ -41,9 +41,12 @@ where
 
     /// Delay before retrying an unresolved fetch. Set to zero to retry immediately.
     ///
-    /// Rejected submissions cost no quota. If a scan has failures and no successful submissions,
-    /// the resolver schedules a retry after the longer of this delay and 1ms. A quota refill or
-    /// another fetch coming due can wake the resolver sooner.
+    /// A submission fails locally if the sender rejects it, has closed or accepts it without the
+    /// selected peer. If a pass over due requests has a local failure and no submission succeeds
+    /// for its selected peer, the resolver schedules another pass after the longer of this delay
+    /// and 1 ms. A quota refill, another request coming due or a change to the queue, targets or
+    /// peers can wake it sooner. If every attempt hits a rate limit, the resolver uses the refill
+    /// times without adding this delay.
     pub fetch_retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages
