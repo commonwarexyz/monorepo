@@ -15,7 +15,12 @@ use commonware_p2p::{
     simulated::{self, Link, Network},
 };
 use commonware_runtime::{Clock, Runner as _, Spawner, Supervisor as _, deterministic};
-use commonware_utils::{Array, NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
+use commonware_utils::{
+    Array, NZUsize, TryCollect,
+    channel::{mpsc, oneshot},
+    ordered::Set,
+    probability,
+};
 use rand::seq::{IndexedRandom, SliceRandom};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -33,6 +38,8 @@ enum ScheduleCmd<N: Array> {
     Crash(N),
     Restart(N),
 }
+
+type ScheduledChange<N> = (ScheduleCmd<N>, oneshot::Sender<()>);
 
 /// Result of a simulation run.
 pub struct PlanResult<D: EngineDefinition> {
@@ -361,7 +368,13 @@ impl<D: EngineDefinition> Plan<D> {
                 );
                 due &= processed >= *heights.start();
             }
-            if !due {
+            // Reading a height can yield to an independent sync-failure watcher.
+            // Recheck the whole group before consuming this trigger.
+            if !due
+                || participants
+                    .iter()
+                    .any(|name| team.active_state(name).is_none())
+            {
                 continue;
             }
 
@@ -533,7 +546,7 @@ impl<D: EngineDefinition> Plan<D> {
         let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel::<FinalizationUpdate<D::Name>>();
         let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
         let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
-        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::Name>>(10);
+        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduledChange<D::Name>>(10);
         let scheduled_actions = Arc::new(AtomicU64::new(0));
 
         let delayed = self.delayed_participants();
@@ -611,17 +624,21 @@ impl<D: EngineDefinition> Plan<D> {
                 team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
                     .await;
             },
-            Some(cmd) = schedule_rx.recv() else break => match cmd {
-                ScheduleCmd::Crash(name) => {
-                    if team.crash(&name) {
-                        crashes += 1;
+            Some((cmd, applied)) = schedule_rx.recv() else break => {
+                match cmd {
+                    ScheduleCmd::Crash(name) => {
+                        if team.crash(&name) {
+                            crashes += 1;
+                        }
+                    }
+                    ScheduleCmd::Restart(name) => {
+                        let was_delayed = delayed.contains(&name);
+                        team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
+                            .await;
                     }
                 }
-                ScheduleCmd::Restart(name) => {
-                    let was_delayed = delayed.contains(&name);
-                    team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
-                        .await;
-                }
+                scheduled_actions.fetch_add(1, Ordering::Relaxed);
+                let _ = applied.send(());
             },
             _ = crash_rx.recv() => {
                 let Some((_, downtime, count)) = self.random_crash() else {
@@ -786,7 +803,7 @@ impl<D: EngineDefinition> Plan<D> {
         schedule: Schedule<D::Name>,
         oracle: &simulated::Oracle<D::Name, deterministic::Context>,
         participants: &[D::Name],
-        cmd_tx: mpsc::Sender<ScheduleCmd<D::Name>>,
+        cmd_tx: mpsc::Sender<ScheduledChange<D::Name>>,
         actions_applied: Arc<AtomicU64>,
     ) {
         let start = ctx.current();
@@ -806,6 +823,9 @@ impl<D: EngineDefinition> Plan<D> {
             }
         };
 
+        // Only fault changes need to wait for earlier lifecycle commands.
+        // Keep the latest receipt because the controller processes them in order.
+        let mut pending: Option<oneshot::Receiver<()>> = None;
         for (time, action) in schedule.events {
             let elapsed = ctx
                 .current()
@@ -816,6 +836,11 @@ impl<D: EngineDefinition> Plan<D> {
             }
             match action {
                 Action::SetStorageFault(storage_fault) => {
+                    if let Some(applied) = pending.take()
+                        && applied.await.is_err()
+                    {
+                        break;
+                    }
                     update_faults(storage_fault.clone());
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?storage_fault, "storage faults updated");
@@ -841,21 +866,23 @@ impl<D: EngineDefinition> Plan<D> {
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?from, ?to, "link updated");
                 }
-                Action::Crash(ref name) => {
-                    if cmd_tx.send(ScheduleCmd::Crash(name.clone())).await.is_err() {
+                Action::Crash(name) => {
+                    let (done, applied) = oneshot::channel();
+                    if cmd_tx.send((ScheduleCmd::Crash(name), done)).await.is_err() {
                         break;
                     }
-                    actions_applied.fetch_add(1, Ordering::Relaxed);
+                    pending = Some(applied);
                 }
-                Action::Restart(ref name) => {
+                Action::Restart(name) => {
+                    let (done, applied) = oneshot::channel();
                     if cmd_tx
-                        .send(ScheduleCmd::Restart(name.clone()))
+                        .send((ScheduleCmd::Restart(name), done))
                         .await
                         .is_err()
                     {
                         break;
                     }
-                    actions_applied.fetch_add(1, Ordering::Relaxed);
+                    pending = Some(applied);
                 }
             }
         }
@@ -1825,12 +1852,18 @@ mod tests {
             }
         }
 
-        deterministic::Runner::timed(Duration::from_secs(1)).orchestrate(|world| async move {
+        // Keep the polling cost of restart and registration below the
+        // millisecond gaps between the scripted events.
+        let config = deterministic::Config::new()
+            .with_timeout(Some(Duration::from_secs(1)))
+            .with_cycle(commonware_utils::NZDuration!(Duration::from_micros(1)));
+        deterministic::Runner::new(config).orchestrate(|world| async move {
             let ctx = world.host(std::net::Ipv4Addr::LOCALHOST.into()).context();
             let mut engine = FaultObservingEngine::new(1);
             engine.first = Probe::SyncAfterReport;
-            // The only validator reports at 10 ms, then syncs at 12 ms while
-            // the controller is in a property check until 15 ms.
+            let first = engine.participants[0].clone();
+            // Relative to startup, the validator reports at 10 ms and syncs at
+            // 12 ms while the controller is in a property check until 15 ms.
             let plan = PlanBuilder::new(engine)
                 .crash(Crash::OnSyncFailure)
                 .required_finalizations(1)
@@ -1843,9 +1876,10 @@ mod tests {
             let plan = if scheduled {
                 plan.crash(Crash::Schedule(
                     Schedule::new()
-                        .at(Duration::from_millis(11), Action::SetStorageFault(faults))
+                        .at(Duration::from_millis(1), Action::Restart(first))
+                        .at(Duration::from_millis(12), Action::SetStorageFault(faults))
                         .at(
-                            Duration::from_millis(13),
+                            Duration::from_millis(14),
                             Action::SetStorageFault(Default::default()),
                         ),
                 ))
@@ -1855,7 +1889,7 @@ mod tests {
             let result = plan.build().run_inner(ctx, Some(world)).await.unwrap();
             assert_eq!(result.crashes, 1);
             if scheduled {
-                assert_eq!(result.scheduled_actions, 2);
+                assert_eq!(result.scheduled_actions, 3);
             }
         });
     }
@@ -1895,6 +1929,28 @@ mod tests {
             .timeout(Duration::from_secs(1))
             .run()
             .unwrap();
+    }
+
+    #[test]
+    fn scheduled_fault_does_not_overtake_an_earlier_restart() {
+        let engine = FaultObservingEngine::new(1);
+        let validator = engine.participants[0].clone();
+        let at = Duration::from_millis(1);
+        // Both events are due together. The new incarnation must still see
+        // the old policy during initialization.
+        let schedule = Schedule::new()
+            .at(at, Action::Restart(validator))
+            .at(at, Action::SetStorageFault(Default::default()));
+        let result = PlanBuilder::new(engine)
+            .with_storage_fault(deterministic::FaultConfig::default().open(probability!(1.0)))
+            .crash(Crash::OnSyncFailure)
+            .crash(Crash::Schedule(schedule))
+            .timeout(Duration::from_secs(1))
+            .required_finalizations(1)
+            .property(AllStatesSawFault)
+            .run()
+            .unwrap();
+        assert_eq!(result[0].scheduled_actions, 2);
     }
 
     #[test]
