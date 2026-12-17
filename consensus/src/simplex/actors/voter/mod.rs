@@ -14982,6 +14982,7 @@ mod tests {
                 VoterOptions {
                     views_per_section: NZU64!(1),
                     stall_proposals: true,
+                    timeout_retry: Duration::from_secs(1),
                     certifier: Certifier::Pending,
                     ..Default::default()
                 },
@@ -15027,25 +15028,39 @@ mod tests {
         });
 
         // Replay with a fresh signer and let pruning run before the first new vote.
+        let (signed, checkpoint) =
+            deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
+                let schemes = wots_fixture().schemes;
+                let (mut mailbox, mut batcher, _resolver, _, reporter) =
+                    start(&context, &schemes).await;
+                advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(23)).await;
+                assert!(reporter.notarizations.lock().contains_key(&View::new(3)));
+                assert!(reporter.nullifications.lock().contains_key(&View::new(3)));
+                assert_eq!(schemes[0].next_slot(), Some(1));
+                assert_eq!(
+                    journal_sections(&context, &partition).await,
+                    [2, 3, 20, 21, 22]
+                );
+
+                // The signer must continue from its own vote even though the peers are ahead.
+                let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
+                    panic!("expected a nullify vote after restart");
+                };
+                assert_eq!(vote.view(), View::new(23));
+                assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
+                vote.encode()
+            });
+
+        // Restart in the same view. The first retry must deliver the journaled
+        // vote to the fresh batcher without spending another signing slot.
         deterministic::Runner::from(checkpoint).start(async |context| {
             let schemes = wots_fixture().schemes;
-            let (mut mailbox, mut batcher, _resolver, _, reporter) =
-                start(&context, &schemes).await;
-            advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(23)).await;
-            assert!(reporter.notarizations.lock().contains_key(&View::new(3)));
-            assert!(reporter.nullifications.lock().contains_key(&View::new(3)));
-            assert_eq!(schemes[0].next_slot(), Some(1));
-            assert_eq!(
-                journal_sections(&context, &partition).await,
-                [2, 3, 20, 21, 22]
-            );
-
-            // The signer must continue from its own vote even though the peers are ahead.
-            let Vote::Nullify(vote) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a nullify vote after restart");
+            let (_mailbox, mut batcher, _resolver, _, _) = start(&context, &schemes).await;
+            let Vote::Nullify(retry) = next_wots_vote(&mut batcher).await else {
+                panic!("expected a nullify retry");
             };
-            assert_eq!(vote.view(), View::new(23));
-            assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
+            assert_eq!(retry.encode(), signed);
+            assert_eq!(schemes[0].next_slot(), Some(2));
         });
     }
 
