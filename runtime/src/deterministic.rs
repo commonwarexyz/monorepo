@@ -2654,6 +2654,17 @@ mod tests {
 
     #[test]
     fn detached_sync_failure_notifies_controller_at_settlement() {
+        struct CheckReleased(std::sync::Weak<[u8]>);
+        impl ArcWake for CheckReleased {
+            fn wake_by_ref(this: &Arc<Self>) {
+                // A controller can synchronously join consumers of these bytes.
+                assert!(
+                    this.0.upgrade().is_none(),
+                    "input still owned during notification"
+                );
+            }
+        }
+
         Runner::seeded(2).orchestrate(|world| async move {
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let ctx = host.context();
@@ -2661,9 +2672,16 @@ mod tests {
             let (blob, _) = ctx.open("p", b"key").await.unwrap();
             let mut failed = oracle.park_on_sync_failure();
             oracle.set_sync_rate(Some(probability!(1.0)));
+            let owner = Arc::<[u8]>::from(&b"a"[..]);
+            let wake = waker(Arc::new(CheckReleased(Arc::downgrade(&owner))));
+            assert!(
+                failed
+                    .poll_unpin(&mut task::Context::from_waker(&wake))
+                    .is_pending()
+            );
             // The accepted write outlives the caller and keeps its sync policy.
             assert!(
-                blob.write_at(0, b"a", WriteOptions::SYNC)
+                blob.write_at(0, Bytes::from_owner(owner), WriteOptions::SYNC)
                     .now_or_never()
                     .is_none()
             );

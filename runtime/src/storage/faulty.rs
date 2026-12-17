@@ -437,14 +437,14 @@ pub(crate) struct CrashBuffers {
 /// before dropping it.
 pub(crate) struct Retired<B> {
     mutations: Vec<PendingMutation<B>>,
-    accepted: Vec<Accepted>,
+    accepted: Settled,
 }
 
 impl<B> Default for Retired<B> {
     fn default() -> Self {
         Self {
             mutations: Vec::new(),
-            accepted: Vec::new(),
+            accepted: Settled::default(),
         }
     }
 }
@@ -480,14 +480,20 @@ struct Accepted {
     result: Arc<OnceLock<Result<(), Error>>>,
     /// Keep retired byte owners until the driver releases its storage locks.
     retired: Vec<IoBufs>,
-    /// A later storage call can settle a write whose issuer has gone away.
+}
+
+/// Completed mutations leave the queue together. Release every retired buffer
+/// before notifying a controller that can synchronously crash the host.
+#[derive(Default)]
+struct Settled {
+    completed: Vec<Accepted>,
     failure: Option<oneshot::Sender<()>>,
 }
 
-impl Drop for Accepted {
+impl Drop for Settled {
     fn drop(&mut self) {
-        // Completed work is retired outside the mutation and namespace locks.
         if let Some(sender) = self.failure.take() {
+            self.completed.clear();
             let _ = sender.send(());
         }
     }
@@ -507,9 +513,9 @@ fn settle(
     pending: &mut Vec<Accepted>,
     ctx: &Injector,
     only: Option<&Arc<FileGeneration>>,
-) -> Vec<Accepted> {
+) -> Settled {
     if pending.is_empty() {
-        return Vec::new();
+        return Settled::default();
     }
 
     // Mutations left pending after reordering is disabled take effect at once.
@@ -534,6 +540,7 @@ fn settle(
     }
 
     // Only memory blobs can defer. A reopen must settle this entire generation.
+    let mut failure = None;
     for mutation in due {
         match mutation
             .work
@@ -541,8 +548,8 @@ fn settle(
         {
             Poll::Ready((result, retired)) => {
                 mutation.retired.extend(retired);
-                if ctx.gate.parks(&result) {
-                    mutation.failure = ctx.gate.take();
+                if failure.is_none() && ctx.gate.parks(&result) {
+                    failure = ctx.gate.take();
                 }
                 mutation
                     .result
@@ -557,9 +564,10 @@ fn settle(
     }
 
     // Move completed work out before releasing its buffer owners.
-    pending
+    let completed = pending
         .extract_if(.., |entry| entry.result.get().is_some())
-        .collect()
+        .collect();
+    Settled { completed, failure }
 }
 
 fn clear_pending<B>(
@@ -576,7 +584,7 @@ fn clear_pending<B>(
         .collect();
     Retired {
         mutations: retired,
-        accepted: Vec::new(),
+        accepted: Settled::default(),
     }
 }
 
@@ -1112,7 +1120,6 @@ impl<B: crate::Blob> Blob<B> {
             work: mutation,
             result: result.clone(),
             retired,
-            failure: None,
         });
         poll_fn(|cx| {
             // A crash must see the operation either before selection or after
@@ -1500,6 +1507,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         if !self.should_defer() {
             let write = self.write_now(offset, bufs, options, write_policy, sync_rate, &mut owners);
             let result = self.ctx.apply(&self.accepted, None, write).await;
+            drop(owners);
             return self.ctx.gate.observe(result).await;
         }
 
