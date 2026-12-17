@@ -634,7 +634,7 @@
 //! The voter journals its votes, verified certificates and application certification results in
 //! [commonware_storage::journal::segmented::variable::Journal]. Peer votes are never journaled.
 //! Rounds share one committee roster and retain the proposals and voting decisions they need.
-//! The resolver reads historical certificates from the records the voter publishes.
+//! The voter and resolver can read historical certificates independently from the same records.
 //!
 //! ```text
 //! 1,024 views per section
@@ -646,7 +646,12 @@
 //! resolver      ask for view 42 -> read(0, offset) <- index[42]
 //! ```
 //!
-//! The resolver keeps the highest finalization ready to serve.
+//! The voter keeps the current view's signed timeout vote and entry proof for retries. Replay
+//! restores both without signing again. Past views keep the voting decision for safety.
+//!
+//! Ancestry checks use only round metadata. The voter keeps one recent notarization and reads
+//! an older one on successful certification to report it to the application. The resolver keeps
+//! the highest finalization ready to serve.
 //!
 //! The voter writes each view to section `view / views_per_section` in the configured
 //! [partition](config::Config::partition). It syncs each iteration's appends together before

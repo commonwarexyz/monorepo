@@ -3,7 +3,7 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Finalization, Notarization, Nullification, Proposal, Vote},
+        types::{Finalization, Notarization, Proposal, Vote},
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
@@ -118,11 +118,11 @@ pub struct Round<S: Scheme, D: Digest> {
     // suppressed by an observed finalization (see `Self::stall_deadline`).
     stall_deadline: Option<SystemTime>,
 
-    // Certificates received from batcher (constructed or from network).
-    notarization: Option<Notarization<S, D>>,
+    // A certificate selects the authoritative proposal in the slot. Its signatures
+    // are needed for publication and repair only.
+    notarized: bool,
+    finalized: bool,
     broadcast_notarize: bool,
-    nullification: Option<Nullification<S>>,
-    finalization: Option<Finalization<S, D>>,
     certify: CertifyState,
     last_ancestry_request: Option<View>,
 
@@ -148,10 +148,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 latch: None,
             },
             stall_deadline: None,
-            notarization: None,
+            notarized: false,
+            finalized: false,
             broadcast_notarize: false,
-            nullification: None,
-            finalization: None,
             certify: CertifyState::Ready,
             last_ancestry_request: None,
             verifying: None,
@@ -254,7 +253,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// recording the request. Record it with [`Self::set_certify_handle`],
     /// after which this method returns `None`.
     pub fn pending_certification(&self) -> Option<Proposal<D>> {
-        let notarization = self.notarization.as_ref()?;
+        if !self.notarized {
+            return None;
+        }
         match self.certify {
             CertifyState::Ready => {}
             CertifyState::Outstanding(_) | CertifyState::Certified(_) | CertifyState::Aborted => {
@@ -262,18 +263,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
             }
         }
 
-        // Adding a notarization replaces any conflicting slot proposal with
-        // the certificate's proposal, so the two must match.
-        let proposal = self
-            .proposal
-            .proposal()
-            .cloned()
-            .expect("proposal must be set if notarization is set");
-        assert_eq!(
-            &proposal, &notarization.proposal,
-            "slot proposal must match notarization proposal"
-        );
-        Some(proposal)
+        Some(
+            self.proposal()
+                .expect("a notarization establishes the proposal")
+                .clone(),
+        )
     }
 
     /// Sets the handle for the certification request.
@@ -339,19 +333,12 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.leader = Some(Leader { idx: leader, key });
     }
 
-    /// Returns the notarization certificate if we already reconstructed one.
-    pub const fn notarization(&self) -> Option<&Notarization<S, D>> {
-        self.notarization.as_ref()
+    pub const fn notarized(&self) -> bool {
+        self.notarized
     }
 
-    /// Returns the nullification certificate if we already reconstructed one.
-    pub const fn nullification(&self) -> Option<&Nullification<S>> {
-        self.nullification.as_ref()
-    }
-
-    /// Returns the finalization certificate if we already reconstructed one.
-    pub const fn finalization(&self) -> Option<&Finalization<S, D>> {
-        self.finalization.as_ref()
+    pub const fn finalized(&self) -> bool {
+        self.finalized
     }
 
     /// Returns true if we have explicitly certified the proposal.
@@ -362,36 +349,26 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns true if we observed a notarization or finalization certificate
     /// for this round, as opposed to one only implied by a descendant's.
     pub const fn is_directly_notarized(&self) -> bool {
-        self.notarization.is_some() || self.finalization.is_some()
+        self.notarized || self.finalized
     }
 
     /// Returns true if this round's certificate supports building on its
     /// proposal: finalized, or notarized unless our own certification
     /// rejected it (a finalization overrides the rejection).
     const fn has_usable_certificate(&self) -> bool {
-        self.finalization.is_some()
-            || (self.notarization.is_some() && !self.is_failed_certification())
+        self.finalized || (self.notarized && !self.is_failed_certification())
     }
 
-    /// Returns the payload of ancestry this round's certificate supports
-    /// (see [`Self::has_usable_certificate`]), read from the certificate
-    /// rather than the slot's proposal.
+    /// A certificate replaces a conflicting proposal in the slot, even after equivocation.
     pub fn certificate_ancestry_payload(&self) -> Option<&D> {
-        if !self.has_usable_certificate() {
-            return None;
-        }
-        if let Some(finalization) = &self.finalization {
-            return Some(&finalization.proposal.payload);
-        }
-        self.notarization
-            .as_ref()
-            .map(|notarization| &notarization.proposal.payload)
+        self.forwardable_proposal()
+            .map(|proposal| &proposal.payload)
     }
 
     /// Returns the certified proposal for this round, if any (a finalized
     /// round is implicitly certified).
     pub const fn certified_proposal(&self) -> Option<&Proposal<D>> {
-        if self.finalization.is_some() || self.is_certified() {
+        if self.finalized || self.is_certified() {
             return Some(self.proposal().expect("proposal must exist"));
         }
         None
@@ -580,7 +557,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         retry_interval: Duration,
         allow_latched_timeout: bool,
     ) -> Option<(SystemTime, TimeoutReason)> {
-        if self.finalization().is_some() {
+        if self.finalized {
             return None;
         }
         let proposed = self.proposal().is_some();
@@ -610,7 +587,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Returns the same-term stall deadline while the round remains unfinalized.
     pub const fn stall_deadline(&self) -> Option<SystemTime> {
-        if self.finalization.is_some() {
+        if self.finalized {
             return None;
         }
         self.stall_deadline
@@ -648,11 +625,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns the leader's name if equivocation is detected.
     pub fn add_notarization(
         &mut self,
-        notarization: Notarization<S, D>,
+        notarization: &Notarization<S, D>,
     ) -> (bool, Option<S::Name>) {
         // Conflicting notarization certificates cannot exist unless safety already failed.
         // Once we've accepted one we simply ignore subsequent duplicates.
-        if self.notarization.is_some() {
+        if self.notarized {
             return (false, None);
         }
 
@@ -660,20 +637,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         // round must keep timing out if certification fails.
 
         let equivocator = self.add_recovered_proposal(&notarization.proposal);
-        self.notarization = Some(notarization);
+        self.notarized = true;
         (true, equivocator)
-    }
-
-    /// Adds a verified nullification certificate to the round.
-    ///
-    /// Returns `true` if newly added, `false` if already existed.
-    pub fn add_nullification(&mut self, nullification: Nullification<S>) -> bool {
-        // A nullification certificate is unique per view unless safety already failed.
-        if self.nullification.is_some() {
-            return false;
-        }
-        self.nullification = Some(nullification);
-        true
     }
 
     /// Adds a verified finalization certificate to the round.
@@ -682,16 +647,16 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns the leader's name if equivocation is detected.
     pub fn add_finalization(
         &mut self,
-        finalization: Finalization<S, D>,
+        finalization: &Finalization<S, D>,
     ) -> (bool, Option<S::Name>) {
         // Only one finalization certificate can exist unless safety already failed, so we ignore
         // later duplicates.
-        if self.finalization.is_some() {
+        if self.finalized {
             return (false, None);
         }
 
         let equivocator = self.add_recovered_proposal(&finalization.proposal);
-        self.finalization = Some(finalization);
+        self.finalized = true;
         (true, equivocator)
     }
 
@@ -741,7 +706,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
 
         // If there doesn't exist a notarization certificate, return None.
-        self.notarization.as_ref()?;
+        if !self.notarized {
+            return None;
+        }
 
         // If we haven't certified the proposal, return None.
         //
@@ -937,7 +904,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
@@ -994,7 +961,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_finalization(certificate.clone());
+        let (accepted, equivocator) = round.add_finalization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
@@ -1012,7 +979,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert_eq!(equivocator, None); // already detected
         assert_eq!(round.proposal(), Some(&certificate.proposal));
@@ -1068,7 +1035,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_finalization(finalization);
+        let (added, equivocator) = round.add_finalization(&finalization);
         assert!(added);
         assert_eq!(equivocator.unwrap(), participants[0]);
 
@@ -1116,7 +1083,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert_eq!(equivocator.unwrap(), participants[0]);
 
@@ -1161,7 +1128,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate);
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
     }
@@ -1191,7 +1158,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
 
@@ -1202,7 +1169,7 @@ mod tests {
         // A duplicate cannot trigger another broadcast.
         assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.broadcast_notarize);
-        assert!(!round.add_notarization(certificate).0);
+        assert!(!round.add_notarization(&certificate).0);
     }
 
     #[test]
@@ -1230,7 +1197,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_finalization(certificate.clone());
+        let (accepted, equivocator) = round.add_finalization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
 
@@ -1241,7 +1208,7 @@ mod tests {
         // A duplicate cannot trigger another broadcast.
         assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.decision.is_finalize());
-        assert!(!round.add_finalization(certificate).0);
+        assert!(!round.add_finalization(&certificate).0);
     }
 
     #[test]
@@ -1288,10 +1255,10 @@ mod tests {
         round.set_leader(Participant::new(0));
         round.replay(&Vote::Notarize(notarize_local));
         assert!(round.broadcast_notarize);
-        assert!(round.add_notarization(notarization.clone()).0);
-        assert!(round.add_finalization(finalization.clone()).0);
-        assert!(!round.add_notarization(notarization).0);
-        assert!(!round.add_finalization(finalization).0);
+        assert!(round.add_notarization(&notarization).0);
+        assert!(round.add_finalization(&finalization).0);
+        assert!(!round.add_notarization(&notarization).0);
+        assert!(!round.add_finalization(&finalization).0);
     }
 
     /// A journal holding our finalize after our nullify for one view is
@@ -1372,7 +1339,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
 
@@ -1435,7 +1402,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
         round.certified(true);
@@ -1565,7 +1532,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The notarized proposal awaits certification.
@@ -1610,7 +1577,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
 
@@ -1648,7 +1615,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The notarized proposal awaits certification.
@@ -1694,7 +1661,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Set a certify handle
@@ -1739,7 +1706,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The pending certification carries the certificate's proposal.
@@ -1776,7 +1743,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Set a certify handle (simulating in-flight certification)
@@ -1830,7 +1797,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Now construct finalize succeeds
@@ -1916,7 +1883,7 @@ mod tests {
         let notarization =
             Notarization::from_notarizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
                 .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
         round
