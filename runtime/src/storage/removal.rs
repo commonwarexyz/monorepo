@@ -58,10 +58,9 @@ impl Future for Removal {
     type Output = Result<(), Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match &mut self.0 {
-            Some(completion) => completion.poll_unpin(cx),
-            None => Poll::Ready(Ok(())),
-        }
+        self.0
+            .as_mut()
+            .map_or(Poll::Ready(Ok(())), |completion| completion.poll_unpin(cx))
     }
 }
 
