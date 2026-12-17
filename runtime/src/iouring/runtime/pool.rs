@@ -18,7 +18,7 @@ use super::{BATCH_SIZE, Resident, Shared, Worker};
 use crate::{
     iouring::{
         engine::park::Parker,
-        panics::{Panic, Panics},
+        panics::Panics,
         sched::{
             idle::Searcher,
             local::Local,
@@ -30,9 +30,7 @@ use crate::{
 };
 use std::{
     cell::RefCell,
-    mem,
     num::NonZeroU64,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     sync::Arc,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -106,22 +104,14 @@ impl Threads {
         self.handles.push(handle);
     }
 
-    /// Join every worker, resuming the first panic returned by a join. A later
-    /// payload is leaked rather than dropped, since its destructor may panic.
+    /// Join every worker thread. Each resident worker catches all failures
+    /// inside [`Resident::run`] and publishes them through the runner's
+    /// worker-failure channel.
     pub(super) fn join(&mut self) {
-        let mut first: Option<Panic> = None;
         for thread in self.handles.drain(..) {
-            if let Err(panic) = thread.join() {
-                if first.is_none() {
-                    first = Some(panic);
-                } else {
-                    mem::forget(panic);
-                }
-            }
-        }
-
-        if let Some(panic) = first {
-            resume_unwind(panic);
+            thread
+                .join()
+                .expect("resident pool worker catches all failures");
         }
     }
 }
@@ -130,9 +120,7 @@ impl Drop for Threads {
     fn drop(&mut self) {
         // Joins the workers when an unwind skips the runner's own join. Worker
         // zero's cleanup, which runs first, has stopped them.
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(|| self.join())) {
-            mem::forget(panic);
-        }
+        self.join();
     }
 }
 

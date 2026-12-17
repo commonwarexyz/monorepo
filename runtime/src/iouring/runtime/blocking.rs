@@ -40,7 +40,7 @@ use crate::{
             park::{Parker, Unparker},
             proxy::Scope,
         },
-        panics::{Panic, Panics},
+        panics::Panics,
         sched::local::Local,
     },
     utils::Panicker,
@@ -54,7 +54,6 @@ use std::{
     collections::VecDeque,
     future::Future,
     mem,
-    panic::resume_unwind,
     pin::Pin,
     rc::Rc,
     sync::{
@@ -528,29 +527,31 @@ impl IoWorker {
     }
 
     /// Stop the worker, which finishes the requests it holds, and join its
-    /// thread, resuming a panic that the join returns. Call once no blocking
-    /// thread remains to hand it another request.
+    /// thread. Call once no blocking thread remains to hand it another request.
     pub(super) fn stop(mut self) {
-        if let Some(panic) = self.halt() {
-            resume_unwind(panic);
-        }
+        self.halt();
     }
 
     /// Signal the worker and join it once. The signal runs no user code, so no
-    /// unwind can detach the thread between its take and its join.
-    fn halt(&mut self) -> Option<Panic> {
-        let thread = self.thread.take()?;
+    /// unwind can detach the thread between its take and its join. The worker
+    /// catches its failures inside [`Resident::run`] and publishes them through
+    /// the runner's worker-failure channel, so the join succeeds.
+    fn halt(&mut self) {
+        let Some(thread) = self.thread.take() else {
+            return;
+        };
         self.stop.store(true, Ordering::Release);
         let _ = self.mailbox.send(Message::WakeRoot);
-        thread.join().err()
+        thread
+            .join()
+            .expect("blocking I/O worker catches all failures");
     }
 }
 
 impl Drop for IoWorker {
     fn drop(&mut self) {
-        // An unwind can bypass explicit shutdown. The join's panic must
-        // neither replace that unwind nor run its payload destructor.
-        mem::forget(self.halt());
+        // Stop the worker when an unwind bypasses explicit shutdown.
+        self.halt();
     }
 }
 

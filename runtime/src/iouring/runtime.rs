@@ -2060,9 +2060,9 @@ impl Resident {
         match started.recv() {
             Ok(Ok(())) => handle,
             result => {
-                if let Err(later) = handle.join() {
-                    mem::forget(later);
-                }
+                handle
+                    .join()
+                    .expect("resident worker catches startup failures");
 
                 let panic = result
                     .expect("resident worker must report its startup before exiting")
@@ -2361,12 +2361,6 @@ impl crate::Runner for Runner {
             worker.panics.run(|| tree.abort());
             worker.cleanup();
             worker.panics.run(|| threads.join());
-
-            // Preserve an already published worker failure if stopping the
-            // blocking I/O worker raises another.
-            if let Some(panic) = worker_failures.try_take() {
-                worker.panics.retain(panic);
-            }
 
             // Dedicated and blocking task cleanup may depend on resources
             // released by pool task disposal or I/O retirement, so drain the
