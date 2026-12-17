@@ -52,6 +52,7 @@ commonware_macros::stability_scope!(ALPHA {
         ChunkState, MAX_STACK_DEPTH, Output, compress_subtree_non_root, derive_context_key,
         hash_one_shot, hash_parts_short, parent_cv, parent_output,
     };
+    use subtle::ConstantTimeEq;
     use zeroize::Zeroize;
 
     /// The default BLAKE3 digest length in bytes (32).
@@ -68,8 +69,8 @@ commonware_macros::stability_scope!(ALPHA {
 
     /// A 32-byte BLAKE3 digest.
     ///
-    /// To compare [keyed_hash] tags without stopping at the first mismatch, `==` accumulates
-    /// differences across all 32 bytes.
+    /// `PartialEq` compares all 32 bytes in constant time so [keyed_hash] tags can be checked with
+    /// `==`.
     #[derive(Clone, Copy, Eq, Hash, Zeroize)]
     #[allow(clippy::derived_hash_with_manual_eq)]
     #[repr(transparent)]
@@ -78,11 +79,17 @@ commonware_macros::stability_scope!(ALPHA {
     impl PartialEq for Hash {
         #[inline]
         fn eq(&self, other: &Self) -> bool {
-            let mut diff = 0u8;
-            for i in 0..OUT_LEN {
-                diff |= self.0[i] ^ other.0[i];
+            let mut diff = 0u64;
+            for (a, b) in self
+                .0
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(other.0.as_chunks::<8>().0)
+            {
+                diff |= u64::from_ne_bytes(*a) ^ u64::from_ne_bytes(*b);
             }
-            core::hint::black_box(diff) == 0
+            diff.ct_eq(&0).into()
         }
     }
 
@@ -1446,6 +1453,23 @@ commonware_macros::stability_scope!(ALPHA {
             let error = reader.seek(SeekFrom::Current(1)).unwrap_err();
             assert_eq!(error.kind(), ErrorKind::InvalidInput);
             assert_eq!(reader.stream_position().unwrap(), u64::MAX);
+        }
+
+        #[test]
+        fn hash_eq_detects_single_bit_difference() {
+            let digest = hash(b"hash equality");
+            assert_eq!(digest, Hash::from_bytes(*digest.as_bytes()));
+
+            // Flip every bit in each byte separately and compare Hash values directly.
+            for byte in 0..OUT_LEN {
+                for bit in 0..8u8 {
+                    let mut bytes = *digest.as_bytes();
+                    bytes[byte] ^= 1 << bit;
+                    let flipped = Hash::from_bytes(bytes);
+                    assert_ne!(digest, flipped, "mismatch undetected at byte {byte}, bit {bit}");
+                    assert_ne!(flipped, digest, "mismatch undetected at byte {byte}, bit {bit}");
+                }
+            }
         }
     }
 });
