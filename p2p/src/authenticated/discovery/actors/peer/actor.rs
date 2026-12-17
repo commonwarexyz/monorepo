@@ -152,17 +152,14 @@ where
             self.send_batch_size,
         );
 
-        // A burst of two admits two messages that a delay brings together. Refill one cell per
-        // half of the gossip interval: with the full interval, the quota would refill only as
-        // fast as an honest peer sends, and the second cell would not come back while the peer
-        // sends once per interval.
+        // A burst of two admits two messages that a delay brings together. The quota refills at
+        // half the gossip interval, so the second cell comes back while the peer sends once per
+        // interval.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
         let label = metrics::Message::new_bit_vec(&peer);
         let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
-
-        // Peers and NamedPeers share one quota
         let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
         let label = metrics::Message::new_peers(&peer);
         let mut peers_throttle = Throttle::new(limiter, received, rate_limited, &label);

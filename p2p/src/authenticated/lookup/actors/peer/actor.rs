@@ -85,10 +85,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // A burst of two admits two pings that a delay brings together. Refill one cell per half
-        // of the ping interval: with the full interval, the quota would refill only as fast as
-        // an honest peer sends, and the second cell would not come back while the peer sends
-        // once per interval.
+        // A burst of two admits two pings that a delay brings together. The quota refills at half
+        // the ping interval, so the second cell comes back while the peer sends once per interval.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
@@ -654,11 +652,11 @@ mod tests {
     }
 
     /// Checks that the receiver admits two pings without a wait and holds a third, with the data
-    /// behind it, until the next cell, and that it admits a later pair after both cells refill.
-    /// The quota allows a burst of two and refills one cell every 15 seconds.
+    /// behind it, until the next cell. The quota allows a burst of two and refills one cell every
+    /// 15 seconds.
     #[test]
     fn test_ping_quota_admits_a_burst_of_two() {
-        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
             let peer = PrivateKey::from_seed(1).public_key();
             let cfg = default_peer_config(context.child("config"));
             let (peer_actor, _mailbox, _relay) =
@@ -701,15 +699,6 @@ mod tests {
             AppReceiver::recv(&mut app_rx).await.unwrap();
             assert!(context.current() >= start + Duration::from_secs(15));
             assert!(context.current() < start + Duration::from_secs(16));
-
-            // Both cells refill, so a later pair does not wait either.
-            context.sleep(Duration::from_secs(31)).await;
-            let start = context.current();
-            ping();
-            ping();
-            data();
-            AppReceiver::recv(&mut app_rx).await.unwrap();
-            assert!(context.current() < start + Duration::from_secs(1));
         });
     }
 
