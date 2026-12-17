@@ -635,6 +635,35 @@ pub struct Executor {
 }
 
 impl Executor {
+    /// Revoke live hosts and wake shutdown and socket waiters before cancellation.
+    fn revoke_hosts(&self) -> (Vec<Arc<HostState>>, NetworkCheckpoint) {
+        // Retirement prevents new activations. A worker may still finish
+        // a crash and publish its image while the other hosts freeze.
+        let mut running: Vec<_> = self
+            .hosts
+            .lock()
+            .values()
+            .filter_map(|slot| match slot {
+                HostSlot::Running(state) => Some(state.clone()),
+                _ => None,
+            })
+            .collect();
+
+        // Revoke every live host before settling any of them. A worker that
+        // already claimed an incarnation owns its tasks and its image.
+        running.retain(|state| state.revoked.claim());
+
+        // Freeze topology before callbacks can issue more oracle commands.
+        // A destructor may join a worker parked on shutdown or a socket.
+        let (network, notifications) = self.fabric.retire();
+        if !self.single {
+            wake_all(running.iter().flat_map(|state| state.shutdown.close()));
+        }
+        wake_all(notifications);
+
+        (running, network)
+    }
+
     /// Teardown closes admission before collecting the live hosts to freeze.
     fn hosts_for_admission(&self) -> MutexGuard<'_, BTreeMap<IpAddr, HostSlot>> {
         let hosts = self.hosts.lock();
@@ -1123,50 +1152,26 @@ impl Runner {
         host: Option<Arc<HostState>>,
         create: impl FnOnce() -> Fut,
     ) -> (Fut::Output, Checkpoint) {
+        // On failure, release shutdown waiters before destroying a pending root.
+        let mut root: LocalBoxFuture<'_, _>;
         let scope = TaskScope(&executor);
-        // Erase the root type so all roots with the same output share the polling loop.
-        let mut root: LocalBoxFuture<'_, _> = Box::pin(create());
+        root = Box::pin(create());
         executor.register_task(Label::root(), host, Mode::Root);
         let output =
             Self::drive(&executor, root.as_mut()).unwrap_or_else(|reason| panic!("{reason}"));
-        let network = Self::finish(scope, root);
+        // A completed root can release resources required by child destructors.
+        // Drop it while it can still use the runtime, as on the native runners.
+        drop(root);
+        let network = Self::finish(scope);
         (output, Self::checkpoint(executor, network))
     }
 
-    fn finish<T>(scope: TaskScope<'_>, root: LocalBoxFuture<'_, T>) -> NetworkCheckpoint {
+    fn finish(scope: TaskScope<'_>) -> NetworkCheckpoint {
         // Single-host runs cancel tasks before freezing. Multi-host runs freeze
         // first so destructors see revoked hosts and a stable topology.
         let executor = scope.0;
-        let cancel = || {
-            drop(scope);
-            drop(root);
-        };
-
         let freeze = || {
-            // Retirement prevents new activations. A worker may still finish
-            // a crash and publish its image while the other hosts freeze.
-            let mut running: Vec<_> = executor
-                .hosts
-                .lock()
-                .values()
-                .filter_map(|slot| match slot {
-                    HostSlot::Running(state) => Some(state.clone()),
-                    _ => None,
-                })
-                .collect();
-
-            // Revoke every live host before settling any of them. A worker that
-            // already claimed an incarnation owns its tasks and its image.
-            running.retain(|state| state.revoked.claim());
-
-            // Freeze topology before callbacks can issue more oracle commands.
-            // A destructor may join a worker parked on shutdown or a socket.
-            let (network, notifications) = executor.fabric.retire();
-            if !executor.single {
-                wake_all(running.iter().flat_map(|state| state.shutdown.close()));
-            }
-            wake_all(notifications);
-
+            let (running, network) = executor.revoke_hosts();
             let frozen: Vec<_> = running
                 .into_iter()
                 .map(|state| {
@@ -1177,12 +1182,12 @@ impl Runner {
             (frozen, network)
         };
         let (frozen, network_checkpoint) = if executor.single {
-            cancel();
+            drop(scope);
             freeze()
         } else {
             executor.retiring.store(true, Ordering::Release);
             let snapshot = freeze();
-            cancel();
+            drop(scope);
             snapshot
         };
 
@@ -1244,7 +1249,12 @@ struct TaskScope<'a>(&'a Executor);
 
 impl Drop for TaskScope<'_> {
     fn drop(&mut self) {
-        self.0.retiring.store(true, Ordering::Release);
+        // Normal multi-host teardown revoked the hosts before settling their
+        // storage. A failed drive must still release waiters a task may join,
+        // but has no storage to checkpoint.
+        if !self.0.retiring.swap(true, Ordering::AcqRel) && !self.0.single {
+            self.0.revoke_hosts();
+        }
         let alarms = take(&mut *self.0.sleeping.lock());
         drop(alarms);
         self.0.tasks.clear();
@@ -5680,10 +5690,38 @@ mod tests {
         });
     }
 
+    #[test]
+    fn completed_root_drops_before_child_cancellation() {
+        struct OnCancel(std::sync::mpsc::Receiver<()>);
+        impl Drop for OnCancel {
+            fn drop(&mut self) {
+                // A child waiting for the root's last sender would otherwise deadlock.
+                assert_eq!(
+                    self.0.try_recv(),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected)
+                );
+            }
+        }
+
+        Runner::default().start(|context| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let child = OnCancel(receiver);
+            drop(context.spawn(move |_| async move {
+                let _child = child;
+                pending::<()>().await;
+            }));
+            std::future::poll_fn(move |_| {
+                let _keep_alive = &sender;
+                Poll::Ready(())
+            })
+        });
+    }
+
     #[rstest::rstest]
-    #[case::crash(true)]
-    #[case::teardown(false)]
-    fn test_shutdown_notifies_before_task_cleanup(#[case] crash: bool) {
+    #[case::crash(true, false)]
+    #[case::teardown(false, false)]
+    #[case::failed_run(false, true)]
+    fn test_shutdown_notifies_before_task_cleanup(#[case] crash: bool, #[case] fail: bool) {
         struct Cleanup {
             signal: Signal,
             wakes: Arc<WakeCount>,
@@ -5699,32 +5737,36 @@ mod tests {
         }
 
         let (send, receive) = std::sync::mpsc::channel();
-        Runner::default().orchestrate(|world| async move {
-            // A destructor can join a worker parked on this subscription.
-            let host = world.host(Ipv4Addr::LOCALHOST.into());
-            let mut signal = host.context().stopped();
-            let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
-            let wake = waker(wakes.clone());
-            assert!(
-                signal
-                    .poll_unpin(&mut task::Context::from_waker(&wake))
-                    .is_pending()
-            );
+        let result = catch_unwind(|| {
+            Runner::default().orchestrate(|world| async move {
+                // A destructor can join a worker parked on this subscription.
+                let host = world.host(Ipv4Addr::LOCALHOST.into());
+                let mut signal = host.context().stopped();
+                let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+                let wake = waker(wakes.clone());
+                assert!(
+                    signal
+                        .poll_unpin(&mut task::Context::from_waker(&wake))
+                        .is_pending()
+                );
 
-            // Observe the join point without blocking if the notification is missing.
-            let cleanup = Cleanup {
-                signal,
-                wakes,
-                result: send,
-            };
-            let _task = host.context().spawn(move |_| async move {
-                let _cleanup = cleanup;
-                pending::<()>().await;
-            });
-            if crash {
-                host.crash();
-            }
+                // Observe the join point without blocking if the notification is missing.
+                let cleanup = Cleanup {
+                    signal,
+                    wakes,
+                    result: send,
+                };
+                let _task = host.context().spawn(move |_| async move {
+                    let _cleanup = cleanup;
+                    pending::<()>().await;
+                });
+                if crash {
+                    host.crash();
+                }
+                assert!(!fail, "failed controller");
+            })
         });
+        assert_eq!(result.is_err(), fail);
         assert_eq!(receive.try_recv(), Ok((1, true)));
     }
 
