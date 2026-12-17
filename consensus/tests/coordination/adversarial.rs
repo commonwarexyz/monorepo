@@ -176,42 +176,45 @@ fn verifier_blocks_a_forged_proof_then_repairs_over_a_long_round_trip() {
 }
 
 #[test]
-fn an_explicit_request_takes_priority_over_a_stale_vote() {
-    runner().start(|mut context| async move {
-        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
-        let peers = &committee.participants[..2];
-        let oracle = network(&context, peers).await;
-        connect(&oracle, peers, peers).await;
-        let mut server = Driver::open(&context, &oracle, peers, 0).await;
-        let mut client = Driver::open(&context, &oracle, peers, 1).await;
-        let first = super::proof(&committee, 1);
-        let vote = Vote::sign(&committee.schemes[1], first.item.clone()).unwrap();
-        server.archive = server
-            .archive
-            .commit(vec![first, super::proof(&committee, 2)])
-            .await;
-        let to = Recipients::One(peers[0].clone());
-        client.driver.votes.0.send(to.clone(), vote.encode(), false);
-        client
-            .driver
-            .requests
-            .0
-            .send(to, (EPOCH, Height::new(2)).encode(), false);
-        let mut history = History::new(
-            EPOCH,
-            Height::new(1)..=Height::new(2),
-            NZUsize!(2),
-            &committee.verifier,
-        );
-        select! {
-            _ = server.drive(&mut history, |_| None, |_| false) => panic!("server stopped"),
-            reply = client.driver.proofs.1.recv() => {
-                let (peer, bytes) = reply.unwrap();
-                assert_eq!(peer, peers[0]);
-                assert_eq!(Proof::decode(bytes).unwrap().item.height, Height::new(2));
-            },
-        }
-    });
+fn a_server_prioritizes_only_requests_it_can_answer() {
+    // A request for the gap at 1 leaves the vote for 2 eligible. A request for 3 wins.
+    for (requested, expected) in [(1, 2), (3, 3)] {
+        runner().start(|mut context| async move {
+            let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+            let peers = &committee.participants[..2];
+            let oracle = network(&context, peers).await;
+            connect(&oracle, peers, peers).await;
+            let mut server = Driver::open(&context, &oracle, peers, 0).await;
+            let mut client = Driver::open(&context, &oracle, peers, 1).await;
+            let second = super::proof(&committee, 2);
+            let vote = Vote::sign(&committee.schemes[1], second.item.clone()).unwrap();
+            server.archive = server
+                .archive
+                .commit(vec![second, super::proof(&committee, 3)])
+                .await;
+            let to = Recipients::One(peers[0].clone());
+            client.driver.votes.0.send(to.clone(), vote.encode(), false);
+            client
+                .driver
+                .requests
+                .0
+                .send(to, (EPOCH, Height::new(requested)).encode(), false);
+            let mut history = History::new(
+                EPOCH,
+                Height::new(1)..=Height::new(3),
+                NZUsize!(3),
+                &committee.verifier,
+            );
+            select! {
+                _ = server.drive(&mut history, |_| None, |_| false) => panic!("server stopped"),
+                reply = client.driver.proofs.1.recv() => {
+                    let (peer, bytes) = reply.unwrap();
+                    assert_eq!(peer, peers[0]);
+                    assert_eq!(Proof::decode(bytes).unwrap().item.height, Height::new(expected));
+                },
+            }
+        });
+    }
 }
 
 #[test]

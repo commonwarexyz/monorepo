@@ -11,8 +11,8 @@
 //! the largest encoded vote and certificate of the committee.
 //!
 //! Each round requests up to one missing proof per authority. Each authority
-//! answers at most once per peer per round. The oldest explicit request takes
-//! precedence over a vote so that different peers can repair different gaps.
+//! answers at most once per peer per round. Only queue replies for proofs that are
+//! already durable. The oldest such request takes precedence over a vote.
 //! Budget for round trips, signature checks and storage when sizing the window.
 //! Startup verifies the archive from the beginning of the supplied range.
 //! The driver checks at most one window between event polls. It checks a
@@ -108,6 +108,14 @@ pub struct Driver<E, T, R, B, P> {
 enum Demand {
     Request(Height),
     Vote(Height),
+}
+
+impl Demand {
+    const fn height(self) -> Height {
+        match self {
+            Self::Request(height) | Self::Vote(height) => height,
+        }
+    }
 }
 
 /// Authenticated input or a timer tick for one epoch.
@@ -315,7 +323,8 @@ where
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != me)
-            .map(|(index, name)| (name.clone(), index))
+            .map(|(_, name)| name.clone())
+            .zip(0usize..)
             .collect();
         let mut replies = BTreeMap::<O::Name, Demand>::new();
         let mut serve = false;
@@ -329,10 +338,7 @@ where
             if let Some(archive) = store.as_ref() {
                 if serve {
                     for (peer, demand) in std::mem::take(&mut replies) {
-                        let (Demand::Request(height) | Demand::Vote(height)) = demand;
-                        if !window.archived(height) {
-                            continue;
-                        }
+                        let height = demand.height();
                         let proof = archive
                             .get(height)
                             .await
@@ -524,6 +530,10 @@ where
                     continue;
                 }
             };
+            // A gap must not displace a reply we can serve.
+            if !window.archived(demand.height()) {
+                continue;
+            }
             replies
                 .entry(peer)
                 .and_modify(|earliest| *earliest = (*earliest).min(demand))

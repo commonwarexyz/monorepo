@@ -193,3 +193,35 @@ fn signer_requests_its_only_gap_from_a_peer_on_the_first_retry() {
         }
     });
 }
+
+#[test]
+fn the_first_retry_assigns_distinct_gaps_to_remote_signers() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants[..];
+        let oracle = network(&context, peers).await;
+        connect(&oracle, &peers[2..3], peers).await;
+        let signer = super::Driver::open(&context, &oracle, peers, 2).await;
+        let mut requests = Vec::new();
+        for index in [0, 1, 3] {
+            let mut peer = super::Driver::open(&context, &oracle, peers, index).await;
+            requests.push(async move {
+                let (_, bytes) = peer.driver.requests.1.recv().await.unwrap();
+                <(Epoch, Height)>::decode(bytes).unwrap()
+            });
+        }
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(3),
+            NZUsize!(3),
+            &committee.schemes[2],
+        );
+        select! {
+            _ = signer.drive(&mut history, |_| None, |_| false) => panic!("signer stopped"),
+            received = join_all(requests) => {
+                // Using roster indices assigns both peers 0 and 3 the first gap.
+                assert_eq!(received, [1, 2, 3].map(|h| (EPOCH, Height::new(h))));
+            },
+        }
+    });
+}
