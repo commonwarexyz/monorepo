@@ -111,7 +111,7 @@ The DSL is a plain text file where each non-empty line represents a command or c
 ### General Rules
 
 - Commands are case-sensitive.
-- Parameters are specified as `key=value` pairs, separated by commas.
+- Parameters are specified as `key=value` pairs, separated by commas. A key may appear at most once in a command.
 - Lines must not end with semicolons or other terminators.
 - Thresholds can be absolute counts (e.g., `5`), percentages (e.g., `80%`), or fault bounds (e.g., `n-f`). See `collect` for the accepted forms.
 - Each message has a 32-bit `id`. A threshold counts each sender once per ID.

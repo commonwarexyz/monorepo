@@ -125,6 +125,8 @@ pub fn inert_channel<N: Array>(peers: impl AsRef<[N]>) -> (InertSender<N>, Inert
 }
 
 /// Blocker that accepts every request without blocking anyone.
+///
+/// Its blocked-set subscription is closed from the start and never yields a set.
 #[derive(Clone, Debug)]
 pub struct NoopBlocker<N> {
     _phantom: PhantomData<N>,

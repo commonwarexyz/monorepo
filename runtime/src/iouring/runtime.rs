@@ -308,7 +308,9 @@ const BATCH_SIZE: usize = 64;
 /// (see [`super::sched::timers`]). When the expiry sample reaches their
 /// deadlines, a task multiplexing sleeps can complete them on repoll before
 /// their registrations fire. Request deadlines and rescue of a peer's sleeps
-/// use their full expiry budgets without a separate fire cap.
+/// use their full expiry budgets without a separate fire cap. A request that
+/// the driver finds due at admission, registration or staging times out there,
+/// outside these budgets.
 ///
 /// Between two passes the worker polls a batch of up to [`BATCH_SIZE`] tasks,
 /// so with long polls a full batch would hold each further budget back by that
@@ -1129,10 +1131,6 @@ pub struct Worker {
     inbox: Vec<Message>,
     /// The parker of this worker's word, the only handle that can wait on it.
     parker: Parker,
-    /// Sequence of the word last observed, loaded each turn before the worker
-    /// checks its sources of work, and on each pass of the cleanup loop. A wait
-    /// blocks only while the word still carries it.
-    seen_seq: u32,
     /// Whether the latest service pass left due sleeps or request deadlines
     /// behind because its expiry ran out of budget or of fires, left
     /// cancellations queued because its flushes ran out, or stopped draining
@@ -1176,7 +1174,6 @@ impl Worker {
             panics: Panics::default(),
             inbox: Vec::new(),
             parker,
-            seen_seq: 0,
             backlog: false,
             reported_pending: 0,
             finished: false,
@@ -1478,7 +1475,7 @@ impl Worker {
         loop {
             // Observe before service checks permits and completions, so a wait
             // blocks only while nothing notified since.
-            self.seen_seq = self.parker.observe();
+            let seen = self.parker.observe();
 
             // A retained write may still be queued without an SQE in flight.
             // Service must stage that work before we consider waiting for a CQE.
@@ -1501,7 +1498,7 @@ impl Worker {
 
             // Parking only enters the kernel and invokes no user callbacks.
             // Keeping the driver in Local preserves the cleanup owner on unwind.
-            let parked = local.park(&self.parker, self.seen_seq, deadline);
+            let parked = local.park(&self.parker, seen, deadline);
             drop(local);
             parked.expect("io_uring shutdown wait failed");
         }
@@ -1764,7 +1761,7 @@ impl Worker {
             // completions, permits, messages, and the pool. A notification
             // after this load moves the word, so a wait against it refuses to
             // block.
-            self.seen_seq = self.parker.observe();
+            let seen = self.parker.observe();
 
             // Polls can leave cancelled observers behind. Run one batch before
             // deciding whether kernel service can wait until parking. Reentrant
@@ -1828,7 +1825,7 @@ impl Worker {
                 || pending_submissions
                 || !self.inbox.is_empty()
                 || mailbox.has_mail()
-                || self.parker.moved(self.seen_seq)
+                || self.parker.moved(seen)
             {
                 if let Some(searcher) = &mut searcher {
                     searcher.leave_search();
@@ -1882,10 +1879,7 @@ impl Worker {
             // Unfinished requests need the io_uring wait to run deferred kernel
             // work. A futex wake alone cannot advance their I/O.
             if needs_kernel {
-                let result = self
-                    .local
-                    .borrow_mut()
-                    .park(&self.parker, self.seen_seq, deadline);
+                let result = self.local.borrow_mut().park(&self.parker, seen, deadline);
 
                 // Withdraw before callbacks so their kicks cannot spend a wake
                 // on this already running worker. A claim's count stays held
@@ -1909,7 +1903,6 @@ impl Worker {
                 // Spin unless it could outlast the deadline, then park against
                 // the same observation. A spin that saw the word move skips the
                 // park, which would refuse to block anyway.
-                let seen = self.seen_seq;
                 if (near_deadline || !spinner.spin(|| self.parker.moved(seen)))
                     && let Some(duration) = self.parker.park(seen, deadline)
                 {
