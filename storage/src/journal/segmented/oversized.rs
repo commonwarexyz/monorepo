@@ -57,7 +57,7 @@ use super::{
     glob::{Config as GlobConfig, Glob, Reader, Recovery as GlobRecovery},
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error,
         durability::{Barrier, join_syncs},
@@ -65,9 +65,9 @@ use crate::{
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, poll_once};
+use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, SyncCompletion};
 use commonware_utils::sequence::U64 as SectionKey;
-use futures::{FutureExt as _, future::try_join};
+use futures::future::try_join;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
@@ -197,11 +197,10 @@ impl<E: Context> Tracking<E> {
     ///
     /// Returns whether a marker generation is still in flight.
     fn observe_marker_sync(&mut self) -> Result<bool, Error> {
-        // Poll a clone, so a marker that failed stays observable.
-        let Some(completion) = self.marker_sync_pending.clone() else {
+        let Some(completion) = &self.marker_sync_pending else {
             return Ok(false);
         };
-        let Some(result) = poll_once(completion) else {
+        let Some(result) = completion.peek() else {
             return Ok(true);
         };
         result.map_err(|err| Error::Metadata(MetadataError::Runtime(err)))?;
@@ -545,7 +544,7 @@ impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
         if tracking.stage_markers(section_lengths(&self.index)?) {
             let marker;
             (tracking.metadata, marker) = tracking.metadata.start_sync().await?;
-            tracking.marker_sync_pending = Some(marker.boxed().shared());
+            tracking.marker_sync_pending = Some(marker.share_sync());
         }
         Ok(Oversized {
             index: self.index,
@@ -831,7 +830,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         let marker_pending = match tracking.observe_marker_sync() {
             Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
                 for write in tracking.writes(sections) {
-                    if let Some(Err(err)) = poll_once(write)
+                    if let Some(Err(err)) = write.peek()
                         && !matches!(err, RError::Closed | RError::Aborted)
                     {
                         return Err(Error::Runtime(err));
@@ -897,7 +896,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
                 let writes = [&mut index, &mut values].map(|receipts| {
                     receipts
                         .next_if(|(id, _)| *id == section)
-                        .map(|(_, handle)| handle.boxed().shared())
+                        .map(|(_, handle)| handle.share_sync())
                 });
                 data.writes.extend(writes.iter().flatten().cloned());
                 tracking.barrier(section).record_writes(length, writes);
@@ -920,7 +919,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             if tracking.stage_markers(publish) {
                 let handle;
                 (tracking.metadata, handle) = tracking.metadata.start_sync().await?;
-                tracking.marker_sync_pending = Some(handle.boxed().shared());
+                tracking.marker_sync_pending = Some(handle.share_sync());
             }
         }
 
@@ -943,7 +942,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Handle::from_future(async move {
             let result = data.await;
             if check_marker_after(&result)
-                && let Some(status) = marker.and_then(poll_once)
+                && let Some(status) = marker.as_ref().and_then(SyncCompletion::peek)
             {
                 status?;
             }
@@ -1009,7 +1008,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         self.values = values;
         Ok((
             self,
-            Handle::from_future(join_syncs([index_handle.fuse(), values_handle.fuse()])),
+            Handle::from_future(join_syncs([index_handle, values_handle])),
         ))
     }
 

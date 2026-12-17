@@ -5,9 +5,9 @@ use futures::{FutureExt as _, task::ArcWake};
 use std::{
     any::Any,
     future::Future,
-    pin::{Pin, pin},
+    pin::Pin,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::{Context, Poll},
 };
 
 commonware_macros::stability_mod!(BETA, pub mod buffer);
@@ -21,7 +21,7 @@ pub(crate) mod thread;
 mod handle;
 #[commonware_macros::stability(ALPHA)]
 pub(crate) use handle::Panicked;
-pub use handle::{AbortOnDrop, Handle};
+pub use handle::{AbortOnDrop, Handle, SyncCompletion};
 pub(crate) use handle::{Aborter, FactoryGuard, MetricHandle, Panicker};
 
 mod cell;
@@ -45,29 +45,13 @@ impl Default for Execution {
     }
 }
 
-/// Check for a result once without waiting. See [`poll_once_with`] for scheduling details.
+/// Check a bounded completion once, even if the task has spent its scheduling budget.
 ///
-/// This consumes the future and uses a no-op waker. If you pass a mutable
-/// reference, poll again with the task's waker before relying on a wakeup.
+/// This uses a no-op waker. If you pass a mutable reference, poll again with
+/// the task's waker before relying on a wakeup. A composite future can still
+/// return [`Poll::Pending`] without checking every child.
 pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
-    match poll_once_with(pin!(future), &mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(output) => Some(output),
-        Poll::Pending => None,
-    }
-}
-
-/// Poll once with the caller's waker, ignoring Tokio's cooperative task budget.
-///
-/// A channel-backed [`Handle`] can yield with a result waiting if the task has
-/// spent its budget. Outside Tokio this is an ordinary poll.
-///
-/// Use only for bounded completion checks. A composite future can still return
-/// [`Poll::Pending`] without polling every child, even if one has failed.
-pub fn poll_once_with<F: Future + ?Sized>(
-    future: Pin<&mut F>,
-    cx: &mut Context<'_>,
-) -> Poll<F::Output> {
-    tokio::task::unconstrained(future).poll_unpin(cx)
+    tokio::task::unconstrained(future).now_or_never()
 }
 
 /// Yield control back to the runtime.

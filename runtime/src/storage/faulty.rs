@@ -2,7 +2,7 @@
 
 use super::memory;
 use crate::{
-    BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
+    BlobVersion, Error, Handle, IoBufs, IoBufsMut, ReadOptions, SyncCompletion, WriteOptions,
     deterministic::{BoxDynRng, Revocation},
     utils::panics::Panics,
 };
@@ -11,10 +11,7 @@ use commonware_utils::{
     Probability, probability,
     sync::{AsyncMutex, AsyncMutexGuard, Mutex, RwLock},
 };
-use futures::{
-    FutureExt as _,
-    future::{BoxFuture, Shared},
-};
+use futures::{FutureExt as _, future::BoxFuture};
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -352,7 +349,7 @@ enum PendingMutation<B> {
 /// replay bookkeeping.
 struct PendingSync {
     generation: Arc<FileGeneration>,
-    completion: Shared<Handle<()>>,
+    completion: SyncCompletion,
 }
 
 /// Retention choices belong to the issued write and are shared by fragments created by later
@@ -1522,7 +1519,7 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
                 let _mutation = self.lock_mutation().await;
                 let sync = Arc::new(PendingSync {
                     generation: self.generation.clone(),
-                    completion: self.inner.start_sync().await.shared(),
+                    completion: self.inner.start_sync().await.share_sync(),
                 });
                 self.pending
                     .lock()
@@ -2396,15 +2393,12 @@ mod tests {
                 };
                 sync.clone()
             };
-            assert!(cut.completion.clone().now_or_never().is_none());
+            assert!(cut.completion.peek().is_none());
 
             // Once the backing sync completes, the retained cut covers the write.
             release.notify_one();
             completed.notified().await;
-            assert!(matches!(
-                cut.completion.clone().now_or_never(),
-                Some(Ok(()))
-            ));
+            assert!(matches!(cut.completion.peek(), Some(Ok(()))));
             assert_eq!(pending.lock().len(), 2);
         });
     }

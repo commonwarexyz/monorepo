@@ -1,7 +1,6 @@
 //! Buffers for reading and writing to [crate::Blob]s.
 
-use crate::WriteOptions;
-use futures::future::{BoxFuture, FutureExt as _, Shared};
+use crate::{SyncCompletion, WriteOptions};
 
 pub mod paged;
 mod read;
@@ -10,32 +9,6 @@ mod write;
 
 pub use read::Read;
 pub use write::{Snapshot, Write};
-
-/// A shared sync result.
-///
-/// Handles returned by [Completion::handle] are detached observers of the same shared result:
-/// dropping one neither cancels the underlying sync nor consumes its result, and every
-/// observer sees the same outcome.
-#[derive(Clone)]
-struct Completion(Shared<BoxFuture<'static, Result<(), crate::Error>>>);
-
-impl Completion {
-    /// Return a handle for the sync result.
-    fn handle(&self) -> crate::Handle<()> {
-        crate::Handle::from_future(self.0.clone())
-    }
-
-    /// Wait for the sync result.
-    async fn wait(&self) -> Result<(), crate::Error> {
-        self.0.clone().await
-    }
-}
-
-impl From<crate::Handle<()>> for Completion {
-    fn from(handle: crate::Handle<()>) -> Self {
-        Self(handle.boxed().shared())
-    }
-}
 
 /// Tracks whether blob mutations still need a sync.
 ///
@@ -56,7 +29,7 @@ enum SyncState {
     // Unsynced mutations need a sync.
     Dirty,
     // A started sync is in flight or awaits observation.
-    Pending(Completion),
+    Pending(SyncCompletion),
 }
 
 impl SyncState {
@@ -70,7 +43,7 @@ impl SyncState {
         let Self::Pending(pending) = self else {
             return Ok(());
         };
-        pending.wait().await?;
+        pending.await?;
         *self = Self::Clean;
         Ok(())
     }
@@ -130,7 +103,7 @@ impl SyncState {
             Self::Clean => crate::Handle::ready(Ok(())),
             Self::Dirty => {
                 // Store a shared completion so repeated calls observe the same sync.
-                let pending = Completion::from(blob.start_sync().await);
+                let pending = blob.start_sync().await.share_sync();
                 let handle = pending.handle();
                 *self = Self::Pending(pending);
                 handle

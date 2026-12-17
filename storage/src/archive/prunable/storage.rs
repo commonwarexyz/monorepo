@@ -1,6 +1,6 @@
 use super::{Config, Translator};
 use crate::{
-    Context, SyncCompletion,
+    Context,
     archive::{
         Error, Identifier, Lookup,
         view::{Latest, Publisher},
@@ -19,7 +19,7 @@ use crate::{
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
-    BufMut, Error as RError, Handle, poll_once,
+    BufMut, Error as RError, Handle, SyncCompletion,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
 use commonware_utils::{Array, handles::Table};
@@ -844,7 +844,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
         // for a failure and leave each receipt available to the caller.
         let mut stopped = false;
         for i in (0..self.outstanding.len()).rev() {
-            match poll_once(self.outstanding[i].clone()) {
+            match self.outstanding[i].peek() {
                 None => {}
                 Some(Ok(())) => drop(self.outstanding.swap_remove(i)),
                 Some(Err(RError::Closed | RError::Aborted)) => stopped = true,

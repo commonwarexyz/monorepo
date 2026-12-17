@@ -148,22 +148,22 @@ use super::{
     checkpoint::Checkpoint,
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error, authenticated,
         contiguous::{Many, Mutable, metrics::Metrics},
         decode_sync,
-        durability::Barrier,
+        durability::{Barrier, sync_handle},
     },
 };
 use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
 use commonware_runtime::{
-    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions,
+    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, Widen, futures::try_join_all};
-use futures::{FutureExt as _, Stream};
+use futures::Stream;
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, btree_map::Entry},
@@ -412,7 +412,7 @@ pub(super) struct Inner<E: Context, A> {
     metrics: Arc<Metrics<E>>,
 
     /// The known-durable size of the journal.
-    barrier: Barrier,
+    barrier: Barrier<2>,
 
     _phantom: PhantomData<A>,
 }
@@ -1240,12 +1240,12 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
     /// Begin durably persisting the data blobs.
     pub(super) async fn start_data_sync(
         mut self: Box<Self>,
-    ) -> Result<(Box<Self>, Handle<()>), Error> {
-        let (blobs, handle) = self.blobs.start_sync().await?;
+    ) -> Result<(Box<Self>, [Option<SyncCompletion>; 2]), Error> {
+        let (blobs, writes) = self.blobs.start_syncs().await?;
         self.blobs = blobs;
-        let completion: SyncCompletion = handle.boxed().shared();
-        self.barrier.record(self.retained.end, completion.clone());
-        Ok((self, Handle::from_future(completion)))
+        self.barrier
+            .record_writes(self.retained.end, writes.clone());
+        Ok((self, writes))
     }
 
     /// Begin raising the recovery watermark toward `size`, capped at the barrier.
@@ -1268,11 +1268,8 @@ impl<E: Context, A: CodecFixedShared> Inner<E, A> {
         let size = journal.barrier.boundary();
         let (journal, watermark) = journal.start_watermark_sync(size).await?;
 
-        // Completion requires the data and any watermark advance this call started to be durable.
-        let handle = Handle::from_future(async move {
-            data.await?;
-            watermark.await
-        });
+        // A watermark for an earlier prefix can fail while this call's data is pending.
+        let handle = sync_handle(data.into_iter().flatten().chain([watermark.share_sync()]));
         Ok((journal, handle))
     }
 

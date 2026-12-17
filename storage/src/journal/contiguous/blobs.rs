@@ -2,9 +2,10 @@
 
 use super::metrics::PrefetchMetrics;
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error,
+        durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
     },
     radix::Map,
@@ -14,11 +15,12 @@ use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, 
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
+    SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
-use futures::{FutureExt as _, future};
+use futures::future;
 use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
 
@@ -350,7 +352,7 @@ impl<E: Context> Writable<E> {
         self.sealed.insert(self.tail_blob_index, sealed);
         self.tail_blob_index = next_blob;
         assert!(self.tail_predecessor_sync.is_none());
-        self.tail_predecessor_sync = Some(handle.boxed().shared());
+        self.tail_predecessor_sync = Some(handle.share_sync());
         Ok(self)
     }
 
@@ -439,26 +441,22 @@ impl<E: Context> Writable<E> {
 
     /// Start syncing the tail, returning a handle that completes once both the tail and its
     /// predecessor are durable.
-    pub(super) async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error> {
-        // Keep at most one tail sync in flight. A pending predecessor sync is not awaited here:
-        // the returned handle joins it, so handles from consecutive calls can be pending at once.
-        self.tail = self.tail.wait_for_sync().await?;
+    pub(super) async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
+        let (blobs, writes) = self.start_syncs().await?;
+        Ok((blobs, sync_handle(writes.into_iter().flatten())))
+    }
 
-        // The tail writer retains its completion. The returned handle also joins the predecessor.
-        let (tail, tail_sync) = self.tail.start_sync().await?;
+    /// The sealed predecessor and writable tail can finish independently.
+    pub(super) async fn start_syncs(
+        mut self,
+    ) -> Result<(Self, [Option<SyncCompletion>; 2]), Error> {
+        // Only the preceding sync of this same tail must finish before submission.
+        self.tail = self.tail.wait_for_sync().await?;
+        let (tail, sync) = self.tail.start_sync().await?;
         self.tail = tail;
         self.metrics.synced.inc();
-        let predecessor = self.tail_predecessor_sync.clone();
-        let handle = Handle::from_future(async move {
-            if let Some(predecessor) = predecessor {
-                let (predecessor, tail) = future::join(predecessor, tail_sync).await;
-                predecessor?;
-                tail
-            } else {
-                tail_sync.await
-            }
-        });
-        Ok((self, handle))
+        let writes = [self.tail_predecessor_sync.clone(), Some(sync.share_sync())];
+        Ok((self, writes))
     }
 
     /// Wait for every started sync to complete, surfacing a failure without changing any blob.

@@ -112,7 +112,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
-use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner, poll_once_with};
+use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -127,7 +127,6 @@ use std::{
     fmt::Debug,
     future::{Future, poll_fn},
     num::{NonZeroU64, NonZeroUsize},
-    pin::Pin,
     sync::Arc,
     task::Poll,
 };
@@ -368,13 +367,12 @@ impl Barrier {
     /// Panics if a sync fails, because the database has already advanced past the state that
     /// failed to persist.
     pub async fn durable(mut self) -> bool {
-        // A ready failure must win over the next block or shutdown. A stream can yield
-        // before reaching a failed member, and the task budget can defer a ready receipt.
-        // Check each unfinished handle once with the actor's waker.
+        // A ready failure must win over the next block or shutdown. Check every
+        // unfinished sync directly because a stream can yield before reaching it.
         let mut durable = true;
         poll_fn(|cx| {
             self.syncs.retain_mut(|(db_type, index, handle)| {
-                match poll_once_with(Pin::new(handle), cx) {
+                match handle.poll_sync(cx) {
                     Poll::Pending => return true,
                     Poll::Ready(Ok(())) => {}
                     Poll::Ready(Err(RuntimeError::Closed | RuntimeError::Aborted)) => {

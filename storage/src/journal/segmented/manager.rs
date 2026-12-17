@@ -14,7 +14,6 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
 use commonware_utils::futures::try_join_all;
-use futures::FutureExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet, btree_map::Entry},
     future::Future,
@@ -491,10 +490,7 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     ) -> Result<(Self, Handle<()>), Error> {
         let sections = sections.sections().collect::<BTreeSet<_>>();
         let (manager, writes) = self.start_syncs(&sections).await?;
-        let handles: Vec<_> = writes
-            .into_iter()
-            .map(|(_, handle)| handle.fuse())
-            .collect();
+        let handles: Vec<_> = writes.into_iter().map(|(_, handle)| handle).collect();
         Ok((manager, Handle::from_future(join_syncs(handles))))
     }
 
@@ -796,7 +792,10 @@ pub(super) mod tests {
         telemetry::metrics::{Metric, Registered},
     };
     use commonware_utils::{NZU16, NZUsize, channel::oneshot, sync::Mutex};
-    use futures::future::{BoxFuture, Shared};
+    use futures::{
+        FutureExt as _,
+        future::{BoxFuture, Shared},
+    };
     use std::{
         ops::{Range, RangeInclusive},
         sync::{
