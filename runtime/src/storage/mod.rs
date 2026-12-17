@@ -76,6 +76,45 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         }
     }
 
+    /// Decode the canonical lowercase hex used for blob filenames in one pass.
+    fn decode_name(name: &str) -> Option<Vec<u8>> {
+        const fn nibble(byte: u8) -> Option<u8> {
+            match byte {
+                b'0'..=b'9' => Some(byte - b'0'),
+                b'a'..=b'f' => Some(byte - b'a' + 10),
+                _ => None,
+            }
+        }
+
+        let (pairs, rest) = name.as_bytes().as_chunks::<2>();
+        if !rest.is_empty() {
+            return None;
+        }
+
+        let mut bytes = Vec::with_capacity(pairs.len());
+        for &[high, low] in pairs {
+            bytes.push(nibble(high)? << 4 | nibble(low)?);
+        }
+        Some(bytes)
+    }
+
+    /// List regular files, ignoring names that cannot be represented as UTF-8.
+    fn scan_entries(partition: &str, entries: fs::ReadDir) -> Result<Vec<Vec<u8>>, Error> {
+        let corrupt = || Error::PartitionCorrupt(partition.into());
+        let mut blobs = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                return Err(corrupt());
+            }
+
+            if let Some(name) = entry.file_name().to_str() {
+                blobs.push(decode_name(name).ok_or_else(corrupt)?);
+            }
+        }
+        Ok(blobs)
+    }
+
     /// Syncs a directory to ensure directory entry changes are durable.
     /// On Unix, directory metadata (file creation/deletion) must be explicitly fsynced.
     pub(crate) fn sync_dir(path: &Path) -> Result<(), Error> {
@@ -286,6 +325,16 @@ pub(crate) mod tests {
     };
     use futures::{FutureExt, TryStreamExt as _};
     use std::sync::Arc;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn test_decode_name() {
+        let bytes: Vec<_> = (0..=255).collect();
+        assert_eq!(super::decode_name(&super::hex(&bytes)), Some(bytes));
+        for invalid in ["a", "012", "aB", "Ab", "0x12", " 1", "1 ", "é", "aa\n0"] {
+            assert_eq!(super::decode_name(invalid), None, "{invalid:?}");
+        }
+    }
 
     /// Runs the full suite of tests on the provided storage implementation.
     pub(crate) async fn run_storage_tests<S>(context: impl Spawner, storage: S)

@@ -95,7 +95,7 @@ use crate::{
         storage_pool,
     },
 };
-use commonware_formatting::{from_hex, hex};
+use commonware_formatting::hex;
 use commonware_utils::{
     Widen,
     channel::oneshot,
@@ -438,30 +438,7 @@ impl crate::Storage for Storage {
                 _ => error.into(),
             })?;
 
-            let mut blobs = Vec::new();
-            for entry in entries {
-                let entry = entry?;
-                let file_type = entry.file_type()?;
-
-                if !file_type.is_file() {
-                    return Err(Error::PartitionCorrupt(partition.into()));
-                }
-
-                if let Some(name) = entry.file_name().to_str() {
-                    // Reject anything that isn't canonical lowercase hex (no `0x`
-                    // prefix, no whitespace) since `from_hex` is lenient and
-                    // storage only ever writes the canonical form via `hex()`.
-                    let decoded =
-                        from_hex(name).ok_or(Error::PartitionCorrupt(partition.into()))?;
-                    if hex(&decoded) != name {
-                        return Err(Error::PartitionCorrupt(partition.into()));
-                    }
-
-                    blobs.push(decoded);
-                }
-            }
-
-            Ok(blobs)
+            super::scan_entries(partition, entries)
         })
         .await
     }
