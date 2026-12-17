@@ -867,56 +867,76 @@ pub fn arm_v9<N: ArmV9, E: ArmV9>(n: N, e: E, u: &mut Unstructured<'_>) -> arbit
     Ok(())
 }
 
-#[cfg(all(test, not(miri)))]
+#[cfg(all(
+    test,
+    not(miri),
+    any(
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
 mod tests {
     use super::{bytes, longs, shorts, words};
     use crate::Simd;
+    #[cfg(panic = "unwind")]
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     fn memory_contracts<S: Simd>(simd: S) {
-        for len in 0..S::U8_LANES {
-            let mut output = [0xa5; 66];
-            assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_load(&output[1..1 + len]))).is_err());
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    simd.u8_store(simd.u8_splat(0), &mut output[1..1 + len]);
-                }))
-                .is_err()
-            );
-            assert_eq!(output, [0xa5; 66]);
-        }
-        for len in 0..S::U16_LANES {
-            let mut output = [0xa5a5; 34];
-            assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_load(&output[1..1 + len]))).is_err());
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    simd.u16_store(simd.u16_splat(0), &mut output[1..1 + len]);
-                }))
-                .is_err()
-            );
-            assert_eq!(output, [0xa5a5; 34]);
-        }
-        for len in 0..S::U32_LANES {
-            let mut output = [0xa5a5_a5a5; 18];
-            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_load(&output[1..1 + len]))).is_err());
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    simd.u32_store(simd.u32_splat(0), &mut output[1..1 + len]);
-                }))
-                .is_err()
-            );
-            assert_eq!(output, [0xa5a5_a5a5; 18]);
-        }
-        for len in 0..S::U64_LANES {
-            let mut output = [0xa5a5_a5a5_a5a5_a5a5; 10];
-            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_load(&output[1..1 + len]))).is_err());
-            assert!(
-                catch_unwind(AssertUnwindSafe(|| {
-                    simd.u64_store(simd.u64_splat(0), &mut output[1..1 + len]);
-                }))
-                .is_err()
-            );
-            assert_eq!(output, [0xa5a5_a5a5_a5a5_a5a5; 10]);
+        #[cfg(panic = "unwind")]
+        {
+            for len in 0..S::U8_LANES {
+                let mut output = [0xa5; 66];
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| simd.u8_load(&output[1..1 + len]))).is_err()
+                );
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        simd.u8_store(simd.u8_splat(0), &mut output[1..1 + len]);
+                    }))
+                    .is_err()
+                );
+                assert_eq!(output, [0xa5; 66]);
+            }
+            for len in 0..S::U16_LANES {
+                let mut output = [0xa5a5; 34];
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| simd.u16_load(&output[1..1 + len]))).is_err()
+                );
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        simd.u16_store(simd.u16_splat(0), &mut output[1..1 + len]);
+                    }))
+                    .is_err()
+                );
+                assert_eq!(output, [0xa5a5; 34]);
+            }
+            for len in 0..S::U32_LANES {
+                let mut output = [0xa5a5_a5a5; 18];
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| simd.u32_load(&output[1..1 + len]))).is_err()
+                );
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        simd.u32_store(simd.u32_splat(0), &mut output[1..1 + len]);
+                    }))
+                    .is_err()
+                );
+                assert_eq!(output, [0xa5a5_a5a5; 18]);
+            }
+            for len in 0..S::U64_LANES {
+                let mut output = [0xa5a5_a5a5_a5a5_a5a5; 10];
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| simd.u64_load(&output[1..1 + len]))).is_err()
+                );
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        simd.u64_store(simd.u64_splat(0), &mut output[1..1 + len]);
+                    }))
+                    .is_err()
+                );
+                assert_eq!(output, [0xa5a5_a5a5_a5a5_a5a5; 10]);
+            }
         }
 
         let input: [u8; 66] = core::array::from_fn(|i| (i as u8).wrapping_mul(73));
@@ -934,6 +954,7 @@ mod tests {
             expected[1 + len..1 + S::U8_LANES].fill(0xa5);
             assert_eq!(output, expected);
         }
+        #[cfg(panic = "unwind")]
         for len in [S::U8_LANES + 1, 65] {
             let mut output = [0xa5; 66];
             assert!(
@@ -1054,8 +1075,11 @@ mod tests {
             assert_eq!(bytes(simd, simd.u8_shr::<$n>(value)), expected);
         )* }; }
         byte_shifts!(0, 1, 2, 3, 4, 5, 6, 7);
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shl::<8>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shr::<8>(value))).is_err());
+        #[cfg(panic = "unwind")]
+        {
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shl::<8>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u8_shr::<8>(value))).is_err());
+        }
 
         let input: [u16; 32] = core::array::from_fn(|i| 0xfedcu16.rotate_left(i as u32));
         let value = simd.u16_load(&input);
@@ -1067,8 +1091,11 @@ mod tests {
             assert_eq!(shorts(simd, simd.u16_shr::<$n>(value)), expected);
         )* }; }
         short_shifts!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(value))).is_err());
+        #[cfg(panic = "unwind")]
+        {
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shl::<16>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u16_shr::<16>(value))).is_err());
+        }
 
         let input: [u32; 16] = core::array::from_fn(|i| 0xfedc_ba98u32.rotate_left(i as u32));
         let value = simd.u32_load(&input);
@@ -1085,9 +1112,12 @@ mod tests {
             0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
             24, 25, 26, 27, 28, 29, 30, 31
         );
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_shl::<32>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_shr::<32>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_rotate_right::<32>(value))).is_err());
+        #[cfg(panic = "unwind")]
+        {
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_shl::<32>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_shr::<32>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_rotate_right::<32>(value))).is_err());
+        }
 
         let input: [u64; 8] =
             core::array::from_fn(|i| 0xfedc_ba98_7654_3210u64.rotate_left(i as u32 * 7));
@@ -1104,10 +1134,13 @@ mod tests {
             24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63
         );
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_shl::<64>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_shr::<64>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_rotate_left::<64>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_rotate_right::<64>(value))).is_err());
+        #[cfg(panic = "unwind")]
+        {
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_shl::<64>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_shr::<64>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_rotate_left::<64>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_rotate_right::<64>(value))).is_err());
+        }
         macro_rules! lanes { ($($n:literal),*) => { $(
             if $n < S::U64_LANES {
                 assert_eq!(simd.u64_extract::<$n>(value), input[$n]);
@@ -1116,13 +1149,19 @@ mod tests {
                 expected[$n + 1] = !input[$n];
                 assert_eq!(longs(simd, simd.u64_insert::<$n>(value, !input[$n])), expected);
             } else {
-                assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_extract::<$n>(value))).is_err());
-                assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_insert::<$n>(value, 0))).is_err());
+                #[cfg(panic = "unwind")]
+                {
+                    assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_extract::<$n>(value))).is_err());
+                    assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_insert::<$n>(value, 0))).is_err());
+                }
             }
         )* }; }
         lanes!(0, 1, 2, 3, 4, 5, 6, 7);
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_extract::<8>(value))).is_err());
-        assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_insert::<8>(value, 0))).is_err());
+        #[cfg(panic = "unwind")]
+        {
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_extract::<8>(value))).is_err());
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u64_insert::<8>(value, 0))).is_err());
+        }
 
         // Casts against positional oracles.
         let input: [u8; 64] =
@@ -1177,6 +1216,8 @@ mod tests {
                 register_contracts(simd);
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        register_contracts(crate::native::NativeWasmSimd128::new());
     }
 
     #[test]
@@ -1204,5 +1245,7 @@ mod tests {
                 check(simd);
             }
         }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        check(crate::native::NativeWasmSimd128::new());
     }
 }

@@ -106,6 +106,11 @@ fn typed_register_composition() {
             check(simd, Path::Neon);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(
+        commonware_simd::native::NativeWasmSimd128::new(),
+        Path::Portable,
+    );
 }
 
 #[test]
@@ -186,6 +191,11 @@ fn kernel_closure_owns_input_and_borrows_mutably() {
             check(simd, Path::Neon);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(
+        commonware_simd::native::NativeWasmSimd128::new(),
+        Path::Portable,
+    );
 }
 
 /// Rotates every aligned four-byte group left by one byte. Full vectors rotate each
@@ -251,6 +261,8 @@ fn cast_bytes_to_words_and_back() {
             check(simd);
         }
     }
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    check(commonware_simd::native::NativeWasmSimd128::new());
 }
 
 const HEX: &[u8; 16] = b"0123456789abcdef";

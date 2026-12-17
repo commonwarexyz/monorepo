@@ -65,6 +65,12 @@ alone selects the scalar backend. If the CPU also supports PCLMULQDQ, pass
 `-C target-feature=+avx2,+pclmulqdq` to select the 256-bit backend.
 Rust enables SSE4.2 with AVX2.
 
+On `wasm32`, building with `-C target-feature=+simd128` selects the
+**WebAssembly SIMD128** backend at compile time for both `std` and `no_std`.
+Like x86-64-v3, it runs `Operation::portable`, using 128-bit `v128` vectors.
+Builds without `simd128` select scalar emulation and emit no SIMD instructions,
+so engines without SIMD can load them.
+
 ## Usage
 
 Algorithms are written against the `Simd` trait, which defines vector types and
@@ -235,8 +241,8 @@ An `Operation` can define equivalent algorithms for different backends.
 Implement `portable` using the common instructions, then optionally override
 `x86_v4c`, `neon`, or `arm_v9` to use that profile's extra instructions.
 `arm_v9` defaults to `neon`, and every other specialized path defaults to
-`portable`. Each path must produce the same result. Scalar emulation and
-x86-64-v3 always run `portable`.
+`portable`. Each path must produce the same result. Scalar emulation,
+WebAssembly SIMD128, and x86-64-v3 always run `portable`.
 
 Our addition example needs only common instructions. A function returning
 `impl Operation<S>` can capture vector values such as `S::U64`:
@@ -260,9 +266,11 @@ different backends share a register representation.
 
 At the outer boundary, `dispatch` selects a native backend supported by the
 host, falling back to scalar emulation. On x86-64 it tries x86v4c and then
-x86-64-v3. On AArch64 it tries Armv9 and then NEON.
-The default `std` feature enables runtime CPU feature detection. Without `std`,
-native backends require their features to be enabled at compile time.
+x86-64-v3. On AArch64 it tries Armv9 and then NEON. On `wasm32`, a build with
+`simd128` always selects WebAssembly SIMD128.
+The default `std` feature enables runtime CPU feature detection on x86-64 and
+AArch64. Without `std`, native backends require their features to be enabled at
+compile time.
 Targets whose architecture is supported but which lack a required baseline
 feature, such as AArch64 without NEON, build without the native backends and
 always dispatch to scalar emulation.
