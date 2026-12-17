@@ -345,13 +345,41 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     where
         V: 'a,
     {
-        let values = values.into_iter();
-        let mut frames = Vec::new();
-        let mut locations = Vec::with_capacity(values.size_hint().0);
-        for value in values {
-            let start = frames.len() as u64;
-            locations.push((start, Self::frame(self.compression, value, &mut frames)?));
-        }
+        let (frames, mut locations) = if self.compression.is_none() {
+            let values: Vec<&V> = values.into_iter().collect();
+            let mut total_capacity = 0usize;
+            for value in &values {
+                let frame_len = value
+                    .encode_size()
+                    .checked_add(CHECKSUM_SIZE)
+                    .and_then(|len| u32::try_from(len).ok())
+                    .ok_or(Error::ValueTooLarge)?;
+                total_capacity = total_capacity
+                    .checked_add(frame_len as usize)
+                    .filter(|&len| len <= isize::MAX as usize)
+                    .ok_or(Error::SizeOverflow)?;
+            }
+            let mut frames = Vec::with_capacity(total_capacity);
+            let mut locations = Vec::with_capacity(values.len());
+            for value in values {
+                let start = frames.len();
+                value.write(&mut frames);
+                let checksum = Crc32::checksum(&frames[start..]);
+                frames.put_u32(checksum);
+                let size = u32::try_from(frames.len() - start).map_err(|_| Error::ValueTooLarge)?;
+                locations.push((start as u64, size));
+            }
+            (frames, locations)
+        } else {
+            let values = values.into_iter();
+            let mut frames = Vec::new();
+            let mut locations = Vec::with_capacity(values.size_hint().0);
+            for value in values {
+                let start = frames.len() as u64;
+                locations.push((start, Self::frame(self.compression, value, &mut frames)?));
+            }
+            (frames, locations)
+        };
         if locations.is_empty() {
             return Err(Error::EmptyAppend);
         }
@@ -784,7 +812,7 @@ pub async fn corrupt_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::Encode as _;
+    use commonware_codec::{Buf, Encode as _, EncodeSize, Error as CodecError, Read, Write};
     use commonware_macros::test_traced;
     use commonware_runtime::{
         Runner, Supervisor as _, deterministic,
@@ -795,6 +823,10 @@ mod tests {
     };
     use commonware_utils::{NZUsize, probability};
     use rand::Rng as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use zstd::bulk::compress;
 
     /// Open every value section.
@@ -1860,6 +1892,85 @@ mod tests {
             assert!(matches!(result, Err(Error::ChecksumMismatch(_, _))));
 
             glob.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    #[derive(Clone, Debug)]
+    struct CountingValue {
+        value: u32,
+        reported_size: Option<usize>,
+        size_calls: Arc<AtomicUsize>,
+    }
+
+    impl EncodeSize for CountingValue {
+        fn encode_size(&self) -> usize {
+            self.size_calls.fetch_add(1, Ordering::Relaxed);
+            self.reported_size
+                .unwrap_or_else(|| self.value.encode_size())
+        }
+    }
+
+    impl Write for CountingValue {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.value.write(buf);
+        }
+    }
+
+    impl Read for CountingValue {
+        type Cfg = Arc<AtomicUsize>;
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+            Ok(Self {
+                value: u32::read_cfg(buf, &())?,
+                reported_size: None,
+                size_calls: cfg.clone(),
+            })
+        }
+    }
+
+    #[test_traced]
+    fn test_append_many_uncompressed_sizes_once_and_rejects_oversized_frame() {
+        deterministic::Runner::default().start(|context| async move {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let cfg = Config {
+                partition: "test_append_many_sizing".into(),
+                compression: None,
+                codec_config: calls.clone(),
+                write_buffer: NZUsize!(1024),
+            };
+            let glob: Glob<_, CountingValue> = init_glob(context.child("glob"), cfg)
+                .await
+                .expect("Failed to init glob");
+
+            // Uncompressed append_many should invoke encode_size once per value.
+            let values: Vec<_> = (0..12u32)
+                .map(|value| CountingValue {
+                    value,
+                    reported_size: None,
+                    size_calls: calls.clone(),
+                })
+                .collect();
+            let (glob, locations) = glob
+                .append_many(1, values.iter())
+                .await
+                .expect("append_many failed");
+            assert_eq!(calls.load(Ordering::Relaxed), values.len());
+            for (value, &(offset, size)) in values.iter().zip(&locations) {
+                assert_eq!(glob.get(1, offset, size).await.unwrap().value, value.value);
+            }
+
+            // An oversized frame (> u32::MAX with checksum) must fail with ValueTooLarge
+            // before attempting to reserve memory for the batch.
+            let oversized = CountingValue {
+                value: 0,
+                reported_size: Some(u32::MAX as usize),
+                size_calls: calls.clone(),
+            };
+            let batch = [&oversized, &oversized];
+            assert!(matches!(
+                glob.append_many(1, batch).await,
+                Err(Error::ValueTooLarge)
+            ));
         });
     }
 }
