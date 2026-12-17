@@ -115,9 +115,11 @@ pub mod tests {
 
     /// Panic payload that can raise one further panic during destruction.
     pub struct PanicPayload {
-        /// Number of payloads destroyed, including an incorrectly dropped secondary payload.
+        /// Number of payloads destroyed, including an incorrectly dropped
+        /// secondary payload.
         pub drops: Arc<AtomicUsize>,
-        /// Whether destruction should panic with a non-panicking replacement payload.
+        /// Whether destruction should panic with a non-panicking replacement
+        /// payload.
         pub panics: bool,
     }
 
@@ -154,7 +156,8 @@ pub mod tests {
 
     #[test]
     fn test_unreported_panic_payloads_are_not_destroyed() {
-        /// Detect destruction of payloads that panic accumulation must leave untouched.
+        /// Detect destruction of payloads that panic accumulation must leave
+        /// untouched.
         struct Dangerous;
 
         impl Drop for Dangerous {
@@ -167,7 +170,8 @@ pub mod tests {
         panics.retain(Box::new("first"));
         panics.retain(Box::new(Dangerous));
 
-        // A later failure must preserve the original payload without dropping its own.
+        // A later failure must preserve the original payload without dropping
+        // its own.
         assert_eq!(
             panics.take().unwrap().downcast_ref::<&str>(),
             Some(&"first")

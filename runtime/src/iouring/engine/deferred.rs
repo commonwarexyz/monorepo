@@ -195,7 +195,8 @@ mod tests {
 
     #[test]
     fn test_callback_failure_does_not_skip_siblings() {
-        /// Record a wake before optionally panicking so later callbacks remain observable.
+        /// Record a wake before optionally panicking so later callbacks remain
+        /// observable.
         struct Callback {
             /// Total invocations across both wakers.
             calls: Arc<AtomicUsize>,

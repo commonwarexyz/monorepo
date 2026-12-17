@@ -150,7 +150,8 @@ mod tests {
         }
     }
 
-    /// Model a rejected thread destroying `launch` before reporting launch failure.
+    /// Model a rejected thread destroying `launch` before reporting launch
+    /// failure.
     pub(super) fn before_dedicated_launch(
         launch: Launch<dedicated::Reservation>,
     ) -> Launch<dedicated::Reservation> {
@@ -159,8 +160,8 @@ mod tests {
         })
         .is_some()
         {
-            // Dispose before raising the injected panic so a destructor can itself
-            // panic without causing a second panic during unwinding.
+            // Dispose before raising the injected panic so a destructor can
+            // itself panic without causing a second panic during unwinding.
             drop(launch);
             panic!("failed to spawn thread: injected worker launch failure");
         }
@@ -182,8 +183,8 @@ mod tests {
             drop(reservation);
         });
 
-        // Close only after the holder thread owns a reservation. Closure refuses
-        // new reservations and keeps counting this one.
+        // Close only after the holder thread owns a reservation. Closure
+        // refuses new reservations and keeps counting this one.
         reserving.recv_timeout(TEST_TIMEOUT).unwrap();
         gate.close();
         assert_eq!(gate.state().live, 1);
@@ -325,7 +326,8 @@ mod tests {
         struct HeldDestructor {
             /// Tell the test that destruction has begun.
             entered: mpsc::Sender<()>,
-            /// Keep the worker active until the test permits destruction to finish.
+            /// Keep the worker active until the test permits destruction to
+            /// finish.
             release: mpsc::Receiver<()>,
         }
 
@@ -388,9 +390,9 @@ mod tests {
             let fault = inject_worker_fault(
                 FaultKey::Dedicated(Arc::downgrade(&gate)),
                 WorkerFault::AfterRelease(Box::new(move || {
-                    // Keep the dropping reservation and the thread's locals alive
-                    // after the live count reaches zero, so their destruction
-                    // cannot hide a retained Shared reference.
+                    // Keep the dropping reservation and the thread's locals
+                    // alive after the live count reaches zero, so their
+                    // destruction cannot hide a retained Shared reference.
                     let _ = released.send(());
                     let _ = finished.recv_timeout(TEST_TIMEOUT);
                 })),
@@ -401,8 +403,8 @@ mod tests {
                 .spawn(move |context| async move {
                     let (blob, _) = context.open("partition", b"retained").await.unwrap();
 
-                    // Drop the write after registration so shutdown must finish its
-                    // durable I/O without an observer.
+                    // Drop the write after registration so shutdown must finish
+                    // its durable I/O without an observer.
                     let write = blob.write_at(0, b"durable", WriteOptions::SYNC);
                     assert!(write.now_or_never().is_none());
                     drop(blob);
@@ -412,13 +414,14 @@ mod tests {
             (shared, gate, fault)
         });
 
-        // The live count reached zero while the thread's locals are deliberately
-        // held alive.
+        // The live count reached zero while the thread's locals are
+        // deliberately held alive.
         after_release.recv_timeout(TEST_TIMEOUT).unwrap();
         assert_eq!(gate.state().live, 0);
         assert!(shared.upgrade().is_none());
 
-        // Runtime cleanup must already have released both the lock and durable I/O.
+        // Runtime cleanup must already have released both the lock and durable
+        // I/O.
         let contender = File::options()
             .write(true)
             .open(directory.join(".hold"))
