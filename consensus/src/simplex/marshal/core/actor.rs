@@ -931,7 +931,11 @@ where
                     self.certified.insert(parent, V::parent_commitment(&block));
                 }
             }
-            Message::Notarization { notarization, .. } => {
+            Message::Notarization {
+                notarization,
+                verifying,
+                ..
+            } => {
                 let round = notarization.round();
                 let commitment = notarization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
@@ -959,6 +963,12 @@ where
                         .await?;
                     if self.cache.has_verified(round, &digest).await {
                         debug!(?round, "notarized block covered by verified write");
+                    } else if verifying {
+                        // Ingest can wake the verifier before it has queued its store. Start
+                        // the write here so its receipt covers the same copy.
+                        let handle;
+                        (self.cache, handle) = self.cache.put_verified(round, digest, &block).await;
+                        block_sync = Some((handle, "verified"));
                     } else {
                         let handle;
                         (self.cache, handle) =

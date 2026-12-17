@@ -246,6 +246,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
         span: Span,
         /// The notarization.
         notarization: Notarization<S, V::Commitment>,
+        /// The local verifier can store this exact candidate on delivery.
+        verifying: bool,
     },
     /// A finalization from the consensus engine.
     Finalization {
@@ -1250,6 +1252,18 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         })
     }
 
+    pub(crate) fn report_notarization(
+        &self,
+        notarization: Notarization<S, V::Commitment>,
+        verifying: bool,
+    ) -> Feedback {
+        self.sender.enqueue(Message::Notarization {
+            span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
+            notarization,
+            verifying,
+        })
+    }
+
     /// Reports a certificate of consensus.
     ///
     /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
@@ -1260,10 +1274,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         activity: CertificateActivity<S, V::Commitment>,
     ) -> Feedback {
         let message = match activity {
-            CertificateActivity::Notarization(notarization) => Message::Notarization {
-                span: info_span!("marshal.mailbox.notarization", round = %notarization.round()),
-                notarization,
-            },
+            CertificateActivity::Notarization(notarization) => {
+                return self.report_notarization(notarization, false);
+            }
             CertificateActivity::Finalization(finalization) => Message::Finalization {
                 span: info_span!("marshal.mailbox.finalization", round = %finalization.round()),
                 finalization,
