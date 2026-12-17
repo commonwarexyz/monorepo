@@ -100,7 +100,7 @@ use crate::{
     },
 };
 use commonware_formatting::hex;
-use commonware_utils::{Widen, channel::oneshot, sync::AsyncMutex};
+use commonware_utils::{Widen, channel::oneshot};
 use futures::{
     FutureExt as _, Stream, StreamExt as _,
     stream::{self, FuturesUnordered},
@@ -251,9 +251,7 @@ impl Storage {
             }
         };
 
-        if let Some(wait) = self
-            .queues
-            .submit(&[partition], None, AsyncMutex::lock_owned, run)
+        if let Some(wait) = self.queues.submit(&[partition], None, run)
             && let Some(runtime) = self.runtime()
         {
             runtime.wait_for_turn(wait);

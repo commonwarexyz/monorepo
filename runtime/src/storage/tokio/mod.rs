@@ -380,13 +380,7 @@ impl Storage {
             }
         };
 
-        // A depleted task budget must not postpone joining a contended queue.
-        if let Some(wait) = self.partitions.queues.submit(
-            partitions,
-            after,
-            |queue| tokio::task::unconstrained(queue.lock_owned()),
-            run,
-        ) {
+        if let Some(wait) = self.partitions.queues.submit(partitions, after, run) {
             tokio::spawn(wait);
         }
         receiver

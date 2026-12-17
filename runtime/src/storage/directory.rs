@@ -53,20 +53,17 @@ impl Queues {
 
     /// Reserve a place in every distinct partition before returning. Poll
     /// acquisitions together so overlapping batches agree on their order.
-    /// The backend supplies an acquisition that joins the FIFO on first poll.
     ///
     /// Run an uncontended submission immediately. Otherwise the backend must
     /// schedule the returned future independently of the caller. Dropping that
     /// future at shutdown releases every place, including pending acquisitions.
-    pub(super) fn submit<F, R>(
+    pub(super) fn submit<R>(
         self: &Arc<Self>,
         partitions: &[impl AsRef<str>],
         after: Option<Removal>,
-        acquire: fn(Arc<AsyncMutex<Queue>>) -> F,
         run: R,
     ) -> Option<impl Future<Output = ()> + Send + 'static>
     where
-        F: Future<Output = Turn> + Send + 'static,
         R: FnOnce(Vec<Turn>, Result<(), Error>) + Send + 'static,
     {
         let mut turns = Vec::with_capacity(partitions.len());
@@ -81,7 +78,10 @@ impl Queues {
                     turns.push(turn);
                     continue;
                 }
-                let mut lock = Box::pin(acquire(queue));
+
+                // Join the FIFO on this poll even when the caller has
+                // exhausted its Tokio task budget.
+                let mut lock = Box::pin(tokio::task::unconstrained(queue.lock_owned()));
                 match lock.as_mut().poll(&mut context) {
                     Poll::Ready(turn) => turns.push(turn),
                     Poll::Pending => waiting.push(lock),
@@ -128,6 +128,31 @@ impl Queues {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_contended_turns_without_budget() {
+        let queues = Arc::new(Queues::default());
+        let left = queues.queue("left");
+        let right = queues.queue("right");
+        let first = left.lock().await;
+        let second = right.lock().await;
+        while tokio::task::coop::has_budget_remaining() {
+            tokio::task::consume_budget().await;
+        }
+
+        let wait = queues
+            .submit(&["left", "right"], None, |_, result| result.unwrap())
+            .unwrap();
+
+        // Both positions are already reserved, even though no waiter
+        // has been scheduled. Neither lock needs a budget to finish.
+        drop((first, second));
+        assert!(left.try_lock().is_err());
+        assert!(right.try_lock().is_err());
+        assert!(futures::poll!(std::pin::pin!(wait)).is_ready());
+        assert!(left.try_lock().is_ok());
+        assert!(right.try_lock().is_ok());
+    }
 
     #[test]
     fn test_retired_queue_keeps_replacement_entry() {
