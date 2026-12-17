@@ -84,7 +84,7 @@ pub(crate) mod test {
         qmdb::{
             Error,
             any::{
-                batch::{DiffEntry, Slot, StagedLoc, lookup_sorted},
+                batch::{DiffEntry, Slot, lookup_sorted},
                 ordered::test::{
                     test_ordered_any_db_basic, test_ordered_any_db_empty,
                     test_ordered_any_update_collision_edge_case,
@@ -503,11 +503,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in a grandparent's diff must stay correct when that grandparent
-    /// is applied and dropped before `Staged::merkleize`. The resolved location and the cached
-    /// successor both come from the grandparent's update, and applying the grandparent makes that
-    /// update the key's database update. Merkleize must therefore supersede the resolved location
-    /// and link each rewritten key to its cached successor (see `StagedLoc`).
+    /// Applying and dropping the grandparent must preserve the locations
+    /// and successor links the staged read captured.
     #[test_traced("WARN")]
     fn ordered_variable_staged_ancestor_applied_before_merkleize() {
         deterministic::Runner::default().start(|context| async move {
@@ -548,17 +545,13 @@ pub(crate) mod test {
             for (resolved, key) in staged.resolved_locs().into_iter().zip(&read_keys) {
                 let written =
                     lookup_sorted(grandparent.diff.as_slice(), key).and_then(DiffEntry::loc);
-                assert!(
-                    matches!(
-                        resolved,
-                        Some(StagedLoc::Ancestor { loc, .. }) if Some(loc) == written
-                    ),
-                    "a staged read must resolve in the grandparent's diff"
+                assert_eq!(
+                    resolved,
+                    Some(written.expect("ancestor wrote the staged key"))
                 );
             }
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             // Merkleize the staged writes over the applied state.
@@ -589,16 +582,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is reachable at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
-    /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
-    /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
-    /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'
-    /// diffs).
-    ///
-    /// Covers grandparent-updated, grandparent-created, and parent-updated keys plus a staged
-    /// delete, so both `Some` and `None` recorded bases flow through each path. The delete also
-    /// rewrites its predecessor's link.
+    /// The same staged updates and delete must apply separately or together
+    /// with the ancestors that created and updated the affected keys.
     #[test_traced("WARN")]
     fn ordered_variable_staged_ancestor_alive_through_apply() {
         deterministic::Runner::default().start(|context| async move {
@@ -614,7 +599,7 @@ pub(crate) mod test {
 
                 // Seed a committed base state. The grandparent's write of key(0) and the parent's
                 // write of key(1) supersede committed locations. key(100) is created by the
-                // grandparent, so its recorded base is `None`. Enough keys are seeded that key(3)
+                // grandparent, so it has no previous location. Enough keys are seeded that key(3)
                 // stays in the database.
                 let mut seed = db.new_batch();
                 for i in 0..64u64 {
@@ -664,21 +649,17 @@ pub(crate) mod test {
                 .enumerate()
                 {
                     let written = written.and_then(DiffEntry::loc);
-                    assert!(
-                        matches!(
-                            resolved[slot],
-                            Some(StagedLoc::Ancestor { loc, .. }) if Some(loc) == written
-                        ),
-                        "slot {slot} must resolve in the diff of the ancestor that wrote it"
+                    assert_eq!(
+                        resolved[slot],
+                        Some(written.expect("ancestor wrote the staged key"))
                     );
                 }
                 assert!(
-                    matches!(resolved[3], Some(StagedLoc::Committed(_))),
+                    resolved[3].is_some_and(|loc| loc < db.bounds().end),
                     "a key no ancestor wrote must resolve in the database"
                 );
 
-                // Merkleize with every ancestor still held, so the ancestor-resolved slots
-                // trust their recorded bases. Slot 2 is a staged delete.
+                // Keep both ancestors alive while deleting the key in slot 2.
                 let slots = vec![
                     Slot::Put(to_bytes(2_000)),
                     Slot::Put(to_bytes(2_001)),

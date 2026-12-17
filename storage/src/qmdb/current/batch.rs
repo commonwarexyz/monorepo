@@ -15,7 +15,7 @@ use crate::{
         Error,
         any::{
             self,
-            batch::{DiffCursors, DiffEntry, Staged as AnyStaged},
+            batch::{DiffEntry, Staged as AnyStaged},
             operation::{Operation, update},
         },
         bitmap::{Candidates, fill_from},
@@ -726,8 +726,8 @@ where
     }
 }
 
-/// Derive the bitmap from the key-sorted diff. Only the nearest ancestor can still have an
-/// active bit for the key. Its deletion also shadows the recorded database location.
+/// Replace each changed key's parent bit with its final bit.
+/// Creations have no parent bit and deletions have no final bit.
 ///
 /// ```text
 ///                    batch_base               commit
@@ -735,18 +735,11 @@ where
 /// changes   [clear only] [set only ............. 1]
 /// chunks    [parent] [partial parent] [new chunks]
 /// ```
-#[allow(clippy::type_complexity)]
-fn build_chunk_overlay<
-    F: Graftable,
-    K: Ord + Send + Sync,
-    B: bitmap::Readable<N> + Sync,
-    const N: usize,
->(
+fn build_chunk_overlay<F: Graftable, K: Sync, B: bitmap::Readable<N> + Sync, const N: usize>(
     base: &B,
     batch_len: usize,
     batch_base: u64,
     diff: &[(K, DiffEntry<F>)],
-    ancestor_diffs: &[Arc<Vec<(K, DiffEntry<F>)>>],
     strategy: &impl Strategy,
 ) -> ChunkOverlay<N> {
     let total_bits = base.len() + batch_len as u64;
@@ -756,23 +749,13 @@ fn build_chunk_overlay<
     let appended = last - first + 1;
     let mut overlay = ChunkOverlay::new(base, total_bits, diff.len() + appended + 1);
 
-    // Seek each ancestor once per range. The keys within a range then advance together.
+    // Each worker reads both endpoints from the same entry.
     let changes = |range: Range<usize>| {
-        let entries = &diff[range];
-        let mut ancestors = DiffCursors::new(ancestor_diffs.iter().map(|ancestor| {
-            let start = entries
-                .first()
-                .map_or(0, |(key, _)| ancestor.partition_point(|(k, _)| k < key));
-            &ancestor[start..]
-        }));
-        entries.iter().map(move |(key, entry)| {
+        diff[range].iter().map(|(_, entry)| {
             let new = entry
                 .loc()
                 .filter(|loc| (batch_base..=commit_loc).contains(&**loc));
-            let old = ancestors
-                .resolve(key)
-                .map_or_else(|| entry.base_old_loc(), DiffEntry::loc);
-            (new, old)
+            (new, entry.parent_loc())
         })
     };
 
@@ -907,7 +890,6 @@ where
         batch_len,
         batch_base,
         &inner.diff,
-        &inner.ancestor_diffs,
         &db.strategy,
     );
 
@@ -1438,7 +1420,7 @@ mod tests {
         Operation<F, U>: Codec,
     {
         /// The location each staged read slot resolved to, or `None` for an unresolved slot.
-        pub(crate) fn resolved_locs(&self) -> Vec<Option<any::batch::StagedLoc<F>>> {
+        pub(crate) fn resolved_locs(&self) -> Vec<Option<crate::merkle::Location<F>>> {
             self.inner.resolved_locs()
         }
     }
@@ -1544,21 +1526,21 @@ mod tests {
                 key1,
                 DiffEntry::Active {
                     loc: Location::new(4), // offset 0 in batch
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
             (
                 key2,
                 DiffEntry::Active {
                     loc: Location::new(99), // not in batch [4,8), so superseded
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
         ];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
         let overlay =
-            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &[], &Sequential);
+            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &Sequential);
 
         // Chunk 0 should have: bits 0-3 from base (all set), bit 4 set (key1), bits 5-6 false
         // (inactive), bit 7 set (Commit at loc 7). Also bit 3 cleared (previous commit).
@@ -1588,20 +1570,20 @@ mod tests {
                 key1,
                 DiffEntry::Active {
                     loc: Location::new(70),
-                    base_old_loc: Some(Location::new(5)),
+                    parent_loc: Some(Location::new(5)),
                 },
             ),
             (
                 key2,
                 DiffEntry::Deleted {
-                    base_old_loc: Some(Location::new(10)),
+                    parent_loc: Some(Location::new(10)),
                 },
             ),
             (
                 key3,
                 DiffEntry::Active {
                     loc: Location::new(71),
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
         ];
@@ -1609,7 +1591,7 @@ mod tests {
 
         // Segment of 8 ops starting at 64; previous commit at loc 63.
         let overlay =
-            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &[], &Sequential);
+            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &Sequential);
 
         // Verify bits 5 and 10 are cleared in chunk 0.
         let c0 = overlay.get(0).expect("chunk 0 should be dirty");
@@ -1642,13 +1624,13 @@ mod tests {
             key1,
             DiffEntry::Active {
                 loc: Location::new(35),
-                base_old_loc: None,
+                parent_loc: None,
             },
         )];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
         let overlay =
-            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 20, 20, &diff, &[], &Sequential);
+            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 20, 20, &diff, &Sequential);
 
         // Chunk 0 should be materialized and preserve the parent's first 20 bits.
         let c0 = overlay.get(0).expect("chunk 0 should be in overlay");
@@ -1675,32 +1657,21 @@ mod tests {
             }
             base.prune_to_bit(bits);
 
-            // Cross worker boundaries in both directions. Some clears hit the last bytes
-            // of a chunk, and a nearer deletion shadows an older active entry.
-            let active = |loc, old| DiffEntry::<mmr::Family>::Active {
-                loc: Location::new(loc),
-                base_old_loc: Some(Location::new(old)),
-            };
-            let deleted = |old| DiffEntry::<mmr::Family>::Deleted {
-                base_old_loc: Some(Location::new(old)),
-            };
-            let far = vec![
-                (1, active(bits + 3, bits + 1)),
-                (2, active(bits + 4, bits + 2)),
-            ];
-            let near = vec![(1, deleted(bits + 1)), (2, active(4 * bits - 1, bits + 2))];
-            let ancestors = [Arc::new(near), Arc::new(far)];
+            // The first two holes correspond to a recreation and a move to a later chunk.
             let diff: Vec<_> = (0..bits)
                 .map(|key| {
-                    let old = if key == 1 || key == 2 {
-                        bits + key
-                    } else {
-                        2 * bits + key
+                    let parent_loc = match key {
+                        1 => None,
+                        2 => Some(Location::new(4 * bits - 1)),
+                        _ => Some(Location::new(2 * bits + key)),
                     };
                     let entry = if key % 5 == 0 {
-                        deleted(old)
+                        DiffEntry::<mmr::Family>::Deleted { parent_loc }
                     } else {
-                        active(start + bits - key, old)
+                        DiffEntry::Active {
+                            loc: Location::new(start + bits - key),
+                            parent_loc,
+                        }
                     };
                     (key, entry)
                 })
@@ -1709,7 +1680,7 @@ mod tests {
             // The serial and split runs must materialize the same set of chunks, byte for byte.
             let len = bits as usize + 3;
             let chunks = explore(|strategy| {
-                build_chunk_overlay(&base, len, start, &diff, &ancestors, strategy).chunks
+                build_chunk_overlay(&base, len, start, &diff, strategy).chunks
             });
             assert!(!chunks.contains_key(&1));
             assert_eq!(chunks[&2], [0; BYTES]);
