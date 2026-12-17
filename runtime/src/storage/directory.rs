@@ -196,7 +196,10 @@ impl Partitions {
         // back, at the cost of closing them inside the turn.
         let path = directory.join(partition);
         let dir = match self.open_dir(&path, partition, name) {
-            Err(Error::BlobOpenFailed(..)) if !unlinked.is_empty() => {
+            Err(Error::BlobOpenFailed(_, _, error))
+                if !unlinked.is_empty()
+                    && matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+            {
                 unlinked.0.clear();
                 self.open_dir(&path, partition, name)?
             }

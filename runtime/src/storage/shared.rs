@@ -681,14 +681,15 @@ pub(super) async fn check_batch_after<S: crate::Storage>(
 pub(super) async fn check_batch_pressure<S: crate::Storage>(
     storage: &S,
     partitions: &Arc<Partitions>,
+    errno: i32,
+    directory: &Path,
 ) {
     let removal = |name: &[u8]| ("partition".to_string(), name.to_vec());
     for name in [b"a", b"b"] {
         drop(storage.open("partition", name).await.unwrap());
     }
 
-    // Hold the batch once it has unlinked its first blob, then fail its next directory
-    // open as a descriptor limit would.
+    // Fail the next directory open while the batch holds an unlinked file.
     let (entering, release) = pause_sync(partitions);
     let removed = storage
         .start_remove_many(vec![removal(b"a"), removal(b"b")], None)
@@ -697,14 +698,23 @@ pub(super) async fn check_batch_pressure<S: crate::Storage>(
     partitions.sync_hook.lock().fail_open = Some(Error::BlobOpenFailed(
         "partition".to_string(),
         "directory".to_string(),
-        Arc::new(io::Error::from_raw_os_error(libc::EMFILE)),
+        Arc::new(io::Error::from_raw_os_error(errno)),
     ));
     release.send(()).unwrap();
 
-    // The batch met the failure and still removed both blobs.
-    removed.await.unwrap();
+    let result = removed.await;
     assert!(partitions.sync_hook.lock().fail_open.is_none());
-    assert!(storage.scan("partition").await.unwrap().is_empty());
+    let partition = directory.join("partition");
+    assert!(!partition.join(hex(b"a")).try_exists().unwrap());
+    if errno == libc::EIO {
+        assert!(
+            matches!(result, Err(Error::BlobOpenFailed(_, _, e)) if e.raw_os_error() == Some(errno))
+        );
+        assert!(partition.join(hex(b"b")).try_exists().unwrap());
+    } else {
+        result.unwrap();
+        assert!(!partition.join(hex(b"b")).try_exists().unwrap());
+    }
 }
 
 pub(super) async fn check_batch_failures<S: crate::Storage>(

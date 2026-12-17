@@ -1198,15 +1198,18 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A batch that cannot open its partition directory while it holds unlinked blobs open, as
-    /// when they hold the last descriptors, closes them and opens the directory again.
+    /// Releasing held descriptors can only help with descriptor exhaustion.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_remove_reopens_directory_after_closing_held_blobs() {
+    async fn test_removal_batch_pressure(
+        #[values(libc::EMFILE, libc::ENFILE, libc::EIO)] errno: i32,
+    ) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_reopen_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            shared::check_batch_pressure(&storage, &storage.partitions).await;
+            shared::check_batch_pressure(&storage, &storage.partitions, errno, &storage_directory)
+                .await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })

@@ -3494,11 +3494,11 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[test]
-    fn test_removal_batch_pressure() {
+    #[rstest::rstest]
+    fn test_removal_batch_pressure(#[values(libc::EMFILE, libc::ENFILE, libc::EIO)] errno: i32) {
         let (storage, dir) = create_test_storage();
         iouring::Runner::default().start(|_| async {
-            shared::check_batch_pressure(&storage, &storage.partitions).await;
+            shared::check_batch_pressure(&storage, &storage.partitions, errno, &dir).await;
         });
         drop(storage);
         fs::remove_dir_all(dir).unwrap();
