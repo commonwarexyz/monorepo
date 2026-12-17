@@ -9,9 +9,11 @@ use crate::{
 };
 use commonware_utils::{
     channel::oneshot,
+    futures::Shared,
     sync::{Exclusive, Mutex, Once},
 };
 use futures::{
+    FutureExt as _,
     future::{Either, poll_fn, select},
     pin_mut,
 };
@@ -24,6 +26,7 @@ use std::{
     task::{Context, Poll},
     vec::IntoIter,
 };
+use tokio::task::coop::{Unconstrained, unconstrained};
 use tracing::error;
 
 /// Handle to an asynchronous result.
@@ -424,6 +427,53 @@ where
     }
 }
 
+impl Handle<()> {
+    /// Poll this handle once with the caller's waker.
+    ///
+    /// Use only for bounded completion checks. The poll bypasses the task's
+    /// cooperative budget when one applies.
+    pub fn poll_sync(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
+        unconstrained(self).poll_unpin(cx)
+    }
+
+    /// Let multiple observers wait independently for this handle's result.
+    /// Each poll uses the same scheduling rules as [`Self::poll_sync`].
+    pub fn share_sync(self) -> SyncCompletion {
+        // Shared remembers Pending until the next wake. A scheduling yield here
+        // would hide a delivered result even from a caller with budget left.
+        SyncCompletion(Shared::new(unconstrained(self)))
+    }
+}
+
+/// A sync result shared by all observers.
+///
+/// Clones can wait concurrently. Dropping one leaves the others able to
+/// observe the same result, including a failure.
+#[derive(Clone)]
+#[must_use = "dropping a sync completion discards its result"]
+pub struct SyncCompletion(Shared<Unconstrained<Handle<()>>>);
+
+impl SyncCompletion {
+    /// Return an independent observer. Aborting it only ends that wait.
+    pub fn handle(&self) -> Handle<()> {
+        Handle::from_future(self.clone())
+    }
+
+    /// Check once without consuming the result. Returns `None` if the sync
+    /// is pending or another observer is polling it.
+    pub fn peek(&self) -> Option<Result<(), Error>> {
+        self.clone().now_or_never()
+    }
+}
+
+impl Future for SyncCompletion {
+    type Output = Result<(), Error>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.0.poll_unpin(cx)
+    }
+}
+
 /// Calls [`Handle::abort`] when dropped.
 ///
 /// Supervision ties spawned tasks to their spawning task's lifetime, but work spawned from a plain
@@ -674,6 +724,7 @@ mod tests {
     use super::{AbortOnDrop, Handle, MetricHandle, Panicker};
     use crate::{
         Error, Metrics as _, Runner, Spawner, Supervisor as _, deterministic,
+        mocks::with_last_budget_unit,
         telemetry::metrics::raw::Gauge,
         utils::{abort::AbortHandle, extract_panic_message, reschedule, supervision::Tree},
     };
@@ -681,11 +732,13 @@ mod tests {
     use futures::{FutureExt as _, future, poll};
     use rstest::rstest;
     use std::{
+        future::poll_fn,
         panic::{AssertUnwindSafe, catch_unwind},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
         },
+        task::{Context, Wake, Waker},
     };
 
     const METRIC_PREFIX: &str = "runtime_tasks_running{";
@@ -832,6 +885,99 @@ mod tests {
             assert_eq!(running_tasks_for_label(&metrics, FIRST_LABEL), Some(0));
             assert_eq!(running_tasks_for_label(&metrics, SECOND_LABEL), Some(0));
         });
+    }
+
+    #[test]
+    fn dropping_a_probe_wakes_the_waiter_that_found_it_busy() {
+        #[derive(Default)]
+        struct WakeFlag(AtomicBool);
+
+        impl Wake for WakeFlag {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        // The caller registers after the worker's only wake.
+        //
+        // probe    poll --> Pending -------------------> return, drop
+        // worker               +--> send, wake               |
+        // caller                         poll -> busy <------+ wake
+        let (send, mut receive) = oneshot::channel();
+        let mut send = Some(send);
+        let woke = Arc::new(WakeFlag::default());
+        let waker = Waker::from(woke.clone());
+        let waiting = Arc::new(Mutex::new(None::<Handle<()>>));
+        let caller = waiting.clone();
+        let write = Handle::from_future(poll_fn(move |cx| {
+            let result = receive.poll_unpin(cx);
+            if let Some(send) = send.take() {
+                send.send(Ok(())).unwrap();
+                let mut slot = caller.lock();
+                let waiter = slot.as_mut().unwrap();
+                assert!(
+                    waiter
+                        .poll_sync(&mut Context::from_waker(&waker))
+                        .is_pending()
+                );
+            }
+            result.map(Result::unwrap)
+        }));
+
+        // The worker has no further notifications to send.
+        let probe = write.share_sync();
+        *waiting.lock() = Some(probe.handle());
+        assert!(probe.peek().is_none());
+        drop(probe);
+        let waiter = waiting.lock().take().unwrap();
+        assert!(woke.0.load(Ordering::SeqCst));
+        assert!(matches!(waiter.now_or_never(), Some(Ok(()))));
+    }
+
+    #[test]
+    fn a_budget_yield_cannot_hide_a_failure_from_another_observer() {
+        // One caller has no budget left when it first checks the completed write.
+        with_last_budget_unit(async {
+            let write = Handle::ready(Err(Error::WriteFailed)).share_sync();
+            Handle::ready(Ok(())).await.unwrap();
+            let _ = write.clone().now_or_never();
+            assert!(matches!(write.peek(), Some(Err(Error::WriteFailed))));
+        });
+    }
+
+    #[rstest]
+    fn aborting_a_sync_observer_leaves_the_result_for_others(#[values(false, true)] fail: bool) {
+        // Either caller can drive the wait, but each can abort only its own handle.
+        let (send, receive) = oneshot::channel();
+        let sync = Handle::from_receiver(receive).share_sync();
+        let mut cancelled = sync.handle();
+        let mut other = sync.handle();
+        assert!((&mut cancelled).now_or_never().is_none());
+        assert!((&mut other).now_or_never().is_none());
+        cancelled.abort();
+        assert!(matches!(
+            cancelled.now_or_never(),
+            Some(Err(Error::Aborted))
+        ));
+        assert!(sync.peek().is_none());
+
+        // The writer, the other caller and a late observer see the same result.
+        let outcome = if fail {
+            Err(Error::WriteFailed)
+        } else {
+            Ok(())
+        };
+        send.send(outcome).unwrap();
+        for result in [
+            other.now_or_never(),
+            sync.peek(),
+            sync.handle().now_or_never(),
+        ] {
+            assert!(matches!(
+                (fail, result),
+                (true, Some(Err(Error::WriteFailed))) | (false, Some(Ok(())))
+            ));
+        }
     }
 
     #[test]

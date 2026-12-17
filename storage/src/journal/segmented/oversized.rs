@@ -49,23 +49,28 @@
 //! value-verified in order, and the first invalid value truncates the section's remainder. Markers
 //! trail proven syncs, publishing once a section is durable and idle (or on an empty flush).
 
-#[commonware_macros::stability(ALPHA)]
-use super::glob::Reader;
 use super::{
-    fixed::{Config as FixedConfig, Journal as FixedJournal, Recovery as FixedRecovery},
-    glob::{Config as GlobConfig, Glob, Recovery as GlobRecovery},
+    fixed::{
+        Config as FixedConfig, Journal as FixedJournal, Reader as FixedReader,
+        Recovery as FixedRecovery,
+    },
+    glob::{Config as GlobConfig, Glob, Reader, Recovery as GlobRecovery},
 };
 use crate::{
-    Context, SyncCompletion,
-    journal::{Error, durability::Barrier},
+    Context,
+    journal::{
+        Error,
+        durability::{Barrier, join_syncs},
+    },
     metadata::{Config as MetadataConfig, Error as MetadataError, Metadata},
 };
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
-use commonware_runtime::{Handle, ReadOptions};
+use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, SyncCompletion};
 use commonware_utils::sequence::U64 as SectionKey;
-use futures::{FutureExt as _, future::try_join};
+use futures::future::try_join;
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    future::Future,
     num::NonZeroUsize,
 };
 use tracing::warn;
@@ -115,6 +120,20 @@ pub struct Config<C> {
     pub codec_config: C,
 }
 
+/// Only a new flush makes buffered writes readable. An interrupted flush can still
+/// return the earlier writes whose failure stopped it.
+#[derive(Default)]
+pub(crate) struct Submission {
+    pub(crate) flushed: bool,
+    pub(crate) writes: Vec<SyncCompletion>,
+}
+
+/// A data failure is already fatal. Success and shutdown both need to rule out a
+/// completed marker failure before the caller can proceed or stop cleanly.
+const fn check_marker_after(data: &Result<(), RError>) -> bool {
+    matches!(data, Ok(()) | Err(RError::Closed | RError::Aborted))
+}
+
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
 struct Tracking<E: Context> {
     /// Per-section committed item counts, including staged updates awaiting marker persistence.
@@ -125,7 +144,7 @@ struct Tracking<E: Context> {
 
     /// Joint index/value durability proofs whose item counts are not yet fully published as
     /// markers.
-    barriers: BTreeMap<u64, Barrier>,
+    barriers: BTreeMap<u64, Barrier<2>>,
 }
 
 impl<E: Context> Tracking<E> {
@@ -155,7 +174,7 @@ impl<E: Context> Tracking<E> {
     ///
     /// A staged floor never exceeds durably synced data, so it is the newest boundary a
     /// replacement barrier may claim without observing a completed sync.
-    fn barrier(&mut self, section: u64) -> &mut Barrier {
+    fn barrier(&mut self, section: u64) -> &mut Barrier<2> {
         self.barriers.entry(section).or_insert_with(|| {
             let floor = self
                 .metadata
@@ -166,14 +185,22 @@ impl<E: Context> Tracking<E> {
         })
     }
 
+    /// Include only the receipts covered by this request.
+    fn writes(&self, sections: &BTreeSet<u64>) -> impl Iterator<Item = SyncCompletion> {
+        sections
+            .iter()
+            .filter_map(|section| self.barriers.get(section))
+            .flat_map(Barrier::writes)
+    }
+
     /// Observe an in-flight marker without blocking and discard proofs it published.
     ///
     /// Returns whether a marker generation is still in flight.
     fn observe_marker_sync(&mut self) -> Result<bool, Error> {
-        let Some(completion) = self.marker_sync_pending.as_mut() else {
+        let Some(completion) = &self.marker_sync_pending else {
             return Ok(false);
         };
-        let Some(result) = completion.now_or_never() else {
+        let Some(result) = completion.peek() else {
             return Ok(true);
         };
         result.map_err(|err| Error::Metadata(MetadataError::Runtime(err)))?;
@@ -227,6 +254,31 @@ impl Validation {
             truncations: Vec::new(),
             failed: false,
         }
+    }
+}
+
+/// An owned view of a fixed prefix of a section's index entries and the values they locate.
+///
+/// The view keeps both blobs open across prune and journal drop. Later appends fall outside its
+/// bounds.
+pub(crate) struct SectionReader<B: Blob, I, V: Codec> {
+    index: FixedReader<B, I>,
+    values: Reader<B, V>,
+}
+
+impl<B: Blob, I: Record, V: CodecShared> SectionReader<B, I, V> {
+    /// Check the index entry before reading its value.
+    pub(crate) async fn get(
+        &self,
+        position: u64,
+        matches: impl FnOnce(&I) -> bool,
+    ) -> Result<Option<V>, Error> {
+        let entry = self.index.get(position).await?;
+        if !matches(&entry) {
+            return Ok(None);
+        }
+        let (offset, size) = entry.value_location();
+        self.values.get(offset, size).await.map(Some)
     }
 }
 
@@ -492,7 +544,7 @@ impl<E: Context, I: Record, V: CodecShared> Pending<E, I, V> {
         if tracking.stage_markers(section_lengths(&self.index)?) {
             let marker;
             (tracking.metadata, marker) = tracking.metadata.start_sync().await?;
-            tracking.marker_sync_pending = Some(marker.boxed().shared());
+            tracking.marker_sync_pending = Some(marker.share_sync());
         }
         Ok(Oversized {
             index: self.index,
@@ -654,6 +706,11 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         Ok((self, position))
     }
 
+    /// Return the index entry if it can be read without I/O.
+    pub(crate) fn try_get_sync(&self, section: u64, position: u64) -> Option<I> {
+        self.index.try_get_sync(section, position)
+    }
+
     /// Get entry at position (index entry only, not value).
     pub async fn get(&self, section: u64, position: u64) -> Result<I, Error> {
         self.index.get(section, position).await
@@ -682,7 +739,6 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     ///
     /// Syncs the values but not the index, and publishes no tracked recovery marker. See
     /// [Reader] for the reader's bounds and lifetime.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn value_snapshot(
         mut self,
         section: u64,
@@ -700,95 +756,223 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a section without values.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn start_snapshot(
         self,
         section: u64,
     ) -> Result<(Self, Handle<()>, Reader<E::Blob, V>), Error> {
         let (journal, handle) = self.start_sync(section).await?;
-        let reader = journal.values.capture(section)?;
+        let reader = match journal.values.capture(section) {
+            Ok(reader) => reader,
+            Err(err) => {
+                // A stopped writer or marker can prevent the flush. If capture cannot
+                // return the receipt, surface its error here.
+                if matches!(err, Error::SectionNotFlushed(_)) && journal.tracking.is_some() {
+                    journal.finish_sync(handle).await?;
+                }
+                return Err(err);
+            }
+        };
         Ok((journal, handle, reader))
     }
 
-    /// Start a joint data sync and publish only previously completed tracked boundaries.
+    /// Capture an owned reader of the entries and values currently appended to `section`
+    /// without I/O.
     ///
-    /// The returned handle covers only the requested data syncs. Marker generations trail data
-    /// durability, and a marker failure surfaces as [Error::Metadata] when a later request
-    /// observes it.
+    /// Returns [Error::SectionNotFlushed] if any values or complete index pages
+    /// are still buffered. The reader copies any partial index page.
+    /// See [SectionReader] for the captured bounds and lifetime.
+    pub(crate) fn capture(&self, section: u64) -> Result<SectionReader<E::Blob, I, V>, Error> {
+        Ok(SectionReader {
+            index: self.index.capture(section)?,
+            values: self.values.capture(section)?,
+        })
+    }
+
+    /// Capture an owned reader of the values currently appended to `section` without I/O, as
+    /// [Self::capture] does for the whole section.
+    pub(crate) fn capture_values(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
+        self.values.capture(section)
+    }
+
+    /// Returns the sections that hold values.
+    pub(crate) fn value_sections(&self) -> impl Iterator<Item = u64> + '_ {
+        self.values.sections()
+    }
+
+    /// Surface a completed marker failure when a data error prevents submission.
+    /// If shutdown interrupted the marker, report the data error.
+    pub(crate) fn check_marker_on_data_error(&mut self) -> Result<(), Error> {
+        let tracking = self
+            .tracking
+            .as_mut()
+            .expect("journal must retain its tracking state");
+        match tracking.observe_marker_sync() {
+            Ok(_)
+            | Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Start a joint data sync and publish only previously completed tracked boundaries.
     pub(crate) async fn start_sync_tracked(
         mut self,
         sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<(Self, Handle<()>), Error> {
+    ) -> Result<(Self, Submission), Error> {
         let mut tracking = self
             .tracking
             .take()
-            .expect("tracked sync preserves its recovery state");
-        let marker_pending = tracking.observe_marker_sync()?;
-        let lengths = sections
-            .iter()
-            .map(|&section| Ok((section, self.index.section_len(section)?)))
-            .collect::<Result<Vec<_>, Error>>()?;
-        let ((index, index_handle), (values, values_handle)) = try_join(
-            self.index.start_sync(sections),
-            self.values.start_sync(sections),
-        )
-        .await?;
-        self.index = index;
-        self.values = values;
-        let completion: SyncCompletion =
-            async move { try_join(index_handle, values_handle).await.map(|_| ()) }
-                .boxed()
-                .shared();
+            .expect("journal must track recovery markers");
 
-        // Bind every selected target to the new joint completion. The recorded length becomes
-        // publishable only once this completion is observed to have succeeded.
-        for (section, length) in lengths {
-            tracking.barrier(section).record(length, completion.clone());
+        // A stopped marker rules out new work. Surface ready failures from the selected
+        // writers without waiting for any pending data.
+        let marker_pending = match tracking.observe_marker_sync() {
+            Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+                for write in tracking.writes(sections) {
+                    if let Some(Err(err)) = write.peek()
+                        && !matches!(err, RError::Closed | RError::Aborted)
+                    {
+                        return Err(Error::Runtime(err));
+                    }
+                }
+                self.tracking = Some(tracking);
+                return Ok((self, Submission::default()));
+            }
+            observed => observed?,
+        };
+
+        // A new append must wait for the preceding sync of the same writers. Observe
+        // them before consuming either journal so an interruption leaves both intact.
+        let mut lengths = Vec::with_capacity(sections.len());
+        let mut previous = Vec::new();
+        for &section in sections {
+            let length = self.index.section_len(section)?;
+            lengths.push((section, length));
+            if let Some(barrier) = tracking.barriers.get_mut(&section)
+                && barrier.pending_before(length)
+            {
+                previous.extend(barrier.writes());
+            }
+        }
+        if !previous.is_empty()
+            && let Err(err) = join_syncs(previous).await
+        {
+            let writes = tracking.writes(sections).collect();
+            self.tracking = Some(tracking);
+            self.check_marker_on_data_error()?;
+            if !matches!(err, RError::Closed | RError::Aborted) {
+                return Err(Error::Runtime(err));
+            }
+            return Ok((
+                self,
+                Submission {
+                    flushed: false,
+                    writes,
+                },
+            ));
         }
 
-        // Do not mutate Metadata while its prior generation is in flight. Completed barriers stay
-        // as debt and are published when their section is no longer active, or on an empty flush.
+        // Keep individual receipts until each consumer observes them. A bookkeeping
+        // poll of a stopped writer cannot settle an unfinished sibling's result.
+        //
+        // section 7    index 7 + value 7 -> marker 7
+        // section 8    index 8 + value 8 -> marker 8
+        // caller       all four writes   -> durability
+        let mut data = Submission::default();
+        if !sections.is_empty() {
+            let ((index, index_writes), (values, value_writes)) = try_join(
+                self.index.start_syncs(sections),
+                self.values.start_syncs(sections),
+            )
+            .await?;
+            self.index = index;
+            self.values = values;
+            let mut index = index_writes.into_iter().peekable();
+            let mut values = value_writes.into_iter().peekable();
+            data.flushed = true;
+            data.writes.reserve(index.len() + values.len());
+            for (section, length) in lengths {
+                let writes = [&mut index, &mut values].map(|receipts| {
+                    receipts
+                        .next_if(|(id, _)| *id == section)
+                        .map(|(_, handle)| handle.share_sync())
+                });
+                data.writes.extend(writes.iter().flatten().cloned());
+                tracking.barrier(section).record_writes(length, writes);
+            }
+            assert!(
+                index.len() == 0 && values.len() == 0,
+                "each write must match a requested section"
+            );
+        }
+
+        // Defer marker updates while a metadata sync is in flight. A later sync can publish
+        // completed boundaries for sections it omits. An empty flush can publish all of them.
         if !marker_pending {
             let publish = tracking
                 .barriers
                 .iter_mut()
-                .filter(|(section, _)| !active.contains(section))
+                .filter(|(section, _)| !sections.contains(section))
                 .map(|(&section, barrier)| (section, barrier.boundary()))
                 .collect::<Vec<_>>();
             if tracking.stage_markers(publish) {
                 let handle;
                 (tracking.metadata, handle) = tracking.metadata.start_sync().await?;
-                tracking.marker_sync_pending = Some(handle.boxed().shared());
+                tracking.marker_sync_pending = Some(handle.share_sync());
             }
         }
 
         self.tracking = Some(tracking);
-        Ok((self, Handle::from_future(completion)))
+        Ok((self, data))
     }
 
-    /// Block until the selected data syncs are durable, surfacing any marker failure the
-    /// completed generation already exposed.
-    pub(crate) async fn sync_tracked(
-        self,
-        sections: &BTreeSet<u64>,
-        active: &BTreeSet<u64>,
-    ) -> Result<Self, Error> {
-        let (mut journal, handle) = self.start_sync_tracked(sections, active).await?;
-        handle.await?;
-        journal
+    /// A detached observer checks the marker current at submission. A later
+    /// request can advance the journal to a different generation.
+    pub(crate) fn sync_handle(
+        &self,
+        data: impl Future<Output = Result<(), RError>> + Send + 'static,
+    ) -> Handle<()> {
+        let marker = self
             .tracking
-            .as_mut()
-            .expect("tracking mode is preserved")
-            .observe_marker_sync()?;
-        Ok(journal)
+            .as_ref()
+            .expect("journal must track recovery markers")
+            .marker_sync_pending
+            .clone();
+        Handle::from_future(async move {
+            let result = data.await;
+            if check_marker_after(&result)
+                && let Some(status) = marker.as_ref().and_then(SyncCompletion::peek)
+            {
+                status?;
+            }
+            result
+        })
+    }
+
+    /// A blocking sync owns the journal and can retire a completed marker.
+    /// Neither path waits for a trailing marker.
+    pub(crate) async fn finish_sync(
+        mut self,
+        data: impl Future<Output = Result<(), RError>>,
+    ) -> Result<Self, Error> {
+        let result = data.await;
+        if check_marker_after(&result) {
+            self.tracking
+                .as_mut()
+                .expect("journal must retain its tracking state")
+                .observe_marker_sync()?;
+        }
+        result?;
+        Ok(self)
     }
 
     /// Sync both journals for the given `sections`.
     pub async fn sync(mut self, sections: impl crate::Sections) -> Result<Self, Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            return journal.finish_sync(join_syncs(sync.writes)).await;
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
@@ -799,16 +983,19 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
 
     /// Start syncing both journals for the given `sections`.
     ///
-    /// The returned handle completes once both journals' syncs complete, failing with the first
-    /// error encountered. An error reported by the returned [Handle] is fatal to the journal:
-    /// the caller must stop using the returned journal.
+    /// The returned [Handle] succeeds only after both data syncs. If a worker stops, an already
+    /// available failure takes precedence over shutdown. A tracked journal also checks
+    /// for a failed recovery marker without waiting for a pending marker to finish.
+    /// Any handle error is fatal to the returned journal.
     pub async fn start_sync(
         mut self,
         sections: impl crate::Sections,
     ) -> Result<(Self, Handle<()>), Error> {
         if self.tracking.is_some() {
             let sections = sections.sections().collect::<BTreeSet<_>>();
-            return self.start_sync_tracked(&sections, &sections).await;
+            let (journal, sync) = self.start_sync_tracked(&sections).await?;
+            let handle = journal.sync_handle(join_syncs(sync.writes));
+            return Ok((journal, handle));
         }
 
         let sections = sections.sections().collect::<Vec<_>>();
@@ -821,9 +1008,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         self.values = values;
         Ok((
             self,
-            Handle::from_future(
-                async move { try_join(index_handle, values_handle).await.map(|_| ()) },
-            ),
+            Handle::from_future(join_syncs([index_handle, values_handle])),
         ))
     }
 
@@ -876,11 +1061,12 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
                 removed |= !keep;
                 keep
             });
+            tracking.barriers = tracking.barriers.split_off(&min);
             if removed {
                 tracking.metadata = tracking.metadata.sync().await?;
                 tracking.marker_sync_pending = None;
+                tracking.retire_published();
             }
-            tracking.barriers = tracking.barriers.split_off(&min);
             self.tracking = Some(tracking);
         }
 
@@ -1078,8 +1264,8 @@ mod tests {
     use commonware_cryptography::Crc32;
     use commonware_macros::test_traced;
     use commonware_runtime::{
-        Blob as _, BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _,
-        Storage as _, Supervisor as _, WriteOptions,
+        BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _, Storage as _,
+        Supervisor as _, WriteOptions,
         buffer::paged::{CHECKSUM_SIZE, CacheRef, corrupt_page},
         deterministic::{self, FaultConfig, PartialWriteMode, WriteConfig},
         mocks::{
@@ -1404,6 +1590,37 @@ mod tests {
             .finish()
             .await
             .expect("failed to finish tracked replay")
+    }
+
+    #[test_traced]
+    fn prune_retires_the_markers_it_persists() {
+        deterministic::Runner::default().start(|context| async move {
+            // A single data sync leaves one proof per section.
+            let mut journal = init_tracked(&context, test_cfg(), "prune-markers").await;
+            for section in 0..4 {
+                (journal, _, _, _) = journal
+                    .append(section, TestEntry::new(section, 0, 0), &[1; 16])
+                    .await
+                    .unwrap();
+            }
+            journal = journal.sync_all().await.unwrap();
+
+            // Prune persists the staged floors before a clean start can observe the marker.
+            let (journal, _) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+            assert!(
+                journal
+                    .tracking
+                    .as_ref()
+                    .unwrap()
+                    .marker_sync_pending
+                    .is_some()
+            );
+            let (journal, removed) = journal.prune(1).await.unwrap();
+            assert!(removed);
+            let tracking = journal.tracking.as_ref().unwrap();
+            assert!(tracking.marker_sync_pending.is_none());
+            assert!(tracking.barriers.is_empty());
+        });
     }
 
     #[test_traced]
@@ -1776,10 +1993,8 @@ mod tests {
                             .unwrap();
                     }
                     journal = journal.sync_all().await.unwrap();
-                    journal = journal
-                        .sync_tracked(&BTreeSet::new(), &BTreeSet::new())
-                        .await
-                        .unwrap();
+                    let (next, sync) = journal.start_sync_tracked(&BTreeSet::new()).await.unwrap();
+                    journal = next.finish_sync(join_syncs(sync.writes)).await.unwrap();
                     if let Some(marker) = &journal.tracking.as_ref().unwrap().marker_sync_pending {
                         marker.clone().await.unwrap();
                     }
@@ -1831,6 +2046,132 @@ mod tests {
                 drop(journal.sync_markers().await.unwrap());
             });
         }
+    }
+
+    /// A stopped marker must not hide a failure from a previous sync of a selected section.
+    #[rstest]
+    #[test_traced]
+    fn stopped_marker_checks_selected_writes(#[values(false, true)] blocking: bool) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Section zero leaves a proof for the next request to publish.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let journal = open_tracked(delayed, test_cfg()).await.unwrap();
+            let (journal, ..) = journal
+                .append(0, TestEntry::new(0, 0, 0), &[1; 16])
+                .await
+                .unwrap();
+            let journal = drive_pending_syncs(&pending, journal.sync(0))
+                .await
+                .unwrap();
+
+            // Leave one data writer parked and fail the other before the marker stops.
+            let (journal, ..) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[2; 16])
+                .await
+                .unwrap();
+            let (journal, handle) = journal.start_sync(1).await.unwrap();
+            drop(handle);
+            let _parked = next_pending_sync(&pending);
+            next_pending_sync(&pending)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            next_pending_sync(&pending)
+                .release
+                .send(Err(RError::Aborted))
+                .unwrap();
+            let starts = pending.starts();
+
+            // Both public sync paths must report the data failure without starting more I/O.
+            let error = if blocking {
+                journal.sync(1).await.map(drop).unwrap_err()
+            } else {
+                match journal.start_sync(1).await {
+                    Ok((_journal, handle)) => Error::Runtime(handle.await.unwrap_err()),
+                    Err(err) => err,
+                }
+            };
+            assert!(
+                matches!(error, Error::Runtime(RError::WriteFailed)),
+                "{error:?}"
+            );
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    #[rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn start_snapshot_reports_ended_marker(#[case] ended: RError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Persist section zero and hold only its recovery marker.
+            let pending = PendingSyncs::default();
+            pending.unblock();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let journal = open_tracked(delayed, test_cfg()).await.unwrap();
+            let (journal, ..) = journal
+                .append(0, TestEntry::new(0, 0, 0), &[1; 16])
+                .await
+                .unwrap();
+            let journal = journal.sync(0).await.unwrap();
+            pending.arm();
+            let (journal, handle) = journal.start_sync([]).await.unwrap();
+            drop(handle);
+            let marker = next_pending_sync(&pending);
+
+            // Shutdown prevents the flush needed to capture section one.
+            let (journal, ..) = journal
+                .append(1, TestEntry::new(1, 0, 0), &[2; 16])
+                .await
+                .unwrap();
+            marker.release.send(Err(ended.clone())).unwrap();
+            let starts = pending.starts();
+            let error = journal.start_snapshot(1).await.map(drop).unwrap_err();
+            assert!(
+                matches!(&error, Error::Metadata(MetadataError::Runtime(err))
+                    if std::mem::discriminant(err) == std::mem::discriminant(&ended)),
+                "capture must report the marker interruption: {error:?}"
+            );
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    #[test_traced]
+    fn start_snapshot_reports_interrupted_writer() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Buffer another value behind the first section sync.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let journal = open_tracked(delayed, test_cfg()).await.unwrap();
+            let (journal, ..) = journal
+                .append(0, TestEntry::new(1, 0, 0), &[1; 16])
+                .await
+                .unwrap();
+            let (journal, first) = journal.start_sync(0).await.unwrap();
+            drop(first);
+            let (journal, ..) = journal
+                .append(0, TestEntry::new(2, 0, 0), &[2; 16])
+                .await
+                .unwrap();
+
+            // The writer's error explains why there is no flushed view to return.
+            drop(next_pending_sync(&pending).release);
+            assert!(matches!(
+                journal.start_snapshot(0).await,
+                Err(Error::Runtime(RError::Closed))
+            ));
+        });
     }
 
     /// A snapshot reads its values before its sync completes and starts no sync beyond the joint

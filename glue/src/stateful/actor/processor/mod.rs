@@ -7,25 +7,21 @@
 //! the application's `finalized` hook returns, so descendants can fork from it while the
 //! databases change.
 //!
-//! - Prepare and propose: the [`Application`] builds on batches forked from the parent's cached
-//!   state, or from the applied databases when the parent is the branch anchor. The built state
-//!   must match the block's commitments, and it is cached.
-//! - Verify: [`Application::process`] processes the block on its parent's state as a
-//!   [`Finality::Candidate`]. The block is valid if the application accepts it and the result
-//!   matches its commitments. A cached state answers later verifications of its block.
-//! - Recovery: when a parent's state is not cached (for example after a restart), the parent and
-//!   its missing ancestors are processed in height order as candidates, starting above the
-//!   nearest cached ancestor or the branch anchor. A recovered state is cached only if it matches
-//!   its block's commitments. Concurrent requests that need the same block's state, including a
-//!   verification of that block, share one processing call.
-//! - Finalization: processing of the finalized block and of competing branches finishes before
-//!   the block's state is applied, while processing of its descendants may continue. The caller
-//!   coordinates durability, so one database barrier can cover several finalizations.
+//! - The [`Application`] builds a proposal in a child task. The actor checks its parent, round and
+//!   state commitments before caching it. If the parent loses its branch, storage or the cache
+//!   rejects the proposal.
+//! - [`Application::process`] verifies a block as a [`Finality::Candidate`] on its parent's state.
+//!   A successful result must match the block's commitments. Later verifications can reuse it.
+//! - To recover a missing parent, replay candidates in height order from the nearest cached
+//!   ancestor or the branch anchor. Requests for the same block share one processing call.
+//! - Finalization discards competing branches before waiting for the winner's processing. If it
+//!   starts a durability barrier, it publishes snapshots before the `finalized` hook. One barrier
+//!   can cover several finalizations.
 
 use crate::stateful::{
-    Application, Finality, Input, Proposed, PruneConfig,
+    Application, ExecutionError, Finality, Proposed, PruneConfig,
     actor::{BlockDigest, SyncTargets, core::Proposal, metrics::Metrics as StatefulMetrics},
-    db::{Anchor, Barrier, DatabaseSet},
+    db::{Anchor, Barrier, Closed, DatabaseSet, Publisher, SnapshotsOf},
 };
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -36,87 +32,72 @@ use commonware_consensus::{
     types::{Height, Round},
 };
 use commonware_cryptography::{Digested, Digestible, certificate::Verifier as CertificateVerifier};
-use commonware_macros::select;
+use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Supervisor,
+    Clock, Spawner,
+    signal::Signal,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
-use commonware_utils::{Array, Widen, channel::fallible::OneshotExt, sync::Mutex};
+use commonware_utils::{
+    Array, Widen,
+    sync::{Mutex, Notify},
+};
 use futures::{
     FutureExt as _,
-    future::{BoxFuture, Shared, WeakShared},
+    future::{BoxFuture, Either, Ready, Shared, WeakShared, ready},
 };
 use rand_core::Rng;
 use std::{
     collections::{BTreeMap, HashSet, VecDeque},
-    future::{Future, poll_fn},
-    hash::Hash,
-    sync::Arc,
+    future::{Future, pending, poll_fn},
+    pin::pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Poll, Waker},
 };
 use tracing::{Instrument as _, debug, info_span, warn};
 
 mod verifier;
-pub(super) use verifier::{Prepared, Verifier};
+pub(super) use verifier::{Next, Prepared, Verifier};
 
 type PendingBatches<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>::Merkleized;
 type Unmerkleized<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>::Unmerkleized;
-type PendingMap<A, E> = BTreeMap<BlockDigest<A, E>, PendingEntry<A, E>>;
-type FlightResult = Result<(), PrepareBatchesError>;
+type Readers<A, E> = <<A as Application<E>>::Databases as DatabaseSet<E>>::Readers;
 
-/// Candidate processing of one block, awaited by every request that needs the block's state.
+const DATABASES_LOST: &str =
+    "database set used after an interrupted mutation, which must have stopped the actor";
+type PendingMap<A, E> = BTreeMap<BlockDigest<A, E>, PendingEntry<A, E>>;
+
+/// A waiter can tell a discarded fork from an earlier winner after both leave the cache. Keeping
+/// the flag retains no batches or ancestors.
+type Discarded = Arc<AtomicBool>;
+type FlightResult = Result<Option<Discarded>, PrepareBatchesError>;
+
+/// Processing of one block, awaited by every request that needs the block's state.
 ///
-/// The processing stays alive while any handle does, and dropping the last handle cancels it.
-/// Every handle that awaits a completed flight receives its result.
+/// Requests and finalization drive shared candidate processing. The processor drives a
+/// finalized reconstruction itself, and requests wait for its block to become the anchor.
 type Flight = Shared<BoxFuture<'static, FlightResult>>;
 
-/// The block whose shared processing a request has joined.
-#[derive(Clone, Copy)]
-pub(super) struct ExecutionStep<D> {
-    pub(super) digest: D,
-    pub(super) parent: D,
-    pub(super) round: Round,
-}
-
-/// How an execution step crosses a maintenance boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Disposition {
-    /// Continue polling work proven to descend from the finalized block.
-    Retain,
-    /// Finish this step before maintenance proceeds.
-    Join,
-    /// Reject work whose parent or round is incompatible with the finalized branch.
-    Reject,
-}
-
-/// Snapshot of the cached state that remains valid once one finalized block is applied.
-pub(super) struct FinalizationBoundary<D> {
-    digest: D,
+/// A parent can lose its branch before its child's processing has produced
+/// any state to evict. Keep the parent's flag without retaining its batches.
+///
+/// ```text
+///     cached A --> processing B --> caller waiting for B to verify C
+///       |               |
+///     discard A --------+---------> C cannot succeed
+/// ```
+struct RegisteredFlight {
+    work: WeakShared<BoxFuture<'static, FlightResult>>,
+    height: Height,
     round: Round,
-    compatible: HashSet<D>,
+    parent: Option<Discarded>,
 }
 
-impl<D: Copy + Eq + Hash> FinalizationBoundary<D> {
-    /// Classifies one execution step against the incoming finalized branch.
-    pub(super) fn disposition(&self, step: &ExecutionStep<D>) -> Disposition {
-        if step.digest == self.digest {
-            Disposition::Join
-        } else if step.round > self.round && self.compatible.contains(&step.parent) {
-            Disposition::Retain
-        } else {
-            Disposition::Reject
-        }
-    }
-
-    /// Allows a completed descendant to become the parent of another retained step.
-    pub(super) fn completed(&mut self, step: &ExecutionStep<D>) {
-        assert_eq!(self.disposition(step), Disposition::Retain);
-        self.compatible.insert(step.digest);
-    }
-}
-
-/// Missing blocks between cached or applied state and a requested block, processed oldest first.
+/// A contiguous path to cached or finalized history, processed oldest first.
 struct ReplayPath<B: Block> {
     /// Missing blocks, newest first, so the next block to process is at the end.
     blocks: Vec<Digested<B>>,
@@ -137,9 +118,22 @@ struct PendingEntry<A, E>
 where
     A: Application<E>,
 {
+    height: Height,
     round: Round,
     parent: BlockDigest<A, E>,
     merkleized: PendingBatches<A, E>,
+    discarded: Discarded,
+}
+
+/// Acquisitions that hold this block or need it as a parent.
+/// A confirmed loss remains decisive until the last of them leaves.
+#[derive(Default)]
+struct Interest {
+    waiters: usize,
+    /// A second request or finalization can establish the missing block's position.
+    position: Option<(Height, Round)>,
+    /// The block's own loss or the flag of the parent it used for processing.
+    discarded: Option<Discarded>,
 }
 
 /// Speculative state shared by the processor and its verifiers.
@@ -149,12 +143,18 @@ where
 {
     /// Merkleized state for unfinalized blocks and the root of an active finalization.
     pending: PendingMap<A, E>,
-    /// Candidate processing in flight, at most one per block digest. Requests can share a call
-    /// because the digest commits to the block's embedded context. Each flight removes its own
-    /// entry when it completes or is cancelled, so the map holds only live flights.
-    flights: BTreeMap<BlockDigest<A, E>, WeakShared<BoxFuture<'static, FlightResult>>>,
-    /// The branch anchor. During finalization its batch also stays in `pending`.
+    /// Only blocked acquisitions need evidence beyond the lifetime of a cache entry.
+    interests: BTreeMap<BlockDigest<A, E>, Interest>,
+    /// At most one processing call per digest. The digest commits to the block's context.
+    /// The owner removes the entry when processing completes or is cancelled.
+    flights: BTreeMap<BlockDigest<A, E>, RegisteredFlight>,
+    /// The newest finalized block with forkable state. Its batch stays in `pending`
+    /// from capture through the end of its finalized hook.
     branch: Anchor<BlockDigest<A, E>>,
+    /// The selected block while its batches are being prepared. The old anchor can
+    /// still supply the batches needed to process it.
+    incoming: Option<Anchor<BlockDigest<A, E>>>,
+    advanced: Arc<Notify>,
 }
 
 impl<A, E> ExecutionState<A, E>
@@ -163,6 +163,32 @@ where
 {
     fn speculative_len(&self) -> usize {
         self.pending.len() - usize::from(self.pending.contains_key(&self.branch.digest))
+    }
+
+    fn register(
+        &mut self,
+        digest: BlockDigest<A, E>,
+        height: Height,
+        round: Round,
+        parent: BlockDigest<A, E>,
+        flight: &Flight,
+    ) {
+        let work = flight
+            .downgrade()
+            .expect("a new flight must not have completed");
+        let parent = self
+            .pending
+            .get(&parent)
+            .map(|entry| entry.discarded.clone());
+        self.flights.insert(
+            digest,
+            RegisteredFlight {
+                work,
+                height,
+                round,
+                parent,
+            },
+        );
     }
 
     /// Returns `digest` and its pending descendants in later rounds.
@@ -197,12 +223,12 @@ where
     }
 }
 
-/// Databases, speculative state, and metrics shared by the processor and its verifiers.
+/// Database readers, speculative state, and metrics shared by the processor and its verifiers.
 struct Execution<E, A>
 where
     A: Application<E>,
 {
-    databases: A::Databases,
+    readers: Readers<A, E>,
     state: Arc<Mutex<ExecutionState<A, E>>>,
     metrics: StatefulMetrics,
     warmer: Arc<Mutex<Warmer>>,
@@ -223,10 +249,44 @@ where
 {
     fn clone(&self) -> Self {
         Self {
-            databases: self.databases.clone(),
+            readers: self.readers.clone(),
             state: self.state.clone(),
             metrics: self.metrics.clone(),
             warmer: self.warmer.clone(),
+        }
+    }
+}
+
+/// Registers the two digests a parked acquisition can already identify.
+///
+/// ```text
+///      missing parent <--- held child
+///            |                 |
+///      either discarded -> reject
+/// ```
+struct ParentWait<'a, A, E>
+where
+    A: Application<E>,
+{
+    state: &'a Mutex<ExecutionState<A, E>>,
+    digests: &'a [BlockDigest<A, E>; 2],
+}
+
+impl<A, E> Drop for ParentWait<'_, A, E>
+where
+    A: Application<E>,
+{
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        for digest in self.digests {
+            let interest = state
+                .interests
+                .get_mut(digest)
+                .expect("waiting acquisition must be registered");
+            interest.waiters -= 1;
+            if interest.waiters == 0 {
+                state.interests.remove(digest);
+            }
         }
     }
 }
@@ -248,7 +308,17 @@ where
     A: Application<E>,
 {
     fn drop(&mut self) {
-        self.state.lock().flights.remove(&self.digest);
+        // Waiters keep the block's position and its base's fate even when
+        // processing ends before finalization chooses a branch.
+        let mut state = self.state.lock();
+        if let Some(flight) = state.flights.remove(&self.digest)
+            && let Some(interest) = state.interests.get_mut(&self.digest)
+        {
+            interest.position = Some((flight.height, flight.round));
+            if let Some(parent) = flight.parent {
+                interest.discarded.get_or_insert(parent);
+            }
+        }
     }
 }
 
@@ -259,6 +329,12 @@ pub(super) enum PrepareBatchesError {
     Invalid,
     /// Ancestry ended before the required state could be recovered.
     Incomplete,
+    /// The anchor advanced beyond the requested state. A verification can still
+    /// compare its block with canonical history. A build needs forkable state.
+    Stale,
+    /// A read found the database closed, or the application task ended on
+    /// cancellation or shutdown. The request ends without an answer.
+    Closed,
 }
 
 /// Result of applying a newly finalized block.
@@ -268,6 +344,16 @@ pub(super) struct Applied<T> {
 
     /// Prune that became due with this finalization.
     pub(super) prune: Option<Prune<T>>,
+}
+
+/// Panics with `failure` during normal operation. Shutdown can interrupt storage, so log the
+/// failure and stay pending if `stopped` has fired.
+async fn fail_unless_stopped<T>(stopped: Signal, failure: String) -> T {
+    if stopped.now_or_never().is_some() {
+        warn!(failure, "abandoning a failed operation during shutdown");
+        return std::future::pending().await;
+    }
+    panic!("{failure}");
 }
 
 /// Marshal and database prune targets selected from finalized history.
@@ -284,18 +370,16 @@ impl<T> Prune<T> {
     ///
     /// The caller must ensure a completed database barrier covers `barrier_height` and that no
     /// database barrier is active.
-    pub(super) async fn run<E, DBs, S, V, N>(
-        self,
-        databases: &DBs,
-        marshal: &MarshalMailbox<S, V, N>,
-    ) where
+    async fn run<E, DBs, S, V, N>(self, databases: DBs, marshal: &MarshalMailbox<S, V, N>) -> DBs
+    where
         DBs: DatabaseSet<E, SyncTargets = T>,
         S: CertificateVerifier,
         V: MarshalVariant,
         N: Array,
     {
-        databases.prune(&self.qmdb_target).await;
+        let databases = databases.prune(&self.qmdb_target).await;
         marshal.prune(self.marshal_height);
+        databases
     }
 }
 
@@ -390,22 +474,48 @@ impl<T: Clone> Pruning<T> {
     }
 }
 
+/// A build can fail before the runtime finishes dropping its application clone.
+/// The actor needs both the first error and a wakeup independent of task completion.
+#[derive(Default)]
+pub(super) struct BuildFailure {
+    message: OnceLock<String>,
+    pub(super) ready: Notify,
+}
+
+impl BuildFailure {
+    fn record(&self, message: String) {
+        if self.message.set(message).is_ok() {
+            self.ready.notify_one();
+        }
+    }
+
+    pub(super) fn check(&self, context: &impl Spawner) {
+        if let Some(message) = self.message.get()
+            && context.stopped().now_or_never().is_none()
+        {
+            panic!("{message}");
+        }
+    }
+}
+
 /// Speculative execution and finalized-state application for a running stateful actor.
-pub(super) struct Processor<E, A, T>
+pub(super) struct Processor<E, A>
 where
     A: Application<E>,
 {
     app: A,
+    /// The database set, absent once a mutation was interrupted.
+    databases: Option<A::Databases>,
     execution: Execution<E, A>,
+    build_failure: Arc<BuildFailure>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
-    strategy: T,
+    publisher: Publisher<SnapshotsOf<A::Databases, E>>,
 }
 
-impl<E, A, T> Processor<E, A, T>
+impl<E, A> Processor<E, A>
 where
-    E: Supervisor + Clock,
+    E: Spawner + Clock,
     A: Application<E>,
-    T: Strategy,
 {
     /// Creates a processor whose `databases` hold the applied state of `anchor`.
     pub(super) fn new(
@@ -414,22 +524,27 @@ where
         anchor: Anchor<BlockDigest<A, E>>,
         metrics: StatefulMetrics,
         pruning: Option<Pruning<SyncTargets<A, E>>>,
-        strategy: T,
+        publisher: Publisher<SnapshotsOf<A::Databases, E>>,
     ) -> Self {
         Self {
             app,
             execution: Execution {
-                databases,
+                readers: databases.readers(),
                 state: Arc::new(Mutex::new(ExecutionState {
                     pending: BTreeMap::new(),
+                    interests: BTreeMap::new(),
                     flights: BTreeMap::new(),
                     branch: anchor,
+                    incoming: None,
+                    advanced: Arc::new(Notify::new()),
                 })),
                 metrics,
                 warmer: Arc::default(),
             },
+            databases: Some(databases),
+            build_failure: Arc::default(),
             pruning,
-            strategy,
+            publisher,
         }
     }
 
@@ -445,37 +560,61 @@ where
         Verifier {
             app: self.app.clone(),
             execution: self.execution.clone(),
+            build_failure: self.build_failure.clone(),
         }
     }
 
-    /// Returns whether no candidate processing is in flight.
-    pub(super) fn flights_idle(&self) -> bool {
-        self.execution.state.lock().flights.is_empty()
+    /// Returns read-only handles to the database set.
+    pub(super) fn readers(&self) -> Readers<A, E> {
+        self.execution.readers.clone()
     }
 
-    /// Snapshots the cached state that remains valid once `block` is finalized.
-    pub(super) fn boundary(
-        &self,
-        block: &Digested<A::Block>,
-    ) -> FinalizationBoundary<BlockDigest<A, E>> {
-        let digest = block.digest();
-        let round = block.context().round();
-        let state = self.execution.state.lock();
-        FinalizationBoundary {
-            digest,
-            round,
-            compatible: state.descendants(digest, round),
-        }
+    /// Takes the database set for a by-value mutation. Until the caller restores it, the set
+    /// counts as lost.
+    const fn take_databases(&mut self) -> A::Databases {
+        self.databases.take().expect(DATABASES_LOST)
     }
 
-    /// Returns a reference to the database set.
-    pub(super) const fn databases(&self) -> &A::Databases {
-        &self.execution.databases
+    /// Prunes the databases and marshal to `prune`'s targets (see [`Prune::run`]).
+    #[boxed]
+    pub(super) async fn prune<S, V, N>(
+        &mut self,
+        prune: Prune<SyncTargets<A, E>>,
+        marshal: &MarshalMailbox<S, V, N>,
+    ) where
+        S: CertificateVerifier,
+        V: MarshalVariant,
+        N: Array,
+    {
+        let databases = self.take_databases();
+        self.databases = Some(prune.run(databases, marshal).await);
     }
 
     /// Returns the current branch anchor.
     pub(super) fn branch_anchor(&self) -> Anchor<BlockDigest<A, E>> {
         self.execution.branch_anchor()
+    }
+
+    /// Capture a snapshot of the database set's applied state and publish it at the branch
+    /// anchor's height.
+    #[boxed]
+    pub(super) async fn publish_snapshot(&mut self) {
+        let (databases, snapshots) = self.take_databases().snapshot().await;
+        self.databases = Some(databases);
+        self.publisher
+            .publish(self.execution.branch_anchor().height, snapshots);
+    }
+
+    /// Capture and publish applied state, and start the barrier that makes it durable.
+    ///
+    /// The caller must await the previous barrier before starting another.
+    #[boxed]
+    pub(super) async fn start_sync(&mut self) -> Barrier {
+        let (databases, snapshots, barrier) = self.take_databases().finalize().await;
+        self.databases = Some(databases);
+        self.publisher
+            .publish(self.execution.branch_anchor().height, snapshots);
+        barrier
     }
 
     #[cfg(test)]
@@ -487,138 +626,6 @@ where
     fn clear_pending(&self) {
         self.execution.state.lock().pending.clear();
         let _ = self.execution.metrics.pending_blocks.try_set(0);
-    }
-
-    /// Builds a proposal on the first block of `ancestry` and answers `proposal`.
-    ///
-    /// The caller must recover the parent, place it at the front of `ancestry`, and run no
-    /// finalization until this call returns. A built block's state is cached before the response
-    /// is sent. Declines if the application builds nothing or the parent is neither cached nor
-    /// the branch anchor, and returns without answering if `proposal` is cancelled first.
-    ///
-    /// Panics if the application proposes state that does not match the block's commitments.
-    pub(super) async fn propose(
-        &mut self,
-        context: &E,
-        (runtime_context, consensus_context): (E, A::Context),
-        ancestry: impl Ancestry<A::Block>,
-        input: Input<A::Input, A::Provider>,
-        mut proposal: Proposal<Digested<A::Block>>,
-    ) {
-        let timer = self.execution.metrics.propose_duration.timer(context);
-
-        let parent_digest = ancestry
-            .peek()
-            .expect("recovered ancestry must begin with the proposal's parent")
-            .digest();
-
-        let round = consensus_context.round();
-        let batches = match await_or_cancel(
-            poll_fn(|cx| proposal.poll_cancelled(cx)),
-            self.execution.fork_batches(&parent_digest),
-        )
-        .await
-        {
-            Some(Ok(batches)) => batches,
-            Some(Err(_)) => {
-                debug!(
-                    ?parent_digest,
-                    "proposal declined: parent state is no longer compatible"
-                );
-                proposal.decline();
-                return;
-            }
-            None => {
-                debug!(
-                    ?parent_digest,
-                    "proposal request cancelled while forking batches"
-                );
-                return;
-            }
-        };
-
-        // Only a build that yields a block is timed.
-        let application_context = (runtime_context, consensus_context);
-        match proposal {
-            Proposal::Prepare(mut response) => {
-                let Some(prepared) = await_or_cancel(
-                    response.closed(),
-                    self.app
-                        .prepare(application_context, ancestry, batches, input),
-                )
-                .await
-                else {
-                    debug!(?parent_digest, "proposal request cancelled during prepare");
-                    return;
-                };
-                let prepared = match prepared {
-                    Handoff::Vote(proposed) => {
-                        Handoff::Vote(self.cache_proposed(round, parent_digest, proposed).await)
-                    }
-                    Handoff::Stage(proposed) => {
-                        Handoff::Stage(self.cache_proposed(round, parent_digest, proposed).await)
-                    }
-                    Handoff::Wait => Handoff::Wait,
-                };
-                if !prepared.is_wait() {
-                    timer.observe(context);
-                }
-                response.send_lossy(prepared);
-            }
-            Proposal::Propose(mut response) => {
-                let Some(proposed) = await_or_cancel(
-                    response.closed(),
-                    self.app
-                        .propose(application_context, ancestry, batches, input),
-                )
-                .await
-                else {
-                    debug!(?parent_digest, "proposal request cancelled during propose");
-                    return;
-                };
-                let block = match proposed {
-                    Some(proposed) => {
-                        Some(self.cache_proposed(round, parent_digest, proposed).await)
-                    }
-                    None => None,
-                };
-                if block.is_some() {
-                    timer.observe(context);
-                }
-                response.send_lossy(block);
-            }
-        }
-    }
-
-    /// Caches the state of a block the application built on `parent` and returns the block
-    /// with its digest.
-    ///
-    /// Panics if the state does not match the block's commitments, or if `parent`'s state has
-    /// been discarded. Only a finalization discards it, and none runs during a build.
-    async fn cache_proposed(
-        &mut self,
-        round: Round,
-        parent: BlockDigest<A, E>,
-        Proposed { block, merkleized }: Proposed<A, E>,
-    ) -> Digested<A::Block> {
-        assert!(
-            A::Databases::matches_sync_targets(&merkleized, &A::sync_targets(&block)),
-            "proposed state must match block commitments",
-        );
-        let block = Digested::compute(block, &self.strategy).await;
-        self.execution.prefetch_floors(&merkleized);
-        assert!(
-            self.cache_pending(
-                block.digest(),
-                PendingEntry {
-                    round,
-                    parent,
-                    merkleized,
-                },
-            ),
-            "proposal parent must remain compatible until the proposal completes",
-        );
-        block
     }
 
     #[cfg(test)]
@@ -661,18 +668,17 @@ where
 
     /// Applies the next finalized `block` and discards cached state that does not descend from it.
     ///
-    /// The caller must let every execution step that [`Self::boundary`] does not retain finish
-    /// before entering, and must admit no new requests until this call returns. Retained
-    /// descendants may continue.
+    /// Discard losing branches before waiting for the winner's processing. Its parent
+    /// remains the forkable anchor until the winning batch is ready.
     ///
-    /// Returns the prune that became due, if any. If `start_barrier` is set, it also returns a
-    /// barrier covering `block` and every earlier applied block. The branch anchor advances once
-    /// `block`'s merkleized state is ready, and that state remains cached through the
-    /// application's `finalized` hook.
+    /// Returns the prune that became due, if any. If `start_barrier` is set, it also publishes
+    /// snapshots of the applied state and returns a barrier covering `block` and every earlier
+    /// applied block. The branch anchor advances once `block`'s merkleized state is ready, and that
+    /// state remains cached through the application's `finalized` hook.
     ///
-    /// Panics if `block` does not have the next height and the branch anchor as its parent, if a
-    /// request is still processing `block`, or if an uncached block fails to process or match its
-    /// commitments.
+    /// Panics if `block` does not have the next height and the branch anchor as its parent, or if
+    /// an uncached block fails to process or match its commitments.
+    #[boxed]
     pub(super) async fn finalize<P>(
         &mut self,
         context: &E,
@@ -700,24 +706,52 @@ where
         let timer = self.execution.metrics.finalize_duration.timer(context);
         let block_context = block.context();
         let sync_targets = A::sync_targets(block.inner());
-        let cached = {
-            let state = self.execution.state.lock();
-            assert!(
-                !state.flights.contains_key(&digest),
-                "finalized block must not be processed when its finalization starts",
-            );
-            state
-                .pending
-                .get(&digest)
-                .map(|entry| entry.merkleized.clone())
-        };
+
+        // A queued finalization becomes decisive here. A losing request may finish while
+        // we wait for the winner, even when both blocks produce identical database state.
+        let flight = self.execution.begin_finalization(finalized);
+        if let Some(flight) = flight {
+            let _ = flight.await;
+        }
+        let cached = self
+            .execution
+            .state
+            .lock()
+            .pending
+            .get(&digest)
+            .map(|entry| entry.merkleized.clone());
 
         // Marshal delivers finalized blocks in height order, so the winner's parent state is the
         // applied state.
         let batch = if let Some(batch) = cached {
             batch
         } else {
-            let batches = self.execution.databases.new_batches().await;
+            // Reserve the digest before reconstruction so verifications join the winner. Register
+            // the waiter before yielding. The actor's next seal makes this block forkable even if a
+            // verifier first polls the waiter later.
+            let sealed = self
+                .execution
+                .state
+                .lock()
+                .advanced
+                .clone()
+                .notified_owned();
+            let flight = sealed.map(|()| Ok(None)).boxed().shared();
+            let _guard = FlightGuard {
+                state: self.execution.state.clone(),
+                digest,
+            };
+            self.execution.state.lock().register(
+                digest,
+                height,
+                block_context.round(),
+                block.parent(),
+                &flight,
+            );
+
+            let batches = A::Databases::new_batches(&self.execution.readers)
+                .await
+                .expect(DATABASES_LOST);
 
             // The finalized block must reproduce its committed state.
             let ancestry = self.execution.ancestry(
@@ -726,7 +760,7 @@ where
                 [block.clone()],
                 block_context.round(),
             );
-            let batch = self
+            match self
                 .app
                 .process(
                     (context.child("finalize_reconstruct"), block_context),
@@ -735,31 +769,55 @@ where
                     Finality::Finalized,
                 )
                 .await
-                .expect("finalize reconstruction must process the block");
-            assert!(
-                A::Databases::matches_sync_targets(&batch, &sync_targets),
-                "finalize reconstruction must match block commitments",
-            );
-
-            // A block not processed as a candidate has not prefetched its children's floors.
-            self.execution.prefetch_floors(&batch);
-            batch
+            {
+                Ok(Some(batch)) if A::Databases::matches_sync_targets(&batch, &sync_targets) => {
+                    self.execution.prefetch_floors(&batch);
+                    batch
+                }
+                Ok(Some(_)) => {
+                    fail_unless_stopped(
+                        context.stopped(),
+                        "finalize reconstruction must match block commitments".into(),
+                    )
+                    .await
+                }
+                Ok(None) => {
+                    fail_unless_stopped(
+                        context.stopped(),
+                        "finalize reconstruction must process the block".into(),
+                    )
+                    .await
+                }
+                Err(err) => {
+                    fail_unless_stopped(
+                        context.stopped(),
+                        format!("finalize reconstruction failed: {err}"),
+                    )
+                    .await
+                }
+            }
         };
 
-        self.execution
-            .retain_branch(finalized, block.parent(), &batch);
+        self.execution.seal(finalized, block.parent(), &batch);
         let captured = self
             .app
             .capture(
                 (context.child("capture"), block.context()),
                 block.inner(),
                 &batch,
-                self.execution.databases.readers(),
+                self.execution.readers.clone(),
             )
             .await;
-        self.execution.databases.apply(batch).await;
+
+        // A build can fail during reconstruction or capture. Check before any member mutates.
+        self.build_failure.check(context);
+
+        // A request can arrive while one member is still applying the block.
+        self.publisher.begin_apply();
+        let databases = self.take_databases().apply(batch).await;
+        self.databases = Some(databases);
         let barrier = if start_barrier {
-            Some(self.execution.databases.finalize().await)
+            Some(self.start_sync().await)
         } else {
             None
         };
@@ -768,75 +826,118 @@ where
                 (context.child("finalized"), block.context()),
                 block.inner(),
                 captured,
-                self.execution.databases.readers(),
+                self.execution.readers.clone(),
             )
             .await;
+
         let prune = self
             .pruning
             .as_mut()
             .and_then(|pruning| pruning.observe(height, sync_targets));
-        let retained = self.execution.state.lock().pending.remove(&digest);
+
+        // Another request may have cached a descendant during apply or the hook.
+        // Give acquisitions waiting on that state a final check before returning.
+        let (retained, advanced) = {
+            let mut state = self.execution.state.lock();
+            (state.pending.remove(&digest), state.advanced.clone())
+        };
         assert!(
             retained.is_some(),
             "finalized root must remain cached through its hook"
         );
+        advanced.notify_waiters();
         timer.observe(context);
 
         Applied { barrier, prune }
-    }
-
-    fn cache_pending(&self, digest: BlockDigest<A, E>, entry: PendingEntry<A, E>) -> bool {
-        self.execution.cache_pending(digest, entry)
     }
 }
 
 impl<E, A> Execution<E, A>
 where
-    E: Supervisor + Clock,
+    E: Spawner + Clock,
     A: Application<E>,
 {
     fn branch_anchor(&self) -> Anchor<BlockDigest<A, E>> {
         self.state.lock().branch
     }
 
-    /// Caches `batch` as the state of `anchor`, discards cached state that does not descend from
-    /// it, and makes `anchor` the branch anchor.
-    ///
-    /// The caller must have let every request outside this branch finish, and must keep the root
-    /// cached until its finalization completes so retained requests can fork from it while the
-    /// databases change.
-    fn retain_branch(
+    /// Select the winning branch before waiting on any processing. A waiter can observe
+    /// a completed shared result long after the cache has released the corresponding state.
+    fn begin_finalization(&self, winner: Anchor<BlockDigest<A, E>>) -> Option<Flight> {
+        let mut state = self.state.lock();
+        state.incoming = Some(winner);
+        let compatible = state.descendants(winner.digest, winner.round);
+        let before = state.pending.len();
+
+        // A flight holder has the entry's flag. A request still acquiring its parent
+        // can know the same conflict by digest without ever seeing the batch.
+        let ExecutionState {
+            pending, interests, ..
+        } = &mut *state;
+        pending.retain(|digest, entry| {
+            let keep = compatible.contains(digest);
+            if !keep {
+                entry.discarded.store(true, Ordering::Relaxed);
+                if let Some(interest) = interests.get_mut(digest) {
+                    interest.discarded = Some(entry.discarded.clone());
+                }
+            }
+            keep
+        });
+
+        let pending = state.pending.len();
+        let flight = state
+            .flights
+            .get(&winner.digest)
+            .and_then(|flight| flight.work.upgrade());
+        drop(state);
+        self.metrics.pruned_forks.inc_by((before - pending) as u64);
+        let _ = self.metrics.pending_blocks.try_set(pending);
+        flight
+    }
+
+    /// Make the winner forkable. Its batch remains cached until the finalized hook
+    /// returns, even while the actor is applying it to the databases.
+    fn seal(
         &self,
         anchor: Anchor<BlockDigest<A, E>>,
         parent: BlockDigest<A, E>,
         batch: &PendingBatches<A, E>,
     ) {
-        // Retained requests may have cached descendants since the finalization boundary was
-        // taken, so descendants come from the current cache.
         let mut state = self.state.lock();
-        let compatible = state.descendants(anchor.digest, anchor.round);
-        let before = state.pending.len();
-        state
-            .pending
-            .retain(|digest, _| compatible.contains(digest));
-        let pruned = before - state.pending.len();
         state
             .pending
             .entry(anchor.digest)
             .or_insert_with(|| PendingEntry {
+                discarded: Arc::default(),
+                height: anchor.height,
                 round: anchor.round,
                 parent,
                 merkleized: batch.clone(),
             });
+
+        // A waiter can miss the wake at this height and run after a later seal.
+        if let Some(interest) = state.interests.get_mut(&anchor.digest) {
+            interest.position = Some((anchor.height, anchor.round));
+        }
         state.branch = anchor;
+        state.incoming = None;
         let pending = state.speculative_len();
+        let advanced = state.advanced.clone();
         drop(state);
-        self.metrics.pruned_forks.inc_by(pruned as u64);
+        advanced.notify_waiters();
         let _ = self.metrics.pending_blocks.try_set(pending);
     }
 
+    #[cfg(test)]
     fn pending_contains(&self, digest: &BlockDigest<A, E>) -> bool {
         self.state.lock().pending.contains_key(digest)
+    }
+
+    /// Returns whether `digest` is the branch anchor or has cached state.
+    fn holds_state(&self, digest: &BlockDigest<A, E>) -> bool {
+        let state = self.state.lock();
+        state.branch.digest == *digest || state.pending.contains_key(digest)
     }
 
     /// Returns the ancestry the application reads while processing the newest of `blocks`:
@@ -869,7 +970,7 @@ where
         if self.warmer.lock().prefetch.is_some() {
             return;
         }
-        let prefetch = self.databases.prefetch_floors(merkleized).boxed();
+        let prefetch = A::Databases::prefetch_floors(&self.readers, merkleized).boxed();
         let mut warmer = self.warmer.lock();
         if warmer.prefetch.is_none() {
             warmer.prefetch = Some(prefetch);
@@ -902,36 +1003,118 @@ where
         })
     }
 
-    /// Caches `entry` as the speculative state of `digest` and returns whether `digest` is cached.
+    /// Cache only entries extending the selected branch. A successful result carries
+    /// the cache entry's discard flag, unless the block is already the applied anchor.
     ///
-    /// An existing entry keeps its state. A new entry is cached only if it is at a later round
-    /// than the branch anchor and its parent is the anchor or another cached block, and caching
-    /// it updates the pending-state gauge.
-    ///
-    /// Panics if `digest` is already cached with a different parent or round.
-    fn cache_pending(&self, digest: BlockDigest<A, E>, entry: PendingEntry<A, E>) -> bool {
-        let (round, parent) = (entry.round, entry.parent);
+    /// Panics if `digest` is already cached with a different parent, height or round.
+    fn cache_pending(
+        &self,
+        digest: BlockDigest<A, E>,
+        height: Height,
+        round: Round,
+        parent: BlockDigest<A, E>,
+        merkleized: PendingBatches<A, E>,
+    ) -> FlightResult {
         let mut state = self.state.lock();
         if let Some(existing) = state.pending.get(&digest) {
             assert_eq!(existing.parent, parent, "pending parent changed for digest");
+            assert_eq!(existing.height, height, "a digest must identify one height");
             assert_eq!(existing.round, round, "pending round changed for digest");
-            return true;
+            return Ok(Some(existing.discarded.clone()));
+        }
+        if digest == state.branch.digest {
+            return Ok(None);
         }
 
-        let compatible = round > state.branch.round
-            && (parent == state.branch.digest || state.pending.contains_key(&parent));
-        if !compatible {
-            return false;
+        // During reconstruction the old anchor still supplies the winner's batches.
+        // No other child of that anchor can become part of the selected branch.
+        if let Some(winner) = state.incoming
+            && digest != winner.digest
+            && (parent == state.branch.digest || round <= winner.round)
+        {
+            return Err(PrepareBatchesError::Stale);
         }
-        state.pending.insert(digest, entry);
+        if round <= state.branch.round {
+            return Err(PrepareBatchesError::Stale);
+        }
+        if parent != state.branch.digest && !state.pending.contains_key(&parent) {
+            return Err(PrepareBatchesError::Stale);
+        }
+
+        // Only a new entry needs a flag. Late holders share it across eviction.
+        let discarded = Discarded::default();
+        state.pending.insert(
+            digest,
+            PendingEntry {
+                height,
+                round,
+                parent,
+                merkleized,
+                discarded: discarded.clone(),
+            },
+        );
         let pending = state.speculative_len();
         drop(state);
         let _ = self.metrics.pending_blocks.try_set(pending);
-        true
+        Ok(Some(discarded))
     }
 
-    /// Returns a handle to the candidate processing of the first block of `ancestry`, or
-    /// [`None`] if the block's state is cached or is the branch anchor.
+    /// Check a proposal and cache its state before handing it to consensus. Decline a
+    /// cancelled request and report a stale parent if finalization made the fork unusable.
+    ///
+    /// The block must name the requested parent and round, and commit to its batches.
+    /// A verification of the same digest relies on those fields when reusing this state.
+    async fn cache_built(
+        &self,
+        strategy: &impl Strategy,
+        round: Round,
+        parent: BlockDigest<A, E>,
+        built: Handoff<Proposed<A, E>>,
+        proposal: &mut Proposal<Digested<A::Block>>,
+    ) -> Result<Handoff<Digested<A::Block>>, PrepareBatchesError> {
+        let (decision, Proposed { block, merkleized }) = match built {
+            Handoff::Vote(proposed) => (Handoff::Vote(()), proposed),
+            Handoff::Stage(proposed) => (Handoff::Stage(()), proposed),
+            Handoff::Wait => return Ok(Handoff::Wait),
+        };
+        assert!(
+            block.parent() == parent,
+            "proposed block must build on the parent it was given",
+        );
+        assert!(
+            block.context().round() == round,
+            "proposed block must carry the round it was requested for",
+        );
+        assert!(
+            A::Databases::matches_sync_targets(&merkleized, &A::sync_targets(&block)),
+            "proposed state must match block commitments",
+        );
+
+        // A digest can run to completion in one poll. Check again before inserting
+        // in case the caller left on another worker while the hash was running.
+        let block = select! {
+            _ = poll_fn(|cx| proposal.poll_cancelled(cx)) => return Ok(Handoff::Wait),
+            block = Digested::compute(block, strategy) => block,
+        };
+        if proposal.is_cancelled() {
+            return Ok(Handoff::Wait);
+        }
+
+        // No await separates the cache's parent check and insertion.
+        self.prefetch_floors(&merkleized);
+        self.cache_pending(block.digest(), block.height(), round, parent, merkleized)
+            .inspect_err(|_| {
+                debug!(
+                    ?parent,
+                    block = ?block.digest(),
+                    "proposal declined: built state is no longer compatible"
+                );
+            })?;
+        Ok(decision.map(|()| block))
+    }
+
+    /// Return cached state immediately or register the first block of `ancestry` for
+    /// shared processing before the caller can yield.
     ///
     /// Joins the block's live flight if there is one. Otherwise starts a flight with its own
     /// application clone, `context`, and `ancestry` and caches a valid result before completing.
@@ -940,22 +1123,39 @@ where
         app: &A,
         context: E,
         ancestry: BoxedAncestry<A::Block>,
-    ) -> Option<Flight> {
-        let digest = ancestry
+    ) -> Either<Ready<FlightResult>, Flight> {
+        let block = ancestry
             .peek()
-            .expect("candidate ancestry must start with its block")
-            .digest();
+            .expect("candidate ancestry must start with its block");
+        let digest = block.digest();
         let mut state = self.state.lock();
-        if state.branch.digest == digest || state.pending.contains_key(&digest) {
-            return None;
+        if state.branch.digest == digest {
+            return Either::Left(ready(Ok(None)));
         }
-        if let Some(flight) = state.flights.get(&digest).and_then(WeakShared::upgrade) {
-            return Some(flight);
+        if let Some(entry) = state.pending.get(&digest) {
+            return Either::Left(ready(Ok(Some(entry.discarded.clone()))));
+        }
+        if let Some(flight) = state
+            .flights
+            .get(&digest)
+            .and_then(|flight| flight.work.upgrade())
+        {
+            return Either::Right(flight);
+        }
+
+        // Replay skips older steps but keeps the anchor height for this comparison.
+        // The anchor match above already handled the only winner at that height.
+        let height = block.height();
+        if height == state.branch.height {
+            return Either::Left(ready(Err(PrepareBatchesError::Invalid)));
         }
 
         // The flight removes its entry before `Shared` stores its result, so the registry never
         // hands out a completed flight. It is traced under its own span, since no single request
         // owns it.
+        let parent = block.parent();
+        let consensus_context = block.context();
+        let round = consensus_context.round();
         let app = app.clone();
         let execution = self.clone();
         let guard = FlightGuard {
@@ -963,7 +1163,9 @@ where
             digest,
         };
         let flight = async move {
-            let result = execution.process_candidate(app, context, ancestry).await;
+            let result = execution
+                .process_candidate(app, (context, consensus_context), ancestry)
+                .await;
             drop(guard);
             result
         }
@@ -974,19 +1176,18 @@ where
         ))
         .boxed()
         .shared();
-        let registered = flight
-            .downgrade()
-            .expect("a new flight must not have completed");
-        state.flights.insert(digest, registered);
-        Some(flight)
+        state.register(digest, height, round, parent, &flight);
+        Either::Right(flight)
     }
 
     /// Forks batches from the state of `parent`.
     ///
-    /// Forks from `parent`'s cached state, or from the applied databases if `parent` is the branch
-    /// anchor. During finalization the new branch anchor is still cached, so forks use its cached
-    /// state until its `finalized` hook completes. Returns [`PrepareBatchesError::Invalid`] if
-    /// `parent` is neither cached nor the branch anchor.
+    /// Fork from the cached parent, including the anchor while its `finalized` hook runs. Otherwise
+    /// only the applied anchor can supply the batches.
+    ///
+    /// Finalization moves the anchor before applying the block. Recheck it after acquiring the
+    /// batches, since they may already include the next block. A missing or superseded parent
+    /// returns [`PrepareBatchesError::Stale`].
     async fn fork_batches(
         &self,
         parent: &BlockDigest<A, E>,
@@ -997,35 +1198,52 @@ where
                 return Ok(A::Databases::fork_batches(&entry.merkleized));
             }
             if state.branch.digest != *parent {
-                return Err(PrepareBatchesError::Invalid);
+                return Err(PrepareBatchesError::Stale);
             }
         }
 
-        Ok(self.databases.new_batches().await)
+        let batches = A::Databases::new_batches(&self.readers)
+            .await
+            .map_err(|Closed| PrepareBatchesError::Closed)?;
+        if self.state.lock().branch.digest != *parent {
+            return Err(PrepareBatchesError::Stale);
+        }
+        Ok(batches)
     }
 
     /// Processes the first block of `ancestry` on its parent's state as a candidate and caches the
     /// result, starting the prefetch of its children's floors.
     ///
-    /// Returns [`PrepareBatchesError::Invalid`] if the parent's state cannot be forked, if the
-    /// application rejects the block, if the result does not match the block's commitments, or
-    /// if the result can no longer be cached.
+    /// The flight starts from a known parent. If finalization invalidates the batches or
+    /// discards that parent, the branch lost. A fresh walk could wait forever for a
+    /// discarded ancestor that this request already proved.
     async fn process_candidate(
         &self,
         mut app: A,
-        context: E,
+        (context, consensus_context): (E, A::Context),
         ancestry: BoxedAncestry<A::Block>,
     ) -> FlightResult {
         let block = ancestry
             .peek()
             .expect("candidate ancestry must start with its block");
-        let (digest, parent_digest) = (block.digest(), block.parent());
-        let consensus_context = block.context();
+        let (digest, height, parent_digest) = (block.digest(), block.height(), block.parent());
         let round = consensus_context.round();
         let sync_targets = A::sync_targets(block.inner());
 
-        let batches = self.fork_batches(&parent_digest).await?;
-        let Some(merkleized) = app
+        // Once this step is registered, its own finalization waits for it. Only a
+        // competing finalization can overtake the step or invalidate its parent.
+        if round <= self.branch_anchor().round {
+            return Err(PrepareBatchesError::Invalid);
+        }
+        let batches = self
+            .fork_batches(&parent_digest)
+            .await
+            .map_err(|err| match err {
+                PrepareBatchesError::Stale => PrepareBatchesError::Invalid,
+                other => other,
+            })?;
+        let stopped = context.stopped();
+        let merkleized = match app
             .process(
                 (context, consensus_context),
                 ancestry,
@@ -1033,9 +1251,27 @@ where
                 Finality::Candidate,
             )
             .await
-        else {
-            warn!(block = ?digest, "application rejected block");
-            return Err(PrepareBatchesError::Invalid);
+        {
+            Ok(Some(merkleized)) => merkleized,
+            Ok(None) => {
+                warn!(block = ?digest, "application rejected block");
+                return Err(PrepareBatchesError::Invalid);
+            }
+            Err(ExecutionError::Invalid(reason)) => {
+                warn!(block = ?digest, reason, "block execution is invalid");
+                return Err(PrepareBatchesError::Invalid);
+            }
+            Err(ExecutionError::Stale) => {
+                debug!(block = ?digest, "block execution lost its branch");
+                return Err(PrepareBatchesError::Invalid);
+            }
+            Err(ExecutionError::Closed) => {
+                debug!(block = ?digest, "block execution found the databases closed");
+                return Err(PrepareBatchesError::Closed);
+            }
+            Err(err @ ExecutionError::Fatal(_)) => {
+                fail_unless_stopped(stopped, format!("process failed: {err}")).await
+            }
         };
 
         if !A::Databases::matches_sync_targets(&merkleized, &sync_targets) {
@@ -1044,25 +1280,130 @@ where
         }
 
         self.prefetch_floors(&merkleized);
-        self.cache_pending(
-            digest,
-            PendingEntry {
-                round,
-                parent: parent_digest,
-                merkleized,
-            },
-        )
-        .then_some(())
-        .ok_or(PrepareBatchesError::Invalid)
+        self.cache_pending(digest, height, round, parent_digest, merkleized)
+            .map_err(|_| PrepareBatchesError::Invalid)
     }
 
-    /// Collects the missing blocks between `target` and cached or applied state without forking
-    /// database batches.
+    /// Wait for the parent body or decide the step from the child's digest.
+    /// `Ok(None)` means the child itself is the anchor or has cached state.
+    async fn acquire_parent(
+        &self,
+        child: &Digested<A::Block>,
+        earliest: Round,
+        fetch: impl Future<Output = Option<Digested<A::Block>>>,
+        verify: bool,
+    ) -> Result<Option<Digested<A::Block>>, PrepareBatchesError> {
+        // A proposal can decline on missing ancestry. A verification must keep
+        // listening for a finalization even after the stream ends.
+        let parent = async {
+            match fetch.await {
+                Some(parent) => Ok(Some(parent)),
+                None if verify => pending().await,
+                None => Err(PrepareBatchesError::Incomplete),
+            }
+        };
+
+        // Both branches share the task's waker. A notification repolls the step
+        // below and rearms the wait if it is still undecided.
+        let mut fetched = pin!(async {
+            select! {
+                result = parent => result,
+                never = async {
+                    let advanced = self.state.lock().advanced.clone();
+                    loop {
+                        advanced.notified().await;
+                    }
+                } => never,
+            }
+        });
+
+        // Check the digests before polling the fetch and register them on every
+        // path to Pending. A cooperative yield can precede both select branches.
+        let height = child.height();
+        let digests = [child.digest(), child.parent()];
+        let mut waiting = None;
+        poll_fn(|cx| {
+            let state = self.state.lock();
+
+            // A digest commits to the block's height. Its round must follow
+            // the anchor's only for steps still above the anchor.
+            for (digest, step) in digests.iter().zip([Some(height), height.previous()]) {
+                let saved = state.interests.get(digest);
+                let active = state.flights.get(digest);
+                let discarded = saved
+                    .and_then(|i| i.discarded.as_ref())
+                    .into_iter()
+                    .chain(active.and_then(|f| f.parent.as_ref()))
+                    .any(|flag| flag.load(Ordering::Relaxed));
+                let position = active
+                    .map(|f| (f.height, f.round))
+                    .or_else(|| saved.and_then(|i| i.position));
+                let incompatible = step
+                    .zip(position)
+                    .is_some_and(|(expected, (actual, round))| {
+                        actual != expected
+                            || (actual > state.branch.height && round <= state.branch.round)
+                    });
+                if discarded || incompatible {
+                    return Poll::Ready(Err(PrepareBatchesError::Invalid));
+                }
+            }
+            if height < state.branch.height {
+                return Poll::Ready(Err(PrepareBatchesError::Stale));
+            }
+            if height == state.branch.height {
+                return Poll::Ready(if child.digest() == state.branch.digest {
+                    Ok(None)
+                } else {
+                    Err(PrepareBatchesError::Invalid)
+                });
+            }
+
+            // A direct child must name the anchor. Conversely, a known parent
+            // fixes the child's height even while its body is unavailable.
+            let parent = digests[1];
+            let required = height.previous();
+            let known = if parent == state.branch.digest {
+                Some(state.branch.height)
+            } else {
+                state.pending.get(&parent).map(|entry| entry.height)
+            };
+            if earliest <= state.branch.round
+                || (required == Some(state.branch.height) && parent != state.branch.digest)
+                || known.is_some_and(|actual| Some(actual) != required)
+            {
+                return Poll::Ready(Err(PrepareBatchesError::Invalid));
+            }
+            if state.pending.contains_key(&child.digest()) {
+                return Poll::Ready(Ok(None));
+            }
+            drop(state);
+
+            // The actor alone drives acquisition and finalization. No eviction can
+            // interleave between this poll and registration, even on cancellation.
+            let result = fetched.as_mut().poll(cx);
+            if result.is_pending() && waiting.is_none() {
+                let mut state = self.state.lock();
+                for &digest in &digests {
+                    state.interests.entry(digest).or_default().waiters += 1;
+                }
+                waiting = Some(ParentWait {
+                    state: &self.state,
+                    digests: &digests,
+                });
+            }
+            result
+        })
+        .await
+    }
+
+    /// Collect missing blocks back to cached state or the applied anchor.
     ///
-    /// Returns [`PrepareBatchesError::Invalid`] if the walk reaches the anchor height without
-    /// meeting the branch anchor, or if `provider` returns a block that is not the parent at the
-    /// preceding height. Returns [`PrepareBatchesError::Incomplete`] if `provider` stops before
-    /// delivering a parent.
+    /// An old target, a conflicting ancestor or a non-contiguous response is invalid.
+    /// If the anchor passes the cursor, the path already spans the new anchor
+    /// or the target itself is older. The caller can decide from the held blocks.
+    /// An unavailable parent leaves a verification pending and returns
+    /// [`PrepareBatchesError::Incomplete`] for a proposal.
     ///
     /// Each parent is requested under `target`'s round. Once marshal's processed round floor
     /// covers that round, every ancestor of `target` is processed or can never be finalized.
@@ -1071,6 +1412,7 @@ where
         context: &E,
         provider: &P,
         target: Digested<A::Block>,
+        verification_round: Option<Round>,
     ) -> Result<ReplayPath<A::Block>, PrepareBatchesError>
     where
         P: BlockProvider<Block = A::Block> + Clone,
@@ -1079,43 +1421,28 @@ where
         let target_digest = target.digest();
         let bound = target.context().round();
 
+        // An older target has no forkable state.
+        if target.height() < self.branch_anchor().height {
+            return Err(PrepareBatchesError::Invalid);
+        }
+
+        // A body can name a different parent than its consensus context.
+        // Until validation, the lowest height need not have the earliest round.
+        // Keep the request and every held step in the check as the walk descends.
+        let mut earliest = verification_round.map_or(bound, |round| round.min(bound));
         let mut replay_path = Vec::new();
         let mut cursor = target;
         loop {
-            let (known, anchor) = {
-                let state = self.state.lock();
-                (
-                    cursor.digest() == state.branch.digest
-                        || state.pending.contains_key(&cursor.digest()),
-                    state.branch,
-                )
-            };
-            if known {
-                break;
-            }
-
             let cursor_height = cursor.height();
-            if cursor_height <= anchor.height {
-                warn!(
-                    ?target_digest,
-                    cursor = ?cursor.digest(),
-                    current_height = cursor_height.get(),
-                    branch_height = anchor.height.get(),
-                    branch_anchor = ?anchor.digest,
-                    "ancestry reached stale state at or below anchor height"
-                );
-                return Err(PrepareBatchesError::Invalid);
-            }
-
-            let Some(parent) = provider.subscribe_parent(&cursor, Some(bound)).await else {
-                debug!(
-                    ?target_digest,
-                    cursor = ?cursor.digest(),
-                    "ancestor subscription ended before delivery"
-                );
-                return Err(PrepareBatchesError::Incomplete);
+            let fetch = async { provider.subscribe_parent(&cursor, Some(bound)).await };
+            let parent = match self
+                .acquire_parent(&cursor, earliest, fetch, verification_round.is_some())
+                .await
+            {
+                Ok(Some(parent)) => parent,
+                Ok(None) | Err(PrepareBatchesError::Stale) => break,
+                Err(error) => return Err(error),
             };
-
             if parent.digest() != cursor.parent()
                 || cursor_height.previous() != Some(parent.height())
             {
@@ -1131,6 +1458,8 @@ where
                 return Err(PrepareBatchesError::Invalid);
             }
 
+            // Keep the original subscription bound as the cursor moves.
+            earliest = earliest.min(parent.context().round());
             replay_path.push(cursor);
             cursor = parent;
         }
@@ -1185,42 +1514,30 @@ where
     where
         P: BlockProvider<Block = A::Block> + Clone,
     {
-        let mut path = self.prepare_replay(context, provider, target).await?;
+        let mut path = self.prepare_replay(context, provider, target, None).await?;
         while let Some(ancestry) = self.next_replay(context, provider, &mut path) {
-            if let Some(flight) = self.join_flight(app, context.child("replay"), ancestry) {
-                flight.await?;
-            }
+            self.join_flight(app, context.child("replay"), ancestry)
+                .await?;
         }
         Ok(())
-    }
-}
-
-/// Returns the output of `future`, or `None` if `cancelled` resolves first.
-async fn await_or_cancel<T>(
-    cancelled: impl Future<Output = ()>,
-    future: impl Future<Output = T>,
-) -> Option<T> {
-    select! {
-        _ = cancelled => None,
-        output = future => Some(output),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        Applied, Disposition, Execution, ExecutionStep, FinalizationBoundary, Flight, FlightResult,
-        PendingEntry, PrepareBatchesError, Processor, Prune, Pruning,
+        Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning,
+        fail_unless_stopped,
     };
     use crate::stateful::{
-        Application, Finality, Input, Proposed, PruneConfig,
-        actor::metrics::Metrics as StatefulMetrics,
-        db::{Anchor, Barrier, DatabaseSet, Merkleized as _, Shared, Unmerkleized as _},
+        Application, ExecutionError, Finality, Input, Proposed, PruneConfig,
+        actor::{core::Proposal, metrics::Metrics as StatefulMetrics},
+        db::{Anchor, Barrier, DatabaseSet, Merkleized as _, Single, Unmerkleized as _},
         tests::mocks::digested,
     };
     use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
     use commonware_consensus::{
-        Block as ConsensusBlock, CertifiableBlock, Heightable,
+        Block as ConsensusBlock, CertifiableBlock, Handoff, Heightable,
         simplex::{
             marshal::ancestry::{self as marshal_ancestry, Ancestry, BlockProvider, BoxedAncestry},
             mocks::scheme::Scheme as MockScheme,
@@ -1248,11 +1565,12 @@ mod tests {
     use commonware_utils::{
         NZU16, NZU64, NZUsize, channel::oneshot, non_empty_range, range::NonEmptyRange, sync::Mutex,
     };
-    use futures::{StreamExt, task::ArcWake};
+    use futures::{FutureExt as _, StreamExt, task::ArcWake};
     use std::{
-        collections::{BTreeMap, HashSet, VecDeque},
+        collections::{BTreeMap, VecDeque},
         future::Future,
         num::NonZeroUsize,
+        panic::AssertUnwindSafe,
         pin::Pin,
         sync::{
             Arc,
@@ -1261,6 +1579,7 @@ mod tests {
         task::Context,
         time::Duration,
     };
+    use tokio::{runtime::Builder, task};
 
     async fn assert_durable(barrier: Option<Barrier>) {
         assert!(
@@ -1281,37 +1600,9 @@ mod tests {
     type Qmdb<E> =
         any::unordered::fixed::Db<mmr::Family, E, Digest, Digest, Sha256, TwoCap, Sequential>;
     type QmdbConfig = any::unordered::fixed::Config<TwoCap, Sequential>;
-    type DbSet<E> = Shared<Qmdb<E>>;
+    type DbSet<E> = Single<Qmdb<E>>;
     type TestMerkleized =
         <DbSet<deterministic::Context> as DatabaseSet<deterministic::Context>>::Merkleized;
-
-    #[test]
-    fn finalization_boundary_follows_completed_descendants() {
-        let round = |view| Round::new(Epoch::zero(), View::new(view));
-        let step = |digest, parent, view| ExecutionStep {
-            digest,
-            parent,
-            round: round(view),
-        };
-        let mut boundary = FinalizationBoundary {
-            digest: 10,
-            round: round(10),
-            compatible: HashSet::from([10, 11]),
-        };
-
-        // The winner must finish. A step on a cached descendant continues, while a step on an
-        // uncached parent is rejected.
-        assert_eq!(boundary.disposition(&step(10, 1, 10)), Disposition::Join);
-        assert_eq!(boundary.disposition(&step(12, 11, 12)), Disposition::Retain);
-        assert_eq!(boundary.disposition(&step(13, 12, 13)), Disposition::Reject);
-
-        // A completed retained step can parent later steps. A step that is not in a later round
-        // than the finalized block, or whose parent is unknown, stays rejected.
-        boundary.completed(&step(12, 11, 12));
-        assert_eq!(boundary.disposition(&step(13, 12, 13)), Disposition::Retain);
-        assert_eq!(boundary.disposition(&step(14, 12, 10)), Disposition::Reject);
-        assert_eq!(boundary.disposition(&step(20, 19, 11)), Disposition::Reject);
-    }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
     struct Block {
@@ -1495,12 +1786,12 @@ mod tests {
         app: &ExecutionApp,
         context: &deterministic::Context,
         ancestry: impl Ancestry<Block>,
-    ) -> FlightResult {
+    ) -> Result<(), PrepareBatchesError> {
         let ancestry = BoxedAncestry::new(ancestry);
-        match execution.join_flight(app, context.child("replay"), ancestry) {
-            Some(flight) => flight.await,
-            None => Ok(()),
-        }
+        execution
+            .join_flight(app, context.child("replay"), ancestry)
+            .await
+            .map(drop)
     }
 
     /// Returns a handle to the candidate processing of the first block of `ancestry`, starting
@@ -1512,9 +1803,12 @@ mod tests {
         ancestry: impl Ancestry<Block>,
     ) -> Flight {
         let ancestry = BoxedAncestry::new(ancestry);
-        execution
-            .join_flight(app, context.child("replay"), ancestry)
-            .expect("block must not have state yet")
+        let futures::future::Either::Right(flight) =
+            execution.join_flight(app, context.child("replay"), ancestry)
+        else {
+            panic!("block must not have state yet")
+        };
+        flight
     }
 
     #[derive(Debug, PartialEq, Eq)]
@@ -1541,6 +1835,21 @@ mod tests {
         capture_probe: Option<ApplicationProbe>,
         finalized_probe: Option<ApplicationProbe>,
         process_ancestry: Option<ProcessAncestry>,
+        /// The error `prepare`, `propose` and `process` return, if any.
+        failure: Option<fn() -> ExecutionError>,
+        /// How `propose` breaks its contract, if at all.
+        misbuild: Option<Misbuild>,
+    }
+
+    /// A way for a build to break its contract.
+    #[derive(Clone, Copy)]
+    enum Misbuild {
+        /// The block names another parent.
+        Parent,
+        /// The block carries another round.
+        Round,
+        /// The application panics.
+        Panic,
     }
 
     impl ExecutionApp {
@@ -1552,6 +1861,8 @@ mod tests {
                 capture_probe: None,
                 finalized_probe: None,
                 process_ancestry: None,
+                failure: None,
+                misbuild: None,
             }
         }
 
@@ -1596,27 +1907,52 @@ mod tests {
             self.genesis.clone()
         }
 
+        async fn prepare(
+            &mut self,
+            _context: (deterministic::Context, Self::Context),
+            _ancestry: impl Ancestry<Self::Block>,
+            _batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
+            _input: Input<Self::Input, Self::Provider>,
+        ) -> Result<Handoff<Proposed<Self, deterministic::Context>>, ExecutionError> {
+            self.failure
+                .map_or(Ok(Handoff::Wait), |failure| Err(failure()))
+        }
+
         async fn propose(
             &mut self,
             context: (deterministic::Context, Self::Context),
             ancestry: impl Ancestry<Self::Block>,
             batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
             _input: Input<Self::Input, Self::Provider>,
-        ) -> Option<Proposed<Self, deterministic::Context>> {
+        ) -> Result<Option<Proposed<Self, deterministic::Context>>, ExecutionError> {
+            if let Some(failure) = self.failure {
+                return Err(failure());
+            }
             let mut ancestry = Box::pin(ancestry);
-            let parent = ancestry.next().await?;
-            let context = context.1.clone();
+            let Some(parent) = ancestry.next().await else {
+                return Ok(None);
+            };
+            let mut context = context.1.clone();
             let view = context.round.view();
             let height = parent.height().next();
             let merkleized = Self::execute(height, view, batches).await;
+            let parent = match self.misbuild {
+                Some(Misbuild::Parent) => Digest::EMPTY,
+                Some(Misbuild::Round) => {
+                    context.round = Round::new(Epoch::zero(), view.next());
+                    parent.digest()
+                }
+                Some(Misbuild::Panic) => panic!("injected build panic"),
+                None => parent.digest(),
+            };
             let block = Block {
                 context,
-                parent: parent.digest(),
+                parent,
                 height,
                 state_root: merkleized.root(),
                 range: merkleized.target().range,
             };
-            Some(Proposed { block, merkleized })
+            Ok(Some(Proposed { block, merkleized }))
         }
 
         async fn process(
@@ -1625,8 +1961,16 @@ mod tests {
             mut ancestry: impl Ancestry<Self::Block>,
             batches: <Self::Databases as DatabaseSet<deterministic::Context>>::Unmerkleized,
             finality: Finality,
-        ) -> Option<<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized> {
-            let block = ancestry.next().await?;
+        ) -> Result<
+            Option<<Self::Databases as DatabaseSet<deterministic::Context>>::Merkleized>,
+            ExecutionError,
+        > {
+            if let Some(failure) = self.failure {
+                return Err(failure());
+            }
+            let Some(block) = ancestry.next().await else {
+                return Ok(None);
+            };
             if let Some(observations) = &self.process_ancestry {
                 let parent = ancestry
                     .next()
@@ -1644,7 +1988,9 @@ mod tests {
             if let Some(probe) = &self.process_probe {
                 probe.call(block.digest()).await;
             }
-            Some(Self::execute(block.height(), block.inner().context.round.view(), batches).await)
+            Ok(Some(
+                Self::execute(block.height(), block.inner().context.round.view(), batches).await,
+            ))
         }
 
         async fn capture(
@@ -1660,6 +2006,7 @@ mod tests {
             let prior_counter = readers
                 .read()
                 .await
+                .unwrap()
                 .get(&counter_key())
                 .await
                 .expect("database read should succeed")
@@ -1697,7 +2044,7 @@ mod tests {
             let Some(observer) = &self.finalized_observer else {
                 return;
             };
-            let db = readers.read().await;
+            let db = readers.read().await.unwrap();
             let post_view = db
                 .get(&height_key(block.height()))
                 .await
@@ -1812,9 +2159,46 @@ mod tests {
         }
     }
 
+    /// Signals that the held parent request started, and releases it once fired.
+    type ParentGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    /// A [MapProvider] that holds the parent request of one child until released, and signals
+    /// when that request starts.
+    #[derive(Clone)]
+    struct GatedParentProvider {
+        inner: MapProvider,
+        child: Digest,
+        gate: Arc<Mutex<Option<ParentGate>>>,
+    }
+
+    impl BlockProvider for GatedParentProvider {
+        type Block = Block;
+
+        fn subscribe_parent(
+            &self,
+            block: &Digested<Self::Block>,
+            bound: Option<Round>,
+        ) -> impl Future<Output = Option<Digested<Self::Block>>> + Send + 'static {
+            let gate = (block.digest() == self.child)
+                .then(|| self.gate.lock().take())
+                .flatten()
+                .map(|(started, gate)| {
+                    let _ = started.send(());
+                    gate
+                });
+            let parent = self.inner.subscribe_parent(block, bound);
+            async move {
+                if let Some(gate) = gate {
+                    let _ = gate.await;
+                }
+                parent.await
+            }
+        }
+    }
+
     struct Harness {
         context_cell: ContextCell<deterministic::Context>,
-        processor: Processor<deterministic::Context, ExecutionApp, Sequential>,
+        processor: Processor<deterministic::Context, ExecutionApp>,
         provider: MapProvider,
         db_config: QmdbConfig,
     }
@@ -1849,6 +2233,7 @@ mod tests {
             >>::init(context.child("databases"), config.clone(), None)
             .await;
             let metrics = StatefulMetrics::new(&context);
+            let (publisher, _) = crate::stateful::db::Publisher::new(&context);
             Self {
                 context_cell: ContextCell::new(context),
                 processor: Processor::new(
@@ -1861,7 +2246,7 @@ mod tests {
                     },
                     metrics,
                     None,
-                    Sequential,
+                    publisher,
                 ),
                 provider,
                 db_config: config,
@@ -1890,14 +2275,18 @@ mod tests {
         async fn stage_pending_child(&mut self, parent: &Block, view: View) -> Block {
             let (block, merkleized) = self.build_child(parent, view).await;
             let round = Round::new(Epoch::zero(), view);
-            assert!(self.processor.cache_pending(
-                block.digest(),
-                PendingEntry {
-                    round,
-                    parent: parent.digest(),
-                    merkleized,
-                },
-            ));
+            assert!(
+                self.processor
+                    .execution
+                    .cache_pending(
+                        block.digest(),
+                        block.height(),
+                        round,
+                        parent.digest(),
+                        merkleized
+                    )
+                    .is_ok()
+            );
             self.provider.insert(block.clone());
             block
         }
@@ -1919,6 +2308,37 @@ mod tests {
             true
         }
 
+        /// Builds on `parent` at `view`, through `prepare` if `handoff` is set.
+        async fn build(
+            &mut self,
+            parent: &Block,
+            view: View,
+            handoff: bool,
+        ) -> Result<Handoff<Digested<Block>>, PrepareBatchesError> {
+            let context = self.context_cell.as_present();
+            let (prepare, _prepare) = oneshot::channel();
+            let (propose, _propose) = oneshot::channel();
+            let mut proposal = if handoff {
+                Proposal::Prepare(prepare)
+            } else {
+                Proposal::Propose(propose)
+            };
+            self.processor
+                .verifier()
+                .build(
+                    context.child("actor"),
+                    Sequential,
+                    consensus_context(parent.digest(), view),
+                    BoxedAncestry::new(marshal_ancestry::from_iter([digested(parent.clone())])),
+                    Input {
+                        upstream: (),
+                        provider: (),
+                    },
+                    &mut proposal,
+                )
+                .await
+        }
+
         #[boxed]
         async fn finalize_with_prune(
             &mut self,
@@ -1938,7 +2358,8 @@ mod tests {
         }
 
         async fn view_at_height(&self, height: Height) -> Option<u64> {
-            let db = self.processor.databases().read().await;
+            let readers = self.processor.readers();
+            let db = readers.read().await.unwrap();
             db.get(&height_key(height))
                 .await
                 .expect("database read should succeed")
@@ -1946,7 +2367,8 @@ mod tests {
         }
 
         async fn counter_value(&self) -> Option<u64> {
-            let db = self.processor.databases().read().await;
+            let readers = self.processor.readers();
+            let db = readers.read().await.unwrap();
             db.get(&counter_key())
                 .await
                 .expect("database read should succeed")
@@ -2137,30 +2559,16 @@ mod tests {
     #[test]
     fn execution_finalization_returns_deferred_prune() {
         deterministic::Runner::default().start(|context| async move {
-            let provider = MapProvider::default();
-            let config = qmdb_config("db_config");
-            let app = ExecutionApp::new();
-            let mut harness = Harness::with_app(context, provider, config, app).await;
-            harness.processor = Processor::new(
-                ExecutionApp::new(),
-                harness.processor.databases().clone(),
-                Anchor {
-                    height: Height::zero(),
-                    round: Block::genesis().context().round,
-                    digest: Block::genesis().digest(),
+            let mut harness = Harness::new(context).await;
+            harness.processor.pruning = Some(Pruning::new(
+                PruneConfig {
+                    maintenance_interval: NZUsize!(1),
+                    retained_marshal_blocks: 1,
+                    retained_qmdb_blocks: 1,
                 },
-                StatefulMetrics::new(harness.context_cell.as_present()),
-                Some(Pruning::new(
-                    PruneConfig {
-                        maintenance_interval: NZUsize!(1),
-                        retained_marshal_blocks: 1,
-                        retained_qmdb_blocks: 1,
-                    },
-                    1,
-                    0,
-                )),
-                Sequential,
-            );
+                1,
+                0,
+            ));
 
             let genesis = Block::genesis();
             let block1 = harness.stage_pending_child(&genesis, View::new(1)).await;
@@ -2351,6 +2759,47 @@ mod tests {
         });
     }
 
+    #[test]
+    fn build_failure_during_capture_prevents_apply() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Pause the admitted finalization at the last application call before mutation.
+            let mut harness = Harness::new(context).await;
+            let block = harness
+                .stage_pending_child(&Block::genesis(), View::new(1))
+                .await;
+            let (gate, entered, resume) = apply_gate();
+            harness.processor.app.capture_probe =
+                Some(ApplicationProbe::new(block.digest(), [gate]));
+            let failure = harness.processor.build_failure.clone();
+            let reader = harness.processor.readers();
+            let mut finalize =
+                std::pin::pin!(AssertUnwindSafe(harness.finalize(block)).catch_unwind());
+            select! {
+                _ = &mut finalize => panic!("finalization must wait for capture"),
+                result = entered => result.unwrap(),
+            }
+
+            // Resume capture directly, without another trip through the actor's select loop.
+            let message = "proposal failed during capture";
+            failure.record(message.into());
+            resume.send(()).unwrap();
+            let error = finalize
+                .await
+                .expect_err("capture must surface the build failure");
+            assert_eq!(error.downcast_ref::<String>().unwrap(), message);
+            assert!(
+                reader
+                    .read()
+                    .await
+                    .unwrap()
+                    .get(&counter_key())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        });
+    }
+
     #[rstest::rstest]
     #[case::cached(true)]
     #[case::reconstructed(false)]
@@ -2372,7 +2821,7 @@ mod tests {
             harness.processor.app.finalized_probe =
                 Some(ApplicationProbe::new(winner.digest(), [hook_gate]));
             let execution = harness.processor.execution.clone();
-            let databases = harness.processor.databases().clone();
+            let databases = harness.processor.readers();
             let block = digested(winner.clone());
             let mut finalize = Box::pin(harness.processor.finalize(
                 harness.context_cell.as_present(),
@@ -2415,6 +2864,7 @@ mod tests {
                 databases
                     .read()
                     .await
+                    .unwrap()
                     .get(&counter_key())
                     .await
                     .unwrap()
@@ -2434,6 +2884,7 @@ mod tests {
                 databases
                     .read()
                     .await
+                    .unwrap()
                     .get(&counter_key())
                     .await
                     .unwrap()
@@ -2484,18 +2935,6 @@ mod tests {
             ));
             assert!(futures::poll!(&mut second).is_pending());
 
-            // The parent's boundary retains the child's step before the child is cached.
-            let boundary = harness.processor.boundary(&digested(parent.clone()));
-            assert_eq!(
-                boundary.disposition(&ExecutionStep {
-                    digest: child.digest(),
-                    parent: child.parent(),
-                    round: child.context.round,
-                }),
-                Disposition::Retain,
-            );
-            assert!(!boundary.compatible.contains(&child.digest()));
-
             // A retained replay can cache its state while other requests finish, and a request
             // joined to it can observe that success after the parent's finalization.
             release.send(()).unwrap();
@@ -2528,8 +2967,8 @@ mod tests {
             let mut harness = Harness::new(context).await;
             let genesis = Block::genesis();
             let winner = harness.stage_pending_child(&genesis, View::new(1)).await;
-            let databases = harness.processor.databases().clone();
-            let read = databases.read().await;
+            let databases = harness.processor.readers();
+            let read = databases.read().await.unwrap();
             let execution = harness.processor.execution.clone();
 
             let finalized_block = digested(winner.clone());
@@ -2599,15 +3038,6 @@ mod tests {
                 marshal_ancestry::from_iter([digested(child.clone())]),
             ));
             assert!(futures::poll!(&mut second).is_pending());
-            let boundary = harness.processor.boundary(&digested(parent.clone()));
-            assert_eq!(
-                boundary.disposition(&ExecutionStep {
-                    digest: child.digest(),
-                    parent: child.parent(),
-                    round: child.context.round,
-                }),
-                Disposition::Retain,
-            );
 
             let finalized_block = digested(parent.clone());
             let mut finalize = Box::pin(harness.processor.finalize(
@@ -2642,11 +3072,10 @@ mod tests {
         });
     }
 
-    /// The caller must finish every execution of the finalized block before its finalization
-    /// starts, so finalization panics on an in-flight replay of the block.
+    /// Finalizing a block whose processing is in flight joins that processing and reuses its
+    /// result instead of processing the block again.
     #[test]
-    #[should_panic(expected = "finalized block must not be processed when its finalization starts")]
-    fn execution_finalization_rejects_in_flight_winner() {
+    fn execution_finalization_joins_in_flight_winner() {
         deterministic::Runner::default().start(|context| async move {
             let mut harness = Harness::new(context).await;
             let genesis = Block::genesis();
@@ -2654,17 +3083,155 @@ mod tests {
             let execution = harness.processor.execution.clone();
 
             // The gate keeps the winner's processing in flight.
-            let (gate, _started, _release) = apply_gate();
-            harness.processor.app.process_probe =
-                Some(ApplicationProbe::new(winner.digest(), [gate]));
+            let (gate, started, release) = apply_gate();
+            let probe = ApplicationProbe::new(winner.digest(), [gate]);
+            harness.processor.app.process_probe = Some(probe.clone());
             let mut flight = join_flight(
                 &execution,
                 &harness.processor.app,
                 harness.context_cell.as_present(),
                 marshal_ancestry::from_iter([digested(winner.clone())]),
             );
-            assert!(futures::poll!(&mut flight).is_pending());
-            harness.finalize(winner).await;
+            select! {
+                _ = &mut flight => panic!("processing must wait at the process gate"),
+                result = started => result.unwrap(),
+            }
+
+            // Finalization waits for the flight, then applies its cached result.
+            let mut finalize = Box::pin(harness.finalize(winner.clone()));
+            assert!(futures::poll!(&mut finalize).is_pending());
+            release.send(()).unwrap();
+            assert!(finalize.await);
+            assert_eq!(flight.await.map(drop), Ok(()));
+            assert_eq!(probe.calls(), 1);
+            assert_eq!(harness.processor.branch_anchor().digest, winner.digest());
+        });
+    }
+
+    /// A request that arrives during reconstruction shares its result, even if it first polls
+    /// after the block becomes the anchor.
+    #[rstest::rstest]
+    #[case::during(true)]
+    #[case::after(false)]
+    fn flight_joins_finalized_reconstruction(#[case] poll_during: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let (block, _) = harness.build_child(&genesis, View::new(1)).await;
+            harness.provider.insert(block.clone());
+
+            // The gate holds the finalization's reconstruction of the block.
+            let (gate, started, release) = apply_gate();
+            let probe = ApplicationProbe::new(block.digest(), [gate]);
+            harness.processor.app.process_probe = Some(probe.clone());
+            let execution = harness.processor.execution.clone();
+            let app = harness.processor.app.clone();
+            let flight_context = harness.context_cell.as_present().child("flight");
+            let mut finalize = Box::pin(harness.finalize(block.clone()));
+            select! {
+                _ = &mut finalize => panic!("finalization must wait at the process gate"),
+                result = started => result.unwrap(),
+            }
+
+            // A second request for the same block cannot start another execution.
+            let mut flight = join_flight(
+                &execution,
+                &app,
+                &flight_context,
+                marshal_ancestry::from_iter([digested(block.clone())]),
+            );
+            if poll_during {
+                let result = futures::poll!(&mut flight);
+                assert_eq!(probe.calls(), 1);
+                assert!(result.is_pending());
+            }
+
+            // Both callers observe the winner once the reconstruction finishes.
+            release.send(()).unwrap();
+            assert!(finalize.await);
+            assert_eq!(flight.await.map(drop), Ok(()));
+            assert_eq!(probe.calls(), 1);
+        });
+    }
+
+    /// A delayed holder can outlive both the winning and losing cache entries.
+    #[rstest::rstest]
+    #[case::won(true)]
+    #[case::lost(false)]
+    fn delayed_step_remembers_its_branch(#[case] won: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context.child("harness")).await;
+            let genesis = Block::genesis();
+            let (block, _) = harness.build_child(&genesis, View::new(1)).await;
+            let step = || {
+                BoxedAncestry::new(marshal_ancestry::from_iter([
+                    digested(block.clone()),
+                    digested(genesis.clone()),
+                ]))
+            };
+
+            // Register two holders before either polls the shared execution.
+            let verifier = harness.processor.verifier();
+            let first = verifier.process(context.child("first"), step());
+            let delayed = verifier.process(context.child("delayed"), step());
+            first.await.unwrap();
+            let cached = verifier.process(context.child("cached"), step());
+
+            // Advance beyond the decision before observing either delayed result.
+            let winner = if won {
+                block.clone()
+            } else {
+                harness.stage_pending_child(&genesis, View::new(2)).await
+            };
+            assert!(harness.finalize(winner.clone()).await);
+            let child = harness.stage_pending_child(&winner, View::new(3)).await;
+            assert!(harness.finalize(child).await);
+            assert!(!harness.processor.pending_contains(&block.digest()));
+            let expected = if won {
+                Ok(())
+            } else {
+                Err(PrepareBatchesError::Invalid)
+            };
+            assert_eq!(delayed.await, expected);
+            assert_eq!(cached.await, expected);
+        });
+    }
+
+    /// A slow holder can reach its next step after a competing block at that height.
+    #[test]
+    fn delayed_step_compares_its_child_to_the_new_anchor() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context.child("harness")).await;
+            let genesis = Block::genesis();
+            let parent = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let (child, _) = harness.build_child(&parent, View::new(2)).await;
+            let (winner, _) = harness.build_child(&parent, View::new(3)).await;
+            harness.processor.clear_pending();
+
+            // Finalization completes the first step for a holder that already has the child.
+            let verifier = harness.processor.verifier();
+            let delayed = verifier.process(
+                context.child("parent"),
+                BoxedAncestry::new(marshal_ancestry::from_iter([
+                    digested(parent.clone()),
+                    digested(genesis),
+                ])),
+            );
+            assert!(harness.finalize(parent.clone()).await);
+            assert!(harness.finalize(winner).await);
+
+            // The first step won. Its child lost and needs no further ancestry.
+            delayed.await.unwrap();
+            let result = verifier
+                .process(
+                    context.child("child"),
+                    BoxedAncestry::new(marshal_ancestry::from_iter([
+                        digested(child),
+                        digested(parent),
+                    ])),
+                )
+                .await;
+            assert_eq!(result, Err(PrepareBatchesError::Invalid));
         });
     }
 
@@ -2681,15 +3248,19 @@ mod tests {
             let (late_child, merkleized) = harness.build_child(&loser, late_view).await;
 
             assert!(harness.finalize(winner).await);
-            assert!(
-                !harness.processor.cache_pending(
-                    late_child.digest(),
-                    PendingEntry {
-                        round: Round::new(Epoch::zero(), late_view),
-                        parent: loser.digest(),
+            assert_eq!(
+                harness
+                    .processor
+                    .execution
+                    .cache_pending(
+                        late_child.digest(),
+                        late_child.height(),
+                        Round::new(Epoch::zero(), late_view),
+                        loser.digest(),
                         merkleized,
-                    },
-                ),
+                    )
+                    .map(drop),
+                Err(PrepareBatchesError::Stale),
                 "completed work on a losing fork must not publish after finalization",
             );
             assert!(!harness.processor.pending_contains(&late_child.digest()));
@@ -2847,13 +3418,14 @@ mod tests {
         );
     }
 
+    /// A fork cannot use the applied state in place of an unknown parent.
     #[test]
-    fn execution_fork_batches_rejects_unknown_parent() {
+    fn execution_fork_batches_reports_unknown_parent_as_stale() {
         deterministic::Runner::default().start(|context| async move {
             let harness = Harness::new(context).await;
             assert!(matches!(
                 harness.processor.fork_batches(&u64_to_digest(999)).await,
-                Err(PrepareBatchesError::Invalid),
+                Err(PrepareBatchesError::Stale),
             ));
         });
     }
@@ -2901,14 +3473,14 @@ mod tests {
             } else {
                 Err(PrepareBatchesError::Invalid)
             };
-            assert_eq!(first.await, expected);
+            assert_eq!(first.await.map(drop), expected);
             {
                 let state = execution.state.lock();
                 assert!(!state.flights.contains_key(&digest));
                 assert_eq!(state.pending.contains_key(&digest), valid);
             }
-            assert_eq!(second.await, expected);
-            assert!(harness.processor.flights_idle());
+            assert_eq!(second.await.map(drop), expected);
+            assert!(harness.processor.execution.state.lock().flights.is_empty());
         });
     }
 
@@ -2951,14 +3523,14 @@ mod tests {
             assert!(weak.upgrade().is_some());
             drop(second);
             assert!(weak.upgrade().is_none());
-            assert!(!harness.processor.flights_idle());
+            assert!(!harness.processor.execution.state.lock().flights.is_empty());
 
             // The remaining requests receive the result, and the dropped waker never fires.
             release.send(()).expect("processing must remain held");
-            assert_eq!(first.await, Ok(()));
-            assert_eq!(third.await, Ok(()));
+            assert_eq!(first.await.map(drop), Ok(()));
+            assert_eq!(third.await.map(drop), Ok(()));
             assert_eq!(wakes.load(Ordering::SeqCst), 0);
-            assert!(harness.processor.flights_idle());
+            assert!(harness.processor.execution.state.lock().flights.is_empty());
         });
     }
 
@@ -2988,9 +3560,9 @@ mod tests {
             // leaves the second to complete the processing.
             release.send(()).expect("processing must remain held");
             drop(first);
-            assert_eq!(second.await, Ok(()));
+            assert_eq!(second.await.map(drop), Ok(()));
             assert!(execution.pending_contains(&digest));
-            assert!(harness.processor.flights_idle());
+            assert!(harness.processor.execution.state.lock().flights.is_empty());
         });
     }
 
@@ -3022,26 +3594,26 @@ mod tests {
             let unpolled = join_flight(execution, &app, &context, ancestry.clone());
             drop(polled);
             drop(unpolled);
-            assert!(!harness.processor.flights_idle());
+            assert!(!harness.processor.execution.state.lock().flights.is_empty());
 
             // A later request joins the same flight and keeps it alive once the first request
             // drops it.
             let late = join_flight(execution, &app, &context, ancestry.clone());
             assert!(first.ptr_eq(&late));
             drop(first);
-            assert!(!harness.processor.flights_idle());
+            assert!(!harness.processor.execution.state.lock().flights.is_empty());
             assert!(!release.is_closed());
 
             // The last request to drop the flight cancels the processing and removes the entry.
             drop(late);
-            assert!(harness.processor.flights_idle());
+            assert!(harness.processor.execution.state.lock().flights.is_empty());
             assert!(release.is_closed());
 
             // A new request starts a new flight and processes the block again.
             let mut fresh = join_flight(execution, &app, &context, ancestry);
             assert!(futures::poll!(&mut fresh).is_pending());
             fresh_started.await.expect("new processing must start");
-            assert!(!harness.processor.flights_idle());
+            assert!(!harness.processor.execution.state.lock().flights.is_empty());
         });
     }
 
@@ -3104,10 +3676,10 @@ mod tests {
                     assert_eq!(result, expected);
                 }
                 if let Some(joiner) = unpolled {
-                    assert_eq!(joiner.await, expected);
+                    assert_eq!(joiner.await.map(drop), expected);
                 }
                 assert_eq!(probe.calls(), 1);
-                assert!(harness.processor.flights_idle());
+                assert!(harness.processor.execution.state.lock().flights.is_empty());
 
                 // A cached success answers a later request without another call.
                 if valid {
@@ -3202,7 +3774,7 @@ mod tests {
                 assert_eq!(second_result, Ok(()));
                 assert_eq!(third_result, Ok(()));
                 assert_eq!(probe.calls(), 1);
-                assert!(harness.processor.flights_idle());
+                assert!(harness.processor.execution.state.lock().flights.is_empty());
             },
         );
     }
@@ -3617,6 +4189,564 @@ mod tests {
                 1,
                 "closed ancestry should not be retried"
             );
+        });
+    }
+
+    /// An acquisition can miss the wake at the exact height of a discarded child.
+    #[test]
+    fn replay_remembers_its_discarded_cursor_after_a_second_seal() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let (child, _) = harness.build_child(&genesis, View::new(1)).await;
+            let child = digested(child);
+            let execution = harness.processor.execution.clone();
+
+            // Park on a body that the ancestry never supplies.
+            let mut request = Box::pin(execution.acquire_parent(
+                &child,
+                child.context().round,
+                std::future::pending(),
+                true,
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            let cached = harness.stage_pending_child(&genesis, View::new(1)).await;
+            assert_eq!(cached.digest(), child.digest());
+
+            // Only the child loses. Its parent is also the winner's parent.
+            let winner = harness.stage_pending_child(&genesis, View::new(2)).await;
+            let next = harness.stage_pending_child(&winner, View::new(3)).await;
+            assert!(harness.finalize(winner).await);
+            assert!(harness.finalize(next).await);
+
+            // The known loss needs no historical lookup or second copy of the child.
+            let outcome = futures::poll!(&mut request).map(|result| result.map(drop));
+            assert_eq!(
+                outcome,
+                std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
+            );
+        });
+    }
+
+    /// A cooperative yield before the first fetch must not lose the parent's eviction.
+    #[test]
+    fn acquisition_tracks_its_parent_before_a_cooperative_yield() {
+        deterministic::Runner::default().start(|context| async move {
+            // The caller has block 3 but no body for its cached parent.
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let two = harness.stage_pending_child(&one, View::new(2)).await;
+            let (three, _) = harness.build_child(&two, View::new(3)).await;
+            let winner = harness.stage_pending_child(&genesis, View::new(4)).await;
+            let execution = harness.processor.execution.clone();
+            let child = digested(three);
+            let mut request = std::pin::pin!(execution.acquire_parent(
+                &child,
+                child.context().round,
+                std::future::pending(),
+                true
+            ));
+
+            // Poll just the acquisition with no Tokio budget left. On this poll
+            // select! can yield without visiting either branch.
+            Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    while task::coop::has_budget_remaining() {
+                        task::consume_budget().await;
+                    }
+                    assert!(futures::poll!(&mut request).is_pending());
+                });
+
+            // The competing first block evicts block 2 before the next poll.
+            assert!(harness.finalize(winner).await);
+            assert_eq!(
+                futures::poll!(&mut request).map(|result| result.map(drop)),
+                std::task::Poll::Ready(Err(PrepareBatchesError::Invalid)),
+                "the discarded parent must decide the verification",
+            );
+        });
+    }
+
+    /// A parent can arrive after its removal but before the new anchor is ready.
+    #[test]
+    fn replay_remembers_a_parent_discarded_during_the_fetch() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let two = harness.stage_pending_child(&one, View::new(2)).await;
+            let three = harness.stage_pending_child(&two, View::new(3)).await;
+            let (four, _) = harness.build_child(&three, View::new(4)).await;
+            let (winner, _) = harness.build_child(&genesis, View::new(5)).await;
+
+            // Only block 3 can be fetched. Both walks are waiting for it.
+            let inner = MapProvider::default();
+            inner.insert(three);
+            let (send, gate) = oneshot::channel();
+            let (started, _started) = oneshot::channel();
+            let provider = GatedParentProvider {
+                inner,
+                child: four.digest(),
+                gate: Arc::new(Mutex::new(Some((started, gate)))),
+            };
+            let execution = harness.processor.execution.clone();
+            let ctx = harness.context_cell.as_present().child("walk");
+            let request = Some(Round::new(Epoch::zero(), View::new(5)));
+            let mut walk = Box::pin(execution.prepare_replay(
+                &ctx,
+                &provider,
+                digested(four.clone()),
+                request,
+            ));
+            assert!(futures::poll!(&mut walk).is_pending());
+            let empty = MapProvider::default();
+            let mut other =
+                Box::pin(execution.prepare_replay(&ctx, &empty, digested(four), request));
+            assert!(futures::poll!(&mut other).is_pending());
+            drop(other);
+            assert_eq!(execution.state.lock().interests.len(), 2);
+
+            // Select a competing first block. Its reconstruction holds the anchor at genesis.
+            let (gate, started, release) = apply_gate();
+            harness.processor.app.process_probe =
+                Some(ApplicationProbe::new(winner.digest(), [gate]));
+            let mut finalize = Box::pin(harness.finalize(winner));
+            select! {
+                _ = &mut finalize => panic!("the winner must wait for reconstruction"),
+                result = started => result.unwrap(),
+            }
+
+            // Offer block 3 to the surviving walk before the winner seals.
+            send.send(()).unwrap();
+            let mut result = futures::poll!(&mut walk);
+            release.send(()).unwrap();
+            assert!(finalize.await);
+            if result.is_pending() {
+                result = futures::poll!(&mut walk);
+            }
+            assert!(
+                matches!(
+                    result,
+                    std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
+                ),
+                "discarding block 3 must decide the walk without block 2"
+            );
+            assert!(execution.state.lock().interests.is_empty());
+        });
+    }
+
+    /// A child that skips a height cannot extend the block its parent digest names.
+    #[rstest::rstest]
+    // The parent remains cached when its own parent finalizes.
+    #[case::cached(1, 4)]
+    // The cached parent becomes the anchor.
+    #[case::selected(2, 4)]
+    // The verifier misses the wake at every height through the child.
+    #[case::historical(5, 4)]
+    // A child at the next height still needs its parent body.
+    #[case::adjacent(2, 3)]
+    fn named_parent_fixes_child_height(#[case] through: u64, #[case] height: u64) {
+        deterministic::Runner::default().start(|context| async move {
+            // The checked view names block 2. The body can claim the wrong height.
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let (two, _) = harness.build_child(&one, View::new(2)).await;
+            let child = digested(Block {
+                context: consensus_context(two.digest(), View::new(3)),
+                parent: two.digest(),
+                height: Height::new(height),
+                ..genesis
+            });
+
+            // The caller gets only the child. A second request supplies its parent.
+            let execution = harness.processor.execution.clone();
+            let mut request = Box::pin(execution.acquire_parent(
+                &child,
+                child.context().round,
+                std::future::pending(),
+                true,
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            let mut tip = harness.stage_pending_child(&one, View::new(2)).await;
+            assert_eq!(tip.digest(), two.digest());
+
+            // Block 2 may stay cached, win or become historical before the next poll.
+            assert!(harness.finalize(one).await);
+            for h in 2..=through {
+                if h > 2 {
+                    tip = harness.stage_pending_child(&tip, View::new(h)).await;
+                }
+                assert!(harness.finalize(tip.clone()).await);
+            }
+
+            // A matching link alone cannot establish the child's validity.
+            let outcome = futures::poll!(&mut request);
+            if height == 3 {
+                assert!(outcome.is_pending());
+            } else {
+                assert!(matches!(
+                    outcome,
+                    std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
+                ));
+            }
+        });
+    }
+
+    /// Processing a missing parent reveals its height and round even if the caller leaves.
+    #[rstest::rstest]
+    // The parent is still processing on its winning base in the same round.
+    #[case::stale_round(true, 3, false)]
+    // Processing ends before the base wins.
+    #[case::cancelled_round(true, 3, true)]
+    // The processing parent is one height too low.
+    #[case::height_gap(false, 4, false)]
+    // The height gap survives cancellation of the processing call.
+    #[case::cancelled_gap(false, 4, true)]
+    // Cancellation on its own cannot rule out a valid link.
+    #[case::eligible(false, 3, true)]
+    fn parent_processing_identifies_a_conflict(
+        #[case] stale: bool,
+        #[case] height: u64,
+        #[case] cancelled: bool,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            // The consensus context names a valid block 2. The unchecked
+            // body can name a different block at the same height.
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let one = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let (valid, _) = harness.build_child(&one, View::new(2)).await;
+            let mut two = valid.clone();
+            if stale {
+                two.context = consensus_context(genesis.digest(), View::new(1));
+            }
+            let child = digested(Block {
+                context: consensus_context(valid.digest(), View::new(3)),
+                parent: two.digest(),
+                height: Height::new(height),
+                ..genesis
+            });
+
+            // The first caller has only the child. Another caller supplies
+            // block 2 and starts processing it on block 1.
+            let execution = harness.processor.execution.clone();
+            let mut request = Box::pin(execution.acquire_parent(
+                &child,
+                child.context().round,
+                std::future::pending(),
+                true,
+            ));
+            assert!(futures::poll!(&mut request).is_pending());
+            let (gate, started, release) = apply_gate();
+            let mut app = harness.processor.app.clone();
+            app.process_probe = Some(ApplicationProbe::new(two.digest(), [gate]));
+            let mut flight = join_flight(
+                &execution,
+                &app,
+                harness.context_cell.as_present(),
+                marshal_ancestry::from_iter([digested(two), digested(one.clone())]),
+            );
+            select! {
+                _ = &mut flight => panic!("the parent must still be processing"),
+                result = started => result.unwrap(),
+            }
+            let held = (!cancelled).then_some(flight);
+            if height == 3 {
+                assert!(futures::poll!(&mut request).is_pending());
+            }
+
+            // Block 1 wins. Its child must have a later round and be at height 2.
+            assert!(harness.finalize(one).await);
+            let outcome = futures::poll!(&mut request);
+            if stale || height != 3 {
+                assert!(
+                    matches!(
+                        outcome,
+                        std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
+                    ),
+                    "the known parent must rule out this child"
+                );
+            } else {
+                assert!(outcome.is_pending());
+            }
+            drop((held, release));
+        });
+    }
+
+    /// A hostile body can point to a parent outside its consensus context.
+    /// That parent's higher round cannot keep a stale child waiting.
+    #[test]
+    fn replay_remembers_the_round_of_an_unchecked_child() {
+        deterministic::Runner::default().start(|context| async move {
+            // The context names genesis, but the body names the block at height 3.
+            //
+            //     height     1         2          3          4
+            //     view                 ?          3 <------- 1  held for replay
+            //                1       missing
+            //              winner
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let missing = u64_to_digest(2);
+            let three = Block {
+                context: consensus_context(missing, View::new(3)),
+                parent: missing,
+                height: Height::new(3),
+                ..genesis.clone()
+            };
+            let four = Block {
+                context: consensus_context(genesis.digest(), View::new(1)),
+                parent: three.digest(),
+                height: Height::new(4),
+                ..genesis.clone()
+            };
+
+            // Verification of a descendant needs this uncertified parent.
+            // The walk acquires block 3 and parks before either block executes.
+            let provider = MapProvider::default();
+            provider.insert(three);
+            let execution = harness.processor.execution.clone();
+            let ctx = harness.context_cell.as_present().child("walk");
+            let request = Some(Round::new(Epoch::zero(), View::new(2)));
+            let mut walk =
+                Box::pin(execution.prepare_replay(&ctx, &provider, digested(four), request));
+            assert!(futures::poll!(&mut walk).is_pending());
+            assert_eq!(provider.fetches(), 2);
+
+            // View 1 is decided. The body at height 2 is still unavailable.
+            let (winner, _) = harness.build_child(&genesis, View::new(1)).await;
+            assert!(harness.finalize(winner).await);
+            assert!(
+                matches!(
+                    futures::poll!(&mut walk),
+                    std::task::Poll::Ready(Err(PrepareBatchesError::Invalid))
+                ),
+                "block 4's round must rule out this branch",
+            );
+        });
+    }
+
+    /// A ready fetch cannot make the walk step below its new anchor.
+    #[rstest::rstest]
+    #[case::at_cursor(false)]
+    #[case::past_cursor(true)]
+    fn replay_walk_compares_its_cursor_to_the_new_anchor(#[case] overtaken: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let parent = harness.stage_pending_child(&genesis, View::new(1)).await;
+            let (target, _) = harness.build_child(&parent, View::new(2)).await;
+            harness.provider.insert(genesis.clone());
+            harness.provider.insert(target.clone());
+            harness
+                .processor
+                .execution
+                .state
+                .lock()
+                .pending
+                .remove(&parent.digest());
+
+            // The walk passes `parent` while genesis is the anchor, then waits for its parent.
+            let (release, gate) = oneshot::channel();
+            let (started_tx, started) = oneshot::channel();
+            let provider = GatedParentProvider {
+                inner: harness.provider.clone(),
+                child: parent.digest(),
+                gate: Arc::new(Mutex::new(Some((started_tx, gate)))),
+            };
+            let execution = harness.processor.execution.clone();
+            let walk_context = harness.context_cell.as_present().child("walk");
+            let mut walk = Box::pin(execution.prepare_replay(
+                &walk_context,
+                &provider,
+                digested(target.clone()),
+                None,
+            ));
+            select! {
+                _ = &mut walk => panic!("the walk must wait for the parent of `parent`"),
+                started = started => started.expect("the walk must request the parent of `parent`"),
+            }
+
+            // Before the next poll, advance to the cursor or past it and release the fetch.
+            assert!(harness.finalize(parent.clone()).await);
+            if overtaken {
+                assert!(harness.finalize(target.clone()).await);
+            }
+            release.send(()).unwrap();
+
+            // Either height leaves a contiguous path through the new anchor.
+            let path = walk.await.expect("the held path must span the anchor");
+            assert_eq!(path.parent.digest(), parent.digest());
+            assert_eq!(path.blocks.len(), 1);
+            assert_eq!(path.blocks[0].digest(), target.digest());
+
+            // A fresh walk at the target needs no steps.
+            if overtaken {
+                let path = execution
+                    .prepare_replay(&walk_context, &harness.provider, digested(target), None)
+                    .await
+                    .expect("replay must accept the target as the anchor");
+                assert!(path.blocks.is_empty());
+            }
+        });
+    }
+
+    /// A `prepare` or `propose` that returns [`ExecutionError::Stale`] ends its build as stale,
+    /// which the request handler answers by declining.
+    #[rstest::rstest]
+    #[case::prepare(true)]
+    #[case::propose(false)]
+    fn stale_build_is_stale(#[case] handoff: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.failure = Some(|| ExecutionError::Stale);
+            let built = harness
+                .build(&Block::genesis(), View::new(1), handoff)
+                .await;
+            assert!(matches!(built, Err(PrepareBatchesError::Stale)));
+        });
+    }
+
+    /// A build that finds the databases closed ends as closed, which leaves its request
+    /// without an answer.
+    #[rstest::rstest]
+    #[case::prepare(true)]
+    #[case::propose(false)]
+    fn closed_build_is_closed(#[case] handoff: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.failure = Some(|| ExecutionError::Closed);
+            let built = harness
+                .build(&Block::genesis(), View::new(1), handoff)
+                .await;
+            assert!(matches!(built, Err(PrepareBatchesError::Closed)));
+        });
+    }
+
+    /// Invalid input rejects the candidate. Closing storage ends the request without a vote.
+    #[rstest::rstest]
+    #[case::closed(|| ExecutionError::Closed, PrepareBatchesError::Closed)]
+    #[case::invalid(|| ExecutionError::Invalid("floor regressed".into()), PrepareBatchesError::Invalid)]
+    fn candidate_error_never_caches_state(
+        #[case] failure: fn() -> ExecutionError,
+        #[case] expected: PrepareBatchesError,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let genesis = Block::genesis();
+            let (block, _) = harness.build_child(&genesis, View::new(1)).await;
+            let digest = block.digest();
+            harness.processor.app.failure = Some(failure);
+            let flight = join_flight(
+                &harness.processor.execution,
+                &harness.processor.app,
+                harness.context_cell.as_present(),
+                marshal_ancestry::from_iter([digested(block), digested(genesis)]),
+            );
+            assert_eq!(flight.await.map(drop), Err(expected));
+            assert!(!harness.processor.pending_contains(&digest));
+        });
+    }
+
+    /// A built block that the cache refuses, here because its round is not after the branch
+    /// anchor's, ends its build as stale.
+    #[test]
+    fn build_refused_by_the_cache_is_stale() {
+        deterministic::Runner::default().start(|context| async move {
+            // The anchor is at view 5.
+            let mut harness = Harness::new(context).await;
+            let anchor = harness
+                .stage_pending_child(&Block::genesis(), View::new(5))
+                .await;
+            assert!(harness.finalize(anchor.clone()).await);
+
+            // A build on the anchor at view 3 forks and executes, but its state is not cached.
+            let built = harness.build(&anchor, View::new(3), false).await;
+            assert!(matches!(built, Err(PrepareBatchesError::Stale)));
+            assert_eq!(
+                harness.processor.execution.state.lock().speculative_len(),
+                0
+            );
+        });
+    }
+
+    /// A built block is answered with its digest, and its state is cached.
+    #[test]
+    fn build_caches_its_block() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            let built = harness.build(&Block::genesis(), View::new(1), false).await;
+            let Ok(Handoff::Vote(block)) = built else {
+                panic!("the build must yield a block");
+            };
+            assert_eq!(block.parent(), Block::genesis().digest());
+            assert!(harness.processor.pending_contains(&block.digest()));
+        });
+    }
+
+    /// A built block that does not name the parent it was built on panics.
+    #[test]
+    #[should_panic(expected = "proposed block must build on the parent it was given")]
+    fn build_on_another_parent_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Parent);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
+        });
+    }
+
+    /// A built block that does not carry the round it was requested for panics.
+    #[test]
+    #[should_panic(expected = "proposed block must carry the round it was requested for")]
+    fn build_for_another_round_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Round);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
+        });
+    }
+
+    /// A panic in the application's build reaches the runtime.
+    #[test]
+    #[should_panic(expected = "injected build panic")]
+    fn build_panic_propagates() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context).await;
+            harness.processor.app.misbuild = Some(Misbuild::Panic);
+            let _ = harness.build(&Block::genesis(), View::new(1), false).await;
+        });
+    }
+
+    /// A failed operation panics while the actor runs.
+    #[test]
+    #[should_panic(expected = "process failed: injected")]
+    fn failure_panics_while_running() {
+        deterministic::Runner::default().start(|context| async move {
+            let () =
+                fail_unless_stopped(context.stopped(), "process failed: injected".into()).await;
+        });
+    }
+
+    /// After shutdown a failed operation stays pending until the actor drops it.
+    #[test]
+    fn failure_is_abandoned_after_shutdown() {
+        deterministic::Runner::default().start(|context| async move {
+            let stopped = context.stopped();
+            let stopper = context.child("stopper");
+            let stop = context.child("stop").spawn(|_| async move {
+                stopper.stop(0, None).await.expect("runtime must stop");
+            });
+            let _ = context.stopped().await;
+            let mut failed = Box::pin(fail_unless_stopped::<()>(
+                stopped,
+                "process failed: injected".into(),
+            ));
+            assert!(futures::poll!(&mut failed).is_pending());
+            drop(failed);
+            stop.await.expect("stop task must finish");
         });
     }
 }

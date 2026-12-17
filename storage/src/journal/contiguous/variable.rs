@@ -27,10 +27,10 @@ use super::{
     position_to_blob,
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error, authenticated,
-        durability::Barrier,
+        durability::{Barrier, sync_handle},
         frame::{Limited, decode_item, decode_length_prefix, encode_frame_into, read_frame_at},
     },
 };
@@ -45,7 +45,7 @@ use commonware_runtime::{
 };
 use commonware_utils::{MAX_ALLOCATION_BYTES, futures::try_join_all};
 use futures::{
-    FutureExt as _, Stream,
+    Stream,
     future::{join_all, try_join},
 };
 #[cfg(test)]
@@ -513,7 +513,7 @@ struct Inner<E: Context, V: Codec> {
     /// The size proven durable for both the data and offsets journals. The offsets watermark
     /// only ever takes this joint value: a one-sided size could exceed the other journal's
     /// surviving data after a crash, which init rejects as corruption.
-    barrier: Barrier,
+    barrier: Barrier<4>,
 }
 
 /// A reader over a variable journal.
@@ -1221,11 +1221,12 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
             }
             groups.push((blob_num, blob, ranges));
         }
-        let groups = try_join_all(
-            groups
-                .into_iter()
-                .map(|(blob_num, blob, ranges)| self.read_frames(blob_num, blob, ranges)),
-        )
+
+        // Borrow only the codec configuration. Capturing the reader would pull the runtime
+        // context behind its metrics into the Send check for each blob read.
+        let groups = try_join_all(groups.into_iter().map(|(blob_num, blob, ranges)| {
+            Self::read_frames(blob_num, blob, ranges, &self.codec_config, self.compressed)
+        }))
         .await?;
 
         self.metrics.cache_misses.inc_by(misses.len() as u64);
@@ -1237,10 +1238,11 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
     /// read and return their decoded items in `ranges` order. `blob_num` only names the blob in
     /// errors.
     async fn read_frames(
-        &self,
         blob_num: u64,
         blob: Blob<'_, E::Blob>,
         ranges: Vec<(u64, usize)>,
+        codec_config: &V::Cfg,
+        compressed: bool,
     ) -> Result<Vec<V>, Error> {
         // The checked total bounds both the read buffer and every merged span.
         let total =
@@ -1263,8 +1265,8 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
                 span,
                 blob_num,
                 offset,
-                &self.codec_config,
-                self.compressed,
+                codec_config,
+                compressed,
             )?);
         }
         Ok(items)
@@ -2216,7 +2218,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 
         // Start independent durability barriers for the data and its offsets.
         let ((blobs, data), (offsets_journal, offsets)) =
-            try_join(self.blobs.start_sync(), self.offsets.start_data_sync()).await?;
+            try_join(self.blobs.start_syncs(), self.offsets.start_data_sync()).await?;
         self.blobs = blobs;
 
         // Publish only the watermark already proved by a completed combined barrier.
@@ -2225,20 +2227,14 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             offsets_journal.start_watermark_sync(size).await?;
         self.offsets = offsets_journal;
 
-        // Record this prefix so the barrier advances once both data and offsets are durable.
-        let journal_completion: SyncCompletion =
-            async move { try_join(data, offsets).await.map(|_| ()) }
-                .boxed()
-                .shared();
-        self.barrier
-            .record(self.bounds.end, journal_completion.clone());
-
-        // The caller observes the new durability barrier and any watermark publication this call
-        // started.
-        let handle = Handle::from_future(async move {
-            journal_completion.await?;
-            watermark_handle.await
-        });
+        // Data and offsets prove the prefix. Only the caller also waits for the watermark.
+        let [sealed, tail] = data;
+        let [sealed_offsets, tail_offsets] = offsets;
+        self.barrier.record_writes(
+            self.bounds.end,
+            [sealed, tail, sealed_offsets, tail_offsets],
+        );
+        let handle = sync_handle(self.barrier.writes().chain([watermark_handle.share_sync()]));
         Ok((self, handle))
     }
 
@@ -2930,7 +2926,6 @@ impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<E: Context, V: CodecShared + 'static> super::Snapshottable for Journal<E, V> {
     type Reader = Reader<'static, E, V>;
 
@@ -3185,7 +3180,7 @@ mod tests {
         reschedule,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, Widen, probability, sequence::FixedBytes};
-    use futures::StreamExt as _;
+    use futures::{FutureExt as _, StreamExt as _};
     use rand::Rng as _;
     use std::num::NonZeroU16;
 

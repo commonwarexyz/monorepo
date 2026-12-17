@@ -39,14 +39,20 @@
 //!
 //! ## Indexing
 //!
-//! Each retained `section` (selected by `section = index / items_per_section * items_per_section`
-//! to minimize the number of open blobs) holds the translated key of every record it stores, by
-//! journal position, and the first journal position of every live index, in a vector by
-//! offset from the section's start. The vector spans every offset up to the highest one stored,
-//! so a section costs `8` bytes per index from its start to its highest stored index whether or
-//! not the indices between are stored. Contiguous records cost `8` bytes each, while records
-//! spread sparsely across a large `items_per_section` cost up to `8 * items_per_section` bytes
-//! per section.
+//! Each section starts at `index / items_per_section * items_per_section`. It stores a translated
+//! key for each journal position and the first journal position for each live index. Positions are
+//! grouped by offset from the section start in chunks of `64`. Writing the first position in a
+//! chunk allocates the whole chunk.
+//!
+//! ```text
+//! offset:   0 ........ 63   64 ....... 127   128 ...... 191   192 ...... 255
+//! chunk:   [ 512 bytes   ] [ 512 bytes    ]   (none stored)  [ 512 bytes    ]
+//! ```
+//!
+//! A full chunk amortizes its `512` bytes over `64` records. Sparse indices can each need a
+//! chunk. Each section also keeps a writable tail, which can duplicate a parked chunk. A
+//! published view copies the tail and shares parked chunks until they change. A read keeps
+//! its section's chunks and blobs alive across a prune.
 //!
 //! Lookups by key go through a [commonware_utils::handles::Table] from the hash of a translated
 //! key to a handle naming the record's section and position. The table stores no keys, so a lookup
@@ -71,12 +77,13 @@
 //! ## Memory Overhead
 //!
 //! Each section stores one translated key per journal record and one `8`-byte position per
-//! index through its highest stored index, including gaps. A partial prune clears positions
-//! in place and keeps both vectors allocated.
+//! offset of every chunk it holds (see [Indexing](#indexing)). A partial prune clears
+//! positions and keeps the translated keys allocated.
 //!
 //! The key table holds one handle per live record and costs `12` bytes per allocated slot.
-//! With dense, unpruned, unique indices and `8`-byte translated keys, the total is about
+//! With dense, unpruned, unique indices and `8`-byte translated keys, the amortized cost is about
 //! `32` to `48` bytes per record when the table is three eighths to three quarters full.
+//! This estimate assumes full chunks and excludes section, view and allocation overhead.
 //! The table never shrinks, so occupancy can fall below that range after pruning.
 //!
 //! ### MultiArchive Overhead
@@ -114,6 +121,14 @@
 //! value location (offset and size), then read the value from the value blob. The index journal
 //! uses a page cache for caching, so hot entries are served from memory. Values are read directly
 //! from disk without caching to avoid polluting the page cache with large values.
+//!
+//! # Reading While Writing
+//!
+//! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
+//! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
+//!
+//! [Archive::prepare_read_by_key] and [Archive::prepare_read_by_index] select a record without
+//! starting I/O. The returned future can read it even if the owner prunes it before the first poll.
 //!
 //! # Compression
 //!
@@ -171,7 +186,7 @@ use commonware_runtime::buffer::paged::CacheRef;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 mod storage;
-pub use storage::Archive;
+pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
 #[derive(Clone)]
@@ -203,12 +218,10 @@ pub struct Config<T: Translator, C> {
 
     /// The number of indices per section. Only complete sections are deleted.
     ///
-    /// Fixed for the life of the archive's data. Records live in the section their index
-    /// selects, and [Archive::init] fails with [crate::archive::Error::RecordCorrupted] when a
-    /// stored record's section no longer matches. Each retained section tracks its indices in a
-    /// vector spanning every offset up to its highest stored index (`8` bytes each), so sparse
-    /// indices in a large section cost up to `8 * items_per_section` bytes (see
-    /// [Indexing](self#indexing)).
+    /// Keep this value fixed for the life of the archive. [Archive::init] returns
+    /// [crate::archive::Error::RecordCorrupted] if a stored index maps to a different section.
+    /// Sparse indices can cost `512` bytes per occupied chunk of `64` offsets. See
+    /// [Indexing](self#indexing).
     pub items_per_section: NonZeroU64,
 
     /// The amount of bytes that can be buffered for the key journal before being written to a
@@ -227,26 +240,29 @@ pub struct Config<T: Translator, C> {
 mod tests {
     use super::*;
     use crate::{
-        archive::{Archive as _, Error, Identifier, MultiArchive as _},
+        archive::{Archive as _, Error, Identifier, Lookup, MultiArchive as _},
         journal::{Error as JournalError, segmented::glob::corrupt_frame},
         metadata::{self, Metadata},
         translator::{EightCap, FourCap, TwoCap},
     };
-    use commonware_codec::{Error as CodecError, FixedSize};
+    use commonware_codec::{CodecShared, Error as CodecError, FixedSize};
     use commonware_cryptography::Crc32;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
-        Blob as _, Error as RError, Metrics as _, ReadOptions, Runner, Spawner as _, Storage as _,
-        Supervisor as _, WriteOptions, deterministic,
+        Blob as _, Error as RError, Handle, Metrics as _, ReadOptions, Runner, Spawner as _,
+        Storage as _, Supervisor as _, WriteOptions, deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            drive_pending_syncs, fail_pending_syncs, release_next_pending_syncs,
-            release_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
+            PendingSyncs, drive_pending_syncs, fail_pending_syncs, next_pending_sync,
+            release_next_pending_syncs, release_pending_syncs, with_last_budget_unit,
         },
-        telemetry::metrics::has_metric_value,
+        reschedule,
+        telemetry::metrics::{has_metric_value, metric_samples},
     };
     use commonware_utils::{
-        NZU16, NZU64, NZUsize, probability,
+        Array, NZU16, NZU64, NZUsize,
+        channel::oneshot,
+        probability,
         sequence::{FixedBytes, U64},
     };
     use rand::RngExt as _;
@@ -257,6 +273,7 @@ mod tests {
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
+        time::Duration,
     };
 
     pub(super) fn test_key(key: &str) -> FixedBytes<64> {
@@ -769,7 +786,7 @@ mod tests {
     }
 
     #[test_traced]
-    fn test_put_start_sync_after_prune_drops_pruned_sync_requests() {
+    fn test_put_start_sync_after_prune() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let pending = PendingSyncs::default();
@@ -791,8 +808,7 @@ mod tests {
 
             let archive = archive.prune(2).await.expect("Failed to prune");
 
-            // If pruning left section 1 in the retained sync-request set, these calls would trip
-            // the journal's prune guard.
+            // Both syncs must succeed without requesting the pruned section again.
             let (archive, second) = archive
                 .put_start_sync(2, test_key("bbb"), &20)
                 .await
@@ -922,8 +938,7 @@ mod tests {
                 .await
                 .expect("write should be accepted before observing the failed sync");
 
-            // The next start_sync flushes the buffered write, so it first observes the failed
-            // in-flight sync.
+            // The next start_sync returns the failed batch before it starts a flush.
             let Err(err) = archive.start_sync().await else {
                 panic!("next start_sync should return the failed in-flight sync");
             };
@@ -1657,6 +1672,656 @@ mod tests {
             // generation and surfaces the failure as a metadata error.
             fail_pending_syncs(&pending);
             assert!(matches!(archive.sync().await, Err(Error::Metadata(_))));
+        });
+    }
+
+    /// Submit one section and leave both data writes under the test's control.
+    async fn pending_section(
+        context: deterministic::Context,
+    ) -> (
+        Archive<FourCap, DelayedSyncContext<deterministic::Context>, U64, i32>,
+        PendingSyncs,
+        Handle<()>,
+    ) {
+        let pending = PendingSyncs::default();
+        let delayed = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let archive = Archive::init(
+            delayed.child("archive"),
+            test_config("yield", NZU64!(1), FourCap),
+        )
+        .await
+        .unwrap();
+        let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+        (archive, pending, first)
+    }
+
+    #[test]
+    fn checking_an_interrupted_flush_preserves_its_other_write() {
+        deterministic::Runner::default().start(|context| async move {
+            // An empty submission sees one worker stop while its sibling is pending.
+            let (archive, pending, original) = pending_section(context).await;
+            drop(next_pending_sync(&pending).release);
+            let (archive, skipped) = archive.start_sync().await.unwrap();
+            drop(skipped);
+
+            // Both the first caller and the archive still cover the failed write.
+            next_pending_sync(&pending)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            assert!(matches!(original.await, Err(RError::WriteFailed)));
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Journal(JournalError::Runtime(RError::WriteFailed)))
+            ));
+        });
+    }
+
+    #[test]
+    fn overlapping_flush_waits_only_for_writers_it_reuses() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Both sections share one request. Keep section zero's writers parked.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let mut archive = Archive::init(
+                delayed.child("archive"),
+                test_config("overlap", NZU64!(2), FourCap),
+            )
+            .await
+            .unwrap();
+            for i in [0, 2] {
+                archive = archive.put(i, U64::new(i), &10).await.unwrap();
+            }
+            let (archive, first) = archive.start_sync().await.unwrap();
+            drop(first);
+            let index = next_pending_sync(&pending);
+            release_next_pending_syncs(&pending, 1);
+            let value = next_pending_sync(&pending);
+            release_next_pending_syncs(&pending, 1);
+
+            // Section one can flush again, but its receipt still covers section zero.
+            let (archive, mut covering) =
+                archive.put_start_sync(3, U64::new(3), &30).await.unwrap();
+            release_pending_syncs(&pending);
+            assert!(archive.reader().has(3));
+            assert!(futures::poll!(&mut covering).is_pending());
+            index.release.send(Ok(())).unwrap();
+            value.release.send(Ok(())).unwrap();
+            covering.await.unwrap();
+        });
+    }
+
+    /// A stopped batch prevents a new section from being flushed or published.
+    #[test]
+    fn stopped_batch_prevents_submission_after_cooperative_yield() {
+        deterministic::Runner::default().start(|context| async move {
+            // Lose the observer and stop the first batch before submitting the second.
+            let (archive, pending, first) = pending_section(context).await;
+            drop(first);
+            let archive = archive.put(1, U64::new(1), &20).await.unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(RError::Closed)).unwrap();
+            }
+            let starts = pending.starts();
+
+            // Spend the last budget unit before the archive checks earlier writes.
+            let (archive, receipt) = with_last_budget_unit(async {
+                Handle::ready(Ok(())).await.unwrap();
+                archive.start_sync().await.unwrap()
+            });
+            assert_eq!(pending.starts(), starts);
+            assert!(!archive.reader().has(1));
+            assert!(matches!(receipt.await, Err(RError::Closed)));
+        });
+    }
+
+    /// A completed marker failure remains visible at submission and on a detached receipt,
+    /// even if another completion has spent the task's cooperative budget.
+    #[rstest::rstest]
+    // A failed marker takes precedence over a stopped batch at entry.
+    #[case::submission(false)]
+    // A detached receipt checks the marker after its data completes.
+    #[case::receipt(true)]
+    fn completed_marker_survives_cooperative_yield(#[case] detached: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave the marker for a durable section in flight.
+            let (archive, pending, first) = pending_section(context).await;
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, receipt) = archive.start_sync().await.unwrap();
+            let marker = pending.lock().pop().unwrap();
+
+            // A detached receipt can be polled after the marker has failed.
+            if detached {
+                marker.release.send(Err(RError::WriteFailed)).unwrap();
+                let result = with_last_budget_unit(async {
+                    Handle::ready(Ok(())).await.unwrap();
+                    receipt.await
+                });
+                assert!(matches!(result, Err(RError::WriteFailed)));
+                return;
+            }
+
+            // Spend the last unit before the archive checks either completion.
+            drop(receipt);
+            let (archive, data) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            drop(data);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(RError::Closed)).unwrap();
+            }
+            let result = with_last_budget_unit(async {
+                Handle::ready(Ok(())).await.unwrap();
+                archive.sync().await
+            });
+            assert!(matches!(
+                result,
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RError::WriteFailed
+                )))
+            ));
+        });
+    }
+
+    /// The next sync observes a failed marker even if a later data batch also failed.
+    #[rstest::rstest]
+    #[case::start(false)]
+    #[case::blocking(true)]
+    #[test_traced]
+    fn dropped_marker_failure_survives_data_error(
+        #[case] blocking: bool,
+        #[values(RError::Closed, RError::Aborted, RError::WriteFailed)] data_error: RError,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("marker-then-data-error", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // Leave the recovery marker for section 0 in flight.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, marker) = archive.start_sync().await.unwrap();
+            marker.await.unwrap();
+            assert_eq!(pending.lock().len(), 1);
+            let marker = pending.lock().remove(0);
+
+            // Lose the observer of the second batch before either error is visible.
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            drop(second);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(data_error.clone())).unwrap();
+            }
+
+            // The next observer must see the write failure without starting another sync.
+            let starts = pending.starts();
+            let result = if blocking {
+                archive.sync().await.map(|_| ())
+            } else {
+                archive.start_sync().await.map(|_| ())
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(Error::Metadata(metadata::Error::Runtime(
+                        RError::WriteFailed
+                    )))
+                ),
+                "sync must report the marker failure: {result:?}"
+            );
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_submits_each_section_once_and_advances_markers_under_overlap() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context.child("delayed"),
+                pending: pending.clone(),
+            };
+            let cfg = test_config("overlap", NZU64!(1), FourCap);
+            let mut archive = Archive::init(delayed.child("archive"), cfg.clone())
+                .await
+                .unwrap();
+            let mut previous = None;
+            for index in 0..16 {
+                let older = pending.lock().len();
+                let sync;
+                (archive, sync) = archive
+                    .put_start_sync(index, U64::new(index), &10)
+                    .await
+                    .unwrap();
+                release_next_pending_syncs(&pending, older);
+                if let Some(handle) = previous.replace(sync) {
+                    handle.await.unwrap();
+                }
+            }
+            let metrics = context.encode();
+
+            // Reopen the marker store with the last section's data sync still held.
+            drop(previous);
+            drop(archive);
+            let markers = Metadata::<_, U64, u64>::init(
+                context.child("markers"),
+                metadata::Config {
+                    partition: cfg.metadata_partition,
+                    codec_config: (),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(markers.get(&U64::new(0)), Some(&1));
+            assert_eq!(markers.get(&U64::new(15)), None);
+
+            // Each section was submitted once.
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_index_synced_total",
+                16
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "oversized_values_synced_total",
+                16
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_dropped_batch_failure_before_submission() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("dropped", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+            fail_pending_syncs(&pending);
+            let starts = pending.starts();
+            assert!(matches!(
+                archive.put_start_sync(1, U64::new(1), &20).await,
+                Err(Error::Journal(JournalError::Runtime(RError::Io(_))))
+            ));
+
+            // The put ran first, but the call started no new sync.
+            assert_eq!(pending.starts(), starts);
+        });
+    }
+
+    /// After a batch stops, a write to the same section stays buffered. The next sync handle
+    /// reports the interruption without submitting another batch.
+    #[rstest::rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn test_start_sync_keeps_ended_batch_outstanding(#[case] ended: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            let reports =
+                |err: &RError| std::mem::discriminant(err) == std::mem::discriminant(&ended);
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("ended", NZU64!(DEFAULT_ITEMS_PER_SECTION), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // The runtime ends the first batch after its handle was dropped.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+            for op in pending.lock().drain(..) {
+                op.release.send(Err(ended.clone())).unwrap();
+            }
+
+            // A write to the same section is accepted. Its request starts no sync and reports
+            // the ended batch.
+            let starts = pending.starts();
+            let (archive, second) = archive
+                .put_start_sync(1, U64::new(1), &20)
+                .await
+                .expect("an ended batch must not fail the next start_sync");
+            assert_eq!(pending.starts(), starts);
+
+            // Readers see what the first batch flushed and not the unflushed write.
+            let reader = archive.reader();
+            assert!(reader.has(0));
+            assert!(!reader.has(1));
+
+            // A request with nothing new reports it too, and a blocking sync returns it.
+            let (archive, third) = archive.start_sync().await.unwrap();
+            assert_eq!(pending.starts(), starts);
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Journal(JournalError::Runtime(err))) if reports(&err)
+            ));
+            assert!(second.await.is_err_and(|err| reports(&err)));
+            assert!(third.await.is_err_and(|err| reports(&err)));
+        });
+    }
+
+    /// The previous write ends while the next flush waits for the same section.
+    #[rstest::rstest]
+    #[case::stopped(RError::Closed)]
+    #[case::failed(RError::WriteFailed)]
+    #[test_traced]
+    fn overlapping_flush_observes_both_writers(#[case] value: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave the index and value syncs in flight.
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("overlap", NZU64!(2), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            drop(first);
+
+            // The second put fits in memory. Its flush must wait for both writers.
+            let archive = archive.put(1, U64::new(1), &20).await.unwrap();
+            let reader = archive.reader();
+            let mut next = std::pin::pin!(archive.start_sync());
+            assert!(futures::poll!(&mut next).is_pending());
+            let index = next_pending_sync(&pending);
+            let data = next_pending_sync(&pending);
+            index.release.send(Err(RError::Closed)).unwrap();
+            data.release.send(Err(value.clone())).unwrap();
+
+            // A stopped flush publishes nothing and reports shutdown through its handle.
+            match next.await {
+                Ok((_archive, handle)) => {
+                    assert!(reader.has(0));
+                    assert!(!reader.has(1));
+                    assert_eq!(pending.starts(), 2);
+                    assert!(matches!(
+                        (value, handle.await),
+                        (RError::Closed, Err(RError::Closed))
+                            | (RError::WriteFailed, Err(RError::WriteFailed))
+                    ));
+                }
+                Err(err) => assert!(
+                    matches!(value, RError::WriteFailed)
+                        && matches!(
+                            err,
+                            Error::Journal(JournalError::Runtime(RError::WriteFailed))
+                        ),
+                    "unexpected submission error: {err:?}"
+                ),
+            }
+        });
+    }
+
+    /// An interrupted marker leaves later writes buffered. `start_sync` reports the interruption
+    /// through its handle and a blocking sync returns it directly.
+    #[rstest::rstest]
+    #[case::closed(RError::Closed)]
+    #[case::aborted(RError::Aborted)]
+    #[test_traced]
+    fn test_start_sync_reports_ended_marker_by_handle(#[case] ended: RError) {
+        deterministic::Runner::default().start(|context| async move {
+            let reports =
+                |err: &RError| std::mem::discriminant(err) == std::mem::discriminant(&ended);
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("ended-marker", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // Section 0 is durable, so the request for section 1 starts its marker after the
+            // index and value syncs.
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            assert_eq!(pending.lock().len(), 3);
+            drop(second);
+
+            // The runtime ends the marker while section 1's data is in flight.
+            let marker = pending.lock().remove(2);
+            marker.release.send(Err(ended.clone())).unwrap();
+
+            // A later write stays buffered. The handle still waits for section 1's data
+            // before reporting the ended marker.
+            let archive = archive.put(2, U64::new(2), &30).await.unwrap();
+            let starts = pending.starts();
+            let (archive, mut third) = archive
+                .start_sync()
+                .await
+                .expect("an ended marker must not fail the next start_sync");
+            assert_eq!(pending.starts(), starts);
+            assert!(!archive.reader().has(2));
+            assert!(futures::poll!(&mut third).is_pending());
+            release_pending_syncs(&pending);
+            assert!(matches!(
+                archive.sync().await,
+                Err(Error::Metadata(metadata::Error::Runtime(err))) if reports(&err)
+            ));
+            assert_eq!(pending.starts(), starts);
+            assert!(third.await.is_err_and(|err| reports(&err)));
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::held(None)]
+    #[case::closed(Some(RError::Closed))]
+    #[case::aborted(Some(RError::Aborted))]
+    #[test_traced]
+    fn test_start_sync_reports_later_failure(#[case] first_error: Option<RError>) {
+        deterministic::Runner::default().start(|context| async move {
+            // Both the second handle and a blocking sync cover the two sections.
+            let (archive, pending, _first) = pending_section(context).await;
+            let (archive, second) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let mut sync = std::pin::pin!(archive.sync());
+            assert!(futures::poll!(&mut sync).is_pending());
+
+            // The second index fails while the first is still pending or has stopped.
+            let failed = pending.lock().remove(2);
+            failed.release.send(Err(RError::WriteFailed)).unwrap();
+            if let Some(err) = first_error {
+                pending.lock().remove(0).release.send(Err(err)).unwrap();
+            }
+
+            // Both observers must surface the failure without waiting for the value writes.
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
+            assert!(matches!(
+                sync.await,
+                Err(Error::Journal(JournalError::Runtime(RError::WriteFailed)))
+            ));
+        });
+    }
+
+    /// A stopped index must not hide a ready failure in the same flush.
+    #[rstest::rstest]
+    #[case::value(1, false)]
+    #[case::sections(2, false)]
+    #[case::many_sections(31, false)]
+    #[case::marker(1, true)]
+    #[test_traced]
+    fn test_stopped_sync_reports_ready_failure(#[case] sections: u64, #[case] marker: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let mut archive = Archive::init(
+                delayed.child("archive"),
+                test_config("stopped", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+
+            // A durable section leaves a marker for the next flush.
+            if marker {
+                let first;
+                (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+                release_pending_syncs(&pending);
+                first.await.unwrap();
+            }
+
+            // Submit every new section together and start observing both sync paths.
+            for index in 1..=sections {
+                archive = archive.put(index, U64::new(index), &20).await.unwrap();
+            }
+            let (archive, receipt) = archive.start_sync().await.unwrap();
+            let mut sync = std::pin::pin!(archive.sync());
+            assert!(futures::poll!(&mut sync).is_pending());
+
+            // Only the last write fails. Every other completion reports shutdown.
+            assert_eq!(
+                pending.lock().len(),
+                2 * sections as usize + usize::from(marker)
+            );
+            let failed = pending.lock().pop().unwrap();
+            for write in pending.lock().drain(..) {
+                write.release.send(Err(RError::Closed)).unwrap();
+            }
+            failed.release.send(Err(RError::WriteFailed)).unwrap();
+
+            // A blocking sync also identifies whether the marker failed.
+            assert!(matches!(receipt.await, Err(RError::WriteFailed)));
+            let err = sync.await.unwrap_err();
+            if marker {
+                assert!(matches!(
+                    err,
+                    Error::Metadata(metadata::Error::Runtime(RError::WriteFailed))
+                ));
+            } else {
+                assert!(matches!(
+                    err,
+                    Error::Journal(JournalError::Runtime(RError::WriteFailed))
+                ));
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_blocking_sync_checks_marker_after_all_covered_data() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let archive = Archive::init(
+                delayed.child("archive"),
+                test_config("late-marker", NZU64!(1), FourCap),
+            )
+            .await
+            .unwrap();
+            let (archive, first) = archive.put_start_sync(0, U64::new(0), &10).await.unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+            let (archive, _held) = archive.put_start_sync(1, U64::new(1), &20).await.unwrap();
+            let archive = archive.put(2, U64::new(2), &30).await.unwrap();
+
+            // Drive the sync until it has started section 2's index and value syncs. They park
+            // behind section 1's data and section 0's marker.
+            let mut sync = std::pin::pin!(archive.sync());
+            while pending.lock().len() < 5 {
+                assert!(futures::poll!(&mut sync).is_pending());
+                reschedule().await;
+            }
+            let section_2 = pending.lock().drain(3..).collect::<Vec<_>>();
+            assert_eq!(section_2.len(), 2);
+
+            // Section 2 becomes durable while section 1's data is held, and the sync keeps
+            // waiting.
+            let completions = pending.completions();
+            for op in section_2 {
+                op.release.send(Ok(())).unwrap();
+            }
+            while pending.completions() < completions + 2 {
+                assert!(futures::poll!(&mut sync).is_pending());
+                reschedule().await;
+            }
+
+            // The marker fails before section 1's data completes.
+            let marker = pending.lock().remove(2);
+            marker.release.send(Err(RError::WriteFailed)).unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(
+                sync.await,
+                Err(Error::Metadata(metadata::Error::Runtime(
+                    RError::WriteFailed
+                )))
+            ));
+        });
+    }
+
+    #[test_traced]
+    fn test_start_sync_observes_marker_failure_at_data_completion() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let delayed = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config("marker-failure", NZU64!(1), FourCap);
+            let archive = Archive::init(delayed.child("archive"), cfg).await.unwrap();
+            let (archive, first) = archive
+                .put_start_sync(0, test_key("zero"), &10)
+                .await
+                .unwrap();
+            release_pending_syncs(&pending);
+            first.await.unwrap();
+
+            let (_archive, mut second) = archive
+                .put_start_sync(1, test_key("one"), &20)
+                .await
+                .unwrap();
+
+            // Start waiting while the marker and both data syncs are still pending.
+            assert_eq!(pending.lock().len(), 3);
+            assert!(futures::poll!(&mut second).is_pending());
+
+            // The marker starts last but fails before either data sync completes.
+            pending
+                .lock()
+                .remove(2)
+                .release
+                .send(Err(RError::WriteFailed))
+                .unwrap();
+            release_pending_syncs(&pending);
+            assert!(matches!(second.await, Err(RError::WriteFailed)));
         });
     }
 
@@ -3031,6 +3696,435 @@ mod tests {
         });
     }
 
+    /// Store `index` as the value of each of `indices` and sync.
+    async fn fill<E: crate::Context>(
+        mut archive: Archive<FourCap, E, FixedBytes<64>, i32>,
+        indices: impl IntoIterator<Item = u64>,
+    ) -> Archive<FourCap, E, FixedBytes<64>, i32> {
+        for index in indices {
+            archive = archive
+                .put(index, test_key(&index.to_string()), &(index as i32))
+                .await
+                .expect("test write must succeed");
+        }
+        archive.sync().await.expect("test writes must sync")
+    }
+
+    #[test]
+    fn test_reader_is_shareable() {
+        fn assert_shareable<T: Clone + Send + Sync + 'static>(_: &T) {}
+        fn assert_send<T: Send>(_: T) {}
+
+        // A scoped read needs no static bound on the decoded value.
+        fn scoped<T: Translator, E: crate::Context, K: Array, V: CodecShared>(
+            archive: &Archive<T, E, K, V>,
+        ) -> Reader<E, K, V> {
+            let reader = archive.reader();
+            assert_send(reader.get(0));
+            reader
+        }
+
+        // A reader with a static value type can move to another task.
+        fn check<T: Translator, E: crate::Context, K: Array, V: CodecShared + 'static>(
+            archive: &Archive<T, E, K, V>,
+        ) {
+            assert_shareable(&scoped(archive));
+        }
+        let _ = check::<FourCap, deterministic::Context, FixedBytes<64>, i32>;
+    }
+
+    #[test_traced]
+    fn test_prepared_reads_follow_the_selected_record() {
+        const FIRST: U64 = U64::new(1);
+        const SECOND: U64 = U64::new(2);
+
+        deterministic::Runner::default().start(|context| async move {
+            // A translated key selects a candidate. Only its persisted key can prove a hit.
+            let cfg = test_config("prepared-read", NZU64!(4), TwoCap);
+            let mut archive = Archive::init(context.child("storage"), cfg).await.unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Missing
+            ));
+            archive = archive.put(1, FIRST, &10).await.unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Fallback
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
+            archive = archive.sync().await.unwrap();
+            let Lookup::Read(miss) = archive.prepare_read_by_key(SECOND) else {
+                panic!("one flushed candidate must yield a read");
+            };
+            assert_eq!(miss.await.unwrap(), None);
+            let (_, hit) = archive.prepare_read_by_index(1).unwrap();
+            assert_eq!(hit.await.unwrap(), 10);
+
+            // Select both reads before any further writes, without polling either.
+            let Lookup::Read(by_key) = archive.prepare_read_by_key(FIRST) else {
+                panic!("one flushed candidate must yield a read");
+            };
+            let (key, by_index) = archive.prepare_read_by_index(1).unwrap();
+            assert_eq!(key, FIRST);
+
+            // Count the key collision and index hit. Neither pending read has started.
+            let metrics = context.encode();
+            assert!(has_metric_value(&metrics, "storage_gets_total", 2));
+            assert!(has_metric_value(
+                &metrics,
+                "storage_unnecessary_reads_total",
+                1
+            ));
+
+            // A second candidate makes both selections ambiguous.
+            archive = archive
+                .put_multi(1, SECOND, &11)
+                .await
+                .unwrap()
+                .sync()
+                .await
+                .unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Fallback
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
+            assert_eq!(
+                archive.get(Identifier::Key(&SECOND)).await.unwrap(),
+                Some(11)
+            );
+
+            // Hide both records, then reuse the section slot and key for another value.
+            archive = archive.prune(2).await.unwrap();
+            assert!(matches!(
+                archive.prepare_read_by_key(FIRST),
+                Lookup::Missing
+            ));
+            assert!(archive.prepare_read_by_index(1).is_none());
+            archive = archive.prune(4).await.unwrap();
+            archive = archive.put_sync(4, FIRST, &40).await.unwrap();
+            let Lookup::Read(new) = archive.prepare_read_by_key(FIRST) else {
+                panic!("the new section must yield a read");
+            };
+            drop(archive);
+            assert_eq!(new.await.unwrap(), Some(40));
+            assert_eq!(by_key.await.unwrap(), Some(10));
+            assert_eq!(by_index.await.unwrap(), 10);
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_sees_flushed_data_only() {
+        deterministic::Runner::default().start(|context| async move {
+            let pending = PendingSyncs::default();
+            let context = DelayedSyncContext {
+                inner: context,
+                pending: pending.clone(),
+            };
+            let cfg = test_config("reader", NZU64!(4), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+            let reader = archive.reader();
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert!(!reader.has(1));
+
+            // A put is a miss until a sync request flushes it.
+            archive = archive.put(1, test_key("a"), &10).await.unwrap();
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert!(!reader.has(1));
+
+            // The request makes it readable while its sync is still parked.
+            let handle;
+            (archive, handle) = archive.start_sync().await.unwrap();
+            assert!(!pending.lock().is_empty());
+            assert_eq!(reader.get(1).await.unwrap(), Some(10));
+            assert!(reader.has(1));
+
+            // Later puts to the same section and to new ones are misses, and what was flushed
+            // stays readable.
+            archive = archive.put(2, test_key("b"), &20).await.unwrap();
+            archive = archive.put(9, test_key("c"), &90).await.unwrap();
+            archive = archive.put_multi(1, test_key("d"), &11).await.unwrap();
+            for index in [2, 9] {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+            assert_eq!(reader.get(1).await.unwrap(), Some(10));
+
+            // A blocking sync shows them to every clone of the reader. An index with several
+            // values reads as its first.
+            let clone = reader.clone();
+            archive = drive_pending_syncs(&pending, archive.sync()).await.unwrap();
+            handle.await.unwrap();
+            for reader in [&reader, &clone, &archive.reader()] {
+                for (index, value) in [(1, 10), (2, 20), (9, 90)] {
+                    assert_eq!(reader.get(index).await.unwrap(), Some(value));
+                    assert!(reader.has(index));
+                }
+                assert_eq!(reader.get(3).await.unwrap(), None);
+                assert!(!reader.has(3));
+            }
+
+            // A request with nothing new leaves the view as it is.
+            let (archive, handle) = archive.start_sync().await.unwrap();
+            handle.await.unwrap();
+            assert_eq!(reader.get(9).await.unwrap(), Some(90));
+            drop(archive);
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_concurrent_with_writes() {
+        const ITEMS: u64 = 200;
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = test_config("concurrent", NZU64!(16), FourCap);
+            let mut archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+
+            // Read every index over and over until all of them are present. Each value read
+            // must be the one stored at its index.
+            let reader = archive.reader();
+            let (started, first_pass) = oneshot::channel();
+            let task = context.child("reader").spawn(move |_| async move {
+                let mut started = Some(started);
+                loop {
+                    let mut present = 0;
+                    for index in 0..ITEMS {
+                        if let Some(value) = reader.get(index).await.unwrap() {
+                            assert_eq!(value, index as i32);
+                            assert!(reader.has(index));
+                            present += 1;
+                        }
+                    }
+                    if present == ITEMS {
+                        return;
+                    }
+                    if let Some(started) = started.take() {
+                        started.send(()).unwrap();
+                    }
+                    reschedule().await;
+                }
+            });
+            first_pass.await.unwrap();
+
+            // Write while the reader runs, flushing every few puts with either kind of sync.
+            for index in 0..ITEMS {
+                archive = archive
+                    .put(index, test_key(&index.to_string()), &(index as i32))
+                    .await
+                    .unwrap();
+                match index % 5 {
+                    1 => {
+                        let handle;
+                        (archive, handle) = archive.start_sync().await.unwrap();
+                        handle.await.unwrap();
+                    }
+                    3 => archive = archive.sync().await.unwrap(),
+                    _ => {}
+                }
+            }
+            archive = archive.sync().await.unwrap();
+            task.await.unwrap();
+            drop(archive);
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::value(NZU64!(4))]
+    #[case::cold_index(NZU64!(32))]
+    #[test_traced]
+    fn test_reader_prune_spares_loaded_view(#[case] items: NonZeroU64) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let cfg = test_config("prune", items, FourCap);
+            let cache = cfg.key_page_cache.clone();
+            let archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+            let retained = 2 * items.get();
+            let mut archive = fill(archive, 0..retained).await;
+            let reader = archive.reader();
+
+            // A partial index page lives in the snapshot, so the gate holds the
+            // value read. A full page misses the cache and stops at the index.
+            cache.clear();
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Publish a new section and prune the old ones while the read is parked.
+            let end = retained + items.get();
+            archive = fill(archive, retained..end).await;
+            archive = archive.prune(retained).await.expect("prune must succeed");
+
+            // Reads that start now miss the pruned indices and find the retained ones.
+            for index in 0..retained {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+            for index in retained..end {
+                assert_eq!(reader.get(index).await.unwrap(), Some(index as i32));
+                assert!(reader.has(index));
+            }
+
+            // The parked read loaded its view before the prune and still returns the value.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+            drop(archive);
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_misses_indices_below_prune() {
+        deterministic::Runner::default().start(|context| async move {
+            // One section holds every index.
+            let cfg = test_config("partial", NZU64!(8), FourCap);
+            let archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let mut archive = fill(archive, 0..6).await;
+            let reader = archive.reader();
+
+            // A prune inside the section hides the indices below it from reads that start
+            // after it returned, without a sync.
+            archive = archive.prune(3).await.expect("prune must succeed");
+            for index in 0..6 {
+                let expected = (index >= 3).then_some(index as i32);
+                assert_eq!(reader.get(index).await.unwrap(), expected, "{index}");
+                assert_eq!(reader.has(index), expected.is_some(), "{index}");
+            }
+
+            // A later flush of the section keeps them hidden. The put below the boundary is
+            // ignored.
+            archive = fill(archive, [1, 6]).await;
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert_eq!(reader.get(2).await.unwrap(), None);
+            assert_eq!(reader.get(6).await.unwrap(), Some(6));
+            drop(archive);
+
+            // The boundary is not stored. A reader of the reopened archive sees what the
+            // retained section holds, as the archive does.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("reopen"), cfg)
+                .await
+                .expect("test archive must reopen");
+            let reader = archive.reader();
+            assert_eq!(reader.get(1).await.unwrap(), Some(1));
+            assert_eq!(archive.get(Identifier::Index(1)).await.unwrap(), Some(1));
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_closes_with_archive() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let cfg = test_config("close", NZU64!(4), FourCap);
+            let archive = Archive::init(context.child("storage"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let archive = fill(archive, 0..6).await;
+            let reader = archive.reader();
+
+            // Park a read of the first section at a blob read, after it loaded its view.
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Count the parked read and a miss while the archive owns the counters.
+            assert_eq!(reader.get(6).await.unwrap(), None);
+            assert!(reader.has(1));
+            let metrics = context.encode();
+            assert!(has_metric_value(&metrics, "storage_gets_total", 2));
+            assert!(has_metric_value(&metrics, "storage_has_total", 1));
+
+            // Dropping the archive turns every new read into a miss.
+            drop(archive);
+            let metrics = context.encode();
+            for name in ["storage_gets_total", "storage_has_total"] {
+                assert_eq!(metric_samples(&metrics, name).count(), 0, "{name}");
+            }
+            for index in 0..6 {
+                assert_eq!(reader.get(index).await.unwrap(), None);
+                assert!(!reader.has(index));
+            }
+
+            // The parked read has no use for the second section. Its blobs can reopen.
+            for partition in [&cfg.key_partition, &cfg.value_partition] {
+                let (_, size) = context.open(partition, &4u64.to_be_bytes()).await.unwrap();
+                assert!(size > 0);
+            }
+
+            // The parked read keeps its own section open, so the archive cannot reopen yet.
+            let reopened =
+                Archive::<_, _, FixedBytes<64>, i32>::init(context.child("early"), cfg.clone())
+                    .await;
+            assert!(matches!(
+                reopened,
+                Err(Error::Journal(JournalError::Runtime(
+                    RError::BlobAlreadyOpen(_, _)
+                )))
+            ));
+
+            // The parked read completes and releases the section.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+
+            // The archive reopens. The old reader stays closed and a new one sees every index.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("late"), cfg)
+                .await
+                .expect("test archive must reopen");
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            let reader = archive.reader();
+            for index in 0..6 {
+                assert_eq!(reader.get(index).await.unwrap(), Some(index as i32));
+            }
+        });
+    }
+
+    #[test_traced]
+    fn test_reader_after_restart() {
+        deterministic::Runner::default().start(|context| async move {
+            // Retain three sections, one of them with a gap and an index stored twice.
+            let cfg = test_config("restart", NZU64!(4), FourCap);
+            let archive = Archive::init(context.child("first"), cfg.clone())
+                .await
+                .expect("test archive must open");
+            let mut archive = fill(archive, (0..10).chain([13, 15])).await;
+            archive = archive
+                .put_multi(13, test_key("again"), &-13)
+                .await
+                .unwrap();
+            archive = archive.prune(4).await.expect("prune must succeed");
+            drop(archive.sync().await.unwrap());
+
+            // A reader of the reopened archive sees every retained index before any sync.
+            let archive = Archive::<_, _, FixedBytes<64>, i32>::init(context.child("second"), cfg)
+                .await
+                .expect("test archive must reopen");
+            let reader = archive.reader();
+            for index in 0..16u64 {
+                let expected = matches!(index, 4..=9 | 13 | 15).then_some(index as i32);
+                assert_eq!(reader.get(index).await.unwrap(), expected, "{index}");
+                assert_eq!(reader.has(index), expected.is_some(), "{index}");
+            }
+        });
+    }
+
     #[test_traced]
     fn test_positions_match_model() {
         let executor = deterministic::Runner::default();
@@ -3054,6 +4148,73 @@ mod tests {
                 assert_eq!(positions.len(), model.len() as u64);
                 for probe in [offset, offset + 1, rng.random_range(0..100_000)] {
                     assert_eq!(positions.get(probe), model.get(&probe).copied(), "{probe}");
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_positions_remove_spares_clones() {
+        // Make chunk 0 the tail again after it was parked, so its parked copy is stale.
+        let mut positions = storage::Positions::new();
+        for (offset, position) in [(0, 10), (64, 11), (65, 12), (1, 13)] {
+            assert!(positions.insert(offset, position));
+        }
+        let clone = positions.clone();
+
+        // Remove from the tail and from a parked chunk. The clone keeps both.
+        assert_eq!(positions.remove(0), 10);
+        assert_eq!(positions.remove(64), 11);
+        assert_eq!(positions.len(), 2);
+        for (offset, expected) in [(0, None), (64, None), (65, Some(12)), (1, Some(13))] {
+            assert_eq!(positions.get(offset), expected, "{offset}");
+        }
+
+        // Remove the rest, then store in the other chunk. No removed position comes back.
+        assert_eq!(positions.remove(65), 12);
+        assert_eq!(positions.remove(1), 13);
+        assert_eq!(positions.len(), 0);
+        assert!(positions.insert(66, 14));
+        for (offset, expected) in [(0, None), (1, None), (64, None), (65, None), (66, Some(14))] {
+            assert_eq!(positions.get(offset), expected, "{offset}");
+        }
+        assert_eq!(clone.len(), 4);
+        for (offset, position) in [(0, 10), (64, 11), (65, 12), (1, 13)] {
+            assert_eq!(clone.get(offset), Some(position), "{offset}");
+        }
+    }
+
+    #[test_traced]
+    fn test_positions_clone_is_frozen() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            // Clone after every few inserts, in order at first and then spread over many chunks.
+            let mut rng = context;
+            let mut positions = storage::Positions::new();
+            let mut model = BTreeMap::new();
+            let mut clones = Vec::new();
+            for step in 0..2_000u64 {
+                let offset = match step {
+                    0..=499 => step,
+                    _ => rng.random_range(0..10_000),
+                };
+                let first = *model.entry(offset).or_insert(step);
+                assert_eq!(positions.insert(offset, step), first == step);
+                if step % 7 == 0 {
+                    clones.push((positions.clone(), step, model.len()));
+                }
+            }
+
+            // A position is the step of its first insertion. An earlier clone
+            // must still report that offset as absent.
+            for (clone, step, len) in clones {
+                assert_eq!(clone.len(), len as u64);
+                for (&offset, &first) in &model {
+                    assert_eq!(
+                        clone.get(offset),
+                        (first <= step).then_some(first),
+                        "{offset}"
+                    );
                 }
             }
         });

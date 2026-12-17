@@ -746,8 +746,7 @@ impl crate::Blob for Blob {
             Ok(None) => return Handle::ready(Ok(())),
             Err(error) => return Handle::ready(Err(error)),
         };
-        let receiver = operation::start_sync(request);
-        Handle::from_future(async move { receiver.await.unwrap_or(Err(Error::Closed)) })
+        Handle::from_receiver(operation::start_sync(request))
     }
 }
 

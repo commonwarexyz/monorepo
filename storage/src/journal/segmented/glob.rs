@@ -28,7 +28,7 @@
 
 #[commonware_macros::stability(ALPHA)]
 use super::manager::stored_names;
-use super::manager::{Config as ManagerConfig, Manager, WriteFactory};
+use super::manager::{Config as ManagerConfig, Manager, SectionSyncs, WriteFactory};
 use crate::{
     Context,
     journal::{Error, frame},
@@ -38,18 +38,19 @@ use bytes::Buf as _;
 use bytes::Bytes;
 use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
 use commonware_cryptography::{Crc32, crc32};
-#[cfg(any(test, feature = "test-utils"))]
-use commonware_runtime::WriteOptions;
-#[commonware_macros::stability(ALPHA)]
-use commonware_runtime::buffer::Snapshot;
-// Shared by the ALPHA reader and the test-only corrupt_frame helper.
 #[cfg_attr(
+    // Tests also need storage access to corrupt frames without the standalone reader API.
     not(any(test, feature = "test-utils")),
     commonware_macros::stability(ALPHA)
 )]
-use commonware_runtime::{Blob, ReadOptions, Storage};
-use commonware_runtime::{BufMut, Error as RError, Handle};
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use commonware_runtime::Storage;
+#[cfg(any(test, feature = "test-utils"))]
+use commonware_runtime::WriteOptions;
+use commonware_runtime::{Blob, BufMut, Error as RError, Handle, ReadOptions, buffer::Snapshot};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
 
@@ -128,21 +129,18 @@ fn coalesced_runs(
 
 /// An owned read-only view of one Glob section with a fixed byte extent.
 ///
-/// Appends do not extend this reader's bounds. Dropping the glob or removing its section does
-/// not invalidate the reader, so a removed or pruned section's blob stays open, holding its file
-/// descriptor and disk space, until every clone of the reader drops. Truncating into its extent
-/// makes reads of the affected bytes unspecified; callers must finish those reads before reusing
-/// their locations. While a reader
-/// is alive, reopening its section (for example through [Recovery::init]) fails with
-/// [RError::BlobAlreadyOpen] unless the section was removed first. Clone a reader to share it.
-#[commonware_macros::stability(ALPHA)]
+/// The reader keeps its original bounds across appends, removal and glob drop. Finish reads before
+/// truncating or reusing their byte ranges.
+///
+/// Drop all readers before reopening a retained section through [Recovery::init] to avoid
+/// [RError::BlobAlreadyOpen]. A removed section keeps its file descriptor and disk space until the
+/// last handle drops.
 pub struct Reader<B: Blob, V: Codec> {
     snapshot: Snapshot<B>,
     compressed: bool,
     codec_config: V::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
@@ -153,7 +151,6 @@ impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<B: Blob, V: CodecShared> Reader<B, V> {
     /// Open an existing section for reading without Glob recovery.
     ///
@@ -161,6 +158,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     /// opening, and keep the captured bytes unchanged while reading. For an appendable glob, use
     /// [Glob::snapshot] instead. Missing sections return [Error::SectionOutOfRange] without
     /// creating a blob.
+    #[commonware_macros::stability(ALPHA)]
     pub async fn open(
         context: &impl Storage<Blob = B>,
         cfg: Config<V::Cfg>,
@@ -225,6 +223,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     ///
     /// Coalesced reads are limited to `max_batch_bytes`. A single frame larger than this
     /// budget is read alone.
+    #[commonware_macros::stability(ALPHA)]
     pub async fn get_many(
         &self,
         locations: &[(u64, u32)],
@@ -407,7 +406,6 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     }
 
     /// See [Glob::capture].
-    #[commonware_macros::stability(ALPHA)]
     fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         let writer = self
             .manager
@@ -572,7 +570,6 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     ///
     /// Returns [Error::AlreadyPrunedToSection] for a pruned section and
     /// [Error::SectionOutOfRange] for a missing section.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(self, section: u64) -> Result<(Self, Reader<E::Blob, V>), Error> {
         let (glob, handle) = self.start_sync(section).await?;
         let reader = glob.capture(section)?;
@@ -582,9 +579,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// The reader reads the blob directly, so it needs every value of `section` flushed: returns
-    /// [Error::SectionNotFlushed] while any is buffered.
-    #[commonware_macros::stability(ALPHA)]
+    /// Returns [Error::SectionNotFlushed] if any values are still buffered. The reader reads
+    /// directly from the blob.
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
     }
@@ -617,6 +613,16 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         let (inner, handle) = self.0.start_sync(sections).await?;
         self.0 = inner;
         Ok((self, handle))
+    }
+
+    /// Keep the section identities for pairing index and value receipts.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        let writes;
+        (self.0.manager, writes) = self.0.manager.start_syncs(sections).await?;
+        Ok((self, writes))
     }
 
     /// Sync all sections to disk.

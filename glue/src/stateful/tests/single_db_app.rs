@@ -6,10 +6,10 @@ use crate::{
         reporter::MonitorReporter,
     },
     stateful::{
-        Application, Config as StatefulConfig, Finality, Input, Proposed, PruneConfig,
-        Stateful as StatefulActor, SyncPlan,
+        Application, Config as StatefulConfig, ExecutionError, Finality, Input, Proposed,
+        PruneConfig, Stateful as StatefulActor, SyncPlan,
         db::{
-            DatabaseSet, ManagedDb as _, Merkleized as _, Shared, SyncEngineConfig,
+            DatabaseSet, ManagedDb as _, Merkleized as _, Single, SyncEngineConfig,
             Unmerkleized as _, p2p as qmdb_resolver,
         },
         probe::{self, Config as ProbeConfig, Probe},
@@ -51,7 +51,10 @@ use commonware_runtime::{
 use commonware_storage::{
     Context as StorageContext,
     archive::{Archive as _, Identifier as ArchiveIdentifier, prunable},
-    journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FixedLogConfig},
+    journal::{
+        authenticated::Config as MerkleConfig,
+        contiguous::{Contiguous as _, fixed::Config as FixedLogConfig},
+    },
     mmr::{self, Location},
     qmdb::{any::unordered::fixed, sync::Target},
     translator::TwoCap,
@@ -68,7 +71,7 @@ const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) type Qmdb<E> =
     fixed::Db<mmr::Family, E, sha256::Digest, sha256::Digest, Sha256, TwoCap, Sequential>;
 
-pub(crate) type SingleDatabaseSet<E> = Shared<Qmdb<E>>;
+pub(crate) type SingleDatabaseSet<E> = Single<Qmdb<E>>;
 
 /// Builds the QMDB configuration used by single-database tests.
 pub(super) fn qmdb_config(prefix: &str, page_cache: CacheRef) -> fixed::Config<TwoCap, Sequential> {
@@ -213,20 +216,30 @@ impl App {
     /// Execute a block: increment "counter" and write `height -> height_val`.
     pub(super) async fn execute<E: Spawner + StorageContext>(
         height: Height,
+        batches: <SingleDatabaseSet<E> as DatabaseSet<E>>::Unmerkleized,
+    ) -> Result<<SingleDatabaseSet<E> as DatabaseSet<E>>::Merkleized, ExecutionError> {
+        Self::execute_with(height, batches, std::future::ready(())).await
+    }
+
+    /// Like [`Self::execute`], awaiting `before_merkleize` after the last batch read and write and
+    /// before the merkleization.
+    pub(super) async fn execute_with<E: Spawner + StorageContext>(
+        height: Height,
         mut batches: <SingleDatabaseSet<E> as DatabaseSet<E>>::Unmerkleized,
-    ) -> <SingleDatabaseSet<E> as DatabaseSet<E>>::Merkleized {
+        before_merkleize: impl Future<Output = ()> + Send,
+    ) -> Result<<SingleDatabaseSet<E> as DatabaseSet<E>>::Merkleized, ExecutionError> {
         let counter = Sha256::hash(&[b"counter"]);
         let current: u64 = batches
             .get(&counter)
-            .await
-            .unwrap()
+            .await?
             .map_or(0, |v| digest_to_u64(&v));
         batches = batches.write(counter, Some(u64_to_digest(current + 1)));
         batches = batches.write(
             Sha256::hash(&[&height.get().to_be_bytes()]),
             Some(u64_to_digest(height.get())),
         );
-        batches.merkleize().await.unwrap()
+        before_merkleize.await;
+        Ok(batches.merkleize().await?)
     }
 }
 
@@ -256,11 +269,13 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, E>> {
+    ) -> Result<Option<Proposed<Self, E>>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let parent = ancestry.next().await?;
+        let Some(parent) = ancestry.next().await else {
+            return Ok(None);
+        };
         let height = Height::new(parent.height().get() + 1);
-        let merkleized = App::execute(height, batches).await;
+        let merkleized = App::execute(height, batches).await?;
         let block = Block {
             context: context.1.clone(),
             parent: parent.digest(),
@@ -268,7 +283,7 @@ where
             state_root: merkleized.root(),
             range: merkleized.target().range,
         };
-        Some(Proposed { block, merkleized })
+        Ok(Some(Proposed { block, merkleized }))
     }
 
     async fn process(
@@ -277,9 +292,12 @@ where
         ancestry: impl Ancestry<Self::Block>,
         batches: <Self::Databases as DatabaseSet<E>>::Unmerkleized,
         _finality: Finality,
-    ) -> Option<<Self::Databases as DatabaseSet<E>>::Merkleized> {
-        let height = ancestry.peek()?.height();
-        Some(App::execute(height, batches).await)
+    ) -> Result<Option<<Self::Databases as DatabaseSet<E>>::Merkleized>, ExecutionError> {
+        let Some(block) = ancestry.peek() else {
+            return Ok(None);
+        };
+        let height = block.height();
+        Ok(Some(App::execute(height, batches).await?))
     }
 
     async fn capture(
@@ -299,7 +317,7 @@ where
         readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
         if let Some(observations) = &self.observations {
-            let applied = readers.read().await.sync_target();
+            let applied = readers.read().await.unwrap().sync_target();
             assert_eq!(applied, <Self as Application<E>>::sync_targets(block));
             observations.lock().applied.insert(block.height);
         }
@@ -616,24 +634,26 @@ where
             .await;
         let sync_floor = plan.floor().cloned();
 
-        // QMDB state-sync resolver.
-        let (qmdb_resolver_actor, qmdb_sync_resolver) =
-            qmdb_resolver::Actor::<_, ed25519::PublicKey, _, _, mmr::Family, Qmdb<_>>::new(
-                context.child("qmdb_resolver"),
-                qmdb_resolver::Config {
-                    peer_provider: peers.clone(),
-                    blocker: control.clone(),
-                    database: None,
-                    operation_codec_config: (),
-                    mailbox_size: NZUsize!(100),
-                    me: Some(public_key.clone()),
-                    fetch_timeout: NZDuration!(Duration::from_secs(2)),
-                    fetch_retry_delay: Duration::from_millis(100),
-                    max_serve_ops: SYNC_BATCH_SIZE,
-                    priority_requests: false,
-                    priority_responses: false,
-                },
-            );
+        // Snapshot publication channel and the QMDB state-sync resolver serving from it.
+        let publication_context = context.child("publication");
+        let (snapshot_publisher, snapshot_subscriber) =
+            crate::stateful::db::Publisher::new(&publication_context);
+        let (qmdb_resolver_actor, qmdb_sync_resolver) = qmdb_resolver::Actor::new(
+            context.child("qmdb_resolver"),
+            qmdb_resolver::Config {
+                peer_provider: peers.clone(),
+                blocker: control.clone(),
+                operation_codec_config: (),
+                mailbox_size: NZUsize!(100),
+                me: Some(public_key.clone()),
+                fetch_timeout: NZDuration!(Duration::from_secs(2)),
+                fetch_retry_delay: Duration::from_millis(100),
+                max_serve_ops: SYNC_BATCH_SIZE,
+                priority_requests: false,
+                priority_responses: false,
+            },
+            snapshot_subscriber.clone(),
+        );
         let _qmdb_resolver_handle = qmdb_resolver_actor.start(Inspect::wrap(
             qmdb_resolver_network,
             node.as_ref(),
@@ -662,6 +682,7 @@ where
                 mailbox_size: NZUsize!(100),
                 plan,
                 resolvers: qmdb_sync_resolver,
+                snapshot_publisher,
                 sync_config: self.sync_config,
                 prune_config: Some(PruneConfig {
                     maintenance_interval: NZUsize!(5),
@@ -673,15 +694,10 @@ where
         );
 
         // Observe the first readable operation after pruning.
-        let prune_observer = stateful_mailbox.clone();
         let pruning_boundary: PruningBoundary = Arc::new(move || {
-            let mailbox = prune_observer.clone();
-            Box::pin(async move {
-                let databases = mailbox.subscribe_databases().await;
-                let guard = databases.read().await;
-                let bounds = guard.bounds();
-                *bounds.start
-            })
+            snapshot_subscriber
+                .latest()
+                .map(|snapshot| snapshot.bounds().start)
         });
 
         // Deferred wrapper
