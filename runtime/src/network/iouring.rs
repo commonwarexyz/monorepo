@@ -849,8 +849,8 @@ mod tests {
                     std::hint::spin_loop();
                 }
 
-                // The second refill carries the first call's deadline and
-                // times out on admission without reading the second byte.
+                // The second refill carries the first call's deadline and times
+                // out on admission without reading the second byte.
                 peer.write_all(b"y").unwrap();
                 assert!(matches!(
                     receive.poll_unpin(&mut cx),
