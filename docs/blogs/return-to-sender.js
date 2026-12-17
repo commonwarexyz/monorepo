@@ -31,7 +31,7 @@ function initFig1Anim() {
 
   const STEPS = [
     { t: 0.0, inspect: 2.2, msg: 'Both ends commit inward as needed. Small slabs grow from the bottom, large runs from the top, and the middle stays inaccessible (0 RAM).' },
-    { t: 2.8, inspect: 4.5, msg: 'Thread B drops a 96-byte buffer inside chunk #2. The address alone tells bcmalloc where to look.' },
+    { t: 2.8, inspect: 4.5, msg: 'Thread B drops a 96-byte buffer inside chunk #2. The address alone tells mailloc where to look.' },
     { t: 5.0, inspect: 7.2, msg: 'Subtracting base (chunk #0) and shifting right by 16 computes chunk index #2 directly in the flat chunk map.' },
     { t: 7.6, inspect: 9.8, msg: 'One flat array load reads entry #2 and returns both the owning heap (Heap A) and size class (96 B).' },
   ];
@@ -202,7 +202,7 @@ function initFig1Anim() {
   requestAnimationFrame(loop);
 }
 
-// 2. Animated Figure 2: In-Block Free List vs bcmalloc Batched Mail
+// 2. Animated Figure 2: In-Block Free List vs mailloc Batched Mail
 function initFig2Anim() {
   const svg = document.getElementById('rts-fig2-svg');
   if (!svg) return;
@@ -211,9 +211,9 @@ function initFig2Anim() {
   const stepBtns = [...document.querySelectorAll('[data-rts-f2-step]')];
 
   const STEPS = [
-    { t: 0.0, inspect: 2.8, msg: 'Step 1. An in-block free list pushes links into all three 96-byte blocks (#1 -> null, #2 -> #1, #3 -> #2). bcmalloc leaves the blocks untouched and appends three pointers to its outbox.' },
+    { t: 0.0, inspect: 2.8, msg: 'Step 1. An in-block free list pushes links into all three 96-byte blocks (#1 -> null, #2 -> #1, #3 -> #2). mailloc leaves the blocks untouched and appends three pointers to its outbox.' },
     { t: 3.6, inspect: 5.5, msg: 'Step 2. Thread B flushes its outbox (3 of up to 62 pointers shown) to Thread A in one atomic push, emptying the outbox.' },
-    { t: 6.4, inspect: 8.8, msg: 'Step 3. The in-block list makes Thread A walk #3 -> #2 -> #1. bcmalloc detaches the inbox in one swap and copies the pointers into Thread A cache.' },
+    { t: 6.4, inspect: 8.8, msg: "Step 3. The in-block list makes Thread A walk #3 -> #2 -> #1. mailloc detaches the inbox in one swap and copies the pointers into Thread A's cache." },
   ];
   const TOTAL = 10.6;
 
@@ -247,7 +247,7 @@ function initFig2Anim() {
   const cFoot = svgTxt(380, 120, '', { 'text-anchor': 'middle', 'font-size': 10, fill: '#666' }, svg);
 
   svgEl('rect', { x: 10, y: 146, width: 740, height: 172, rx: 3, fill: '#f4f5ff', stroke: '#2424d4', 'stroke-width': 1.1 }, svg);
-  svgTxt(22, 165, 'bcmalloc batched mail (pointers packed in sender outbox)', { 'font-size': 10.8, 'font-weight': 'bold', fill: '#2424d4' }, svg);
+  svgTxt(22, 165, 'mailloc batched mail (pointers packed in sender outbox)', { 'font-size': 10.8, 'font-weight': 'bold', fill: '#2424d4' }, svg);
   svgTxt(738, 165, 'Freed blocks stay untouched', { 'text-anchor': 'end', 'font-size': 9.8, fill: '#0e8f3e', 'font-weight': 'bold' }, svg);
 
   const bBlocks = [160, 326, 492].map((bx, i) => {
@@ -358,7 +358,9 @@ function initFig2Anim() {
       cFoot.textContent = 'Thread A walks the list from head (#3 -> #2 -> #1) one pointer load at a time.';
     } else {
       cChaseDot.setAttribute('opacity', 0);
-      cFoot.textContent = t < 3.6 ? 'Thread B writes next-links directly into each freed 96-byte block.' : 'Head points to #3 -> #2 -> #1, waiting to be walked when Thread A refills.';
+      if (t < 3.6) cFoot.textContent = 'Thread B writes next-links directly into each freed 96-byte block.';
+      else if (t > 9.2) cFoot.textContent = 'Walk complete. Thread A touched all three blocks to refill.';
+      else cFoot.textContent = 'Head points to #3 -> #2 -> #1, waiting to be walked when Thread A refills.';
     }
 
     const pRefill = seg(t, 6.75, 7.55);
@@ -443,10 +445,10 @@ function initBitFold() {
       if (inA !== 0n && inB !== 0n) {
         if (usedA > usedB) {
           picked = pickFrom(inA);
-          note = 'Both huge pages fit. Huge Page 0 is fuller (' + usedA + '/32 vs ' + usedB + '/32), so bcmalloc packs there' + (usedB === 0 ? ' and keeps Huge Page 1 completely empty.' : '.');
+          note = 'Both huge pages fit. Huge Page 0 is fuller (' + usedA + '/32 vs ' + usedB + '/32), so mailloc packs there' + (usedB === 0 ? ' and keeps Huge Page 1 completely empty.' : '.');
         } else if (usedB > usedA) {
           picked = pickFrom(inB);
-          note = 'Both huge pages fit. Huge Page 1 is fuller (' + usedB + '/32 vs ' + usedA + '/32), so bcmalloc packs there' + (usedA === 0 ? ' and keeps Huge Page 0 completely empty.' : '.');
+          note = 'Both huge pages fit. Huge Page 1 is fuller (' + usedB + '/32 vs ' + usedA + '/32), so mailloc packs there' + (usedA === 0 ? ' and keeps Huge Page 0 completely empty.' : '.');
         } else {
           picked = pickFrom(runLen === 1 ? inA : inB);
           note = 'Both huge pages are equally full (' + usedA + '/32), placing at chunk ' + picked + '.';
@@ -531,7 +533,7 @@ function initBitFold() {
       cell.addEventListener('click', () => { setPaused(true); usedMask ^= (1n << BigInt(i)); lastClaim = null; render(); });
       (i < 32 ? gridA : gridB).appendChild(cell);
     }
-    const prefix = (!paused && demoStep > 0 && demoStep <= 5) ? ('Allocation ' + demoStep + '/5. ') : '';
+    const prefix = (!paused && demoStep > 0 && demoStep <= 5) ? (demoStep + '/5 allocated · Next pick: ') : '';
     decisionEl.textContent = prefix + res.note;
   }
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 390" role="img" aria-labelledby="title description">
-  <title id="title">Held-out Rust programs: bcmalloc compared with mimalloc</title>
-  <desc id="description">Paired horizontal bar chart comparing bcmalloc with mimalloc across eight held-out Rust workloads on an AMD EPYC 9R45 VM (10 runs each). Warm throughput change ranges from +111% on rayon pipeline and +28% on tokio channels to -2.3% on http 8-client, averaging +17% overall (+7% excluding rayon). Peak RSS drops on all eight workloads, averaging 32% less memory at peak.</desc>
+  <title id="title">Rust application workloads: mailloc compared with mimalloc</title>
+  <desc id="description">Paired horizontal bar chart comparing mailloc with mimalloc across eight Rust application workloads on an AMD EPYC 9R45 VM (10 runs each). Warm throughput change ranges from +111% on rayon pipeline and +28% on tokio channels to -2.3% on http 8-client, averaging +17% overall (+7% excluding rayon). Peak RSS drops on all eight workloads, averaging 32% less memory at peak.</desc>
   <rect width="820" height="390" fill="#fff"/>
   <style>
     text { font-family: monospace; }
@@ -18,15 +18,15 @@
     .sum-sub { font-size: 10px; fill: #2424d4; }
   </style>
   <rect x="8" y="8" width="804" height="374" rx="4" fill="#fff" stroke="#d6d6d6" stroke-width="1"/>
-  <text class="title" x="22" y="30">Held-out Rust programs: bcmalloc compared with mimalloc</text>
-  <text class="sub" x="22" y="47">Warm throughput change (positive = faster) and peak RSS change (negative = less memory). 10 runs each, AMD EPYC 9R45 VM.</text>
+  <text class="title" x="22" y="30">Rust application workloads: mailloc compared with mimalloc</text>
+  <text class="sub" x="22" y="47">Warm throughput change (positive = faster) and peak resident set size (RSS) change (negative = less memory). 10 runs each, AMD EPYC 9R45 VM.</text>
   <line x1="22" y1="60" x2="798" y2="60" stroke="#222" stroke-width="1.2"/>
   <text class="th" x="22" y="77">Workload</text>
   <text class="th" x="176" y="77">Throughput vs mimalloc</text>
   <text class="th" x="392" y="77" text-anchor="end">Speed</text>
-  <text class="th" x="412" y="77">Peak memory saved</text>
+  <text class="th" x="412" y="77">Peak RSS change</text>
   <text class="th" x="628" y="77" text-anchor="end">RSS</text>
-  <text class="th" x="798" y="77" text-anchor="end">Peak (bc vs mi)</text>
+  <text class="th" x="798" y="77" text-anchor="end">Peak (ml vs mi)</text>
   <line x1="22" y1="86" x2="798" y2="86" stroke="#d6d6d6" stroke-width="0.9"/>
   <text class="name-b" x="22" y="105.5">rayon pipeline</text>
   <line x1="190.0" y1="93.5" x2="190.0" y2="109.5" stroke="#888" stroke-width="1"/>

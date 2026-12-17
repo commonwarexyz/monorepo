@@ -11,9 +11,9 @@
     <title>commonware > Return to Sender</title>
     <meta name="description" content="A worker hands a buffer to another
 thread, which drops it without reading a byte. Why should freeing it
-pull that data across cores? We built bcmalloc, a pure-Rust allocator
+pull that data across cores? We built mailloc, a pure-Rust allocator
 built on one virtual reservation that ran 17% faster than mimalloc with
-32% less peak memory across eight held-out Rust workloads.">
+32% less peak memory across eight Rust application workloads.">
     <meta name="author" content="Ben Clabby">
     <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
 
@@ -24,9 +24,9 @@ built on one virtual reservation that ran 17% faster than mimalloc with
     <meta property="og:title" content="Return to Sender" />
     <meta property="og:description" content="A worker hands a buffer to
 another thread, which drops it without reading a byte. Why should
-freeing it pull that data across cores? We built bcmalloc, a pure-Rust
+freeing it pull that data across cores? We built mailloc, a pure-Rust
 allocator built on one virtual reservation that ran 17% faster than
-mimalloc with 32% less peak memory across eight held-out Rust
+mimalloc with 32% less peak memory across eight Rust application
 workloads." />
     <meta property="article:author" content="Ben Clabby" />
     <meta property="article:published_time" content="2026-12-17T00:00:00Z" />
@@ -40,9 +40,9 @@ workloads." />
     <meta property="twitter:title" content="Return to Sender" />
     <meta property="twitter:description" content="A worker hands a
 buffer to another thread, which drops it without reading a byte. Why
-should freeing it pull that data across cores? We built bcmalloc, a
+should freeing it pull that data across cores? We built mailloc, a
 pure-Rust allocator built on one virtual reservation that ran 17% faster
-than mimalloc with 32% less peak memory across eight held-out Rust
+than mimalloc with 32% less peak memory across eight Rust application
 workloads." />
     <meta property="twitter:image" content="https://commonware.xyz/imgs/return-to-sender.png" />
     <meta property="twitter:site" content="@commonwarexyz" />
@@ -128,18 +128,22 @@ Clabby</a></div>
         without falling back to fresh OS mappings, and shipping one in
         Rust meant maintaining a vendored C build.</p>
         <p>So we built <a
-        href="https://github.com/commonwarexyz/monorepo/tree/main/allocator/src/bcmalloc"><code>bcmalloc</code></a>,
-        a pure-Rust allocator that takes its address space in one
-        reservation. That lets us find which heap owns a small block
-        from its address alone. Across eight held-out Rust workloads,
-        <code>bcmalloc</code> ran <strong>17% faster</strong> than our
-        default <code>mimalloc</code> configuration while using
-        <strong>32% less memory at peak</strong>.</p>
+        href="https://github.com/commonwarexyz/monorepo/tree/main/allocator/src/mailloc"><code>mailloc</code></a>
+        (pronounced “mail-lock”), a pure-Rust allocator that takes its
+        address space in one reservation. That lets us find which heap
+        owns a small block from its address alone. Across eight Rust
+        application workloads, <code>mailloc</code> ran <strong>17%
+        faster</strong> than our default <code>mimalloc</code>
+        configuration while using <strong>32% less memory at
+        peak</strong>. The <a href="#did-it-work">results below</a>
+        cover the methodology and breakdown, with full hardware specs
+        and all 87 workloads in <a
+        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>.</p>
         <h2 id="finding-the-owner-of-a-block">Finding the owner of a
         block</h2>
         <p>When thread B drops our 96-byte buffer, Rust hands the
         allocator its address, size, and alignment, and that address is
-        all we need to find its owner. <code>bcmalloc</code> asks the OS
+        all we need to find its owner. <code>mailloc</code> asks the OS
         for one contiguous range of virtual addresses on first use and
         never maps growth segments afterward. We divide that range into
         64 KiB chunks and keep one entry per chunk in a flat array
@@ -188,22 +192,22 @@ Clabby</a></div>
         buffer that way, the write can pull that cache line across cores
         to B. Later, when thread A needs those blocks again, it has to
         follow those links one by one.</p>
-        <p>Instead, <code>bcmalloc</code> keeps its free lists outside
+        <p>Instead, <code>mailloc</code> keeps its free lists outside
         user blocks. Each heap holds a small stack of pointers for every
         size class. On a local cache hit, thread A just pops a pointer,
         and freeing the block pushes it back without touching the block
-        or running an atomic instruction.</p>
+        or running an atomic read-modify-write.</p>
         <p>When thread B frees a block owned by thread A, the size
         decides what happens next. On x86-64, a 128-byte block fills two
         whole cache lines, so thread B can keep it in its own cache
         without sharing a line with a neighbor thread A still uses. A
-        96-byte block can share a cache line with its neighbor, so
-        thread B leaves the block untouched and writes its pointer into
-        an outbox message instead. Thread B can pack up to 62 pointers
-        into one message before sending the batch to thread A’s inbox
-        with a single atomic push. Thread A detaches its inbox in one
-        swap and copies those pointers into its cache without visiting
-        the freed blocks.</p>
+        96-byte block can share a cache line with its neighbor. When
+        thread B frees several of them, it leaves the blocks untouched
+        and writes their pointers into an outbox message instead,
+        packing up to 62 pointers into a single batch before pushing it
+        to thread A’s inbox with one atomic operation. Thread A detaches
+        its inbox in one swap and copies those pointers into its cache
+        without visiting the freed blocks.</p>
         <figure class="rts-widget" id="rts-fig2">
           <div class="rts-widget-head">
             <span class="rts-widget-title">Cross-thread free of three 96-byte blocks</span>
@@ -215,8 +219,8 @@ Clabby</a></div>
             </div>
           </div>
           <div class="rts-widget-body">
-            <noscript><p class="rts-noscript">An in-block free list writes push-at-head next-pointers into each freed 96-byte block and forces Thread A to walk those links sequentially on refill. In bcmalloc, Thread B leaves the blocks untouched, appends up to 62 pointers to its outbox, flushes them to Thread A in one atomic push, and Thread A detaches the inbox in one swap.</p></noscript>
-            <svg class="rts-anim-svg" id="rts-fig2-svg" viewBox="0 0 760 326" role="img" aria-label="Animated side-by-side comparison showing an in-block free list writing push-at-head links into three 96-byte blocks and walking them right-to-left during refill, versus bcmalloc collecting three pointers into an outbox message, flushing them with one atomic push, and detaching the inbox in one swap while leaving the freed blocks untouched."></svg>
+            <noscript><p class="rts-noscript">An in-block free list writes push-at-head next-pointers into each freed 96-byte block and forces Thread A to walk those links sequentially on refill. In mailloc, Thread B leaves the blocks untouched, appends up to 62 pointers to its outbox, flushes them to Thread A in one atomic push, and Thread A detaches the inbox in one swap.</p></noscript>
+            <svg class="rts-anim-svg" id="rts-fig2-svg" viewBox="0 0 760 326" role="img" aria-label="Animated side-by-side comparison showing an in-block free list writing push-at-head links into three 96-byte blocks and walking them right-to-left during refill, versus mailloc collecting three pointers into an outbox message, flushing them with one atomic push, and detaching the inbox in one swap while leaving the freed blocks untouched."></svg>
             <div class="rts-widget-note">
               <span id="rts-fig2-status"></span>
               <span>Click any step pill to inspect, or click the diagram to pause/resume.</span>
@@ -224,10 +228,10 @@ Clabby</a></div>
           </div>
         </figure>
         <div class="image-caption">
-        <p>Figure 2. Thread B writes three 96-byte addresses into one
-        message (up to 62 fit per batch). Thread A detaches the inbox in
-        one swap and refills its cache without visiting the freed
-        blocks.</p>
+        <p>Figure 2. Thread B writes pointers to three 96-byte blocks
+        into one message (up to 62 fit per batch). Thread A detaches the
+        inbox in one swap and refills its cache without visiting the
+        freed blocks.</p>
         </div>
         <h2 id="returning-memory-to-the-os">Returning memory to the
         OS</h2>
@@ -235,18 +239,18 @@ Clabby</a></div>
         page pinned in memory. On Linux, one 2 MiB transparent huge page
         covers the same space as 512 ordinary 4 KiB pages. That saves
         address translations, but handing back a single 64 KiB slice out
-        of the middle forces the kernel to split the huge page back into
-        4 KiB pieces.</p>
-        <p><code>bcmalloc</code> tracks each 64 KiB chunk with one bit
-        in a flat bitmap. A single 64-bit word covers 4 MiB, which is
+        of the middle can split the huge page back into 4 KiB
+        pieces.</p>
+        <p><code>mailloc</code> tracks each 64 KiB chunk with one bit in
+        a flat bitmap. A single 64-bit word covers 4 MiB, which is
         exactly two 2 MiB huge pages. When a run of consecutive chunks
-        fits inside either half, <code>bcmalloc</code> picks the fuller
+        fits inside either half, <code>mailloc</code> picks the fuller
         page and crosses the boundary only when it has to. Crowding live
         runs onto busy pages gives empty huge pages a much better chance
         of staying empty.</p>
         <p>Once all of a slab’s blocks have come back, its chunks can be
         reused for any other size class. As the program keeps
-        allocating, <code>bcmalloc</code> periodically returns idle
+        allocating, <code>mailloc</code> periodically returns idle
         chunks to the OS without running a background thread. In the
         huge-page zone, it waits until an entire 2 MiB page is free
         before handing it back, and a service that goes quiet can
@@ -296,105 +300,106 @@ Clabby</a></div>
         Pause or any chunk to experiment.</p>
         </div>
         <h2 id="did-it-work">Did it work?</h2>
-        <p>We tuned <code>bcmalloc</code> on 52 synthetic workloads. We
-        then tested it on two held-out Linux suites, running each
-        workload ten times per allocator in rotating order. We compared
-        per-workload medians against our vendored <code>mimalloc</code>
-        3.5.3 and took the geometric mean of those ratios.</p>
-        <img src="/imgs/return-to-sender-apps.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired horizontal bar chart comparing bcmalloc with mimalloc across all eight held-out Rust workloads in warm throughput change and peak RSS change.">
+        <p>We tuned <code>mailloc</code> on 52 synthetic workloads, then
+        measured it on two Linux suites (eight Rust application
+        workloads and 27 C and C++ benchmark cases), taking ten samples
+        per allocator in rotating order. We compared per-workload
+        medians against our vendored <code>mimalloc</code> 3.5.3 and
+        took the geometric mean of those ratios.</p>
+        <img src="/imgs/return-to-sender-apps.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired horizontal bar chart comparing mailloc with mimalloc across all eight Rust application workloads in warm throughput change and peak resident set size (RSS) change.">
         <div class="image-caption">
-        <p>Figure 4. Warm throughput and peak resident memory relative
-        to <code>mimalloc</code> on eight held-out Rust workloads.
-        Across the suite, <code>bcmalloc</code> ran 17% faster with 32%
-        less peak memory.</p>
+        <p>Figure 4. Warm throughput and peak resident set size (RSS)
+        relative to <code>mimalloc</code> on eight Rust application
+        workloads. Across the suite, <code>mailloc</code> ran 17% faster
+        with 32% less peak memory.</p>
         </div>
         <p>The biggest jump came in a Rayon pipeline that builds, sorts,
         and groups 1.2 million records across worker threads before the
-        caller thread drops the groups. With <code>bcmalloc</code>,
+        caller thread drops the groups. With <code>mailloc</code>,
         throughput reached 2.80 million records per second, up from 1.33
         million with <code>mimalloc</code> (2.11×), while using 10% less
         memory at peak. Across the other seven Rust workloads,
-        <code>bcmalloc</code> averaged 7% higher throughput than
-        <code>mimalloc</code>, posting the highest median of the five
-        tested allocators on six of the eight workloads.</p>
+        <code>mailloc</code> averaged 7% higher throughput than
+        <code>mimalloc</code>. Across all five tested allocators, it
+        posted the highest median on six of the eight workloads.</p>
         <p>Cross-thread traffic does not guarantee a win. In a synthetic
         one-way channel benchmark (<code>channel 1 pair</code>), one
-        thread allocates 32 to 512 byte blocks and sends them to a
-        second thread that only drops them. Here <code>mimalloc</code>
-        handled 83% more blocks per second than <code>bcmalloc</code>,
-        and <code>jemalloc</code> handled 96% more. We chose not to tune
-        for this case. <code>bcmalloc</code> intentionally batches most
-        remote frees back to the owning heap instead of reusing larger
-        blocks on the freeing thread, because local reuse pulls dirty
-        cache lines across L3 caches on multi-CCD machines. Adding a
-        special path for a tight one-producer, one-consumer loop would
-        complicate the hot path for a microbenchmark that did not carry
-        over to the held-out suites, where <code>tokio channels</code>
-        ran 28% faster with 38% less peak memory.</p>
-        <p>We also tested <code>bcmalloc</code>, <code>mimalloc</code>,
+        thread allocates blocks ranging from 32 to 512 bytes and sends
+        them to a second thread that only drops them. Here
+        <code>mimalloc</code> handled 83% more blocks per second than
+        <code>mailloc</code>, and <code>jemalloc</code> handled 96%
+        more. We chose not to add a special fast path for a tight
+        one-producer, one-consumer loop when multi-worker message
+        passing looked very different in practice. In the Tokio channel
+        workload, where four workers transform and route messages,
+        <code>mailloc</code> ran 28% faster than <code>mimalloc</code>
+        with 38% less peak memory.</p>
+        <p>We also tested <code>mailloc</code>, <code>mimalloc</code>,
         <code>snmalloc</code>, and <code>jemalloc</code> across 27 C and
-        C++ programs from <code>mimalloc-bench</code>.
-        <code>bcmalloc</code> ran about 2% faster than
+        C++ benchmark cases from <code>mimalloc-bench</code>.
+        <code>mailloc</code> ran about 2% faster than
         <code>mimalloc</code> (ahead of <code>snmalloc</code> at 0.94×
         and <code>jemalloc</code> at 0.82×) and used 31% less memory at
         peak, the lowest geometric mean footprint of the four.
-        <code>jemalloc</code> still led on <code>xmalloc-testN</code> by
-        8.7%, and <code>mimalloc</code> posted lower median runtimes on
-        <code>mstressN</code> and <code>sh6benchN</code> with
-        overlapping observed ranges.</p>
-        <img src="/imgs/return-to-sender-memory.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for bcmalloc, mimalloc, jemalloc, snmalloc, and system.">
+        <code>jemalloc</code> still beat <code>mailloc</code> on
+        <code>xmalloc-testN</code> by 8.7%, and <code>mimalloc</code>
+        posted lower median runtimes on <code>mstressN</code> and
+        <code>sh6benchN</code> with overlapping observed ranges.</p>
+        <img src="/imgs/return-to-sender-memory.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
         <div class="image-caption">
         <p>Figure 5. Resident memory above the pre-test baseline on a
         common 0–280 MiB scale across the three development memory
-        workloads. The whisker on <code>bcmalloc</code> shows the 95%
+        workloads. The whisker on <code>mailloc</code> shows the 95%
         bootstrap interval for the median.</p>
         </div>
         <p>We also measured how much memory a process kept after freeing
         256 MiB of 1 KiB blocks. We waited 400 ms, ran 10,000 small
         allocations and frees, and waited another 400 ms. The system
         allocator dropped to 0.2 MiB above baseline,
-        <code>bcmalloc</code> held 10.7 MiB, and <code>mimalloc</code>,
+        <code>mailloc</code> held 10.7 MiB, and <code>mimalloc</code>,
         <code>jemalloc</code>, and <code>snmalloc</code> each stayed
-        above 260 MiB. Our default <code>mimalloc</code> configuration
-        waits four seconds before purging, so this test sampled well
-        before its deadline.</p>
-        <p>When we freed a random half of the blocks instead, all four
-        custom allocators stayed within 4 MiB of each other. When the
-        working set shifted across size classes
-        (<code>phase churn</code>), <code>bcmalloc</code> held the most
-        memory, averaging 184.2 MiB above baseline compared with 135.2
-        MiB for the system allocator. Full tables across all 87
-        workloads and machine details live in <a
-        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>.</p>
+        above 260 MiB. <code>mailloc</code> begins returning idle chunks
+        after 10 ms (100 ms for huge pages), whereas our default
+        <code>mimalloc</code> configuration waits four seconds before
+        purging, so this test sampled well before
+        <code>mimalloc</code>’s deadline.</p>
+        <p>In a separate test that allocates two million 64-byte blocks
+        and frees half at random, all four custom allocators stayed
+        within 4 MiB of each other. When the working set shifted across
+        size classes (<code>phase churn</code>), <code>mailloc</code>
+        held the most memory, averaging 184.2 MiB above baseline
+        compared with 135.2 MiB for the system allocator. Full tables
+        across all 87 workloads and machine details live in <a
+        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>.</p>
         <h2 id="what-happens-when-the-reservation-fills">What happens
         when the reservation fills?</h2>
         <p>Our existing <code>mimalloc</code> wrapper already lets a
         Rust binary reserve memory up front, choose a purge delay, and
-        export allocator metrics. When an arena fills or fragments,
-        though, or when a large or over-aligned buffer arrives,
-        <code>mimalloc</code> falls back to mapping fresh memory from
-        the OS and unmapping it on release. Because
-        <code>bcmalloc</code> takes one reservation at startup and never
-        adds growth mappings, it eliminates that <code>mmap</code> and
-        <code>munmap</code> churn. In lazy mode on Linux, memory becomes
-        writable in coarse steps as the heap grows, and emptied slabs
-        recycle across size classes without asking the kernel for new
-        segments.</p>
+        export allocator metrics. With our defaults, though, when an
+        arena fills or fragments, or when a large or over-aligned buffer
+        arrives, <code>mimalloc</code> can add another arena or map
+        fresh memory directly from the OS and unmap it on release.
+        Because <code>mailloc</code> takes one reservation at startup
+        and never adds growth mappings, it eliminates that
+        <code>mmap</code> and <code>munmap</code> churn. In lazy mode on
+        Linux, memory becomes writable in coarse steps as the heap
+        grows, and emptied slabs recycle across size classes without
+        asking the kernel for new segments.</p>
         <p>For long-lived services like consensus nodes and storage
         engines, we also want the option to decide in advance how much
         memory the allocator is allowed to hand out. With
-        <code>bcmalloc</code>, we can cap the heap at 8 GiB and ask the
+        <code>mailloc</code>, we can cap the heap at 8 GiB and ask the
         OS to lock the entire region in RAM at startup. Once
         initialized, allocations inside that locked region need no
         <code>mmap</code> or <code>mprotect</code> calls and take no
         demand page faults.</p>
         <div class="sourceCode" id="cb1"><pre
-        class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">commonware_allocator::bcmalloc::</span><span class="op">{</span>Bcmalloc<span class="op">,</span> Capacity<span class="op">,</span> Commit<span class="op">,</span> Config<span class="op">};</span></span>
+        class="sourceCode rust"><code class="sourceCode rust"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="kw">use</span> <span class="pp">commonware_allocator::mailloc::</span><span class="op">{</span>Capacity<span class="op">,</span> Commit<span class="op">,</span> Config<span class="op">,</span> Mailloc<span class="op">};</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a><span class="co">// Hard 8 GiB chunk cap, locked in RAM at startup.</span></span>
 <span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="co">// Locking also requires RLIMIT_MEMLOCK room for allocator metadata.</span></span>
 <span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="at">#[</span>global_allocator<span class="at">]</span></span>
-<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="kw">static</span> GLOBAL<span class="op">:</span> Bcmalloc <span class="op">=</span> <span class="pp">Bcmalloc::</span>with_config(</span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a><span class="kw">static</span> GLOBAL<span class="op">:</span> Mailloc <span class="op">=</span> <span class="pp">Mailloc::</span>with_config(</span>
 <span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="pp">Config::</span>new()</span>
 <span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>        <span class="op">.</span>capacity(<span class="pp">Capacity::</span>Fixed(<span class="dv">8</span> <span class="op">&lt;&lt;</span> <span class="dv">30</span>))</span>
 <span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>        <span class="op">.</span>max_heaps(<span class="dv">256</span>)</span>
@@ -412,10 +417,10 @@ Clabby</a></div>
         we aspire to declare resource limits up front across long-lived
         Commonware services instead of letting unbounded growth drift
         into the OOM killer. Getting there means pairing
-        <code>bcmalloc</code>’s fixed reservation with bounded queues,
+        <code>mailloc</code>’s fixed reservation with bounded queues,
         fallible allocation paths (<code>try_reserve</code>), and
         explicit backpressure across the stack. Until a service is ready
-        for a hard cap, <code>bcmalloc</code> still works lazily out of
+        for a hard cap, <code>mailloc</code> still works lazily out of
         the box, letting workers call <code>flush_thread</code> before
         going idle and letting a maintenance task return unused pages
         through <code>maintain</code> or <code>trim</code>.</p>
@@ -425,13 +430,12 @@ Clabby</a></div>
         maintaining a vendored C build or leaving performance on the
         table. <code>mimalloc</code> remains the default in <a
         href="https://github.com/commonwarexyz/monorepo/tree/main/allocator"><code>commonware-allocator</code></a>
-        while <code>bcmalloc</code> matures at <code>WIP</code>
-        stability on 64-bit Linux and macOS. If you want to dig deeper
-        into the design, concurrency tests, or full benchmark results,
-        read <a
-        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/DESIGN.md"><code>DESIGN.md</code></a>
+        while <code>mailloc</code> matures at <code>WIP</code> stability
+        on 64-bit Linux and macOS. If you want to dig deeper into the
+        design, concurrency tests, or full benchmark results, read <a
+        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/DESIGN.md"><code>DESIGN.md</code></a>
         and <a
-        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/bcmalloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>
+        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>
         and give it a try.</p>
         <script type="module" src="return-to-sender.js"></script>
         <div id="footer-placeholder"></div>
