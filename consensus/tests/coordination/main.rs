@@ -5,6 +5,7 @@ mod adversarial;
 mod archive;
 mod batches;
 mod driver;
+mod lifecycle;
 mod notices;
 mod quota;
 mod retirement;

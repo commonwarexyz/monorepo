@@ -27,6 +27,7 @@
 
 use super::{
     History,
+    budget::Budget,
     scheme::Scheme,
     types::{Ack, Certificate, Item},
 };
@@ -112,21 +113,40 @@ where
     }
     for index in range.start().get()..=range.end().get() {
         let height = Height::new(index);
-        let proof = archive
-            .get(height)
-            .await
-            .map_err(|err| CoverageError::Storage(height, err))?
+        checked(rng, archive, epoch, height, verifier, strategy)
+            .await?
             .ok_or(CoverageError::Missing(height))?;
-        if proof.item.epoch != epoch
-            || proof.item.height != height
-            || !proof.verify(rng, verifier, strategy)
-        {
-            return Err(CoverageError::Invalid(height));
-        }
         // In-memory archives can complete every read without yielding.
         reschedule().await;
     }
     Ok(())
+}
+
+pub(super) async fn checked<S, D, A>(
+    rng: &mut (impl CryptoRng + Send),
+    archive: &A,
+    epoch: Epoch,
+    height: Height,
+    verifier: &S,
+    strategy: &impl Strategy,
+) -> Result<Option<Certificate<S, D>>, CoverageError<A::Error>>
+where
+    S: Scheme<D>,
+    D: Digest,
+    A: Archive<S, D>,
+{
+    let proof = archive
+        .get(height)
+        .await
+        .map_err(|err| CoverageError::Storage(height, err))?;
+    if let Some(proof) = &proof
+        && (proof.item.epoch != epoch
+            || proof.item.height != height
+            || !proof.verify(rng, verifier, strategy))
+    {
+        return Err(CoverageError::Invalid(height));
+    }
+    Ok(proof)
 }
 
 /// Reason to stop driving a range.
@@ -160,6 +180,8 @@ pub struct Driver<E, T: Sender, R, B, P> {
     pub requests: (T, R),
     /// Replies from durable storage.
     pub proofs: (T, R),
+    /// Share this budget across all active and draining epochs on the node.
+    pub budget: Option<Budget>,
     /// Additional authenticated sources for historical proofs. See [Outbound::replicas].
     pub replicas: Set<T::Name>,
     /// Excludes peers that supply malformed or invalid evidence.
@@ -214,6 +236,11 @@ pub trait Outbound: Send {
     /// wastes bandwidth.
     const PROOFS_PER_REPLY: NonZeroU8 = NonZeroU8::MIN;
 
+    /// Use the same node-wide budget for live and historical recovery.
+    fn budget(&self) -> Option<&Budget> {
+        None
+    }
+
     /// Additional peers to ask for proofs. The driver reads this set once at startup.
     ///
     /// Supply a bounded set of reachable replicas. Exclude the local transport
@@ -252,6 +279,7 @@ pub struct Exchange<I, O, P> {
 }
 
 struct Channels<'a, T: Sender, B> {
+    budget: Option<&'a Budget>,
     replicas: &'a Set<T::Name>,
     votes: &'a mut T,
     requests: &'a mut T,
@@ -261,6 +289,10 @@ struct Channels<'a, T: Sender, B> {
 
 impl<T: Sender, B: Blocker<Name = T::Name>> Outbound for Channels<'_, T, B> {
     type Name = T::Name;
+
+    fn budget(&self) -> Option<&Budget> {
+        self.budget
+    }
 
     fn replicas(&self) -> Option<&Set<Self::Name>> {
         Some(self.replicas)
@@ -350,6 +382,7 @@ where
         Exchange {
             packets: stream::select(ticks, messages),
             outbound: Channels {
+                budget: self.budget.as_ref(),
                 replicas: &self.replicas,
                 votes: &mut self.votes.0,
                 requests: &mut self.requests.0,
@@ -408,6 +441,8 @@ where
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
         let mut turn = 0usize;
+        let lane = self.outbound.budget().map(Budget::lane);
+        let mut requests = BTreeMap::new();
         let me = window.scheme.me().map(|member| usize::from(member.index()));
         let committee = window.scheme.participants();
         let replicas = self
@@ -468,6 +503,7 @@ where
                     refresh = window
                         .restore(rng, archive, &mut local, &self.strategy, &mut checked)
                         .await?;
+                    requests.retain(|height, _| window.needs_proof(window.epoch, *height, checked));
                     announce = true;
                 }
                 if announce {
@@ -547,6 +583,9 @@ where
                         && let Some(digest) = local(height).await
                     {
                         announce = window.local(height, digest, &self.strategy);
+                        if !window.needs_proof(window.epoch, height, checked) {
+                            requests.remove(&height);
+                        }
                     }
                     continue;
                 }
@@ -564,19 +603,43 @@ where
                         .take_while(|h| Some(*h) <= checked)
                         .take(peers.len())
                         .collect();
+                    requests.clear();
+                    if missing.is_empty()
+                        && let Some(lane) = &lane
+                    {
+                        lane.cancel();
+                    }
+                    let mut attempted = false;
                     for i in 0..missing.len() {
                         let index = turn.wrapping_add(i) % peers.len();
                         let (peer, offset) = &mut peers[index];
                         let height = missing[*offset % missing.len()];
+                        let permit = if let Some(lane) = &lane {
+                            if requests.contains_key(&height) {
+                                continue;
+                            }
+                            let Some(permit) = lane.acquire() else { break };
+                            Some(permit)
+                        } else {
+                            None
+                        };
+                        attempted = true;
                         if self
                             .outbound
                             .request(peer.clone(), (window.epoch, height).encode())
                             .await
                         {
+                            if let Some(permit) = permit {
+                                requests.insert(height, permit);
+                            }
                             *offset = offset.wrapping_add(1);
                         }
                     }
-                    turn = turn.wrapping_add(1);
+                    // Rotate only on a granted turn. Periodic contention must
+                    // not skip the sole holder on every successful retry.
+                    if attempted || lane.is_none() {
+                        turn = turn.wrapping_add(1);
+                    }
                     continue;
                 }
                 Packet::Closed => return Err(Error::Closed),
@@ -603,6 +666,9 @@ where
                                 self.outbound.block(name).await;
                             }
                         }
+                    }
+                    if !requests.is_empty() && !window.needs_proof(window.epoch, height, checked) {
+                        requests.remove(&height);
                     }
                     (peer, Demand::Vote(height))
                 }
@@ -654,6 +720,7 @@ where
                             self.outbound.block(peer).await;
                             break;
                         }
+                        requests.remove(&height);
                         if local(height).await.is_some_and(|d| d != digest) {
                             return Err(Error::Diverged(height));
                         }

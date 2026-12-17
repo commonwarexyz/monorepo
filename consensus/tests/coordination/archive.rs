@@ -50,6 +50,10 @@ impl Archive {
         Self { journal, proofs }
     }
 
+    pub(super) async fn destroy(self) {
+        self.journal.destroy().await.unwrap();
+    }
+
     pub(super) fn get(&self, height: &U64) -> Option<&Proof> {
         self.proofs.get(height)
     }
