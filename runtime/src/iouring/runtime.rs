@@ -1453,13 +1453,14 @@ impl Worker {
         };
 
         // Register the background service as an ordinary task before constructing
-        // the separately polled root.
-        if let Some(service) = service
-            && let Err(service) =
-                Task::register(service, &shared.tasks, Arc::downgrade(&shared.pool))
-        {
-            self.panics.run(|| service.clear());
+        // the separately polled root. Only worker zero closes the task set, after
+        // its root exits, so the set is still open.
+        if let Some(service) = service {
+            Task::register(service, &shared.tasks, Arc::downgrade(&shared.pool))
+                .ok()
+                .expect("task set must be open before root construction");
         }
+
         let root_waker = RootWaker::new(Arc::downgrade(&mailbox)).into();
 
         // The catch owns the root, including when interrupted. Worker and TLS stay
