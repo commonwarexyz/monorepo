@@ -19,7 +19,7 @@ use crate::{
 use crate::{
     Digest,
     certificate::{
-        Aggregator, Item, list_signatures, listed_codec_config, max_listed_size, stage_listed,
+        Aggregator, Claim, list_signatures, listed_codec_config, max_listed_size, stage_listed,
     },
 };
 #[cfg(not(feature = "std"))]
@@ -312,13 +312,13 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 
     /// Verifies attestations and aggregates over any subjects one signature at a time, and returns
-    /// one verdict per item.
+    /// one verdict per claim.
     ///
     /// Listed signatures equal to their term's known attestation are not verified again.
     #[commonware_macros::stability(ALPHA)]
     pub fn verify_aggregates<'a, S, D>(
         &self,
-        items: &[Item<'_, 'a, S, D>],
+        claims: &[Claim<'_, 'a, S, D>],
         strategy: &impl Strategy,
     ) -> Vec<bool>
     where
@@ -326,10 +326,10 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
-        strategy.map_collect_vec(items, |item| {
+        strategy.map_collect_vec(claims, |claim| {
             stage_listed(
                 self.participants.keys(),
-                item,
+                claim,
                 |signer, subject, signature| {
                     self.participants
                         .value(signer.into())
@@ -363,14 +363,14 @@ where
     K::PublicKey: BatchVerifier,
 {
     /// Verifies attestations and aggregates over any subjects with one batch, bisecting over
-    /// items on failure, and returns one verdict per item.
+    /// claims on failure, and returns one verdict per claim.
     ///
     /// Listed signatures equal to their term's known attestation are not verified again.
     #[commonware_macros::stability(ALPHA)]
     pub fn verify_aggregates_batch<'a, S, R, D>(
         &self,
         rng: &mut R,
-        items: &[Item<'_, 'a, S, D>],
+        claims: &[Claim<'_, 'a, S, D>],
         strategy: &impl Strategy,
     ) -> Vec<bool>
     where
@@ -379,18 +379,18 @@ where
         R: CryptoRng,
         D: Digest,
     {
-        // Item `positions[i]` owns `entries[offsets[i]..offsets[i + 1]]`, so any range of
-        // staged items owns a contiguous range of entries.
-        let mut verdicts = vec![false; items.len()];
-        let mut messages = Vec::with_capacity(items.len());
-        let mut entries = Vec::with_capacity(items.len());
-        let mut positions = Vec::with_capacity(items.len());
+        // Claim `positions[i]` owns `entries[offsets[i]..offsets[i + 1]]`, so any range of
+        // staged claims owns a contiguous range of entries.
+        let mut verdicts = vec![false; claims.len()];
+        let mut messages = Vec::with_capacity(claims.len());
+        let mut entries = Vec::with_capacity(claims.len());
+        let mut positions = Vec::with_capacity(claims.len());
         let mut offsets = vec![0];
-        for (position, item) in items.iter().enumerate() {
+        for (position, claim) in claims.iter().enumerate() {
             let staged = (messages.len(), entries.len());
             let valid = stage_listed(
                 self.participants.keys(),
-                item,
+                claim,
                 |signer, subject, signature| {
                     let Some(public_key) = self.participants.value(signer.into()) else {
                         return false;
@@ -418,7 +418,7 @@ where
             return verdicts;
         }
 
-        // Verify every staged item at once, bisecting failing ranges down to single items.
+        // Verify every staged claim at once, bisecting failing ranges down to single claims.
         let mut ranges = vec![(0, positions.len())];
         while let Some((start, end)) = ranges.pop() {
             let valid = K::PublicKey::verify_batch(
@@ -1107,7 +1107,7 @@ macro_rules! impl_certificate_individual {
             fn verify_aggregates<R, D>(
                 &self,
                 rng: &mut R,
-                items: &[$crate::certificate::Item<'_, '_, Self, D>],
+                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
             ) -> $crate::certificate::__private::Vec<bool>
             where
@@ -1118,9 +1118,9 @@ macro_rules! impl_certificate_individual {
                     @mode $mode,
                     single {{
                         let _ = rng;
-                        self.generic.verify_aggregates(items, strategy)
+                        self.generic.verify_aggregates(claims, strategy)
                     }}
-                    batch { self.generic.verify_aggregates_batch(rng, items, strategy) }
+                    batch { self.generic.verify_aggregates_batch(rng, claims, strategy) }
                 )
             }
 
@@ -2311,7 +2311,7 @@ macro_rules! certificate_tests {
         /// A malformed listed signature fails its aggregate, whether or not its term is known.
         #[test]
         fn test_aggregate_rejects_malformed_listed_signature() {
-            use $crate::certificate::{Aggregator, Item, Term};
+            use $crate::certificate::{Aggregator, Claim, Term};
 
             let mut rng = test_rng();
             let (schemes, verifier) = setup_signers(&mut rng, 4);
@@ -2333,7 +2333,7 @@ macro_rules! certificate_tests {
             let verify = |rng: &mut _,
                           terms: &[Term<'_, TestScheme, Sha256Digest>],
                           aggregate: &<TestScheme as Aggregator>::Aggregate| {
-                verifier.verify_aggregates(rng, &[Item::Aggregate { terms, aggregate }], &Sequential)
+                verifier.verify_aggregates(rng, &[Claim::Aggregate { terms, aggregate }], &Sequential)
                     [0]
             };
             assert!(verify(&mut rng, &terms, &aggregate));

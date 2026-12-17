@@ -2,7 +2,7 @@
 
 #[commonware_macros::stability(ALPHA)]
 use super::{
-    Aggregator, Item, Term, Verifier, list_signatures, listed_codec_config, max_listed_size,
+    Aggregator, Claim, Term, Verifier, list_signatures, listed_codec_config, max_listed_size,
     stage_listed,
 };
 use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
@@ -459,21 +459,21 @@ where
     }
 
     /// Verifies attestations and aggregates over any subjects one-by-one against the ledger, and
-    /// returns one verdict per item.
+    /// returns one verdict per claim.
     ///
     /// Listed signatures equal to their term's known attestation are not verified again.
     #[commonware_macros::stability(ALPHA)]
-    pub fn verify_aggregates<'a, S, D>(&self, items: &[Item<'_, 'a, S, D>]) -> Vec<bool>
+    pub fn verify_aggregates<'a, S, D>(&self, claims: &[Claim<'_, 'a, S, D>]) -> Vec<bool>
     where
         S: Aggregator<Signature = U64, Aggregate = Vec<Lazy<U64>>>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
         let inner = self.shared.0.lock();
-        items
+        claims
             .iter()
-            .map(|item| {
-                stage_listed(&self.participants, item, |signer, subject, signature| {
+            .map(|claim| {
+                stage_listed(&self.participants, claim, |signer, subject, signature| {
                     self.participants.key(signer).is_some()
                         && inner
                             .signatures
@@ -483,7 +483,7 @@ where
                             .is_some_and(|stored| {
                                 stored == &SignedSubject::new(subject.clone(), &self.namespace)
                             })
-                }) || Self::invalid("aggregate item invalid")
+                }) || Self::invalid("aggregate claim invalid")
             })
             .collect()
     }
@@ -917,14 +917,14 @@ macro_rules! impl_certificate_mock {
             fn verify_aggregates<R, D>(
                 &self,
                 _rng: &mut R,
-                items: &[$crate::certificate::Item<'_, '_, Self, D>],
+                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
                 _strategy: &impl commonware_parallel::Strategy,
             ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic.verify_aggregates(items)
+                self.generic.verify_aggregates(claims)
             }
 
             fn max_aggregate_size(terms: u32) -> usize {
@@ -1039,15 +1039,15 @@ where
 
     fn verify(
         &self,
-        items: &[Item<'_, '_, S, Sha256Digest>],
+        claims: &[Claim<'_, '_, S, Sha256Digest>],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
         self.verifier
-            .verify_aggregates(&mut test_rng(), items, strategy)
+            .verify_aggregates(&mut test_rng(), claims, strategy)
     }
 
     fn verify_one(&self, terms: &[Term<'_, S, Sha256Digest>], aggregate: &S::Aggregate) -> bool {
-        let verdicts = self.verify(&[Item::Aggregate { terms, aggregate }], &Sequential);
+        let verdicts = self.verify(&[Claim::Aggregate { terms, aggregate }], &Sequential);
         assert_eq!(verdicts.len(), 1);
         verdicts[0]
     }
@@ -1061,7 +1061,7 @@ where
         assert_eq!(
             self.schemes[0].verify_aggregates(
                 &mut test_rng(),
-                &[Item::Aggregate {
+                &[Claim::Aggregate {
                     terms: &terms,
                     aggregate: &aggregate,
                 }],
@@ -1079,7 +1079,7 @@ where
         assert_eq!(self.verify_one(&reversed, &aggregate), self.unique);
     }
 
-    /// A batch mixing valid and invalid attestations and aggregates returns each item's verdict.
+    /// A batch mixing valid and invalid attestations and aggregates returns each claim's verdict.
     fn mixed(&self) {
         let n = self.schemes.len();
         let attestations = self.attestations();
@@ -1105,44 +1105,44 @@ where
             signature: attestations[0].signature.clone(),
         };
 
-        let items = [
-            Item::Attestation {
+        let claims = [
+            Claim::Attestation {
                 subject: (self.subject)(0),
                 attestation: &attestations[0],
             },
-            Item::Attestation {
+            Claim::Attestation {
                 subject: (self.subject)(1),
                 attestation: &attestations[0],
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &terms,
                 aggregate: &aggregate,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &swapped,
                 aggregate: &aggregate,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &unknown,
                 aggregate: &aggregate,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &duplicate,
                 aggregate: &pair,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &[],
                 aggregate: &single,
             },
-            Item::Attestation {
+            Claim::Attestation {
                 subject: (self.subject)(0),
                 attestation: &outsider,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &terms[1..2],
                 aggregate: &single,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &terms[..2],
                 aggregate: &aggregate,
             },
@@ -1150,17 +1150,17 @@ where
         let expected = vec![
             true, false, true, false, false, false, false, false, true, false,
         ];
-        assert_eq!(self.verify(&items, &Sequential), expected);
+        assert_eq!(self.verify(&claims, &Sequential), expected);
         let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
-        assert_eq!(self.verify(&items, &rayon), expected);
+        assert_eq!(self.verify(&claims, &rayon), expected);
 
-        // Items keep their verdicts in any order.
-        let reversed: Vec<_> = items.iter().rev().cloned().collect();
+        // Claims keep their verdicts in any order.
+        let reversed: Vec<_> = claims.iter().rev().cloned().collect();
         let mut expected_reversed = expected;
         expected_reversed.reverse();
         assert_eq!(self.verify(&reversed, &Sequential), expected_reversed);
 
-        // A malformed attestation signature fails only its item.
+        // A malformed attestation signature fails only its claim.
         let malformed = Attestation {
             signer: attestations[0].signer,
             signature: malformed::<S>(),
@@ -1168,11 +1168,11 @@ where
         assert_eq!(
             self.verify(
                 &[
-                    Item::Attestation {
+                    Claim::Attestation {
                         subject: (self.subject)(0),
                         attestation: &malformed,
                     },
-                    items[0].clone(),
+                    claims[0].clone(),
                 ],
                 &Sequential,
             ),
@@ -1213,7 +1213,7 @@ where
             &self.aggregate(&attestations[1..2])
         ));
 
-        // A known attestation by another signer, or a malformed one, fails the item.
+        // A known attestation by another signer, or a malformed one, fails the claim.
         assert!(!self.verify_one(&with_known(&terms, &[(0, &attestations[1])]), &aggregate));
         let malformed = Attestation {
             signer: attestations[0].signer,
@@ -1225,20 +1225,20 @@ where
         let partial = self.aggregate(&attestations[1..]);
         assert!(!self.verify_one(&all, &partial));
 
-        // A failing item with known terms does not fail its neighbors.
+        // A failing claim with known terms does not fail its neighbors.
         let known_forged = with_known(&terms, &[(0, &attestations[0])]);
         assert_eq!(
             self.verify(
                 &[
-                    Item::Aggregate {
+                    Claim::Aggregate {
                         terms: &known_forged,
                         aggregate: &forged,
                     },
-                    Item::Aggregate {
+                    Claim::Aggregate {
                         terms: &some,
                         aggregate: &aggregate,
                     },
-                    Item::Aggregate {
+                    Claim::Aggregate {
                         terms: &all,
                         aggregate: &aggregate,
                     },
@@ -1997,7 +1997,7 @@ mod tests {
     mod aggregator {
         use crate::{
             certificate::{
-                Aggregator, Attestation, Item, Roster as _, Scheme as _, Term,
+                Aggregator, Attestation, Claim, Roster as _, Scheme as _, Term,
                 mocks::{Suite, malformed},
             },
             ed25519::PublicKey,
@@ -2097,7 +2097,7 @@ mod tests {
                  aggregate: &<Scheme<PublicKey> as Aggregator>::Aggregate| {
                     verifier.verify_aggregates(
                         rng,
-                        &[Item::Aggregate { terms, aggregate }],
+                        &[Claim::Aggregate { terms, aggregate }],
                         &Sequential,
                     )[0]
                 };
@@ -2137,7 +2137,7 @@ mod tests {
             assert_eq!(
                 verifier.verify_aggregates(
                     &mut rng,
-                    &[Item::Aggregate {
+                    &[Claim::Aggregate {
                         terms: &terms,
                         aggregate: &swapped,
                     }],
@@ -2175,7 +2175,7 @@ mod tests {
             }];
             let _ = fixture.verifier.verify_aggregates(
                 &mut rng,
-                &[Item::Aggregate {
+                &[Claim::Aggregate {
                     terms: &terms,
                     aggregate: &aggregate,
                 }],

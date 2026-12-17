@@ -678,10 +678,10 @@ impl<S: Scheme, D: Digest> Debug for Term<'_, S, D> {
     }
 }
 
-/// An input to [`Aggregator::verify_aggregates`].
+/// An attestation or aggregate to verify with [`Aggregator::verify_aggregates`].
 #[commonware_macros::stability(ALPHA)]
-pub enum Item<'i, 'a, S: Aggregator, D: Digest> {
-    /// An attestation over one subject.
+pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
+    /// A standalone attestation. Its signature is always checked.
     Attestation {
         /// Subject the attestation is for.
         subject: S::Subject<'a, D>,
@@ -698,7 +698,7 @@ pub enum Item<'i, 'a, S: Aggregator, D: Digest> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<S: Aggregator, D: Digest> Clone for Item<'_, '_, S, D> {
+impl<S: Aggregator, D: Digest> Clone for Claim<'_, '_, S, D> {
     fn clone(&self) -> Self {
         match self {
             Self::Attestation {
@@ -714,7 +714,7 @@ impl<S: Aggregator, D: Digest> Clone for Item<'_, '_, S, D> {
 }
 
 #[commonware_macros::stability(ALPHA)]
-impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
+impl<S: Aggregator, D: Digest> Debug for Claim<'_, '_, S, D> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Attestation {
@@ -755,13 +755,13 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// configuration (derived namespace and participant-to-key mapping), signer, and subject.
 /// Schemes with unique, additive signatures subtract it from the aggregate, and an aggregate
 /// whose terms are all known must reduce to the identity. Schemes that list signatures skip
-/// verifying a listed signature equal to the known one and verify any other. An item whose
+/// verifying a listed signature equal to the known one and verify any other. A claim whose
 /// known attestation names another signer or carries a malformed signature is invalid.
 ///
 /// Schemes trust known attestations, so callers must attach only attestations they verified for
 /// this exact scheme configuration (derived namespace and participant-to-key mapping), signer,
 /// and subject. Under that condition a verdict does not depend on which terms carry one: a
-/// known attestation saves work but never makes an invalid item valid.
+/// known attestation saves work but never makes an invalid claim valid.
 ///
 /// # Example
 ///
@@ -769,7 +769,7 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// use bytes::Bytes;
 /// use commonware_cryptography::{
 ///     Signer as _,
-///     certificate::{Aggregator as _, Item, Scheme as _, Subject, Term},
+///     certificate::{Aggregator as _, Claim, Scheme as _, Subject, Term},
 ///     ed25519, impl_certificate_ed25519,
 ///     sha256::Digest,
 /// };
@@ -826,7 +826,7 @@ impl<S: Aggregator, D: Digest> Debug for Item<'_, '_, S, D> {
 /// assert_eq!(
 ///     verifier.verify_aggregates(
 ///         &mut rng,
-///         &[Item::Aggregate {
+///         &[Claim::Aggregate {
 ///             terms: &terms,
 ///             aggregate: &aggregate,
 ///         }],
@@ -851,20 +851,20 @@ pub trait Aggregator: Scheme {
         I: Iterator<Item = &'a Attestation<Self>>;
 
     /// Verifies attestations and aggregates, possibly over many subjects, and returns one verdict
-    /// per item in input order.
+    /// per claim in input order.
     ///
-    /// An attestation item is valid if its signature is valid for its signer and subject. An
-    /// aggregate item is valid if it has at least one term, its terms name distinct participants,
+    /// An attestation claim is valid if its signature is valid for its signer and subject. An
+    /// aggregate claim is valid if it has at least one term, its terms name distinct participants,
     /// and its aggregate combines a valid signature for every term (see the [trait
-    /// documentation](Aggregator) for known attestations). Items are independent: an invalid item
+    /// documentation](Aggregator) for known attestations). Claims are independent: an invalid claim
     /// never fails a valid one. Empty input returns an empty result.
     ///
-    /// Batchable schemes check every item with one randomly weighted batch and bisect on failure.
-    /// Other schemes verify each item individually.
+    /// Batchable schemes check every claim with one randomly weighted batch and bisect on failure.
+    /// Other schemes verify each claim individually.
     fn verify_aggregates<R, D>(
         &self,
         rng: &mut R,
-        items: &[Item<'_, '_, Self, D>],
+        claims: &[Claim<'_, '_, Self, D>],
         strategy: &impl Strategy,
     ) -> Vec<bool>
     where
@@ -913,31 +913,31 @@ where
     Ok(signatures)
 }
 
-/// Stages every signature of an item whose aggregate lists signatures in term order, skipping
+/// Stages every signature of a claim whose aggregate lists signatures in term order, skipping
 /// listed signatures equal to their term's known attestation.
 ///
 /// `stage` receives the signer, subject, and signature of each signature left to verify, and
 /// returns `false` if the signer is unknown. Returns `false`, possibly after staging some
-/// signatures, if the item is structurally invalid.
+/// signatures, if the claim is structurally invalid.
 #[commonware_macros::stability(ALPHA)]
 pub(crate) fn stage_listed<'r, 'a, P, S, D>(
     participants: &Set<P>,
-    item: &'r Item<'_, 'a, S, D>,
+    claim: &'r Claim<'_, 'a, S, D>,
     mut stage: impl FnMut(Participant, &'r S::Subject<'a, D>, &'r S::Signature) -> bool,
 ) -> bool
 where
     S: Aggregator<Aggregate = Vec<Lazy<<S as Scheme>::Signature>>>,
     D: Digest,
 {
-    match item {
-        Item::Attestation {
+    match claim {
+        Claim::Attestation {
             subject,
             attestation,
         } => attestation
             .signature
             .get()
             .is_some_and(|signature| stage(attestation.signer, subject, signature)),
-        Item::Aggregate { terms, aggregate } => {
+        Claim::Aggregate { terms, aggregate } => {
             if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
                 return false;
             }

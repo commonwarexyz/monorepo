@@ -17,7 +17,7 @@ pub mod mocks;
 #[commonware_macros::stability(ALPHA)]
 use crate::{
     Digest,
-    certificate::{Aggregator, Item, distinct_terms},
+    certificate::{Aggregator, Claim, distinct_terms},
 };
 use crate::{
     bls12381::primitives::{
@@ -378,7 +378,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     }
 
     /// Verifies attestations and aggregates over any subjects with one randomly weighted batch,
-    /// returning one verdict per item.
+    /// returning one verdict per claim.
     ///
     /// Known terms are subtracted from their aggregate before the batch, so they cost no
     /// pairing.
@@ -386,7 +386,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     pub fn verify_aggregates<'a, S, R, D>(
         &self,
         rng: &mut R,
-        items: &[Item<'_, 'a, S, D>],
+        claims: &[Claim<'_, 'a, S, D>],
         strategy: &impl Strategy,
     ) -> Vec<bool>
     where
@@ -397,17 +397,17 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     {
         enum Prepared<'n, V: Variant> {
             Settled(bool),
-            Claim {
+            Pending {
                 signature: V::Signature,
                 terms: Vec<(V::Public, &'n [u8], Bytes)>,
             },
         }
 
-        // Decoding signatures and building messages dominate preparation, so items prepare in
+        // Decoding signatures and building messages dominate preparation, so claims prepare in
         // parallel.
-        let prepared = strategy.map_collect_vec(items, |item| -> Prepared<'_, V> {
-            match item {
-                Item::Attestation {
+        let prepared = strategy.map_collect_vec(claims, |claim| -> Prepared<'_, V> {
+            match claim {
+                Claim::Attestation {
                     subject,
                     attestation,
                 } => {
@@ -417,12 +417,12 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     let Some(term) = self.resolve_term(attestation.signer, subject) else {
                         return Prepared::Settled(false);
                     };
-                    Prepared::Claim {
+                    Prepared::Pending {
                         signature: *signature,
                         terms: vec![term],
                     }
                 }
-                Item::Aggregate { terms, aggregate } => {
+                Claim::Aggregate { terms, aggregate } => {
                     if !distinct_terms(self.participants.keys(), terms) {
                         return Prepared::Settled(false);
                     }
@@ -458,7 +458,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     if remaining.is_empty() {
                         return Prepared::Settled(remainder == V::Signature::zero());
                     }
-                    Prepared::Claim {
+                    Prepared::Pending {
                         signature: remainder,
                         terms: remaining,
                     }
@@ -466,22 +466,22 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
             }
         });
 
-        let mut verdicts = vec![false; items.len()];
-        let mut positions = Vec::with_capacity(items.len());
+        let mut verdicts = vec![false; claims.len()];
+        let mut positions = Vec::with_capacity(claims.len());
         let term_count = prepared
             .iter()
-            .map(|item| match item {
+            .map(|claim| match claim {
                 Prepared::Settled(_) => 0,
-                Prepared::Claim { terms, .. } => terms.len(),
+                Prepared::Pending { terms, .. } => terms.len(),
             })
             .sum();
         let mut flat_terms = Vec::<batch::Term<'_, V>>::with_capacity(term_count);
         let mut pending =
-            Vec::<(V::Signature, core::ops::Range<usize>)>::with_capacity(items.len());
+            Vec::<(V::Signature, core::ops::Range<usize>)>::with_capacity(claims.len());
         for (position, prepared) in prepared.iter().enumerate() {
             match prepared {
                 Prepared::Settled(valid) => verdicts[position] = *valid,
-                Prepared::Claim { signature, terms } => {
+                Prepared::Pending { signature, terms } => {
                     verdicts[position] = true;
                     positions.push(position);
                     let start = flat_terms.len();
@@ -914,14 +914,14 @@ macro_rules! impl_certificate_bls12381_multisig {
             fn verify_aggregates<R, D>(
                 &self,
                 rng: &mut R,
-                items: &[$crate::certificate::Item<'_, '_, Self, D>],
+                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
                 strategy: &impl commonware_parallel::Strategy,
             ) -> $crate::certificate::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic.verify_aggregates(rng, items, strategy)
+                self.generic.verify_aggregates(rng, claims, strategy)
             }
 
             fn max_aggregate_size(terms: u32) -> usize {
@@ -2117,7 +2117,7 @@ mod tests {
         assert_eq!(
             verifier.verify_aggregates(
                 &mut rng,
-                &[Item::Aggregate {
+                &[Claim::Aggregate {
                     terms: &terms,
                     aggregate: &malformed,
                 }],
@@ -2130,22 +2130,22 @@ mod tests {
         let inner = *aggregate.get().unwrap().inner();
         let high = Lazy::<aggregate::Signature<V>>::deferred(&mut (inner + &delta).encode(), ());
         let low = Lazy::<aggregate::Signature<V>>::deferred(&mut (inner - &delta).encode(), ());
-        let items = [
-            Item::Aggregate {
+        let claims = [
+            Claim::Aggregate {
                 terms: &terms,
                 aggregate: &high,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &terms,
                 aggregate: &low,
             },
-            Item::Aggregate {
+            Claim::Aggregate {
                 terms: &terms,
                 aggregate: &aggregate,
             },
         ];
         assert_eq!(
-            verifier.verify_aggregates(&mut rng, &items, &Sequential),
+            verifier.verify_aggregates(&mut rng, &claims, &Sequential),
             vec![false, false, true]
         );
     }
@@ -2231,7 +2231,7 @@ mod tests {
             let verify = |rng: &mut _, terms: &[Term<'_, _, Sha256Digest>], aggregate| {
                 verifier.verify_aggregates(
                     rng,
-                    &[Item::Aggregate { terms, aggregate }],
+                    &[Claim::Aggregate { terms, aggregate }],
                     &Sequential,
                 )[0]
             };
@@ -2284,7 +2284,7 @@ mod tests {
             assert!(
                 !verifier.verify_aggregates(
                     &mut rng,
-                    &[Item::Aggregate {
+                    &[Claim::Aggregate {
                         terms: &terms,
                         aggregate: &identity_agg,
                     }],
