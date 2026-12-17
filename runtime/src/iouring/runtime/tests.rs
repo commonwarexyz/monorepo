@@ -1,34 +1,22 @@
-//! Runtime configuration, task placement, dedicated and blocking reservations,
-//! pool, search and park, and cleanup tests, with hooks that pause a pool
+//! Runner tests: configuration, task placement, reservations shared by
+//! dedicated and blocking tasks, shutdown order, and each worker's drive loop
+//! and cleanup. Also the hooks and fixtures that the test modules of the pool,
+//! dedicated and blocking modules share, including hooks that pause a pool
 //! worker at a point of its park.
 
 use super::{
     super::{
         engine::{
-            driver::{
-                MAX_FLUSHES,
-                tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
-            },
+            driver::tests::{fail_after_completion, make_file, on_service_while_acquiring},
             park::{Unparker, tests::waiting},
             proxy::tests::tickets_admitted,
             request::{RecvRequest, Request, RequestOutput, SyncRequest},
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
-        sched::{
-            idle::tests::{WakePoint, on_wake_point},
-            pool::tests::on_next_overflow,
-            queue::CAPACITY,
-            task::{
-                Task,
-                tests::{AFTER_INSERT, cancelled},
-            },
-            timers,
-        },
+        sched::task::Task,
         slab::Id,
-        wheel::BUDGET,
     },
-    pool::BACKLOG_SLICE,
     *,
 };
 pub(super) use crate::iouring::panics::tests::PanicPayload;
@@ -48,7 +36,6 @@ use futures::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
     fs,
     future::{Pending, Ready},
     io::{self, Write as _},
@@ -56,7 +43,7 @@ use std::{
     process::Command,
     ptr,
     sync::{
-        OnceLock, Weak,
+        Weak,
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
@@ -94,16 +81,16 @@ thread_local! {
 /// has returned or unwound runs the checks of the pool's idle state outside any
 /// unwind.
 #[derive(Clone, Default)]
-struct KeptPool(Arc<Mutex<Option<Arc<Pool>>>>);
+pub(super) struct KeptPool(Arc<Mutex<Option<Arc<Pool>>>>);
 
 impl KeptPool {
     /// Keep the pool of the runner `context` belongs to.
-    fn keep(&self, context: &Context) {
+    pub(super) fn keep(&self, context: &Context) {
         *self.0.lock() = Some(context.shared.pool.clone());
     }
 
     /// Run `check_pool` on the kept pool. Panics if none was kept.
-    fn check(&self) {
+    pub(super) fn check(&self) {
         check_pool(self.0.lock().take().expect("a pool must be kept"));
     }
 }
@@ -112,7 +99,7 @@ impl KeptPool {
 /// `pool`. Each cell holds a weak reference to its pool, so none left means no
 /// runnable leaked. The drop asserts that every worker withdrew from the idle
 /// set and returned its search count.
-fn check_pool(pool: Arc<Pool>) {
+pub(super) fn check_pool(pool: Arc<Pool>) {
     assert_eq!(
         Arc::strong_count(&pool),
         1,
@@ -534,7 +521,12 @@ static PARK_HOOKS: Mutex<Vec<ParkHook>> = Mutex::new(Vec::new());
 /// hook runs on the worker's thread once the hook list is unlocked and outside
 /// any borrow of the worker's local state, so it may borrow that state or
 /// install another hook.
-fn on_next_park(pool: &Pool, index: u32, point: ParkPoint, hook: impl FnOnce() + Send + 'static) {
+pub(super) fn on_next_park(
+    pool: &Pool,
+    index: u32,
+    point: ParkPoint,
+    hook: impl FnOnce() + Send + 'static,
+) {
     let mut hooks = PARK_HOOKS.lock();
     hooks.push((ptr::from_ref(pool).addr(), index, point, Box::new(hook)));
     PARK_HOOKS_ARMED.store(true, Ordering::Release);
@@ -682,7 +674,7 @@ impl ArcWake for CatchUpWake {
 
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
 /// on its futex or in its io_uring wait.
-fn is_waiting(pool: &Pool, index: u32) -> bool {
+pub(super) fn is_waiting(pool: &Pool, index: u32) -> bool {
     pool.idle().is_idle(index) && waiting(&pool.mailbox(index).unparker)
 }
 
@@ -696,7 +688,7 @@ fn is_waiting(pool: &Pool, index: u32) -> bool {
 /// before the second look has polled what it took. Once nothing can wake a
 /// task or push into the pool, this establishes that every task's poll has
 /// returned, leaving each idle.
-fn wait_until_every_worker_waits(pool: &Pool) {
+pub(super) fn wait_until_every_worker_waits(pool: &Pool) {
     let workers = pool.workers() as u32;
     let parked =
         || (0..workers).all(|index| pool.idle().is_idle(index)) && pool.idle().search_count() == 0;
@@ -724,19 +716,8 @@ pub fn before_abort() {
     }
 }
 
-/// Worker one is still polling. Wait for worker zero to finish draining, or for
-/// its timers to close early, so the poll observes that failure.
-fn wait_for_drain(pool: &Pool, task: &Task) {
-    spin_until(
-        || pool.active() == 1 || pool.timers()[0].is_closed(),
-        "worker zero must reach the shutdown barrier",
-    );
-
-    assert!(cancelled(task), "teardown must clear the task");
-}
-
 /// Count destruction before injecting a task-disposal panic.
-struct PanickingDrop(Arc<AtomicUsize>);
+pub(super) struct PanickingDrop(pub(super) Arc<AtomicUsize>);
 
 impl Drop for PanickingDrop {
     fn drop(&mut self) {
@@ -752,7 +733,7 @@ impl Drop for PanickingDrop {
 
 /// Spin on the calling thread until `started` holds a thread, then return it.
 /// The spin keeps the calling worker from polling anything else.
-fn wait_started(started: &Mutex<Option<ThreadId>>) -> ThreadId {
+pub(super) fn wait_started(started: &Mutex<Option<ThreadId>>) -> ThreadId {
     let deadline = Instant::now() + TEST_TIMEOUT;
     loop {
         if let Some(thread) = *started.lock() {
@@ -766,7 +747,7 @@ fn wait_started(started: &Mutex<Option<ThreadId>>) -> ThreadId {
 /// Spawn `f` from a thread outside the pool, so its first runnable goes to the
 /// global queue, and block the calling worker until another worker has started
 /// it. Returns the task's handle and the thread that started it.
-fn spawn_elsewhere<T, Fut>(context: &Context, f: Fut) -> (Handle<T>, ThreadId)
+pub(super) fn spawn_elsewhere<T, Fut>(context: &Context, f: Fut) -> (Handle<T>, ThreadId)
 where
     T: Send + 'static,
     Fut: Future<Output = T> + Send + 'static,
@@ -793,35 +774,13 @@ where
     (handle, thread)
 }
 
-/// Spawn `left` tasks one at a time from threads outside the pool, each while
-/// its predecessor polls, so each waits in the global queue alone. Each records
-/// `polls` when it starts, and the last sends the records through `done`.
-fn chain_foreign_spawns(
-    context: Context,
-    polls: Arc<AtomicUsize>,
-    mut records: Vec<usize>,
-    left: usize,
-    done: oneshot::Sender<Vec<usize>>,
-) {
-    thread::spawn(move || {
-        let next = context.child("chain");
-        context.child("foreign").spawn(move |_| async move {
-            records.push(polls.load(Ordering::Relaxed));
-            if left == 1 {
-                let _ = done.send(records);
-            } else {
-                chain_foreign_spawns(next, polls, records, left - 1, done);
-            }
-        });
-    })
-    .join()
-    .unwrap();
-}
-
 /// Start a task on worker one that holds a receive in its io_uring ring when
 /// `in_ring`, so worker one waits in its io_uring ring rather than on its
 /// futex. Returns worker one's thread and the receive's peer.
-fn occupy_worker_one(context: &Context, in_ring: bool) -> (ThreadId, Option<UnixStream>) {
+pub(super) fn occupy_worker_one(
+    context: &Context,
+    in_ring: bool,
+) -> (ThreadId, Option<UnixStream>) {
     if !in_ring {
         return (spawn_elsewhere(context, async {}).1, None);
     }
@@ -868,42 +827,10 @@ impl Drop for PanicOnDrop {
     }
 }
 
-/// Wakes a stored task waker, then panics. The wake queues the task on the
-/// current worker, so the failing worker still holds the task's runnable.
-struct WakeThenPanic(Mutex<Option<Waker>>);
-
-impl ArcWake for WakeThenPanic {
-    fn wake_by_ref(this: &Arc<Self>) {
-        if let Some(waker) = this.0.lock().take() {
-            waker.wake();
-        }
-        panic!("injected pool worker callback failure");
-    }
-}
-
-/// Records the thread that wakes it, queues a deferred drop of [`PanicOnDrop`],
-/// and panics.
-struct CleanupFailure(Mutex<Option<mpsc::Sender<ThreadId>>>);
-
-impl ArcWake for CleanupFailure {
-    fn wake_by_ref(this: &Arc<Self>) {
-        if let Some(failed_on) = this.0.lock().take() {
-            let _ = failed_on.send(thread::current().id());
-        }
-
-        Local::current()
-            .unwrap()
-            .borrow_mut()
-            .defer_drop(waker(Arc::new(PanicOnDrop)));
-
-        panic!("injected worker failure");
-    }
-}
-
 /// Wait in the root until every worker of `pool` waits for a wake. A thread
 /// outside the pool runs [`wait_until_every_worker_waits`], so the root's own
 /// worker parks as well.
-async fn every_worker_waits(pool: &Arc<Pool>) {
+pub(super) async fn every_worker_waits(pool: &Arc<Pool>) {
     let (go, idle) = oneshot::channel::<()>();
     let watcher = thread::spawn({
         let pool = pool.clone();
@@ -948,18 +875,18 @@ async fn wait_until_reads_land(context: &Context, dedicated: bool) {
 
 /// Idle tasks a test wakes when it chooses. Each records its waker on its first
 /// poll and returns pending, then counts its second poll and completes.
-struct Recorded {
+pub(super) struct Recorded {
     /// Wakers of the tasks polled once and not woken since.
-    wakers: Arc<Mutex<Vec<Waker>>>,
+    pub(super) wakers: Arc<Mutex<Vec<Waker>>>,
     /// Number of tasks polled a second time.
-    ran: Arc<AtomicUsize>,
+    pub(super) ran: Arc<AtomicUsize>,
     /// The tasks' handles.
-    tasks: Vec<Handle<()>>,
+    pub(super) tasks: Vec<Handle<()>>,
 }
 
 impl Recorded {
     /// Spawn `count` recording tasks.
-    fn spawn(context: &Context, count: usize) -> Self {
+    pub(super) fn spawn(context: &Context, count: usize) -> Self {
         let wakers = Arc::new(Mutex::new(Vec::new()));
         let ran = Arc::new(AtomicUsize::new(0));
         let tasks = (0..count)
@@ -984,88 +911,15 @@ impl Recorded {
     }
 
     /// Wake every task recorded since the last wake.
-    fn wake(&self) {
+    pub(super) fn wake(&self) {
         for waker in mem::take(&mut *self.wakers.lock()) {
             waker.wake();
         }
     }
 
     /// Number of tasks polled a second time.
-    fn ran(&self) -> usize {
+    pub(super) fn ran(&self) -> usize {
         self.ran.load(Ordering::SeqCst)
-    }
-}
-
-/// A task that requeues itself after spinning for a fixed duration on each
-/// poll, counting its completed polls.
-struct LongPoller<T: Send + 'static = ()> {
-    /// Polls completed so far.
-    polls: Arc<AtomicUsize>,
-    /// Signal telling the task to exit on its next poll.
-    stop: Arc<AtomicBool>,
-    /// Handle to the spawned task.
-    task: Handle<T>,
-}
-
-impl LongPoller<()> {
-    /// Spawn a poller on `context` whose every poll spins for `work` until
-    /// [`Self::stop`] is called.
-    fn spawn(context: &Context, work: Duration) -> Self {
-        Self::spawn_until(context, work, (), |()| false)
-    }
-}
-
-impl<T: Send + 'static> LongPoller<T> {
-    /// Spawn a poller on `context` whose every poll spins for `work`, counts
-    /// the poll, and runs `on_poll` on `state`, stopping once [`Self::stop`] is
-    /// called or `on_poll` returns `true`.
-    fn spawn_until(
-        context: &Context,
-        work: Duration,
-        mut state: T,
-        mut on_poll: impl FnMut(&mut T) -> bool + Send + 'static,
-    ) -> Self {
-        let polls = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let task = context.child("spinner").spawn({
-            let polls = polls.clone();
-            let stop = stop.clone();
-            move |_| async move {
-                while !stop.load(Ordering::Relaxed) {
-                    let began = Instant::now();
-                    while began.elapsed() < work {
-                        std::hint::spin_loop();
-                    }
-
-                    polls.fetch_add(1, Ordering::Relaxed);
-                    if on_poll(&mut state) {
-                        break;
-                    }
-
-                    reschedule().await;
-                }
-
-                state
-            }
-        });
-
-        Self { polls, stop, task }
-    }
-
-    /// Clone of the poll counter for tasks that sample it directly.
-    fn counter(&self) -> Arc<AtomicUsize> {
-        self.polls.clone()
-    }
-
-    /// Tell the poller to finish and await its final state.
-    async fn stop(self) -> T {
-        self.stop.store(true, Ordering::Relaxed);
-        self.task.await.unwrap()
-    }
-
-    /// Await a poller whose `on_poll` callback stops it on its own.
-    async fn finish(self) -> T {
-        self.task.await.unwrap()
     }
 }
 
@@ -3135,71 +2989,6 @@ fn test_cancelled_task_disposal_is_contained() {
     }
 }
 
-#[rstest::rstest]
-#[case::local(false)]
-#[case::foreign(true)]
-fn test_unpolled_task_disposal_is_contained(#[case] foreign: bool) {
-    for catch in [false, true] {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let guard = PanickingDrop(drops.clone());
-        let polled = Arc::new(AtomicBool::new(false));
-        let task_polled = polled.clone();
-
-        // Retain the handle to check its result after the pool closes.
-        #[allow(clippy::async_yields_async)]
-        let handle = Runner::new(config().with_catch_panics(catch)).start(|context| async move {
-            let child = context.child("unpolled");
-            let spawn = move || {
-                child.spawn(move |_| async move {
-                    let _guard = guard;
-                    task_polled.store(true, Ordering::SeqCst);
-                    pending::<()>().await;
-                })
-            };
-
-            // Spawn either into worker zero's run queue or from a foreign
-            // thread into the global queue, then return before polling it.
-            if foreign {
-                thread::spawn(spawn).join().unwrap()
-            } else {
-                spawn()
-            }
-        });
-
-        assert!(matches!(block_on(handle), Err(Error::Closed)));
-        assert!(!polled.load(Ordering::SeqCst));
-        assert_eq!(drops.load(Ordering::SeqCst), 1);
-    }
-}
-
-#[test]
-fn test_self_woken_task_requeues_behind_queued_work() {
-    // A task that wakes itself during its poll runs again only after the work
-    // already queued, and completed tasks leave the task set.
-    let order = Runner::new(config()).start(|context| async move {
-        let order = Arc::new(Mutex::new(Vec::new()));
-        let first = context.child("first").spawn({
-            let order = order.clone();
-            move |_| async move {
-                order.lock().push("first");
-                reschedule().await;
-                order.lock().push("first again");
-            }
-        });
-        let second = context.child("second").spawn({
-            let order = order.clone();
-            move |_| async move { order.lock().push("second") }
-        });
-        first.await.unwrap();
-        second.await.unwrap();
-
-        // Only the runner's service task is still registered.
-        assert_eq!(context.shared.tasks.live(), 1);
-        order.lock().clone()
-    });
-    assert_eq!(order, ["first", "second", "first again"]);
-}
-
 #[test]
 fn test_shutdown_cancels_tasks_before_destruction() {
     /// Inspect supervision and metrics when the user future is destroyed.
@@ -3351,49 +3140,6 @@ fn test_foreign_spawn_joins_the_task_set_before_its_worker_runs() {
     });
 }
 
-/// Shutdown between a foreign registration and delivery of its first runnable
-/// clears the task without polling it.
-#[test]
-fn test_shutdown_between_registration_and_first_runnable_clears_the_task() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let polled = Arc::new(AtomicBool::new(false));
-    let payload = DropCount(drops.clone());
-    let future_polled = polled.clone();
-    let (release, released) = mpsc::channel::<()>();
-
-    let publisher = Runner::new(config()).start(|context| async move {
-        let (inserted, inserting) = oneshot::channel();
-        let publisher = thread::spawn(move || {
-            // Pause this thread's registration once the set holds the task,
-            // before its first runnable reaches the pool.
-            AFTER_INSERT.set(Some(Box::new(move || {
-                inserted.send(()).unwrap();
-                released.recv_timeout(TEST_TIMEOUT).unwrap();
-            })));
-            context.child("foreign").spawn(move |_| async move {
-                let _payload = payload;
-                future_polled.store(true, Ordering::Relaxed);
-            })
-        });
-
-        // Shut down while the publisher holds the only runnable.
-        inserting.await.unwrap();
-        publisher
-    });
-
-    // Teardown drained the set and dropped the future without polling it.
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-    assert!(!polled.load(Ordering::Relaxed));
-
-    // The pool's global queue has closed, so delivery discards the runnable,
-    // and the handle is already closed.
-    release.send(()).unwrap();
-    let handle = publisher.join().unwrap();
-    assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
-    assert_eq!(drops.load(Ordering::Relaxed), 1);
-    assert!(!polled.load(Ordering::Relaxed));
-}
-
 /// A spawn the task set refuses after its factory ran is disposed of on its
 /// caller, on the worker's thread and on another thread.
 #[test]
@@ -3442,91 +3188,6 @@ fn test_spawn_refused_by_the_closed_task_set_is_disposed_on_its_caller() {
         });
         assert_eq!(drops.lock().len(), 1, "foreign={foreign}");
     }
-}
-
-/// Teardown drops every idle or queued future, spawned locally or from
-/// another thread, while the worker's timers are still registered.
-#[test]
-fn test_teardown_drops_every_future_before_closing_timers() {
-    /// Record whether the worker still holds timers when a future is dropped.
-    struct TimerCheck {
-        /// Futures dropped.
-        drops: Arc<AtomicUsize>,
-        /// Futures dropped while the worker's timers were still open.
-        early: Arc<AtomicUsize>,
-    }
-
-    impl Drop for TimerCheck {
-        fn drop(&mut self) {
-            // The future's own sleep drops after this guard, so its timer is
-            // still registered unless teardown has already closed its timers.
-            let local = Local::current().expect("future dropped off its worker");
-
-            if !local.borrow().timers().shared().is_closed() {
-                self.early.fetch_add(1, Ordering::Relaxed);
-            }
-
-            self.drops.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    const TASKS: usize = 32;
-    let drops = Arc::new(AtomicUsize::new(0));
-    let early = Arc::new(AtomicUsize::new(0));
-    let idle = Runner::new(config()).start(|context| {
-        let (drops, early) = (drops.clone(), early.clone());
-        async move {
-            let mut started = Vec::new();
-            let mut wakes = Vec::new();
-            for index in 0..TASKS {
-                let (ready, ready_receiver) = oneshot::channel();
-                let (wake, woken) = oneshot::channel::<()>();
-                let guard = TimerCheck {
-                    drops: drops.clone(),
-                    early: early.clone(),
-                };
-                let spawner = context.child("pending");
-                let spawn = move || {
-                    spawner.spawn(move |context| async move {
-                        let mut sleep = Box::pin(context.sleep(Duration::from_secs(3600)));
-                        assert!(futures::poll!(&mut sleep).is_pending());
-                        let _guard = guard;
-                        ready.send(()).unwrap();
-                        let _ = woken.await;
-                        sleep.await;
-                    })
-                };
-
-                // Half the tasks are spawned from another thread.
-                if index % 2 == 0 {
-                    spawn();
-                } else {
-                    thread::spawn(spawn).join().unwrap();
-                }
-                started.push(ready_receiver);
-                wakes.push(wake);
-            }
-            for ready in started {
-                ready.await.unwrap();
-            }
-
-            // Wake half the tasks, whose runnables stay queued since the root
-            // returns without yielding. The rest stay idle, since their senders
-            // outlive the runner.
-            let (woken, idle): (Vec<_>, Vec<_>) = wakes
-                .into_iter()
-                .enumerate()
-                .partition(|(index, _)| index % 4 < 2);
-            for (_, wake) in woken {
-                wake.send(()).unwrap();
-            }
-            idle
-        }
-    });
-
-    assert_eq!(drops.load(Ordering::Relaxed), TASKS);
-    assert_eq!(early.load(Ordering::Relaxed), TASKS);
-    drop(idle);
 }
 
 /// Worker zero closes its I/O before shutdown waits for dedicated tasks, so a
@@ -4198,164 +3859,6 @@ fn test_foreign_tls_destructor_can_wake_after_current_key_destruction() {
     assert!(!panicked, "ordinary wake accessed destroyed runtime TLS");
 }
 
-/// Tasks spread across the workers and complete. With one worker every task
-/// runs on the root's thread. With more, the first spawn stays on worker zero
-/// and the others start elsewhere while the root holds it.
-#[test]
-fn test_tasks_spread_across_workers_and_complete() {
-    for count in [1, 2, 4] {
-        let borrowed = Rc::new(Cell::new(0));
-        let state = &borrowed;
-        let cfg = config().with_worker_threads(NZUsize!(count));
-        assert_eq!(cfg.worker_threads().get(), count);
-        Runner::new(cfg).start(|context| async move {
-            let root = thread::current().id();
-            let started = Arc::new(AtomicUsize::new(0));
-            let mut tasks = Vec::new();
-            for _ in 0..count * 3 {
-                let started = started.clone();
-                tasks.push(context.child("worker").spawn(move |_| async move {
-                    started.fetch_add(1, Ordering::SeqCst);
-                    thread::current().id()
-                }));
-            }
-
-            // Worker zero keeps the first spawn and queues the rest globally,
-            // so when there are other workers they start those while the root
-            // holds worker zero.
-            if count > 1 {
-                let deadline = Instant::now() + TEST_TIMEOUT;
-                while started.load(Ordering::SeqCst) < count * 3 - 1 {
-                    assert!(
-                        Instant::now() < deadline,
-                        "globally queued tasks must start"
-                    );
-                    std::hint::spin_loop();
-                }
-            }
-
-            let mut ids = Vec::new();
-            for task in tasks {
-                ids.push(task.await.unwrap());
-            }
-            let distinct = ids.iter().collect::<HashSet<_>>();
-            assert!(distinct.len() <= count);
-            if count == 1 {
-                assert!(ids.iter().all(|id| *id == root));
-            } else {
-                assert_eq!(ids[0], root, "a quiet worker must keep its spawn");
-                assert!(ids[1..].iter().all(|id| *id != root));
-            }
-            state.set(1);
-        });
-        assert_eq!(borrowed.get(), 1);
-        assert!(Local::current().is_none());
-    }
-}
-
-/// A wake of an idle task queues it on the waker's worker, so a pair started on
-/// two workers converges onto the first waker's worker and stays there. A lone
-/// queued runnable is not stolen, so the idle worker takes neither end.
-#[test]
-fn test_chatty_pair_converges_onto_one_worker() {
-    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-        let (request, mut requests) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
-        let (response, mut responses) = commonware_utils::channel::mpsc::channel::<ThreadId>(1);
-
-        // The responder starts on worker one. That worker parks only after the
-        // responder's first poll returns, and the poll leaves the responder
-        // idle. A wake that finds a task mid-poll leaves it on its poller.
-        let idle = Arc::new(AtomicBool::new(false));
-        let (responder, responder_first) = spawn_elsewhere(&context, {
-            let pool = context.shared.pool.clone();
-            let idle = idle.clone();
-            async move {
-                on_next_park(&pool, 1, ParkPoint::BeforeIdle, move || {
-                    idle.store(true, Ordering::Release);
-                });
-                let mut seen = Vec::new();
-                while let Some(requester) = requests.recv().await {
-                    seen.push((requester, thread::current().id()));
-                    response.send(thread::current().id()).await.unwrap();
-                }
-                seen
-            }
-        });
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !idle.load(Ordering::Acquire) {
-            assert!(Instant::now() < deadline, "the responder must go idle");
-            std::hint::spin_loop();
-        }
-
-        // The requester starts here. Its first request moves the responder
-        // here, after which each task is woken only by the other on this
-        // worker while idle.
-        let requester = context.child("requester").spawn(move |_| async move {
-            let mut seen = Vec::new();
-            for _ in 0..200 {
-                let sent_from = thread::current().id();
-                request.send(sent_from).await.unwrap();
-                let responder = responses.recv().await.unwrap();
-                seen.push((sent_from, responder));
-            }
-            seen
-        });
-
-        let requester_seen = requester.await.unwrap();
-        let responder_seen = responder.await.unwrap();
-        let home = thread::current().id();
-        assert_ne!(responder_first, home);
-        assert!(
-            requester_seen
-                .iter()
-                .chain(&responder_seen)
-                .all(|(a, b)| *a == home && *b == home),
-            "the pair must converge onto one worker"
-        );
-    });
-}
-
-/// Shutdown destroys every pending task on a worker thread, whether the root
-/// returns or panics.
-#[test]
-fn test_shutdown_destroys_tasks_on_a_worker() {
-    struct OwnedDrop(Arc<AtomicUsize>);
-    impl Drop for OwnedDrop {
-        fn drop(&mut self) {
-            assert!(Local::current().is_some());
-            self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-    for panic_root in [false, true] {
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let observed = dropped.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_worker_threads(NZUsize!(4))).start(|context| async move {
-                let mut ready = Vec::new();
-                for _ in 0..12 {
-                    let (started, receiver) = oneshot::channel();
-                    ready.push(receiver);
-                    let dropped = dropped.clone();
-                    context.child("pending").spawn(move |context| async move {
-                        let _guard = OwnedDrop(dropped);
-                        let sleep = context.sleep(Duration::from_secs(3600));
-                        let mut sleep = pin!(sleep);
-                        assert!(futures::poll!(&mut sleep).is_pending());
-                        started.send(()).unwrap();
-                        sleep.await;
-                    });
-                }
-                for receiver in ready {
-                    receiver.await.unwrap();
-                }
-                assert!(!panic_root, "root failure");
-            });
-        }));
-        assert_eq!(result.is_err(), panic_root);
-        assert_eq!(observed.load(Ordering::Relaxed), 12);
-    }
-}
-
 /// A runner whose third pool worker, or whose blocking I/O worker, fails to
 /// launch or to start fails without building its root, releases the shared
 /// services and the workers that started, and leaves no task cell and a clean
@@ -4427,37 +3930,6 @@ fn test_network_and_storage_on_multiple_workers() {
         client.await.unwrap();
         server.await.unwrap();
     });
-}
-
-/// A task panic on another pool worker fails the runner unless task panics are
-/// caught, and then only the task's handle sees it while the pool runs on.
-/// Either way the pool frees every task cell and leaves a clean idle state.
-#[test]
-fn test_remote_task_panic_respects_policy() {
-    for catch in [false, true] {
-        let kept = KeptPool::default();
-        let keeper = kept.clone();
-        let cfg = config()
-            .with_worker_threads(NZUsize!(2))
-            .with_catch_panics(catch);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(cfg).start(|context| async move {
-                keeper.keep(&context);
-                let (task, _) = spawn_elsewhere(&context, async {
-                    panic!("remote ordinary task failed");
-                });
-                if catch {
-                    assert!(matches!(task.await, Err(Error::Exited)));
-                    let survivor = context.child("survivor").spawn(|_| async { 7 });
-                    assert_eq!(survivor.await.unwrap(), 7);
-                } else {
-                    pending::<()>().await;
-                }
-            });
-        }));
-        assert_eq!(result.is_err(), !catch);
-        kept.check();
-    }
 }
 
 /// Shutdown completes the writes that tasks dropped while they were still
@@ -4567,88 +4039,6 @@ fn test_remote_driver_failure_interrupts_root_even_when_task_panics_are_caught()
     kept.check();
 }
 
-/// A task woken from a worker of another runtime runs on its own runtime's
-/// workers, not on the waker's.
-#[test]
-fn test_wake_from_another_runtime_stays_in_its_own_pool() {
-    // Runtime A owns the waiting task. Runtime B's worker performs the wake
-    // from inside one of its own task polls, so the current thread has a
-    // worker, but one of the wrong pool.
-    let (to_b, from_a) = mpsc::channel::<oneshot::Sender<()>>();
-    let (report, reports) = mpsc::channel::<(ThreadId, ThreadId)>();
-    let (to_a, from_b) = mpsc::channel::<ThreadId>();
-    let a = thread::spawn(move || {
-        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-            let (wake, waiter) = oneshot::channel::<()>();
-            let task = context.child("waiter").spawn(|_| async move {
-                let before = thread::current().id();
-                waiter.await.unwrap();
-                (before, thread::current().id())
-            });
-
-            // The waiter starts on this worker and waits before the root
-            // runs again, so runtime B's send has a waker to wake.
-            reschedule().await;
-            to_b.send(wake).unwrap();
-            report.send(task.await.unwrap()).unwrap();
-            to_a.send(thread::current().id()).unwrap();
-        });
-    });
-    let cfg = config().with_worker_threads(NZUsize!(2));
-    let sender = Runner::new(cfg).start(|context| async move {
-        let wake = from_a.recv().unwrap();
-        context
-            .child("sender")
-            .spawn(|_| async move {
-                wake.send(()).unwrap();
-                thread::current().id()
-            })
-            .await
-            .unwrap()
-    });
-    let (before, after) = reports.recv().unwrap();
-    let _ = from_b.recv().unwrap();
-    a.join().unwrap();
-    assert_ne!(
-        after, sender,
-        "the task must not poll on another runtime's worker"
-    );
-    assert_ne!(before, sender);
-}
-
-/// An ordinary task woken from a dedicated worker runs on a pool worker, not on
-/// the dedicated thread, with one pool worker and with two. A dedicated worker
-/// serves no task set.
-#[test]
-fn test_wake_from_a_dedicated_worker_goes_to_the_pool() {
-    for workers in [1, 2] {
-        Runner::new(config().with_worker_threads(NZUsize!(workers))).start(|context| async move {
-            let (wake, waiter) = oneshot::channel::<()>();
-            let task = context.child("waiter").spawn(|_| async move {
-                let before = thread::current().id();
-                waiter.await.unwrap();
-                (before, thread::current().id())
-            });
-            reschedule().await;
-            let sender = context
-                .child("sender")
-                .dedicated()
-                .spawn(|_| async move {
-                    wake.send(()).unwrap();
-                    thread::current().id()
-                })
-                .await
-                .unwrap();
-            let (before, after) = task.await.unwrap();
-            assert_ne!(before, sender);
-            assert_ne!(
-                after, sender,
-                "an ordinary task must not poll on a dedicated worker"
-            );
-        });
-    }
-}
-
 /// A task registers a receive and a sleep on worker zero, then a wake from
 /// another worker moves it there. Polled on that worker, both stay pending,
 /// the receive through a forward from worker zero and the sleep in worker
@@ -4707,124 +4097,6 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
         assert!(matches!(received, RequestOutput::Recv(Ok((_, 1)))));
         drop(peer);
     });
-}
-
-/// A wake on a pool worker queues the woken task on that worker, even while
-/// another worker is parked and could take it from the global queue. A lone
-/// queued runnable is not stolen, so it waits there for the waker's poll.
-#[test]
-fn test_wake_on_a_pool_worker_keeps_the_task_there() {
-    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
-        let (ready, started) = oneshot::channel::<()>();
-        let (wake, woken) = oneshot::channel::<()>();
-        let polled_on = Arc::new(Mutex::new(None));
-
-        // The sleeper polls once on worker zero and waits until the wake.
-        let sleeper = context.child("sleeper").spawn({
-            let polled_on = polled_on.clone();
-            move |_| async move {
-                let mut ready = Some(ready);
-                let mut woken = pin!(woken);
-                poll_fn(|cx| {
-                    let result = woken.as_mut().poll(cx);
-                    if let Some(ready) = ready.take() {
-                        assert!(result.is_pending());
-                        ready.send(()).unwrap();
-                    }
-
-                    result
-                })
-                .await
-                .unwrap();
-
-                *polled_on.lock() = Some(thread::current().id());
-            }
-        });
-
-        started.await.unwrap();
-        let pool = context.shared.pool.clone();
-        spin_until(
-            || is_waiting(&pool, 1) && is_waiting(&pool, 2),
-            "peer workers must park before the wake",
-        );
-
-        // The waker runs on a peer worker, wakes the sleeper into its own run
-        // queue, and stays mid-poll while the third worker drains the global
-        // queue and searches peer queues before parking again.
-        let (woke_tx, woke_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        let (waker, waker_thread) = spawn_elsewhere(&context, async move {
-            let Role::Pool(index) = Local::current().unwrap().borrow().role() else {
-                unreachable!("pool worker expected");
-            };
-
-            wake.send(()).unwrap();
-            woke_tx.send(index).unwrap();
-            release_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        });
-
-        let waker_index = woke_rx.recv_timeout(TEST_TIMEOUT).unwrap();
-        let idle_peer = 3 - waker_index;
-        let (sentinel, sentinel_thread) = spawn_elsewhere(&context, async {});
-        assert_ne!(sentinel_thread, waker_thread);
-        sentinel.await.unwrap();
-        spin_until(
-            || is_waiting(&pool, idle_peer),
-            "the third worker must park after searching",
-        );
-
-        assert!(polled_on.lock().is_none());
-        release_tx.send(()).unwrap();
-        waker.await.unwrap();
-        sleeper.await.unwrap();
-        assert_eq!(*polled_on.lock(), Some(waker_thread));
-    });
-}
-
-/// A push racing a worker's park reaches it in either wait. A push before the
-/// worker publishes itself idle finds no idle bit, so the worker's look at the
-/// global queue after publishing must find it. A push after the worker finds
-/// the queue empty claims its idle bit and wakes it. Either way the worker
-/// leaves the idle set.
-#[test]
-fn test_push_racing_a_park_reaches_the_worker() {
-    for point in [ParkPoint::BeforeIdle, ParkPoint::BeforeWait] {
-        for in_ring in [false, true] {
-            Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-                let pool = context.shared.pool.clone();
-                let (other, _peer) = occupy_worker_one(&context, in_ring);
-
-                // Only worker one can start the target while the root holds
-                // this worker.
-                let started = Arc::new(Mutex::new(None));
-                let idle = Arc::new(AtomicBool::new(true));
-                on_next_park(&pool, 1, point, {
-                    let context = context.child("target");
-                    let started = started.clone();
-                    let idle = idle.clone();
-                    let pool = pool.clone();
-                    move || {
-                        thread::spawn(move || {
-                            context.spawn(move |_| async move {
-                                idle.store(pool.idle().is_idle(1), Ordering::SeqCst);
-                                *started.lock() = Some(thread::current().id());
-                            });
-                        })
-                        .join()
-                        .unwrap();
-                    }
-                });
-
-                // Waking worker one sends it through its loop to that park.
-                let _ = spawn_elsewhere(&context, async {});
-                assert_eq!(wait_started(&started), other);
-                assert!(
-                    !idle.load(Ordering::SeqCst),
-                    "a busy worker must not stay in the idle set"
-                );
-            });
-        }
-    }
 }
 
 /// A push into the global queue ends a spinning worker's spin through its
@@ -4888,720 +4160,6 @@ fn test_spinning_worker_sleeps_after_a_notified_spin() {
             std::hint::spin_loop();
         }
     });
-}
-
-/// A worker whose run queue never runs dry still takes from the global queue
-/// every configured interval.
-///
-/// With one task requeuing itself, a take moves a share of the global queue, so
-/// a burst of foreign wakes waits about one interval in all rather than one
-/// interval each. With enough requeuing tasks to keep the run queue at least
-/// half full, each take moves one runnable, so the k-th wake of the burst waits
-/// at most k + 1 intervals of the other tasks' polls.
-#[test]
-fn test_busy_worker_takes_a_share_of_the_global_queue_every_interval() {
-    /// Idle tasks that the burst of foreign wakes resumes.
-    const WAITERS: usize = 64;
-
-    // The tasks requeuing themselves, the most polls they make before the
-    // burst has run, and whether each take moves only one runnable.
-    for (requeuers, most_polls, one_per_take) in [(1, 100_000, false), (200, 10_000_000, true)] {
-        for interval in [config().global_queue_interval().get(), 4] {
-            let cfg = config().with_global_queue_interval(NZU32!(interval));
-            Runner::new(cfg).start(|context| async move {
-                // Idle tasks waiting for a wake from outside the pool, polled
-                // to pending before the requeuing tasks start.
-                let polls = Arc::new(AtomicUsize::new(0));
-                let lags = Arc::new(Mutex::new(Vec::new()));
-                let mut senders = Vec::new();
-                let mut waiters = Vec::new();
-                for _ in 0..WAITERS {
-                    let (sender, receiver) = oneshot::channel::<usize>();
-                    senders.push(sender);
-                    let lags = lags.clone();
-                    let polls = polls.clone();
-                    waiters.push(context.child("waiter").spawn(move |_| async move {
-                        let before = receiver.await.unwrap();
-                        lags.lock().push(polls.load(Ordering::Relaxed) - before);
-                    }));
-                }
-                reschedule().await;
-
-                // Every poll of a requeuing task counts.
-                let stop = Arc::new(AtomicBool::new(false));
-                let mut tasks = Vec::new();
-                for _ in 0..requeuers {
-                    let stop = stop.clone();
-                    let polls = polls.clone();
-                    tasks.push(context.child("requeuer").spawn(move |_| async move {
-                        while !stop.load(Ordering::Relaxed) {
-                            let count = polls.fetch_add(1, Ordering::Relaxed);
-                            assert!(count < most_polls, "the global queue must not starve");
-                            reschedule().await;
-                        }
-                    }));
-                }
-                reschedule().await;
-
-                let before = polls.load(Ordering::Relaxed);
-                thread::spawn(move || {
-                    for sender in senders {
-                        sender.send(before).unwrap();
-                    }
-                })
-                .join()
-                .unwrap();
-                for waiter in waiters {
-                    waiter.await.unwrap();
-                }
-                stop.store(true, Ordering::Relaxed);
-                for task in tasks {
-                    task.await.unwrap();
-                }
-
-                let mut lags = lags.lock().clone();
-                assert_eq!(lags.len(), WAITERS);
-                lags.sort_unstable();
-                let interval = interval as usize;
-                for (index, lag) in lags.iter().enumerate() {
-                    let bound = if one_per_take {
-                        (index + 2) * interval
-                    } else {
-                        2 * interval
-                    };
-                    assert!(
-                        *lag <= bound,
-                        "foreign wake {index} must wait at most {bound} polls but waited {lag} \
-                         with interval {interval} and {requeuers} requeuing tasks"
-                    );
-                }
-            });
-        }
-    }
-}
-
-/// A busy worker takes from the global queue on exactly every configured
-/// interval. A task queued there just after one take runs after the interval's
-/// other polls, none of them at 1.
-#[test]
-fn test_busy_worker_checks_the_global_queue_every_interval() {
-    /// Tasks in the chain of foreign spawns.
-    const CHAIN: usize = 8;
-    for interval in [1, 2, 4, config().global_queue_interval().get()] {
-        let cfg = config().with_global_queue_interval(NZU32!(interval));
-        Runner::new(cfg).start(|context| async move {
-            // A task that requeues itself keeps this worker's run queue busy.
-            let polls = Arc::new(AtomicUsize::new(0));
-            let stop = Arc::new(AtomicBool::new(false));
-            let yielder = context.child("yielder").spawn({
-                let polls = polls.clone();
-                let stop = stop.clone();
-                move |_| async move {
-                    while !stop.load(Ordering::Relaxed) {
-                        polls.fetch_add(1, Ordering::Relaxed);
-                        reschedule().await;
-                    }
-                }
-            });
-
-            let (done, records) = oneshot::channel();
-            chain_foreign_spawns(context.child("chain"), polls, Vec::new(), CHAIN, done);
-            let records = records.await.unwrap();
-            stop.store(true, Ordering::Relaxed);
-            yielder.await.unwrap();
-
-            // The first task waits for wherever the countdown stood. Each later
-            // one is queued while its predecessor polls, so it waits exactly
-            // one interval. The runner's metrics task sleeps for ten seconds
-            // after its first poll, so it takes none of those polls.
-            assert_eq!(records.len(), CHAIN);
-            for pair in records.windows(2) {
-                assert_eq!(
-                    pair[1] - pair[0],
-                    interval as usize - 1,
-                    "interval {interval}"
-                );
-            }
-        });
-    }
-}
-
-/// A storm of sleeps due at once beside a task whose every poll outlasts the
-/// backlog slice. Each expiry pass fires one budget, about one group's worth,
-/// and each group completes its other sleeps early once woken. With a full
-/// batch between passes, every group after the first would wait for about
-/// [`BATCH_SIZE`] of the long polls. The slice holds the whole storm to a few.
-/// Once the storm has drained, a pass that reaches every due deadline clears
-/// the backlog, possibly after a few more sliced passes while a stale bucket
-/// bound stays early, and the long polls get full batches again.
-#[test]
-fn test_expiry_backlog_keeps_pace_with_long_polls() {
-    /// Groups of sleeps, each owned by one task.
-    const GROUPS: usize = 4;
-
-    /// Offset to the storm's deadline, kept below the ten-second metrics
-    /// interval and crossed by advancing the service clock once every group has
-    /// registered.
-    const LEAD: Duration = Duration::from_secs(5);
-
-    /// Long polls measured after the storm, enough to span a full batch after
-    /// several batches cut short while the backlog lingers.
-    const MEASURED: usize = 4 * BATCH_SIZE;
-
-    let _clock = timers::tests::reset_clock_on_drop();
-    Runner::new(config()).start(|context| async move {
-        // A task that requeues itself after polling for twice the slice. Once
-        // the storm has drained, it measures the longest run of its polls that
-        // share one service time, so no pass came between them.
-        let drained = Arc::new(AtomicBool::new(false));
-        let spinner = LongPoller::spawn_until(
-            &context,
-            2 * BACKLOG_SLICE,
-            (None, 0usize, 0usize, 0usize),
-            {
-                let drained = drained.clone();
-                move |(turn, run, longest, measured)| {
-                    if !drained.load(Ordering::Relaxed) {
-                        return false;
-                    }
-
-                    let current = timers::tests::turn();
-                    *run = if current == *turn { *run + 1 } else { 1 };
-                    *turn = current;
-                    *longest = (*longest).max(*run);
-                    *measured += 1;
-                    *measured == MEASURED
-                }
-            },
-        );
-
-        let polls = spinner.counter();
-
-        // Each group registers two budgets of sleeps in one poll on the only
-        // worker, all at one deadline, then awaits them in order. The last
-        // group to register advances the service clock to the deadline.
-        let registered = Arc::new(AtomicUsize::new(0));
-        let deadline = SystemTime::now() + LEAD;
-        let groups: Vec<_> = (0..GROUPS)
-            .map(|_| {
-                let polls = polls.clone();
-                let registered = registered.clone();
-                context.child("group").spawn(move |context| async move {
-                    // Register every sleep in one poll.
-                    let mut sleeps: Vec<_> = (0..2 * BUDGET)
-                        .map(|_| context.sleep_until(deadline))
-                        .collect();
-
-                    poll_fn(|cx| {
-                        for sleep in &mut sleeps {
-                            assert!(
-                                sleep.poll_unpin(cx).is_pending(),
-                                "the storm's deadline passed before its group registered"
-                            );
-                        }
-
-                        if registered.fetch_add(1, Ordering::Relaxed) + 1 == GROUPS {
-                            timers::tests::advance_clock(LEAD);
-                        }
-
-                        Poll::Ready(())
-                    })
-                    .await;
-
-                    // Report the long polls counted when the first sleep
-                    // completed and when the last one did.
-                    let mut first = None;
-
-                    for sleep in sleeps {
-                        sleep.await;
-                        first.get_or_insert(polls.load(Ordering::Relaxed));
-                    }
-
-                    (first.unwrap(), polls.load(Ordering::Relaxed))
-                })
-            })
-            .collect();
-
-        // The storm spans from the earliest first completion to the latest
-        // last one. Once it has drained, the spinner measures.
-        let (mut first, mut last) = (usize::MAX, 0);
-
-        for group in groups {
-            let (began, ended) = group.await.unwrap();
-            first = first.min(began);
-            last = last.max(ended);
-        }
-
-        drained.store(true, Ordering::Relaxed);
-        let (_, _, longest, _) = spinner.finish().await;
-
-        // Every pass after the first followed a slice, not a full batch.
-        assert!(
-            last - first < BATCH_SIZE,
-            "the storm spanned {} long polls",
-            last - first
-        );
-
-        // A pass soon after the storm cleared the backlog, so a full batch of
-        // long polls, and no more, ran between two later passes.
-        assert_eq!(
-            longest, BATCH_SIZE,
-            "longest run of long polls between passes in {MEASURED} after the storm"
-        );
-    });
-}
-
-/// A storm of request deadlines due at once beside a task whose every poll
-/// outlasts the backlog slice. Each expiry pass times out one budget of
-/// requests. With a full batch between passes, each further budget would wait
-/// for about [`BATCH_SIZE`] of the long polls. The slice holds the whole storm to
-/// a few. Queued requests time out without the kernel. In-flight ones retire
-/// through their cancelled operations' CQEs, which a busy turn reaps up to a
-/// budget of.
-#[test]
-fn test_deadline_backlog_keeps_pace_with_long_polls() {
-    /// Requests in the storm, three budgets.
-    const REQUESTS: usize = 3 * BUDGET as usize;
-
-    /// Offset to the storm's deadline, crossed by advancing the service clock
-    /// once every request is queued or in flight.
-    const LEAD: Duration = Duration::from_secs(5);
-
-    /// Receives without a deadline registered ahead of the storm. A pass
-    /// stages at most [`MAX_FLUSHES`] requests through the one-entry SQ.
-    const FILLERS: usize = 4 * BUDGET as usize;
-
-    /// Expiry passes needed to retire the storm.
-    const EXPIRY_PASSES: usize = REQUESTS / BUDGET as usize;
-
-    // Those passes stage less than half of the fillers.
-    const _: () = assert!(2 * EXPIRY_PASSES * MAX_FLUSHES <= FILLERS);
-
-    // Run the storm with its requests `queued` behind a one-entry SQ, or in
-    // flight on a ring of `size`.
-    let storm = |queued: bool, size: u32| {
-        // With `queued`, the fillers keep the storm's requests queued behind the
-        // one-entry SQ, so they time out without the kernel. Otherwise every
-        // request reaches the kernel, and each timeout needs a cancellation.
-        let (cfg, fillers) = if queued {
-            (config().with_ring_size(NZU32!(1)), FILLERS)
-        } else {
-            (config().with_ring_size(NZU32!(size)), 0)
-        };
-
-        let _clock = timers::tests::reset_clock_on_drop();
-        Runner::new(cfg).start(move |context| async move {
-            let spinner = LongPoller::spawn(&context, 2 * BACKLOG_SLICE);
-            let polls = spinner.counter();
-
-            // Receives on a socket that never has data, registered in one poll
-            // on the only worker, all but the fillers at one deadline.
-            let (socket, _peer) = UnixStream::pair().unwrap();
-            let fd: Arc<OwnedFd> = Arc::new(socket.into());
-            let receive = move |deadline| {
-                Operation::register(Request::Recv(RecvRequest {
-                    fd: fd.clone(),
-                    buf: IoBufMut::zeroed(1),
-                    offset: 0,
-                    len: 1,
-                    exact: true,
-                    deadline,
-                }))
-            };
-
-            let storm = context.child("storm").spawn({
-                move |_| async move {
-                    let _fillers: Vec<_> = (0..fillers).map(|_| receive(None)).collect();
-                    let deadline = Instant::now() + LEAD;
-                    let requests: Vec<_> = (0..REQUESTS).map(|_| receive(Some(deadline))).collect();
-
-                    // Without fillers, every request reaches the kernel before
-                    // the service clock advances to the deadline, so each
-                    // timeout needs a cancellation.
-                    if !queued {
-                        let in_flight = || {
-                            let local = Local::current().unwrap();
-                            let local = local.borrow();
-                            in_flight(local.driver())
-                        };
-                        while in_flight() < REQUESTS {
-                            assert!(Instant::now() < deadline, "the storm missed its deadline");
-                            reschedule().await;
-                        }
-                    }
-
-                    timers::tests::advance_clock(LEAD);
-
-                    // Report the long polls counted when the first request timed
-                    // out and when the last one did.
-                    let mut first = None;
-
-                    for request in requests {
-                        assert!(matches!(
-                            request.await,
-                            Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
-                        ));
-                        first.get_or_insert(polls.load(Ordering::Relaxed));
-                    }
-
-                    (first.unwrap(), polls.load(Ordering::Relaxed))
-                }
-            });
-
-            let (first, last) = storm.await.unwrap();
-            spinner.stop().await;
-
-            // Every pass after the first followed a slice, not a full batch.
-            assert!(
-                last - first < BATCH_SIZE,
-                "the storm (queued: {queued}) spanned {} long polls",
-                last - first
-            );
-        });
-    };
-
-    storm(true, 1);
-    for size in [8, 16, 128] {
-        storm(false, size);
-    }
-}
-
-/// A deadline storm of in-flight receives, as in
-/// [`test_deadline_backlog_keeps_pace_with_long_polls`], whose cancelled
-/// completions share the kernel's task work with unrelated ready receives.
-/// After the last deadline expires and every cancellation is submitted, the
-/// turn that stops at its budget leaves completions in the kernel. The next
-/// pass must still follow a slice, not a full batch of long polls.
-#[test]
-fn test_deadline_backlog_keeps_pace_with_extra_completions() {
-    /// Requests in the storm, three budgets.
-    const REQUESTS: usize = 3 * BUDGET as usize;
-
-    /// Unrelated receives made ready as the storm begins to time out.
-    const EXTRA: usize = 40;
-
-    /// Offset to the storm's deadline, crossed by advancing the service clock
-    /// once every request has reached the kernel.
-    const LEAD: Duration = Duration::from_secs(5);
-
-    for size in [128, 1024] {
-        let _clock = timers::tests::reset_clock_on_drop();
-        Runner::new(config().with_ring_size(NZU32!(size))).start(move |context| async move {
-            let spinner = LongPoller::spawn(&context, 2 * BACKLOG_SLICE);
-            let polls = spinner.counter();
-
-            // Build a receive of one byte on `fd`.
-            let receive = |fd: Arc<OwnedFd>, deadline| {
-                Operation::register(Request::Recv(RecvRequest {
-                    fd,
-                    buf: IoBufMut::zeroed(1),
-                    offset: 0,
-                    len: 1,
-                    exact: true,
-                    deadline,
-                }))
-            };
-
-            // The storm, run beside the spinner.
-            let storm = context.child("storm").spawn({
-                move |_| async move {
-                    // The storm's receives share a socket that never has data.
-                    let (socket, _peer) = UnixStream::pair().unwrap();
-                    let fd: Arc<OwnedFd> = Arc::new(socket.into());
-                    let deadline = Instant::now() + LEAD;
-                    let requests: Vec<_> = (0..REQUESTS)
-                        .map(|_| receive(fd.clone(), Some(deadline)))
-                        .collect();
-
-                    // Unrelated receives, each on its own socket.
-                    let mut peers = Vec::new();
-                    let mut extra = Vec::new();
-                    for _ in 0..EXTRA {
-                        let (socket, peer) = UnixStream::pair().unwrap();
-                        extra.push(receive(Arc::new(socket.into()), None));
-                        peers.push(peer);
-                    }
-
-                    // Every request reaches the kernel before the deadline.
-                    let in_flight = || {
-                        let local = Local::current().unwrap();
-                        let local = local.borrow();
-                        in_flight(local.driver())
-                    };
-                    while in_flight() < REQUESTS + EXTRA {
-                        assert!(Instant::now() < deadline, "the storm missed its deadline");
-                        reschedule().await;
-                    }
-
-                    timers::tests::advance_clock(LEAD);
-
-                    // Report the long polls counted when the first request timed
-                    // out and when the last one did. Once the first times out,
-                    // make the unrelated receives ready.
-                    let mut first = None;
-                    for request in requests {
-                        assert!(matches!(
-                            request.await,
-                            Ok(RequestOutput::Recv(Err((_, Error::Timeout))))
-                        ));
-                        if first.is_none() {
-                            first = Some(polls.load(Ordering::Relaxed));
-                            for peer in &mut peers {
-                                peer.write_all(b"x").unwrap();
-                            }
-                        }
-                    }
-
-                    // The unrelated receives complete with their bytes.
-                    for request in extra {
-                        assert!(matches!(request.await, Ok(RequestOutput::Recv(Ok(_)))));
-                    }
-
-                    (first.unwrap(), polls.load(Ordering::Relaxed))
-                }
-            });
-
-            // Wait for the storm, then stop the spinner.
-            let (first, last) = storm.await.unwrap();
-            spinner.stop().await;
-
-            // Every pass after the first followed a slice, not a full batch.
-            assert!(
-                last - first < BATCH_SIZE,
-                "the storm (size: {size}) spanned {} long polls",
-                last - first
-            );
-        });
-    }
-}
-
-/// A task that completes on a worker other than the one that spawned it
-/// leaves the task set there.
-#[test]
-fn test_task_completing_away_from_its_spawner_retires() {
-    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-        let tasks = || context.shared.tasks.live();
-        let baseline = tasks();
-        let (finish, finished) = oneshot::channel::<()>();
-        let task = context.child("traveller").spawn(|_| async move {
-            let spawned_on = thread::current().id();
-            finished.await.unwrap();
-            (spawned_on, thread::current().id())
-        });
-        reschedule().await;
-        assert_eq!(tasks(), baseline + 1);
-
-        let (waker, other) = spawn_elsewhere(&context, async move {
-            finish.send(()).unwrap();
-        });
-        waker.await.unwrap();
-        let (spawned_on, completed_on) = task.await.unwrap();
-        assert_eq!(spawned_on, thread::current().id());
-        assert_eq!(completed_on, other);
-
-        // The handle resolves inside the final poll, and the worker removes
-        // the task once that poll returns.
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while tasks() != baseline {
-            assert!(Instant::now() < deadline, "a completed task must retire");
-            reschedule().await;
-        }
-    });
-}
-
-/// Shutdown while a task's poll runs on another worker. That poll can still
-/// forward a receive registered on worker zero, whose mailbox stays open until
-/// every pool worker has finished polling, and poll a sleep registered there,
-/// whose timers stay open as long. Teardown leaves the future to the poller.
-/// The poller drops it on its own thread once the poll returns.
-#[test]
-fn test_shutdown_while_a_task_is_mid_poll_on_another_worker() {
-    struct Dropped(Arc<Mutex<Option<ThreadId>>>);
-    impl Drop for Dropped {
-        fn drop(&mut self) {
-            assert!(Local::current().is_some());
-            *self.0.lock() = Some(thread::current().id());
-        }
-    }
-
-    let dropped = Arc::new(Mutex::new(None));
-    let polled = Arc::new(Mutex::new(None));
-    let forwarded = Arc::new(Mutex::new(None::<(String, String)>));
-    let (socket, peer) = UnixStream::pair().unwrap();
-    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
-        let dropped = dropped.clone();
-        let polled = polled.clone();
-        let forwarded = forwarded.clone();
-        async move {
-            // Registered on worker zero by these first polls. The silent peer
-            // keeps the receive pending.
-            let mut receive = Operation::register(Request::Recv(RecvRequest {
-                fd: Arc::new(socket.into()),
-                buf: IoBufMut::with_capacity(1),
-                offset: 0,
-                len: 1,
-                exact: true,
-                deadline: None,
-            }));
-            let mut sleep = Box::pin(context.sleep(Duration::from_secs(3600)));
-            assert!(futures::poll!(&mut receive).is_pending());
-            assert!(futures::poll!(&mut sleep).is_pending());
-
-            // Registered without a handle, so no abort can end the task. Only
-            // teardown's clear can, while the poll runs.
-            let shared = context.shared.clone();
-            let this: Arc<OnceLock<Task>> = Arc::new(OnceLock::new());
-            let future = {
-                let shared = shared.clone();
-                let this = this.clone();
-                let guard = Dropped(dropped);
-                let started = polled.clone();
-                poll_fn(move |_| {
-                    let _ = &guard;
-                    *started.lock() = Some(thread::current().id());
-                    wait_for_drain(&shared.pool, this.get().unwrap());
-                    assert!(shared.tasks.is_closed());
-
-                    // The receive forwards through worker zero's mailbox and
-                    // the sleep locks worker zero's timers.
-                    let waker = futures::task::noop_waker();
-                    let mut cx = TaskContext::from_waker(&waker);
-
-                    let received = match Pin::new(&mut receive).poll(&mut cx) {
-                        Poll::Pending => "pending".into(),
-                        Poll::Ready(Ok(_)) => "ready".into(),
-                        Poll::Ready(Err(error)) => format!("{error:?}"),
-                    };
-
-                    let slept = catch_unwind(AssertUnwindSafe(|| sleep.as_mut().poll(&mut cx)));
-
-                    let slept = match slept {
-                        Ok(Poll::Pending) => "pending".into(),
-                        Ok(Poll::Ready(())) => "ready".into(),
-                        Err(panic) => extract_panic_message(&*panic),
-                    };
-
-                    *forwarded.lock() = Some((received, slept));
-                    Poll::<()>::Pending
-                })
-            };
-            let (task, runnable) = Task::new(future, &shared.tasks, Arc::downgrade(&shared.pool));
-            assert!(this.set(task.clone()).is_ok());
-            assert!(shared.tasks.insert(task).is_ok());
-
-            // From outside the pool, so the runnable goes to the global queue
-            // and worker one starts it while the root holds this worker.
-            thread::spawn(move || runnable.spawn()).join().unwrap();
-            let other = wait_started(&polled);
-            assert_ne!(other, thread::current().id());
-        }
-    });
-
-    assert_eq!(
-        *forwarded.lock(),
-        Some(("pending".into(), "pending".into()))
-    );
-    let poller = polled.lock().expect("the task must have polled");
-    assert_eq!(
-        *dropped.lock(),
-        Some(poller),
-        "the future must drop on its poller"
-    );
-
-    drop(peer);
-}
-
-/// Shutdown while worker zero holds a forward it took from its mailbox but has
-/// not applied. A batch of root wakes ahead of the forward completes the root
-/// first. The task that sent the forward is still mid-poll on another worker,
-/// so its receive stays pending until every pool worker has finished polling.
-#[test]
-fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
-    let forwarded = Arc::new(Mutex::new(None::<String>));
-    let (socket, peer) = UnixStream::pair().unwrap();
-    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
-        let forwarded = forwarded.clone();
-        async move {
-            // Registered on worker zero by this first poll. The silent peer
-            // keeps it pending.
-            let mut receive = Operation::register(Request::Recv(RecvRequest {
-                fd: Arc::new(socket.into()),
-                buf: IoBufMut::with_capacity(1),
-                offset: 0,
-                len: 1,
-                exact: true,
-                deadline: None,
-            }));
-
-            assert!(futures::poll!(&mut receive).is_pending());
-            let root = poll_fn(|cx| Poll::Ready(cx.waker().clone())).await;
-
-            // Registered without a handle, so no abort can end the task. Only
-            // teardown's clear can, while the poll runs.
-            let shared = context.shared.clone();
-            let this: Arc<OnceLock<Task>> = Arc::new(OnceLock::new());
-            let queued = Arc::new(AtomicBool::new(false));
-            let future = {
-                let this = this.clone();
-                let queued = queued.clone();
-                let pool = shared.pool.clone();
-                poll_fn(move |_| {
-                    let waker = futures::task::noop_waker();
-                    let mut cx = TaskContext::from_waker(&waker);
-
-                    // Queue a full batch of root wakes on worker zero, then
-                    // the receive's forward behind them.
-                    for _ in 0..BATCH_SIZE {
-                        root.wake_by_ref();
-                    }
-
-                    assert!(Pin::new(&mut receive).poll(&mut cx).is_pending());
-                    queued.store(true, Ordering::Release);
-
-                    // Poll again after worker zero has drained its tasks while
-                    // it still holds the forward in its inbox.
-                    wait_for_drain(&pool, this.get().unwrap());
-
-                    *forwarded.lock() = Some(match Pin::new(&mut receive).poll(&mut cx) {
-                        Poll::Pending => "pending".into(),
-                        Poll::Ready(Ok(_)) => "ready".into(),
-                        Poll::Ready(Err(error)) => format!("{error:?}"),
-                    });
-
-                    Poll::<()>::Pending
-                })
-            };
-            let (task, runnable) = Task::new(future, &shared.tasks, Arc::downgrade(&shared.pool));
-            assert!(this.set(task.clone()).is_ok());
-            assert!(shared.tasks.insert(task).is_ok());
-
-            // From outside the pool, so worker one starts it while the root
-            // holds this worker until every message is queued, and this worker
-            // takes the wakes and the forward in one batch.
-            thread::spawn(move || runnable.spawn()).join().unwrap();
-            let deadline = Instant::now() + TEST_TIMEOUT;
-            while !queued.load(Ordering::Acquire) {
-                assert!(Instant::now() < deadline, "the messages must queue");
-                std::hint::spin_loop();
-            }
-
-            // Return pending once without waking, so the batch's root wakes
-            // poll the root again and it completes before the forward applies.
-            let mut yielded = false;
-            poll_fn(move |_| {
-                if mem::replace(&mut yielded, true) {
-                    Poll::Ready(())
-                } else {
-                    Poll::Pending
-                }
-            })
-            .await;
-        }
-    });
-
-    assert_eq!(forwarded.lock().as_deref(), Some("pending"));
-
-    drop(peer);
 }
 
 #[test]
@@ -5809,154 +4367,6 @@ fn test_permit_released_after_cleanup_service_is_polled_before_waiting() {
     fs::remove_dir_all(directory).unwrap();
 }
 
-/// Teardown clears two idle tasks whose destructors wake each other, so
-/// whichever is cleared first wakes the other while it is still idle, on a
-/// closing worker. The closing worker's wake goes to the closed global queue,
-/// which discards it, so no runnable stays in its run queue.
-#[test]
-fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
-    struct WakeOther(Arc<Mutex<Option<Waker>>>);
-    impl Drop for WakeOther {
-        fn drop(&mut self) {
-            if let Some(waker) = self.0.lock().take() {
-                waker.wake();
-            }
-        }
-    }
-    for workers in [1, 2] {
-        Runner::new(config().with_worker_threads(NZUsize!(workers))).start(|context| async move {
-            let slots = [(); 2].map(|_| Arc::new(Mutex::new(None::<Waker>)));
-            for (own, other) in [(0, 1), (1, 0)] {
-                let own = slots[own].clone();
-                let guard = WakeOther(slots[other].clone());
-
-                // Registered without a handle, so no abort wakes it first.
-                let future = poll_fn(move |cx| {
-                    let _ = &guard;
-                    *own.lock() = Some(cx.waker().clone());
-                    Poll::<()>::Pending
-                });
-                let shared = context.shared.clone();
-                assert!(
-                    Task::register(future, &shared.tasks, Arc::downgrade(&shared.pool)).is_ok()
-                );
-            }
-            while slots.iter().any(|slot| slot.lock().is_none()) {
-                reschedule().await;
-            }
-        });
-    }
-}
-
-/// A pool worker that fails during shutdown, after the pool has closed, still
-/// fails the runner.
-#[test]
-fn test_pool_worker_failure_during_shutdown_fails_the_runner() {
-    let kept = KeptPool::default();
-    let keeper = kept.clone();
-    let (keep, kept_recv) = mpsc::channel();
-    let (failed_tx, failed_rx) = mpsc::channel();
-    let expected_worker = Arc::new(Mutex::new(None));
-    let recorded_worker = expected_worker.clone();
-
-    // Keep the silent receive outside the runner so task cancellation cannot
-    // drop it on worker zero. Only the nonzero pool worker's cleanup closes its
-    // driver and wakes the failing observer.
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-            keeper.keep(&context);
-            let (task, worker_thread) = spawn_elsewhere(&context, async move {
-                let (socket, peer) = UnixStream::pair().unwrap();
-                socket.set_nonblocking(true).unwrap();
-                let mut recv = register_recv(Arc::new(socket.into()));
-                let trigger = waker(Arc::new(CleanupFailure(Mutex::new(Some(failed_tx)))));
-                assert!(
-                    Pin::new(&mut recv)
-                        .poll(&mut TaskContext::from_waker(&trigger))
-                        .is_pending()
-                );
-
-                drop(trigger);
-                assert!(keep.send((recv, peer)).is_ok());
-            });
-
-            *recorded_worker.lock() = Some(worker_thread);
-            task.await.unwrap();
-        });
-    }));
-
-    let panic = result.expect_err("a pool worker failure during shutdown must fail the runner");
-    assert!(extract_panic_message(&*panic).contains("injected worker failure"));
-    assert_eq!(
-        failed_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
-        expected_worker.lock().unwrap()
-    );
-
-    drop(kept_recv);
-    kept.check();
-}
-
-/// An unwind between the root and the runner's shutdown still stops the other
-/// pool workers, so worker zero's cleanup does not wait for them forever.
-#[test]
-fn test_unwind_before_shutdown_stops_the_pool() {
-    let (done, finished) = mpsc::channel();
-    let kept = KeptPool::default();
-    let keeper = kept.clone();
-    thread::spawn(move || {
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| {
-                keeper.keep(&context);
-                BEFORE_ABORT.with(|slot| {
-                    *slot.borrow_mut() =
-                        Some(Box::new(|| panic!("injected unwind before the abort")));
-                });
-                async {}
-            })
-        }));
-        let _ = done.send(result.map_err(|panic| extract_panic_message(&*panic)));
-    });
-    let result = finished
-        .recv_timeout(TEST_TIMEOUT)
-        .expect("worker zero must stop the pool workers it waits for");
-    assert!(
-        result
-            .unwrap_err()
-            .contains("injected unwind before the abort")
-    );
-    kept.check();
-}
-
-/// A worker that unwinds while published as idle, here from a hook just before
-/// it waits, withdraws its idle bit on the way out, so the runner fails with
-/// that panic and the pool's idle state is clean.
-#[test]
-fn test_unwind_while_published_restores_the_idle_state() {
-    let kept = KeptPool::default();
-    let keeper = kept.clone();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-            keeper.keep(&context);
-            let pool = context.shared.pool.clone();
-
-            // Worker one's first park must have waited, or the push below could
-            // claim it before the hook and strand the task.
-            spin_until(|| is_waiting(&pool, 1), "worker one must park");
-            on_next_park(&pool, 1, ParkPoint::BeforeWait, || {
-                panic!("injected unwind while published")
-            });
-
-            // Waking worker one sends it through its loop to that park, and its
-            // failure then interrupts the root.
-            let _ = spawn_elsewhere(&context, async {});
-            pending::<()>().await;
-        });
-    }));
-    let panic = result.expect_err("a pool worker failure must fail the runner");
-    assert!(extract_panic_message(&*panic).contains("injected unwind while published"));
-    kept.check();
-}
-
 /// A task panic published while the root's state is destroyed is not observed,
 /// since task panics interrupt only a running root.
 #[test]
@@ -5989,75 +4399,6 @@ fn test_task_panic_during_root_destruction_is_not_observed() {
             result.map_err(|panic| extract_panic_message(&*panic)),
             Ok(7)
         );
-    }
-}
-
-/// A pool worker that fails while the pool is open, with a runnable still in
-/// its run queue, interrupts the root, and shutdown discards that runnable
-/// once the pool has closed.
-#[test]
-fn test_failed_pool_worker_with_queued_runnables_shuts_down() {
-    for catch in [false, true] {
-        let kept = KeptPool::default();
-        let keeper = kept.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let cfg = config()
-                .with_worker_threads(NZUsize!(2))
-                .with_catch_panics(catch);
-            Runner::new(cfg).start(|context| async move {
-                keeper.keep(&context);
-                let armed = Arc::new(AtomicBool::new(false));
-                let (handle, _) = spawn_elsewhere(&context, {
-                    let context = context.child("faulty");
-                    let armed = armed.clone();
-                    async move {
-                        // Task A goes idle, leaving its waker. The root holds
-                        // worker zero until the timer below is registered, so
-                        // only this worker polls A, and A's poll has returned
-                        // once this task sees its waker.
-                        let trigger = Arc::new(WakeThenPanic(Mutex::new(None)));
-                        let a = context.child("a").spawn({
-                            let trigger = trigger.clone();
-                            move |_| {
-                                poll_fn(move |cx| {
-                                    *trigger.0.lock() = Some(cx.waker().clone());
-                                    Poll::<()>::Pending
-                                })
-                            }
-                        });
-                        let deadline = Instant::now() + TEST_TIMEOUT;
-                        while trigger.0.lock().is_none() {
-                            assert!(Instant::now() < deadline, "task A must be polled");
-                            reschedule().await;
-                        }
-
-                        // The timer's callback wakes A into the run queue of
-                        // the worker holding the timer, then fails that worker.
-                        let sleep = context.sleep(Duration::from_millis(20));
-                        let mut sleep = pin!(sleep);
-                        let waker = waker(trigger);
-                        assert!(
-                            sleep
-                                .as_mut()
-                                .poll(&mut TaskContext::from_waker(&waker))
-                                .is_pending()
-                        );
-                        armed.store(true, Ordering::SeqCst);
-                        let _ = a.await;
-                    }
-                });
-                spin_until(
-                    || armed.load(Ordering::SeqCst),
-                    "the faulty task must register its timer",
-                );
-                let _ = handle.await;
-                pending::<()>().await;
-            });
-        }));
-        let panic = result.expect_err("a pool worker failure must fail the runner");
-        assert!(extract_panic_message(&*panic).contains("injected pool worker callback failure"));
-        assert!(Local::current().is_none());
-        kept.check();
     }
 }
 
@@ -6105,173 +4446,6 @@ fn test_pending_operations_gauge_returns_to_zero_across_workers() {
         });
 
     assert_eq!(shared.pending_operations.get(), 0);
-}
-
-/// Every runnable is accounted for once when a full run queue overflows while a
-/// thief steals from it and the pool closes. Every future is dropped once, and
-/// every task cell is freed.
-///
-/// All three workers are busy while one wakes one more idle task than its run
-/// queue holds into that run queue, so the last push overflows. Before the
-/// batch reaches the global queue, another worker steals from the half the run
-/// queue kept and polls what it took, and the pool closes, so the global queue
-/// refuses the batch and its runnables are discarded.
-#[test]
-fn test_overflow_racing_a_thief_and_shutdown_accounts_for_every_runnable() {
-    /// One more task than a run queue holds, so waking them all overflows it.
-    const TASKS: usize = CAPACITY + 1;
-    let drops = Arc::new(AtomicUsize::new(0));
-    let polled = Arc::new(AtomicUsize::new(0));
-    let ran = Arc::new(AtomicUsize::new(0));
-    let retained = Arc::new(Mutex::new(None));
-    let watcher = Arc::new(Mutex::new(None));
-    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| {
-        let drops = drops.clone();
-        let polled = polled.clone();
-        let ran = ran.clone();
-        let retained = retained.clone();
-        let watcher = watcher.clone();
-        async move {
-            let pool = context.shared.pool.clone();
-            *retained.lock() = Some(pool.clone());
-            let mut senders = Vec::new();
-            for _ in 0..TASKS {
-                let (sender, receiver) = oneshot::channel::<()>();
-                senders.push(sender);
-                let guard = DropCount(drops.clone());
-                let polled = polled.clone();
-                let ran = ran.clone();
-                context.child("queued").spawn(move |_| async move {
-                    let _guard = guard;
-                    polled.fetch_add(1, Ordering::SeqCst);
-                    if receiver.await.is_ok() {
-                        ran.fetch_add(1, Ordering::SeqCst);
-                    }
-                });
-            }
-
-            // Once every task has been polled and then every worker waits,
-            // every task is idle and none has a runnable left, and a worker
-            // seen waiting afterwards has finished its poll. The root then
-            // holds worker zero until the overflow releases it, a spinning task
-            // holds worker one, and the driver runs on worker two.
-            let (go, idle) = oneshot::channel::<()>();
-            let spinning = Arc::new(AtomicBool::new(false));
-            let release_root = Arc::new(AtomicBool::new(false));
-            *watcher.lock() = Some(thread::spawn({
-                let spinning = spinning.clone();
-                let release_root = release_root.clone();
-                let ran = ran.clone();
-                let spinner = context.child("spinner");
-                let driver = context.child("driver");
-                move || {
-                    spin_until(
-                        || polled.load(Ordering::SeqCst) == TASKS,
-                        "every task must be polled",
-                    );
-                    wait_until_every_worker_waits(&pool);
-                    go.send(()).unwrap();
-                    spin_until(|| spinning.load(Ordering::SeqCst), "the root must resume");
-
-                    let release_spinner = Arc::new(AtomicBool::new(false));
-                    let spinner_started = Arc::new(AtomicBool::new(false));
-                    spinner.spawn({
-                        let release_spinner = release_spinner.clone();
-                        let spinner_started = spinner_started.clone();
-                        move |_| async move {
-                            spinner_started.store(true, Ordering::SeqCst);
-                            while !release_spinner.load(Ordering::SeqCst) {
-                                std::hint::spin_loop();
-                            }
-                        }
-                    });
-                    spin_until(
-                        || spinner_started.load(Ordering::SeqCst),
-                        "the spinning task must start",
-                    );
-
-                    // The overflow lets the spinning worker steal from the kept
-                    // half and poll what it took, then lets the pool close
-                    // before the batch reaches the global queue.
-                    on_next_overflow(&pool, {
-                        let pool = pool.clone();
-                        move || {
-                            release_spinner.store(true, Ordering::SeqCst);
-                            spin_until(
-                                || ran.load(Ordering::SeqCst) >= 1,
-                                "a thief must poll the kept half",
-                            );
-                            release_root.store(true, Ordering::SeqCst);
-                            spin_until(|| pool.is_closed(), "the pool must close");
-                        }
-                    });
-                    driver.spawn(move |_| async move {
-                        for sender in senders {
-                            let _ = sender.send(());
-                        }
-                    });
-                }
-            }));
-            idle.await.unwrap();
-            spinning.store(true, Ordering::SeqCst);
-            spin_until(
-                || release_root.load(Ordering::SeqCst),
-                "the overflow must release the root",
-            );
-        }
-    });
-    watcher.lock().take().unwrap().join().unwrap();
-    assert_eq!(drops.load(Ordering::SeqCst), TASKS);
-    assert!(ran.load(Ordering::SeqCst) >= 1);
-
-    // Every task cell was freed, so no runnable leaked in a run queue or a
-    // batch, and dropping the pool checks its idle state.
-    check_pool(retained.lock().take().unwrap());
-}
-
-/// A parked worker steals tasks queued behind a long poll. The push that leaves
-/// the backlog stealable wakes it, and it takes half of what remains each time
-/// it runs dry, so all but a lone last one run elsewhere while the poll lasts.
-/// Waking exactly two tasks checks the kick's threshold.
-#[test]
-fn test_tasks_queued_behind_a_long_poll_wake_a_parked_worker_to_steal() {
-    for woken in [2, 8] {
-        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-            let root = thread::current().id();
-            let pool = context.shared.pool.clone();
-            let elsewhere = Arc::new(AtomicUsize::new(0));
-            let mut senders = Vec::new();
-            let mut tasks = Vec::new();
-            for _ in 0..woken {
-                let (sender, receiver) = oneshot::channel::<()>();
-                senders.push(sender);
-                let elsewhere = elsewhere.clone();
-                tasks.push(context.child("queued").spawn(move |_| async move {
-                    receiver.await.unwrap();
-                    if thread::current().id() != root {
-                        elsewhere.fetch_add(1, Ordering::SeqCst);
-                    }
-                }));
-            }
-
-            // Once both workers wait, every task's first poll has returned, so
-            // each is idle and worker one is parked.
-            every_worker_waits(&pool).await;
-
-            // Wake every task into this worker's run queue, then stay in the
-            // root's poll, as a long poll would.
-            for sender in senders {
-                sender.send(()).unwrap();
-            }
-            spin_until(
-                || elsewhere.load(Ordering::SeqCst) >= woken - 1,
-                "tasks queued behind the long poll must be stolen",
-            );
-            for task in tasks {
-                task.await.unwrap();
-            }
-        });
-    }
 }
 
 /// A worker returns its search count before it runs callbacks, since callbacks
@@ -6359,46 +4533,6 @@ fn test_callback_waiting_for_a_stolen_task_makes_progress() {
             task.await.unwrap();
         }
         timer.abort();
-    });
-}
-
-/// A worker a wake claimed returns the count it inherited before it polls a
-/// task, so a kick from inside that poll reaches a parked worker. A foreign
-/// spawn claims worker one. Its task wakes two idle tasks into worker one's run
-/// queue and blocks until another worker has run one, while the root holds
-/// worker zero.
-#[test]
-fn test_task_poll_returns_an_inherited_count() {
-    Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
-        let pool = context.shared.pool.clone();
-        let woken = Recorded::spawn(&context, 2);
-
-        // Once every worker waits, both tasks are idle.
-        every_worker_waits(&pool).await;
-
-        // The foreign spawn claims the lowest parked worker, worker one. It
-        // polls the task holding the count its wake took, unless it returned
-        // the count first.
-        let (_, other) = spawn_elsewhere(&context, {
-            let wakers = woken.wakers.clone();
-            let ran = woken.ran.clone();
-            async move {
-                for waker in mem::take(&mut *wakers.lock()) {
-                    waker.wake();
-                }
-                spin_until(
-                    || ran.load(Ordering::SeqCst) != 0,
-                    "a parked worker must take the backlog behind the poll",
-                );
-            }
-        });
-        assert_ne!(other, thread::current().id());
-
-        // The root holds this worker until a task has run.
-        spin_until(|| woken.ran() != 0, "a task must run");
-        for task in woken.tasks {
-            task.await.unwrap();
-        }
     });
 }
 
@@ -6498,99 +4632,6 @@ fn test_root_destructor_after_an_unwind_while_searching_wakes_a_parked_worker() 
         root_destructor_after_an_unwind_at(ParkPoint::BeforeIdle),
         "the root's destructor must wake a parked worker"
     );
-}
-
-/// A worker whose last look after publishing finds a backlog that another run
-/// queue gained meanwhile, while no worker holds a count, takes a count and
-/// searches. When that search finds the backlog gone, the worker publishes
-/// itself again and does not wait unpublished with a count held.
-///
-/// Worker one holds the count of its failed search before publishing until the
-/// root has queued a backlog in its own run queue, then lets the root's worker
-/// drain that backlog before the last look's search.
-#[test]
-fn test_failed_search_after_the_last_look_publishes_again() {
-    Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
-        let pool = context.shared.pool.clone();
-        let backlog = Recorded::spawn(&context, 2);
-
-        // Once every worker waits, both tasks are idle and worker one is
-        // parked.
-        every_worker_waits(&pool).await;
-
-        // Worker one, holding the count of a search that found nothing,
-        // waits before it publishes until the root's run queue holds a
-        // stealable backlog. Once its last look has taken a count to search,
-        // it lets the root's worker drain that backlog before the search.
-        let searching = Arc::new(AtomicBool::new(false));
-        let drain = Arc::new(AtomicBool::new(false));
-        let checked = Arc::new(AtomicBool::new(false));
-        on_next_park(&pool, 1, ParkPoint::BeforeIdle, {
-            let pool = pool.clone();
-            let searching = searching.clone();
-            let drain = drain.clone();
-            let ran = backlog.ran.clone();
-            move || {
-                assert_eq!(
-                    pool.idle().search_count(),
-                    1,
-                    "a failed search must keep its count"
-                );
-                on_wake_point(WakePoint::BeforeParkSearch, move || {
-                    drain.store(true, Ordering::SeqCst);
-                    spin_until(
-                        || ran.load(Ordering::SeqCst) == 2,
-                        "the root's worker must drain its run queue",
-                    );
-                });
-                searching.store(true, Ordering::SeqCst);
-                spin_until(
-                    || pool.queue(0).is_stealable(),
-                    "the root must queue a stealable backlog",
-                );
-            }
-        });
-        on_next_park(&pool, 1, ParkPoint::BeforeWait, {
-            let pool = pool.clone();
-            let checked = checked.clone();
-            move || {
-                assert!(pool.idle().is_idle(1), "worker one must wait published");
-                assert_eq!(
-                    pool.idle().search_count(),
-                    0,
-                    "worker one must wait without a count"
-                );
-                checked.store(true, Ordering::SeqCst);
-            }
-        });
-
-        // A foreign spawn claims worker one, the lowest parked worker. It runs
-        // the task and then searches on its way back to park.
-        let (_, other) = spawn_elsewhere(&context, async {});
-        assert_ne!(other, thread::current().id());
-        spin_until(
-            || searching.load(Ordering::SeqCst),
-            "worker one must search",
-        );
-
-        // Wake both tasks into this worker's run queue. The kick finds the
-        // count held. Once worker one has taken a count to search, this worker
-        // polls both tasks, so the search finds nothing.
-        backlog.wake();
-        spin_until(
-            || drain.load(Ordering::SeqCst),
-            "worker one must take a count to search",
-        );
-        reschedule().await;
-        assert_eq!(backlog.ran(), 2);
-        spin_until(
-            || checked.load(Ordering::SeqCst),
-            "worker one must park again",
-        );
-        for task in backlog.tasks {
-            task.await.unwrap();
-        }
-    });
 }
 
 /// A worker going round again with a message pending returns its search count
@@ -6816,136 +4857,6 @@ fn test_direct_reads_outlive_their_origin_worker() {
 
     // The runner shut down before the handle was first polled, so it reports closure.
     assert!(matches!(block_on(unobserved), Err(Error::ReadFailed)));
-}
-
-/// A storm of sleeps due at once, each owned by a task of its own, beside a
-/// task that requeues itself, with short polls and with polls that outlast the
-/// backlog slice. An expiry pass fires no more sleeps than the run queue has
-/// room for, so the storm never overflows the queue, which would move its
-/// newest runnables, the requeued task among them, behind the storm in the
-/// global queue. The requeued task keeps its turn, so no more sleepers than
-/// the queue holds complete between two of its polls.
-#[test]
-fn test_expiry_storm_keeps_a_requeued_task_in_the_run_queue() {
-    /// Sleeping tasks, sixteen budgets' worth.
-    const SLEEPERS: usize = 16 * BUDGET as usize;
-
-    for work in [Duration::ZERO, 2 * BACKLOG_SLICE] {
-        Runner::new(config()).start(move |context| async move {
-            // Spawning the sleepers overflows the run queue. Wait until every
-            // sleeper has polled once and recorded its waker before watching
-            // for overflow and inserting the due timers.
-            let mut sleepers = Recorded::spawn(&context, SLEEPERS);
-            let completed = sleepers.ran.clone();
-            let spinner =
-                LongPoller::spawn_until(&context, work, (0usize, 0usize), move |(seen, most)| {
-                    let now = completed.load(Ordering::SeqCst);
-                    *most = (*most).max(now - *seen);
-                    *seen = now;
-                    false
-                });
-
-            let deadline = Instant::now() + TEST_TIMEOUT;
-            while sleepers.wakers.lock().len() < SLEEPERS {
-                assert!(Instant::now() < deadline, "every sleeper must poll once");
-                reschedule().await;
-            }
-
-            let overflowed = Arc::new(AtomicBool::new(false));
-            on_next_overflow(&context.shared.pool, {
-                let overflowed = overflowed.clone();
-                move || overflowed.store(true, Ordering::Relaxed)
-            });
-
-            let wakers = mem::take(&mut *sleepers.wakers.lock());
-            {
-                let local = Local::current().unwrap();
-                let mut local = local.borrow_mut();
-                let timers = local.timers_mut();
-                for waker in wakers {
-                    timers.insert_due(waker);
-                }
-            }
-
-            for sleeper in mem::take(&mut sleepers.tasks) {
-                sleeper.await.unwrap();
-            }
-
-            let (_, most) = spinner.stop().await;
-            assert_eq!(sleepers.ran(), SLEEPERS);
-            assert!(
-                most <= CAPACITY,
-                "the requeued task waited for {most} sleepers with polls of {work:?}"
-            );
-            assert!(
-                !overflowed.load(Ordering::Relaxed),
-                "the storm overflowed the run queue with polls of {work:?}"
-            );
-        });
-    }
-}
-
-/// A due sleep fires while the run queue stays full of tasks that requeue
-/// themselves, since every expiry pass fires at least one sleep.
-#[test]
-fn test_due_sleep_fires_beside_a_full_run_queue() {
-    Runner::new(config()).start(|context| async move {
-        // The sleep registers in the sleeper's first poll, before the run
-        // queue fills.
-        let stop = Arc::new(AtomicBool::new(false));
-        let registered = Arc::new(AtomicBool::new(false));
-        let sleeper = context.child("sleeper").spawn({
-            let stop = stop.clone();
-            let registered = registered.clone();
-            move |context| async move {
-                registered.store(true, Ordering::Relaxed);
-                context.sleep(Duration::from_millis(20)).await;
-                stop.store(true, Ordering::Relaxed);
-            }
-        });
-
-        while !registered.load(Ordering::Relaxed) {
-            reschedule().await;
-        }
-
-        // Tasks that requeue themselves fill the run queue exactly, so every
-        // service pass finds it without room.
-        let spinners: Vec<_> = (0..CAPACITY)
-            .map(|_| {
-                let stop = stop.clone();
-                context.child("spinner").spawn(move |_| async move {
-                    while !stop.load(Ordering::Relaxed) {
-                        reschedule().await;
-                    }
-                })
-            })
-            .collect();
-
-        // A watchdog thread raises an alarm if the sleep starves, so the test
-        // fails rather than hangs. It waits on a channel, not on a timer.
-        let (finished, done) = mpsc::channel::<()>();
-        let (alarm, alarmed) = oneshot::channel::<()>();
-        let watchdog = thread::spawn(move || {
-            if done.recv_timeout(Duration::from_secs(5)).is_err() {
-                let _ = alarm.send(());
-            }
-        });
-
-        select! {
-            result = sleeper => result.unwrap(),
-            _ = alarmed => {
-                stop.store(true, Ordering::Relaxed);
-                panic!("a full run queue starved a due sleep");
-            },
-        }
-
-        finished.send(()).unwrap();
-        watchdog.join().unwrap();
-
-        for spinner in spinners {
-            spinner.await.unwrap();
-        }
-    });
 }
 
 /// Worker zero must close the dedicated gate and blocking pool before closing
