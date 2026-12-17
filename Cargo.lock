@@ -2479,8 +2479,8 @@ name = "commonware-invariants"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-formatting",
  "commonware-macros",
+ "const-hex",
  "rand 0.10.2",
  "rand_chacha 0.10.0",
  "rand_core 0.10.1",

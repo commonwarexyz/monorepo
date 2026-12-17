@@ -51,7 +51,6 @@
 //! it.
 
 use arbitrary::Unstructured;
-use commonware_formatting::from_hex;
 use rand::rngs::SysRng;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{Rng as _, SeedableRng, UnwrapErr};
@@ -103,7 +102,9 @@ impl Branch {
     }
 
     fn try_from_hex(s: &str) -> Option<Self> {
-        let bytes: [u8; 12] = from_hex(s)?.try_into().ok()?;
+        let s = s.replace(['\t', '\n', '\r', ' '], "");
+        let stripped = s.strip_prefix("0X").unwrap_or(&s);
+        let bytes: [u8; 12] = const_hex::decode_to_array(stripped).ok()?;
         let seed = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         let thread = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
         let size = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
@@ -534,6 +535,14 @@ mod tests {
                 }
                 Ok(())
             });
+    }
+
+    #[test]
+    fn replay_token_accepts_whitespace_and_requires_twelve_bytes() {
+        let branch = super::Branch::from_hex("0X00000001 00000002\t0000000A\r\n");
+        assert_eq!(branch.to_string(), "0x00000001000000020000000a");
+        assert!(super::Branch::try_from_hex("0000000100000002000000").is_none());
+        assert!(super::Branch::try_from_hex("00000001000000020000000a00").is_none());
     }
 
     #[test]

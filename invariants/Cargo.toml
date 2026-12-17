@@ -16,8 +16,8 @@ workspace = true
 
 [dependencies]
 arbitrary.workspace = true
-commonware-formatting = { workspace = true, features = ["std"] }
 commonware-macros.workspace = true
+const-hex.workspace = true
 rand = { workspace = true, features = ["sys_rng"] }
 rand_chacha.workspace = true
 rand_core.workspace = true
