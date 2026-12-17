@@ -69,11 +69,13 @@ use crate::{
 use commonware_codec::{Codec, CodecFixedShared, CodecShared};
 use commonware_runtime::{Blob, Error as RError, Handle, ReadOptions, Removal, SyncCompletion};
 use commonware_utils::sequence::U64 as SectionKey;
-use futures::future::try_join;
+use futures::{future::try_join, poll};
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     future::Future,
     num::NonZeroUsize,
+    pin::pin,
+    task::Poll,
 };
 use tracing::warn;
 
@@ -646,20 +648,20 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         entry: I,
         value: &V,
     ) -> Result<(Self, u64, u64, u32), Error> {
-        // Appends usually just fill the value buffer. On a new section, either file can
-        // open first. The record needs the value's location, so only an empty index can
-        // survive creation without a value file.
+        // Most appends fit in the open value buffer. Let append_index look up the index
+        // writer once in that case. Start a separate open only if the value append waits.
         //
         // values   open -> append --+
         // index    open ------------+-> append record
-        let ((values, offset, size), ()) = try_join(
-            self.values.append(section, value),
-            self.index.open_section(section),
-        )
-        .await?;
+        let mut append = pin!(self.values.append(section, value));
+        let (values, offset, size) = match poll!(append.as_mut()) {
+            Poll::Ready(result) => result?,
+            Poll::Pending => try_join(append, self.index.open_section(section)).await?.0,
+        };
         self.values = values;
 
-        // Publish the value's location in the index only after both opens succeed.
+        // Either file can open first. The record needs the value's location, so only an
+        // empty index can survive creation without a value file.
         let position;
         (self, position) = self
             .append_index(section, &[entry.with_location(offset, size)])
