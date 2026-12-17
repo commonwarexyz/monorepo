@@ -632,6 +632,8 @@ pub(super) fn before_reservation_wait() {
     }
 }
 
+/// Whether the dedicated gate and the blocking pool had closed, recorded once
+/// worker zero closes the task set.
 type ClosedGates = Arc<Mutex<Option<(bool, bool)>>>;
 
 thread_local! {
@@ -639,6 +641,8 @@ thread_local! {
     static TASK_SET_CLOSED: RefCell<Option<ClosedGates>> = const { RefCell::new(None) };
 }
 
+/// Record the gate states right after worker zero closes the task set, if a
+/// test armed `TASK_SET_CLOSED` on this thread.
 pub(super) fn after_task_set_close(shared: &Shared) {
     if let Some(observed) = TASK_SET_CLOSED.with(RefCell::take) {
         *observed.lock() = Some((
