@@ -911,6 +911,25 @@ impl ArcWake for WakeThenPanic {
     }
 }
 
+/// Records the thread that wakes it, queues a deferred drop of [`PanicOnDrop`],
+/// and panics.
+struct CleanupFailure(Mutex<Option<mpsc::Sender<ThreadId>>>);
+
+impl ArcWake for CleanupFailure {
+    fn wake_by_ref(this: &Arc<Self>) {
+        if let Some(failed_on) = this.0.lock().take() {
+            let _ = failed_on.send(thread::current().id());
+        }
+
+        Local::current()
+            .unwrap()
+            .borrow_mut()
+            .defer_drop(waker(Arc::new(PanicOnDrop)));
+
+        panic!("injected worker failure");
+    }
+}
+
 /// Wait in the root until every worker of `pool` waits for a wake. A thread
 /// outside the pool runs [`wait_until_every_worker_waits`], so the root's own
 /// worker parks as well.
@@ -6113,37 +6132,45 @@ fn test_wake_from_a_destructor_during_teardown_leaves_no_runnable() {
 fn test_pool_worker_failure_during_shutdown_fails_the_runner() {
     let kept = KeptPool::default();
     let keeper = kept.clone();
+    let (keep, kept_recv) = mpsc::channel();
+    let (failed_tx, failed_rx) = mpsc::channel();
+    let expected_worker = Arc::new(Mutex::new(None));
+    let recorded_worker = expected_worker.clone();
 
-    // The faulty task's handle outlives the runner, so the task stays pending
-    // until shutdown. It is dropped before the pool's check because an abort
-    // that races the task's poll leaves the task's waker with the handle.
-    let handle = Arc::new(Mutex::new(None));
+    // Keep the silent receive outside the runner so task cancellation cannot
+    // drop it on worker zero. Only the nonzero pool worker's cleanup closes its
+    // driver and wakes the failing observer.
     let result = catch_unwind(AssertUnwindSafe(|| {
-        let slot = handle.clone();
         Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
             keeper.keep(&context);
-            let (faulty, _) = spawn_elsewhere(&context, {
-                let context = context.child("faulty");
-                async move {
-                    let sleep = context.sleep(Duration::from_secs(3600));
-                    let mut sleep = pin!(sleep);
-                    let waker = waker(Arc::new(PanicOnDrop));
-                    assert!(
-                        sleep
-                            .as_mut()
-                            .poll(&mut TaskContext::from_waker(&waker))
-                            .is_pending()
-                    );
-                    drop(waker);
-                    pending::<()>().await;
-                }
+            let (task, worker_thread) = spawn_elsewhere(&context, async move {
+                let (socket, peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut recv = register_recv(Arc::new(socket.into()));
+                let trigger = waker(Arc::new(CleanupFailure(Mutex::new(Some(failed_tx)))));
+                assert!(
+                    Pin::new(&mut recv)
+                        .poll(&mut TaskContext::from_waker(&trigger))
+                        .is_pending()
+                );
+
+                drop(trigger);
+                assert!(keep.send((recv, peer)).is_ok());
             });
-            *slot.lock() = Some(faulty);
+
+            *recorded_worker.lock() = Some(worker_thread);
+            task.await.unwrap();
         });
     }));
+
     let panic = result.expect_err("a pool worker failure during shutdown must fail the runner");
     assert!(extract_panic_message(&*panic).contains("injected worker failure"));
-    drop(handle.lock().take());
+    assert_eq!(
+        failed_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        expected_worker.lock().unwrap()
+    );
+
+    drop(kept_recv);
     kept.check();
 }
 
