@@ -2730,15 +2730,7 @@ fn test_worker_closure_wakes_shared_observers_before_forwarding(#[case] timer: b
             // Task completion can precede the dedicated worker's cleanup. Wait
             // for its reservation, released after that cleanup, before
             // inspecting notifications.
-            poll_fn(|cx| {
-                if context.shared.dedicated.state().live == 0 {
-                    Poll::Ready(())
-                } else {
-                    cx.waker().wake_by_ref();
-                    Poll::Pending
-                }
-            })
-            .await;
+            until_dedicated(&context).await;
 
             // A surviving observer must be notified of closure and observe it on its next poll.
             if let Some(observer) = &mut observer {
@@ -3220,12 +3212,19 @@ fn test_shutdown_cancels_tasks_before_destruction() {
             let gauge = raw::Gauge::default();
             let cfg = config().with_worker_threads(NZUsize!(workers));
             let handles = Runner::new(cfg).start(|context| {
-                // Hold worker zero between the pool's close and the abort, so a
-                // worker that drained the set before the abort would be caught.
+                // The stop releases peer workers to drain the task set.
                 if workers > 1 {
+                    let pool = context.shared.pool.clone();
                     BEFORE_ABORT.with(|slot| {
-                        *slot.borrow_mut() =
-                            Some(Box::new(|| thread::sleep(Duration::from_millis(20))));
+                        *slot.borrow_mut() = Some(Box::new(move || {
+                            assert!(!pool.is_stopped(), "the pool stopped before tree abort");
+                            // A poll racing tree abort can drop the parent
+                            // before cancellation reaches its descendant.
+                            spin_until(
+                                || is_waiting(&pool, 1),
+                                "the peer must finish polling before tree abort",
+                            );
+                        }));
                     });
                 }
                 let drops = &drops;
@@ -5585,19 +5584,11 @@ fn test_shutdown_while_a_task_is_mid_poll_on_another_worker() {
                 poll_fn(move |_| {
                     let _ = &guard;
                     *started.lock() = Some(thread::current().id());
-                    let deadline = Instant::now() + TEST_TIMEOUT;
-                    while !shared.tasks.is_closed() {
-                        assert!(
-                            Instant::now() < deadline,
-                            "the runner must close its task set"
-                        );
-                        std::hint::spin_loop();
-                    }
+                    wait_for_drain(&shared.pool, this.get().unwrap());
+                    assert!(shared.tasks.is_closed());
 
-                    // Give worker zero time to reach its drain, then poll the
-                    // receive, which forwards through worker zero's mailbox,
-                    // and the sleep, which locks worker zero's timers.
-                    thread::sleep(Duration::from_millis(20));
+                    // The receive forwards through worker zero's mailbox and
+                    // the sleep locks worker zero's timers.
                     let waker = futures::task::noop_waker();
                     let mut cx = TaskContext::from_waker(&waker);
 
@@ -5616,13 +5607,6 @@ fn test_shutdown_while_a_task_is_mid_poll_on_another_worker() {
                     };
 
                     *forwarded.lock() = Some((received, slept));
-
-                    // Return pending only once teardown has cleared the task
-                    // during this poll.
-                    while !cancelled(this.get().unwrap()) {
-                        assert!(Instant::now() < deadline, "teardown must clear the task");
-                        std::hint::spin_loop();
-                    }
                     Poll::<()>::Pending
                 })
             };
@@ -6762,20 +6746,11 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
 
         // Handle completion can precede the task's cleanup. Wait for its reservation, released
         // after that cleanup, so its registrations are gone before the replay is driven again.
-        poll_fn(|cx| {
-            let done = if dedicated {
-                context.shared.dedicated.state().live == 0
-            } else {
-                context.shared.blocking.state().reservations == 0
-            };
-            if done {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
+        if dedicated {
+            until_dedicated(&context).await;
+        } else {
+            until_blocking(&context, |state| state.reservations == 0).await;
+        }
 
         assert!(replay.ensure(data.len()).await.unwrap());
         assert_eq!(replay.copy_to_bytes(data.len()).as_ref(), data);
@@ -6839,15 +6814,7 @@ fn test_direct_reads_outlive_their_origin_worker() {
 
         // Wait until no reservation remains, so the origin worker has finished
         // its cleanup.
-        poll_fn(|cx| {
-            if context.shared.dedicated.state().live == 0 {
-                Poll::Ready(())
-            } else {
-                cx.waker().wake_by_ref();
-                Poll::Pending
-            }
-        })
-        .await;
+        until_dedicated(&context).await;
 
         // The reads were never observed while their origin lived, so they report closure.
         let result = thread::spawn(move || block_on(handle)).join().unwrap();
