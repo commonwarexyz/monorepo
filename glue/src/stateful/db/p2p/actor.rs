@@ -72,11 +72,9 @@ where
     /// Request timeout.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay before retrying an unresolved fetch. Set to zero to retry immediately.
+    /// Delay before retrying an unresolved fetch. See [fetch_retry_delay].
     ///
-    /// Rejected submissions cost no quota. If a scan has failures and no successful submissions,
-    /// the resolver schedules a retry after the longer of this delay and 1ms. A quota refill or
-    /// another fetch coming due can wake the resolver sooner.
+    /// [fetch_retry_delay]: commonware_resolver::p2p::Config::fetch_retry_delay
     pub fetch_retry_delay: Duration,
 
     /// Largest `max_ops` served in a peer's operations request. Larger requests go unanswered.

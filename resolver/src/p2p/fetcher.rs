@@ -47,10 +47,10 @@ struct Peer<N: Array> {
 
 /// Unique identifier for a request.
 ///
-/// The first attempt to send a request draws a random starting ID. Each attempt that is not
-/// rate-limited increments the ID, wrapping to zero after `u64::MAX`. A rate-limited attempt
-/// does not change it. With fresh randomness after a restart, a response to a request sent
-/// before the restart is unlikely to match the ID of a new request.
+/// The first attempt to send a request draws a random starting ID. Each later
+/// attempt increments the ID, wrapping to zero after `u64::MAX`. With fresh
+/// randomness after a restart, a response to a request sent before the restart is
+/// unlikely to match the ID of a new request.
 pub type ID = u64;
 
 /// The order in which pending keys are tried. Fields compare in declaration order.
@@ -392,8 +392,7 @@ where
     /// If no submission includes its selected peer, the fetcher schedules the next scan for the
     /// earliest future key deadline, quota refill or retry deadline. Rejections cost no quota, so
     /// failed submissions set a retry deadline after the longer of `retry_delay` and 1ms. The queue
-    /// waits for an external change if there is no deadline or if the scan starts at the clock
-    /// limit and the next deadline is also at the limit.
+    /// waits for an external change if there is no deadline.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -460,6 +459,7 @@ where
 
                 // Attempt send; an accepted send spends quota
                 let id = self.request_id.unwrap_or_else(|| self.context.next_u64());
+                self.request_id = Some(id.wrapping_add(1));
                 let message = wire::Message {
                     id,
                     payload: wire::Payload::Request(key.clone()),
@@ -470,14 +470,12 @@ where
                     self.priority_requests,
                 );
                 if let Err(SendError::Limited(not_until)) = result {
-                    // Peer is rate-limited, so keep the unused ID and track earliest retry time
-                    self.request_id = Some(id);
+                    // Peer is rate-limited, so track earliest retry time
                     tried.insert(index);
                     next_deadline =
                         Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
                     continue;
                 }
-                self.request_id = Some(id.wrapping_add(1));
 
                 // Track the request only if the accepted submission includes the selected peer
                 if result
@@ -521,15 +519,7 @@ where
             next_deadline = Some(next_deadline.map_or(retry, |next| next.min(retry)));
         }
 
-        // Without a wake time, wait for an external change. Also park when the scan started at
-        // the clock limit and its next wake time is the limit. If the clock stays there, an
-        // immediate retry would repeat the failed scan.
-        self.waiter = match next_deadline {
-            Some(deadline) if deadline < SystemTime::limit() || now < SystemTime::limit() => {
-                Waiter::Until(deadline)
-            }
-            _ => Waiter::Parked,
-        };
+        self.waiter = next_deadline.map_or(Waiter::Parked, Waiter::Until);
     }
 
     /// Retains only the fetches whose keys satisfy the predicate.
@@ -821,7 +811,7 @@ mod tests {
     };
     use commonware_runtime::{
         Clock, IoBufs, Quota, Runner as _, Supervisor as _,
-        deterministic::{self, Context, Runner},
+        deterministic::{Context, Runner},
         telemetry::metrics::metric_samples,
     };
     use commonware_utils::{NZDuration, NZU32, sync::RwLock};
@@ -2121,41 +2111,6 @@ mod tests {
         });
     }
 
-    /// The retry deadline after a failed submission saturates at the clock ceiling instead of
-    /// overflowing. A scan before the ceiling still gets a wake time, and a scan at the ceiling
-    /// parks, so the fetcher cannot spin there.
-    #[test]
-    fn test_failed_submission_delay_saturates_at_clock_ceiling() {
-        for (offset, expected) in [
-            (Duration::from_nanos(1), Some(SystemTime::limit())),
-            (Duration::ZERO, None),
-        ] {
-            let cfg =
-                deterministic::Config::default().with_start_time(SystemTime::limit() - offset);
-            Runner::new(cfg).start(|context| async move {
-                let mut fetcher = create_test_fetcher(context.child("fetcher"));
-                fetcher.retry_delay = Duration::ZERO;
-                let peer = PrivateKey::from_seed(1).public_key();
-                fetcher.reconcile(slice::from_ref(&peer));
-                let mut sender = WrappedSender::new(FailMockSender::default());
-
-                fetcher.add_ready(MockKey(1));
-                fetcher.fetch(&mut sender);
-                assert_eq!(fetcher.len_pending(), 1);
-                assert_eq!(fetcher.get_pending_deadline(), expected);
-
-                // A scan that fails at the ceiling parks the queue. A retry scheduled for the
-                // ceiling from an earlier time stays an ordinary due deadline, and an external
-                // change wakes a parked queue.
-                assert_eq!(matches!(fetcher.waiter, Waiter::Parked), expected.is_none());
-                if expected.is_none() {
-                    fetcher.add_ready(MockKey(2));
-                    assert!(fetcher.get_pending_deadline().is_some());
-                }
-            });
-        }
-    }
-
     /// Accepts sends while the shared flag is set and rejects them otherwise.
     #[derive(Clone)]
     struct Toggle(Arc<AtomicBool>);
@@ -2226,10 +2181,8 @@ mod tests {
             assert_eq!(fetcher.len_active(), 1);
 
             // The next request finds the quota exhausted and waits for the refill.
-            let sent_id = fetcher.request_id;
             fetcher.add_ready(MockKey(2));
             fetcher.fetch(&mut sender);
-            assert_eq!(fetcher.request_id, sent_id);
             assert_eq!(
                 fetcher.get_pending_deadline(),
                 Some(context.current() + Duration::from_secs(1))
@@ -3335,52 +3288,6 @@ mod tests {
             let peers: Vec<_> = (1..=3)
                 .map(|seed| PrivateKey::from_seed(seed).public_key())
                 .collect();
-            fetcher.reconcile(&peers);
-            let state = Arc::new(RwLock::new(SendState {
-                ready: AHashSet::new(),
-                attempts: Vec::new(),
-                closed: false,
-            }));
-            let mut sender = WrappedSender::new(RecordingSender(state.clone()));
-
-            // The first key uses both targets. Only one untried target remains for the second key,
-            // and the third has no untried peers.
-            fetcher.add_targets(MockKey(1), peers[..2].iter().cloned());
-            fetcher.add_targets(MockKey(2), peers[1..].iter().cloned());
-            for key in 1..=3 {
-                fetcher.add_ready(MockKey(key));
-            }
-            fetcher.fetch(&mut sender);
-            assert_eq!(fetcher.len_pending(), 3);
-            let attempts = state.read().attempts.clone();
-            assert_eq!(attempts.len(), peers.len());
-            let tried = |key| {
-                attempts
-                    .iter()
-                    .filter(|(attempted, _)| *attempted == MockKey(key))
-                    .map(|(_, peer)| peer.clone())
-                    .collect::<AHashSet<_>>()
-            };
-            assert_eq!(tried(1), peers[..2].iter().cloned().collect());
-            assert_eq!(tried(2), [peers[2].clone()].into_iter().collect());
-            assert!(tried(3).is_empty());
-        });
-    }
-
-    /// Runs a scan in which every send fails, over peers A, B and C and a local peer. Every key
-    /// has `retries` unresolved requests, and key `i` targets the peers at the indices in
-    /// `keys[i]`, or has no targets if it is `None`. Returns the send attempts and the next value
-    /// of the random stream.
-    fn failed_scan(retries: u32, keys: &[Option<&[usize]>]) -> (Vec<(MockKey, PublicKey)>, u64) {
-        let keys: Vec<Option<Vec<usize>>> =
-            keys.iter().map(|key| key.map(<[usize]>::to_vec)).collect();
-        Runner::seeded(0).start(|context| async move {
-            let mut fetcher = create_test_fetcher(context.child("fetcher"));
-            let peers: Vec<_> = (1..=3)
-                .map(|seed| PrivateKey::from_seed(seed).public_key())
-                .collect();
-
-            // The local peer has zero weight, so the skip must count positive weights
             let me = PrivateKey::from_seed(0).public_key();
             fetcher.reconcile(&[peers.clone(), vec![me]].concat());
             let state = Arc::new(RwLock::new(SendState {
@@ -3390,62 +3297,25 @@ mod tests {
             }));
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
-            for (key, targets) in keys.into_iter().enumerate() {
-                let key = MockKey(key as u8);
-                if let Some(targets) = targets {
-                    fetcher.add_targets(key.clone(), targets.iter().map(|&i| peers[i].clone()));
-                }
-                fetcher.retries.insert(key.clone(), retries);
-                fetcher.add_ready(key);
+            // The local peer has zero weight. Key 1 tries its target. Key 2 has one untried
+            // target left. Key 3 has no targets and one untried peer. Key 4 has no untried peer.
+            fetcher.add_targets(MockKey(1), peers[..1].iter().cloned());
+            fetcher.add_targets(MockKey(2), peers[..2].iter().cloned());
+            for key in 1..=4 {
+                fetcher.add_ready(MockKey(key));
             }
             fetcher.fetch(&mut sender);
+            assert_eq!(fetcher.len_pending(), 4);
             let attempts = state.read().attempts.clone();
-            (attempts, fetcher.context.next_u64())
-        })
-    }
-
-    /// The fetcher skips the random draw if it already tried all eligible peers for earlier keys.
-    #[test]
-    fn test_failed_scan_skips_keys_without_untried_peers() {
-        // A first key without targets tries every peer. Later keys without targets, or with
-        // targets that it tried, leave the random stream where the first key left it.
-        let first_only = failed_scan(0, &[None]);
-        assert_eq!(first_only.0.len(), 3);
-        assert_eq!(failed_scan(0, &[None, None, None, None]), first_only);
-        let both: &[usize] = &[0, 1];
-        assert_eq!(
-            failed_scan(0, &[None, Some(both), Some(both), Some(both)]),
-            first_only
-        );
-
-        // A first key that targets A and B tries both. Later keys that target only A draw
-        // nothing, although C is eligible and untried.
-        let first_only = failed_scan(0, &[Some(both)]);
-        assert_eq!(first_only.0.len(), 2);
-        let first: &[usize] = &[0];
-        assert_eq!(
-            failed_scan(0, &[Some(both), Some(first), Some(first)]),
-            first_only
-        );
-    }
-
-    /// A key draws only from its eligible peers that the scan has not tried, as if the tried
-    /// peers were not eligible.
-    #[test]
-    fn test_failed_scan_draws_only_untried_peers() {
-        let (a, ab, bc, c): (&[usize], &[usize], &[usize], &[usize]) =
-            (&[0], &[0, 1], &[1, 2], &[2]);
-        for retries in [0, 2] {
-            // The first key tries A and B, so the second key draws from C alone.
-            let scan = failed_scan(retries, &[Some(ab), Some(bc)]);
-            assert_eq!(scan.0.len(), 3);
-            assert_eq!(scan, failed_scan(retries, &[Some(ab), Some(c)]));
-
-            // The first key tries A, so the second key, without targets, draws from B and C.
-            let scan = failed_scan(retries, &[Some(a), None]);
-            assert_eq!(scan.0.len(), 3);
-            assert_eq!(scan, failed_scan(retries, &[Some(a), Some(bc)]));
-        }
+            assert_eq!(
+                attempts,
+                [
+                    (MockKey(1), peers[0].clone()),
+                    (MockKey(2), peers[1].clone()),
+                    (MockKey(3), peers[2].clone()),
+                ]
+            );
+        });
     }
 
     // Mock sender that accepts every request and submits it to one fixed peer

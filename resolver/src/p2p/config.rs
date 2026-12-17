@@ -39,9 +39,9 @@ pub struct Config<
 
     /// Delay before retrying an unresolved fetch. Set to zero to retry immediately.
     ///
-    /// Rejected submissions cost no quota. If a scan has failures and no successful submissions,
-    /// the resolver schedules a retry after the longer of this delay and 1ms. A quota refill or
-    /// another fetch coming due can wake the resolver sooner.
+    /// Rejected submissions cost no quota. If a pass over the due requests has failures and no
+    /// successful submissions, the resolver schedules a retry after the longer of this delay and
+    /// 1ms. A quota refill or another fetch coming due can wake the resolver sooner.
     pub fetch_retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages
