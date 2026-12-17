@@ -1561,14 +1561,8 @@ where
         let inactive_peaks = F::inactive_peaks(leaves, floor);
 
         // Leaf and node hashing dominate merkleization, so run them as one job through the
-        // strategy (see `Journal::merkleize`).
-        let (journal, root) = db
-            .log
-            .merkleize(self.journal_batch, ops, inactive_peaks)
-            .await?;
-        if let Some(job) = diff_merge.take() {
-            diff = job.await;
-        }
+        // strategy (see `Journal::merkleize`) while the ancestor bookkeeping below runs here.
+        let merkleized = db.log.merkleize(self.journal_batch, ops, inactive_peaks);
 
         // A retained ancestor's `base_old_loc` traces back to the recorded database boundary its
         // chain was created on. If older ancestors have since become unreachable, resolve keys
@@ -1590,6 +1584,10 @@ where
         });
         let ancestor_diffs: Vec<_> = self.ancestors.iter().map(|a| Arc::clone(&a.diff)).collect();
         let ancestors: Vec<_> = self.ancestors.iter().map(|a| a.commitment()).collect();
+        let (journal, root) = merkleized.await?;
+        if let Some(job) = diff_merge.take() {
+            diff = job.await;
+        }
 
         let batch = Arc::new(MerkleizedBatch {
             journal_batch: journal,

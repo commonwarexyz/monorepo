@@ -385,29 +385,32 @@ where
     ///
     /// The job hashes against an immutable view of the committed Merkle state, so a parallel
     /// strategy can host the batch's dominant CPU phase on its own pool instead of occupying the
-    /// calling task. If the job's caller is cancelled, the job still runs to completion
+    /// calling task. The job is submitted by this call, so the caller can do other work before
+    /// awaiting the returned future. If that future is dropped, the job still runs to completion
     /// against its view and the result is discarded.
-    pub(crate) async fn merkleize(
+    pub(crate) fn merkleize(
         &self,
         batch: UnmerkleizedBatch<F, H, C::Item, S>,
         items: Vec<C::Item>,
         inactive_peaks: usize,
-    ) -> Result<(MerkleizedBatchArc<F, H, C::Item, S>, H::Digest), merkle::Error<F>>
+    ) -> impl Future<
+        Output = Result<(MerkleizedBatchArc<F, H, C::Item, S>, H::Digest), merkle::Error<F>>,
+    >
+    + Send
+    + 'static
+    + use<F, E, C, H, S>
     where
         C::Item: 'static,
     {
         let ancestors = batch.inner.retain_ancestors();
         let mem = self.merkle.view();
         let hasher = self.hasher.clone();
-        let strategy = self.strategy().clone();
-        strategy
-            .spawn(items.len(), move |_| {
-                let merkleized = batch.add_many(items).merkleize(&mem);
-                let root = merkleized.root(&hasher, inactive_peaks)?;
-                drop(ancestors);
-                Ok((merkleized, root))
-            })
-            .await
+        self.strategy().spawn(items.len(), move |_| {
+            let merkleized = batch.add_many(items).merkleize(&mem);
+            let root = merkleized.root(&hasher, inactive_peaks)?;
+            drop(ancestors);
+            Ok((merkleized, root))
+        })
     }
 
     /// Create an owned [`MerkleizedBatch`] representing the current committed state.
