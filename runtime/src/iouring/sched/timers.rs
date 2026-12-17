@@ -1555,6 +1555,11 @@ pub mod tests {
             self.next
         }
 
+        /// Postpone this worker's checks of its peers' timers.
+        pub fn defer_rescue_until(&mut self, deadline: Instant) {
+            self.rescue_at = deadline;
+        }
+
         /// Register a timer that is already due, at the timers' origin, so the
         /// owner's next expiry pass fires it without any wait on the clock,
         /// lowering the cached bound as a registration does.

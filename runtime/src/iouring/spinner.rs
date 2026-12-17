@@ -379,9 +379,17 @@ mod tests {
 
     #[test]
     fn test_near_miss_floor_clamped_to_max() {
-        let mut s = spinner();
-        s.on_wake(Duration::from_nanos(40_000));
-        assert!(s.near_miss_floor <= s.max_budget);
+        let mut s = Spinner::new(
+            &Config {
+                budget_us: 10,
+                max_budget_us: 20,
+                quick_wake_us: 200,
+            },
+            || false,
+        );
+
+        s.on_wake(Duration::from_micros(200));
+        assert_eq!(s.near_miss_floor, s.max_budget);
     }
 
     #[test]

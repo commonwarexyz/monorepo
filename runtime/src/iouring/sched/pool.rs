@@ -683,6 +683,12 @@ pub mod tests {
             self.queues.global().pop()
         }
 
+        /// Workers that have entered the pool and still need to finish polling
+        /// and draining.
+        pub fn active(&self) -> usize {
+            self.closing().active
+        }
+
         /// Whether the global queue has closed.
         pub fn is_closed(&self) -> bool {
             self.queues.global().is_closed()

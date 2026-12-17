@@ -65,6 +65,9 @@ impl Gate {
     pub(super) fn wait(&self) {
         let mut state = self.state.lock();
         while state.live > 0 {
+            #[cfg(test)]
+            super::tests::before_reservation_wait();
+
             self.done.wait(&mut state);
         }
     }

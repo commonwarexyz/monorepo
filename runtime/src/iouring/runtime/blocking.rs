@@ -188,6 +188,9 @@ impl Pool {
     pub(super) fn wait(&self) {
         let mut state = self.state.lock();
         while !state.is_done() {
+            #[cfg(test)]
+            super::tests::before_reservation_wait();
+
             self.done.wait(&mut state);
         }
     }
@@ -980,24 +983,21 @@ mod tests {
         pool.close();
         assert_eq!(pool.state().reservations, usize::from(reserve_first));
 
-        let (checked, checking) = mpsc::channel();
         let (done, finished) = mpsc::channel();
-        let waiter = thread::spawn({
+        let (waiter, waiting) = spawn_waiter({
             let pool = pool.clone();
             move || {
                 assert!(pool.reserve().is_none());
-                checked.send(()).unwrap();
                 pool.wait();
+                assert_eq!(pool.state().reservations, 0);
                 done.send(()).unwrap();
             }
         });
 
-        checking.recv_timeout(TEST_TIMEOUT).unwrap();
         if reserve_first {
-            assert!(matches!(
-                finished.try_recv(),
-                Err(mpsc::TryRecvError::Empty)
-            ));
+            waiting
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("the blocking pool must wait for the reservation");
         }
 
         drop(reservation);

@@ -619,6 +619,33 @@ thread_local! {
     pub(super) static BEFORE_ABORT: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// One-shot signal for the first reservation wait on this thread.
+    static WAITING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+}
+
+/// Run a waiter on a fresh thread. Returning without entering a wait drops the
+/// only sender, so the observer can distinguish that from a blocked wait.
+pub(super) fn spawn_waiter<T: Send + 'static>(
+    run: impl FnOnce() -> T + Send + 'static,
+) -> (thread::JoinHandle<T>, mpsc::Receiver<()>) {
+    let (waiting, observed) = mpsc::channel();
+    let waiter = thread::spawn(move || {
+        WAITING.with(|slot| *slot.borrow_mut() = Some(waiting));
+        run()
+    });
+
+    (waiter, observed)
+}
+
+/// Signal under the gate lock so the final release cannot race ahead of the
+/// condition variable's atomic unlock and wait.
+pub(super) fn before_reservation_wait() {
+    if let Some(waiting) = WAITING.with(RefCell::take) {
+        let _ = waiting.send(());
+    }
+}
+
 /// Whether worker `index` of `pool` is published idle and waits for a wake,
 /// on its futex or in its io_uring wait.
 fn is_waiting(pool: &Pool, index: u32) -> bool {
@@ -661,6 +688,17 @@ pub fn before_abort() {
     if let Some(callback) = BEFORE_ABORT.with(RefCell::take) {
         callback();
     }
+}
+
+/// Worker one is still polling. Wait for worker zero to finish draining, or for
+/// its timers to close early, so the poll observes that failure.
+fn wait_for_drain(pool: &Pool, task: &Task) {
+    spin_until(
+        || pool.active() == 1 || pool.timers()[0].is_closed(),
+        "worker zero must reach the shutdown barrier",
+    );
+
+    assert!(cancelled(task), "teardown must clear the task");
 }
 
 /// Count destruction before injecting a task-disposal panic.
@@ -1023,21 +1061,34 @@ enum CatchUp {
 ///
 /// Worker one, holding a count and with a receive pending in its io_uring ring,
 /// reaches the service with a timer, already due, that a hook registers after
-/// the turn's own service, so on worker one only the catch-up service can
-/// collect it in this turn, although a peer can rescue it first. The timer's
-/// callback wakes two idle tasks into worker one's run queue and blocks until
-/// worker two, parked, has run one of them, while the root holds worker zero. A
-/// count held across the callback would keep worker two asleep.
+/// the turn's own service. While worker two defers rescues, only the catch-up
+/// service can collect the timer in this turn. The callback wakes two idle
+/// tasks into worker one's run queue and blocks until worker two, parked, has
+/// run one of them, while the root holds worker zero. A count held across the
+/// callback would keep worker two asleep.
 ///
 /// The hook also checks that the turn deferred its kernel service, and the
 /// callback must start in that same turn. A worker that went round without the
 /// catch-up would poll first and collect the timer in its next turn's own
-/// service. Returning the count wakes worker two, which can rescue the timer
-/// before worker one's catch-up reaches it. The callback then starts on worker
-/// two, and that run says nothing about the catch-up.
+/// service.
 fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
     Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
         let pool = context.shared.pool.clone();
+
+        // Keep worker two available to run the callback's tasks, but leave the
+        // timer itself to worker one. Worker zero stays in this poll.
+        let (armed, ready) = mpsc::channel();
+        on_next_park(&pool, 2, ParkPoint::AfterMessages, move || {
+            Local::current()
+                .unwrap()
+                .borrow_mut()
+                .timers_mut()
+                .defer_rescue_until(Instant::now() + TEST_TIMEOUT);
+            armed.send(()).unwrap();
+        });
+
+        assert!(pool.mailbox(2).send(Message::WakeRoot).is_ok());
+        ready.recv_timeout(TEST_TIMEOUT).unwrap();
 
         // Two tasks the root wakes into its own run queue, and two the
         // callback wakes into worker one's.
@@ -1075,10 +1126,8 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         );
 
         // Register a timer on worker one after the turn's own service, already
-        // due when it is inserted, so on worker one only the catch-up service
-        // can collect it in this turn, although a peer can rescue it first. The
-        // turn deferred its kernel service to the wait it will not reach, so it
-        // owes the catch-up.
+        // due when it is inserted. The turn deferred its kernel service to the
+        // wait it will not reach, so it owes the catch-up.
         let register = {
             let (callback, owed) = (callback.clone(), owed.clone());
             move || {
@@ -1151,17 +1200,15 @@ fn catch_up_callback_after_the_count_returns(catch_up: CatchUp) {
         // The root stays in its poll until the callback has finished.
         spin_until(|| trigger.is_done(), "the callback must finish");
 
-        // The catch-up service collected the timer in the turn that owed it, so
-        // before worker one polled again, unless a peer rescued the timer first
-        // and ran the callback on its own thread.
+        // Worker one must collect the timer before polling again.
         let (owner_thread, owed_turn) = owed.lock().expect("worker one must register the timer");
         let (ran_thread, started_turn) = callback.started.lock().expect("the callback must start");
-        if ran_thread == owner_thread {
-            assert_eq!(
-                started_turn, owed_turn,
-                "the catch-up service must run in the turn that owes it"
-            );
-        }
+        assert_eq!(ran_thread, owner_thread, "a peer rescued the timer");
+        assert_eq!(
+            started_turn, owed_turn,
+            "the catch-up service must run in the turn that owes it"
+        );
+
         for task in backlog.tasks.into_iter().chain(woken.tasks) {
             task.await.unwrap();
         }
@@ -2145,15 +2192,15 @@ fn test_dedicated_reservation_before_close_remains_counted_until_release() {
 
     let waiting_gate = gate.clone();
     let (finished, completion) = mpsc::channel();
-    let waiter = thread::spawn(move || {
+    let (waiter, waiting) = spawn_waiter(move || {
         waiting_gate.wait();
+        assert_eq!(waiting_gate.state().live, 0);
         finished.send(()).unwrap();
     });
 
-    assert!(matches!(
-        completion.try_recv(),
-        Err(mpsc::TryRecvError::Empty)
-    ));
+    waiting
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("the dedicated gate must wait for the reservation");
 
     // Releasing the last reservation permits the gate wait to finish.
     release.send(()).unwrap();
@@ -2234,7 +2281,7 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
         let (closing, closed) = mpsc::channel();
         let (release, released) = mpsc::channel();
 
-        let runner = thread::spawn(move || {
+        let (runner, waiting) = spawn_waiter(move || {
             Runner::new(config()).start(|context| async move {
                 // Ordinary task disposal follows the closure of the dedicated
                 // gate and the blocking pool. Its signal observes shutdown
@@ -2279,7 +2326,10 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
             assert!(blocking.state().closed);
             assert_eq!(blocking.state().reservations, 1);
         }
-        assert!(!runner.is_finished());
+        waiting
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("shutdown must wait for the reservation");
+
         assert_eq!(drops.load(Ordering::Relaxed), 0);
 
         // The reservation covers construction through the refused launch and
@@ -3498,7 +3548,7 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
     let (entered, entering) = mpsc::channel();
     let (release, released) = mpsc::channel();
 
-    let runner = thread::spawn(move || {
+    let (runner, waiting) = spawn_waiter(move || {
         Runner::new(config()).start(|context| async move {
             metadata.send(context.shared.dedicated.clone()).unwrap();
             let (started, starting) = oneshot::channel();
@@ -3523,7 +3573,9 @@ fn test_shutdown_waits_for_dedicated_task_destruction() {
     entering.recv_timeout(TEST_TIMEOUT).unwrap();
     assert!(gate.state().closed);
     assert_eq!(gate.state().live, 1);
-    assert!(!runner.is_finished());
+    waiting
+        .recv_timeout(TEST_TIMEOUT)
+        .expect("shutdown must wait for the reservation");
 
     release.send(()).unwrap();
     runner.join().unwrap();
@@ -3562,7 +3614,7 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
             let (publishing, publication) = mpsc::channel();
             let (release, released) = mpsc::channel();
 
-            let runner = thread::spawn(move || {
+            let (runner, waiting) = spawn_waiter(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     Runner::new(config().with_catch_panics(false)).start(move |context| {
                         let (owner, release_reservation): (
@@ -3611,7 +3663,9 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
             let (owner, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
             publication.recv_timeout(TEST_TIMEOUT).unwrap();
             assert_eq!(owner.count(), 1);
-            assert!(!runner.is_finished());
+            waiting
+                .recv_timeout(TEST_TIMEOUT)
+                .expect("shutdown must wait for the reservation");
 
             // Publish after root execution ends. It must not replace the root result.
             release.send(()).unwrap();
@@ -5688,6 +5742,7 @@ fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
             let future = {
                 let this = this.clone();
                 let queued = queued.clone();
+                let pool = shared.pool.clone();
                 poll_fn(move |_| {
                     let waker = futures::task::noop_waker();
                     let mut cx = TaskContext::from_waker(&waker);
@@ -5701,15 +5756,9 @@ fn test_shutdown_retains_a_taken_forward_until_polling_ends() {
                     assert!(Pin::new(&mut receive).poll(&mut cx).is_pending());
                     queued.store(true, Ordering::Release);
 
-                    // Teardown clears this task once worker zero has begun
-                    // its cleanup. Poll the receive again while still
-                    // mid-poll.
-                    let deadline = Instant::now() + TEST_TIMEOUT;
-
-                    while !cancelled(this.get().unwrap()) {
-                        assert!(Instant::now() < deadline, "teardown must clear the task");
-                        std::hint::spin_loop();
-                    }
+                    // Poll again after worker zero has drained its tasks while
+                    // it still holds the forward in its inbox.
+                    wait_for_drain(&pool, this.get().unwrap());
 
                     *forwarded.lock() = Some(match Pin::new(&mut receive).poll(&mut cx) {
                         Poll::Pending => "pending".into(),
@@ -6163,50 +6212,50 @@ fn test_failed_pool_worker_with_queued_runnables_shuts_down() {
     }
 }
 
-/// Pending operations registered on several pool workers leave the aggregate
-/// gauge at zero once shutdown has retired them.
+/// Each pool worker contributes its pending requests to the aggregate gauge.
 #[test]
 fn test_pending_operations_gauge_returns_to_zero_across_workers() {
-    let mut peers = Vec::new();
-    let shared = Runner::new(config().with_worker_threads(NZUsize!(4))).start(|context| {
-        let mut sockets = Vec::new();
-        for _ in 0..6 {
-            let (socket, peer) = UnixStream::pair().unwrap();
-            socket.set_nonblocking(true).unwrap();
-            sockets.push(socket);
-            peers.push(peer);
-        }
-        async move {
-            for (index, socket) in sockets.into_iter().enumerate() {
-                let task = async move {
-                    let fd: Arc<OwnedFd> = Arc::new(socket.into());
-                    let _ = Operation::register(Request::Recv(RecvRequest {
-                        fd,
-                        buf: IoBufMut::with_capacity(1),
-                        offset: 0,
-                        len: 1,
-                        exact: true,
-                        deadline: None,
-                    }))
-                    .await;
-                };
-                if index == 0 {
-                    context.child("here").spawn(move |_| task);
-                    reschedule().await;
-                } else {
-                    let (handle, _) = spawn_elsewhere(&context, task);
-                    mem::forget(handle);
-                }
-            }
+    let (here, _local_peer) = UnixStream::pair().unwrap();
+    let (there, mut remote_peer) = UnixStream::pair().unwrap();
+    here.set_nonblocking(true).unwrap();
+    there.set_nonblocking(true).unwrap();
 
-            // Let every worker submit its receive.
-            context.sleep(Duration::from_millis(20)).await;
-            assert!(context.shared.pending_operations.get() > 0);
+    let shared =
+        Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
+            let here: Arc<OwnedFd> = Arc::new(here.into());
+            let _first = register_recv(here.clone());
+            let _second = register_recv(here);
+
+            let (remote_serviced, remote_service) = oneshot::channel();
+            let (handle, _) = spawn_elsewhere(&context, async move {
+                let there: Arc<OwnedFd> = Arc::new(there.into());
+                let first = register_recv(there.clone());
+                let second = register_recv(there);
+                when_current_worker_waits(move || remote_serviced.send(()).unwrap());
+                let (first, second) = futures::join!(first, second);
+                assert!(matches!(first.unwrap(), RequestOutput::Recv(Ok((_, 1)))));
+                assert!(matches!(second.unwrap(), RequestOutput::Recv(Ok((_, 1)))));
+            });
+
+            let (local_serviced, local_service) = oneshot::channel();
+            let mailbox = context.shared.pool.mailbox(0).clone();
+            when_current_worker_waits(move || {
+                local_serviced.send(()).unwrap();
+                mailbox.unparker.unpark();
+            });
+
+            local_service.await.unwrap();
+            remote_service.await.unwrap();
+
+            assert_eq!(context.shared.pending_operations.get(), 4);
+            remote_peer.write_all(b"xy").unwrap();
+            handle.await.unwrap();
+            assert_eq!(context.shared.pending_operations.get(), 2);
+
             context.shared.clone()
-        }
-    });
+        });
+
     assert_eq!(shared.pending_operations.get(), 0);
-    drop(peers);
 }
 
 /// Every runnable is accounted for once when a full run queue overflows while a

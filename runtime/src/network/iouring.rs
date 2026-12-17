@@ -837,7 +837,7 @@ mod tests {
 
     #[test]
     fn test_unbuffered_mode() {
-        iouring::Runner::default().start(|context| async move {
+        iouring::Runner::default().start(|_| async move {
             let network = Network::new(Config {
                 read_buffer_size: 0,
                 ..Default::default()
@@ -846,25 +846,25 @@ mod tests {
             let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let addr = listener.local_addr().unwrap();
 
-            let reader = context.child("reader").spawn(move |_| async move {
-                let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
-
-                // Direct receives must leave no unread bytes in the stream buffer.
-                assert!(stream.peek(100).is_empty());
-                let buf1 = stream.recv(5).await.unwrap();
-                assert!(stream.peek(100).is_empty());
-
-                let buf2 = stream.recv(5).await.unwrap();
-                assert!(stream.peek(100).is_empty());
-
-                (buf1, buf2)
-            });
-
+            // Send both payloads before receiving so any internal buffer would
+            // coalesce them and leave unread bytes behind after the first read.
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
-            sink.send([1u8, 2, 3, 4, 5].as_slice()).await.unwrap();
-            sink.send([6u8, 7, 8, 9, 10].as_slice()).await.unwrap();
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            sink.send([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10].as_slice())
+                .await
+                .unwrap();
 
-            let (buf1, buf2) = reader.await.unwrap();
+            // Direct receives must allocate and fill no internal stream buffer.
+            assert_eq!(stream.buffer.capacity(), 0);
+            assert!(stream.peek(100).is_empty());
+            let buf1 = stream.recv(5).await.unwrap();
+            assert!(stream.buffer.is_empty());
+            assert!(stream.peek(100).is_empty());
+
+            let buf2 = stream.recv(5).await.unwrap();
+            assert!(stream.buffer.is_empty());
+            assert!(stream.peek(100).is_empty());
+
             assert_eq!(buf1.coalesce(), &[1u8, 2, 3, 4, 5]);
             assert_eq!(buf2.coalesce(), &[6u8, 7, 8, 9, 10]);
         });
@@ -989,6 +989,7 @@ mod tests {
             let reader = context.child("reader").spawn(move |_| async move {
                 let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
                 let received = stream.recv(expected.len()).await.unwrap();
+                assert!(stream.buffer.is_empty());
                 assert!(stream.peek(1).is_empty());
                 received
             });
