@@ -24,7 +24,7 @@ pub(crate) struct Limiter<E: Clock> {
     ip_rate_limiter: KeyedRateLimiter<IpAddr, E>,
     subnet_rate_limiter: KeyedRateLimiter<Subnet, E>,
     concurrency_limiter: concurrency::Limiter,
-    accepted: u32,
+    attempts: u32,
     concurrent_rate_limited: Counter,
     ip_rate_limited: Counter,
     subnet_rate_limited: Counter,
@@ -60,7 +60,7 @@ impl<E: Clock + Metrics> Limiter<E> {
                 context.child("subnet_rate_limiter"),
             ),
             concurrency_limiter: concurrency::Limiter::new(max_concurrent_handshakes),
-            accepted: 0,
+            attempts: 0,
             concurrent_rate_limited,
             ip_rate_limited,
             subnet_rate_limited,
@@ -73,12 +73,12 @@ impl<E: Clock + Metrics> Limiter<E> {
     /// IP quota still limits retries after a subnet or concurrency rejection.
     pub(crate) fn try_acquire(&mut self, ip: IpAddr) -> Option<Reservation> {
         // Cleanup the rate limiters periodically
-        if self.accepted > CLEANUP_INTERVAL {
+        if self.attempts > CLEANUP_INTERVAL {
             self.ip_rate_limiter.retain_recent();
             self.subnet_rate_limiter.retain_recent();
-            self.accepted = 0;
+            self.attempts = 0;
         }
-        self.accepted += 1;
+        self.attempts += 1;
 
         // Check whether the IP exceeds its rate limit. An attempt over this limit does not
         // charge the subnet, so an IP spends no more of the subnet quota than its own quota.
@@ -111,7 +111,7 @@ mod tests {
     use super::*;
     use commonware_runtime::{Runner as _, deterministic};
     use commonware_utils::NZU32;
-    use std::net::Ipv4Addr;
+    use std::{net::Ipv4Addr, time::Duration};
 
     fn ipv4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -255,6 +255,32 @@ mod tests {
             assert!(limiter.try_acquire(ipv4(10, 0, 2, 1)).is_none());
             assert_eq!(limiter.ip_rate_limited.get(), 1);
             assert_eq!(limiter.concurrent_rate_limited.get(), 1);
+        });
+    }
+
+    #[test]
+    fn prunes_refilled_keys_after_cleanup_interval() {
+        deterministic::Runner::default().start(|context| async move {
+            let quota = Quota::per_second(NZU32!(1));
+            let mut limiter = Limiter::new(&context, NZU32!(8), quota, quota);
+            let first = ipv4(10, 0, 1, 1);
+            let second = ipv4(10, 0, 2, 1);
+
+            // The first IP and its subnet refill before the interval ends
+            assert!(limiter.try_acquire(first).is_some());
+            context.sleep(Duration::from_secs(2)).await;
+
+            // The last attempt of the interval does not prune
+            limiter.attempts = CLEANUP_INTERVAL;
+            assert!(limiter.try_acquire(second).is_some());
+            assert_eq!(limiter.ip_rate_limiter.len(), 2);
+            assert_eq!(limiter.subnet_rate_limiter.len(), 2);
+
+            // The next attempt prunes the refilled keys and starts a new interval
+            assert!(limiter.try_acquire(second).is_none());
+            assert_eq!(limiter.ip_rate_limiter.len(), 1);
+            assert_eq!(limiter.subnet_rate_limiter.len(), 1);
+            assert_eq!(limiter.attempts, 1);
         });
     }
 }
