@@ -108,6 +108,10 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     ///
     /// This is a convenience alias for the trait bound `Storage + Clock + Metrics`
     /// that appears on nearly every type in this crate.
+    ///
+    /// A context and its descendants must share one logical storage namespace.
+    /// A storage primitive may scan a partition through the parent, open a blob
+    /// through one child, and remove it through another.
     pub trait Context:
         commonware_runtime::Storage
         + commonware_runtime::Clock

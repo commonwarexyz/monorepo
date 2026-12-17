@@ -139,12 +139,13 @@ mod tests {
         Consumer, Delivery, Fetch, Outcome, Resolution, Resolver, TargetedResolver,
     };
     use commonware_runtime::{
-        Clock, Handle, Metrics, Quota, Runner, Spawner, Storage as _, Supervisor as _,
+        Clock, Handle, Metrics, Quota, Runner, Spawner, Storage, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            drive_pending_syncs, next_pending_sync, release_next_pending_syncs,
+            DeferredRemoveContext, DelayedSyncContext, MutationFaultContext, MutationFaults,
+            PendingSyncs, RecordingContext, drive_pending_syncs, next_pending_sync,
+            release_next_pending_syncs,
         },
         telemetry::metrics::{
             MetricsExt as _,
@@ -166,12 +167,14 @@ mod tests {
         sync::Mutex,
         vec::NonEmptyVec,
     };
-    use futures::StreamExt as _;
+    use futures::{FutureExt as _, StreamExt as _};
+    use rand_core::Rng;
     use rstest::rstest;
     use std::{
         collections::BTreeMap,
         marker::PhantomData,
         num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+        panic::AssertUnwindSafe,
         sync::{
             Arc, Weak,
             atomic::{AtomicUsize, Ordering},
@@ -798,10 +801,11 @@ mod tests {
             .expect("failed to sync seeded finalizations");
     }
 
-    async fn init_seed_cache(
-        context: deterministic::Context,
+    /// Open a cache with ten views per section for persistence and pruning tests.
+    async fn init_seed_cache<R: Rng + Spawner + Metrics + Clock + Storage>(
+        context: R,
         partition_prefix: &str,
-    ) -> cache::Manager<deterministic::Context, Standard<B>, S> {
+    ) -> cache::Manager<R, Standard<B>, S> {
         cache::Manager::init(
             context.child("seed_cache"),
             cache::Config {
@@ -1079,6 +1083,14 @@ mod tests {
         #[case] _harness: PhantomData<H>,
     ) {
         harness::restart_reads_cached_finalization::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_restart_during_view_prune<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::restart_during_view_prune::<H>();
     }
 
     #[rstest]
@@ -2128,6 +2140,80 @@ mod tests {
                     .map(|block| block.inner_shared()),
                 Some(block.inner_shared()),
                 "cache should find block after loading persisted epochs"
+            );
+        });
+    }
+
+    /// Undeleted views can return after a crash. Their removal must succeed before teardown.
+    #[rstest]
+    #[case::removed(false)]
+    #[case::failed(true)]
+    #[test_traced("WARN")]
+    fn test_cache_restarts_during_view_prune_then_waits_before_epoch_destroy(#[case] fail: bool) {
+        let prefix = "prune-by-view";
+        let block = ready(make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100));
+        let digest = block.digest();
+        let round = Round::new(Epoch::zero(), View::new(1));
+        let floor = Round::new(Epoch::zero(), View::new(10));
+
+        // Prune the notarized block's section and crash before storage runs the batch.
+        let (_, checkpoint) = deterministic::Runner::timed(Duration::from_secs(10))
+            .start_and_recover(move |context| async move {
+                let (storage, deletes) = DeferredRemoveContext::new(context);
+                let cache = init_seed_cache(storage, prefix).await;
+                let (cache, receipt) = cache.put_notarized(round, digest, &block).await;
+                receipt.await.unwrap();
+                let cache = cache.prune_by_view(floor).await;
+                assert_eq!(deletes.len(), 1);
+                assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+            });
+
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            // The old block returns on replay. Applying the same floor hides it again.
+            let faults = context.storage();
+            let (recorded, calls) = RecordingContext::new(context);
+            let (storage, deletes) = DeferredRemoveContext::new(recorded);
+            let cache = init_seed_cache(storage.child("restart"), prefix)
+                .await
+                .load_persisted_epochs()
+                .await;
+            assert!(cache.find_block_matching(digest, |_| true).await.is_some());
+            let cache = cache.prune_by_view(floor).await;
+            assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+            assert_eq!(deletes.len(), 1);
+
+            // Verified blocks are destroyed first. Even their metadata must remain
+            // intact while notarized blocks still have a pending deletion.
+            calls.clear();
+            let next = Round::new(Epoch::new(1), View::zero());
+            let mut prune = std::pin::pin!(cache.prune_by_view(next));
+            assert!(futures::poll!(prune.as_mut()).is_pending());
+            assert!(calls.snapshot().removes.is_empty());
+
+            // Limit any injected failure to the notarized batch. A later removal from
+            // a sibling archive would succeed and appear in the recording.
+            faults.set_remove_rate(fail.then_some(probability!(1.0)));
+            deletes.release(&storage.inner).await;
+            faults.set_remove_rate(None);
+            if fail {
+                let Err(panic) = AssertUnwindSafe(prune).catch_unwind().await else {
+                    panic!("a failed view deletion must stop epoch teardown");
+                };
+                assert!(panic.downcast_ref::<String>().is_some_and(|msg| {
+                    msg.starts_with("view sections must be removed before epoch teardown")
+                }));
+                assert!(calls.snapshot().removes.is_empty());
+                return;
+            }
+
+            // Once the batch succeeds, teardown can start removing partitions.
+            prune.await;
+            assert!(
+                calls
+                    .snapshot()
+                    .removes
+                    .iter()
+                    .any(|(_, name)| name.is_none())
             );
         });
     }

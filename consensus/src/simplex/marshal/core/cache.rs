@@ -103,16 +103,18 @@ where
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
+        // View retention is a minimum. A restart may recover a section still being deleted.
+        // Each archive keeps the completion for epoch teardown.
         (
-            self.verified_blocks,
-            self.notarized_blocks,
-            self.notarizations,
-            self.finalizations,
+            (self.verified_blocks, _),
+            (self.notarized_blocks, _),
+            (self.notarizations, _),
+            (self.finalizations, _),
         ) = futures::try_join!(
-            self.verified_blocks.prune(min_view.get()),
-            self.notarized_blocks.prune(min_view.get()),
-            self.notarizations.prune(min_view.get()),
-            self.finalizations.prune(min_view.get()),
+            self.verified_blocks.start_prune(min_view.get()),
+            self.notarized_blocks.start_prune(min_view.get()),
+            self.notarizations.start_prune(min_view.get()),
+            self.finalizations.start_prune(min_view.get()),
         )
         .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
         debug!(min_view = %min_view, "pruned archives");
@@ -127,6 +129,34 @@ where
             .await
             .expect("failed to prune certified blocks");
         self
+    }
+
+    /// Destroy this epoch only after all four view archives have finished pruning.
+    async fn destroy(self) {
+        let Self {
+            verified_blocks: vb,
+            notarized_blocks: nb,
+            certified_blocks: cb,
+            notarizations: nv,
+            finalizations: fv,
+        } = self;
+
+        // A failed deletion in one view archive must surface before destroying any
+        // other archive in this epoch. Height pruning already waits for deletion.
+        futures::try_join!(
+            vb.wait_for_removals(),
+            nb.wait_for_removals(),
+            nv.wait_for_removals(),
+            fv.wait_for_removals(),
+        )
+        .expect("view sections must be removed before epoch teardown");
+
+        // The manager raises the persisted floor only after all five destroys succeed.
+        vb.destroy().await.expect("failed to destroy vb");
+        nb.destroy().await.expect("failed to destroy nb");
+        cb.destroy().await.expect("failed to destroy cb");
+        nv.destroy().await.expect("failed to destroy nv");
+        fv.destroy().await.expect("failed to destroy fv");
     }
 }
 
@@ -772,30 +802,15 @@ where
 
     /// Prune the view-indexed caches below the given round.
     ///
-    /// Destroy older epochs. In the round's epoch, hide earlier views immediately. Views in
-    /// the first retained section can reappear on restart.
+    /// Destroy older epochs and hide earlier views in the retained epoch. A restart can
+    /// expose a retained section's prefix or a section whose deletion was interrupted.
     pub(crate) async fn prune_by_view(mut self, round: Round) -> Self {
-        // Remove and close prunable archives from older epochs
+        // Finish destroying older epochs before publishing the new floor.
         let new_floor = round.epoch();
-        let old_epochs: Vec<Epoch> = self
-            .caches
-            .keys()
-            .copied()
-            .filter(|epoch| *epoch < new_floor)
-            .collect();
-        for epoch in old_epochs.iter() {
-            let Cache {
-                verified_blocks: vb,
-                notarized_blocks: nb,
-                certified_blocks: cb,
-                notarizations: nv,
-                finalizations: fv,
-            } = self.caches.remove(epoch).unwrap();
-            vb.destroy().await.expect("failed to destroy vb");
-            nb.destroy().await.expect("failed to destroy nb");
-            cb.destroy().await.expect("failed to destroy cb");
-            nv.destroy().await.expect("failed to destroy nv");
-            fv.destroy().await.expect("failed to destroy fv");
+        while let Some(entry) = self.caches.first_entry()
+            && *entry.key() < new_floor
+        {
+            entry.remove().destroy().await;
         }
 
         // Update metadata if necessary

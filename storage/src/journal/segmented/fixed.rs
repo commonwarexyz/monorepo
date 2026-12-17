@@ -609,6 +609,12 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Inner::preflight_restore(context, cfg, section, size).await
     }
 
+    /// Open the index writer without appending a record.
+    pub(super) async fn open_section(&mut self, section: u64) -> Result<(), Error> {
+        self.0.manager.get_or_create(section).await?;
+        Ok(())
+    }
+
     /// Append a new item to the journal in the given section.
     ///
     /// Returns the position of the item within the section (0-indexed).
@@ -702,6 +708,21 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     pub async fn sync_all(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync_all().await?;
         Ok(self)
+    }
+
+    /// Add released sections to the archive's ordered removal batch.
+    pub(super) async fn release(
+        mut self,
+        min: u64,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        Ok(self)
+    }
+
+    /// Storage for the joint batch of index and value removals.
+    pub(super) fn storage(&self) -> &E {
+        &self.0.manager.context
     }
 
     /// Remove sections below `min` and reject access to them, even if none exist yet.
