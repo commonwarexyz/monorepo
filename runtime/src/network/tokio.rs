@@ -197,6 +197,7 @@ impl crate::Stream for Stream {
             Ok(IoBufs::from(buf.freeze()))
         };
 
+        // If any bytes are missing, time the entire read, including the buffered prefix.
         let result = if buffered {
             recv.await
         } else {
@@ -462,6 +463,7 @@ mod tests {
     use commonware_macros::test_group;
     use commonware_utils::NZUsize;
     use futures::{FutureExt as _, poll};
+    use rstest::rstest;
     use std::{
         future::{pending, ready},
         pin::pin,
@@ -715,23 +717,27 @@ mod tests {
         assert!(matches!(poll!(call), Poll::Ready(Err(Error::Timeout))));
     }
 
+    /// Reusing a timer before or after its first deadline gives the next call a full timeout.
+    #[rstest]
+    // The first alarm fires six seconds into the second call.
+    #[case::still_armed(Duration::from_secs(4))]
+    // The first alarm fires while the timer is idle.
+    #[case::already_fired(Duration::from_secs(12))]
     #[tokio::test(start_paused = true)]
-    async fn test_reused_timer_has_a_fresh_deadline() {
+    async fn test_reused_timer_has_a_fresh_deadline(#[case] gap: Duration) {
+        // Complete the first call with its timer still armed.
         let timeout = Duration::from_secs(10);
-        for gap in [4, 12] {
-            // Reuse a timer both before and after its first deadline.
-            let mut timer = ReusableTimer::new(timeout);
-            timer.run(task::yield_now().map(Ok)).await.unwrap();
-            assert!(timer.sleep.is_some());
-            time::sleep(Duration::from_secs(gap)).await;
+        let mut timer = ReusableTimer::new(timeout);
+        timer.run(task::yield_now().map(Ok)).await.unwrap();
+        assert!(timer.sleep.is_some());
+        time::sleep(gap).await;
 
-            // Only the second call's deadline can time out the stalled operation.
-            let start = time::Instant::now();
-            let result = timer.run(pending::<Result<(), Error>>()).await;
-            assert!(matches!(result, Err(Error::Timeout)));
-            assert_eq!(start.elapsed(), timeout);
-            assert!(timer.sleep.is_none());
-        }
+        // Only the second call's deadline can time out the stalled operation.
+        let start = time::Instant::now();
+        let result = timer.run(pending::<Result<(), Error>>()).await;
+        assert!(matches!(result, Err(Error::Timeout)));
+        assert_eq!(start.elapsed(), timeout);
+        assert!(timer.sleep.is_none());
     }
 
     #[tokio::test(start_paused = true)]
