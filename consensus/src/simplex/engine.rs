@@ -101,7 +101,7 @@ pub struct Engine<
     batcher_mailbox: batcher::Mailbox<S, D>,
 
     resolver: resolver::Actor<E, S, B, D, T>,
-    resolver_mailbox: resolver::Mailbox<S, D>,
+    resolver_mailbox: resolver::Inbox<E, S, D>,
 }
 
 impl<

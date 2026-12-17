@@ -12,7 +12,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, Certificate, Context, Finalization, Finalize, Notarization, Notarize,
-            Nullification, Nullify, Proposal,
+            Nullification, Nullify, Proposal, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -316,11 +316,8 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 None
             }
             Floor::Finalized(finalization) => {
-                // The caller reports the floor finalization, so take it as
-                // broadcast before a later certificate at its view repeats it.
-                let view = finalization.view();
-                self.add_finalization(finalization);
-                self.broadcast_finalization(view)
+                self.add_finalization(finalization.clone());
+                Some(finalization)
             }
         }
     }
@@ -810,13 +807,6 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         Finalize::sign(self.scheme.as_ref(), candidate)
     }
 
-    /// Construct a notarization certificate once the round has quorum.
-    pub fn broadcast_notarization(&mut self, view: View) -> Option<Notarization<S, D>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_notarization())
-    }
-
     /// Return a notarization certificate, if one exists.
     pub fn notarization(&self, view: View) -> Option<&Notarization<S, D>> {
         self.views.get(&view).and_then(|round| round.notarization())
@@ -838,20 +828,6 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     /// (see [`Round::forwardable_proposal`]).
     pub fn forwardable_proposal(&self, view: View) -> Option<Proposal<D>> {
         self.views.get(&view)?.forwardable_proposal().cloned()
-    }
-
-    /// Construct a nullification certificate once the round has quorum.
-    pub fn broadcast_nullification(&mut self, view: View) -> Option<Nullification<S>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_nullification())
-    }
-
-    /// Construct a finalization certificate once the round has quorum.
-    pub fn broadcast_finalization(&mut self, view: View) -> Option<Finalization<S, D>> {
-        self.views
-            .get_mut(&view)
-            .and_then(|round| round.broadcast_finalization())
     }
 
     /// Recovers the slot spent by a local vote. Certificates need no separate recovery because the
@@ -887,31 +863,14 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         )
     }
 
-    /// Replays a journaled artifact into the appropriate round during recovery.
-    ///
-    /// Restores round-level broadcast flags (via [`Round::replay`]) and
-    /// tracking sets (`nullify_views`, `nullification_views`, and
-    /// `failed_certifications`) so that term-safety and ancestry checks work
-    /// correctly after a restart. Replaying a local notarize vote also restores
-    /// the optimistic successor prepared by live vote construction. Unlike
-    /// [`Self::add_nullification`] (which the actor's replay loop also calls,
-    /// making the `nullification_views` insert idempotent on that path), this
-    /// never advances the view.
-    pub fn replay(&mut self, artifact: &Artifact<S, D>) {
-        if let Artifact::Nullify(n) = artifact {
+    /// Restores a local decision and any binding to the parent's payload.
+    pub fn replay(&mut self, vote: &Vote<S, D>) {
+        if let Vote::Nullify(n) = vote {
             // A lower view's nullification can skip this vote's view during replay.
             self.nullify_views.insert(n.view());
             if n.view() == self.view {
                 self.nullify_vote = Some(Box::new(n.clone()));
             }
-        }
-        if let Artifact::Nullification(n) = artifact {
-            self.nullification_views.insert(n.view());
-        }
-        if matches!(artifact, Artifact::Certification(_, false))
-            && artifact.view() > self.last_finalized
-        {
-            self.failed_certifications.insert(artifact.view());
         }
 
         // Replay visits parents before children. A parent round without a direct certificate still
@@ -922,7 +881,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         // so it is not checked against the local vote, and that certificate does not cancel a
         // handoff build that rests on the child. The build stops only once a nullification in its
         // term invalidates the ancestry or this node votes to nullify the view it waits in.
-        let binding = if let Artifact::Notarize(notarize) = artifact {
+        let binding = if let Vote::Notarize(notarize) = vote {
             self.views
                 .get(&notarize.proposal.parent)
                 .filter(|parent| !parent.is_directly_notarized())
@@ -931,13 +890,13 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         } else {
             None
         };
-        let round = self.create_round(artifact.view());
-        round.replay(artifact);
+        let round = self.create_round(vote.view());
+        round.replay(vote);
         if let Some((proposal, parent_payload)) = binding {
             round.set_verifying(proposal, parent_payload);
         }
-        if matches!(artifact, Artifact::Notarize(_)) {
-            self.prepare_optimistic_successor(artifact.view());
+        if matches!(vote, Vote::Notarize(_)) {
+            self.prepare_optimistic_successor(vote.view());
         }
     }
 
@@ -1182,11 +1141,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
     /// Returns the ancestry fetch a verification error justifies, if any.
     ///
-    /// An uncertified parent inside the optimistic issuance window is pending,
-    /// not missing: its certificate is still forming from live vote traffic,
-    /// so there is nothing to fetch yet. If we fall behind, our issuance
-    /// anchor freezes and newer proposals leave the window (see
-    /// [`Self::in_issuance_window`]), so the fetch resumes.
+    /// A parent with a local notarization awaits certification. Inside the
+    /// optimistic issuance window its votes may still be arriving. If we fall
+    /// behind, the issuance anchor freezes and newer proposals leave the window
+    /// (see [`Self::in_issuance_window`]), so missing parents are fetched again.
     fn resolve_ancestry(&self, err: &ParentPayloadError) -> Option<(View, Kind)> {
         match err {
             ParentPayloadError::MissingNullification { missing_view, .. } => {
@@ -1196,7 +1154,10 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
                 proposal_view,
                 parent_view,
             } => {
-                if self.in_issuance_window(*proposal_view) {
+                // Verification can run before the resolver hears about the parent.
+                if self.notarization(*parent_view).is_some()
+                    || self.in_issuance_window(*proposal_view)
+                {
                     return None;
                 }
                 Some((*parent_view, Kind::Notarization))
@@ -2300,7 +2261,7 @@ mod tests {
     }
 
     #[test]
-    fn certificate_candidates_respect_force_flag() {
+    fn certificate_insertion_suppresses_duplicates() {
         let runtime = deterministic::Runner::default();
         runtime.start(|mut context| async move {
             let namespace = b"ns".to_vec();
@@ -2328,23 +2289,15 @@ mod tests {
             let notarize_proposal =
                 Proposal::new(notarize_round, GENESIS_VIEW, Sha256Digest::from([50u8; 32]));
             let notarization = build_notarization(&verifier, &schemes, &notarize_proposal);
-            state.add_notarization(notarization);
-
-            // Produce candidate once
-            assert!(state.broadcast_notarization(notarize_view).is_some());
-            assert!(state.broadcast_notarization(notarize_view).is_none());
-            assert!(state.notarization(notarize_view).is_some());
+            assert!(state.add_notarization(notarization.clone()).0);
+            assert!(!state.add_notarization(notarization).0);
 
             // Add nullification
             let nullify_view = View::new(4);
             let nullify_round = Rnd::new(Epoch::new(11), nullify_view);
             let nullification = build_nullification(&verifier, &schemes, nullify_round);
-            state.add_nullification(nullification);
-
-            // Produce candidate once
-            assert!(state.broadcast_nullification(nullify_view).is_some());
-            assert!(state.broadcast_nullification(nullify_view).is_none());
-            assert!(state.nullification(nullify_view).is_some());
+            assert!(state.add_nullification(nullification.clone()));
+            assert!(!state.add_nullification(nullification));
 
             // Add finalization
             let finalize_view = View::new(5);
@@ -2352,12 +2305,8 @@ mod tests {
             let finalize_proposal =
                 Proposal::new(finalize_round, GENESIS_VIEW, Sha256Digest::from([51u8; 32]));
             let finalization = build_finalization(&verifier, &schemes, &finalize_proposal);
-            state.add_finalization(finalization);
-
-            // Produce candidate once
-            assert!(state.broadcast_finalization(finalize_view).is_some());
-            assert!(state.broadcast_finalization(finalize_view).is_none());
-            assert!(state.finalization(finalize_view).is_some());
+            assert!(state.add_finalization(finalization.clone()).0);
+            assert!(!state.add_finalization(finalization).0);
         });
     }
 
@@ -3854,13 +3803,10 @@ mod tests {
                 Sha256Digest::from([94u8; 32]),
             );
             assert!(state.set_proposal(View::new(2), &child));
-            // With the lookahead disabled, no view is inside the issuance
-            // window, so verification requests the uncertified parent's
-            // notarization from the leader.
-            assert!(matches!(
-                state.try_verify(),
-                Verify::Resolve { view, kind: Kind::Notarization, .. } if view == View::new(1)
-            ));
+
+            // The parent is already here. Without lookahead, verification waits for
+            // certification even before the resolver learns of the notarization.
+            assert!(matches!(state.try_verify(), Verify::Wait));
 
             let child_notarization = build_notarization(&verifier, &schemes, &child);
             assert!(state.add_notarization(child_notarization).0);
@@ -5053,7 +4999,7 @@ mod tests {
 
             // Restore a rejected certification for the ancestor. It must veto
             // the descendant's otherwise certificate-backed ancestry.
-            state.replay(&Artifact::Certification(ancestor.round, false));
+            assert!(state.certified(ancestor.view(), false).is_some());
             assert!(
                 state
                     .optimistic_ancestry_payload(descendant.view())
@@ -6303,7 +6249,7 @@ mod tests {
             assert_eq!(state.leader_index(view), Some(Participant::new(0)));
 
             // Replay our own notarize vote.
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
 
             // Proposal should be restored in the round.
             let round = state.views.get(&view).expect("replayed round must exist");
@@ -6397,7 +6343,7 @@ mod tests {
                 config(schemes[local_idx].clone(), elector),
             );
             restarted.set_genesis(test_genesis());
-            restarted.replay(&Artifact::Notarize(local_vote));
+            restarted.replay(&Vote::Notarize(local_vote));
             assert!(restarted.set_proposal(View::new(2), &child));
 
             // Replay must restore the ancestry gate that admitted the child on
@@ -6488,12 +6434,11 @@ mod tests {
             let local_vote = Notarize::sign(&local_scheme, proposal_a).unwrap();
 
             // Replay local notarize vote
-            state.replay(&Artifact::Notarize(local_vote.clone()));
+            state.replay(&Vote::Notarize(local_vote.clone()));
 
-            // Add conflicting notarization certificate and replay
+            // Apply a conflicting notarization.
             let conflicting = build_notarization(&verifier, &other_schemes[..3], &proposal_b);
             state.add_notarization(conflicting.clone());
-            state.replay(&Artifact::Notarization(conflicting.clone()));
 
             // Shouldn't finalize the certificate's proposal (proposal_b)
             assert!(state.construct_finalize(view).is_none());
@@ -6513,9 +6458,8 @@ mod tests {
                 },
             );
             restarted.set_genesis(test_genesis());
-            restarted.replay(&Artifact::Notarize(local_vote));
-            restarted.add_notarization(conflicting.clone());
-            restarted.replay(&Artifact::Notarization(conflicting));
+            restarted.replay(&Vote::Notarize(local_vote));
+            restarted.add_notarization(conflicting);
 
             // Shouldn't finalize the certificate's proposal (proposal_b)
             assert!(restarted.construct_finalize(view).is_none());
@@ -6565,7 +6509,7 @@ mod tests {
                 Sha256Digest::from([1u8; 32]),
             );
             let local_vote = Notarize::sign(&schemes[1], proposal_x).unwrap();
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
 
             // The rebuilt batcher re-forwards the leader's notarize, now
             // carrying the conflicting proposal.
@@ -6672,8 +6616,7 @@ mod tests {
             restarted.set_genesis(test_genesis());
             assert!(restarted.set_proposal(View::new(2), &descendant));
             assert!(restarted.verified(View::new(2)));
-            restarted.add_notarization(notarization.clone());
-            restarted.replay(&Artifact::Notarization(notarization));
+            restarted.add_notarization(notarization);
 
             // The descendant certificate alone does not restore the ancestor:
             // optimistic ancestry needs our own replayed notarize vote.
@@ -6683,7 +6626,7 @@ mod tests {
                     .is_none()
             );
 
-            restarted.replay(&Artifact::Notarize(local_vote));
+            restarted.replay(&Vote::Notarize(local_vote));
             assert_eq!(
                 restarted.optimistic_ancestry_payload(View::new(1)).copied(),
                 Some(Sha256Digest::from([121u8; 32]))
@@ -7343,9 +7286,8 @@ mod tests {
             assert!(added);
             assert!(state.certified(parent_view, true).is_some());
 
-            let nullification =
-                build_nullification(&verifier, &schemes, Rnd::new(Epoch::new(1), View::new(2)));
-            state.replay(&Artifact::Nullification(nullification));
+            // Exercise the parent rule inside the term, before the term jump.
+            state.nullification_views.insert(View::new(2));
 
             assert!(state.enter_view(View::new(3)));
             state.set_leader(View::new(3), None);
@@ -7538,8 +7480,8 @@ mod tests {
             4,
         );
         for artifact in journal {
-            state.replay(artifact);
             match artifact {
+                Artifact::Notarize(vote) => state.replay(&Vote::Notarize(vote.clone())),
                 Artifact::Notarization(notarization) => {
                     assert!(state.add_notarization(notarization.clone()).0);
                 }
@@ -8017,10 +7959,10 @@ mod tests {
             // The journal holds an early vote issued before the restart.
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
 
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
             assert!(state.add_notarization(tip_notarization).0);
@@ -8070,13 +8012,12 @@ mod tests {
             // the child vote replays on a notarized but uncertified tip.
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[0], tip.clone()).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
-            state.replay(&Artifact::Notarization(tip_notarization.clone()));
             assert!(state.add_notarization(tip_notarization).0);
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[0], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
             assert!(
                 state
                     .views
@@ -8086,7 +8027,6 @@ mod tests {
                     .is_none()
             );
             let child_notarization = build_notarization(&verifier, &schemes, &child);
-            state.replay(&Artifact::Notarization(child_notarization.clone()));
             assert!(state.add_notarization(child_notarization).0);
 
             // Only the tip may cross the certification barrier first, and the child cannot
@@ -8123,7 +8063,7 @@ mod tests {
         assert!(state.add_nullification(nullification));
         let ours = fetch_proposal(6, 4, 61);
         let vote = Notarize::sign(&schemes[signer], ours).expect("local notarize vote");
-        state.replay(&Artifact::Notarize(vote));
+        state.replay(&Vote::Notarize(vote));
 
         let conflicting = fetch_proposal(6, 5, 62);
         let others: Vec<_> = schemes
@@ -8264,7 +8204,7 @@ mod tests {
 
             // Replaying the vote must restore both the early leader and
             // the outgoing tip as usable handoff ancestry.
-            state.replay(&Artifact::Notarize(local_vote));
+            state.replay(&Vote::Notarize(local_vote));
             assert_eq!(state.leader_index(View::new(6)), Some(Participant::new(3)));
             let ctx = state
                 .try_propose()
@@ -8310,11 +8250,11 @@ mod tests {
             let certified = certify_view_4(&mut state, &verifier, &schemes);
             let tip = fetch_proposal(5, 4, 65);
             let tip_vote = Notarize::sign(&schemes[3], tip).expect("tip vote");
-            state.replay(&Artifact::Notarize(tip_vote));
+            state.replay(&Vote::Notarize(tip_vote));
 
             let child = fetch_proposal(6, 5, 66);
             let child_vote = Notarize::sign(&schemes[3], child.clone()).expect("child vote");
-            state.replay(&Artifact::Notarize(child_vote));
+            state.replay(&Vote::Notarize(child_vote));
 
             assert!(state.try_propose().is_none());
             assert!(state.construct_notarize(View::new(6)).is_none());
@@ -8837,10 +8777,7 @@ mod tests {
         runtime.start(|mut context| async move {
             let (
                 Fixture {
-                    participants,
-                    schemes,
-                    verifier,
-                    ..
+                    schemes, verifier, ..
                 },
                 mut state,
             ) = setup_state_with(
@@ -8860,9 +8797,8 @@ mod tests {
             assert_eq!(state.leader_index(View::new(6)), None);
             assert!(state.try_propose().is_none());
 
-            // The validator learns the incoming leader from the tip's notarization, so a
-            // proposal that arrives first waits for it. Either way, the validator then
-            // requests the tip's certificate from the incoming leader before verifying.
+            // The tip's notarization identifies the incoming leader. A proposal
+            // that arrives first must wait for it.
             let tip_notarization = build_notarization(&verifier, &schemes, &tip);
             let child = fetch_proposal(6, 5, 66);
             match arrival {
@@ -8876,20 +8812,9 @@ mod tests {
                     assert!(state.set_proposal(View::new(6), &child));
                 }
             }
-            let leader =
-                participants[usize::from(state.leader_index(View::new(6)).unwrap())].clone();
-            assert!(matches!(
-                state.try_verify(),
-                Verify::Resolve {
-                    proposal,
-                    view,
-                    kind: Kind::Notarization,
-                    target,
-                }
-                    if proposal == View::new(6)
-                        && view == View::new(5)
-                        && target == leader
-            ));
+
+            // The local notarization rules out a fetch in either order.
+            assert!(matches!(state.try_verify(), Verify::Wait));
 
             assert!(state.certified(View::new(5), true).is_some());
             let Verify::Ready(ctx, proposal) = state.try_verify() else {
@@ -9921,10 +9846,7 @@ mod tests {
             assert!(state.set_proposal(View::new(2), &proposal_v2));
             let notarization_v2 = build_notarization(&verifier, &schemes, &proposal_v2);
             assert!(state.add_notarization(notarization_v2).0);
-            state.replay(&Artifact::Certification(
-                Rnd::new(Epoch::new(1), View::new(2)),
-                true,
-            ));
+            assert!(state.certified(View::new(2), true).is_some());
 
             assert!(
                 state.construct_finalize(View::new(2)).is_none(),
@@ -10025,7 +9947,7 @@ mod tests {
             let nullify =
                 Nullify::sign::<Sha256Digest>(&schemes[0], Rnd::new(Epoch::new(1), View::new(1)))
                     .expect("nullify");
-            restarted.replay(&Artifact::Nullify(nullify));
+            restarted.replay(&Vote::Nullify(nullify));
 
             let proposal_v1 = Proposal::new(
                 Rnd::new(Epoch::new(1), View::new(1)),
@@ -10034,7 +9956,7 @@ mod tests {
             );
             let local_notarize_v1 =
                 Notarize::sign(&schemes[0], proposal_v1.clone()).expect("local notarize");
-            restarted.replay(&Artifact::Notarize(local_notarize_v1));
+            restarted.replay(&Vote::Notarize(local_notarize_v1));
             let notarization_v1 = build_notarization(&verifier, &schemes, &proposal_v1);
             assert!(restarted.add_notarization(notarization_v1).0);
             assert!(restarted.certified(View::new(1), true).is_some());
@@ -10086,7 +10008,7 @@ mod tests {
                 .construct_nullify(View::new(1), TimeoutReason::LeaderTimeout)
                 .expect("timeout nullify should exist");
             assert!(!was_retry);
-            let nullify_artifact = Artifact::Nullify(nullify);
+            let nullify_artifact = Vote::Nullify(nullify);
 
             let finalized_view = View::new(10);
             let finalized_proposal = Proposal::new(
@@ -10095,7 +10017,6 @@ mod tests {
                 Sha256Digest::from([10u8; 32]),
             );
             let finalization = build_finalization(&verifier, &schemes, &finalized_proposal);
-            let finalization_artifact = Artifact::Finalization(finalization.clone());
             state.add_finalization(finalization.clone());
             assert_eq!(state.last_finalized(), finalized_view);
             assert_eq!(state.min_active(), View::new(8));
@@ -10152,7 +10073,6 @@ mod tests {
             );
             restarted.set_genesis(test_genesis());
             restarted.replay(&nullify_artifact);
-            restarted.replay(&finalization_artifact);
             restarted.add_finalization(finalization);
             assert_eq!(restarted.last_finalized(), finalized_view);
 
@@ -10361,7 +10281,7 @@ mod tests {
             after.set_genesis(test_genesis());
             let artifact = Artifact::Nullify(first_nullify.clone());
             assert_eq!(after.recover_artifact(&artifact), Some(0));
-            after.replay(&artifact);
+            after.replay(&Vote::Nullify(first_nullify.clone()));
             assert_eq!(schemes_after[0].next_slot(), Some(1));
 
             // The first retry after replay must reuse the vote without spending slot 1.
