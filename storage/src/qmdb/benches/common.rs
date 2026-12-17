@@ -67,8 +67,8 @@ pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Ray
 /// partitioned ordered index's cursor (get_mut/find/update) on apply.
 pub type AnyOFixP256Db<F> = OFixP256<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 /// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3) and [FourCap]
-/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). The inline-SoA config
-/// for very large key sets (P=2 spills past ~33M entries), used by the `scale` bench.
+/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). Used by the
+/// `scale` bench for very large key sets.
 #[allow(dead_code)]
 pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, FourCap, 3, Rayon>;
 /// Unordered "any" DB with a partitioned key index (65,536 partitions, P=2), used by the
