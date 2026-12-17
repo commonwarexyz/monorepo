@@ -792,6 +792,16 @@ impl Neon for NativeArmV9 {
         self.0.sha256_su1(a, b, c)
     }
 
+    #[inline]
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        self.0.u32_eq(a, b)
+    }
+
+    #[inline]
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        self.0.u64_eq(a, b)
+    }
+
     type U32Half = <NativeNeon as Neon>::U32Half;
 
     #[inline]

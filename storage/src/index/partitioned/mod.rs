@@ -2,7 +2,7 @@
 //! selected by a fixed-size `P`-byte prefix of the key.
 //!
 //! Two variants share this partitioning:
-//! - [`ordered`] keeps each partition as sorted struct-of-arrays. Eliding the shared prefix from
+//! - [`ordered`] stores sorted leaves of parallel key and value arrays. Eliding the shared prefix from
 //!   the stored keys makes it dense per key, so partitioning lowers the average bytes/key (by the
 //!   prefix length) once the fixed per-partition overhead is amortized over enough keys.
 //! - [`unordered`] keeps each partition as a hash sub-index. Due to struct element alignment this
@@ -18,17 +18,16 @@
 //! 1-byte prefix (256 partitions) can suit smaller datasets. Prefixes larger than 3 bytes are
 //! impractical and fail to compile.
 //!
-//! For the [`ordered`] variant a smaller prefix also lowers the point at which partitions spill to a
-//! `BTreeMap` (see its docs): a `P=1` index is guaranteed to spill once it holds more than 130,816
-//! entries, so prefer `P=2` or higher when keeping ordered access mostly inline matters at that
-//! scale.
+//! In the [`ordered`] index, larger partitions split into sorted leaves. A longer
+//! prefix reduces the number of leaves to search per partition at the cost of more
+//! partition headers.
 //!
 //! Because the `P` prefix bytes already distinguish partitions, the translator only needs enough
 //! suffix bytes to keep collisions rare within a partition (`P + N` total prefix bytes). With
 //! `P=3`, [`FourCap`](crate::translator::FourCap) already indexes a 7-byte (56-bit) key prefix
 //! while storing 4-byte `u32` keys instead of 8-byte `u64` keys under
 //! [`EightCap`](crate::translator::EightCap), saving 4 bytes per entry in the [`ordered`]
-//! struct-of-arrays key vectors.
+//! leaf key vectors.
 
 pub mod ordered;
 pub mod unordered;
