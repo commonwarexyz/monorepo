@@ -1174,6 +1174,23 @@ mod tests {
         .unwrap();
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn queued_directory_panic_aborts_without_a_caller() {
+        guard::tests::assert_aborts("directory", "directory job failed", || {
+            Runner::default().start(|_| async {
+                let directory = env::temp_dir().join(format!("queued_panic_{}", random_suffix()));
+                let storage = Storage::new(Config::new(directory, Layout::ALL));
+                let turn = storage.queue("partition").lock_owned().await;
+                let job =
+                    storage.dispatch("partition", drop::<()>, |_| panic!("directory job failed"));
+                assert!(job.now_or_never().is_none());
+                drop(turn);
+                storage.drain().await;
+            });
+        });
+    }
+
     /// An operation that queued behind another runs when its turn comes although its caller
     /// stopped polling it or dropped it, so it does not hold up the operations behind it.
     #[tokio::test]

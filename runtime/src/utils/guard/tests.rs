@@ -25,7 +25,10 @@ pub(crate) fn assert_aborts(case: &str, marker: &str, run: impl FnOnce()) {
         return;
     }
 
-    let mut child = Command::new(env::current_exe().unwrap())
+    // These children abort by design. Suppress core files in the child only.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", r#"ulimit -c 0 && exec "$@""#, "abort-test"])
+        .arg(env::current_exe().unwrap())
         .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
         .env(CASE, case)
         .stderr(Stdio::piped())
@@ -277,9 +280,48 @@ fn deterministic_child_panic_ends_run() {
     });
 }
 
+// Occupy the only blocking worker until the second task is cancelled. Its
+// factory runs, but the user future must be destroyed without being polled.
+fn queued_drop<R: Runner>(runner: R)
+where
+    R::Context: Spawner,
+{
+    runner.start(|ctx| async move {
+        let (started, ready) = oneshot::channel();
+        let (release, wait) = oneshot::channel();
+        let first = ctx.child("busy").shared(true).spawn(move |_| async move {
+            started.send(()).unwrap();
+            wait.await.unwrap();
+        });
+        ready.await.unwrap();
+        let queued = ctx.child("queued").shared(true).spawn(|_| {
+            let guard = FailOnDrop;
+            async move {
+                let _guard = guard;
+                std::process::exit(86);
+            }
+        });
+        queued.abort();
+        release.send(()).unwrap();
+        first.await.unwrap();
+        let _ = queued.await;
+    });
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn unpolled_task_drop_aborts() {
+    assert_aborts("tokio_queued", "escaped destructor panic", || {
+        queued_drop(tokio::Runner::new(
+            tokio::Config::new().with_max_blocking_threads(std::num::NonZeroUsize::MIN),
+        ));
+    });
+    #[cfg(target_os = "linux")]
+    assert_aborts("iouring_queued", "escaped destructor panic", || {
+        queued_drop(crate::iouring::Runner::new(
+            crate::iouring::Config::new().with_max_blocking_threads(std::num::NonZeroU32::MIN),
+        ));
+    });
     assert_aborts("unpolled", "escaped destructor panic", || {
         let guard = FailOnDrop;
         drop(super::task(async move { drop(guard) }));
