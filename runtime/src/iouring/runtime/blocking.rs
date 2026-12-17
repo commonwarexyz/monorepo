@@ -545,6 +545,8 @@ impl IoWorker {
         };
         self.stop.store(true, Ordering::Release);
         let _ = self.mailbox.send(Message::WakeRoot);
+        #[cfg(test)]
+        tests::before_io_join();
         thread
             .join()
             .expect("blocking I/O worker catches all failures");
@@ -616,6 +618,30 @@ mod tests {
 
         /// Keep the blocking pool after a failed minimum thread launch.
         static BLOCKING_KEPT: RefCell<Option<Arc<blocking::Pool>>> = const { RefCell::new(None) };
+
+        /// One-shot signal for the blocking I/O worker join on this thread.
+        static IO_JOIN_WAITING: RefCell<Option<mpsc::Sender<()>>> = const { RefCell::new(None) };
+    }
+
+    /// Signal right before joining the blocking I/O worker thread.
+    pub(super) fn before_io_join() {
+        if let Some(waiting) = IO_JOIN_WAITING.with(RefCell::take) {
+            let _ = waiting.send(());
+        }
+    }
+
+    /// Run a closure on a fresh thread armed to signal right before joining the
+    /// blocking I/O worker.
+    fn spawn_io_join_waiter<T: Send + 'static>(
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> (thread::JoinHandle<T>, mpsc::Receiver<()>) {
+        let (waiting, observed) = mpsc::channel();
+        let waiter = thread::spawn(move || {
+            IO_JOIN_WAITING.with(|slot| *slot.borrow_mut() = Some(waiting));
+            run()
+        });
+
+        (waiter, observed)
     }
 
     /// Inject a launch failure while the caller holds the blocking pool lock.
@@ -1169,6 +1195,7 @@ mod tests {
         let kept = Runner::new(cfg).start(|context| async move {
             let (entered, entering) = oneshot::channel();
             let (waker, closed) = signal(None, false);
+            let waiting = arm_waiter();
             spawn(&context, move |context| async move {
                 let (blob, _) = context.open("partition", b"busy").await.unwrap();
                 blob.write_at(0, b"early", WriteOptions::default())
@@ -1178,11 +1205,13 @@ mod tests {
                 closed.recv_timeout(TEST_TIMEOUT).unwrap();
                 assert!(context.shared.blocking.state().closed && context.shared.pool.is_stopped());
 
-                // Allow an early stop to close the blocking I/O mailbox.
-                let deadline = Instant::now() + Duration::from_millis(50);
-                while context.shared.blocking_io.is_open() && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
+                // Wait until worker zero blocks in `Pool::wait`, proving
+                // shutdown has not stopped the blocking I/O worker early.
+                waiting
+                    .recv_timeout(TEST_TIMEOUT)
+                    .expect("worker zero must wait for blocking tasks before stopping I/O");
+
+                assert!(context.shared.blocking_io.is_open());
 
                 // The task is aborted. Poll without yielding until the read
                 // finishes, then register a retained write before yielding.
@@ -1439,29 +1468,40 @@ mod tests {
     #[test]
     fn test_runner_waits_for_the_blocking_io_worker() {
         let (metadata, received) = mpsc::channel();
-        let runner = thread::spawn(move || {
-            Runner::new(config()).start(|context| async move {
-                let release = spawn(&context, |_| async { hold_io(false).1 })
-                    .await
-                    .unwrap();
-                metadata.send((release, services(&context))).unwrap();
-            });
+        let released = Arc::new(AtomicBool::new(false));
+        let (runner, joining) = spawn_io_join_waiter({
+            let released = released.clone();
+            move || {
+                Runner::new(config()).start(|context| async move {
+                    let release = spawn(&context, |_| async { hold_io(false).1 })
+                        .await
+                        .unwrap();
+
+                    metadata.send((release, services(&context))).unwrap();
+                });
+
+                assert!(
+                    released.load(Ordering::Acquire),
+                    "runner returned before the blocking I/O worker was released"
+                );
+            }
         });
 
         // The blocking I/O worker is still held after all tasks and blocking
-        // threads have finished.
+        // threads have finished and worker zero has reached the I/O join.
         let (release, (pool, shared)) = received.recv_timeout(TEST_TIMEOUT).unwrap();
-        spin_until(
-            || {
-                let state = pool.state();
-                state.closed && state.reservations == 0 && state.threads == 0
-            },
-            "the blocking threads' exit",
-        );
+        joining
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("the runner must wait to join the blocking I/O worker");
 
-        thread::sleep(Duration::from_millis(50));
+        {
+            let state = pool.state();
+            assert!(state.closed && state.reservations == 0 && state.threads == 0);
+        }
+
         assert!(!runner.is_finished());
         assert!(shared.upgrade().is_some());
+        released.store(true, Ordering::Release);
         drop(release);
         runner.join().unwrap();
         assert_stopped((pool, shared));
@@ -1955,37 +1995,52 @@ mod tests {
         let (paused, pausing) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let (metadata, received) = mpsc::channel();
-        let runner = thread::spawn(move || {
-            Runner::new(config()).start(|context| async move {
-                spawn(&context, |_| async {}).await.unwrap();
+        let exited = Arc::new(AtomicBool::new(false));
+        let (runner, waiting) = spawn_waiter({
+            let exited = exited.clone();
+            move || {
+                let fault = Runner::new(config()).start(|context| async move {
+                    spawn(&context, |_| async {}).await.unwrap();
 
-                until_blocking_idle(&context).await;
+                    until_blocking_idle(&context).await;
 
-                // Hold the idle thread once closure wakes it to exit.
-                let fault = inject_worker_fault(
-                    FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
-                    WorkerFault::BeforeBlockingExit(Box::new(move || {
-                        paused.send(()).unwrap();
-                        let _ = released.recv_timeout(TEST_TIMEOUT);
-                    })),
+                    // Hold the idle thread once closure wakes it to exit.
+                    let fault = inject_worker_fault(
+                        FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+                        WorkerFault::BeforeBlockingExit(Box::new(move || {
+                            paused.send(()).unwrap();
+                            let _ = released.recv_timeout(TEST_TIMEOUT);
+                        })),
+                    );
+
+                    metadata.send(context.shared.blocking.clone()).unwrap();
+                    fault
+                });
+
+                assert!(
+                    exited.load(Ordering::Acquire),
+                    "runner returned before the blocking thread was released"
                 );
 
-                metadata.send(context.shared.blocking.clone()).unwrap();
                 fault
-            })
+            }
         });
 
-        // The held thread has not exited, so the runner cannot return, although
-        // every task has finished.
+        // The held thread has not exited, so the runner blocks in `Pool::wait`,
+        // although every task has finished.
         let pool = received.recv_timeout(TEST_TIMEOUT).unwrap();
         pausing.recv_timeout(TEST_TIMEOUT).unwrap();
-        thread::sleep(Duration::from_millis(50));
+        waiting
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("the runner must wait for blocking threads to exit");
+
         assert!(!runner.is_finished());
         {
             let state = pool.state();
             assert_eq!((state.reservations, state.slots, state.threads), (0, 0, 1));
         }
 
+        exited.store(true, Ordering::Release);
         release.send(()).unwrap();
         drop(runner.join().unwrap());
         assert_eq!(pool.state().threads, 0);

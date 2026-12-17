@@ -10,6 +10,7 @@ use super::{
                 tests::{fail_after_completion, in_flight, make_file, on_service_while_acquiring},
             },
             park::{Unparker, tests::waiting},
+            proxy::tests::tickets_admitted,
             request::{RecvRequest, Request, RequestOutput, SyncRequest},
             waiter::{Observer, WaiterId},
         },
@@ -647,6 +648,13 @@ pub(super) fn spawn_waiter<T: Send + 'static>(
     (waiter, observed)
 }
 
+/// Arm a one-shot signal for the first reservation wait on the calling thread.
+pub(super) fn arm_waiter() -> mpsc::Receiver<()> {
+    let (waiting, observed) = mpsc::channel();
+    WAITING.with(|slot| *slot.borrow_mut() = Some(waiting));
+    observed
+}
+
 /// Signal under the gate lock so the final release cannot race ahead of the
 /// condition variable's atomic unlock and wait.
 pub(super) fn before_reservation_wait() {
@@ -944,6 +952,36 @@ async fn every_worker_waits(pool: &Arc<Pool>) {
     });
     idle.await.unwrap();
     watcher.join().unwrap();
+}
+
+/// Wait inside a dedicated or blocking task until every prefetch read it
+/// registered has completed into its unobserved result slot or forwarding
+/// channel.
+async fn wait_until_reads_land(context: &Context, dedicated: bool) {
+    let deadline = Instant::now() + TEST_TIMEOUT;
+    poll_fn(|cx| {
+        let landed = if dedicated {
+            Local::current().unwrap().borrow().driver().is_empty()
+        } else {
+            tickets_admitted()
+                && !context.shared.blocking_io.has_mail()
+                && context.shared.pending_operations.get() == 0
+                && waiting(&context.shared.blocking_io.unparker)
+        };
+
+        if landed {
+            Poll::Ready(())
+        } else {
+            assert!(Instant::now() < deadline, "prefetch reads must land");
+            if !dedicated {
+                thread::yield_now();
+            }
+
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    })
+    .await;
 }
 
 /// Idle tasks a test wakes when it chooses. Each records its waker on its first
@@ -5075,28 +5113,66 @@ fn test_operation_and_sleep_follow_their_task_to_another_worker() {
 #[test]
 fn test_wake_on_a_pool_worker_keeps_the_task_there() {
     Runner::new(config().with_worker_threads(NZUsize!(3))).start(|context| async move {
+        let (ready, started) = oneshot::channel::<()>();
         let (wake, woken) = oneshot::channel::<()>();
         let polled_on = Arc::new(Mutex::new(None));
 
-        // The sleeper waits on worker zero until the wake.
+        // The sleeper polls once on worker zero and waits until the wake.
         let sleeper = context.child("sleeper").spawn({
             let polled_on = polled_on.clone();
             move |_| async move {
-                woken.await.unwrap();
+                let mut ready = Some(ready);
+                let mut woken = pin!(woken);
+                poll_fn(|cx| {
+                    let result = woken.as_mut().poll(cx);
+                    if let Some(ready) = ready.take() {
+                        assert!(result.is_pending());
+                        ready.send(()).unwrap();
+                    }
+
+                    result
+                })
+                .await
+                .unwrap();
+
                 *polled_on.lock() = Some(thread::current().id());
             }
         });
-        reschedule().await;
 
-        // The waker runs on another worker, wakes the sleeper, and keeps its
-        // worker busy while another worker stays parked.
+        started.await.unwrap();
+        let pool = context.shared.pool.clone();
+        spin_until(
+            || is_waiting(&pool, 1) && is_waiting(&pool, 2),
+            "peer workers must park before the wake",
+        );
+
+        // The waker runs on a peer worker, wakes the sleeper into its own run
+        // queue, and stays mid-poll while the third worker drains the global
+        // queue and searches peer queues before parking again.
+        let (woke_tx, woke_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
         let (waker, waker_thread) = spawn_elsewhere(&context, async move {
+            let Role::Pool(index) = Local::current().unwrap().borrow().role() else {
+                unreachable!("pool worker expected");
+            };
+
             wake.send(()).unwrap();
-            let until = Instant::now() + Duration::from_millis(100);
-            while Instant::now() < until {
-                std::hint::spin_loop();
-            }
+            woke_tx.send(index).unwrap();
+            release_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         });
+
+        let waker_index = woke_rx.recv_timeout(TEST_TIMEOUT).unwrap();
+        let idle_peer = 3 - waker_index;
+        let (sentinel, sentinel_thread) = spawn_elsewhere(&context, async {});
+        assert_ne!(sentinel_thread, waker_thread);
+        sentinel.await.unwrap();
+        spin_until(
+            || is_waiting(&pool, idle_peer),
+            "the third worker must park after searching",
+        );
+
+        assert!(polled_on.lock().is_none());
+        release_tx.send(()).unwrap();
         waker.await.unwrap();
         sleeper.await.unwrap();
         assert_eq!(*polled_on.lock(), Some(waker_thread));
@@ -7015,7 +7091,7 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
     #[values(false, true)] landed: bool,
 ) {
     use crate::{
-        Clock as _, ReadOptions,
+        ReadOptions,
         buffer::paged::{CHECKSUM_SIZE, CacheRef, Writer},
     };
     use bytes::Buf as _;
@@ -7049,7 +7125,7 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
                     .unwrap();
                 assert!(replay.ensure(1).await.unwrap());
                 if landed {
-                    context.sleep(Duration::from_millis(50)).await;
+                    wait_until_reads_land(&context, dedicated).await;
                 }
                 replay
             })

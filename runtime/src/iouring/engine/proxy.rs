@@ -526,7 +526,7 @@ fn dispose(receiver: oneshot::Receiver<Result<RequestOutput, Error>>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         IoBuf, IoBufs,
@@ -546,6 +546,19 @@ mod tests {
         process,
         task::{Wake, Waker},
     };
+
+    /// Whether every ticket tracked on this blocking thread has been admitted
+    /// by the blocking I/O worker.
+    pub fn tickets_admitted() -> bool {
+        CURRENT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .expect("a blocking proxy must be installed")
+                .tickets
+                .iter()
+                .all(|ticket| ticket.id.get().is_some())
+        })
+    }
 
     /// A waker whose destruction runs a callback.
     struct OnDrop(Mutex<Option<Box<dyn FnOnce() + Send>>>);
