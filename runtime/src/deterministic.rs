@@ -987,8 +987,10 @@ impl Runner {
     /// each saved host on demand.
     ///
     /// Join threads that use [World], [Host] or [Context] before the controller returns
-    /// or from a task destructor during teardown. A worker running [Host::crash] must
-    /// finish publishing its host's state before the runner collects the checkpoint.
+    /// or from a host task's destructor during teardown. The completed controller future
+    /// drops before shutdown begins, so its destructor must not wait for shutdown.
+    /// A worker running [Host::crash] must finish publishing its host's state before
+    /// the runner collects the checkpoint.
     pub fn orchestrate_and_recover<F, Fut>(self, f: F) -> (Fut::Output, Checkpoint)
     where
         F: FnOnce(World) -> Fut,
