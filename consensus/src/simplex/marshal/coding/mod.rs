@@ -1560,6 +1560,17 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_dispatch_while_next_finalization_syncs() {
+        harness::dispatch_while_next_finalization_syncs::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_archive_shutdown_during_finalization_sync(#[values(false, true)] failed: bool) {
+        harness::archive_shutdown_during_finalization_sync::<CodingHarness>(failed);
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_delivered_finalization_skips_cache() {
         harness::delivered_finalization_skips_cache::<CodingHarness>();
     }
