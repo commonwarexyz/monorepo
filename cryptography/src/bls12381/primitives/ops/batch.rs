@@ -614,7 +614,7 @@ impl<V: Variant> IndexedClaims<V> {
         };
 
         // Fast path: check the whole batch before materializing per-claim scaled signatures.
-        if self.fast_holds(batch, &mut state, scalars, strategy) {
+        if self.verify_batch(batch, &mut state, scalars, strategy) {
             return Vec::new();
         }
 
@@ -641,12 +641,12 @@ impl<V: Variant> IndexedClaims<V> {
                 Ordering::Greater => Grouping::ByMessage,
                 Ordering::Equal => batch,
             };
-            self.holds(grouping, range, &signature, &mut state, scalars, strategy)
+            self.verify_range(grouping, range, &signature, &mut state, scalars, strategy)
         })
     }
 
-    /// Evaluates the full batch on the fast path.
-    fn fast_holds(
+    /// Verifies the full batch before bisection.
+    fn verify_batch(
         &self,
         grouping: Grouping,
         state: &mut VerifyState<V>,
@@ -728,7 +728,7 @@ impl<V: Variant> IndexedClaims<V> {
 
     /// Returns whether `signature` matches the product of pairings over the claims in `claims`,
     /// grouped as `grouping`.
-    fn holds(
+    fn verify_range(
         &self,
         grouping: Grouping,
         claims: Range<usize>,
