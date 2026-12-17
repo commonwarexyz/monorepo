@@ -32,8 +32,6 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(test)]
-mod backends;
 commonware_macros::stability_mod!(ALPHA, mod compress);
 commonware_macros::stability_mod!(ALPHA, mod keyed);
 commonware_macros::stability_mod!(ALPHA, mod simd);

@@ -244,11 +244,9 @@ pub(super) fn hash_jobs(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], msgs: Msgs<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        slh_dsa::{ADRS_LEN, MAX_N},
-    };
+    use crate::slh_dsa::{ADRS_LEN, MAX_N};
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use core::array;
 
     struct RunJobs {
@@ -315,7 +313,7 @@ mod tests {
     fn check_jobs(job: &RunJobs) {
         // Check each backend against a separate SHAKE256 computation for each job.
         let n = job.pk_seed.len();
-        let got = backends::run!(job);
+        let got = check_dispatch(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
             assert_eq!(
                 got[..n],

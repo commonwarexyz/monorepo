@@ -288,9 +288,8 @@ pub mod fuzz {
     //! Checks of the SHA-3 and SHAKE functions against the `sha3` crate.
 
     use super::*;
-    use crate::native::backends;
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
     use sha3::digest::{Digest as _, ExtendableOutput as _, Update as _, XofReader as _};
 
     /// Rate in bytes of SHA3-512.
@@ -383,7 +382,7 @@ pub mod fuzz {
 
         /// Checks every computation on every backend against its own reference computation.
         fn check(self) {
-            let outputs = backends::run!(&self);
+            let outputs = check_dispatch(&self);
             for (sponge, output) in self.0.iter().zip(outputs) {
                 // The digest of a SHA-3 function is half as long as the part of the state that
                 // its rate leaves out.
