@@ -1629,8 +1629,12 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
         assert_ne!(new_epoch, old_epoch);
         assert_ne!(new.identities(), old_identities);
 
-        new.start_all().await;
+        // A paused producer does not prevent an empty view from finalizing. Keep both
+        // groups below quorum until every fresh engine's initial state is inspected.
         let all = new.all_nodes();
+        let (left, right) = all.split_at(NODES / 2);
+        new.partition(left, right).await;
+        new.start_all().await;
         for &node in &all {
             let inspection = new.inspect(node).await.expect("new engine remains live");
             assert_eq!(inspection.epoch(), new_epoch);
@@ -1644,6 +1648,7 @@ fn validator_beyond_retention_resumes_from_covering_lqc_before_new_epoch_bootstr
             );
         }
 
+        new.heal().await;
         new.produce_once();
         new.wait_finalized_all(1, Duration::from_secs(240)).await;
         new.observe_finality(&all).await;
