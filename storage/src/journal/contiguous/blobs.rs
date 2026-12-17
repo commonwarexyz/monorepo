@@ -19,7 +19,7 @@ use commonware_runtime::{
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
 use commonware_utils::{futures::try_join_all, radix::Map};
-use futures::future;
+use futures::{StreamExt as _, stream::FuturesUnordered};
 use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
 
@@ -520,13 +520,14 @@ impl<B: RBlob> Warm<B> {
     }
 
     /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Sealed::warm]), recording each read.
+    /// read per blob (see [Sealed::warm]), recording each read as it finishes.
     pub(super) async fn run(self) {
-        let reads = self
+        let mut reads: FuturesUnordered<_> = self
             .groups
             .into_iter()
-            .map(|(blob, ranges)| async move { blob.warm(&ranges).await });
-        for result in future::join_all(reads).await {
+            .map(|(blob, ranges)| async move { blob.warm(&ranges).await })
+            .collect();
+        while let Some(result) = reads.next().await {
             self.metrics.record(result);
         }
     }

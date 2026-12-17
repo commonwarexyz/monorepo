@@ -404,11 +404,11 @@ impl<K: Hash + Eq, V> Cache<K, V> {
         // resident per Main eviction (caused by an expected entry, a Ghost hit, or a Small entry
         // promoted on eviction) and one per referenced resident it passes. Small admissions that
         // evict from Small do not move it. Main has no correlation window, so a request before
-        // the hand arrives sets the reference bit. In a full cache with Main capacity `M`
-        // (`capacity - max(capacity / 10, 1)`), a run of `W` expected entries admitted together
-        // therefore survives until requested as long as `W + A + R < M`, where `A` counts later
-        // Main admissions and `R` the referenced residents the hand passes, both from the first
-        // entry of the run onward.
+        // the hand arrives sets the reference bit. In a full cache with Main capacity `M` (see
+        // `main_capacity`), a run of `W` expected entries admitted together therefore survives
+        // until requested as long as `W + A + R < M`, where `A` counts later Main admissions and
+        // `R` the referenced residents the hand passes, both from the first entry of the run
+        // onward.
         let hash = self.hasher.hash_one(&key);
         let slot = match self.find_slot_hashed(&key, hash) {
             Some(slot) => {

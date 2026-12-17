@@ -16,7 +16,7 @@
 
 use core::{
     fmt::{Debug, Display, Formatter},
-    mem::ManuallyDrop,
+    mem::MaybeUninit,
 };
 use ctutils::CtEq;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -25,12 +25,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 ///
 /// # Safety
 ///
-/// `ptr` must point to allocated, writable memory of at least `size_of::<T>()` bytes.
+/// `ptr` must be non-null, aligned, and valid for reads and writes of `size_of::<T>()` bytes
+/// that nothing else accesses during the call.
 #[inline]
 unsafe fn zeroize_ptr<T>(ptr: *mut T) {
-    // SAFETY: The caller guarantees that `ptr` is valid for writes of `size_of::<T>()` bytes.
+    // SAFETY: The caller guarantees that `ptr` is valid for `size_of::<T>()` bytes. Padding
+    // bytes of `T` may be uninitialized, and every byte is a valid `MaybeUninit<u8>`.
     unsafe {
-        let slice = core::slice::from_raw_parts_mut(ptr as *mut u8, core::mem::size_of::<T>());
+        let slice = core::slice::from_raw_parts_mut(
+            ptr.cast::<MaybeUninit<u8>>(),
+            core::mem::size_of::<T>(),
+        );
         slice.zeroize();
     }
 }
@@ -45,13 +50,17 @@ unsafe fn zeroize_ptr<T>(ptr: *mut T) {
 ///
 /// Only use with flat data types that have no pointers (e.g. `[u8; N]`).
 /// See [module-level documentation](self) for details.
-pub struct Secret<T>(ManuallyDrop<T>);
+// Zeroing leaves bytes that may be invalid for `T`, so the value is held in a `MaybeUninit`,
+// for which every byte pattern is valid. The layout is that of `T`, so zeroing a `T` zeroes
+// the whole `Secret`.
+#[repr(transparent)]
+pub struct Secret<T>(MaybeUninit<T>);
 
 impl<T> Secret<T> {
     /// Creates a new `Secret` wrapping the given value.
     #[inline]
     pub const fn new(value: T) -> Self {
-        Self(ManuallyDrop::new(value))
+        Self(MaybeUninit::new(value))
     }
 
     /// Exposes the secret value for read-only access within a closure.
@@ -71,32 +80,41 @@ impl<T> Secret<T> {
     /// [`zeroize::Zeroizing`] if they contain sensitive data.
     #[inline]
     pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
-        f(&self.0)
+        // SAFETY: `new` initializes `self.0`, and only `expose_unwrap` and `drop` invalidate
+        // it. Both end the `Secret`.
+        f(unsafe { self.0.assume_init_ref() })
     }
 
-    /// Consumes the [Secret] and returns the inner value, zeroizing the original
-    /// memory location.
+    /// Consumes the [Secret] and returns the inner value, zeroizing the storage
+    /// of the consumed [Secret].
+    ///
+    /// A move of the [Secret] before this call, or of the returned value after
+    /// it, can leave copies that are not zeroized.
     ///
     /// Use this when you need to transfer ownership of the secret value (e.g.,
     /// for APIs that consume the value).
     #[inline]
-    pub fn expose_unwrap(self) -> T {
-        // Skip Secret::drop, which would drop the value a second time.
-        let mut this = ManuallyDrop::new(self);
-        let ptr: *mut T = &raw mut *this.0;
-        // SAFETY: `this.0` is initialized and never used again. The value is read out and its
-        // old location zeroed through `ptr` alone, so no later borrow invalidates `ptr`.
-        unsafe {
+    pub fn expose_unwrap(mut self) -> T {
+        let ptr: *mut T = self.0.as_mut_ptr();
+        // SAFETY: `self.0` is initialized and never read as a `T` again. The value is read out
+        // and its old location zeroed through `ptr` alone, so no later borrow invalidates
+        // `ptr`.
+        let value = unsafe {
             let value = ptr.read();
             zeroize_ptr(ptr);
             value
-        }
+        };
+
+        // Skip Secret::drop, which would drop the value a second time. This moves zeroed bytes,
+        // which are valid for a `MaybeUninit<T>` whatever `T` is.
+        core::mem::forget(self);
+        value
     }
 }
 
 impl<T> Drop for Secret<T> {
     fn drop(&mut self) {
-        let ptr: *mut T = &raw mut *self.0;
+        let ptr: *mut T = self.0.as_mut_ptr();
         // SAFETY: `self.0` is initialized and never used again. The value is dropped and its
         // location zeroed through `ptr` alone, so no later borrow invalidates `ptr`.
         unsafe {
@@ -169,6 +187,32 @@ mod tests {
             )
         };
         assert_eq!(bytes, [0u8; 32]);
+    }
+
+    /// A value with padding bytes is zeroed in full on drop and returned intact by
+    /// `expose_unwrap`.
+    #[test]
+    fn test_padded_value() {
+        #[repr(C)]
+        #[derive(Debug, PartialEq)]
+        struct Padded(u8, u64);
+
+        // Dropping zeroes every byte, the padding included.
+        let mut slot = MaybeUninit::new(Secret::new(Padded(0xAA, u64::MAX)));
+        // SAFETY: `slot` holds an initialized `Secret`, which is dropped only here.
+        unsafe { slot.assume_init_drop() };
+        // SAFETY: `slot` still owns its memory, and `Secret::drop` wrote every byte of it.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(
+                slot.as_ptr().cast::<u8>(),
+                core::mem::size_of::<Secret<Padded>>(),
+            )
+        };
+        assert_eq!(bytes, [0u8; 16]);
+
+        // Unwrapping returns the value.
+        let value = Secret::new(Padded(7, 9)).expose_unwrap();
+        assert_eq!(value, Padded(7, 9));
     }
 
     #[test]

@@ -11,11 +11,11 @@
 //!
 //! [`Deferred::run`] is the only drain in production and empties the lanes in a
 //! fixed order: wakes, waker drops, outputs, retired resources, then detached
-//! sync completions and forwarded results. A channel receiver therefore learns
-//! of a completion only after the request's owners are destroyed. Each item
-//! runs under [`Panics::run`], which retains the first panic in the worker's
-//! [`Panics`] and leaks later payloads, so one panicking callback cannot cut
-//! the batch short.
+//! sync completions and forwarded results. The batch therefore releases its
+//! retired resources before it sends its channel results. Each item runs under
+//! [`Panics::run`], which retains the first panic in the worker's [`Panics`]
+//! and leaks later payloads, so one panicking callback cannot cut the batch
+//! short.
 
 use super::request::{RequestOutput, RetiredResources};
 use crate::{Error, iouring::panics::Panics};
@@ -23,10 +23,10 @@ use commonware_utils::channel::oneshot;
 use std::task::Waker;
 
 /// Sync completion notification published outside the worker's borrow.
-pub type Completion = (oneshot::Sender<Result<(), Error>>, Result<(), Error>);
+type Completion = (oneshot::Sender<Result<(), Error>>, Result<(), Error>);
 
 /// I/O result forwarded to another thread, including any returned buffers or descriptors.
-pub type OperationResult = (
+type OperationResult = (
     oneshot::Sender<Result<RequestOutput, Error>>,
     Result<RequestOutput, Error>,
 );

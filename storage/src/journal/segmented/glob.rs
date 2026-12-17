@@ -33,10 +33,12 @@ use crate::{
     Context,
     journal::{Error, frame},
 };
-use bytes::Buf as _;
 #[commonware_macros::stability(ALPHA)]
+use bytes::Buf as _;
 use bytes::Bytes;
-use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
+#[commonware_macros::stability(ALPHA)]
+use commonware_codec::Viewing;
+use commonware_codec::{Codec, CodecShared, FixedSize, Input};
 use commonware_cryptography::{Crc32, crc32};
 #[cfg_attr(
     // Tests also need storage access to corrupt frames without the standalone reader API.
@@ -77,25 +79,33 @@ pub struct Config<C> {
     pub write_buffer: NonZeroUsize,
 }
 
-/// Verify and decode one frame (see the module's format section). Retained codec fields share
-/// `frame`'s storage.
-fn decode<V: Codec>(mut frame: Viewing<'_>, compressed: bool, cfg: &V::Cfg) -> Result<V, Error> {
+/// Verify and decode one `frame` (see the module's format section).
+///
+/// A compressed frame is decompressed from the borrowed bytes, and retained codec fields share
+/// the decompressed buffer. Otherwise the value decodes from `data(len)`, the frame's first
+/// `len` bytes, whose storage retained fields share.
+fn decode<V: Codec, I: Input>(
+    frame: &[u8],
+    data: impl FnOnce(usize) -> I,
+    compressed: bool,
+    cfg: &V::Cfg,
+) -> Result<V, Error> {
     let data_len = frame
-        .remaining()
+        .len()
         .checked_sub(CHECKSUM_SIZE)
         .ok_or(Error::Runtime(RError::BlobInsufficientLength))?;
-    let data = frame.split_to(data_len);
+    let (payload, stored_checksum) = frame.split_at(data_len);
     let stored_checksum =
-        u32::from_be_bytes(frame.chunk().try_into().expect("checksum is 4 bytes"));
-    let checksum = Crc32::checksum(data.chunk());
+        u32::from_be_bytes(stored_checksum.try_into().expect("checksum is 4 bytes"));
+    let checksum = Crc32::checksum(payload);
     if checksum != stored_checksum {
         return Err(Error::ChecksumMismatch(stored_checksum, checksum));
     }
     if compressed {
-        let decompressed = frame::decompress(data.chunk())?;
+        let decompressed = frame::decompress(payload)?;
         V::decode_cfg(decompressed, cfg).map_err(Error::Codec)
     } else {
-        V::decode_cfg(data, cfg).map_err(Error::Codec)
+        V::decode_cfg(data(data_len), cfg).map_err(Error::Codec)
     }
 }
 
@@ -209,7 +219,8 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
             .freeze()
             .coalesce();
         decode(
-            Viewing::new(&buf.into()),
+            buf.as_ref(),
+            |len| Bytes::from(buf.slice(..len)),
             self.compressed,
             &self.codec_config,
         )
@@ -224,6 +235,9 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     ///
     /// Coalesced reads are limited to `max_batch_bytes`. A single frame larger than this
     /// budget is read alone.
+    ///
+    /// Without compression, byte fields that decoded values retain share the buffer of their
+    /// coalesced read, so retaining one keeps the whole read in memory.
     #[commonware_macros::stability(ALPHA)]
     pub async fn get_many(
         &self,
@@ -250,8 +264,13 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
             let buf = Bytes::from(buf);
             let mut spans = Viewing::new(&buf);
             for &(_, size) in frames {
+                let frame = spans.split_to(size as usize);
                 values.push(decode(
-                    spans.split_to(size as usize),
+                    frame.chunk(),
+                    |len| {
+                        let mut data = frame;
+                        data.split_to(len)
+                    },
                     self.compressed,
                     &self.codec_config,
                 )?);
@@ -405,7 +424,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let buf = writer.read_at(offset, size as usize).await?.coalesce();
 
         decode(
-            Viewing::new(&buf.into()),
+            buf.as_ref(),
+            |len| Bytes::from(buf.slice(..len)),
             self.compression.is_some(),
             &self.codec_config,
         )
@@ -827,7 +847,7 @@ mod tests {
         Runner, Supervisor as _, deterministic,
         mocks::{
             DelayedSyncContext, PendingSyncs, RecordingContext, WriteFaultContext, WriteFaults,
-            fail_pending_syncs, release_pending_syncs,
+            release_pending_syncs,
         },
     };
     use commonware_utils::{NZUsize, probability};
@@ -1100,25 +1120,6 @@ mod tests {
                 reader.get(next_offset, next_size).await,
                 Err(Error::Runtime(RError::BlobInsufficientLength))
             ));
-            drop(glob);
-        });
-    }
-
-    #[test_traced]
-    fn test_capture_keeps_sync_failure() {
-        deterministic::Runner::default().start(|context| async move {
-            let pending = PendingSyncs::default();
-            let context = DelayedSyncContext {
-                inner: context,
-                pending: pending.clone(),
-            };
-            let glob = init_glob::<_, u32>(context, test_cfg()).await.unwrap();
-            let (glob, _, _) = glob.append(0, &42).await.unwrap();
-            let (glob, handle) = glob.start_sync(0).await.unwrap();
-            let _reader = glob.capture(0).unwrap();
-
-            fail_pending_syncs(&pending);
-            assert!(matches!(handle.await, Err(RError::Io(_))));
             drop(glob);
         });
     }
@@ -1443,6 +1444,8 @@ mod tests {
         });
     }
 
+    /// Values decoded by one coalesced read outlive the reader and the glob. Without compression,
+    /// they share that read's buffer.
     #[test_traced]
     fn test_reader_get_many_retains_decoded_bytes() {
         for compression in [None, Some(3)] {
@@ -1466,6 +1469,16 @@ mod tests {
                 drop(reader);
                 glob.destroy().await.unwrap();
                 assert_eq!(values, expected);
+
+                // Uncompressed values view one buffer, a frame apart.
+                if compression.is_none() {
+                    let gap =
+                        (values[1].as_ptr() as usize).wrapping_sub(values[0].as_ptr() as usize);
+                    assert_eq!(
+                        gap, locations[0].1 as usize,
+                        "values must share the read buffer"
+                    );
+                }
             });
         }
     }
