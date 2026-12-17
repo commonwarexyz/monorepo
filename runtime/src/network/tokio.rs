@@ -136,6 +136,7 @@ impl crate::Sink for Sink {
         // detected by the next send.
         self.state = SinkState::Sending;
 
+        // All buffers share one deadline, even if the socket needs several writes.
         let bufs = bufs.into();
         let send = async {
             match bufs.try_into_single() {
