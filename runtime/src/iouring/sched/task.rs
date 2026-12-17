@@ -84,7 +84,6 @@ use super::{
     sync::UnsafeCell,
     tasks::{Links, Tasks},
 };
-use crate::iouring::panics::Panics;
 use crossbeam_utils::CachePadded;
 use std::{
     cell,
@@ -143,8 +142,7 @@ cfg_if::cfg_if! {
 /// one in the record go through the state. This includes a wake of the outer
 /// task while a nested poll holds the record.
 ///
-/// The record covers the future's poll, destructors that run inside it, and
-/// destruction of a panic payload caught at the poll boundary. [`Restore`]
+/// The record covers the poll and destructors that run inside it. [`Restore`]
 /// restores the previous record on return or unwind, before the runtime
 /// completes the task and drops its future. A wake from that last drop goes
 /// through the state and finds the task complete.
@@ -209,11 +207,8 @@ impl Polling {
 /// The record that a poll's [`Polling::enter`] replaced, put back when this is
 /// dropped.
 ///
-/// The drop runs when the poll returns, through [`Self::leave`], and when it
-/// unwinds. Native builds contain a poll's panic inside the poll, but loom
-/// builds let every panic through [`Panics::contain`], and an unwinding poll
-/// must not leave its record, or its flag, to the poll it was nested in or to
-/// the next one on its thread.
+/// Restore the previous record on [`Self::leave`] or unwind. Loom can
+/// unwind a nested poll to report a violation.
 #[must_use = "the poll's record ends when the guard drops"]
 struct Restore {
     /// Header in the replaced record, null if the thread polled no task.
@@ -602,7 +597,7 @@ pub enum AfterPoll {
     /// poll, so the task needs another poll.
     Requeue(Runnable),
     /// Remove the carried task, which holds the polled runnable's reference,
-    /// from its [`Tasks`] set. The future returned ready, panicked, or was
+    /// from its [`Tasks`] set. The future returned ready or was
     /// cleared during the poll, and has been dropped.
     Retire(Task),
 }
@@ -1066,7 +1061,7 @@ impl Runnable {
         pool.inject(self);
     }
 
-    /// Poll the task, containing panics.
+    /// Poll the task on its owning runtime.
     ///
     /// `owner` is the identity of the polling pool's task set. A runnable of
     /// another pool panics before its future runs on the wrong worker.
@@ -1085,19 +1080,13 @@ impl Runnable {
             return AfterPoll::Done;
         }
 
-        // The poll and the destructors it may run stay behind one boundary,
-        // and a panic completes the task like a ready future does. The waker
-        // borrows this runnable's reference, so passing it counts nothing.
+        // The waker borrows this runnable's reference.
         let task = &self.0;
 
-        // From here until the contained poll returns or unwinds, a wake by
-        // reference of this task on this thread is recorded here, also one from
-        // a destructor that runs inside that poll or from the destruction of a
-        // caught panic's payload, unless a nested poll holds the record at that
-        // moment. The record ends before the task is completed and its future
-        // dropped below, so a wake from that drop goes through the state.
+        // Record local wakes during this poll. End the record before dropping
+        // the future so a wake from its destructor goes through the state.
         let polling = Polling::enter(task.0);
-        let polled = Panics::contain(|| {
+        let polled = {
             let waker = task.waker();
             let mut cx = Context::from_waker(&waker);
 
@@ -1106,12 +1095,12 @@ impl Runnable {
             // thread exclusive access to the future until the state leaves
             // RUNNING or NOTIFIED below.
             unsafe { (task.vtable.poll)(task.0, &mut cx) }
-        });
+        };
         let woken = polling.leave();
 
         // A pending poll leaves the task idle or requeues this runnable, unless
         // teardown cleared the task meanwhile, which completes it below.
-        if matches!(polled, Some(Poll::Pending)) {
+        if polled.is_pending() {
             match task.state.finish_pending(woken) {
                 AfterPending::Done => {
                     // The exchange released this runnable's reference.
@@ -1130,7 +1119,7 @@ impl Runnable {
         // SAFETY: the cell is alive as for the poll, and exclusive access
         // continues past `complete`, since `start_poll` and `clear` both do
         // nothing once the state is COMPLETE.
-        Panics::contain(|| unsafe { (task.vtable.drop_future)(task.0) });
+        unsafe { (task.vtable.drop_future)(task.0) };
         AfterPoll::Retire(self.into_task())
     }
 
@@ -1291,33 +1280,6 @@ pub mod tests {
     impl Drop for DropCount {
         fn drop(&mut self) {
             self.0.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    /// Future whose destructor records its invocation and panics.
-    struct PanicsOnDrop {
-        /// Whether its first poll completes or leaves disposal to teardown.
-        complete: bool,
-        /// Number of times the destructor was invoked.
-        drops: Arc<AtomicUsize>,
-    }
-
-    impl Future for PanicsOnDrop {
-        type Output = ();
-
-        fn poll(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<()> {
-            if self.complete {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }
-    }
-
-    impl Drop for PanicsOnDrop {
-        fn drop(&mut self) {
-            self.drops.fetch_add(1, Ordering::Relaxed);
-            panic!("future drop panic");
         }
     }
 
@@ -1941,45 +1903,6 @@ pub mod tests {
         }
     }
 
-    /// A panicking poll completes its task, which leaves the set, and its
-    /// waker reaches neither the set nor a later task.
-    #[test]
-    fn test_poll_panic_completes_the_task_and_leaves_the_set() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let pool = pool();
-        let set = Tasks::new(1);
-        let mut ready = Ready::private();
-        let guard = DropCount(drops.clone());
-        let first = insert(&set, &mut ready, &pool, async move {
-            let _guard = guard;
-            panic!("poll panic");
-        });
-        let waker = Waker::clone(&first.waker());
-
-        // The panicking poll completes the task and drops its future.
-        let AfterPoll::Retire(retired) = ready.pop().unwrap().poll(set.id()) else {
-            panic!("panicking poll must complete the task");
-        };
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-        retire(&set, retired);
-        assert_eq!(set.live(), 0);
-
-        // The completed task's waker neither publishes nor reaches the next
-        // task.
-        let second = insert(&set, &mut ready, &pool, pending());
-        assert!(matches!(
-            ready.pop().unwrap().poll(set.id()),
-            AfterPoll::Done
-        ));
-        waker.wake_by_ref();
-        assert!(scheduled(&pool).is_empty());
-        drop(waker);
-        assert_eq!(refs(&first), 1);
-        assert_eq!(set.live(), 1);
-        second.clear();
-        drop(set.teardown());
-    }
-
     /// A task registered from a thread without a worker joins the set at once
     /// and pushes its first runnable into the global queue. A closed queue or
     /// a dropped pool discards the runnable and leaves the task to teardown,
@@ -2315,54 +2238,6 @@ pub mod tests {
         assert_eq!(Arc::weak_count(&pool), baseline);
     }
 
-    /// Completion and teardown free the cell after containing a destructor panic.
-    #[test]
-    fn test_panicking_destructor_releases_the_cell() {
-        for complete in [false, true] {
-            let drops = Arc::new(AtomicUsize::new(0));
-            let pool = pool();
-            let baseline = Arc::weak_count(&pool);
-            let set = Tasks::new(1);
-            let mut ready = Ready::private();
-            let task = insert(
-                &set,
-                &mut ready,
-                &pool,
-                PanicsOnDrop {
-                    complete,
-                    drops: drops.clone(),
-                },
-            );
-            let waker = Waker::clone(&task.waker());
-            let outcome = ready.pop().unwrap().poll(set.id());
-
-            if complete {
-                // The ready future's destructor panics inside the poll.
-                let AfterPoll::Retire(retired) = outcome else {
-                    panic!("ready future must complete despite its destructor panic");
-                };
-                retire(&set, retired);
-            } else {
-                // Teardown clears the idle task and contains its destructor panic.
-                assert!(matches!(outcome, AfterPoll::Done));
-                for retired in set.teardown() {
-                    assert!(Panics::contain(|| retired.clear()).is_none());
-                }
-            }
-
-            // The future was dropped once, leaving the caller's and the
-            // waker's references.
-            assert_eq!(drops.load(Ordering::Relaxed), 1);
-            assert_eq!(refs(&task), 2);
-            drop(task);
-
-            // The last waker frees a cell whose future has already been dropped.
-            waker.wake();
-            assert_eq!(drops.load(Ordering::Relaxed), 1);
-            assert_eq!(Arc::weak_count(&pool), baseline);
-        }
-    }
-
     /// A future aligned beyond the cell's own alignment, which must not move
     /// once pinned, is polled and dropped at one aligned address, whether it
     /// completes or teardown clears it.
@@ -2429,8 +2304,8 @@ pub mod tests {
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
     use super::{
-        AfterPending, AfterPoll, CANCELLED, COMPLETE, LIFECYCLE, NOTIFIED, Panics, Pool, REF_ONE,
-        REFS, Runnable, State, Task, Tasks, tests::queue,
+        AfterPending, AfterPoll, CANCELLED, COMPLETE, LIFECYCLE, NOTIFIED, Pool, REF_ONE, REFS,
+        Runnable, State, Task, Tasks, tests::queue,
     };
     use crate::iouring::{
         engine::park::Parker,
@@ -2534,7 +2409,7 @@ mod loom_tests {
         set.close();
         pool.close();
         for task in set.drain(0) {
-            Panics::contain(|| task.clear());
+            task.clear();
         }
     }
 

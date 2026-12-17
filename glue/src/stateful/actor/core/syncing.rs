@@ -936,11 +936,11 @@ mod tests {
     /// Stopping while the handoff flush is pending ends the handoff. Marshal's acknowledgement is
     /// cancelled and completion is not recorded.
     #[rstest::rstest]
-    fn stopping_during_handoff_flush_cancels_ack(#[values(false, true)] failed: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
+    #[case::clean(false)]
+    #[should_panic(expected = "database sync failed")]
+    #[case::failed(true)]
+    fn stopping_during_handoff_flush_cancels_ack(#[case] failed: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let control = FlushControl::default();
             let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
@@ -964,10 +964,8 @@ mod tests {
             assert!(poll!(&mut stop).is_pending());
             if failed {
                 held.send(Err(RuntimeError::WriteFailed)).unwrap();
-                assert!(matches!(transition.await, Err(RuntimeError::Exited)));
-            } else {
-                transition.await.expect("the handoff must end on stop");
             }
+            transition.await.expect("the handoff must end on stop");
             assert!(
                 waiter.await.is_err(),
                 "a stopped handoff must cancel marshal's acknowledgement",

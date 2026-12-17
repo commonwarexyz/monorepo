@@ -7,15 +7,21 @@ use super::{
     tracker::FinalizationUpdate,
 };
 use commonware_p2p::simulated::{Link, Oracle};
-use commonware_runtime::{Handle, Supervisor as _, deterministic};
+use commonware_runtime::{AbortOnDrop, Handle, Spawner as _, Supervisor as _, deterministic};
 use commonware_utils::channel::mpsc;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::Ipv6Addr,
+};
 use tracing::info;
 
 /// Manages running validators and their engines.
 ///
 /// Handles starting, crashing, and restarting individual nodes.
 pub struct Team<D: EngineDefinition> {
+    /// Isolated storage and supervision for sync-failure scenarios.
+    isolation: Option<Isolation<D::Name>>,
+
     /// Engine definition shared by every validator init and restart.
     definition: D,
 
@@ -32,16 +38,58 @@ pub struct Team<D: EngineDefinition> {
     restart_counts: BTreeMap<D::Name, u32>,
 }
 
+struct Isolation<N> {
+    world: deterministic::World,
+    hosts: BTreeMap<N, deterministic::Host>,
+    // Dropping a controller cancels it before a new incarnation can run.
+    controllers: BTreeMap<N, Controller>,
+    faults: deterministic::FaultConfig,
+    failed: mpsc::UnboundedSender<(N, u32)>,
+}
+
+struct Controller {
+    storage: deterministic::storage::Oracle,
+    _watcher: AbortOnDrop<()>,
+}
+
 impl<D: EngineDefinition> Team<D> {
     /// Create a new team with the given participants.
     pub const fn new(definition: D, participants: Vec<D::Name>) -> Self {
         Self {
+            isolation: None,
             definition,
             participants,
             handles: BTreeMap::new(),
             states: BTreeMap::new(),
             restart_counts: BTreeMap::new(),
         }
+    }
+
+    pub(super) fn isolate(
+        &mut self,
+        world: deterministic::World,
+        faults: deterministic::FaultConfig,
+        failed: mpsc::UnboundedSender<(D::Name, u32)>,
+    ) {
+        self.isolation = Some(Isolation {
+            world,
+            hosts: BTreeMap::new(),
+            controllers: BTreeMap::new(),
+            faults,
+            failed,
+        });
+    }
+
+    pub(super) fn set_faults(&mut self, faults: deterministic::FaultConfig) {
+        let isolation = self.isolation.as_mut().expect("isolated validators");
+        for controller in isolation.controllers.values() {
+            controller.storage.set_config(faults.clone());
+        }
+        isolation.faults = faults;
+    }
+
+    pub(super) fn crash_if_current(&mut self, name: &D::Name, incarnation: u32) -> bool {
+        self.restart_counts.get(name) == Some(&incarnation) && self.crash(name)
     }
 
     /// Start a single validator. Registers channels, calls init, start.
@@ -66,10 +114,28 @@ impl<D: EngineDefinition> Team<D> {
             .iter()
             .position(|p| p == &name)
             .expect("participant not found");
-        let validator_ctx = ctx
-            .child("validator")
-            .with_attribute("index", index)
-            .with_attribute("restart", *restart_count);
+        let validator_ctx = if let Some(isolation) = &mut self.isolation {
+            isolation.controllers.remove(&name);
+            let host = if let Some(host) = isolation.hosts.get(&name) {
+                host.restart()
+            } else {
+                let ip = Ipv6Addr::from(index as u128 + 1);
+                let host = isolation.world.host(ip.into());
+                let context = host.context();
+                isolation.hosts.insert(name.clone(), host);
+                context
+            };
+            // The controller awaits initialization inline. Arm sync failures
+            // only once it can service a crash notification.
+            let mut faults = isolation.faults.clone();
+            faults.sync_rate = None;
+            host.storage().set_config(faults);
+            host.child("validator")
+        } else {
+            ctx.child("validator")
+        }
+        .with_attribute("index", index)
+        .with_attribute("restart", *restart_count);
         *restart_count += 1;
 
         // Register channels
@@ -84,6 +150,7 @@ impl<D: EngineDefinition> Team<D> {
             channels.push(pair);
         }
 
+        let storage = validator_ctx.storage();
         // Init engine
         let (engine, state) = self
             .definition
@@ -98,6 +165,30 @@ impl<D: EngineDefinition> Team<D> {
                 monitor,
             })
             .await;
+
+        if let Some(isolation) = &mut self.isolation {
+            let host = isolation.hosts[&name].clone();
+            let fault = storage.park_on_sync_failure();
+            storage.set_config(isolation.faults.clone());
+            let failed = isolation.failed.clone();
+            let validator = name.clone();
+            let incarnation = *restart_count;
+            // The plan can be awaiting a reply from the stalled validator.
+            // Crash from an independent controller task to release that wait.
+            let watcher = ctx.child("sync_failure").spawn(move |_| async move {
+                if fault.await.is_ok() {
+                    host.crash();
+                    let _ = failed.send((validator, incarnation));
+                }
+            });
+            isolation.controllers.insert(
+                name.clone(),
+                Controller {
+                    storage,
+                    _watcher: watcher.abort_on_drop(),
+                },
+            );
+        }
 
         // Start engine
         let handle = D::start(engine);
@@ -139,12 +230,17 @@ impl<D: EngineDefinition> Team<D> {
         }
     }
 
-    /// Crash a validator by aborting its task handle.
+    /// Crash the validator host when isolated, otherwise abort its task handle.
     ///
     /// Returns `true` if the validator was running and is now crashed.
     pub fn crash(&mut self, name: &D::Name) -> bool {
         self.handles.remove(name).is_some_and(|handle| {
-            handle.abort();
+            if let Some(isolation) = &mut self.isolation {
+                isolation.controllers.remove(name);
+                isolation.hosts[name].crash();
+            } else {
+                handle.abort();
+            }
             info!(target: "simulator", ?name, "crashed validator");
             true
         })

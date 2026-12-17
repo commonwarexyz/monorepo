@@ -68,3 +68,31 @@ loop {
 - For shutdown, assert the task-prefix count becomes non-zero before shutdown and zero afterward.
 - Run a scenario twice with the same seed when its state is meant to be deterministic.
 - Include recovery cases when the changed component has those boundaries.
+
+## Panics
+
+In an unwind build, let the test harness observe a panic that ends a deterministic
+run. A child panic fails the run even if the caller dropped its handle.
+
+```rust
+#[test]
+#[should_panic(expected = "invalid state")]
+fn invalid_state_ends_run() {
+    deterministic::Runner::default().start(|ctx| async move {
+        drop(ctx.child("worker").spawn(|_| async { panic!("invalid state") }));
+        std::future::pending::<()>().await;
+    });
+}
+```
+
+A failed run returns no checkpoint. To keep peers running through a simulated
+failure, use `Runner::orchestrate` and call `Host::crash` from outside the target
+host. Use `Host::restart` to create a fresh incarnation with its durable state.
+For example, the controller can await `ctx.storage().park_on_sync_failure()` after
+arming it and starting the workload on that host.
+
+Tokio and io_uring abort the process on an escaping task panic. Test these
+failures in a subprocess. See `src/utils/guard/tests.rs` for the shared cases.
+An application built with `panic = "abort"` also aborts on the deterministic
+runner, including inside `catch_unwind`. Cargo's ordinary test harness uses
+unwinding, so exercise abort builds with a separately built binary.

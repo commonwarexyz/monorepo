@@ -37,9 +37,7 @@
 //! thread limit, which performs the ring-backed I/O of every blocking task
 //! until the runner shuts down. Storage namespace operations (open, scan, and
 //! removal), binds, and accepts that find a connection waiting run
-//! synchronously on the blocking thread itself. Like a pool worker's failure, a
-//! failure of the blocking I/O worker fails the runner, and so does a panic in
-//! a waker or buffer destructor that it runs for a blocking task's I/O.
+//! synchronously on the blocking thread itself.
 //!
 //! Ring-backed I/O in a blocking task is slower than in an ordinary or
 //! dedicated task, since each operation crosses to the blocking I/O worker's
@@ -95,9 +93,8 @@
 //!
 //! # I/O in Flight
 //!
-//! Open workers never refuse I/O or limit how much network I/O is in flight,
-//! except that a blocking task's I/O fails at once after the blocking I/O
-//! worker has failed, with its operation's error. A network request is
+//! Open workers never refuse I/O or limit how much network I/O is in flight.
+//! A network request is
 //! submitted to the kernel as soon as its worker's submission queue has room
 //! and waits there for its socket, so a receive waiting on its peer cannot hold
 //! back the send that answers it. A network request whose deadline passes, and
@@ -113,6 +110,11 @@
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
 //! process aborts, since cleanup cannot retire the requests still in flight.
 //!
+//! # Panics
+//!
+//! A panic escaping the root, a task or a worker aborts the process, including
+//! during cancellation and shutdown. See the [panic policy](crate#panics).
+//!
 //! # Shutdown
 //!
 //! On shutdown, the runner refuses new tasks, including dedicated and blocking
@@ -124,13 +126,12 @@
 //! dropped while still queued. For pending reads and network operations,
 //! dropping the future or closing the worker requests cancellation.
 //!
-//! Shutdown waits for all workers to finish runtime cleanup and failure
-//! publication, including the blocking I/O worker, with no timeout. The runner
+//! Shutdown waits for all workers to finish runtime cleanup, including the
+//! blocking I/O worker, with no timeout. The runner
 //! stops the blocking I/O worker only once every dedicated and blocking task
 //! has finished and every blocking thread has exited, and the worker finishes
 //! the writes, syncs, and resizes that blocking tasks registered before it
-//! exits. A blocking I/O worker that fails stops earlier, once it has finished
-//! those it holds. No pool worker closes its mailbox or io_uring ring until
+//! exits. No pool worker closes its mailbox or io_uring ring until
 //! every pool task's future has been dropped, though dedicated and blocking
 //! tasks may still run and find a pool worker closed. Native thread-local
 //! destructors may run after the runner returns.
@@ -148,7 +149,6 @@
 
 pub(crate) mod engine;
 pub(crate) mod operation;
-mod panics;
 mod runtime;
 mod sched;
 mod slab;

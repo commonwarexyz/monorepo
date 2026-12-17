@@ -12,13 +12,10 @@
 //! [`Deferred::run`] is the only drain in production and empties the lanes in a
 //! fixed order: wakes, waker drops, outputs, retired resources, then detached
 //! sync completions and forwarded results. A channel receiver therefore learns
-//! of a completion only after the request's owners are destroyed. Each item
-//! runs under [`Panics::run`], which retains the first panic in the worker's
-//! [`Panics`] and leaks later payloads, so one panicking callback cannot cut
-//! the batch short.
+//! of a completion only after the request's owners are destroyed.
 
 use super::request::{RequestOutput, RetiredResources};
-use crate::{Error, iouring::panics::Panics};
+use crate::Error;
 use commonware_utils::channel::oneshot;
 use std::task::Waker;
 
@@ -63,32 +60,18 @@ impl Deferred {
             && self.results.is_empty()
     }
 
-    /// Run each callback independently, retaining failures until cleanup
-    /// finishes. The caller must hold no borrow of the worker's state.
-    pub fn run(&mut self, panics: &mut Panics) {
-        for waker in self.wakes.drain(..) {
-            panics.run(|| waker.wake());
-        }
-        for waker in self.drops.drain(..) {
-            panics.run(|| drop(waker));
-        }
-        for output in self.outputs.drain(..) {
-            panics.run(|| drop(output));
-        }
-        for resources in self.resources.drain(..) {
-            panics.run(|| drop(resources));
-        }
+    /// The caller must hold no borrow of the worker's state.
+    pub fn run(&mut self) {
+        crate::utils::wake_all(self.wakes.drain(..));
+        self.drops.clear();
+        self.outputs.clear();
+        self.resources.clear();
 
-        // Publish results after releasing the completed requests' owners.
         for (sender, output) in self.completions.drain(..) {
-            panics.run(|| {
-                let _ = sender.send(output);
-            });
+            let _ = sender.send(output);
         }
         for (sender, output) in self.results.drain(..) {
-            panics.run(|| {
-                let _ = sender.send(output);
-            });
+            let _ = sender.send(output);
         }
     }
 }
@@ -99,15 +82,11 @@ mod tests {
     use crate::{IoBuf, IoBufs};
     use bytes::Bytes;
     use commonware_utils::sync::Mutex;
-    use futures::task::{ArcWake, waker};
     use std::{
         future::Future as _,
         os::unix::net::UnixStream,
         pin::Pin,
-        sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
-        },
+        sync::Arc,
         task::{Context, Wake},
     };
 
@@ -130,9 +109,6 @@ mod tests {
     impl Drop for DropEvent {
         fn drop(&mut self) {
             self.0.lock().push(self.1);
-            if self.1 == "panicking drop" {
-                panic!("first deferred drop failed");
-            }
         }
     }
 
@@ -155,8 +131,7 @@ mod tests {
 
     /// [`Deferred::run`] drops wakers and retired owners before it sends
     /// completions and forwarded results, so a receiver woken by a send sees
-    /// the request's buffers already destroyed. A panicking waker drop is
-    /// retained without skipping the rest of the batch.
+    /// the request's buffers already destroyed.
     #[test]
     fn test_deferred_releases_owners_before_notifying_receivers() {
         // Each receiver records its wake in the shared event log.
@@ -170,7 +145,7 @@ mod tests {
         let (socket, _peer) = UnixStream::pair().unwrap();
         let owner = Bytes::from_owner(DropEvent(events.clone(), "owner"));
         let mut deferred = Deferred {
-            drops: ["panicking drop", "second drop"]
+            drops: ["first drop", "second drop"]
                 .map(|name| Waker::from(Arc::new(DropEvent(events.clone(), name))))
                 .into(),
             resources: vec![RetiredResources::Send {
@@ -182,76 +157,18 @@ mod tests {
             ..Deferred::default()
         };
 
-        let mut panics = Panics::default();
-        deferred.run(&mut panics);
-
-        // The first drop's panic is retained for the caller.
-        assert_eq!(
-            panics.take().unwrap().downcast_ref::<&str>(),
-            Some(&"first deferred drop failed")
-        );
+        deferred.run();
 
         // Every lane drained, and the owner was destroyed after both waker
         // drops but before either receiver was woken.
         assert!(deferred.is_empty());
         assert_eq!(
             *events.lock(),
-            ["panicking drop", "second drop", "owner", "sync", "forward"]
+            ["first drop", "second drop", "owner", "sync", "forward"]
         );
 
         // Both receivers got the values that were deferred for them.
         assert!(matches!(sync.try_recv(), Ok(Ok(()))));
         assert!(matches!(forward.try_recv(), Ok(Err(Error::Closed))));
-    }
-
-    /// A wake that panics does not stop [`Deferred::run`] from running the
-    /// remaining wakes in the batch, and its panic is retained exactly once.
-    #[test]
-    fn test_callback_failure_does_not_skip_siblings() {
-        /// Record a wake before optionally panicking so later callbacks remain
-        /// observable.
-        struct Callback {
-            /// Total invocations across both wakers.
-            calls: Arc<AtomicUsize>,
-            /// Whether this callback fails after recording its invocation.
-            panics: bool,
-        }
-
-        impl ArcWake for Callback {
-            fn wake_by_ref(arc_self: &Arc<Self>) {
-                arc_self.calls.fetch_add(1, Ordering::Relaxed);
-                assert!(!arc_self.panics, "wake failed");
-            }
-        }
-
-        // The first waker panics and the second does not.
-        let calls = Arc::new(AtomicUsize::new(0));
-        let callbacks = [true, false].map(|panics| {
-            waker(Arc::new(Callback {
-                calls: calls.clone(),
-                panics,
-            }))
-        });
-        let mut deferred = Deferred {
-            wakes: callbacks.into(),
-            ..Deferred::default()
-        };
-        let mut panics = Panics::default();
-
-        assert!(panics.take().is_none());
-
-        // The first wake fails, but the rest of the batch must still run.
-        deferred.run(&mut panics);
-
-        // Both wakes ran and the batch is empty.
-        assert_eq!(calls.load(Ordering::Relaxed), 2);
-        assert!(deferred.is_empty());
-
-        // Only the first panic was retained.
-        assert_eq!(
-            panics.take().unwrap().downcast_ref::<&str>(),
-            Some(&"wake failed")
-        );
-        assert!(panics.take().is_none());
     }
 }

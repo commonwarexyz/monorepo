@@ -2906,30 +2906,17 @@ mod tests {
         });
     }
 
-    /// A caught child panic still takes down the actor if the caller leaves before
-    /// the actor observes the completed task.
-    #[rstest::rstest]
-    #[case::retained(false, false)]
-    #[case::left(true, false)]
-    #[case::last_sender(true, true)]
-    fn caller_drop_does_not_hide_completed_build_panic(
-        #[case] cancelled: bool,
-        #[case] close: bool,
-    ) {
-        let runner =
-            deterministic::Runner::new(deterministic::Config::new().with_catch_panics(true));
-        runner.start(|context| async move {
-            let (started, entered) = oneshot::channel();
-            let started = Mutex::new(Some(started));
+    /// The application runs in a child task. Its panic must fail the whole run.
+    #[test]
+    #[should_panic(expected = "injected build panic")]
+    fn application_build_panic_fails_run() {
+        deterministic::Runner::default().start(|context| async move {
             let app = TestApp::default().with_build_hook(move || {
-                started.lock().take().unwrap().send(()).unwrap();
                 panic!("injected build panic");
             });
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "build-failure", app, test_databases()).await;
 
-            // Stop polling the actor as soon as the child has panicked.
-            let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
             let genesis = TestBlock::new(0, 0);
             let mut proposal = Box::pin(mailbox.propose(
                 (
@@ -2940,23 +2927,7 @@ mod tests {
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
-            select! {
-                _ = entered => {},
-                _ = &mut actor => panic!("build must start before the actor exits"),
-            }
-            assert_eq!(application_tasks(&context), (1, 0));
-
-            // The actor must surface the completed failure whichever caller remains.
-            if cancelled {
-                drop(proposal);
-                if close {
-                    drop(mailbox);
-                }
-            }
-            assert!(
-                matches!(poll!(&mut actor), Poll::Ready(Err(_))),
-                "actor must surface a completed application panic"
-            );
+            processing.run().await;
         });
     }
 
@@ -2968,19 +2939,15 @@ mod tests {
         NextBlock,
     }
 
-    /// A fatal error or panic stops the actor before it applies or acknowledges
+    /// A fatal error stops the actor before it applies or acknowledges
     /// another block, even while the build task is still dropping its clone.
     #[rstest::rstest]
     #[case::idle(BuildRace::Idle)]
     #[case::interrupted(BuildRace::Interrupted)]
     #[case::durable(BuildRace::Durable)]
     #[case::next_block(BuildRace::NextBlock)]
-    fn build_failure_during_clone_cleanup(
-        #[case] race: BuildRace,
-        #[values(false, true)] panics: bool,
-    ) {
-        let config = commonware_runtime::tokio::Config::new().with_catch_panics(true);
-        commonware_runtime::tokio::Runner::new(config).start(|context| async move {
+    fn build_failure_during_clone_cleanup(#[case] race: BuildRace) {
+        commonware_runtime::tokio::Runner::default().start(|context| async move {
             // Hold the build until the actor reaches the selected wait, then hold its cleanup.
             let (building, running) = oneshot::channel();
             let (fail, wait) = std::sync::mpsc::channel();
@@ -2993,7 +2960,6 @@ mod tests {
                     let (building, wait) = build.lock().take().unwrap();
                     building.send(()).unwrap();
                     wait.recv_timeout(Duration::from_secs(30)).unwrap();
-                    assert!(!panics, "injected build panic");
                     Err(ExecutionError::Fatal("failure before cleanup".into()))
                 })
                 .with_build_cleanup(move || {
@@ -3067,12 +3033,7 @@ mod tests {
             let message = error
                 .downcast_ref::<String>()
                 .expect("build failure must carry a message");
-            let expected = if panics {
-                "application panicked"
-            } else {
-                "failure before cleanup"
-            };
-            assert!(message.contains(expected), "{message}");
+            assert!(message.contains("failure before cleanup"), "{message}");
         });
     }
 
@@ -5617,35 +5578,41 @@ mod tests {
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
     fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
-            // Park the actor with a live barrier and no messages.
-            let (mut mailbox, control, _subscriber, _marshal, actor) =
-                spawn_processing(&context, "flush-race", None).await;
-            let one = TestBlock::new(1, 1);
-            let (ack, receipt) = Exact::handle();
-            let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
-            let flush = control.next_flush().await;
+        let mut observed = None;
+        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let observed = &mut observed;
+            deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+                // Park the actor with a live barrier and no messages.
+                let (mut mailbox, control, _subscriber, _marshal, actor) =
+                    spawn_processing(&context, "flush-race", None).await;
+                let one = TestBlock::new(1, 1);
+                let (ack, receipt) = Exact::handle();
+                let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
+                let flush = control.next_flush().await;
 
-            // Schedule both events before the actor runs again.
-            let mut shutdown = std::pin::pin!(context.child("stop").stop(0, None));
-            let (next, _receipt) = Exact::handle();
-            if stop {
-                assert!(poll!(&mut shutdown).is_pending());
-            } else if report {
-                let _ = mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
-            } else {
-                drop(mailbox);
-            }
-            flush.send(Err(RuntimeError::WriteFailed)).unwrap();
+                // Schedule both events before the actor runs again.
+                let mut shutdown = std::pin::pin!(context.child("stop").stop(0, None));
+                let (next, _receipt) = Exact::handle();
+                if stop {
+                    assert!(poll!(&mut shutdown).is_pending());
+                } else if report {
+                    let _ =
+                        mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
+                } else {
+                    drop(mailbox);
+                }
+                flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-            // No further mutation or acknowledgement may pass the failure.
-            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
-            assert_eq!(control.applied.load(Ordering::Relaxed), 1);
-            assert!(receipt.await.is_err());
-        });
+                *observed = Some((control, receipt));
+                let _ = actor.await;
+            });
+        }))
+        .expect_err("a ready flush failure must fail the run");
+        let message = failure.downcast_ref::<String>().unwrap();
+        assert!(message.contains("database sync failed"), "{message}");
+        let (control, receipt) = observed.unwrap();
+        assert_eq!(control.applied.load(Ordering::Relaxed), 1);
+        assert!(receipt.now_or_never().unwrap().is_err());
     }
 
     /// A flush can spend the last task budget unit between two ready writes.

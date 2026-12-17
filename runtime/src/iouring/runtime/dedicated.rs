@@ -5,7 +5,7 @@
 //! `iou-dedicated`, through [`Launch::run`].
 //!
 //! [`Gate`] counts every live dedicated task from before its factory runs
-//! until its cleanup and failure publication finish, so shutdown waits for
+//! until its cleanup finishes, so shutdown waits for
 //! each of them. A spawn whose factory returns after [`Gate::close`] is
 //! refused by [`launch`] without starting a thread and dropped unpolled on its
 //! caller.
@@ -112,14 +112,15 @@ pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservati
         .name("iou-dedicated".into())
         .stack_size(launch.shared.cfg.thread_stack_size)
         .spawn(move || {
-            launch.run(|shared, task| {
-                let parker = Parker::new();
-                let (mut worker, output) =
-                    Worker::run(shared.clone(), Role::Solo, parker, None, || task, None)?;
+            super::guard::run(|| {
+                launch.run(|shared, task| {
+                    let parker = Parker::new();
+                    let (mut worker, ()) =
+                        Worker::run(shared.clone(), Role::Solo, parker, None, || task, None);
 
-                worker.cleanup();
-                worker.result(output)
-            });
+                    worker.cleanup();
+                });
+            })
         })
         .expect("failed to spawn thread");
 
@@ -132,15 +133,12 @@ mod tests {
     use crate::{
         Blob as _, Runner as _, Storage as _, WriteOptions,
         iouring::runtime::{tests::*, *},
-        utils::extract_panic_message,
     };
     use commonware_utils::{channel::oneshot, sync::MutexGuard};
     use futures::{FutureExt, future::pending};
     use std::{
         fs::{self, File},
-        ptr,
-        sync::atomic::AtomicUsize,
-        thread,
+        ptr, thread,
     };
 
     impl Gate {
@@ -236,122 +234,30 @@ mod tests {
     /// A dedicated spawn whose factory returns after the gate closes but before
     /// the runner aborts the tree is refused without creating a thread. Its
     /// future is destroyed unpolled on the caller while its reservation is
-    /// still counted, with and without panic catching and a panicking
-    /// destructor.
+    /// still counted.
     ///
     /// [`refuse_launch`] holds the factory until closure and arms an injected
     /// launch failure, so an attempted thread creation would panic.
     #[test]
     fn test_dedicated_launch_refused_between_close_and_abort() {
-        for catch in [false, true] {
-            for panic_on_drop in [false, true] {
-                Runner::new(config().with_catch_panics(catch))
-                    .start(|context| async move {
-                        let gate = context.shared.dedicated.clone();
-                        refuse_launch(
-                            context.child("refused").dedicated(),
-                            context.child("sibling"),
-                            panic_on_drop,
-                            Some(FaultKey::Dedicated(Arc::downgrade(&gate))),
-                            // The gate is closed and counts the refused task
-                            // only while its reservation is held.
-                            move |reserved| {
-                                let state = gate.state();
-                                assert!(state.closed);
-                                assert_eq!(state.live, reserved);
-                            },
-                        )
-                        .await
-                    })
-                    .check();
-            }
-        }
-    }
-
-    /// A failed dedicated thread creation panics in the spawning task. With
-    /// panic catching, only that task exits and the runner keeps running other
-    /// tasks, whether the caller is a shared or a dedicated task.
-    #[test]
-    fn test_creation_failure_in_caught_task_leaves_runner_usable() {
-        for dedicated in [false, true] {
-            Runner::new(config().with_catch_panics(true)).start(|context| async move {
-                let caller = context.child("launch_caller");
-                let caller = if dedicated {
-                    caller.dedicated()
-                } else {
-                    caller
-                };
-
-                let result = caller
-                    .spawn(|context| async move {
-                        // The next dedicated thread creation fails.
-                        let _fault = inject_worker_fault(
-                            FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
-                            WorkerFault::Launch,
-                        );
-                        context
-                            .child("failed_launch")
-                            .dedicated()
-                            .spawn(|_| async {})
-                            .await
-                            .unwrap();
-                    })
-                    .await;
-
-                // The caller exited with the panic, and a new task still runs.
-                assert!(matches!(result, Err(Error::Exited)));
-                assert_eq!(
-                    context
-                        .child("survivor")
-                        .spawn(|_| async { 7 })
-                        .await
-                        .unwrap(),
-                    7
-                );
-            });
-        }
-    }
-
-    /// A dedicated worker whose ring initialization fails destroys its unpolled
-    /// future once, with its reservation still counted, and fails the runner
-    /// with the startup error even when that destructor panics.
-    #[test]
-    fn test_startup_failure_survives_rejected_payload_destructor_panic() {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let observed = drops.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(config().with_catch_panics(false)).start(|context| async move {
-                // The payload panics when destroyed and checks that its
-                // reservation is still counted.
-                let payload = RejectedPayload {
-                    owner: ReservationOwner::Dedicated(context.shared.dedicated.clone()),
-                    drops,
-                    panic_on_drop: true,
-                };
-
-                // The new dedicated worker fails before creating its ring.
-                let _fault = inject_worker_fault(
-                    FaultKey::Shared(Arc::downgrade(&context.shared)),
-                    WorkerFault::Startup,
-                );
-                drop(
-                    context
-                        .child("failed_launch")
-                        .dedicated()
-                        .spawn(move |_| payload),
-                );
-                pending::<()>().await;
-            });
-        }));
-
-        // The startup error, not the destructor's panic, fails the runner, and
-        // the payload was destroyed exactly once.
-        let panic = result.expect_err("native startup failure must fail the runner");
-        assert!(
-            extract_panic_message(&*panic)
-                .contains("injected native worker initialization failure")
-        );
-        assert_eq!(observed.load(Ordering::SeqCst), 1);
+        Runner::new(config())
+            .start(|context| async move {
+                let gate = context.shared.dedicated.clone();
+                refuse_launch(
+                    context.child("refused").dedicated(),
+                    context.child("sibling"),
+                    Some(FaultKey::Dedicated(Arc::downgrade(&gate))),
+                    // The gate is closed and counts the refused task
+                    // only while its reservation is held.
+                    move |reserved| {
+                        let state = gate.state();
+                        assert!(state.closed);
+                        assert_eq!(state.live, reserved);
+                    },
+                )
+                .await
+            })
+            .check();
     }
 
     /// Shutdown closes the dedicated gate and aborts a pending dedicated task,

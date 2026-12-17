@@ -18,7 +18,7 @@ use crate::{
         CounterFamily, GaugeFamily, Metric, Register, Registered, Registry, add_attribute, raw,
         task::Label, validate_label,
     },
-    utils::{self, FactoryGuard, Panicker, signal::Stopper, supervision::Tree},
+    utils::{self, guard, signal::Stopper, supervision::Tree},
 };
 use commonware_macros::{select, stability};
 #[stability(BETA)]
@@ -28,15 +28,12 @@ use rand_core::{Rng, TryCryptoRng, TryRng};
 use std::{
     convert::Infallible,
     env,
-    future::{Future, poll_fn},
+    future::Future,
     net::{IpAddr, SocketAddr},
     num::{NonZeroU32, NonZeroUsize},
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
-    pin::pin,
     sync::Arc,
-    task::Poll,
     time::{Duration, SystemTime},
 };
 use tokio::{
@@ -150,9 +147,6 @@ pub struct Config {
     /// See [utils::thread::system_thread_stack_size].
     thread_stack_size: usize,
 
-    /// Whether or not to catch panics.
-    catch_panics: bool,
-
     /// Base directory for all storage operations, created at start if missing
     /// and held for the run.
     storage_directory: PathBuf,
@@ -179,7 +173,6 @@ impl Config {
             global_queue_interval: None,
             max_blocking_threads: NZUsize!(512),
             thread_stack_size: utils::thread::system_thread_stack_size(),
-            catch_panics: false,
             storage_directory,
             storage_blob_layouts: BlobLayout::ALL,
             network_cfg: NetworkConfig::default(),
@@ -205,11 +198,6 @@ impl Config {
     /// See [Config]
     pub const fn with_thread_stack_size(mut self, n: usize) -> Self {
         self.thread_stack_size = n;
-        self
-    }
-    /// See [Config]
-    pub const fn with_catch_panics(mut self, b: bool) -> Self {
-        self.catch_panics = b;
         self
     }
     /// See [Config]
@@ -269,10 +257,6 @@ impl Config {
         self.thread_stack_size
     }
     /// See [Config]
-    pub const fn catch_panics(&self) -> bool {
-        self.catch_panics
-    }
-    /// See [Config]
     pub const fn connect_timeout(&self) -> NonZeroDuration {
         self.network_cfg.connect_timeout
     }
@@ -311,7 +295,6 @@ pub struct Executor {
     runtime: RuntimeHandle,
     tasks: Arc<TaskTracker>,
     shutdown: Mutex<Stopper>,
-    panicker: Panicker,
     thread_stack_size: usize,
 }
 
@@ -410,15 +393,12 @@ impl crate::Runner for Runner {
         }
         let runtime = builder.build().expect("failed to create Tokio runtime");
 
-        // Initialize panicker
-        let (panicker, panicked) = Panicker::new(self.cfg.catch_panics);
-
         // Collect process metrics.
         //
         // We prefer to collect process metrics outside of `Context` because
         // we are using `runtime_registry` rather than the one provided by `Context`.
         let process = MeteredProcess::init(&mut runtime_registry);
-        runtime.spawn(process.collect(tokio::time::sleep));
+        runtime.spawn(guard::task(process.collect(tokio::time::sleep)));
 
         // Initialize storage, keeping a handle to drain its removal batches at shutdown.
         let storage = MeteredStorage::new(
@@ -456,7 +436,6 @@ impl crate::Runner for Runner {
             runtime: runtime.handle().clone(),
             tasks: Arc::new(TaskTracker::default()),
             shutdown: Mutex::new(Stopper::default()),
-            panicker,
             thread_stack_size: self.cfg.thread_stack_size,
         });
 
@@ -477,42 +456,27 @@ impl crate::Runner for Runner {
             execution: Execution::default(),
         };
 
-        // Keep observing task panics until every admitted task has drained. The boxed root
-        // is destroyed when it completes, while tasks can still be admitted.
-        let output = catch_unwind(AssertUnwindSafe(|| {
-            // The factory runs on this thread outside block_on, so give it the runtime context
-            // that tokio primitives such as timers require.
+        // Enter before constructing the root so the factory can use Tokio timers.
+        // Abort before Tokio teardown can wait on a worker that depends on the root.
+        guard::run(|| {
             let root = {
                 let _enter = runtime.enter();
                 Box::pin(f(context))
             };
-            runtime.block_on(panicked.interrupt(async {
+            let output = runtime.block_on(async {
+                // Destroy the root while it can still admit tasks.
                 let output = root.await;
                 executor.tasks.close();
                 tree.abort();
                 executor.tasks.wait().await;
+                // Submitted directory work can outlive the task that issued it.
+                // Dropping the runtime also joins the blocking pool.
+                drain.inner().drain().await;
                 output
-            }))
-        }));
-
-        // Finish cleanup if the root or a task panic unwound first. The directory work storage
-        // has accepted runs outside the task tracker, so take one turn of every partition's
-        // queue to let all of it submitted before the tasks finished complete. None of it waits
-        // for a caller's poll, so a value the root returned cannot hold a turn. A completed
-        // batch may still be closing the blobs it unlinked on the blocking pool. Dropping the
-        // runtime when this function returns joins that pool.
-        executor.tasks.close();
-        tree.abort();
-        runtime.block_on(async {
-            executor.tasks.wait().await;
-            drain.inner().drain().await;
-        });
-        gauge.dec();
-
-        match output {
-            Ok(output) => output,
-            Err(panic) => resume_unwind(panic),
-        }
+            });
+            gauge.dec();
+            output
+        })
     }
 }
 
@@ -575,53 +539,32 @@ impl crate::Spawner for Context {
             return Handle::closed(metric);
         };
 
-        // The factory runs user code. If it unwinds, the guard finishes the
-        // running gauge and closes the supervision node the wrapper never received.
-        let guard = FactoryGuard::new(&parent, metric);
-        let future = f(self);
-        let (f, handle) = Handle::init(
-            future,
-            guard.disarm(),
-            executor.panicker.clone(),
-            Arc::clone(&parent),
-        );
-
-        // Destroying a finished or cancelled future, or an undelivered output, can
-        // unwind outside the user-poll boundary. Report it before releasing the tracker.
-        let panicker = executor.panicker.clone();
-        let f = async move {
-            let _task_guard = task_guard;
-            let mut f = pin!(f);
-            poll_fn(|cx| {
-                catch_unwind(AssertUnwindSafe(|| f.as_mut().poll(cx))).unwrap_or_else(|panic| {
-                    panicker.notify(panic);
-                    Poll::Ready(())
-                })
-            })
-            .await;
-        };
-
-        if matches!(past, Execution::Dedicated) {
-            utils::thread::spawn(executor.thread_stack_size, {
-                // Ensure the task can access the tokio runtime
-                let handle = executor.runtime.clone();
-                move || {
-                    handle.block_on(f);
-                }
+        // A foreign caller can spawn outside the runner's own stack.
+        guard::run(|| {
+            let (task, handle) = Handle::init(|| f(self), metric, parent);
+            let f = guard::task(async move {
+                let _task_guard = task_guard;
+                task.await;
             });
-        } else if matches!(past, Execution::Shared(true)) {
-            executor.runtime.spawn_blocking({
-                // Ensure the task can access the tokio runtime
-                let handle = executor.runtime.clone();
-                move || {
-                    handle.block_on(f);
-                }
-            });
-        } else {
-            executor.runtime.spawn(f);
-        }
 
-        handle
+            if matches!(past, Execution::Dedicated) {
+                utils::thread::spawn(executor.thread_stack_size, {
+                    // Ensure the task can access the tokio runtime
+                    let handle = executor.runtime.clone();
+                    guard::job(move || handle.block_on(f))
+                });
+            } else if matches!(past, Execution::Shared(true)) {
+                executor.runtime.spawn_blocking({
+                    // Ensure the task can access the tokio runtime
+                    let handle = executor.runtime.clone();
+                    guard::job(move || handle.block_on(f))
+                });
+            } else {
+                executor.runtime.spawn(f);
+            }
+
+            handle
+        })
     }
 
     async fn stop(self, value: i32, timeout: Option<Duration>) -> Result<(), Error> {
@@ -831,13 +774,13 @@ mod tests {
     use bytes::Bytes;
     use commonware_parallel::Strategy as _;
     use commonware_utils::{NZUsize, channel::oneshot};
-    use rstest::rstest;
     use std::{
         self,
         collections::HashMap,
         net::{IpAddr, Ipv4Addr, Ipv6Addr},
         str::FromStr,
         sync::atomic::{AtomicBool, Ordering},
+        task::Poll,
     };
     use tracing::{Level, error};
 
@@ -862,37 +805,11 @@ mod tests {
         }
     }
 
-    /// Panics when destroyed.
-    struct PanicOnDrop;
-
-    impl Drop for PanicOnDrop {
-        fn drop(&mut self) {
-            panic!("disposal panic");
-        }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum Disposal {
-        /// The task returns a value after its handle was dropped.
-        Output,
-        /// The handle aborts a pending task.
-        Cancel,
-        /// The task's future completes.
-        Ready,
-    }
-
     fn placed(context: Context, execution: Execution) -> Context {
         match execution {
             Execution::Dedicated => context.dedicated(),
             Execution::Shared(blocking) => context.shared(blocking),
         }
-    }
-
-    #[derive(Clone, Copy, Debug)]
-    enum RootExit {
-        Return,
-        FuturePanic,
-        ConstructorPanic,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -906,19 +823,17 @@ mod tests {
         context: Context,
         execution: Execution,
         drop_gate: TaskDropGate,
-        ready: Option<oneshot::Sender<()>>,
+        ready: oneshot::Sender<()>,
     ) {
         placed(context, execution).spawn(move |context| async move {
             let _context = context;
             let _drop_gate = drop_gate;
-            if let Some(ready) = ready {
-                ready.send(()).unwrap();
-            }
+            ready.send(()).unwrap();
             futures::future::pending::<()>().await;
         });
     }
 
-    fn assert_runner_drains_spawned_task(execution: Execution, root_exit: RootExit) {
+    fn assert_runner_drains_spawned_task(execution: Execution) {
         let cfg = Config::new();
         let storage_directory = cfg.storage_directory().clone();
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -926,31 +841,15 @@ mod tests {
         let (drop_release_tx, drop_release_rx) = std::sync::mpsc::channel();
         let (runner_done_tx, runner_done_rx) = std::sync::mpsc::channel();
         let runner = std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let drop_gate = TaskDropGate {
-                    entered: drop_entered_tx,
-                    release: drop_release_rx,
-                };
-                match root_exit {
-                    RootExit::ConstructorPanic => {
-                        Runner::new(cfg).start(move |context| -> futures::future::Pending<()> {
-                            spawn_drop_gated_task(context, execution, drop_gate, None);
-                            panic!("root constructor panic after spawning child");
-                        })
-                    }
-                    RootExit::Return | RootExit::FuturePanic => {
-                        Runner::new(cfg).start(move |context| async move {
-                            spawn_drop_gated_task(context, execution, drop_gate, Some(ready_tx));
-                            ready_rx.await.unwrap();
-                            assert!(
-                                matches!(root_exit, RootExit::Return),
-                                "root future panic after spawning child"
-                            );
-                        })
-                    }
-                }
-            }));
-            runner_done_tx.send(result.is_err()).unwrap();
+            let drop_gate = TaskDropGate {
+                entered: drop_entered_tx,
+                release: drop_release_rx,
+            };
+            Runner::new(cfg).start(move |context| async move {
+                spawn_drop_gated_task(context, execution, drop_gate, ready_tx);
+                ready_rx.await.unwrap();
+            });
+            runner_done_tx.send(()).unwrap();
         });
 
         drop_entered_rx
@@ -958,25 +857,24 @@ mod tests {
             .expect("spawned task was not canceled after the root returned");
         let early = runner_done_rx.recv_timeout(Duration::from_millis(250));
         let returned_before_cleanup = match early {
-            Ok(panicked) => Some(panicked),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Ok(()) => true,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => false,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 panic!("Runner::start exited without reporting its result")
             }
         };
         drop_release_tx.send(()).unwrap();
-        let panicked = returned_before_cleanup.unwrap_or_else(|| {
+        if !returned_before_cleanup {
             runner_done_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("Runner::start did not return after task cleanup completed")
-        });
+        }
         runner.join().unwrap();
         let _ = std::fs::remove_dir_all(storage_directory);
         assert!(
-            returned_before_cleanup.is_none(),
+            !returned_before_cleanup,
             "Runner::start returned before {execution:?} task cleanup completed"
         );
-        assert_eq!(panicked, !matches!(root_exit, RootExit::Return));
     }
 
     fn run_with_returned_strategy(retain: bool) -> Option<Rayon> {
@@ -1317,188 +1215,8 @@ mod tests {
             Execution::Shared(true),
             Execution::Dedicated,
         ] {
-            for root_exit in [
-                RootExit::Return,
-                RootExit::FuturePanic,
-                RootExit::ConstructorPanic,
-            ] {
-                assert_runner_drains_spawned_task(execution, root_exit);
-            }
+            assert_runner_drains_spawned_task(execution);
         }
-    }
-
-    /// A task panic raised while the runner drains tasks after the root returns
-    /// fails the runner.
-    #[test]
-    fn test_runner_propagates_panic_during_drain() {
-        let cfg = Config::new();
-        let storage_directory = cfg.storage_directory().clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(cfg).start(|context| async move {
-                // Only the runner's tree abort after the root returns drops the sentinel.
-                let (sentinel_started_tx, sentinel_started_rx) = oneshot::channel();
-                let (sentinel_dropped_tx, sentinel_dropped_rx) = std::sync::mpsc::channel();
-                context.child("sentinel").spawn(move |_| async move {
-                    let _notify = NotifyDrop(sentinel_dropped_tx);
-                    sentinel_started_tx.send(()).unwrap();
-                    futures::future::pending::<()>().await;
-                });
-                sentinel_started_rx.await.unwrap();
-
-                // The child blocks its poll until that abort, then panics.
-                let (started_tx, started_rx) = oneshot::channel();
-                context
-                    .child("late")
-                    .dedicated()
-                    .spawn(move |_| async move {
-                        started_tx.send(()).unwrap();
-                        sentinel_dropped_rx.recv().unwrap();
-                        panic!("drain panic");
-                    });
-                started_rx.await.unwrap();
-            })
-        }));
-        let _ = std::fs::remove_dir_all(storage_directory);
-        let panic = result.expect_err("Runner::start returned after a task panicked during drain");
-        assert_eq!(utils::extract_panic_message(&*panic), "drain panic");
-    }
-
-    /// Panics raised while destroying a task's future or undelivered output are
-    /// task panics. A handle still waiting on the task resolves to closed.
-    #[rstest]
-    fn test_disposal_panic_is_task_panic(
-        #[values(Disposal::Output, Disposal::Cancel, Disposal::Ready)] disposal: Disposal,
-        #[values(
-            Execution::Shared(false),
-            Execution::Shared(true),
-            Execution::Dedicated
-        )]
-        execution: Execution,
-        #[values(false, true)] catch: bool,
-    ) {
-        let cfg = Config::new().with_catch_panics(catch);
-        let storage_directory = cfg.storage_directory().clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            Runner::new(cfg).start(|context| async move {
-                let child = placed(context.child("disposal"), execution);
-                match disposal {
-                    Disposal::Output => {
-                        // Drop the handle while the task runs so its output
-                        // cannot be delivered.
-                        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-                        let (release_tx, release_rx) = std::sync::mpsc::channel();
-                        let handle = child.spawn(move |_| async move {
-                            entered_tx.send(()).unwrap();
-                            release_rx.recv().unwrap();
-                            PanicOnDrop
-                        });
-                        entered_rx.recv().unwrap();
-                        drop(handle);
-                        release_tx.send(()).unwrap();
-                    }
-                    Disposal::Cancel => {
-                        // Abort the task once it holds a value that panics on drop.
-                        let (ready_tx, ready_rx) = oneshot::channel();
-                        let handle = child.spawn(move |_| async move {
-                            let _guard = PanicOnDrop;
-                            ready_tx.send(()).unwrap();
-                            futures::future::pending::<()>().await;
-                        });
-                        ready_rx.await.unwrap();
-                        handle.abort();
-                        assert!(matches!(handle.await, Err(Error::Closed)));
-                    }
-                    Disposal::Ready => {
-                        // The completed future panics when destroyed, before
-                        // its result is published.
-                        let guard = PanicOnDrop;
-                        let result = child
-                            .spawn(move |_| {
-                                poll_fn(move |_| {
-                                    let _guard = &guard;
-                                    Poll::Ready(())
-                                })
-                            })
-                            .await;
-                        assert!(matches!(result, Err(Error::Closed)));
-                    }
-                }
-
-                // A caught disposal panic leaves the runner usable.
-                context.child("survivor").spawn(|_| async {}).await.unwrap();
-            })
-        }));
-        let _ = std::fs::remove_dir_all(storage_directory);
-        if catch {
-            result.expect("caught disposal panic failed the runner");
-        } else {
-            let panic = result.expect_err("disposal panic did not fail the runner");
-            assert_eq!(utils::extract_panic_message(&*panic), "disposal panic");
-        }
-    }
-
-    /// Records the tracker's active count for each error logged on the installing thread.
-    struct ActiveOnError {
-        /// Tracker of the runner under test.
-        tasks: Arc<TaskTracker>,
-        /// Active counts observed when errors were logged.
-        active: Arc<Mutex<Vec<usize>>>,
-    }
-
-    impl tracing::Subscriber for ActiveOnError {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() == Level::ERROR
-        }
-
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-        fn event(&self, _: &tracing::Event<'_>) {
-            self.active.lock().push(self.tasks.state.lock().active);
-        }
-
-        fn enter(&self, _: &tracing::span::Id) {}
-
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// A disposal panic is reported while its task is still tracked, so the runner cannot
-    /// finish draining before the panic is published.
-    #[test]
-    fn test_disposal_panic_reported_before_tracker_release() {
-        let cfg = Config::new().with_catch_panics(true);
-        let storage_directory = cfg.storage_directory().clone();
-        let active = Arc::new(Mutex::new(Vec::new()));
-        let observed = active.clone();
-        Runner::new(cfg).start(|context| async move {
-            // The only tracked task records the tracker when its panic is logged.
-            let subscriber = ActiveOnError {
-                tasks: context.executor.tasks.clone(),
-                active: observed,
-            };
-            let (ready_tx, ready_rx) = oneshot::channel();
-            let handle = context
-                .child("disposal")
-                .dedicated()
-                .spawn(move |_| async move {
-                    std::mem::forget(tracing::subscriber::set_default(subscriber));
-                    let _guard = PanicOnDrop;
-                    ready_tx.send(()).unwrap();
-                    futures::future::pending::<()>().await;
-                });
-            ready_rx.await.unwrap();
-
-            // Aborting destroys the guard, whose panic is logged on the task's thread.
-            handle.abort();
-            assert!(matches!(handle.await, Err(Error::Closed)));
-        });
-        let _ = std::fs::remove_dir_all(storage_directory);
-        assert_eq!(*active.lock(), vec![1]);
     }
 
     /// A root destroyed on completion can still spawn work, which shutdown drains.
@@ -1752,35 +1470,6 @@ mod tests {
         assert!(run_with_returned_strategy(false).is_none());
 
         let strategy = run_with_returned_strategy(true).unwrap();
-        assert_eq!(strategy.block_on(strategy.spawn(1, |_| 42)), 42);
-    }
-
-    #[test]
-    fn test_runner_resumes_strategy_panic_payload_after_pool_work() {
-        let cfg = Config::new();
-        let storage_directory = cfg.storage_directory().clone();
-        let (strategy_tx, strategy_rx) = std::sync::mpsc::channel();
-        let runner = std::thread::spawn(move || {
-            let result: std::thread::Result<()> =
-                std::panic::catch_unwind(AssertUnwindSafe(|| {
-                    Runner::new(cfg).start(move |context| async move {
-                        let strategy = context.strategy(NZUsize!(2));
-                        strategy.spawn(1, |_| ()).await;
-                        std::panic::panic_any(strategy);
-                    });
-                }));
-            let strategy = result
-                .expect_err("Runner::start did not resume the root panic")
-                .downcast::<Rayon>()
-                .expect("Runner::start changed the root panic payload");
-            strategy_tx.send(*strategy).unwrap();
-        });
-
-        let strategy = strategy_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("Runner::start did not resume the strategy panic payload");
-        runner.join().unwrap();
-        let _ = std::fs::remove_dir_all(storage_directory);
         assert_eq!(strategy.block_on(strategy.spawn(1, |_| 42)), 42);
     }
 

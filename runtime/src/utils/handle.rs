@@ -2,39 +2,31 @@ use crate::{
     Error,
     telemetry::metrics::raw::Gauge,
     utils::{
-        abort::{AbortHandle, Abortable, Aborted},
-        extract_panic_message,
+        abort::{AbortHandle, Abortable},
         supervision::Tree,
     },
 };
 use commonware_utils::{
     channel::oneshot,
     futures::Shared,
-    sync::{Exclusive, Mutex, Once},
+    sync::{Exclusive, Once},
 };
-use futures::{
-    FutureExt as _,
-    future::{Either, poll_fn, select},
-    pin_mut,
-};
+use futures::{FutureExt as _, future::poll_fn};
 use std::{
-    any::Any,
     future::Future,
-    mem::ManuallyDrop,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     vec::IntoIter,
 };
 use tokio::task::coop::{Unconstrained, unconstrained};
-use tracing::error;
 
 /// Handle to an asynchronous result.
 ///
 /// Handles returned by [`crate::Spawner::spawn`] abort the spawned task. Completion handles only
 /// stop waiting when aborted, resolving to [`Error::Aborted`], and do not cancel the underlying
-/// work.
+/// work. A spawned task's panic is never delivered through its handle.
+/// See the [panic policy](crate#panics).
 pub struct Handle<T>
 where
     T: Send + 'static,
@@ -51,7 +43,7 @@ where
     T: Send + 'static,
 {
     Task {
-        receiver: oneshot::Receiver<Result<T, Error>>,
+        receiver: oneshot::Receiver<T>,
         abort_handle: AbortHandle,
         metric: MetricHandle,
     },
@@ -99,41 +91,6 @@ impl Drop for TaskGuard {
     }
 }
 
-/// Closes supervision and finishes metrics if task construction unwinds.
-///
-/// A spawn holds this guard while running the user's task factory, then
-/// disarms it by transferring the metric to the execution wrapper.
-pub(crate) struct FactoryGuard<'a> {
-    /// Supervision node closed if construction fails.
-    tree: &'a Arc<Tree>,
-    /// Metric transferred to the execution wrapper after construction succeeds.
-    metric: Option<MetricHandle>,
-}
-
-impl<'a> FactoryGuard<'a> {
-    /// Arm the guard around a task factory call.
-    pub(crate) const fn new(tree: &'a Arc<Tree>, metric: MetricHandle) -> Self {
-        Self {
-            tree,
-            metric: Some(metric),
-        }
-    }
-
-    /// Hand the metric to the execution wrapper once construction has succeeded.
-    pub(crate) fn disarm(mut self) -> MetricHandle {
-        self.metric.take().expect("factory guard disarmed twice")
-    }
-}
-
-impl Drop for FactoryGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(metric) = &self.metric {
-            metric.finish();
-            self.tree.abort();
-        }
-    }
-}
-
 /// Normalizes receiver-backed and future-backed completions behind one abortable future.
 enum Completion<T>
 where
@@ -166,18 +123,15 @@ mod cell {
     use std::{
         cell::UnsafeCell,
         future::Future,
-        panic::{AssertUnwindSafe, catch_unwind},
         pin::Pin,
         task::{Context, Poll},
     };
 
-    /// Polls a task's future, catching any panic it raises.
+    /// Polls a task's future without exposing its suspended borrows.
     ///
     /// The future lives in an [`UnsafeCell`], which has the same layout as `F`, so the shared
     /// reference [`Abortable`](crate::utils::abort::Abortable) takes to check for cancellation
-    /// does not invalidate borrows the future holds into its own state. Catching panics here
-    /// spares a task separate wrappers for that, each of which would add a stack slot the size of
-    /// the future to every poll in unoptimized builds.
+    /// does not invalidate borrows the future holds into its own state.
     // Miri treats creating a shared reference as a read of everything outside an `UnsafeCell`,
     // which conflicts with a suspended future's borrows of itself (rust-lang/rust#137750) until
     // coroutines are built on `UnsafePinned` (rust-lang/rust#125735).
@@ -198,14 +152,14 @@ mod cell {
     unsafe impl<F> Send for FutureCell<F> {}
 
     impl<F: Future> Future for FutureCell<F> {
-        type Output = std::thread::Result<F::Output>;
+        type Output = F::Output;
 
         fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
             // SAFETY: The future is structurally pinned: `FutureCell` has no `Drop` impl, is
             // `Unpin` only when `F` is, and reaches the future only through this pinned
             // projection.
             let future = unsafe { self.map_unchecked_mut(|cell| cell.0.get_mut()) };
-            catch_unwind(AssertUnwindSafe(|| future.poll(cx)))?.map(Ok)
+            future.poll(cx)
         }
     }
 }
@@ -214,33 +168,30 @@ impl<T> Handle<T>
 where
     T: Send + 'static,
 {
-    /// Wraps `f` as a task supervised by `tree`.
+    /// Constructs a task supervised by `tree`.
     ///
     /// The task's cancellation is registered on `tree` before this returns, so a closed `tree`
-    /// cancels the task before `f` can be polled.
+    /// cancels the task before it can be polled.
     #[inline(always)]
     pub(crate) fn init<F>(
-        f: F,
+        create: impl FnOnce() -> F,
         metric: MetricHandle,
-        panicker: Panicker,
         tree: Arc<Tree>,
     ) -> (impl Future<Output = ()>, Self)
     where
         F: Future<Output = T> + Send + 'static,
     {
-        // Initialize channels to handle result/abort
-        let (sender, receiver) = oneshot::channel();
-        let (abort_handle, abort_registration) = AbortHandle::new_pair();
-
-        // Attach cancellation before the caller can publish the task.
-        tree.register(Aborter::new(abort_handle.clone(), metric.clone()));
-
-        // Install cleanup before the first poll so rejected tasks also close
-        // supervision and finish their metrics when the future is dropped.
+        // Cover synchronous construction as well as cancellation before the first poll.
         let guard = TaskGuard {
             tree,
             metric: metric.clone(),
         };
+        let f = create();
+        let (sender, receiver) = oneshot::channel();
+        let (abort_handle, abort_registration) = AbortHandle::new_pair();
+        guard
+            .tree
+            .register(Aborter::new(abort_handle.clone(), metric.clone()));
 
         // Build the cell before the task captures it, so the task holds the cell rather than `f`
         // and a proof that the task is `Send` stops at the cell.
@@ -266,16 +217,8 @@ where
             // result is sent.
             let result = Abortable::task(cell, abort_registration).await;
 
-            // Handle result
-            match result {
-                Ok(Ok(result)) => {
-                    let _ = sender.send(Ok(result));
-                }
-                Ok(Err(panic)) => {
-                    panicker.notify(panic);
-                    let _ = sender.send(Err(Error::Exited));
-                }
-                Err(Aborted) => {}
+            if let Ok(output) = result {
+                let _ = sender.send(output);
             }
         };
 
@@ -571,7 +514,7 @@ where
         match &mut self.state {
             HandleState::Task { receiver, .. } => Pin::new(receiver)
                 .poll(cx)
-                .map(|result| result.unwrap_or_else(|_| Err(Error::Closed))),
+                .map(|result| result.map_err(|_| Error::Closed)),
             HandleState::Completion { future, .. } => Pin::new(future)
                 .poll(cx)
                 .map(|result| result.unwrap_or(Err(Error::Aborted))),
@@ -610,115 +553,6 @@ impl MetricHandle {
     }
 }
 
-/// A panic emitted by a spawned task.
-pub type Panic = Box<dyn Any + Send + 'static>;
-
-/// Notifies the runtime when a spawned task panics, so it can propagate the failure.
-#[derive(Clone)]
-pub(crate) struct Panicker {
-    catch: bool,
-    sender: Arc<Mutex<Option<oneshot::Sender<Panic>>>>,
-}
-
-impl Panicker {
-    /// Creates a new [Panicker].
-    pub(crate) fn new(catch: bool) -> (Self, Panicked) {
-        let (sender, receiver) = oneshot::channel();
-        let panicker = Self {
-            catch,
-            sender: Arc::new(Mutex::new(Some(sender))),
-        };
-        let panicked = Panicked { receiver };
-        (panicker, panicked)
-    }
-
-    /// Returns whether the [Panicker] is configured to catch panics.
-    #[commonware_macros::stability(ALPHA)]
-    pub(crate) const fn catch(&self) -> bool {
-        self.catch
-    }
-
-    /// Notifies the [Panicker] that a panic has occurred.
-    ///
-    /// Unless panics are caught, the first panic is sent before it is logged. A panic that is not
-    /// sent is destroyed outside the sender's lock and before it is logged, and a panic of its
-    /// destructor reaches the caller after the log.
-    pub(crate) fn notify(&self, panic: Box<dyn Any + Send + 'static>) {
-        let err = extract_panic_message(&*panic);
-
-        // Unless panics are caught or a panic was already sent, send the panic before logging it,
-        // so a panicking subscriber cannot lose it.
-        let sender = if self.catch {
-            None
-        } else {
-            self.sender.lock().take()
-        };
-
-        let unsent = match sender {
-            Some(sender) => sender.send(panic).err(),
-            None => Some(panic),
-        };
-
-        // Destroy a panic that was not sent before logging and outside the lock, since its
-        // destructor can run user code that panics or notifies again. A panic of that
-        // destructor is kept until the original is logged.
-        let raised = catch_unwind(AssertUnwindSafe(|| drop(unsent)))
-            .err()
-            .map(ManuallyDrop::new);
-
-        // Log the panic. If the subscriber panics, a panic that the destructor raised is leaked,
-        // since its own destructor could panic during that unwind.
-        error!(?err, "task panicked");
-
-        if let Some(raised) = raised {
-            resume_unwind(ManuallyDrop::into_inner(raised));
-        }
-    }
-}
-
-/// A handle that will be notified when a panic occurs.
-pub(crate) struct Panicked {
-    receiver: oneshot::Receiver<Panic>,
-}
-
-impl Panicked {
-    /// Polls a task that should be interrupted by a panic.
-    pub(crate) async fn interrupt<Fut>(self, task: Fut) -> Fut::Output
-    where
-        Fut: Future,
-    {
-        // Wait for task to complete or panic
-        let panicked = self.receiver;
-        pin_mut!(panicked);
-        pin_mut!(task);
-        match select(panicked, task).await {
-            Either::Left((panic, task)) => match panic {
-                // If there is a panic, resume the unwind
-                Ok(panic) => {
-                    resume_unwind(panic);
-                }
-                // If there can never be a panic (oneshot is closed), wait for the task to complete
-                // and return the output
-                Err(_) => task.await,
-            },
-            Either::Right((output, mut panicked)) => {
-                // A panic sent while the task completed wins over its output
-                if let Ok(panic) = panicked.try_recv() {
-                    resume_unwind(panic);
-                }
-                output
-            }
-        }
-    }
-
-    /// Take a panic sent and not yet observed.
-    #[cfg(target_os = "linux")]
-    #[commonware_macros::stability(ALPHA)]
-    pub(crate) fn try_take(&mut self) -> Option<Panic> {
-        self.receiver.try_recv().ok()
-    }
-}
-
 /// Couples an [`AbortHandle`] with its metric handle so aborted tasks clean up gauges.
 pub(crate) struct Aborter {
     inner: AbortHandle,
@@ -743,71 +577,26 @@ impl Aborter {
 
 #[cfg(test)]
 mod tests {
-    use super::{AbortOnDrop, Handle, MetricHandle, Panicker};
+    use super::{AbortOnDrop, Handle, MetricHandle};
     use crate::{
         Error, Metrics as _, Runner, Spawner, Supervisor as _, deterministic,
         mocks::with_last_budget_unit,
         telemetry::metrics::raw::Gauge,
-        utils::{abort::AbortHandle, extract_panic_message, reschedule, supervision::Tree},
+        utils::{abort::AbortHandle, reschedule, supervision::Tree},
     };
     use commonware_utils::{NZUsize, channel::oneshot, sync::Mutex};
     use futures::{FutureExt as _, future, poll};
     use rstest::rstest;
     use std::{
-        any::Any,
         future::poll_fn,
-        panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
         sync::{
             Arc,
             atomic::{AtomicBool, AtomicUsize, Ordering},
-            mpsc,
         },
         task::{Context, Wake, Waker},
-        thread,
-        time::Duration,
     };
 
     const METRIC_PREFIX: &str = "runtime_tasks_running{";
-
-    /// A subscriber that counts its events and then, if asked to, fails each.
-    struct CountingSubscriber {
-        /// Events received so far.
-        events: Arc<AtomicUsize>,
-        /// Whether each event panics once counted.
-        fail: bool,
-    }
-
-    impl tracing::Subscriber for CountingSubscriber {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-
-        fn event(&self, _: &tracing::Event<'_>) {
-            self.events.fetch_add(1, Ordering::SeqCst);
-            assert!(!self.fail, "subscriber failed");
-        }
-
-        fn enter(&self, _: &tracing::span::Id) {}
-
-        fn exit(&self, _: &tracing::span::Id) {}
-    }
-
-    /// A panic payload whose destruction panics with the payload it holds.
-    struct FailingDrop(Option<Box<dyn Any + Send>>);
-
-    impl Drop for FailingDrop {
-        fn drop(&mut self) {
-            resume_unwind(self.0.take().unwrap());
-        }
-    }
 
     fn running_tasks_for_label(metrics: &str, label: &str) -> Option<u64> {
         let label_fragment = format!("name=\"{label}\"");
@@ -1371,123 +1160,6 @@ mod tests {
         });
     }
 
-    /// A panic published during the task's completing poll wins over its output.
-    #[test]
-    fn interrupt_observes_panic_sent_while_completing() {
-        let (panicker, panicked) = Panicker::new(false);
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            panicked
-                .interrupt(async move {
-                    panicker.notify(Box::new("late"));
-                    7
-                })
-                .now_or_never()
-        }));
-        let panic = result.expect_err("panic sent while completing was dropped");
-        assert_eq!(extract_panic_message(&*panic), "late");
-    }
-
-    /// A panic is sent even when logging it panics.
-    #[test]
-    fn notify_sends_before_logging() {
-        let subscriber = CountingSubscriber {
-            events: Arc::default(),
-            fail: true,
-        };
-
-        let (panicker, panicked) = Panicker::new(false);
-        let logged = tracing::subscriber::with_default(subscriber, || {
-            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new("task"))))
-        });
-
-        let panic = logged.expect_err("the subscriber must fail");
-        assert_eq!(extract_panic_message(&*panic), "subscriber failed");
-
-        // The panic was sent before the subscriber failed.
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            panicked.interrupt(future::pending::<()>()).now_or_never()
-        }));
-
-        let panic = result.expect_err("the panic must be sent");
-        assert_eq!(extract_panic_message(&*panic), "task");
-    }
-
-    /// A panic that cannot be sent is destroyed outside the sender's lock, so
-    /// its destructor runs and can notify again.
-    #[test]
-    fn notify_destroys_an_unsent_panic_outside_its_lock() {
-        // A panic payload whose destructor notifies its panicker and then
-        // signals completion.
-        struct Reentrant(Panicker, mpsc::Sender<()>);
-
-        impl Drop for Reentrant {
-            fn drop(&mut self) {
-                self.0.notify(Box::new("nested"));
-                self.1.send(()).unwrap();
-            }
-        }
-
-        // The receiver is gone, so sending returns the payload.
-        let (panicker, panicked) = Panicker::new(false);
-        drop(panicked);
-        let (done, finished) = mpsc::channel();
-        let handle = thread::spawn(move || {
-            panicker.notify(Box::new(Reentrant(panicker.clone(), done)));
-        });
-
-        finished
-            .recv_timeout(Duration::from_secs(2))
-            .expect("notify must destroy the unsent panic outside its lock");
-
-        handle.join().unwrap();
-    }
-
-    /// A panic that is not sent is logged even when its destructor panics.
-    #[test]
-    fn notify_logs_an_unsent_panic_whose_destructor_panics() {
-        let events = Arc::new(AtomicUsize::new(0));
-        let subscriber = CountingSubscriber {
-            events: events.clone(),
-            fail: false,
-        };
-
-        // Caught panics are never sent.
-        let (panicker, _panicked) = Panicker::new(true);
-        let payload = FailingDrop(Some(Box::new("destructor failed")));
-        let notified = tracing::subscriber::with_default(subscriber, || {
-            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new(payload))))
-        });
-
-        // The destructor's panic reaches the caller once the panic is logged.
-        let panic = notified.expect_err("the destructor must fail");
-        assert_eq!(extract_panic_message(&*panic), "destructor failed");
-        assert_eq!(events.load(Ordering::SeqCst), 1);
-    }
-
-    /// A subscriber that fails does not unwind through the destructor of what
-    /// an unsent panic's destructor raised.
-    #[test]
-    fn notify_leaks_a_destructor_panic_when_logging_panics() {
-        let events = Arc::new(AtomicUsize::new(0));
-        let subscriber = CountingSubscriber {
-            events: events.clone(),
-            fail: true,
-        };
-
-        // Destroying the payload raises one whose own destruction would panic
-        // during the subscriber's unwind.
-        let (panicker, _panicked) = Panicker::new(true);
-        let raised = FailingDrop(Some(Box::new("raised payload destroyed")));
-        let payload = FailingDrop(Some(Box::new(raised)));
-        let notified = tracing::subscriber::with_default(subscriber, || {
-            catch_unwind(AssertUnwindSafe(|| panicker.notify(Box::new(payload))))
-        });
-
-        let panic = notified.expect_err("the subscriber must fail");
-        assert_eq!(extract_panic_message(&*panic), "subscriber failed");
-        assert_eq!(events.load(Ordering::SeqCst), 1);
-    }
-
     /// A task whose supervisor closed before initialization is cancelled before its future can
     /// be polled.
     #[test]
@@ -1497,14 +1169,12 @@ mod tests {
         tree.abort();
 
         // Initialization registers the task, which the closed supervisor cancels at once.
-        let (panicker, _panicked) = Panicker::new(false);
         let gauge = Gauge::default();
         let polled = Arc::new(AtomicBool::new(false));
         let observed = polled.clone();
         let (task, handle) = Handle::init(
-            async move { observed.store(true, Ordering::SeqCst) },
+            || async move { observed.store(true, Ordering::SeqCst) },
             MetricHandle::new(gauge.clone()),
-            panicker,
             tree,
         );
         assert_eq!(gauge.get(), 0);

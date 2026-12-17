@@ -305,6 +305,11 @@ overflow-checks = false
 [profile.mailloc.package.snmalloc-sys]
 debug = false
 
+# Build a real aborting binary without changing the profiles of other consumers.
+[profile.abort]
+inherits = "release"
+panic = "abort"
+
 [profile.release-with-debug]
 inherits = "release"
 # Setting debug to true instructs cargo to include debug symbols in the release

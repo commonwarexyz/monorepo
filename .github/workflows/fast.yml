@@ -246,6 +246,12 @@ jobs:
       uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
       with:
         tool: cargo-nextest@0.9.152
+    - name: Check aborting runtime binaries
+      if: ${{ matrix.os == 'ubuntu-latest' }}
+      timeout-minutes: 30
+      run: |
+        ulimit -c 0
+        cargo run --locked --profile abort -p commonware-runtime --example panic_abort
     - name: Build and archive tests
       run: cargo nextest archive --archive-file "$RUNNER_TEMP/tests.tar.zst"
     - name: Upload tests

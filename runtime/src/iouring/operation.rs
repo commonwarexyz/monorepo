@@ -788,18 +788,15 @@ pub mod tests {
     }
 
     #[test]
-    fn test_observer_wake_and_drop_panics_finish_worker_retirement() {
-        // These callbacks run in worker service. Their panics must leave
-        // through Runner::start only after all worker cleanup has finished.
+    #[cfg_attr(miri, ignore)]
+    fn test_observer_wake_and_drop_panics_abort() {
         for callback in [Reentrant::WAKE, Reentrant::DROP] {
-            let callbacks = Arc::new(Reentrant::default());
-            let (fd, _peer) = socket();
+            let marker = format!("waker callback panic {callback}");
+            crate::utils::guard::tests::assert_aborts(&marker, &marker, || {
+                let callbacks = Arc::new(Reentrant::default());
+                let (fd, _peer) = socket();
 
-            // Keep Local alive to inspect cleanup after its scope is gone.
-            let mut retained_local = None;
-            let panic = catch_unwind(AssertUnwindSafe(|| {
                 runner().start(|_| async {
-                    retained_local = Local::current();
                     let mut operation = if callback == Reentrant::WAKE {
                         send(fd.clone())
                     } else {
@@ -811,7 +808,6 @@ pub mod tests {
                     callbacks.panic_callback.store(callback, Ordering::Relaxed);
                     if callback == Reentrant::DROP {
                         // Replacing an observer queues its destructor. The
-                        // receive stays pending until failure cleanup cancels it.
                         assert!(
                             operation
                                 .poll_unpin(&mut Context::from_waker(Waker::noop()))
@@ -820,18 +816,7 @@ pub mod tests {
                     }
                     pending::<()>().await;
                 });
-            }))
-            .expect_err("deferred observer callback must fail the runner");
-            assert_eq!(
-                extract_panic_message(&*panic),
-                format!("waker callback panic {callback}")
-            );
-            let local = retained_local.unwrap();
-            let local = local.borrow();
-            assert!(!local.has_driver());
-            assert!(Local::current().is_none());
-            assert_eq!(Arc::strong_count(&fd), 1);
-            assert_eq!(Arc::strong_count(&callbacks), 1);
+            });
         }
     }
 
@@ -1018,16 +1003,15 @@ pub mod tests {
     }
 
     #[test]
-    fn test_queued_forward_wake_panic_fails_the_runner() {
-        // Cleanup drops a forwarding message still queued on its worker, which
-        // wakes the foreign observer. That waker's panic must fail the runner
-        // like any other deferred callback's.
-        let callbacks = Arc::new(Reentrant::default());
+    #[cfg_attr(miri, ignore)]
+    fn test_queued_forward_wake_panic_aborts() {
+        let marker = format!("waker callback panic {}", Reentrant::WAKE);
+        crate::utils::guard::tests::assert_aborts("forward", &marker, || {
+            let callbacks = Arc::new(Reentrant::default());
 
-        // Keep the operation and its peer past cleanup, so the receiver is
-        // still registered when the queued sender drops.
-        let mut kept = None;
-        let panic = catch_unwind(AssertUnwindSafe(|| {
+            // Keep the operation and its peer past cleanup, so the receiver is
+            // still registered when the queued sender drops.
+            let mut kept = None;
             runner().start(|_| async {
                 // A foreign poll queues the forwarding message on this worker.
                 let (fd, peer) = socket();
@@ -1041,16 +1025,7 @@ pub mod tests {
                     .store(Reentrant::WAKE, Ordering::Relaxed);
                 kept = Some((operation, peer));
             });
-        }))
-        .expect_err("a queued forwarding message's waker panic must fail the runner");
-
-        // The panic surfaced after the receiver was woken once.
-        assert_eq!(
-            extract_panic_message(&*panic),
-            format!("waker callback panic {}", Reentrant::WAKE)
-        );
-        assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
-        drop(kept);
+        });
     }
 
     #[test]

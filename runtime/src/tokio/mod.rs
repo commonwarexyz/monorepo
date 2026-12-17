@@ -3,10 +3,8 @@
 //!
 //! # Panics
 //!
-//! Unless configured otherwise, any task panic will lead to a runtime panic.
-//! This includes panics raised while dropping a task's future or output,
-//! after which a handle still awaiting the task resolves to
-//! [crate::Error::Closed].
+//! A panic escaping the root, a task or a worker aborts the process, including
+//! during cancellation and shutdown. See the [panic policy](crate#panics).
 //!
 //! # Storage
 //!

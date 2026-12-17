@@ -11936,16 +11936,13 @@ mod tests {
     #[rstest]
     #[case::closed(commonware_runtime::Error::Closed)]
     #[case::aborted(commonware_runtime::Error::Aborted)]
+    #[should_panic(expected = "write failed")]
     #[case::failure(commonware_runtime::Error::WriteFailed)]
     fn test_standard_sync_observes_marker_shutdown(
         #[case] error: commonware_runtime::Error,
         #[values(true, false)] floor: bool,
     ) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Keep each certificate in its own section so it has its own recovery marker.
             let Fixture { schemes, .. } =
@@ -12009,7 +12006,6 @@ mod tests {
             assert_eq!(pending.starts(), 5);
             assert_eq!(pending.completions(), 2);
             let marker = pending.lock().pop().unwrap();
-            let fatal = matches!(error, commonware_runtime::Error::WriteFailed);
             if matches!(error, commonware_runtime::Error::Closed) {
                 drop(marker.release);
             } else {
@@ -12027,11 +12023,7 @@ mod tests {
             let result = actor.await;
             assert_eq!(pending.completions(), 4);
             assert!(!application.blocks().contains_key(&Height::new(2)));
-            if fatal {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-            } else {
-                result.expect("an interrupted sync must stop cleanly");
-            }
+            result.expect("an interrupted sync must stop cleanly");
         });
     }
 
@@ -12086,12 +12078,11 @@ mod tests {
     /// Two reports can share the same interrupted certificate write.
     /// Only the second has a block, whose failure must reach the actor.
     #[rstest]
-    fn test_overlapping_notarization_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+    #[case::clean(false)]
+    #[should_panic(expected = "failed to sync notariz")]
+    #[case::failure(true)]
+    fn test_overlapping_notarization_shutdown(#[case] failed: bool) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Keep an unrelated finalized archive write parked through shutdown.
             let buffer = RecordingBuffer::default();
@@ -12137,26 +12128,17 @@ mod tests {
             data.release.send(Ok(())).unwrap();
 
             // Both reports must respect shutdown. Only a real error is fatal.
-            let result = actor.await;
-            if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "a duplicate report must surface its block write failure"
-                );
-            } else {
-                result.expect("interrupted certificate must stop cleanly");
-            }
+            actor
+                .await
+                .expect("interrupted certificate must stop cleanly");
         });
     }
 
     /// A stalled certificate must not delay a ready failure on a later report.
     #[test]
+    #[should_panic(expected = "failed to sync notarization")]
     fn test_notarization_failure_while_first_companion_is_held() {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Only the first report has a local block.
             let buffer = RecordingBuffer::default();
@@ -12187,7 +12169,7 @@ mod tests {
 
             // Both results are ready before the actor polls either report.
             select! {
-                result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
+                _ = actor => panic!("the actor ignored the failure"),
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("the second failure must surface while the first write is pending")
                 },
@@ -12198,12 +12180,11 @@ mod tests {
     /// A notarization can supply a pending floor's block. The floor's worker
     /// can stop after the notarization write failed but before the handler returns.
     #[rstest]
-    fn test_notarization_failure_during_floor_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+    #[case::clean(false)]
+    #[should_panic(expected = "failed to sync notariz")]
+    #[case::failure(true)]
+    fn test_notarization_failure_during_floor_shutdown(#[case] failed: bool) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Request a floor whose block is missing.
             let buffer = RecordingBuffer::default();
@@ -12236,18 +12217,13 @@ mod tests {
             // Lose the floor receipt and check the result of the accepted write.
             drop(next_pending_sync(&finalized).release);
             release_next_pending_syncs(&finalized, 1);
-            let result = actor.await;
             if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "floor interruption must preserve the notarization error"
-                );
-                assert!(
-                    context.current() < earliest_block_sync,
-                    "a stalled floor block must not delay a ready notarization failure"
-                );
+                select! {
+                    _ = actor => panic!("the actor ignored the failure"),
+                    _ = context.sleep_until(earliest_block_sync) => panic!("a stalled floor block delayed the failure"),
+                }
             } else {
-                result.expect("interrupted floor must stop cleanly");
+                actor.await.expect("interrupted floor must stop cleanly");
                 assert!(context.current() >= earliest_block_sync);
             }
         });
@@ -12258,13 +12234,10 @@ mod tests {
     #[rstest]
     #[case::certificate_only(false, false)]
     #[case::block_synced(true, false)]
+    #[should_panic(expected = "failed to sync notarized")]
     #[case::block_failed(true, true)]
     fn test_cache_marker_shutdown(#[case] with_block: bool, #[case] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Settle view 1 so the next sync starts its recovery marker.
             let buffer = RecordingBuffer::default();
@@ -12311,12 +12284,7 @@ mod tests {
             }
 
             // Shutdown alone is clean. Losing the other write is fatal.
-            let result = actor.await;
-            if failed {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-            } else {
-                result.expect("interrupted cache must stop cleanly");
-            }
+            actor.await.expect("interrupted cache must stop cleanly");
         });
     }
 

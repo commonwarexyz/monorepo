@@ -752,6 +752,11 @@ impl Driver {
 
 impl Drop for Driver {
     fn drop(&mut self) {
+        // A cancellation CQE does not retire the target. Releasing a waiter
+        // before its own completion could free memory the kernel still uses.
+        if self.state.waiters.in_flight() != 0 {
+            std::process::abort();
+        }
         self.state.ring_wait.cancel(&self.ring);
     }
 }

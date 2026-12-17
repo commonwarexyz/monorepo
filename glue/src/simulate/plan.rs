@@ -32,6 +32,7 @@ use tracing::{error, info};
 enum ScheduleCmd<N: Array> {
     Crash(N),
     Restart(N),
+    Faults(deterministic::FaultConfig),
 }
 
 /// Result of a simulation run.
@@ -188,7 +189,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
                 "only one Crash::Random strategy may be configured"
             ),
             Crash::ProcessedHeight { .. } => {}
-            Crash::Schedule(_) => {}
+            Crash::Schedule(_) | Crash::OnSyncFailure => {}
         }
         self.crashes.push(crash);
         self
@@ -286,16 +287,6 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 }
 
 impl<D: EngineDefinition> Plan<D> {
-    fn uses_storage_faults(&self) -> bool {
-        self.storage_fault.is_some()
-            || self.schedules().any(|schedule| {
-                schedule
-                    .events
-                    .iter()
-                    .any(|(_, action)| matches!(action, Action::SetStorageFault(_)))
-            })
-    }
-
     fn delay_reached(&self, tracker: &ProgressTracker<D::Name>) -> bool {
         self.crashes.iter().any(|crash| match crash {
             Crash::DelayRound { round, .. } => tracker.max_round().is_some_and(|max| max >= *round),
@@ -506,7 +497,11 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation. This is the main async entry point.
-    async fn run_inner(&self, mut ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
+    async fn run_inner(
+        &self,
+        mut ctx: deterministic::Context,
+        world: Option<deterministic::World>,
+    ) -> Result<PlanResult<D>, String> {
         let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
@@ -531,6 +526,15 @@ impl<D: EngineDefinition> Plan<D> {
 
         let total = self.participants.len();
         let mut team = Team::new(self.engine.clone(), self.participants.clone());
+        let isolated = world.is_some();
+        let (failed, mut failures) = mpsc::unbounded_channel();
+        if let Some(world) = world {
+            team.isolate(
+                world,
+                self.storage_fault.clone().unwrap_or_default(),
+                failed.clone(),
+            );
+        }
         let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel::<FinalizationUpdate<D::Name>>();
         let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
         let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
@@ -538,7 +542,7 @@ impl<D: EngineDefinition> Plan<D> {
         let scheduled_actions = Arc::new(AtomicU64::new(0));
 
         let delayed = self.delayed_participants();
-        if let Some(storage_fault) = &self.storage_fault {
+        if !isolated && let Some(storage_fault) = &self.storage_fault {
             ctx.storage().set_config(storage_fault.clone());
             info!(
                 target: "simulator",
@@ -571,7 +575,7 @@ impl<D: EngineDefinition> Plan<D> {
         // Spawn action schedule actors.
         for schedule in self.schedules() {
             let schedule = schedule.clone();
-            let fault_ctx = ctx.child("scheduler_fault");
+            let fault_ctx = (!isolated).then(|| ctx.child("scheduler_fault"));
             let oracle_clone = oracle.clone();
             let participants = self.participants.clone();
             let schedule_tx_clone = schedule_tx.clone();
@@ -607,12 +611,18 @@ impl<D: EngineDefinition> Plan<D> {
             on_stopped => {
                 result = Err("simulation stopped".into());
             },
+            Some((name, incarnation)) = failures.recv() else break => {
+                if team.crash_if_current(&name, incarnation) {
+                    crashes += 1;
+                }
+            },
             Some(name) = restart_rx.recv() else break => {
                 let was_delayed = delayed.contains(&name);
                 team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
                     .await;
             },
             Some(cmd) = schedule_rx.recv() else break => match cmd {
+                ScheduleCmd::Faults(faults) => team.set_faults(faults),
                 ScheduleCmd::Crash(name) => {
                     if team.crash(&name) {
                         crashes += 1;
@@ -783,7 +793,7 @@ impl<D: EngineDefinition> Plan<D> {
     /// go as commands to the select loop that owns the team.
     async fn run_action_scheduler(
         ctx: deterministic::Context,
-        fault_ctx: deterministic::Context,
+        fault_ctx: Option<deterministic::Context>,
         schedule: Schedule<D::Name>,
         oracle: &simulated::Oracle<D::Name, deterministic::Context>,
         participants: &[D::Name],
@@ -817,7 +827,15 @@ impl<D: EngineDefinition> Plan<D> {
             }
             match action {
                 Action::SetStorageFault(storage_fault) => {
-                    fault_ctx.storage().set_config(storage_fault.clone());
+                    if let Some(context) = &fault_ctx {
+                        context.storage().set_config(storage_fault.clone());
+                    } else if cmd_tx
+                        .send(ScheduleCmd::Faults(storage_fault.clone()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?storage_fault, "storage faults updated");
                 }
@@ -874,10 +892,20 @@ impl<D: EngineDefinition> Plan<D> {
     pub fn run_with_seed(&self, seed: u64) -> Result<PlanResult<D>, String> {
         let cfg = deterministic::Config::new()
             .with_seed(seed)
-            .with_catch_panics(self.uses_storage_faults())
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        runner.start(|ctx| self.run_inner(ctx))
+        if self
+            .crashes
+            .iter()
+            .any(|c| matches!(c, Crash::OnSyncFailure))
+        {
+            runner.orchestrate(|world| {
+                let controller = world.host(std::net::Ipv4Addr::LOCALHOST.into());
+                self.run_inner(controller.context(), Some(world))
+            })
+        } else {
+            runner.start(|ctx| self.run_inner(ctx, None))
+        }
     }
 }
 
@@ -889,7 +917,7 @@ mod tests {
     };
     use commonware_consensus::types::{Epoch, Height, Round, View};
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Clock, Handle, Quota, Spawner};
+    use commonware_runtime::{Blob as _, Clock, Handle, Quota, Spawner, Storage as _};
     use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
     use std::{
         future::Future,
@@ -932,12 +960,21 @@ mod tests {
         script: Vec<(ed25519::PublicKey, u64, u8)>,
     }
 
+    #[derive(Clone, Copy)]
+    enum Probe {
+        Report,
+        Sync,
+        Panic,
+    }
+
     #[derive(Clone)]
     struct FaultObservingEngine {
+        first: Probe,
         participants: Vec<ed25519::PublicKey>,
     }
 
     struct FaultObservingNode {
+        probe: Probe,
         context: deterministic::Context,
         monitor: mpsc::UnboundedSender<FinalizationUpdate<ed25519::PublicKey>>,
         pk: ed25519::PublicKey,
@@ -1005,7 +1042,10 @@ mod tests {
             let participants = (0..num_validators)
                 .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
                 .collect();
-            Self { participants }
+            Self {
+                participants,
+                first: Probe::Report,
+            }
         }
     }
 
@@ -1148,6 +1188,11 @@ mod tests {
             async move {
                 (
                     FaultObservingNode {
+                        probe: if ctx.index == 0 {
+                            self.first
+                        } else {
+                            Probe::Report
+                        },
                         context: ctx.context,
                         monitor: ctx.monitor,
                         pk: ctx.name.clone(),
@@ -1161,6 +1206,14 @@ mod tests {
             let pk = engine.pk;
             let monitor = engine.monitor;
             engine.context.spawn(move |ctx| async move {
+                match engine.probe {
+                    Probe::Sync => {
+                        let (blob, _) = ctx.open("probe", b"value").await.unwrap();
+                        blob.sync().await.unwrap();
+                    }
+                    Probe::Panic => panic!("unrelated validator bug"),
+                    Probe::Report => {}
+                }
                 ctx.sleep(Duration::from_millis(10)).await;
                 let _ = monitor.send(FinalizationUpdate {
                     name: pk,
@@ -1350,7 +1403,7 @@ mod tests {
                 .required_finalizations(1)
                 .finalization_property(property)
                 .build()
-                .run_inner(context)
+                .run_inner(context, None)
                 .await
                 .expect("finite checks must complete despite continuous finalizations");
 
@@ -1542,7 +1595,7 @@ mod tests {
                 .finalization_property(property)
                 .crash(crash)
                 .build()
-                .run_inner(context)
+                .run_inner(context, None)
                 .await
                 .expect("simulation must complete")
                 .crashes
@@ -1760,6 +1813,43 @@ mod tests {
             .property(SingleUseProperty::default())
             .run()
             .expect("stateful properties should not be reused across seed runs");
+    }
+
+    #[test]
+    fn sync_fault_crashes_one_validator_until_restart() {
+        let mut engine = FaultObservingEngine::new(2);
+        engine.first = Probe::Sync;
+        let first = engine.participants[0].clone();
+        let schedule = Schedule::new()
+            .at(
+                Duration::from_millis(50),
+                Action::SetStorageFault(deterministic::FaultConfig::default()),
+            )
+            .at(Duration::from_millis(100), Action::Restart(first));
+        let plan = PlanBuilder::new(engine)
+            .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(1.0)))
+            .crash(Crash::OnSyncFailure)
+            .crash(Crash::Schedule(schedule))
+            .timeout(Duration::from_secs(1))
+            .required_finalizations(1)
+            .build();
+        let result = plan.run().unwrap();
+        assert_eq!(result.crashes, 1);
+        assert_eq!(result.tracker.tracked_count(), 2);
+        assert_eq!(result.state, plan.run().unwrap().state);
+    }
+
+    #[test]
+    #[should_panic(expected = "unrelated validator bug")]
+    fn sync_faults_do_not_mask_unrelated_panics() {
+        let mut engine = FaultObservingEngine::new(1);
+        engine.first = Probe::Panic;
+        PlanBuilder::new(engine)
+            .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(1.0)))
+            .crash(Crash::OnSyncFailure)
+            .timeout(Duration::from_secs(1))
+            .run()
+            .unwrap();
     }
 
     #[test]

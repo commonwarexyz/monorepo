@@ -125,7 +125,6 @@
 //!     close timers,                          close timers,
 //!     destroy io_uring ring                  destroy io_uring ring
 //!   join <------------------------------   exit
-//!   take a failure reported late
 //! ```
 //!
 //! Shutdown closes the task set before the global queue, so a runnable the
@@ -135,12 +134,8 @@
 //! up. It polls what it took, or discards it in its own cleanup, before it
 //! reaches the barrier.
 //!
-//! On the runner's normal path the pool stops after the supervision tree is
-//! aborted, so the other workers destroy only cancelled tasks and the runner's
-//! metrics task. A worker that failed earlier is the exception. It drains the
-//! set as soon as the pool closes. Worker zero stops the pool from its own
-//! cleanup, so an unwind that skips the runner's shutdown still releases the
-//! barrier.
+//! Worker zero stops the pool after aborting the supervision tree, so other
+//! workers destroy only cancelled tasks and the runner's metrics task.
 //!
 //! No pool worker closes its mailbox or its timers, drops the messages it took
 //! from its mailbox, or destroys its io_uring ring until every pool worker has
@@ -469,9 +464,7 @@ impl Pool {
         self.closing().stopped
     }
 
-    /// Block until the pool has closed. A pool worker must wait here before it
-    /// drains the task set, so one that stopped early after a failure drains
-    /// only a closed set.
+    /// Wait until the task set and global queue are closed before draining.
     pub fn wait_closed(&self) {
         let mut closing = self.closing();
 

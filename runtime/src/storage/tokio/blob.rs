@@ -5,6 +5,7 @@ use crate::{
         hold::{Held, Hold},
         read_offset,
     },
+    utils::guard,
 };
 use bytes::{BufMut as _, buf::UninitSlice};
 use cfg_if::cfg_if;
@@ -27,6 +28,7 @@ use std::{
 };
 #[cfg(test)]
 use std::{sync::mpsc, thread};
+#[cfg(test)]
 use tokio::task;
 
 cfg_if! {
@@ -209,7 +211,7 @@ impl Drop for Shared {
         // Even an open that settled above can free the file's blocks on its last close.
         if let Some(runtime) = &self.runtime {
             let files = self.files.take();
-            runtime.spawn_blocking(move || drop(files));
+            runtime.spawn_blocking(guard::job(move || drop(files)));
         }
     }
 }
@@ -310,7 +312,7 @@ impl Blob {
         let shared = self.shared.clone();
         let identity = Arc::downgrade(&self.generation);
         let offset = self.data_offset;
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             #[cfg(test)]
             {
                 let hook = shared.pending.test.before_metadata.lock().take();
@@ -613,7 +615,7 @@ impl crate::Blob for Blob {
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
             let file = self.shared.clone();
-            return task::spawn_blocking(move || {
+            return guard::spawn_blocking(move || {
                 if let Some(buf) = aio::read_direct(&file, physical, len) {
                     return Ok(buf.into());
                 }
@@ -653,7 +655,7 @@ impl crate::Blob for Blob {
         } else {
             Cache::Enabled
         };
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             // An uncached read first tries a direct read of the range's aligned superset, then
             // copies the range into the caller's buffers.
             #[cfg(target_os = "linux")]
@@ -740,7 +742,7 @@ impl crate::Blob for Blob {
                 };
                 let (tx, rx) = oneshot::channel();
                 let file = self.shared.clone();
-                task::spawn_blocking(move || {
+                guard::spawn_blocking(move || {
                     let result = Self::read_owned_at(cache, &file, offset, len);
                     let _ = tx.send(result.map(Into::into));
                 });
@@ -805,7 +807,7 @@ impl crate::Blob for Blob {
         if !fused {
             self.shared.tracker.write();
         }
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             // Preserve the single-buffer fast path when no option requires per-write flags.
             let mut bufs = if !sync && !cache.is_disabled(&file.dont_cache_supported) {
                 match bufs.try_into_single() {
@@ -872,7 +874,7 @@ impl crate::Blob for Blob {
             .filter(|len| *len <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
         self.shared.tracker.write();
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             #[cfg(test)]
             file.wait_before_mutation();
             file.set_len(len)?;
@@ -900,7 +902,7 @@ impl crate::Blob for Blob {
         }
         let file = self.shared.clone();
         let seen = self.shared.tracker.begin_sync();
-        task::spawn_blocking(move || file.flush(seen))
+        guard::spawn_blocking(move || file.flush(seen))
             .await
             .map_err(|e| {
                 let err: std::io::Error = e.into();
@@ -923,7 +925,7 @@ impl crate::Blob for Blob {
         let seen = self.shared.tracker.begin_sync();
         #[cfg(test)]
         let after_start_sync = file.test.after_start_sync.lock().take();
-        task::spawn_blocking(move || {
+        guard::spawn_blocking(move || {
             // Release this operation's blob ownership before publishing its completion.
             let result = file.flush(seen);
             drop(file);
@@ -2515,24 +2517,33 @@ mod tests {
         });
     }
 
-    /// Pauses before panicking as the write releases its first buffer.
-    struct PanickingOwner {
-        entered: Option<oneshot::Sender<()>>,
-        release: mpsc::Receiver<()>,
-    }
-
-    impl AsRef<[u8]> for PanickingOwner {
-        fn as_ref(&self) -> &[u8] {
-            b"x"
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn write_worker_panic_aborts() {
+        struct Owner;
+        impl AsRef<[u8]> for Owner {
+            fn as_ref(&self) -> &[u8] {
+                b"x"
+            }
         }
-    }
-
-    impl Drop for PanickingOwner {
-        fn drop(&mut self) {
-            let _ = self.entered.take().unwrap().send(());
-            let _ = self.release.recv();
-            panic!("buffer owner dropped");
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                panic!("buffer owner dropped");
+            }
         }
+
+        crate::utils::guard::tests::assert_aborts("write", "buffer owner dropped", || {
+            // Run directly on Tokio. Only the blocking job can protect this panic.
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let (storage, _directory) = storage_for_reopen_test("owner_panic", Layout::ALL);
+                    let (blob, _) = storage.open("partition", b"blob").await.unwrap();
+                    let bytes = bytes::Bytes::from_owner(Owner);
+                    let _ = blob.write_at(0, bytes, WriteOptions::default()).await;
+                });
+        });
     }
 
     /// A durable write releases the caller's buffers outside the open's durability guard, so a
@@ -2595,73 +2606,6 @@ mod tests {
         }
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[tokio::test]
-    async fn test_reopen_syncs_fallback_write_after_owner_panic() {
-        // Exceed the Linux fused-write batch so payload destruction can interrupt the
-        // fallback path after bytes reach the file but before its full-file flush.
-        let storage_directory =
-            env::temp_dir().join(format!("storage_tokio_owner_panic_{}", process::id()));
-        let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-        let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-        let (entered, entering) = oneshot::channel();
-        let (release, released) = mpsc::channel();
-        let mut chunks = vec![crate::IoBuf::from(bytes::Bytes::from_owner(
-            PanickingOwner {
-                entered: Some(entered),
-                release: released,
-            },
-        ))];
-        for _ in 0..IOVEC_BATCH_SIZE {
-            chunks.push(crate::IoBuf::from(vec![b'x']));
-        }
-        let blob = Arc::new(blob);
-        let writing_blob = Arc::clone(&blob);
-        let writing =
-            ::tokio::spawn(
-                async move { writing_blob.write_at(0, chunks, WriteOptions::SYNC).await },
-            );
-
-        // Observe written bytes before releasing the destructor to unwind the worker.
-        entering.await.unwrap();
-        let bytes = blob.read_at(0, 1, ReadOptions::default()).await;
-        release.send(()).unwrap();
-        let result = writing.await.unwrap();
-        assert_eq!(bytes.unwrap().coalesce().as_ref(), b"x");
-        assert!(matches!(result, Err(Error::WriteFailed)));
-
-        // The failed mutation leaves debt. A reopen must wait for its flush before returning
-        // the bytes that survived the worker panic.
-        let (entered, entering) = oneshot::channel();
-        let (release, gate) = mpsc::channel();
-        *storage.pending.test.before_complete.lock() = Some((entered, gate));
-        drop(blob);
-        let mut reopen = Box::pin(storage.open("partition", b"blob"));
-        commonware_macros::select! {
-            entered = entering => entered.unwrap(),
-            _ = &mut reopen => panic!("reopen returned before the failed write was made durable"),
-        }
-        assert!(
-            (&mut reopen).now_or_never().is_none(),
-            "reopen returned before the failed write was made durable"
-        );
-        release.send(()).unwrap();
-        let (blob, size) = reopen.await.unwrap();
-        assert!(size >= 1);
-        assert_eq!(
-            blob.read_at(0, 1, ReadOptions::default())
-                .await
-                .unwrap()
-                .coalesce()
-                .as_ref(),
-            b"x"
-        );
-        drop(blob);
-        let flushes = storage.pending.completions();
-        drop(storage);
-        let _ = std::fs::remove_dir_all(storage_directory);
-        assert_eq!(flushes, 1);
     }
 
     #[tokio::test]

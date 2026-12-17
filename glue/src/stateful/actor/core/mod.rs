@@ -26,9 +26,7 @@ use commonware_consensus::simplex::{
 use commonware_cryptography::certificate::Roster;
 use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
-use commonware_runtime::{
-    ContextCell, Error as RuntimeError, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt,
-};
+use commonware_runtime::{ContextCell, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt};
 use commonware_storage::Context;
 use commonware_utils::{Array, channel::oneshot};
 use futures::join;
@@ -297,12 +295,7 @@ where
         };
 
         // A closed completion channel can mean a cleanly interrupted floor.
-        // Only the task handle distinguishes that exit from a caught panic.
-        let (result, _) = join!(syncer.start(databases), syncing.run());
-        assert!(
-            !matches!(result, Err(RuntimeError::Exited)),
-            "state sync task must exit without panicking"
-        );
+        let _ = join!(syncer.start(databases), syncing.run());
     }
 
     /// Opens the database set from marshal, records completion, then runs processing.

@@ -33,7 +33,7 @@ loom = { workspace = true, optional = true }
 num-rational.workspace = true
 num-traits.workspace = true
 opentelemetry.workspace = true
-pin-project = { workspace = true, optional = true }
+pin-project.workspace = true
 prometheus-client.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 rand_core.workspace = true
@@ -91,7 +91,7 @@ arbitrary = [
 # mailloc is the global allocator. This turns on the allocator's per-heap
 # counters for the whole binary.
 mailloc = [ "commonware-allocator/mailloc-metrics", "dep:commonware-allocator" ]
-external = [ "pin-project" ]
+external = []
 loom = [ "dep:loom" ]
 # Exports mimalloc's statistics as runtime metrics when commonware-allocator's
 # mimalloc is the global allocator.
