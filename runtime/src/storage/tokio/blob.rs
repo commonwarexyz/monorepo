@@ -789,7 +789,7 @@ impl crate::Blob for Blob {
             Cache::Enabled
         };
 
-        // Plain syscall paths own mutation debt before submission, including worker unwind.
+        // Plain syscall paths own mutation debt before submission.
         // On Linux, a SYNC write fitting one submission fuses the barrier into that write.
         // Other SYNC writes finish with a full-file flush.
         cfg_if! {

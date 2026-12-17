@@ -78,6 +78,8 @@
 //!
 //! The runtime requires Linux 7.0 or newer. Each ring uses single-issuer mode
 //! with deferred task work and rewinds its submission queue on every enter.
+//! Failure to create a worker's ring during startup aborts the process. Check
+//! platform support before starting the runner if you need a fallback.
 //! Task polls must return so their worker can service I/O and deadlines. I/O
 //! stays registered on the worker that first polled it, or on the blocking I/O
 //! worker for a blocking task, so a poll that blocks one worker also delays its

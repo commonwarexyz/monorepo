@@ -3,8 +3,10 @@
 //!
 //! # Panics
 //!
-//! A panic escaping the root, a task or a worker aborts the process, including
-//! during cancellation and shutdown. See the [panic policy](crate#panics).
+//! An unwind escaping a Commonware root, task or internal job aborts the process,
+//! including during cancellation and shutdown. Raw `tokio::spawn` tasks and callbacks
+//! invoked directly by Tokio's drivers follow Tokio's own panic behavior.
+//! See the [panic policy](crate#panics).
 //!
 //! # Storage
 //!

@@ -40,10 +40,16 @@
 //!   checkpoint and cannot be resumed. Use `Host::crash` and `Host::restart` to simulate
 //!   one host failing while its peers continue.
 //!
+//! These guarantees apply where Commonware calls the task or job. They exclude raw
+//! `tokio::spawn` tasks, independent executors, and values already delivered to callers.
+//! Custom wakers and destructors must not panic. For example, Tokio can invoke a timer
+//! waker on its own driver, outside a Commonware task. An unwind there can be contained
+//! by Tokio and leave the runtime unable to make progress. The same callback on a
+//! Commonware io_uring worker aborts the process.
+//!
 //! Panics provide no guarantee of graceful shutdown or cleanup. A hook or destructor can
-//! run or block before an unwind reaches the runtime. Independent executors and values
-//! already delivered to the caller are outside this policy. Catching a panic across
-//! Commonware internals does not make the affected state safe to reuse.
+//! run or block before an unwind reaches the runtime. Catching a panic across Commonware
+//! internals does not make the affected state safe to reuse.
 //!
 //! # Status
 //!

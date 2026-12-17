@@ -1607,7 +1607,7 @@ impl Host {
             }
         };
 
-        // Reject self-crash before revocation. A caught panic must leave the host live.
+        // Reject self-crash before changing the live host.
         assert!(
             std::thread::current().id() != executor.poller || !executor.tasks.polling_host(&state),
             "cannot crash host from within its own task"

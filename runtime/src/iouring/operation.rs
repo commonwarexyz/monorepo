@@ -52,8 +52,7 @@ enum State {
     },
     /// Request handed to the blocking I/O worker.
     Proxied(Proxied),
-    /// Request rejected by a closing worker, or by a blocking I/O worker that
-    /// has failed, with closure not yet observed.
+    /// Request rejected during shutdown, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
@@ -71,9 +70,8 @@ impl Operation {
     /// Call this inside the adapter's async body so creating an I/O future
     /// remains lazy. The current worker's driver takes the request before this
     /// handle is awaited. A blocking worker has no driver and hands the
-    /// request to the blocking I/O worker. If the current worker is closing, or
-    /// the blocking I/O worker has failed, the handle resolves to
-    /// [`Error::Closed`].
+    /// request to the blocking I/O worker. If the worker rejects the request
+    /// during shutdown, the handle resolves to [`Error::Closed`].
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();
@@ -231,9 +229,8 @@ impl Drop for Operation {
 
 /// Transfer a sync to its worker and return its independent completion receiver.
 ///
-/// Dropping the receiver leaves the sync running. A closing worker, or a
-/// blocking I/O worker that has failed, rejects the request and disconnects
-/// the receiver.
+/// Dropping the receiver leaves the sync running. A worker that rejects the
+/// request during shutdown disconnects the receiver.
 pub fn start_sync(request: SyncRequest) -> oneshot::Receiver<Result<(), Error>> {
     let owner = Local::current().expect("io_uring sync requires a current worker");
     let (sender, receiver) = oneshot::channel();

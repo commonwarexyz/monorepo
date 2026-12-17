@@ -124,8 +124,7 @@ impl Worker {
             // Return the count so those wakes can kick a parked peer.
             searcher.leave_search();
 
-            // The inner wrapper handles user polling policy. The poll also
-            // contains the destruction of a finished or cancelled future.
+            // Polling can also destroy a finished or cancelled future.
             match runnable.poll(owner) {
                 AfterPoll::Done => {}
 

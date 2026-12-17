@@ -1381,8 +1381,7 @@ pub mod tests {
 
     /// Future aligned beyond the cell's own alignment, above every padding unit
     /// crossbeam uses (at most 256 bytes), that must not move once pinned. It
-    /// records its address on every poll and when dropped, since a failed
-    /// assertion inside either would be contained by the poll.
+    /// records its address on every poll and when dropped.
     #[repr(align(512))]
     struct OverAligned {
         /// Polls left until ready.
