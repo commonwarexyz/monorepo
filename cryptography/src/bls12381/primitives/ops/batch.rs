@@ -648,19 +648,20 @@ impl<V: Variant> IndexedClaims<V> {
             Grouping::ByPublic => {
                 // Some groups share one message across multiple signers: scale once per
                 // (claim, message group) and cache for bisection if the batch fails.
-                let (combined, ()) = strategy.join(
+                let (combined, scaled) = strategy.join(
                     || V::Signature::msm(&self.signatures, scalars, strategy),
                     || {
-                        state.weights.by_public.fill(
+                        state.weights.by_public.scale(
                             0..claims,
                             &self.group_offsets,
                             scalars,
                             |group| self.hms[self.groups[group].0],
                             strategy,
-                        );
+                        )
                     },
                 );
-                let (publics, hms) = self.group_by_public(0..self.groups.len(), state);
+                let (publics, hms) =
+                    self.group_by_public(0..self.groups.len(), scaled, &mut state.scratch);
                 V::verify_pairing_product(&publics, &hms, &combined, strategy).is_ok()
             }
         }
@@ -670,22 +671,22 @@ impl<V: Variant> IndexedClaims<V> {
     fn group_by_public(
         &self,
         group_range: Range<usize>,
-        state: &mut VerifyState<V>,
+        scaled: &[V::Signature],
+        scratch: &mut DenseMap,
     ) -> (Vec<V::Public>, Vec<V::Signature>) {
-        let epoch = state.scratch.next_gen();
+        let epoch = scratch.next_gen();
         let mut publics = Vec::with_capacity(self.publics.len());
         let mut hms = Vec::with_capacity(self.publics.len());
-        for group in group_range {
-            let point = state.weights.by_public.points[group];
+        for (group, &point) in group_range.zip(scaled) {
             let pk_range = self.group_public_offsets[group]..self.group_public_offsets[group + 1];
             for &public in &self.group_publics[pk_range] {
-                if state.scratch.stamp[public] != epoch {
-                    state.scratch.stamp[public] = epoch;
-                    state.scratch.slot[public] = publics.len();
+                if scratch.stamp[public] != epoch {
+                    scratch.stamp[public] = epoch;
+                    scratch.slot[public] = publics.len();
                     publics.push(self.publics[public]);
                     hms.push(point);
                 } else {
-                    hms[state.scratch.slot[public]] += &point;
+                    hms[scratch.slot[public]] += &point;
                 }
             }
         }
@@ -706,17 +707,17 @@ impl<V: Variant> IndexedClaims<V> {
         let group_range = self.group_offsets[claims.start]..self.group_offsets[claims.end];
         let (publics, hms) = match grouping {
             Grouping::ByPublic => {
-                state.weights.by_public.fill(
+                let scaled = state.weights.by_public.scale(
                     claims,
                     &self.group_offsets,
                     scalars,
                     |group| self.hms[self.groups[group].0],
                     strategy,
                 );
-                self.group_by_public(group_range, state)
+                self.group_by_public(group_range, scaled, &mut state.scratch)
             }
             Grouping::ByMessage => {
-                state.weights.by_message.fill(
+                let scaled = state.weights.by_message.scale(
                     claims,
                     &self.group_offsets,
                     scalars,
@@ -727,9 +728,7 @@ impl<V: Variant> IndexedClaims<V> {
                 let cap = self.hms.len().min(group_range.len());
                 let mut publics = Vec::with_capacity(cap);
                 let mut hms = Vec::with_capacity(cap);
-                for group in group_range {
-                    let message = self.groups[group].0;
-                    let point = state.weights.by_message.points[group];
+                for (&(message, _), &point) in self.groups[group_range].iter().zip(scaled) {
                     if state.scratch.stamp[message] != epoch {
                         state.scratch.stamp[message] = epoch;
                         state.scratch.slot[message] = publics.len();
@@ -805,78 +804,51 @@ struct Weights<V: Variant> {
     by_message: Scaled<V::Public>,
 }
 
-/// Points scaled by their claim's scalar, filled in claim by claim on first use.
+/// Scaled points for the last range computed with this grouping.
 ///
-/// Both buffers stay empty until the first fill, so a grouping the batch never uses costs no
-/// allocation.
+/// Bisection visits parents first and finishes each subtree before moving to its sibling.
+/// A descendant can reuse a slice of these points. Once a disjoint range needs this grouping,
+/// the walk will never revisit the previous range.
 #[stability(ALPHA)]
 struct Scaled<P> {
-    /// Scaled point of every entry; meaningful only for claims marked in `ready`.
+    /// Group index of the first cached point.
+    start: usize,
     points: Vec<P>,
-    /// Whether each claim's entries are scaled.
-    ready: Vec<bool>,
 }
 
 #[stability(ALPHA)]
 impl<P> Default for Scaled<P> {
     fn default() -> Self {
         Self {
+            start: 0,
             points: Vec::new(),
-            ready: Vec::new(),
         }
     }
 }
 
 #[stability(ALPHA)]
 impl<P: Space<SmallScalar> + Copy> Scaled<P> {
-    /// Scales the entries of every claim in `claims` that is not scaled yet, where claim `i` owns
-    /// entries `offsets[i]..offsets[i + 1]` and `point` returns an entry's unscaled point.
-    fn fill(
+    /// Returns one point per group, scaled by the scalar of the claim that owns it.
+    fn scale(
         &mut self,
         claims: Range<usize>,
         offsets: &[usize],
         scalars: &[SmallScalar],
         point: impl Fn(usize) -> P + Send + Sync,
         strategy: &impl Strategy,
-    ) {
-        let total = offsets.len() - 1;
-        let scale = |(entry, claim): (usize, usize)| point(entry) * &scalars[claim];
-
-        // A first fill of every claim produces the whole buffer in order.
-        if self.ready.is_empty() && claims == (0..total) {
-            self.points = strategy.map_collect_vec(unready(claims, offsets, &[]), scale);
-            self.ready = vec![true; total];
-            return;
+    ) -> &[P] {
+        let start = offsets[claims.start];
+        let end = offsets[claims.end];
+        if start < self.start || end > self.start + self.points.len() {
+            let groups = claims.flat_map(|claim| {
+                (offsets[claim]..offsets[claim + 1]).map(move |group| (group, claim))
+            });
+            self.points =
+                strategy.map_collect_vec(groups, |(group, claim)| point(group) * &scalars[claim]);
+            self.start = start;
         }
-        if self.ready.is_empty() {
-            self.points = vec![P::zero(); offsets[total]];
-            self.ready = vec![false; total];
-        }
-        if self.ready[claims.clone()].iter().all(|&ready| ready) {
-            return;
-        }
-        let scaled = strategy.map_collect_vec(unready(claims.clone(), offsets, &self.ready), scale);
-        for ((entry, _), point) in unready(claims.clone(), offsets, &self.ready).zip(scaled) {
-            self.points[entry] = point;
-        }
-        self.ready[claims].fill(true);
+        &self.points[start - self.start..end - self.start]
     }
-}
-
-/// Returns `(entry, claim)` for every entry of the claims in `claims` not marked in `ready`, where
-/// claim `i` owns entries `offsets[i]..offsets[i + 1]` and claims past the end of `ready` are
-/// unmarked.
-#[stability(ALPHA)]
-fn unready<'a>(
-    claims: Range<usize>,
-    offsets: &'a [usize],
-    ready: &'a [bool],
-) -> impl Iterator<Item = (usize, usize)> + Send + 'a {
-    claims
-        .filter(move |&claim| !ready.get(claim).copied().unwrap_or(false))
-        .flat_map(move |claim| {
-            (offsets[claim]..offsets[claim + 1]).map(move |entry| (entry, claim))
-        })
 }
 
 /// Verifies multiple signatures over multiple messages from a single public key,
@@ -1608,13 +1580,14 @@ mod tests {
         verify_claims_bisects_aggregates_by_public::<MinSig>();
     }
 
-    /// Certificates from one key over distinct messages followed by votes from distinct keys over
-    /// one message. Bisection must pair each half its own cheaper way, scaling the other grouping
-    /// on first use.
-    fn verify_claims_mixed_shapes<V: Variant>(certificates: usize, votes: usize) {
+    /// One key over distinct messages followed by distinct keys over one message.
+    fn mixed_claims<V: Variant>(
+        rng: &mut impl CryptoRng,
+        certificates: usize,
+        votes: usize,
+    ) -> Vec<OwnedClaim<'static, V>> {
         const MESSAGES: [&[u8]; 8] = [b"c0", b"c1", b"c2", b"c3", b"c4", b"c5", b"c6", b"c7"];
-        let mut rng = test_rng();
-        let (private, public) = keypair::<_, V>(&mut rng);
+        let (private, public) = keypair::<_, V>(rng);
         let mut claims: Vec<_> = MESSAGES[..certificates]
             .iter()
             .map(|&message| OwnedClaim::<V> {
@@ -1623,12 +1596,18 @@ mod tests {
             })
             .collect();
         for _ in 0..votes {
-            let (private, public) = keypair::<_, V>(&mut rng);
+            let (private, public) = keypair::<_, V>(rng);
             claims.push(OwnedClaim::<V> {
                 signature: sign_message::<V>(&private, CLAIM_NAMESPACE, b"vote"),
                 terms: vec![term(public, b"vote")],
             });
         }
+        claims
+    }
+
+    fn verify_claims_mixed_shapes<V: Variant>(certificates: usize, votes: usize) {
+        let mut rng = test_rng();
+        let mut claims = mixed_claims::<V>(&mut rng, certificates, votes);
         assert!(verify_owned(&mut rng, &claims, &Sequential).is_empty());
 
         let tweak = V::Signature::generator() * &Scalar::random(&mut rng);
@@ -1651,6 +1630,27 @@ mod tests {
         // on first use.
         verify_claims_mixed_shapes::<MinPk>(7, 6);
         verify_claims_mixed_shapes::<MinSig>(7, 6);
+    }
+
+    #[test]
+    fn test_verify_claims_switches_grouping_in_both_subtrees() {
+        let mut rng = test_rng();
+        let mut claims = mixed_claims::<MinPk>(&mut rng, 6, 6);
+        // Give the first claim two message groups so group offsets differ from claim indices.
+        let vote = claims[6].clone();
+        claims[0].signature += &vote.signature;
+        claims[0].terms.extend(vote.terms);
+        claims.extend_from_within(..);
+
+        // Each half groups by message, then its left child groups by public key. Both
+        // children must reuse their own scalars even though the two halves repeat the inputs.
+        let invalid = [1, 9, 15, 22];
+        for index in invalid {
+            claims[index].signature += &<MinPk as Variant>::Signature::generator();
+        }
+        assert_eq!(verify_owned(&mut rng, &claims, &Sequential), invalid);
+        let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert_eq!(verify_owned(&mut rng, &claims, &strategy), invalid);
     }
 
     /// Aggregates where several keys sign the same message (the V-QC shape) sum those keys into
