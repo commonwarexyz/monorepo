@@ -86,7 +86,6 @@
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
 
-use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -94,6 +93,7 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
+use crate::{Digest, bisect_ranges};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -341,34 +341,10 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// halves, left half first, down to single items. Empty input returns an empty result without
 /// a call of `all_valid`.
 pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
-    let len = items.len();
-    let mut valid = vec![false; len];
-    if len == 0 {
-        return valid;
+    let mut valid = vec![true; items.len()];
+    for index in bisect_ranges(items.len(), false, |_, range| all_valid(&items[range])) {
+        valid[index] = false;
     }
-
-    // Iterative bisection: try the full range first. If the check passes,
-    // mark the entire range valid. If it fails, split in half and retry
-    // each half. Singletons that fail remain false.
-    //
-    //       [0..8) fail
-    //      /            \
-    //   [0..4) pass   [4..8) fail
-    //                /          \
-    //            [4..6) pass  [6..8) fail
-    //                        /        \
-    //                    [6..7) pass  [7..8) fail
-    let mut stack = vec![(0, len)];
-    while let Some((start, end)) = stack.pop() {
-        if all_valid(&items[start..end]) {
-            valid[start..end].fill(true);
-        } else if end - start > 1 {
-            let mid = start + (end - start) / 2;
-            stack.push((mid, end));
-            stack.push((start, mid));
-        }
-    }
-
     valid
 }
 

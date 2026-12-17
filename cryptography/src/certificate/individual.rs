@@ -17,7 +17,7 @@ use crate::{
 };
 #[commonware_macros::stability(ALPHA)]
 use crate::{
-    Digest,
+    Digest, bisect_ranges,
     certificate::{
         Aggregator, Claim, list_signatures, listed_codec_config, max_listed_size, stage_listed,
     },
@@ -381,7 +381,7 @@ where
     {
         // Claim `positions[i]` owns `entries[offsets[i]..offsets[i + 1]]`, so any range of
         // staged claims owns a contiguous range of entries.
-        let mut verdicts = vec![false; claims.len()];
+        let mut verdicts = vec![true; claims.len()];
         let mut messages = Vec::with_capacity(claims.len());
         let mut entries = Vec::with_capacity(claims.len());
         let mut positions = Vec::with_capacity(claims.len());
@@ -401,6 +401,7 @@ where
                 },
             );
             if !valid {
+                verdicts[position] = false;
                 messages.truncate(staged.0);
                 entries.truncate(staged.1);
                 continue;
@@ -408,22 +409,15 @@ where
 
             // Every listed signature matched a known attestation.
             if entries.len() == staged.1 {
-                verdicts[position] = true;
                 continue;
             }
             positions.push(position);
             offsets.push(entries.len());
         }
-        if positions.is_empty() {
-            return verdicts;
-        }
-
-        // Verify every staged claim at once, bisecting failing ranges down to single claims.
-        let mut ranges = vec![(0, positions.len())];
-        while let Some((start, end)) = ranges.pop() {
-            let valid = K::PublicKey::verify_batch(
+        let invalid = bisect_ranges(positions.len(), false, |_, range| {
+            K::PublicKey::verify_batch(
                 rng,
-                &entries[offsets[start]..offsets[end]],
+                &entries[offsets[range.start]..offsets[range.end]],
                 |_, (message, public_key, signature)| BatchEntry {
                     namespace: messages[*message].0,
                     message: &messages[*message].1,
@@ -431,16 +425,10 @@ where
                     signature,
                 },
                 strategy,
-            );
-            if valid {
-                for position in &positions[start..end] {
-                    verdicts[*position] = true;
-                }
-            } else if end - start > 1 {
-                let mid = start + (end - start) / 2;
-                ranges.push((mid, end));
-                ranges.push((start, mid));
-            }
+            )
+        });
+        for index in invalid {
+            verdicts[positions[index]] = false;
         }
         verdicts
     }

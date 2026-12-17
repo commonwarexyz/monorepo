@@ -16,6 +16,7 @@ use super::{
     super::{Error, group::SmallScalar, variant::Variant},
     hash_with_namespace,
 };
+use crate::bisect_ranges;
 #[stability(ALPHA)]
 use ahash::RandomState;
 #[cfg(not(feature = "std"))]
@@ -28,9 +29,9 @@ use commonware_math::algebra::Additive;
 use commonware_math::algebra::Space;
 use commonware_parallel::Strategy;
 use commonware_utils::iter::NonEmpty;
+use core::num::NonZeroUsize;
 #[stability(ALPHA)]
-use core::cmp::Ordering;
-use core::{num::NonZeroUsize, ops::Range};
+use core::{cmp::Ordering, ops::Range};
 #[stability(ALPHA)]
 use hashbrown::HashMap;
 use rand_core::CryptoRng;
@@ -101,44 +102,8 @@ impl<V: Variant> SegmentTree<V> {
             let (pk, sig) = self.tree[node].expect("node exists");
             V::verify(&pk, hm, &sig).is_ok()
         })
+        .collect()
     }
-}
-
-/// Returns the leaves in `0..len` that fail `holds`, in ascending order, descending only into
-/// failing ranges.
-///
-/// Ranges follow the [`SegmentTree`] layout: `holds` receives a node index and the range of
-/// leaves under it. If `root_invalid` is true, the root is treated as failing without a check.
-fn bisect_ranges(
-    len: usize,
-    root_invalid: bool,
-    mut holds: impl FnMut(usize, Range<usize>) -> bool,
-) -> Vec<usize> {
-    let mut invalid = Vec::new();
-    if len == 0 {
-        return invalid;
-    }
-    let mut stack = vec![(1usize, 0usize, len)];
-    while let Some((node, start, end)) = stack.pop() {
-        // A valid range has only valid leaves.
-        let known_invalid = root_invalid && node == 1;
-        if !known_invalid && holds(node, start..end) {
-            continue;
-        }
-
-        // Invalid leaf found.
-        if end - start == 1 {
-            invalid.push(start);
-            continue;
-        }
-
-        // Descend into both halves, pushing the right before the left so invalid leaves are
-        // found in ascending order.
-        let mid = start + (end - start) / 2;
-        stack.push((2 * node + 1, mid, end));
-        stack.push((2 * node, start, mid));
-    }
-    invalid
 }
 
 /// Draws one random 128-bit scalar per entry (sufficient for batch verification security).
@@ -643,6 +608,7 @@ impl<V: Variant> IndexedClaims<V> {
             };
             self.verify_range(grouping, range, &signature, &mut state, scalars, strategy)
         })
+        .collect()
     }
 
     /// Verifies the full batch before bisection.
