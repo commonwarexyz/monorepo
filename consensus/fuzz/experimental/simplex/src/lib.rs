@@ -40,17 +40,22 @@ use commonware_consensus_fuzz_core::{
     NetworkChannels, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring, TWINS_MAX_ROUNDS,
     TwinsBackend, TwinsCase, TwinsDisrupter, TwinsElector, TwinsReporter, TwinsSetup,
     TwinsTopology, VIEWS_PER_SECTION, block_relay, bounded_fuzz_runtime_config, clog, continuation,
-    default_link, fault_budget, fault_log, fuzz_runtime_timeout, gray_failure,
+    default_link, degraded_link, fault_log, fuzz_runtime_timeout, gray_failure,
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
     network_faults, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy, Watch},
-    run_twins_with_backend_and_hook, scheduled_partition, setup_network, simplex,
+    run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
+    setup_degraded_network, setup_network, simplex,
     simplex_audit::{self, ActivityRecorder, RecordingReporter, summaries},
     slow, spawn_filtered_honest_validator, spawn_network_fault_scheduler,
-    start_disrupter_with_epoch_and_relay, state_bounds, twins_prefix_views, types,
-    utils::{Action, Partition, SetPartition, apply_partition, link_peers},
+    spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
+    twins_prefix_views, types,
+    utils::{
+        Action, BaselineTopology, Partition, SetPartition, apply_partition_over_topology,
+        link_peers, longest_latency,
+    },
 };
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus_fuzz_core::{
@@ -75,7 +80,7 @@ use commonware_utils::{
 use futures::future::join_all;
 use rand::RngExt as _;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt::{self, Write as _},
     num::NonZeroUsize,
     panic,
@@ -101,6 +106,26 @@ fn configure_block_filter<P: simplex::Simplex>(
     choice: BlockFilterChoice,
     healed: Arc<AtomicBool>,
 ) {
+    let cut = (!partition.is_connected())
+        .then(|| Arc::new(commonware_utils::sync::Mutex::new(Some(partition.clone()))));
+    install_block_filter::<P>(relay, participants, choice, cut, healed);
+}
+
+/// The partition part of a block filter: the partition whose sides it keeps
+/// blocks between, `None` while it drops nothing.
+type BlockCut = Arc<commonware_utils::sync::Mutex<Option<Partition>>>;
+
+/// Drops mock blocks as `choice` says and, while `cut` holds a partition and
+/// `healed` is not set, between the sides of that partition: a static one, or
+/// the one an adaptive schedule gives the block's view. Installs no filter
+/// when there is neither a recipient to drop for nor a cut.
+fn install_block_filter<P: simplex::Simplex>(
+    relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    participants: &[PublicKeyOf<P>],
+    choice: BlockFilterChoice,
+    cut: Option<BlockCut>,
+    healed: Arc<AtomicBool>,
+) {
     let drop_target = match choice {
         BlockFilterChoice::DropRecipient { view, target_idx } => participants
             .get(target_idx as usize)
@@ -108,9 +133,7 @@ fn configure_block_filter<P: simplex::Simplex>(
             .map(|target| (view, target)),
         BlockFilterChoice::None => None,
     };
-    let static_partition = partition.set_partition().copied();
-    let schedule = partition.schedule().map(<[_]>::to_vec).unwrap_or_default();
-    if drop_target.is_none() && static_partition.is_none() && schedule.is_empty() {
+    if drop_target.is_none() && cut.is_none() {
         return;
     }
 
@@ -127,9 +150,20 @@ fn configure_block_filter<P: simplex::Simplex>(
         if healed.load(Ordering::Relaxed) {
             return true;
         }
+        let Some(cut) = &cut else {
+            return true;
+        };
 
-        let active_partition = static_partition
-            .or_else(|| block_view.and_then(|view| scheduled_partition(&schedule, view.get())));
+        let active_partition = {
+            let partition = cut.lock();
+            let Some(partition) = partition.as_ref() else {
+                return true;
+            };
+            partition.set_partition().copied().or_else(|| {
+                let schedule = partition.schedule()?;
+                block_view.and_then(|view| scheduled_partition(schedule, view.get()))
+            })
+        };
         let Some(active_partition) = active_partition else {
             return true;
         };
@@ -196,9 +230,9 @@ pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether a run must make progress: a valid configuration and no withheld
-/// block. A connected run without degraded links must finalize
-/// `required_containers`; a cut or degraded run must make progress after its
-/// GST (see [`gst_of`] and [`reach_gst`]).
+/// block. A run without a network fault must finalize `required_containers`;
+/// a run with one must make progress after its GST (see [`fault_schedule`] and
+/// [`end_fault_phase`]; Ghost: [`gst_of`] and [`reach_gst`]).
 fn should_bound_standard_liveness(input: &FuzzInput) -> bool {
     input.configuration.is_valid() && matches!(input.block_filter, BlockFilterChoice::None)
 }
@@ -212,40 +246,117 @@ const GST_TAG: u8 = 0x5a;
 /// covers multiple timeouts while bounding pre-GST churn and post-GST backfill.
 pub(crate) const SIMPLEX_GST_MAX: Duration = Duration::from_secs(5);
 
-/// Maximum simulated time a safety-only cut or degraded run waits after
-/// [`reach_gst`] heals its network faults.
+/// Maximum simulated time a safety-only run with a network fault waits after
+/// its heal ([`end_fault_phase`], or Ghost's [`reach_gst`]).
 const POST_HEAL_SAFETY_TAIL: Duration = Duration::from_secs(3);
 
 /// Maximum simulated time a connected safety-only `DropRecipient` run waits
 /// for the non-withheld honest validators to pass the withheld view.
 const DROP_RECIPIENT_WAIT_CAP: Duration = Duration::from_secs(5);
 
-/// When the network faults of a run end, counted from its network setup: the
-/// GST at which a run of [`gst_of`] heals, and the time at which another
-/// connected run with slow links gets its underlying links back. 1 to
-/// [`SIMPLEX_GST_MAX`] in whole seconds, drawn from the runtime tape (each byte
-/// XOR a tag) through a [`FuzzRng`] of its own, so the input decodes as before.
+/// How long the network faults of a run last: from its network setup to the GST
+/// of a run of [`gst_of`], and the fault phase of a run of [`fault_schedule`].
+/// 1 to [`SIMPLEX_GST_MAX`] in whole seconds, drawn from the runtime tape (each
+/// byte XOR a tag) through a [`FuzzRng`] of its own, so the input decodes as
+/// before.
 fn gst_after(tape: &[u8]) -> Duration {
     let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ GST_TAG).collect());
     Duration::from_secs(stream.random_range(1..=SIMPLEX_GST_MAX.as_secs()))
 }
 
-/// When the network of a run heals, counted from its network setup (see
+/// When the network of a Ghost run heals, counted from its network setup (see
 /// [`gst_after`]). Only a run that is not a trusted continuation has a GST, and
 /// only when its network is cut (a static or adaptive partition) or it has
-/// degraded links and must make progress (see
-/// [`should_bound_standard_liveness`]). A connected run has degraded links when
-/// `degraded_network` is set and its configuration is `N4F1C3`, as the network
-/// setup builds them. Progress after GST is promised only when no honest
-/// message is dropped, so the degraded links of a run that must make progress
-/// end at GST. A degraded run that checks only safety has no GST and keeps its
-/// lossy links.
+/// degraded links ([`FuzzInput::degraded_links_active`]) and must make progress
+/// (see [`should_bound_standard_liveness`]). Progress after GST is promised
+/// only when no honest message is dropped, so the degraded links of a run that
+/// must make progress end at GST. A degraded run that checks only safety has no
+/// GST and keeps its lossy links.
 fn gst_of(input: &FuzzInput, trusted: bool) -> Option<Duration> {
     let cut = !input.partition.is_connected();
-    let degraded = input.degraded_network
-        && input.configuration == N4F1C3
-        && should_bound_standard_liveness(input);
+    let degraded = input.degraded_links_active() && should_bound_standard_liveness(input);
     (!trusted && (cut || degraded)).then(|| gst_after(input.runtime_tape()))
+}
+
+/// Mixed into every byte of the lead-in stream, so that it differs from the
+/// runtime's stream and the GST stream over the same bytes.
+const LEAD_IN_TAG: u8 = 0x4b;
+
+/// The most finalized views a lead-in waits for ([`FaultSchedule`]).
+pub(crate) const MAX_LEAD_IN_BLOCKS: u64 = 5;
+
+/// The longest a lead-in waits for its finalized views ([`FaultSchedule`]).
+pub(crate) const LEAD_IN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The three phases of a Standard run with a network fault, drawn before its
+/// runtime starts ([`fault_schedule`]).
+///
+/// The lead-in runs on the baseline topology with no network fault until any
+/// honest reporter has finalized view `lead_in_blocks`, or `lead_in_timeout`
+/// passes; with `lead_in_blocks == 0` it ends at once. Its end, `t0`, is the
+/// fault onset: the cut, the degraded links, the slow links and the clogs all
+/// start then, and all end at GST, `fault_duration` after `t0`. The heal at GST
+/// restores the baseline topology, and a run that checks progress must then
+/// make progress within [`post_gst_window`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FaultSchedule {
+    /// The view whose finalization ends the lead-in.
+    pub(crate) lead_in_blocks: u64,
+    /// The longest the lead-in lasts.
+    pub(crate) lead_in_timeout: Duration,
+    /// The time from the fault onset to GST.
+    pub(crate) fault_duration: Duration,
+}
+
+impl FaultSchedule {
+    /// The latest GST, counted from the start of the runtime.
+    fn latest_gst(&self) -> Duration {
+        let lead_in = if self.lead_in_blocks > 0 {
+            self.lead_in_timeout
+        } else {
+            Duration::ZERO
+        };
+        lead_in + self.fault_duration
+    }
+}
+
+/// Whether a run has a network fault: a cut (a static or adaptive partition),
+/// degraded links ([`FuzzInput::degraded_links_active`]), an armed clog plan
+/// ([`clog::armed`]) or an armed slow plan ([`slow::armed`]).
+fn has_network_fault(input: &FuzzInput) -> bool {
+    !input.partition.is_connected()
+        || input.degraded_links_active()
+        || clog::armed()
+        || slow::armed()
+}
+
+/// How many views the lead-in of a run on the tape `tape` waits to see
+/// finalized: 0 to [`MAX_LEAD_IN_BLOCKS`], drawn from the tape (each byte XOR a
+/// tag) through a [`FuzzRng`] of its own, and 0 for an empty tape.
+fn lead_in_blocks(tape: &[u8]) -> u64 {
+    if tape.is_empty() {
+        return 0;
+    }
+    let mut stream = FuzzRng::new(tape.iter().map(|byte| byte ^ LEAD_IN_TAG).collect());
+    stream.random_range(0..=MAX_LEAD_IN_BLOCKS)
+}
+
+/// The fault schedule of a Standard run of `input`, read before its runtime
+/// starts: `None` for a trusted continuation (`trusted`), which applies its
+/// base's faults at its release and checks only safety, and for a run with no
+/// network fault ([`has_network_fault`]), which then runs as one with no
+/// schedule at all.
+pub(crate) fn fault_schedule(input: &FuzzInput, trusted: bool) -> Option<FaultSchedule> {
+    (!trusted && has_network_fault(input)).then(|| {
+        let lead_in_blocks = lead_in_blocks(input.runtime_tape());
+        #[cfg(test)]
+        let lead_in_blocks = tests::LEAD_IN.get().unwrap_or(lead_in_blocks);
+        FaultSchedule {
+            lead_in_blocks,
+            lead_in_timeout: LEAD_IN_TIMEOUT,
+            fault_duration: gst_after(input.runtime_tape()),
+        }
+    })
 }
 
 /// The shortest post-GST window (see [`post_gst_window`]).
@@ -270,8 +381,9 @@ fn connected_window(required_containers: u64) -> Duration {
 /// [`bounded_fuzz_runtime_config`], timing out [`progress::DEADLINE_MARGIN`]
 /// after the end of the run's progress windows, so that the named failure of
 /// [`join_finalizers`] comes first: [`connected_window`] after the start; for a
-/// run with a `gst` (see [`gst_of`]) `gst` plus [`post_gst_window`]; for a run
-/// with an armed gray-failure plan ([`gray`]) two of its windows. The timeout
+/// run with a `gst`, its latest GST ([`gst_of`], [`FaultSchedule::latest_gst`]),
+/// `gst` plus [`post_gst_window`]; for a run with an armed gray-failure plan
+/// ([`gray`]) two of its windows. The timeout
 /// also leaves room for the honest-term tail ([`honest_term_tail_max`]), which
 /// starts once the progress windows are met.
 fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> deterministic::Config {
@@ -285,13 +397,14 @@ fn runtime_config(tape: &[u8], input: &FuzzInput, gst: Option<Duration>) -> dete
     ))
 }
 
-/// A run at its GST, as [`reach_gst`] found it.
+/// A run at its heal, as [`end_fault_phase`] (or Ghost's [`reach_gst`]) found it.
 pub(crate) struct Heal {
     /// The heal instant (GST, or earlier when an adaptive fault schedule
     /// completes before GST).
     at: SystemTime,
     /// The progress target: one above the highest view any reporter had
-    /// finalized at heal time.
+    /// finalized at heal time, and after [`end_fault_phase`] at least the
+    /// run's `required_containers`.
     target: u64,
     /// The view each reporter had finalized at heal time, in reporter order.
     views: Vec<u64>,
@@ -300,7 +413,7 @@ pub(crate) struct Heal {
 /// Waits until `at` arrives or, when `scheduler` is `Some` (an adaptive cut),
 /// until `scheduler` finishes (every scheduled fault view passed and the full
 /// mesh was restored), whichever comes first. Then ends the network faults of
-/// a run with a GST (see [`gst_of`]): aborts `scheduler` if still running,
+/// a Ghost run with a GST (see [`gst_of`]): aborts `scheduler` if still running,
 /// sets `healed` (the block relay filter's partition part), then ends the slow
 /// links, restores the full mesh and releases every clog ([`progress::heal`]).
 /// Returns the heal instant, each reporter's finalized view at that instant
@@ -359,12 +472,287 @@ where
     } else {
         HealMode::SafetyOnly
     };
-    progress::heal(oracle, participants, &default_link(), mode).await;
+    let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+    progress::heal(oracle, participants, &baseline, mode).await;
     let target = TargetPolicy::AdvanceGlobalMax { cap: None }
         .targets(&views)
         .first()
         .copied()
         .unwrap_or(1);
+    fault_log::record(fault_log::Event::Heal {
+        at: fault_log::now(context),
+        views: views.clone(),
+        target,
+    });
+    #[cfg(test)]
+    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
+    #[cfg(test)]
+    let target = tests::unreachable_or(target);
+    Heal { at, target, views }
+}
+
+/// The network faults of a run with a [`FaultSchedule`] from their onset to GST
+/// ([`start_fault_phase`], [`end_fault_phase`]).
+pub(crate) struct FaultPhase {
+    /// The run's GST.
+    gst: SystemTime,
+    /// The scheduler of an adaptive cut, if it runs.
+    scheduler: Option<Handle<()>>,
+    /// Whether the run heals once the scheduler finishes, before GST: true
+    /// when the adaptive cut is the run's only network fault.
+    early_heal: bool,
+    /// The longest a message sent before the heal can take to cross its link
+    /// ([`longest_in_flight`]).
+    in_flight: Duration,
+}
+
+/// The longest a message sent before the heal can take to cross its link: the
+/// longest latency ([`longest_latency`]) of the slowest link that the slow
+/// plan makes ([`slow::slowest`]) of an edge of `baseline`, or of the degraded
+/// link when `degraded`.
+fn longest_in_flight(baseline: &BaselineTopology, degraded: bool) -> Duration {
+    baseline
+        .iter()
+        .map(|(_, link)| link.clone())
+        .chain(degraded.then(degraded_link))
+        .map(|link| longest_latency(&slow::slowest(&link)))
+        .max()
+        .unwrap_or_default()
+}
+
+/// Waits until any reporter of `reporters` has finalized view `blocks`, or
+/// until `timeout` passes, whichever comes first; returns at once for
+/// `blocks == 0` or no reporters.
+async fn wait_lead_in<K, R>(
+    context: &deterministic::Context,
+    reporters: &mut [(K, R)],
+    blocks: u64,
+    timeout: Duration,
+) where
+    R: Monitor<Index = View>,
+{
+    if blocks == 0 || reporters.is_empty() {
+        return;
+    }
+    let mut subscriptions = Vec::with_capacity(reporters.len());
+    for (_, reporter) in reporters.iter_mut() {
+        subscriptions.push(reporter.subscribe().await);
+    }
+    let reached = subscriptions.into_iter().map(|(mut latest, mut monitor)| {
+        Box::pin(async move {
+            while latest.get() < blocks {
+                match monitor.recv().await {
+                    Some(view) => latest = view,
+                    None => std::future::pending::<()>().await,
+                }
+            }
+        })
+    });
+    select! {
+        _ = futures::future::select_all(reached) => {},
+        _ = context.sleep(timeout) => {},
+    }
+}
+
+/// Runs the lead-in of `schedule` ([`wait_lead_in`]) and then starts the fault
+/// phase of a run whose network was built by [`setup_baseline_network`] over
+/// `baseline`, with every network fault of `input` at once, in this order:
+///
+/// 1. the cut: an adaptive schedule is moved as many views later as the
+///    highest view a reporter has finalized, so its first scheduled view is
+///    the one executing now, and its partition for that view, or a static
+///    partition, is applied over `baseline` ([`apply_partition_over_topology`]);
+///    `cut`, the block filter's partition part, gets the (moved) partition;
+/// 2. the degraded links ([`setup_degraded_network`]) on the edges the cut
+///    leaves linked;
+/// 3. the slow links and their spells, fitted into the fault phase
+///    ([`slow::start`]);
+/// 4. the clogs, fitted into the fault phase ([`clog::start`]);
+/// 5. the scheduler of an adaptive cut, over `baseline`, last: until then
+///    nothing but this function changes a link, so the links that steps 2
+///    and 3 install are the ones the cut of step 1 leaves.
+///
+/// GST is `fault_duration` after the onset.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn start_fault_phase<P, R>(
+    context: &deterministic::Context,
+    schedule: &FaultSchedule,
+    input: &mut FuzzInput,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    baseline: &BaselineTopology,
+    cut: Option<&BlockCut>,
+    reporters: &mut [(PublicKeyOf<P>, R)],
+) -> FaultPhase
+where
+    P: simplex::Simplex,
+    R: Monitor<Index = View>,
+{
+    wait_lead_in(
+        context,
+        reporters,
+        schedule.lead_in_blocks,
+        schedule.lead_in_timeout,
+    )
+    .await;
+    let onset = context.current();
+
+    let offset = if matches!(input.partition, Partition::Adaptive(_)) {
+        finalized_views(reporters)
+            .await
+            .into_iter()
+            .max()
+            .unwrap_or_default()
+    } else {
+        0
+    };
+    if let Partition::Adaptive(schedule) = &mut input.partition {
+        for (view, _) in schedule.iter_mut() {
+            *view = View::new(view.get().saturating_add(offset));
+        }
+    }
+    let initial = input.partition.set_partition().copied().or_else(|| {
+        input
+            .partition
+            .schedule()
+            .and_then(|schedule| scheduled_partition(schedule, offset + 1))
+    });
+    if let Some(partition) = initial {
+        apply_partition_over_topology(oracle, participants, baseline, Some(&partition)).await;
+        fault_log::record(fault_log::Event::Cut {
+            at: fault_log::now(context),
+            partition,
+        });
+    }
+    if let Some(cut) = cut {
+        *cut.lock() = Some(input.partition.clone());
+    }
+    if input.degraded_links_active() {
+        setup_degraded_network(oracle, participants, baseline, initial.as_ref()).await;
+    }
+    slow::start(
+        context,
+        oracle,
+        participants,
+        baseline,
+        initial.as_ref(),
+        schedule.fault_duration,
+    )
+    .await;
+    let in_flight = longest_in_flight(baseline, input.degraded_links_active());
+    clog::start(context, participants, schedule.fault_duration);
+    let scheduler = spawn_network_fault_scheduler_over::<P, _>(
+        context,
+        oracle,
+        participants,
+        reporters,
+        input.partition.clone(),
+        input.required_containers + offset,
+        initial,
+        baseline,
+    )
+    .await;
+
+    FaultPhase {
+        gst: onset + schedule.fault_duration,
+        early_heal: !input.degraded_links_active() && !clog::armed() && !slow::armed(),
+        scheduler,
+        in_flight,
+    }
+}
+
+/// Ends the fault phase `phase` at its GST, or for an adaptive cut that is the
+/// run's only network fault when its scheduler finishes first (every scheduled
+/// view passed): stops the scheduler, sets `healed` (the block filter's
+/// partition part), heals the network to `baseline` ([`progress::heal`]),
+/// and reads each reporter's finalized view. When `liveness` holds, every
+/// message sent before the heal counts in those views first, so a
+/// finalization that such a message completes is not progress after GST: the
+/// heal waits until each has crossed its link (the phase's longest in-flight
+/// time, [`longest_in_flight`]), until each reporter's node has read what the
+/// clogs held ([`clog::drain`]), failing with [`BLIND_AFTER_GST`] when one has
+/// not within [`CLOG_DRAIN_BOUND`], and then [`PROCESSING_ALLOWANCE`] more.
+/// Returns the heal instant, those views and the progress target: one above
+/// the highest of them
+/// ([`TargetPolicy::AdvanceGlobalMax`]) and at least `required_containers`.
+/// The caller requires the target only when `liveness`
+/// ([`should_bound_standard_liveness`]) holds, within [`post_gst_window`] (see
+/// [`join_finalizers`]); a run that withholds a block heals and runs only a
+/// short safety tail.
+///
+/// The heal installs each baseline edge's healthy link, a degraded or slow edge
+/// included, whatever `liveness` says; `liveness` decides only whether the heal
+/// opens the measured window of an armed fault budget ([`HealMode`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn end_fault_phase<K, R>(
+    context: &deterministic::Context,
+    phase: FaultPhase,
+    oracle: &Oracle<K, deterministic::Context>,
+    participants: &[K],
+    baseline: &BaselineTopology,
+    healed: &AtomicBool,
+    liveness: bool,
+    required_containers: u64,
+    reporters: &mut [(K, R)],
+) -> Heal
+where
+    K: Array,
+    R: Monitor<Index = View>,
+{
+    let FaultPhase {
+        gst,
+        scheduler,
+        early_heal,
+        in_flight,
+    } = phase;
+    let at = match scheduler {
+        Some(mut scheduler) if early_heal => {
+            let finished = select! {
+                res = &mut scheduler => {
+                    res.expect("network fault scheduler failed");
+                    true
+                },
+                _ = context.sleep_until(gst) => false,
+            };
+            if !finished {
+                scheduler.abort();
+                let _ = scheduler.await;
+            }
+            context.current()
+        }
+        scheduler => {
+            context.sleep_until(gst).await;
+            if let Some(scheduler) = scheduler {
+                scheduler.abort();
+                let _ = scheduler.await;
+            }
+            gst
+        }
+    };
+    healed.store(true, Ordering::Relaxed);
+    let mode = if liveness {
+        HealMode::Progress
+    } else {
+        HealMode::SafetyOnly
+    };
+    progress::heal(oracle, participants, baseline, mode).await;
+    if liveness {
+        context.sleep(in_flight).await;
+        let honest: Vec<K> = reporters.iter().map(|(key, _)| key.clone()).collect();
+        if !clog::drain(context, &honest, CLOG_DRAIN_BOUND).await {
+            panic!(
+                "{BLIND_AFTER_GST}: an honest node left messages that the clogs held unread for {CLOG_DRAIN_BOUND:?}"
+            );
+        }
+        context.sleep(PROCESSING_ALLOWANCE).await;
+    }
+    let views = finalized_views(reporters).await;
+    let target = TargetPolicy::AdvanceGlobalMax { cap: None }
+        .targets(&views)
+        .first()
+        .copied()
+        .unwrap_or(1)
+        .max(required_containers);
     fault_log::record(fault_log::Event::Heal {
         at: fault_log::now(context),
         views: views.clone(),
@@ -389,6 +777,21 @@ where
     }
     views
 }
+
+/// How long a heal waits for the honest nodes to read what the clogs held
+/// ([`clog::drain`]) before it fails with [`BLIND_AFTER_GST`]. The wait is part
+/// of the post-GST window ([`post_gst_window`]), which counts from the heal.
+const CLOG_DRAIN_BOUND: Duration = Duration::from_secs(10);
+
+/// How long a heal waits, once the nodes have read every message sent before
+/// it, for them to act on what they read before it reads their finalized
+/// views. An engine finalizes within a few runtime cycles of reading what
+/// completes a view.
+const PROCESSING_ALLOWANCE: Duration = Duration::from_millis(100);
+
+/// The start of the failure message of a run whose heal cannot read fresh
+/// baselines: an honest node has not read what the clogs held.
+const BLIND_AFTER_GST: &str = "simplex: blind after GST";
 
 /// The start of the failure message of a run that makes no progress after its
 /// GST.
@@ -594,7 +997,7 @@ pub(crate) async fn join_counted<K: Array, T: Send + 'static>(
 /// Bounded wait for a run that checks safety only (`target` is `None`):
 ///
 /// - A trusted continuation (`trusted` is `true`) sleeps [`MAX_SLEEP_DURATION`].
-/// - After [`reach_gst`] (`heal` is `Some`), waits for the non-withheld honest
+/// - After a heal (`heal` is `Some`), waits for the non-withheld honest
 ///   validators to pass the post-heal target (and the withheld view plus two
 ///   when a block is withheld), capped at [`POST_HEAL_SAFETY_TAIL`].
 /// - A connected run with a withheld block (`DropRecipient`) and no GST waits
@@ -941,6 +1344,158 @@ where
     )
 }
 
+/// The network of a Standard run as [`standard_network`] builds it.
+struct StandardNetwork<P: simplex::Simplex> {
+    oracle: Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: Vec<PublicKeyOf<P>>,
+    schemes: Vec<P::Scheme>,
+    registrations: HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
+    /// The run's baseline topology: a full mesh of [`default_link`].
+    baseline: BaselineTopology,
+    relay: Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    /// The block filter's partition part, set when the fault phase starts.
+    cut: Option<BlockCut>,
+    /// Set at the heal: the block filter's partition part drops nothing.
+    healed: Arc<AtomicBool>,
+}
+
+/// Builds the network and the block relay of a Standard run of `input`, after
+/// drawing an adaptive cut's schedule from the runtime.
+///
+/// A trusted continuation (`trusted`) gets the network of [`setup_network`],
+/// with a static cut from the start; it applies an adaptive cut at its release.
+/// Every other run gets the baseline topology alone
+/// ([`setup_baseline_network`]): its network faults start with its fault phase
+/// ([`start_fault_phase`]), and so does the partition part of its block filter.
+/// The `DropRecipient` part of the filter applies from the start.
+async fn standard_network<P: simplex::Simplex>(
+    context: &mut deterministic::Context,
+    input: &mut FuzzInput,
+    trusted: bool,
+) -> StandardNetwork<P> {
+    if matches!(input.partition, Partition::Adaptive(_)) {
+        input.partition = Partition::Adaptive(network_faults(
+            input.strategy,
+            input.required_containers,
+            context,
+        ));
+    }
+    let baseline = BaselineTopology::full_mesh(input.configuration.n as usize, &default_link());
+    let (oracle, participants, schemes, registrations) = if trusted {
+        setup_network::<P>(context, input).await
+    } else {
+        setup_baseline_network::<P>(context, input.configuration, &baseline).await
+    };
+    let healed = Arc::new(AtomicBool::new(false));
+    let relay = Arc::new(block_relay::Relay::new());
+    // A withheld block should hold certification pending only for the
+    // DropRecipient scenario (whose liveness is left unbounded); other
+    // runs certify per the Certifier as the upstream mock does.
+    relay.set_certify_requires_block(matches!(
+        input.block_filter,
+        BlockFilterChoice::DropRecipient { .. }
+    ));
+    // A trusted continuation sets its filter at its release.
+    let cut = (!trusted && !input.partition.is_connected()).then(BlockCut::default);
+    if !trusted {
+        install_block_filter::<P>(
+            &relay,
+            &participants,
+            input.block_filter,
+            cut.clone(),
+            healed.clone(),
+        );
+    }
+    #[cfg(test)]
+    tests::withhold_honest_blocks(&relay, &participants, input.configuration.faults);
+    StandardNetwork {
+        oracle,
+        participants,
+        schemes,
+        registrations,
+        baseline,
+        relay,
+        cut,
+        healed,
+    }
+}
+
+/// The network faults of a Standard run once its engines run, and the progress
+/// target the run must then reach, if any, with its heal.
+///
+/// A trusted continuation (`runner`) releases its prefix, applies the base's
+/// adaptive cut from there and checks safety only: no target and no heal. A run
+/// with a `schedule` runs its lead-in, its fault phase and its heal
+/// ([`start_fault_phase`], [`end_fault_phase`]); when it must make progress
+/// ([`should_bound_standard_liveness`]) its target is the heal's. Any other run
+/// has no network fault and must finalize `required_containers` when it must
+/// make progress.
+#[allow(clippy::too_many_arguments)]
+async fn standard_faults<P, R>(
+    context: &deterministic::Context,
+    schedule: Option<&FaultSchedule>,
+    runner: Option<&mut continuation::Runner<P>>,
+    input: &mut FuzzInput,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    schemes: &[P::Scheme],
+    relay: &Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    baseline: &BaselineTopology,
+    cut: Option<&BlockCut>,
+    healed: &AtomicBool,
+    reporters: &mut [(PublicKeyOf<P>, R)],
+) -> (Option<u64>, Option<Heal>)
+where
+    P: simplex::Simplex,
+    R: Monitor<Index = View>,
+{
+    let liveness = should_bound_standard_liveness(input);
+    if let Some(runner) = runner {
+        let (rebase, initial_partition) =
+            trusted::release_standard(runner, context, input, participants, schemes, oracle, relay)
+                .await;
+        // The scheduler runs to its last view: a continuation has no GST.
+        let _scheduler = spawn_network_fault_scheduler::<P, _>(
+            context,
+            oracle,
+            participants,
+            reporters,
+            input.partition.clone(),
+            input.required_containers + rebase,
+            initial_partition,
+        )
+        .await;
+        return (None, None);
+    }
+    let Some(schedule) = schedule else {
+        return (liveness.then_some(input.required_containers), None);
+    };
+    let phase = start_fault_phase::<P, _>(
+        context,
+        schedule,
+        input,
+        oracle,
+        participants,
+        baseline,
+        cut,
+        reporters,
+    )
+    .await;
+    let heal = end_fault_phase(
+        context,
+        phase,
+        oracle,
+        participants,
+        baseline,
+        healed,
+        liveness,
+        input.required_containers,
+        reporters,
+    )
+    .await;
+    (liveness.then_some(heal.target), Some(heal))
+}
+
 /// Look up the partition scheduled for view 1, the initial executing view.
 /// The caller applies this synchronously before validators run so early view-1
 /// traffic observes the scheduled topology.
@@ -1253,72 +1808,26 @@ fn run_standard_once_with<P: simplex::Simplex>(
     hook: Option<continuation::Hook<P>>,
     engines: Option<knobs::OldTargetEngines<P>>,
 ) -> Option<RunAudit> {
-    let gst = gst_of(&input, hook.is_some());
-    let executor = deterministic::Runner::new(runtime_config(input.runtime_tape(), &input, gst));
+    let schedule = fault_schedule(&input, hook.is_some());
+    let executor = deterministic::Runner::new(runtime_config(
+        input.runtime_tape(),
+        &input,
+        schedule.as_ref().map(FaultSchedule::latest_gst),
+    ));
     let hb_log = happens_before.then(happens_before::capture::EventLog::new);
 
     executor.start(move |mut context| async move {
         let started = context.current();
-        if matches!(input.partition, Partition::Adaptive(_)) {
-            input.partition = Partition::Adaptive(network_faults(
-                input.strategy,
-                input.required_containers,
-                &mut context,
-            ));
-        }
-
-        let (oracle, participants, schemes, mut registrations) =
-            setup_network::<P>(&mut context, &input).await;
-        let gst = gst.map(|after| context.current() + after);
-        // A run with slow links but no GST ends them at the time a GST would
-        // be, and each pair gets its underlying link back: a degraded run that
-        // checks only safety keeps its lossy links after that time.
-        let slow_gst = (gst.is_none() && slow::slowed_run())
-            .then(|| context.current() + gst_after(input.runtime_tape()));
-        let healed = Arc::new(AtomicBool::new(false));
-        let initial_partition = initial_network_partition(&input.partition);
-        // A trusted continuation applies the base's network faults at its release.
-        if initial_partition.is_some() && hook.is_none() {
-            apply_partition(
-                &oracle,
-                &participants,
-                initial_partition.as_ref(),
-                &default_link(),
-            )
-            .await;
-            if let Some(partition) = initial_partition {
-                fault_log::record(fault_log::Event::Cut {
-                    at: fault_log::now(&context),
-                    partition,
-                });
-            }
-        }
-        // Spells swap links that nothing else changes before GST: not under an
-        // adaptive cut, whose scheduler changes them by view, nor in a
-        // continuation, which cuts at its release.
-        if input.partition.schedule().is_none() && hook.is_none() {
-            slow::spells(&context, &oracle, &participants);
-        }
-
-        let relay = Arc::new(block_relay::Relay::new());
-        // A withheld block should hold certification pending only for the
-        // DropRecipient scenario (whose liveness is left unbounded); other
-        // runs certify per the Certifier as the upstream mock does.
-        relay.set_certify_requires_block(matches!(
-            input.block_filter,
-            BlockFilterChoice::DropRecipient { .. }
-        ));
-        if hook.is_none() {
-            configure_block_filter::<P>(
-                &relay,
-                &participants,
-                &input.partition,
-                input.block_filter,
-                healed.clone(),
-            );
-        }
-        #[cfg(test)]
-        tests::withhold_honest_blocks(&relay, &participants, input.configuration.faults);
+        let StandardNetwork {
+            oracle,
+            participants,
+            schemes,
+            mut registrations,
+            baseline,
+            relay,
+            cut,
+            healed,
+        } = standard_network::<P>(&mut context, &mut input, hook.is_some()).await;
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
@@ -1505,88 +2014,22 @@ fn run_standard_once_with<P: simplex::Simplex>(
             };
             reporters.push((validator, reporter));
         }
-        // The clogs of a compound run start at its first finalization.
-        clog::open_on_progress(
-            &context,
-            reporters.iter().map(|(_, reporter)| reporter.clone()),
-        )
-        .await;
 
-        let (rebase, initial_partition) = match runner.as_mut() {
-            Some(runner) => {
-                trusted::release_standard(
-                    runner,
-                    &context,
-                    &mut input,
-                    &participants,
-                    &schemes,
-                    &oracle,
-                    &relay,
-                )
-                .await
-            }
-            None => (0, initial_partition),
-        };
-        let scheduler = spawn_network_fault_scheduler::<P, _>(
+        let (target, heal) = standard_faults::<P, _>(
             &context,
+            schedule.as_ref(),
+            runner.as_mut(),
+            &mut input,
             &oracle,
             &participants,
+            &schemes,
+            &relay,
+            &baseline,
+            cut.as_ref(),
+            &healed,
             &mut reporters,
-            input.partition.clone(),
-            input.required_containers + rebase,
-            initial_partition,
         )
         .await;
-
-        if let Some(at) = slow_gst {
-            context.sleep_until(at).await;
-            slow::gst().await;
-            apply_partition(&oracle, &participants, None, &default_link()).await;
-        }
-
-        // A trusted continuation checks safety only and never waits for progress.
-        let (target, heal, healed_views) = match gst {
-            Some(at) => {
-                let heal = reach_gst(
-                    &context,
-                    at,
-                    &oracle,
-                    &participants,
-                    scheduler,
-                    Some(&healed),
-                    should_bound_standard_liveness(&input),
-                    &mut reporters,
-                )
-                .await;
-                (
-                    should_bound_standard_liveness(&input).then_some(heal.target),
-                    Some(heal),
-                    None,
-                )
-            }
-            None if runner.is_none() && should_bound_standard_liveness(&input) => {
-                clog::settle().await;
-                if fault_budget::armed() {
-                    // A run with a fault budget measures from its last heal:
-                    // each reporter must finalize a view above the highest any
-                    // had finalized by then, and at least the required one.
-                    let views = finalized_views(&mut reporters).await;
-                    progress::open_window(participants.len());
-                    let target = TargetPolicy::AdvanceGlobalMax { cap: None }
-                        .targets(&views)
-                        .first()
-                        .copied()
-                        .unwrap_or(1)
-                        .max(input.required_containers);
-                    #[cfg(test)]
-                    tests::HEALS.with_borrow_mut(|heals| heals.push(target));
-                    (Some(target), None, Some(views))
-                } else {
-                    (Some(input.required_containers), None, None)
-                }
-            }
-            None => (None, None, None),
-        };
         // The sync point of a run whose honest applications always certify and
         // whose engines keep the default values: a knob may set a leader timeout
         // below an honest round trip. A quiet run has none: its own check judges
@@ -1613,9 +2056,7 @@ fn run_standard_once_with<P: simplex::Simplex>(
                 &mut reporters,
                 target,
                 None,
-                heal.as_ref()
-                    .map(|heal| heal.views.as_slice())
-                    .or(healed_views.as_deref()),
+                heal.as_ref().map(|heal| heal.views.as_slice()),
             )
             .await;
             join_finalizers(
@@ -1877,60 +2318,25 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     notarize_omission: Option<NotarizeOmission>,
     hook: Option<continuation::Hook<P>>,
 ) -> AuditRun {
-    let gst = gst_of(&input, hook.is_some());
-    let executor = deterministic::Runner::new(runtime_config(input.runtime_tape(), &input, gst));
+    let schedule = fault_schedule(&input, hook.is_some());
+    let executor = deterministic::Runner::new(runtime_config(
+        input.runtime_tape(),
+        &input,
+        schedule.as_ref().map(FaultSchedule::latest_gst),
+    ));
 
     executor.start(move |mut context| async move {
         let started = context.current();
-        if matches!(input.partition, Partition::Adaptive(_)) {
-            input.partition = Partition::Adaptive(network_faults(
-                input.strategy,
-                input.required_containers,
-                &mut context,
-            ));
-        }
-
-        let (oracle, participants, schemes, mut registrations) =
-            setup_network::<P>(&mut context, &input).await;
-        let gst = gst.map(|after| context.current() + after);
-        let healed = Arc::new(AtomicBool::new(false));
-        let initial_partition = initial_network_partition(&input.partition);
-        // A trusted continuation applies the base's network faults at its release.
-        if initial_partition.is_some() && hook.is_none() {
-            apply_partition(
-                &oracle,
-                &participants,
-                initial_partition.as_ref(),
-                &default_link(),
-            )
-            .await;
-            if let Some(partition) = initial_partition {
-                fault_log::record(fault_log::Event::Cut {
-                    at: fault_log::now(&context),
-                    partition,
-                });
-            }
-        }
-
-        let relay = Arc::new(block_relay::Relay::new());
-        // A withheld block should hold certification pending only for the
-        // DropRecipient scenario (whose liveness is left unbounded); other
-        // runs certify per the Certifier as the upstream mock does.
-        relay.set_certify_requires_block(matches!(
-            input.block_filter,
-            BlockFilterChoice::DropRecipient { .. }
-        ));
-        if hook.is_none() {
-            configure_block_filter::<P>(
-                &relay,
-                &participants,
-                &input.partition,
-                input.block_filter,
-                healed.clone(),
-            );
-        }
-        #[cfg(test)]
-        tests::withhold_honest_blocks(&relay, &participants, input.configuration.faults);
+        let StandardNetwork {
+            oracle,
+            participants,
+            schemes,
+            mut registrations,
+            baseline,
+            relay,
+            cut,
+            healed,
+        } = standard_network::<P>(&mut context, &mut input, hook.is_some()).await;
         let mut reporters = Vec::new();
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
@@ -2082,64 +2488,22 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             };
             reporters.push((validator, reporter));
         }
-        // The clogs of a compound run start at its first finalization.
-        clog::open_on_progress(
-            &context,
-            reporters.iter().map(|(_, reporter)| reporter.clone()),
-        )
-        .await;
 
-        let (rebase, initial_partition) = match runner.as_mut() {
-            Some(runner) => {
-                trusted::release_standard(
-                    runner,
-                    &context,
-                    &mut input,
-                    &participants,
-                    &schemes,
-                    &oracle,
-                    &relay,
-                )
-                .await
-            }
-            None => (0, initial_partition),
-        };
-        let scheduler = spawn_network_fault_scheduler::<P, _>(
+        let (target, heal) = standard_faults::<P, _>(
             &context,
+            schedule.as_ref(),
+            runner.as_mut(),
+            &mut input,
             &oracle,
             &participants,
+            &schemes,
+            &relay,
+            &baseline,
+            cut.as_ref(),
+            &healed,
             &mut reporters,
-            input.partition.clone(),
-            input.required_containers + rebase,
-            initial_partition,
         )
         .await;
-
-        // A trusted continuation checks safety only and never waits for progress.
-        let (target, heal) = match gst {
-            Some(at) => {
-                let heal = reach_gst(
-                    &context,
-                    at,
-                    &oracle,
-                    &participants,
-                    scheduler,
-                    Some(&healed),
-                    should_bound_standard_liveness(&input),
-                    &mut reporters,
-                )
-                .await;
-                (
-                    should_bound_standard_liveness(&input).then_some(heal.target),
-                    Some(heal),
-                )
-            }
-            None if runner.is_none() && should_bound_standard_liveness(&input) => {
-                clog::settle().await;
-                (Some(input.required_containers), None)
-            }
-            None => (None, None),
-        };
         // The sync point of a run whose honest applications always certify and
         // whose honest nodes receive every message, with no clog or slow link
         // backlog past the heal.
@@ -4185,7 +4549,8 @@ mod tests {
     };
     use commonware_invariants::minifuzz;
     use commonware_macros::{test_group, test_traced};
-    use commonware_utils::{NZU32, non_empty};
+    use commonware_utils::{NZU32, channel::ring, non_empty};
+    use futures::FutureExt as _;
 
     const TEST_CONTAINERS: u64 = 1000;
 
@@ -4198,6 +4563,10 @@ mod tests {
         /// cannot progress.
         pub(super) static UNREACHABLE: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// Sets the views the lead-in of each later run on this thread waits
+        /// for, in place of its draw.
+        pub(super) static LEAD_IN: std::cell::Cell<Option<u64>> =
+            const { std::cell::Cell::new(None) };
         /// Makes the omission target's final check on this thread fail, as a run
         /// whose victim did not omit both kinds.
         pub(super) static OMISSION_INCOMPLETE: std::cell::Cell<bool> =
@@ -4560,6 +4929,565 @@ mod tests {
         assert_eq!(gst_after(b"same input"), gst_after(b"same input"));
     }
 
+    /// When the GST of a run of `input` falls, counted from the start of its
+    /// runtime: no earlier than its fault phase (a lead-in that ends at once)
+    /// and no later than its latest GST.
+    fn gst_range(input: &FuzzInput) -> (Duration, Duration) {
+        let schedule = fault_schedule(input, false).expect("a run with a network fault");
+        (schedule.fault_duration, schedule.latest_gst())
+    }
+
+    /// The lead-in draw covers 0 to its most views, reads the tape through its
+    /// own tag, and gives the empty tape none.
+    #[test]
+    fn lead_in_draw_covers_every_count() {
+        let drawn: std::collections::BTreeSet<u64> = (0u64..2_000)
+            .map(|seed| lead_in_blocks(&seed.to_be_bytes()))
+            .collect();
+        assert_eq!(drawn, (0..=MAX_LEAD_IN_BLOCKS).collect());
+        assert_eq!(lead_in_blocks(&[]), 0);
+        assert_eq!(lead_in_blocks(b"same input"), lead_in_blocks(b"same input"));
+    }
+
+    /// The lead-in's tag differs from every other tag mixed into a stream of
+    /// the input's bytes: each wrapper's and target's own, each fault-envelope
+    /// axis as its plan's decoder reads it (the axis tag XOR the plan's tag), and
+    /// no tag (the inner decoder and the runtime tape).
+    #[test]
+    fn lead_in_tag_differs_from_every_other_tag() {
+        use commonware_consensus_fuzz_core::fault_envelope::{
+            AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG,
+        };
+        // The tag of the marshal crash plan, which this crate cannot name.
+        const CRASH_PLAN_TAG: u8 = 0xc5;
+        let tags = [
+            0x00,
+            GST_TAG,
+            CLOG_TAG,
+            SLOW_TAG,
+            CUT_TAG,
+            CRASH_TAG,
+            AXES_TAG,
+            clog::PLAN_TAG,
+            slow::PLAN_TAG,
+            CRASH_PLAN_TAG,
+            CLOG_TAG ^ clog::PLAN_TAG,
+            SLOW_TAG ^ slow::PLAN_TAG,
+            CRASH_TAG ^ CRASH_PLAN_TAG,
+            gray_failure::GRAY_TAG,
+            commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
+            knobs::input::PLAN_TAG,
+            knobs::input::SCENARIO_TAG,
+        ];
+        assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
+    }
+
+    /// A run has a fault schedule exactly when it is not a trusted continuation
+    /// and has a network fault: a cut, degraded links, a clog plan or a slow
+    /// plan. Its fault phase is the GST draw, and its latest GST adds the
+    /// lead-in's timeout only when the lead-in waits.
+    #[test]
+    fn a_run_has_a_fault_schedule_exactly_with_a_network_fault() {
+        let connected = test_input(SEED, 5, TermLength::ONE);
+        assert_eq!(fault_schedule(&connected, false), None);
+        let degraded = FuzzInput {
+            degraded_network: true,
+            ..connected.clone()
+        };
+        let cut = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..connected.clone()
+        };
+        for input in [&degraded, &cut] {
+            let schedule = fault_schedule(input, false).expect("a network fault");
+            assert_eq!(fault_schedule(input, true), None, "a trusted continuation");
+            assert_eq!(schedule.fault_duration, gst_after(input.runtime_tape()));
+            assert_eq!(
+                schedule.lead_in_blocks,
+                lead_in_blocks(input.runtime_tape())
+            );
+            let lead_in = if schedule.lead_in_blocks > 0 {
+                LEAD_IN_TIMEOUT
+            } else {
+                Duration::ZERO
+            };
+            assert_eq!(schedule.latest_gst(), lead_in + schedule.fault_duration);
+        }
+        let clog = clog::ClogPlan::new(vec![clog::Clog {
+            node: 1,
+            dir: clog::Dir::Both,
+            start: Duration::ZERO,
+            length: Duration::from_secs(1),
+        }]);
+        clog::Clogged {
+            inner: connected.clone(),
+            plan: clog,
+        }
+        .run(|input| assert!(fault_schedule(&input, false).is_some()));
+        slow::Slowed {
+            inner: connected.clone(),
+            plan: every_class(),
+        }
+        .run(|input| assert!(fault_schedule(&input, false).is_some()));
+        slow::Slowed {
+            inner: connected,
+            plan: slow::SlowPlan::default(),
+        }
+        .run(|input| assert_eq!(fault_schedule(&input, false), None));
+    }
+
+    /// Runs `run` with every lead-in waiting for `blocks` finalized views; the
+    /// earlier setting comes back when `run` returns or unwinds.
+    fn with_lead_in<R>(blocks: u64, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<u64>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LEAD_IN.set(self.0);
+            }
+        }
+        let _restore = Restore(LEAD_IN.replace(Some(blocks)));
+        run()
+    }
+
+    /// A reporter standing in for an engine's: the finalized view of its node,
+    /// sent to each subscription whenever it rises.
+    #[derive(Clone, Default)]
+    struct FakeReporter {
+        latest: Arc<commonware_utils::sync::Mutex<u64>>,
+        subscribers: Arc<commonware_utils::sync::Mutex<Vec<ring::Sender<View>>>>,
+    }
+
+    impl FakeReporter {
+        fn finalize(&self, view: u64) {
+            let mut latest = self.latest.lock();
+            if view > *latest {
+                *latest = view;
+                self.subscribers
+                    .lock()
+                    .retain(|subscriber| subscriber.send_lossy(View::new(view)));
+            }
+        }
+    }
+
+    impl Monitor for FakeReporter {
+        type Index = View;
+
+        async fn subscribe(&mut self) -> (View, IndexSubscription<View>) {
+            let (sender, receiver) = ring::channel(NZUsize!(1));
+            self.subscribers.lock().push(sender);
+            (View::new(*self.latest.lock()), receiver)
+        }
+    }
+
+    /// The lead-in ends once any reporter has finalized its views, before its
+    /// timeout; at its timeout when no reporter does; and at once when it
+    /// waits for no view.
+    #[test]
+    fn a_lead_in_ends_at_its_views_or_at_its_timeout() {
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        deterministic::Runner::seeded(0).start(|context| async move {
+            let (slow, fast) = (FakeReporter::default(), FakeReporter::default());
+            let mut reporters = vec![(0u8, slow.clone()), (1u8, fast.clone())];
+            let started = context.current();
+            assert!(
+                wait_lead_in(&context, &mut reporters, 0, TIMEOUT)
+                    .now_or_never()
+                    .is_some()
+            );
+
+            let steps = context.child("steps").spawn(move |context| async move {
+                for view in 1..=3 {
+                    context.sleep(Duration::from_secs(1)).await;
+                    fast.finalize(view);
+                    slow.finalize(view - 1);
+                }
+            });
+            wait_lead_in(&context, &mut reporters, 3, TIMEOUT).await;
+            assert_eq!(*reporters[1].1.latest.lock(), 3);
+            assert!(context.current() < started + TIMEOUT);
+            steps.await.unwrap();
+
+            let waited = context.current();
+            wait_lead_in(&context, &mut reporters, 4, TIMEOUT).await;
+            assert!(context.current() >= waited + TIMEOUT);
+        });
+    }
+
+    /// The in-flight bound is the longest latency of the plain link without a
+    /// slow plan, and of the slowest class with the largest spell with one,
+    /// on the degraded link when the run degrades links.
+    #[test]
+    fn the_in_flight_bound_covers_the_slowest_link_of_the_plan() {
+        let ms = Duration::from_millis;
+        let bound = |latency, jitter| {
+            longest_latency(&commonware_p2p::simulated::Link {
+                latency: ms(latency),
+                jitter: ms(jitter),
+                success_rate: default_link().success_rate,
+            })
+        };
+        let baseline = BaselineTopology::full_mesh(4, &default_link());
+        assert_eq!(longest_in_flight(&baseline, false), bound(10, 1));
+        let mut classes = [[0u8; slow::NODES]; slow::NODES];
+        classes[0][1] = 3;
+        let plan = slow::SlowPlan::new(classes).with_spells(vec![slow::Spell {
+            sender: 1,
+            receiver: 2,
+            start: Duration::ZERO,
+            length: ms(20),
+            extra: ms(2_000),
+        }]);
+        slow::Slowed { inner: (), plan }.run(|()| {
+            slow::prepare(&slow::SIMPLEX_CLASSES);
+            assert_eq!(
+                longest_in_flight(&baseline, false),
+                bound(10 + 390 + 2_000, 1 + 79)
+            );
+            assert_eq!(
+                longest_in_flight(&baseline, true),
+                bound(50 + 390 + 2_000, 50 + 79)
+            );
+        });
+    }
+
+    /// Planted fault: each of three honest nodes is clogged on its receives
+    /// through the whole fault phase while it is sent views 2 to 41, which it
+    /// finalizes only once the heal releases the clogs, and after GST no view
+    /// is sent. The heal reads its baselines once the nodes have read what the
+    /// clogs held and acted on it, so those finalizations are not progress
+    /// after GST and the run fails with the named post-GST failure. The
+    /// healthy side sends one more view after GST and passes.
+    #[test]
+    fn finalizations_held_before_gst_are_not_progress_after_it() {
+        fresh_run(BeforeGst::Held, true);
+        let message = catch_panic(|| fresh_run(BeforeGst::Held, false));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+    }
+
+    /// Planted fault: views 2 to 41 are sent before GST on links slow enough
+    /// that they arrive after it, and after GST no view is sent. The heal
+    /// reads its baselines once every message sent before it has crossed its
+    /// link, so those finalizations are not progress after GST and the run
+    /// fails with the named post-GST failure. The healthy side sends one more
+    /// view after GST and passes.
+    #[test]
+    fn finalizations_in_flight_at_gst_are_not_progress_after_it() {
+        fresh_run(BeforeGst::InFlight, true);
+        let message = catch_panic(|| fresh_run(BeforeGst::InFlight, false));
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
+    }
+
+    /// Planted fault: as in
+    /// [`finalizations_held_before_gst_are_not_progress_after_it`], but one
+    /// honest node stops reading at GST, so what the clogs held stays unread
+    /// and fresh baselines cannot be read: the run fails as blind rather than
+    /// reading them. The healthy side is that test's.
+    #[test]
+    fn an_unread_backlog_at_gst_is_blind() {
+        let message = catch_panic(|| fresh_run(BeforeGst::Unread, true));
+        assert!(message.starts_with(BLIND_AFTER_GST), "{message}");
+    }
+
+    /// The message of the panic of `run`, which must panic.
+    fn catch_panic(run: impl FnOnce()) -> String {
+        let payload =
+            panic::catch_unwind(panic::AssertUnwindSafe(run)).expect_err("the run must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
+    }
+
+    /// What a [`fresh_run`] does to views 2 to 41, sent before GST.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BeforeGst {
+        /// The honest nodes' receives are clogged through the fault phase.
+        Held,
+        /// The leader's links to the honest nodes are slow enough that the
+        /// views arrive after GST.
+        InFlight,
+        /// As `Held`, and the first honest node stops reading at GST.
+        Unread,
+    }
+
+    /// A run of fake nodes through [`end_fault_phase`] and the post-GST wait:
+    /// a leader sends views, and each of three honest nodes finalizes the view
+    /// a message names a few runtime cycles after it reads it, as an engine's
+    /// actors would. Views 2 to 41 are sent late in the fault phase, as
+    /// `before` says; with `after_gst`, the leader sends the heal's target
+    /// after GST.
+    fn fresh_run(before: BeforeGst, after_gst: bool) {
+        use commonware_cryptography::{Signer as _, ed25519};
+        use commonware_p2p::{
+            Receiver as _, Recipients, Sender as _,
+            simulated::{Config as NetworkConfig, Link, Network},
+        };
+        const HONEST: usize = 3;
+        const FIRST: u64 = 2;
+        const LAST: u64 = 41;
+        const FAULT_PHASE: Duration = Duration::from_secs(2);
+        const SENT_FROM: Duration = Duration::from_millis(1_500);
+        const PROCESSING: Duration = Duration::from_millis(5);
+        let slow_link = Link {
+            latency: Duration::from_millis(1_500),
+            jitter: Duration::ZERO,
+            success_rate: commonware_utils::probability!(1.0),
+        };
+        let clogs = if before == BeforeGst::InFlight {
+            Vec::new()
+        } else {
+            (0..HONEST as u8)
+                .map(|node| clog::Clog {
+                    node,
+                    dir: clog::Dir::Receive,
+                    start: Duration::ZERO,
+                    length: clog::CLOG_WINDOW,
+                })
+                .collect()
+        };
+        let in_flight = longest_latency(&if before == BeforeGst::InFlight {
+            slow_link.clone()
+        } else {
+            default_link()
+        });
+        let plan = clog::ClogPlan::new(clogs);
+        clog::Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(0).start(|context| async move {
+                let participants: Vec<_> = (0..=HONEST as u64)
+                    .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                    .collect();
+                let (network, oracle) = Network::new_with_peers(
+                    context.child("network"),
+                    NetworkConfig {
+                        max_size: 1024,
+                        max_peers_per_set: NZUsize!(participants.len()),
+                        disconnect_on_block: false,
+                        tracked_peer_sets: NZUsize!(1),
+                    },
+                    participants.clone(),
+                )
+                .await;
+                network.start();
+                clog::prepare(&participants);
+                let deafen = Arc::new(AtomicBool::new(false));
+                let mut reporters = Vec::new();
+                let mut leader = None;
+                for (index, key) in participants.iter().enumerate() {
+                    let (sender, receiver) = oracle
+                        .control(key.clone())
+                        .register(0, commonware_runtime::Quota::per_second(NZU32!(1_024)))
+                        .await
+                        .unwrap();
+                    if index == HONEST {
+                        leader = Some(sender);
+                        continue;
+                    }
+                    let reporter = FakeReporter::default();
+                    let node = reporter.clone();
+                    let mut receiver = clog::wrap(key, receiver);
+                    let deaf = (before == BeforeGst::Unread && index == 0).then(|| deafen.clone());
+                    context.child("node").spawn(move |context| async move {
+                        while let Ok((_, message)) = receiver.recv().await {
+                            if deaf
+                                .as_ref()
+                                .is_some_and(|deaf| deaf.load(Ordering::Relaxed))
+                            {
+                                std::future::pending::<()>().await;
+                            }
+                            let view = message.as_ref().try_into().expect("a view");
+                            context.sleep(PROCESSING).await;
+                            node.finalize(u64::from_be_bytes(view));
+                        }
+                    });
+                    reporters.push((key.clone(), reporter));
+                }
+                let mut leader = leader.expect("the leader registered");
+                let mut send = |view: u64| {
+                    leader.send(Recipients::All, view.to_be_bytes().to_vec(), false);
+                };
+                let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+                apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
+                send(1);
+                context.sleep(Duration::from_secs(1)).await;
+
+                clog::start(&context, &participants, FAULT_PHASE);
+                let onset = context.current();
+                if before == BeforeGst::InFlight {
+                    for peer in &participants[..HONEST] {
+                        oracle
+                            .update_link(
+                                participants[HONEST].clone(),
+                                peer.clone(),
+                                slow_link.clone(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+                context.sleep_until(onset + SENT_FROM).await;
+                for view in FIRST..=LAST {
+                    send(view);
+                    context.sleep(Duration::from_millis(10)).await;
+                }
+                let phase = FaultPhase {
+                    gst: onset + FAULT_PHASE,
+                    scheduler: None,
+                    early_heal: false,
+                    in_flight,
+                };
+                deafen.store(true, Ordering::Relaxed);
+                let healed = AtomicBool::new(false);
+                let heal = end_fault_phase(
+                    &context,
+                    phase,
+                    &oracle,
+                    &participants,
+                    &baseline,
+                    &healed,
+                    true,
+                    1,
+                    &mut reporters,
+                )
+                .await;
+                if after_gst {
+                    send(heal.target);
+                }
+                let (finalizers, watches) = spawn_finalizers(
+                    &context,
+                    &participants,
+                    &mut reporters,
+                    heal.target,
+                    None,
+                    Some(&heal.views),
+                )
+                .await;
+                join_finalizers(
+                    &context,
+                    &standard_phase(onset, Some(&heal), 1),
+                    finalizers,
+                    &watches,
+                    &participants,
+                    &mut reporters,
+                )
+                .await;
+            });
+        });
+    }
+
+    /// Planted post-GST stalls of connected runs with a network fault: a run
+    /// with a clog, a run with slow links and a degraded run of four correct
+    /// validators each heal at GST and then fail with the named post-GST
+    /// failure.
+    #[test]
+    fn connected_clog_slow_and_degraded_runs_stall_after_gst() {
+        let connected = test_input(SEED, 5, TermLength::ONE);
+        let clog = clog::ClogPlan::new(vec![clog::Clog {
+            node: 2,
+            dir: clog::Dir::Both,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        let clogged = panic_without_progress_after_gst(|| {
+            clog::Clogged {
+                inner: connected.clone(),
+                plan: clog,
+            }
+            .run(standard)
+        });
+        let slowed = panic_without_progress_after_gst(|| {
+            slow::Slowed {
+                inner: connected.clone(),
+                plan: every_class(),
+            }
+            .run(standard)
+        });
+        let degraded = panic_without_progress_after_gst(|| {
+            let (valid, _) =
+                run_audited_standard_once::<simplex::SimplexCertificateMock>(FuzzInput {
+                    degraded_network: true,
+                    ..audit_input()
+                });
+            assert!(valid);
+        });
+        for (label, message) in [("clog", clogged), ("slow", slowed), ("degraded", degraded)] {
+            assert!(
+                message.starts_with(NO_PROGRESS_AFTER_GST),
+                "{label}: {message}"
+            );
+        }
+    }
+
+    /// The empty input of the clog, slow and compound targets runs exactly as
+    /// the plain target's empty input: it has no network fault, so no fault
+    /// schedule and no lead-in.
+    #[test]
+    fn empty_wrapped_inputs_run_as_the_plain_empty_input() {
+        use arbitrary::Arbitrary as _;
+        use commonware_consensus_fuzz_core::fault_envelope::FaultEnvelope;
+        type P = simplex::SimplexCertificateMock;
+        let state = |input: FuzzInput| {
+            run_standard_once::<P>(input, false, true, false, None, None)
+                .expect("a valid run is audited")
+                .auditor_state
+        };
+        let empty = || Unstructured::new(&[]);
+        let plain = FuzzInput::arbitrary_take_rest(empty()).expect("decodes");
+        assert_eq!(fault_schedule(&plain, false), None);
+        let plain = state(plain);
+        let clogged = clog::Clogged::<FuzzInput>::arbitrary_take_rest(empty()).expect("decodes");
+        assert!(clogged.plan.is_empty());
+        assert_eq!(clogged.run(state), plain);
+        let slowed = slow::Slowed::<FuzzInput>::arbitrary_take_rest(empty()).expect("decodes");
+        assert!(slowed.plan.is_empty());
+        assert_eq!(slowed.run(state), plain);
+        let envelope = FaultEnvelope::<FuzzInput>::arbitrary_take_rest(empty()).expect("decodes");
+        let mut compound = None;
+        compound::run(envelope, |input| compound = Some(state(input)));
+        assert_eq!(compound, Some(plain));
+    }
+
+    /// Two runs of each schedule kind end in the same auditor state: a lead-in
+    /// that ends at once and one that waits, a degraded run of four correct
+    /// validators and an adaptive cut with slow spells.
+    #[test]
+    fn phased_runs_are_reproducible() {
+        type P = simplex::SimplexCertificateMock;
+        let state = |input: FuzzInput| {
+            run_standard_once::<P>(input, false, true, false, None, None)
+                .expect("a valid run is audited")
+                .auditor_state
+        };
+        let cut = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, 5, TermLength::ONE)
+        };
+        let degraded = FuzzInput {
+            degraded_network: true,
+            ..audit_input()
+        };
+        let spells = every_class().with_spells(vec![slow::Spell {
+            sender: 1,
+            receiver: 2,
+            start: Duration::from_millis(100),
+            length: Duration::from_secs(5),
+            extra: Duration::from_millis(400),
+        }]);
+        let states = || {
+            [
+                with_lead_in(0, || state(cut.clone())),
+                with_lead_in(3, || state(cut.clone())),
+                state(degraded.clone()),
+                slow::Slowed {
+                    inner: adaptive_input(3),
+                    plan: spells.clone(),
+                }
+                .run(state),
+            ]
+        };
+        assert_eq!(states(), states());
+    }
+
     #[test]
     fn static_split_finalizes_after_gst() {
         // A 2-2 cut, {0,1} | {2,3}, leaves no side with a quorum until GST.
@@ -4567,7 +5495,7 @@ mod tests {
             partition: Partition::Static(SetPartition::n4(5)),
             ..test_input(SEED, 5, TermLength::ONE)
         };
-        let gst = gst_after(input.runtime_tape());
+        let (earliest, latest) = gst_range(&input);
         HEALS.take();
         let _ = run_standard_once::<simplex::SimplexCertificateMock>(
             input.clone(),
@@ -4577,17 +5505,18 @@ mod tests {
             None,
             None,
         );
-        // Nothing was finalized at GST, and the run ends only after every honest
-        // node finalized view 1.
-        assert_eq!(HEALS.take(), vec![1]);
+        // The run heals once, with a target of at least the required view.
+        let heals = HEALS.take();
+        assert!(matches!(heals[..], [target] if target >= 5), "{heals:?}");
         // The audited runner shows the end: the progress check, well before the
         // sleep a run without the check takes after GST.
         let run =
             run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
-        assert_eq!(HEALS.take(), vec![1]);
+        let heals = HEALS.take();
+        assert!(matches!(heals[..], [target] if target >= 5), "{heals:?}");
         assert!(
-            run.end > gst && run.end < gst + MAX_SLEEP_DURATION,
-            "GST at {gst:?}, the run ends at {:?}",
+            run.end > earliest && run.end < latest + MAX_SLEEP_DURATION,
+            "GST in {earliest:?}..={latest:?}, the run ends at {:?}",
             run.end
         );
     }
@@ -4625,24 +5554,29 @@ mod tests {
         // A 2-2 cut with the most containers: its window (420 s) is as long as the
         // deadline of a connected run, so the named failure comes first only
         // because a cut run's deadline is GST + window + margin.
+        // An empty lead-in starts the cut at once, so nothing is finalized
+        // before GST.
         let input = FuzzInput {
             partition: Partition::Static(SetPartition::n4(5)),
             ..test_input(SEED, MAX_REQUIRED_CONTAINERS, TermLength::ONE)
         };
-        let standard = panic_without_progress_after_gst(|| {
-            let _ = run_standard_once::<simplex::SimplexCertificateMock>(
-                input.clone(),
-                false,
-                false,
-                false,
-                None,
-                None,
-            );
-        });
-        let audited = panic_without_progress_after_gst(|| {
-            let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
-                input, None, None,
-            );
+        let (standard, audited) = with_lead_in(0, || {
+            let standard = panic_without_progress_after_gst(|| {
+                let _ = run_standard_once::<simplex::SimplexCertificateMock>(
+                    input.clone(),
+                    false,
+                    false,
+                    false,
+                    None,
+                    None,
+                );
+            });
+            let audited = panic_without_progress_after_gst(|| {
+                let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
+                    input, None, None,
+                );
+            });
+            (standard, audited)
         });
         for message in [standard, audited] {
             assert!(
@@ -4973,19 +5907,24 @@ mod tests {
 
     #[test]
     fn fault_summary_counts_a_static_cut_and_its_heal() {
-        // A 2-2 cut, {0,1} | {2,3}: nothing is finalized before GST.
+        // A 2-2 cut, {0,1} | {2,3}, from the start (an empty lead-in): nothing
+        // is finalized before GST, so the target is the required containers.
         let input = FuzzInput {
             partition: Partition::Static(SetPartition::n4(5)),
             ..test_input(SEED, 5, TermLength::ONE)
         };
-        let audited = fault_summary_of(|| {
-            let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
-                input.clone(),
-                None,
-                None,
-            );
+        let target = input.required_containers;
+        let audited = with_lead_in(0, || {
+            fault_summary_of(|| {
+                let _ = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
+                    input.clone(),
+                    None,
+                    None,
+                );
+            })
         });
-        for summary in [fault_summary_of(|| standard(input.clone())), audited] {
+        let plain = with_lead_in(0, || fault_summary_of(|| standard(input.clone())));
+        for summary in [plain, audited] {
             assert_eq!(
                 (summary.cuts, summary.scheduled, summary.heals),
                 (1, 0, 1),
@@ -4998,8 +5937,10 @@ mod tests {
                     events.as_slice(),
                     [
                         fault_log::Event::Cut { partition, .. },
-                        fault_log::Event::Heal { views, target: 1, .. },
-                    ] if *partition == SetPartition::n4(5) && views == &[0, 0, 0]
+                        fault_log::Event::Heal { views, target: healed, .. },
+                    ] if *partition == SetPartition::n4(5)
+                        && views == &[0, 0, 0]
+                        && *healed == target
                 ),
                 "{summary:?}"
             );
@@ -5189,45 +6130,48 @@ mod tests {
         });
     }
 
+    /// A connected run whose clog spans the whole clog window: the clog is
+    /// fitted into the fault phase, so it holds from the fault onset to GST,
+    /// and the run heals once at GST and must then make progress.
     #[test]
-    fn clog_held_at_gst_is_released_at_the_heal() {
-        // A 2-2 cut whose GST leaves room for a clog that outlasts it.
-        let input = (0u64..)
-            .map(|seed| FuzzInput {
-                partition: Partition::Static(SetPartition::n4(5)),
-                ..test_input(seed, 5, TermLength::ONE)
-            })
-            .find(|input| gst_after(input.runtime_tape()) < SIMPLEX_GST_MAX)
-            .expect("a GST before the end of the Simplex GST window");
-        let gst = gst_after(input.runtime_tape());
-        let held = clog::Clog {
+    fn a_clog_is_fitted_into_the_fault_phase_of_a_connected_run() {
+        let input = test_input(SEED, 5, TermLength::ONE);
+        let fault_phase = gst_after(input.runtime_tape());
+        let whole = clog::Clog {
             node: 2,
             dir: clog::Dir::Both,
-            start: gst - Duration::from_secs(1),
-            length: Duration::from_secs(2),
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
         };
         HEALS.take();
         clog::Clogged {
             inner: input,
-            plan: clog::ClogPlan::new(vec![held]),
+            plan: clog::ClogPlan::new(vec![whole]),
         }
         .run(|input| {
+            assert!(fault_schedule(&input, false).is_some());
             let _ = run_standard_once::<simplex::SimplexCertificateMock>(
                 input, false, false, false, None, None,
             );
         });
         assert_eq!(HEALS.take().len(), 1);
-        // The hold ends at the heal, which follows GST by the oracle calls that
-        // restore the links, and before the clog's own end.
+        // Times count from the fault onset; the release comes at the clog's
+        // fitted end or at the heal, whichever runs first, both at GST. The
+        // clogger applies a change one or more runtime cycles (1 ms each)
+        // after its time, so each bound allows 100 ms of virtual time for
+        // those cycles; it is not a wall-clock tolerance.
         let log = clog::log();
         assert_eq!(log.len(), 2, "{log:?}");
-        assert_eq!(log[0], (held.start, 2, true, true));
+        let (held, node, send, receive) = log[0];
+        assert_eq!((node, send, receive), (2, true, true));
+        assert!(held < Duration::from_millis(100), "held at {held:?}");
         let (released, node, send, receive) = log[1];
         assert_eq!((node, send, receive), (2, false, false));
         assert!(
-            released >= gst && released < held.start + held.length,
-            "GST at {gst:?}, released at {released:?}"
+            released >= fault_phase && released < fault_phase + Duration::from_millis(100),
+            "fault phase of {fault_phase:?}, released at {released:?}"
         );
+        assert!(clog::held_messages() > 0);
     }
 
     /// A degraded input with a withheld block: the run checks only safety.
@@ -5243,63 +6187,74 @@ mod tests {
     }
 
     /// A connected degraded run that checks progress has the GST of a cut run:
-    /// it heals once, at the drawn GST, and ends at its post-GST progress
-    /// check, well before the sleep a run without the check takes after GST.
+    /// it heals once, at its GST, and ends at its post-GST progress check, well
+    /// before the sleep a run without the check takes after GST.
     #[test]
     fn connected_degraded_run_that_checks_progress_heals_at_its_gst() {
         let input = FuzzInput {
             degraded_network: true,
-            ..test_input(SEED, 400, TermLength::ONE)
+            ..test_input(SEED, 5, TermLength::ONE)
         };
-        let gst = gst_after(input.runtime_tape());
-        assert_eq!(gst_of(&input, false), Some(gst));
-        assert_eq!(gst_of(&input, true), None, "a trusted continuation");
+        let (earliest, latest) = gst_range(&input);
         HEALS.take();
         let run =
             run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
         assert_eq!(HEALS.take().len(), 1);
         assert!(
-            run.end > gst && run.end < gst + MAX_SLEEP_DURATION,
-            "GST at {gst:?}, the run ends at {:?}",
+            run.end > earliest && run.end < latest + MAX_SLEEP_DURATION,
+            "GST in {earliest:?}..={latest:?}, the run ends at {:?}",
             run.end
         );
     }
 
-    /// A connected degraded run that checks only safety has no GST: it keeps
-    /// its lossy links and uses the bounded `DropRecipient` wait instead of
-    /// sleeping `MAX_SLEEP_DURATION`.
+    /// A connected degraded run that checks only safety also heals at its GST,
+    /// with every degraded edge back on its healthy link, and then runs only
+    /// the short post-heal safety tail.
     #[test]
-    fn connected_degraded_run_that_checks_only_safety_has_no_gst() {
+    fn connected_degraded_run_that_checks_only_safety_heals_at_its_gst() {
         let input = degraded_safety_only_input();
-        assert_eq!(gst_of(&input, false), None);
+        assert!(!should_bound_standard_liveness(&input));
+        let (earliest, latest) = gst_range(&input);
         HEALS.take();
-        let run =
-            run_audited_standard_once_with::<simplex::SimplexCertificateMock>(input, None, None);
-        assert!(HEALS.take().is_empty());
+        let mut end = Duration::ZERO;
+        let summary = fault_summary_of(|| {
+            end = run_audited_standard_once_with::<simplex::SimplexCertificateMock>(
+                input, None, None,
+            )
+            .end;
+        });
+        assert_eq!(HEALS.take().len(), 1);
+        let healed_at = heal_time(&summary);
+        assert!(healed_at >= earliest && healed_at <= latest, "{summary:?}");
         assert!(
-            run.end < MAX_SLEEP_DURATION
-                && run.end <= DROP_RECIPIENT_WAIT_CAP + Duration::from_secs(1),
-            "the run ends at {:?}",
-            run.end
+            end <= healed_at + POST_HEAL_SAFETY_TAIL + Duration::from_secs(1),
+            "healed at {healed_at:?}, ended at {end:?}"
         );
     }
 
-    /// A connected run without degraded links has no GST and the absolute
-    /// `required_containers` check. The network builds degraded links only for
-    /// `N4F1C3`, so a set `degraded_network` on another configuration gives no
-    /// GST either.
+    /// Degraded links need no particular configuration: a connected run of
+    /// four correct validators with `degraded_network` set has degraded links,
+    /// a GST and the heal, as a run with a Byzantine participant has. A
+    /// connected run without degraded links has no GST and the absolute
+    /// `required_containers` check.
     #[test]
-    fn connected_run_without_degraded_links_has_no_gst() {
-        let flag_only = FuzzInput {
+    fn degraded_links_heal_at_gst_in_every_configuration() {
+        let flag = FuzzInput {
             degraded_network: true,
             ..audit_input()
         };
-        assert_eq!(flag_only.configuration, N4F0C4);
-        assert!(should_bound_standard_liveness(&flag_only));
-        assert_eq!(gst_of(&flag_only, false), None);
+        assert_eq!(flag.configuration, N4F0C4);
+        assert!(should_bound_standard_liveness(&flag));
+        assert!(flag.degraded_links_active());
+        assert!(fault_schedule(&flag, false).is_some());
+        HEALS.take();
+        let (valid, _) = run_audited_standard_once::<simplex::SimplexCertificateMock>(flag);
+        assert!(valid);
+        assert_eq!(HEALS.take().len(), 1);
+
         let input = test_input(SEED, 5, TermLength::ONE);
         assert!(should_bound_standard_liveness(&input));
-        assert_eq!(gst_of(&input, false), None);
+        assert_eq!(fault_schedule(&input, false), None);
         HEALS.take();
         let _ = run_standard_once::<simplex::SimplexCertificateMock>(
             input, false, false, false, None, None,
@@ -5307,11 +6262,11 @@ mod tests {
         assert!(HEALS.take().is_empty());
     }
 
-    /// Runs that get no new GST: a connected run without degraded links (plain,
-    /// audited and with slow links), a degraded run that checks only safety (plain
-    /// and with slow links), and a cut run with slow links, whose heal gives every
-    /// pair the default link either way. Each one passes and ends in the same
-    /// auditor state when it runs again.
+    /// Runs of each kind of network fault, and none: a connected run without
+    /// degraded links (plain, audited and with slow links), a degraded run that
+    /// checks only safety (plain and with slow links), and a cut run with slow
+    /// links. Each one passes and ends in the same auditor state when it runs
+    /// again.
     #[test]
     fn runs_without_a_degraded_gst_are_reproducible() {
         type P = simplex::SimplexCertificateMock;
@@ -5386,8 +6341,7 @@ mod tests {
             ..adaptive_input(3)
         };
         for (label, input) in [("static", static_cut), ("adaptive", adaptive_cut)] {
-            let gst = gst_after(input.runtime_tape());
-            assert_eq!(gst_of(&input, false), Some(gst), "{label}");
+            let (_, latest) = gst_range(&input);
             HEALS.take();
             let mut end = Duration::ZERO;
             let summary = fault_summary_of(|| {
@@ -5407,8 +6361,8 @@ mod tests {
                 "{label}: healed at {healed_at:?}, ended at {end:?}"
             );
             assert!(
-                end < gst + MAX_SLEEP_DURATION,
-                "{label}: GST at {gst:?}, ended at {end:?}"
+                end < latest + MAX_SLEEP_DURATION,
+                "{label}: latest GST at {latest:?}, ended at {end:?}"
             );
 
             // Standard runner follows the same heal and bounded post-heal tail.
@@ -5435,7 +6389,7 @@ mod tests {
             },
             ..test_input(SEED, 1, TermLength::ONE)
         };
-        assert_eq!(gst_of(&input, false), None);
+        assert_eq!(fault_schedule(&input, false), None);
 
         HEALS.take();
         let mut end = Duration::ZERO;
@@ -5477,11 +6431,11 @@ mod tests {
     }
 
     /// An adaptive cut that stalls before completing its schedule still waits
-    /// until its drawn GST, heals at GST, and enforces post-GST progress.
+    /// until its GST, heals at GST, and enforces post-GST progress.
     #[test]
     fn adaptive_cut_stalled_before_gst_heals_at_gst_and_checks_post_gst_progress() {
         let input = adaptive_input(3);
-        let gst = gst_after(input.runtime_tape());
+        let (gst, latest) = gst_range(&input);
         HEALS.take();
         let mut end = Duration::ZERO;
         let summary = fault_summary_of(|| {
@@ -5497,11 +6451,11 @@ mod tests {
         let healed_at = heal_time(&summary);
         assert!(
             healed_at >= gst,
-            "stalled adaptive cut must wait until GST {gst:?}, healed at {healed_at:?}"
+            "stalled adaptive cut must wait a whole fault phase of {gst:?}, healed at {healed_at:?}"
         );
         assert!(
-            end > gst && end < gst + MAX_SLEEP_DURATION,
-            "GST at {gst:?}, ended at {end:?}"
+            end > gst && end < latest + MAX_SLEEP_DURATION,
+            "GST in {gst:?}..={latest:?}, ended at {end:?}"
         );
 
         // When post-GST progress is blocked, the progress gate still fails with
@@ -5566,12 +6520,16 @@ mod tests {
             },
             |_, _| default_link(),
         );
-        let lossy = log
+        let lossy: std::collections::BTreeSet<_> = log
             .iter()
             .filter(|call| call.success_rate == degraded.success_rate)
-            .count();
-        // Six edges slowed before GST (after their default link), none after it.
-        assert_eq!(lossy, 6, "{log:?}");
+            .map(|call| (call.sender, call.receiver, call.after_gst))
+            .collect();
+        // The last node's six edges are lossy before GST, none after it.
+        assert_eq!(lossy.len(), 6, "{log:?}");
+        assert!(lossy.iter().all(|(sender, receiver, after_gst)| {
+            (*sender == last || *receiver == last) && !after_gst
+        }));
         assert!(
             log.iter()
                 .filter(|call| call.after_gst)
@@ -5579,11 +6537,11 @@ mod tests {
         );
     }
 
-    /// A connected degraded run with slow links that checks only safety: at the
-    /// drawn GST every pair gets its underlying link back, so the last node's
-    /// six edges stay lossy after GST.
+    /// A connected degraded run with slow links that checks only safety: at its
+    /// GST every pair gets the healthy default link, the last node's six lossy
+    /// edges included, as in a run that checks progress.
     #[test]
-    fn slow_degraded_run_that_checks_only_safety_keeps_its_lossy_links() {
+    fn slow_degraded_run_that_checks_only_safety_heals_its_lossy_links() {
         let plan = every_class();
         HEALS.take();
         let log = slow::Slowed {
@@ -5596,21 +6554,27 @@ mod tests {
             );
             slow::log()
         });
-        assert!(HEALS.take().is_empty());
+        assert_eq!(HEALS.take().len(), 1);
         let degraded = commonware_consensus_fuzz_core::degraded_link();
         let last = slow::NODES - 1;
-        slow::check_log(&log, &plan, &slow::SIMPLEX_CLASSES, |sender, receiver| {
-            if sender == last || receiver == last {
-                degraded.clone()
-            } else {
-                default_link()
-            }
-        });
-        let lossy_after_gst = log
-            .iter()
-            .filter(|call| call.after_gst && call.success_rate == degraded.success_rate)
-            .count();
-        assert_eq!(lossy_after_gst, 6, "{log:?}");
+        slow::check_log_healed(
+            &log,
+            &plan,
+            &slow::SIMPLEX_CLASSES,
+            |sender, receiver| {
+                if sender == last || receiver == last {
+                    degraded.clone()
+                } else {
+                    default_link()
+                }
+            },
+            |_, _| default_link(),
+        );
+        assert!(
+            log.iter()
+                .any(|call| !call.after_gst && call.success_rate == degraded.success_rate),
+            "{log:?}"
+        );
     }
 
     /// A cut run with slow links keeps the classes on the links that stay and
@@ -5634,14 +6598,18 @@ mod tests {
             slow::log()
         });
         assert_eq!(HEALS.take().len(), 1);
-        // {0,1} | {2,3}: only the four pairs within a side are linked before GST.
-        let linked: Vec<(usize, usize)> = log
+        // The lead-in links every pair with the default link; from the fault
+        // onset, {0,1} | {2,3}, only the four pairs within a side are slowed.
+        let healthy = |call: &&slow::LinkCall| {
+            (call.latency, call.jitter) == (default_link().latency, default_link().jitter)
+        };
+        let slowed: Vec<(usize, usize)> = log
             .iter()
-            .filter(|call| !call.after_gst)
+            .filter(|call| !call.after_gst && !healthy(call))
             .map(|call| (call.sender, call.receiver))
             .collect();
-        assert_eq!(linked, [(0, 1), (1, 0), (2, 3), (3, 2)]);
-        for call in log.iter().filter(|call| !call.after_gst) {
+        assert_eq!(slowed, [(0, 1), (1, 0), (2, 3), (3, 2)]);
+        for call in log.iter().filter(|call| !call.after_gst && !healthy(call)) {
             let class = usize::from(plan.class(call.sender, call.receiver));
             let slowed = slow::SIMPLEX_CLASSES[class].apply(&default_link());
             assert_eq!((call.latency, call.jitter), (slowed.latency, slowed.jitter));

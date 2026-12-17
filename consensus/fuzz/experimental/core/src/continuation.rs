@@ -820,7 +820,7 @@ impl<'a> Pins<'a> {
                 self.input.block_filter = crate::BlockFilterChoice::None;
             }
         } else {
-            // A degraded network is drawn only under N4F1C3.
+            // A continuation's N4F0C4 base runs without degraded links.
             self.input.degraded_network = false;
         }
         true
@@ -3193,11 +3193,7 @@ pub fn standard_link(input: &FuzzInput, n: usize, from: usize, to: usize) -> Opt
         return None;
     }
     let last = n.checked_sub(1);
-    if input.partition.is_connected()
-        && input.configuration == N4F1C3
-        && input.degraded_network
-        && (Some(from) == last || Some(to) == last)
-    {
+    if input.degraded_links_active() && (Some(from) == last || Some(to) == last) {
         return Some(crate::degraded_link());
     }
     Some(crate::default_link())

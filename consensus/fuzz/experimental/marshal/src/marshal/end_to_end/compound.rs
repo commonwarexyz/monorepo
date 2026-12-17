@@ -143,7 +143,7 @@ fn run_prepared(
 ) -> Report {
     let axes = envelope.axes;
     let faulty_before_gst = budget.faulty();
-    let (held, slowed, budget, crashed_with_state) = envelope.run(budget, |inner| {
+    let (held, slowed, budget, crashed_with_state) = envelope.run_gated(budget, |inner| {
         Crashed { inner, crash }.run(f);
         let crashed_with_state = super::crashed_with_state();
         let slowed = slow::log()

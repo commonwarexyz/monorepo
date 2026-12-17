@@ -30,6 +30,11 @@
 //! liveness calls [`release_all`] at its heal point, or [`settle`] where its
 //! liveness wait starts with no heal point before it.
 //!
+//! A runner whose network faults start after a lead-in splits [`attach`] in
+//! two: [`prepare`] creates the hold before the receivers are registered, and
+//! [`start`] fits the plan into the fault phase ([`ClogPlan::fit`]) and starts
+//! the clogger at its onset. Its heal at GST calls [`release_all`].
+//!
 //! A pair hold ([`attach_pairs`]) uses the same receivers without a plan or a
 //! clogger: its owner holds and releases single directed pairs, an origin at
 //! one receiver, for as long as it wants ([`crate::gray_failure`]).
@@ -42,7 +47,6 @@
 
 use crate::{FAULT_PHASE, FUZZ_LOG_ENV};
 use arbitrary::{Arbitrary, Unstructured};
-use commonware_consensus::Monitor;
 use commonware_macros::select;
 use commonware_p2p::{
     Message,
@@ -54,7 +58,7 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, mpsc, oneshot},
     sync::Mutex,
 };
-use futures::{FutureExt as _, StreamExt as _};
+use futures::FutureExt as _;
 use rand::RngExt as _;
 use std::{
     any::Any,
@@ -78,9 +82,10 @@ pub const CLOG_STEP: Duration = Duration::from_millis(100);
 /// The longest clog.
 pub const MAX_CLOG_LENGTH: Duration = Duration::from_secs(10);
 
-/// The longest a run of a compound target waits for its first progress before
-/// its clogs start: a run whose first finalization takes longer, such as one
-/// cut without a quorum on either side, gets its clogs from then on.
+/// The longest a run of a gated compound target ([`gated`]) waits for its first
+/// progress before its clogs start: a run whose first finalization takes
+/// longer, such as one cut without a quorum on either side, gets its clogs
+/// from then on.
 pub const ONSET_FALLBACK: Duration = Duration::from_secs(1);
 
 /// [`ClogPlan::draw`] reads at most this many bytes, from the end of the input.
@@ -88,7 +93,7 @@ pub const PLAN_TAIL_BYTES: usize = 16;
 
 /// Mixed into every byte of the plan stream, so that the stream differs from
 /// other streams drawn over the same bytes.
-const PLAN_TAG: u8 = 0x9e;
+pub const PLAN_TAG: u8 = 0x9e;
 
 /// The direction a clog holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,14 +137,25 @@ impl Clog {
 }
 
 /// The clogs of one run: zero to [`MAX_CLOGS`], each with a positive length,
-/// each ending by [`CLOG_WINDOW`]. Clogs may overlap, also on one node.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// each ending by the plan's window, [`CLOG_WINDOW`] until [`ClogPlan::fit`]
+/// shortens it. Clogs may overlap, also on one node.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClogPlan {
     clogs: Vec<Clog>,
+    window: Duration,
+}
+
+impl Default for ClogPlan {
+    fn default() -> Self {
+        Self {
+            clogs: Vec::new(),
+            window: CLOG_WINDOW,
+        }
+    }
 }
 
 impl ClogPlan {
-    /// The plan of `clogs`.
+    /// The plan of `clogs`, in the window [`CLOG_WINDOW`].
     ///
     /// # Panics
     ///
@@ -154,7 +170,49 @@ impl ClogPlan {
                 "a clog ends in the window: {clog:?}"
             );
         }
-        Self { clogs }
+        Self {
+            clogs,
+            window: CLOG_WINDOW,
+        }
+    }
+
+    /// Fits the clogs into `window`, a heal before the plan's window ends:
+    /// each clog's start and length are scaled by `window` over the plan's
+    /// window, a length to at least 1 ms (at most `window`) and a start to end
+    /// by `window`, so the clogs keep their nodes, directions and order and end
+    /// by `window` instead of being released before most of them start. The
+    /// plan's window becomes `window`. A `window` no shorter than the plan's
+    /// leaves the plan as it is, so fitting twice into one window scales once;
+    /// an empty `window` removes the clogs.
+    pub fn fit(&mut self, window: Duration) {
+        if window >= self.window {
+            return;
+        }
+        let from = self.window;
+        self.window = window;
+        if window.is_zero() {
+            self.clogs.clear();
+            return;
+        }
+        let scale = |span: Duration| {
+            let nanos = span.as_nanos() * window.as_nanos() / from.as_nanos();
+            Duration::from_nanos(u64::try_from(nanos).expect("below the plan's window"))
+        };
+        for clog in &mut self.clogs {
+            let length = scale(clog.length).max(Duration::from_millis(1)).min(window);
+            clog.start = scale(clog.start).min(window - length);
+            clog.length = length;
+        }
+    }
+
+    /// Keeps only the clogs for which `keep` is true, in order.
+    pub fn retain(&mut self, keep: impl FnMut(&Clog) -> bool) {
+        self.clogs.retain(keep);
+    }
+
+    /// The time by which every clog ends, counted from the clogger's start.
+    pub const fn window(&self) -> Duration {
+        self.window
     }
 
     /// The plan of the fuzzer's input `data`. Pure: the same bytes give the same
@@ -364,17 +422,31 @@ impl<I> Clogged<I> {
     }
 }
 
-/// One change of a node's hold: the time since [`attach`], the node, and
-/// whether its sends and its receives are held from then on.
+/// One change of a node's hold: when the clogger applied it, counted from the
+/// clogger's origin ([`attach`], or [`start`] for a plan prepared with
+/// [`prepare`]), the node, and whether its sends and its receives are held
+/// from then on.
+///
+/// The clogger is a spawned task, and it stamps a change when it applies it,
+/// on a poll at or after the change's planned time. Its first poll comes at
+/// least one runtime cycle (1 ms by default in the deterministic runtime) after
+/// the origin, so the first entry of a clog that starts at zero is not at zero.
+/// Compare times against bounds, not exact values.
 pub type HoldCall = (Duration, usize, bool, bool);
 
-/// The clogger task and the hold of the current run, as [`release_all`],
-/// [`settle`] and [`wrap`] need them.
+/// The hold of the current run and its clogger task, as [`start`],
+/// [`release_all`], [`settle`] and [`wrap`] need them.
 struct Active {
-    stop: oneshot::Sender<()>,
-    handle: Handle<()>,
+    /// The clogger, once started: `None` between [`prepare`] and [`start`].
+    clogger: Option<Clogger>,
     /// An `Arc<Hold<P>>` for the key type `P` of the run's network.
     hold: Arc<dyn Any + Send + Sync>,
+}
+
+/// The clogger task of the current run.
+struct Clogger {
+    stop: oneshot::Sender<()>,
+    handle: Handle<()>,
 }
 
 /// What the clogs of a run hold right now, shared by the clogger and every
@@ -392,6 +464,9 @@ struct HoldState<P> {
     pairs: BTreeMap<P, BTreeSet<P>>,
     /// One wake channel per wrapped receiver.
     wakers: Vec<mpsc::UnboundedSender<()>>,
+    /// For each node, the messages its wrapped receivers have queued and not
+    /// yet returned.
+    queued: BTreeMap<P, usize>,
 }
 
 impl<P: Array> Hold<P> {
@@ -402,6 +477,7 @@ impl<P: Array> Hold<P> {
                 receive: BTreeSet::new(),
                 pairs: BTreeMap::new(),
                 wakers: Vec::new(),
+                queued: BTreeMap::new(),
             }),
         }
     }
@@ -434,6 +510,22 @@ impl<P: Array> Hold<P> {
                 .is_some_and(|origins| origins.contains(origin))
     }
 
+    /// Adds `delta` to the messages queued at `node`, or subtracts it.
+    fn count(&self, node: &P, delta: isize) {
+        let queued = &mut self.state.lock().queued;
+        let count = queued.entry(node.clone()).or_default();
+        *count = count.checked_add_signed(delta).expect("queued count");
+        if *count == 0 {
+            queued.remove(node);
+        }
+    }
+
+    /// The messages queued at the nodes of `nodes`.
+    fn queued_at(&self, nodes: &[P]) -> usize {
+        let state = self.state.lock();
+        nodes.iter().filter_map(|node| state.queued.get(node)).sum()
+    }
+
     fn wake_all(&self) {
         for waker in &self.state.lock().wakers {
             // A dropped receiver has nothing left to deliver.
@@ -456,6 +548,10 @@ thread_local! {
     static CLOGGED: Cell<bool> = const { Cell::new(false) };
     static LOG: RefCell<Vec<HoldCall>> = const { RefCell::new(Vec::new()) };
     static HELD: Cell<usize> = const { Cell::new(0) };
+    /// The hold that the last [`release_all`] released, an `Arc<Hold<P>>`,
+    /// for [`drain`]. Cleared when an armed plan starts or ends, and by
+    /// [`attach`], [`prepare`] and [`settle`], so no later run sees it.
+    static RELEASED: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
     /// The pair hold of the current run, an `Arc<Hold<P>>`.
     static PAIRS: RefCell<Option<Arc<dyn Any + Send + Sync>>> = const { RefCell::new(None) };
     /// The planted fault of [`unpaced`]: set while held receivers release
@@ -510,6 +606,7 @@ impl Armed {
     fn new(plan: ClogPlan) -> Self {
         ARMED.set(Some(plan));
         ACTIVE.set(None);
+        RELEASED.set(None);
         GATE_OPEN.set(None);
         CLOGGED.set(false);
         Self
@@ -520,6 +617,7 @@ impl Drop for Armed {
     fn drop(&mut self) {
         ARMED.set(None);
         ACTIVE.set(None);
+        RELEASED.set(None);
         GATE_OPEN.set(None);
         CLOGGED.set(false);
     }
@@ -539,6 +637,7 @@ impl Drop for Armed {
 /// replaces the task and the hold as the ones that [`release_all`], [`settle`]
 /// and [`wrap`] reach. Inside [`gated`], the task first waits for the gate.
 pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
+    RELEASED.set(None);
     let Some(plan) = ARMED.with_borrow(|armed| armed.clone()) else {
         return;
     };
@@ -546,10 +645,7 @@ pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
         return;
     }
     CLOGGED.set(true);
-    let (stop, stopped) = oneshot::channel();
     let hold = Arc::new(Hold::<P>::new());
-    let participants = participants.to_vec();
-    let origin = context.current();
     let (gate, opened) = match GATE.get() {
         Some(fallback) => {
             let (gate, opened) = oneshot::channel();
@@ -558,11 +654,77 @@ pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
         None => (None, None),
     };
     GATE_OPEN.set(gate);
-    let handle = context.child("clogger").spawn({
-        let hold = hold.clone();
-        move |context| clogger(context, hold, participants, plan, origin, opened, stopped)
+    let clogger = spawn_clogger(context, hold.clone(), participants, plan, opened);
+    ACTIVE.set(Some(Active {
+        clogger: Some(clogger),
+        hold,
+    }));
+}
+
+/// The first step of a run whose clogs start after a lead-in: creates the hold
+/// of the run, which every later [`wrap`] on this thread joins, with nothing
+/// held and no clogger. [`start`] then starts the clogs; until it does, a
+/// wrapped receiver only forwards. The run counts as clogged
+/// ([`clogged_run`]) from here.
+///
+/// With no armed plan, an empty one, or no participants it returns at once:
+/// it creates no hold, so [`wrap`] gives plain receivers and the run is the
+/// same as without the call.
+pub fn prepare<P: Array>(participants: &[P]) {
+    RELEASED.set(None);
+    if !armed() || participants.is_empty() {
+        return;
+    }
+    CLOGGED.set(true);
+    ACTIVE.set(Some(Active {
+        clogger: None,
+        hold: Arc::new(Hold::<P>::new()),
+    }));
+}
+
+/// The second step after [`prepare`]: fits the armed plan into `window`
+/// ([`ClogPlan::fit`]) and spawns the clogger, which applies the plan from now
+/// on, as [`attach`] does but with no onset gate. So every clog holds only
+/// between now and `window` from now.
+///
+/// Without a prepared hold for the key type `P`, or once the clogger has
+/// started, it does nothing and creates no context.
+pub fn start<P: Array>(context: &deterministic::Context, participants: &[P], window: Duration) {
+    let Some(mut plan) = ARMED.with_borrow(|armed| armed.clone()) else {
+        return;
+    };
+    let Some(hold) = ACTIVE.with_borrow(|active| {
+        active
+            .as_ref()
+            .filter(|active| active.clogger.is_none())
+            .and_then(|active| active.hold.clone().downcast::<Hold<P>>().ok())
+    }) else {
+        return;
+    };
+    plan.fit(window);
+    let clogger = spawn_clogger(context, hold, participants, plan, None);
+    ACTIVE.with_borrow_mut(|active| {
+        if let Some(active) = active {
+            active.clogger = Some(clogger);
+        }
     });
-    ACTIVE.set(Some(Active { stop, handle, hold }));
+}
+
+/// Spawns the clogger of `plan` over `hold`, with its times counted from now.
+fn spawn_clogger<P: Array>(
+    context: &deterministic::Context,
+    hold: Arc<Hold<P>>,
+    participants: &[P],
+    plan: ClogPlan,
+    gate: Option<(oneshot::Receiver<()>, Duration)>,
+) -> Clogger {
+    let (stop, stopped) = oneshot::channel();
+    let participants = participants.to_vec();
+    let origin = context.current();
+    let handle = context
+        .child("clogger")
+        .spawn(move |context| clogger(context, hold, participants, plan, origin, gate, stopped));
+    Clogger { stop, handle }
 }
 
 /// Runs `f` with the onset of every clog of the armed plan gated on progress:
@@ -621,37 +783,6 @@ where
         });
 }
 
-/// [`open_when`] at the first index any of `monitors` reports after the call,
-/// such as a reporter's next finalized view. With no monitors, or once every
-/// subscription has closed without an index, the gate opens at its fallback.
-pub async fn open_on_progress<M>(
-    context: &deterministic::Context,
-    monitors: impl IntoIterator<Item = M>,
-) where
-    M: Monitor,
-    M::Index: Send + 'static,
-{
-    if !gate_waits() {
-        return;
-    }
-    let mut subscriptions = Vec::new();
-    for mut monitor in monitors {
-        subscriptions.push(monitor.subscribe().await.1);
-    }
-    if subscriptions.is_empty() {
-        return;
-    }
-    open_when(context, || async move {
-        if futures::stream::select_all(subscriptions)
-            .next()
-            .await
-            .is_none()
-        {
-            std::future::pending::<()>().await;
-        }
-    });
-}
-
 /// Whether this run's clogger waits on an onset gate that [`progressed`] has
 /// not opened and its fallback has not passed. A runner spawns its progress
 /// watch only then.
@@ -662,16 +793,54 @@ pub fn gate_waits() -> bool {
 
 /// Stops the clogs of this run at once and releases everything held; a clog
 /// that has not started never starts. Use it at a heal point, after the heal
-/// call. Later registrations get plain receivers.
+/// call. Later registrations get plain receivers. What the released receivers
+/// still queue then leaves paced, as their consumers read it; [`drain`] waits
+/// for it.
 ///
 /// With no clogger it returns at once, with no await point.
 pub async fn release_all() {
-    let Some(Active { stop, handle, .. }) = ACTIVE.take() else {
+    let Some(Active { clogger, hold }) = ACTIVE.take() else {
+        RELEASED.set(None);
         return;
     };
-    stop.send_lossy(());
-    let _ = handle.await;
+    RELEASED.set(Some(hold));
+    if let Some(Clogger { stop, handle }) = clogger {
+        stop.send_lossy(());
+        let _ = handle.await;
+    }
     GATE_OPEN.set(None);
+}
+
+/// How often [`drain`] looks at the queues.
+const DRAIN_POLL: Duration = Duration::from_millis(1);
+
+/// Waits until the wrapped receivers of every node of `nodes` have returned
+/// every message they queued, in the hold that the last [`release_all`]
+/// released, or until `bound` passes; returns whether they did. A receiver
+/// returns a message only when its consumer reads it, so a node that reads
+/// nothing keeps its queue and the wait ends at `bound`.
+///
+/// Without such a hold for the key type `P`, or with nothing queued at those
+/// nodes, it returns true at once, with no await point.
+pub async fn drain<P: Array>(
+    context: &deterministic::Context,
+    nodes: &[P],
+    bound: Duration,
+) -> bool {
+    let Some(hold) = RELEASED
+        .with_borrow(Clone::clone)
+        .and_then(|hold| hold.downcast::<Hold<P>>().ok())
+    else {
+        return true;
+    };
+    let deadline = context.current() + bound;
+    while hold.queued_at(nodes) > 0 {
+        if context.current() >= deadline {
+            return false;
+        }
+        context.sleep(DRAIN_POLL).await;
+    }
+    true
 }
 
 /// Waits until the clogger of this run has applied its last event and released
@@ -681,11 +850,14 @@ pub async fn release_all() {
 ///
 /// With no clogger it returns at once, with no await point.
 pub async fn settle() {
-    let Some(Active { stop, handle, .. }) = ACTIVE.take() else {
+    RELEASED.set(None);
+    let Some(Active { clogger, .. }) = ACTIVE.take() else {
         return;
     };
-    let _ = handle.await;
-    drop(stop);
+    if let Some(Clogger { stop, handle }) = clogger {
+        let _ = handle.await;
+        drop(stop);
+    }
     GATE_OPEN.set(None);
 }
 
@@ -703,8 +875,9 @@ pub fn clogged_run() -> bool {
     CLOGGED.get()
 }
 
-/// The hold changes of the last clogged run on this thread, in order. Cleared
-/// when [`Clogged::run`] starts.
+/// The hold changes of the last clogged run on this thread, in order, each
+/// stamped when the clogger applied it (see [`HoldCall`]). Cleared when
+/// [`Clogged::run`] starts.
 pub fn log() -> Vec<HoldCall> {
     LOG.with_borrow(Clone::clone)
 }
@@ -1025,6 +1198,7 @@ impl<P: Array> Queue<P> {
             self.queue.remove(&origin);
         }
         self.len -= 1;
+        self.hold.count(&self.me, -1);
         Some((origin, payload))
     }
 
@@ -1058,6 +1232,18 @@ impl<P: Array> Queue<P> {
             .push_back((self.arrivals, payload));
         self.arrivals += 1;
         self.len += 1;
+        self.hold.count(&self.me, 1);
+    }
+}
+
+impl<P: Array> Drop for Queue<P> {
+    /// A dropped receiver's queued messages are gone, so they no longer count
+    /// for [`drain`].
+    fn drop(&mut self) {
+        if self.len > 0 {
+            self.hold
+                .count(&self.me, -isize::try_from(self.len).expect("queue length"));
+        }
     }
 }
 
@@ -1089,9 +1275,10 @@ impl<P: Array> Receiver<P> {
                     held.len, 0,
                     "a held receiver is split before its first recv"
                 );
+                let (me, hold) = (held.me.clone(), held.hold.clone());
                 (
-                    Self::held(primary, held.me.clone(), held.hold.clone()),
-                    Self::held(secondary, held.me, held.hold),
+                    Self::held(primary, me.clone(), hold.clone()),
+                    Self::held(secondary, me, hold),
                 )
             }
         }
@@ -1168,6 +1355,7 @@ mod tests {
         utils::{Action, Partition, link_peers},
     };
     use commonware_codec::Encode as _;
+    use commonware_consensus::Monitor as _;
     use commonware_cryptography::{Signer as _, ed25519};
     use commonware_p2p::{
         Manager as _, Provider as _, Receiver as _, Recipients, Sender as _,
@@ -1213,6 +1401,15 @@ mod tests {
         /// armed plan, then registers every receiver through [`wrap`];
         /// [`Self::now`] counts from the attach.
         async fn new(context: deterministic::Context, link: Link) -> Self {
+            Self::with(context, link, attach).await
+        }
+
+        /// [`Self::new`] with `setup` in place of [`attach`].
+        async fn with(
+            context: deterministic::Context,
+            link: Link,
+            setup: impl FnOnce(&deterministic::Context, &[Key]),
+        ) -> Self {
             let peers = keys(PEERS);
             let (network, mut oracle) = Network::new_with_peers(
                 context.child("network"),
@@ -1227,7 +1424,7 @@ mod tests {
             .await;
             network.start();
             let origin = context.current();
-            attach(&context, &peers);
+            setup(&context, &peers);
             let mut senders = Vec::new();
             let mut receivers = Vec::new();
             for peer in &peers {
@@ -1378,6 +1575,177 @@ mod tests {
         assert!((400..=624).contains(&empty_draws), "{empty_draws}");
     }
 
+    /// A fitted plan keeps its clogs' nodes, directions and order, ends each
+    /// by its window and records the window, so a second fit into the same
+    /// window changes nothing. Its whole window changes nothing, and an empty
+    /// one removes the clogs.
+    #[test]
+    fn a_fitted_plan_ends_by_its_window_and_fits_once() {
+        let ms = Duration::from_millis;
+        for seed in 0u16..512 {
+            let plan = Clogged::<()>::plan_of(&seed.to_le_bytes().repeat(8));
+            for window in [
+                Duration::from_micros(500),
+                ms(1),
+                ms(999),
+                SECOND,
+                SECOND * 5,
+            ] {
+                let mut fitted = plan.clone();
+                fitted.fit(window);
+                assert_eq!(fitted.window(), window, "seed {seed}");
+                assert_eq!(fitted.clogs().len(), plan.clogs().len(), "seed {seed}");
+                for (fitted, drawn) in fitted.clogs().iter().zip(plan.clogs()) {
+                    assert_eq!((fitted.node, fitted.dir), (drawn.node, drawn.dir));
+                    assert!(!fitted.length.is_zero() && fitted.end() <= window);
+                }
+                let mut again = fitted.clone();
+                again.fit(window);
+                assert_eq!(again, fitted, "seed {seed}");
+            }
+            let mut whole = plan.clone();
+            whole.fit(CLOG_WINDOW);
+            assert_eq!(whole, plan);
+            let mut empty = plan.clone();
+            empty.fit(Duration::ZERO);
+            assert!(empty.is_empty());
+        }
+    }
+
+    /// A prepared run wraps its receivers but holds nothing until [`start`],
+    /// which fits the plan into its window and applies it from then on: here
+    /// a send clog of 0 to 10 s and a receive clog of 15 to 30 s, fitted into
+    /// 3 s, hold 0 to 1 s and 1.5 to 3 s after the start.
+    #[test]
+    fn a_prepared_plan_holds_from_its_start_within_its_window() {
+        let plan = ClogPlan::new(vec![
+            clog(1, Dir::Send, 0, 10),
+            clog(1, Dir::Receive, 15, 15),
+        ]);
+        Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|context| async move {
+                let mut world = World::with(context, LINK, |_, peers| prepare(peers)).await;
+                assert!(clogged_run());
+                world.send(1, 0, b"before");
+                assert_eq!(world.recv(0).await, Some((1, b"before".to_vec())));
+                world.sleep_to(SECOND * 2).await;
+                assert!(log().is_empty());
+
+                start(&world.context, &world.peers, SECOND * 3);
+                world.send(1, 0, b"held");
+                assert_eq!(world.recv_until(0, SECOND * 3 - EARLY).await, None);
+                assert_eq!(world.recv(0).await, Some((1, b"held".to_vec())));
+                assert!(world.now() >= SECOND * 3);
+                settle().await;
+                assert!(near(world.now(), SECOND * 5));
+                let ms = Duration::from_millis;
+                assert_log(&[
+                    (Duration::ZERO, 1, true, false),
+                    (SECOND, 1, false, false),
+                    (ms(1_500), 1, false, true),
+                    (SECOND * 3, 1, false, false),
+                ]);
+                assert_eq!(held_messages(), 1);
+            });
+        });
+    }
+
+    /// Without an armed plan, [`prepare`] creates no hold and [`start`]
+    /// nothing: receivers only forward and the run is not clogged.
+    #[test]
+    fn an_unarmed_prepare_and_start_change_nothing() {
+        deterministic::Runner::seeded(1).start(|context| async move {
+            let mut world = World::with(context, LINK, |_, peers| prepare(peers)).await;
+            start(&world.context, &world.peers, SECOND);
+            assert!(!clogged_run());
+            world.send(1, 0, b"plain");
+            assert_eq!(world.recv(0).await, Some((1, b"plain".to_vec())));
+            assert!(log().is_empty());
+        });
+    }
+
+    /// [`drain`] after a release waits until each listed node has read what
+    /// its receivers queued: node 0 reads its three held messages and the wait
+    /// ends. Planted: node 1 reads nothing, so a wait on it ends at its bound,
+    /// until its receiver is dropped. A run whose release freed no hold has
+    /// nothing to wait for.
+    #[test]
+    fn drain_waits_until_each_node_reads_what_its_release_freed() {
+        let plan = ClogPlan::new(vec![
+            clog(0, Dir::Receive, 0, 2),
+            clog(1, Dir::Receive, 0, 2),
+        ]);
+        armed(plan, |mut world| async move {
+            world.sleep_to(SECOND / 2).await;
+            for message in [b"a", b"b", b"c"] {
+                world.send(2, 0, message);
+            }
+            world.send(2, 1, b"d");
+            // A consumer reads while its receives are held: what it reads is
+            // queued.
+            assert_eq!(world.recv_until(0, SECOND - EARLY).await, None);
+            assert_eq!(world.recv_until(1, SECOND - EARLY).await, None);
+            world.sleep_to(SECOND).await;
+            release_all().await;
+            let context = world.context.child("drain");
+            let (zero, one) = (world.peers[0].clone(), world.peers[1].clone());
+
+            let started = world.now();
+            assert!(!super::drain(&context, std::slice::from_ref(&one), SECOND).await);
+            assert!(world.now() >= started + SECOND);
+
+            let (drained, read) = futures::join!(
+                super::drain(&context, std::slice::from_ref(&zero), SECOND * 10),
+                async {
+                    let mut read = Vec::new();
+                    for _ in 0..3 {
+                        read.push(world.recv(0).await.unwrap().1);
+                    }
+                    read
+                }
+            );
+            assert!(drained);
+            assert_eq!(read, [b"a".to_vec(), b"b".to_vec(), b"c".to_vec()]);
+
+            drop(world.receivers.remove(1));
+            assert_eq!(
+                super::drain(&context, &[zero.clone(), one], SECOND).now_or_never(),
+                Some(true)
+            );
+            release_all().await;
+            assert_eq!(
+                super::drain(&context, &[zero], SECOND).now_or_never(),
+                Some(true)
+            );
+        });
+    }
+
+    /// A released hold lasts until a new hold starts, [`settle`] runs or the
+    /// run ends, so a later [`drain`] never reads an earlier hold's queues.
+    #[test]
+    fn a_released_hold_ends_with_its_run() {
+        let released = || RELEASED.with_borrow(Option::is_some);
+        let plan = ClogPlan::new(vec![clog(0, Dir::Receive, 0, 2)]);
+        armed(plan, move |world| async move {
+            release_all().await;
+            assert!(released());
+            prepare(&world.peers);
+            assert!(!released());
+            release_all().await;
+            assert!(released());
+            attach(&world.context, &world.peers);
+            assert!(!released());
+            release_all().await;
+            assert!(released());
+            settle().await;
+            assert!(!released());
+            prepare(&world.peers);
+            release_all().await;
+            assert!(released());
+        });
+        assert!(!released());
+    }
+
     #[test]
     fn held_messages_arrive_after_release_in_order() {
         let plan = ClogPlan::new(vec![clog(3, Dir::Both, 1, 2)]);
@@ -1491,38 +1859,6 @@ mod tests {
                 settle().await;
                 assert!(near(world.now(), SECOND * 4));
                 assert!(!gate_waits());
-                assert_log(&[
-                    (Duration::from_millis(2_500), 1, false, true),
-                    (SECOND * 4, 1, false, false),
-                ]);
-            });
-        });
-    }
-
-    /// A monitor whose subscription is closed before it reports an index.
-    #[derive(Clone)]
-    struct Closed;
-
-    impl commonware_consensus::Monitor for Closed {
-        type Index = u64;
-
-        async fn subscribe(&mut self) -> (u64, commonware_consensus::IndexSubscription<u64>) {
-            let (_, subscription) =
-                commonware_utils::channel::ring::channel(std::num::NonZeroUsize::MIN);
-            (0, subscription)
-        }
-    }
-
-    /// Neither no monitors nor monitors that close without an index open the
-    /// gate: the clogs start at its fallback, as in a stalled run.
-    #[test]
-    fn closed_or_absent_progress_leaves_the_gate_to_its_fallback() {
-        let plan = ClogPlan::new(vec![clog(1, Dir::Send, 0, 2), clog(1, Dir::Receive, 1, 3)]);
-        gated(Duration::from_millis(2_500), || {
-            armed(plan, |world| async move {
-                open_on_progress(&world.context, Vec::<Closed>::new()).await;
-                open_on_progress(&world.context, [Closed, Closed]).await;
-                settle().await;
                 assert_log(&[
                     (Duration::from_millis(2_500), 1, false, true),
                     (SECOND * 4, 1, false, false),

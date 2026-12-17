@@ -135,7 +135,7 @@ use commonware_consensus_fuzz_core::{
     simplex::Simplex,
     slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
-    utils::{Partition, SetPartition, apply_partition, set_link},
+    utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
 };
 use commonware_cryptography::{
@@ -396,7 +396,8 @@ async fn run_liveness_phases<BL, KEY>(
         } else {
             HealMode::Progress
         };
-        progress::heal(oracle, participants, &LINK, mode).await;
+        let baseline = BaselineTopology::full_mesh(participants.len(), &LINK);
+        progress::heal(oracle, participants, &baseline, mode).await;
 
         // Phase 2: each honest marshal must reach its target within the
         // post-GST window.

@@ -38,7 +38,10 @@ use crate::{
         AnyScope, FutureScope, HeaderScope, SmallScope, SplitHeader, Strategy, StrategyChoice,
     },
     subscriber_context::SubscriberContext,
-    utils::{Action, Partition, SetPartition, apply_partition, link_peers, register},
+    utils::{
+        Action, BaselineTopology, Partition, SetPartition, apply_partition_over_topology,
+        link_peers, register,
+    },
     yielding_sync::YieldingSyncContext,
 };
 use arbitrary::Arbitrary;
@@ -226,32 +229,48 @@ pub fn degraded_link() -> Link {
     }
 }
 
-async fn setup_degraded_network<P: Array, E: Clock>(oracle: &mut Oracle<P, E>, participants: &[P]) {
+/// Degrades the links of the last participant (the victim): each directed edge
+/// between it and a peer that `baseline` has and `partition` (the cut active
+/// now, if any) leaves connected gets [`degraded_link`], through [`slow::link`].
+pub async fn setup_degraded_network<P: Array, E: Clock>(
+    oracle: &Oracle<P, E>,
+    participants: &[P],
+    baseline: &BaselineTopology,
+    partition: Option<&SetPartition>,
+) {
     let Some(victim) = participants.last() else {
         return;
     };
     let victim_idx = participants.len() - 1;
     let degraded = degraded_link();
+    let linked = |sender: usize, receiver: usize| {
+        baseline.contains(sender, receiver)
+            && partition.is_none_or(|p| p.connected(sender, receiver))
+    };
     for (peer_idx, peer) in participants.iter().enumerate() {
         if peer_idx == victim_idx {
             continue;
         }
-        utils::set_link(
-            oracle,
-            victim.clone(),
-            peer.clone(),
-            slow::link(victim_idx, peer_idx, &degraded),
-        )
-        .await
-        .unwrap();
-        utils::set_link(
-            oracle,
-            peer.clone(),
-            victim.clone(),
-            slow::link(peer_idx, victim_idx, &degraded),
-        )
-        .await
-        .unwrap();
+        if linked(victim_idx, peer_idx) {
+            utils::set_link(
+                oracle,
+                victim.clone(),
+                peer.clone(),
+                slow::link(victim_idx, peer_idx, &degraded),
+            )
+            .await
+            .unwrap();
+        }
+        if linked(peer_idx, victim_idx) {
+            utils::set_link(
+                oracle,
+                peer.clone(),
+                victim.clone(),
+                slow::link(peer_idx, victim_idx, &degraded),
+            )
+            .await
+            .unwrap();
+        }
     }
 }
 
@@ -537,6 +556,13 @@ impl Arbitrary<'_> for HarshFuzzInput {
 }
 
 impl FuzzInput {
+    /// Whether the run has degraded links ([`degraded_link`] on every edge of
+    /// its last participant): `degraded_network` on a connected network. The
+    /// one predicate for network setup, GST and fault-budget admission.
+    pub fn degraded_links_active(&self) -> bool {
+        self.degraded_network && self.partition.is_connected()
+    }
+
     /// Runtime entropy for deterministic scheduling and GST draws: `tape` when
     /// non-empty, falling back to `raw_bytes` for hand-built test inputs.
     pub fn runtime_tape(&self) -> &[u8] {
@@ -603,11 +629,10 @@ impl FuzzInput {
         // configuration after the decode.
         let heterogeneous_optimism = u.arbitrary()?;
 
-        // Degraded links, for a connected `N4F1C3` run only. Drawn for every
-        // input, like the static index.
+        // Degraded links, for a connected run that is not a quiet pair, of any
+        // configuration. Drawn for every input, like the static index.
         let degraded = pick(u, polarity, [(99, false), (1, true)])?;
-        let degraded_network =
-            degraded && partition == Partition::Connected && configuration == N4F1C3;
+        let degraded_network = degraded && partition == Partition::Connected && !quiet_pair;
 
         // Byzantine strategy. With no bytes left the fault bound is the whole
         // run, so a short input does not confine its faults to the first round.
@@ -827,18 +852,7 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
     Vec<P::Scheme>,
     HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
 ) {
-    let (network, mut oracle) = Network::new_with_peers(
-        context.child("network"),
-        NetworkConfig {
-            max_size: continuation::MAX_MESSAGE,
-            max_peers_per_set: NZUsize!(participants.len()),
-            disconnect_on_block: false,
-            tracked_peer_sets: NZUsize!(1),
-        },
-        participants.clone(),
-    )
-    .await;
-    network.start();
+    let mut oracle = start_network::<P>(context, &participants).await;
     clog::attach(context, &participants);
     gray_failure::attach::<PublicKeyOf<P>>();
     rollback::attach::<PublicKeyOf<P>>();
@@ -846,15 +860,11 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
 
     let registrations = register(&mut oracle, &participants).await;
 
-    let link = Link {
-        latency: Duration::from_millis(10),
-        jitter: Duration::from_millis(1),
-        success_rate: probability!(1.0),
-    };
+    let link = default_link();
     link_peers(
         &mut oracle,
         &participants,
-        Action::Link(link),
+        Action::Link(link.clone()),
         input.partition.set_partition(),
     )
     .await;
@@ -865,14 +875,69 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
         });
     }
 
-    if input.partition == Partition::Connected
-        && input.configuration == N4F1C3
-        && input.degraded_network
-    {
-        setup_degraded_network(&mut oracle, &participants).await;
+    if input.degraded_links_active() {
+        let baseline = BaselineTopology::full_mesh(participants.len(), &link);
+        setup_degraded_network(&oracle, &participants, &baseline, None).await;
     }
 
     (oracle, participants, schemes, registrations)
+}
+
+/// The network of a run whose network faults start after a lead-in: as
+/// [`setup_network`], but every edge of `baseline` gets its healthy link and
+/// no other pair is linked, with no cut and no degraded link, and the clogs and
+/// slow links are only prepared ([`clog::prepare`], [`slow::prepare`]). The
+/// runner applies the faults at their onset.
+pub async fn setup_baseline_network<P: simplex::Simplex>(
+    context: &mut deterministic::Context,
+    configuration: Configuration,
+    baseline: &BaselineTopology,
+) -> (
+    Oracle<PublicKeyOf<P>, deterministic::Context>,
+    Vec<PublicKeyOf<P>>,
+    Vec<P::Scheme>,
+    HashMap<PublicKeyOf<P>, NetworkChannels<PublicKeyOf<P>>>,
+) {
+    let (participants, schemes) = P::setup(context, NAMESPACE, configuration.n);
+    let mut oracle = start_network::<P>(context, &participants).await;
+    clog::prepare(&participants);
+    gray_failure::attach::<PublicKeyOf<P>>();
+    rollback::attach::<PublicKeyOf<P>>();
+    slow::prepare(&slow::SIMPLEX_CLASSES);
+
+    let registrations = register(&mut oracle, &participants).await;
+    for (i1, v1) in participants.iter().enumerate() {
+        for (i2, v2) in participants.iter().enumerate() {
+            if let Some(link) = baseline.link(i1, i2) {
+                oracle
+                    .add_link(v1.clone(), v2.clone(), slow::link(i1, i2, link))
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+
+    (oracle, participants, schemes, registrations)
+}
+
+/// Starts the simulated network of `participants`.
+async fn start_network<P: simplex::Simplex>(
+    context: &deterministic::Context,
+    participants: &[PublicKeyOf<P>],
+) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
+    let (network, oracle) = Network::new_with_peers(
+        context.child("network"),
+        NetworkConfig {
+            max_size: continuation::MAX_MESSAGE,
+            max_peers_per_set: NZUsize!(participants.len()),
+            disconnect_on_block: false,
+            tracked_peer_sets: NZUsize!(1),
+        },
+        participants.to_vec(),
+    )
+    .await;
+    network.start();
+    oracle
 }
 
 /// Start a Disrupter with an explicit consensus `epoch`.
@@ -2395,6 +2460,9 @@ where
 /// Spawns the round-indexed network fault scheduler of an adaptive partition and
 /// returns its task, or `None` when there is nothing to schedule. Aborting the
 /// task stops the schedule; the links it last applied stay.
+///
+/// The scheduler applies each partition over a full mesh of [`default_link`]
+/// ([`spawn_network_fault_scheduler_over`]).
 pub async fn spawn_network_fault_scheduler<P, R>(
     context: &deterministic::Context,
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
@@ -2408,6 +2476,38 @@ where
     P: simplex::Simplex,
     R: Monitor<Index = View>,
 {
+    let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+    spawn_network_fault_scheduler_over::<P, R>(
+        context,
+        oracle,
+        participants,
+        reporters,
+        partition,
+        required_containers,
+        initial_partition,
+        &baseline,
+    )
+    .await
+}
+
+/// [`spawn_network_fault_scheduler`] with each partition applied over
+/// `baseline` ([`apply_partition_over_topology`]). The scheduler stops once the
+/// executing view passes `last_view`.
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_network_fault_scheduler_over<P, R>(
+    context: &deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    reporters: &mut [(PublicKeyOf<P>, R)],
+    partition: Partition,
+    last_view: u64,
+    initial_partition: Option<SetPartition>,
+    baseline: &BaselineTopology,
+) -> Option<Handle<()>>
+where
+    P: simplex::Simplex,
+    R: Monitor<Index = View>,
+{
     let schedule = partition.schedule()?;
     if schedule.is_empty() || reporters.is_empty() {
         return None;
@@ -2416,16 +2516,22 @@ where
     let oracle = oracle.clone();
     let participants: Vec<_> = participants.to_vec();
     let schedule = schedule.to_vec();
+    let baseline = baseline.clone();
     let scheduler = context
         .child("network_fault_scheduler")
         .spawn(move |context| async move {
-            let link = default_link();
             let mut active = initial_partition;
             loop {
                 let executing_view = finalized_view.saturating_add(1);
                 let target = scheduled_partition(&schedule, executing_view);
                 if target != active {
-                    apply_partition(&oracle, &participants, target.as_ref(), &link).await;
+                    apply_partition_over_topology(
+                        &oracle,
+                        &participants,
+                        &baseline,
+                        target.as_ref(),
+                    )
+                    .await;
                     fault_log::record(fault_log::Event::Scheduled {
                         at: fault_log::now(&context),
                         view: executing_view,
@@ -2433,7 +2539,7 @@ where
                     });
                     active = target;
                 }
-                if executing_view > required_containers {
+                if executing_view > last_view {
                     break;
                 }
                 let Some(next) = view_rx.recv().await else {

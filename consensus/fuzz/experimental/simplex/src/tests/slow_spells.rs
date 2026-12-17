@@ -4,14 +4,15 @@ use super::*;
 
 /// A spell on a slowed degraded edge of a connected degraded run: the edge
 /// runs its class link `C`, then `C` with the spell's extra latency, then
-/// `C` again, and from GST its degraded link `U`, all at the degraded
-/// success rate. The loss-only control swaps the same edge at the same times
-/// with `C`. The withheld block makes both runs safety-only, which keeps the
-/// lossy link after GST.
+/// `C` again, all at the degraded success rate, and from GST the healthy
+/// default link. The spell is fitted into the fault phase. The loss-only
+/// control swaps the same edge at the same times with `C`. The withheld block
+/// makes both runs safety-only, whose heal also restores the healthy link.
 #[test]
-fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
+fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_the_healthy_link() {
     let ms = Duration::from_millis;
     let input = degraded_safety_only_input();
+    let fault_phase = gst_after(input.runtime_tape());
     // Class 1 on 3->2.
     let spell = slow::Spell {
         sender: 3,
@@ -21,8 +22,12 @@ fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
         extra: ms(700),
     };
     let plan = every_class().with_spells(vec![spell]);
+    let mut fitted = plan.clone();
+    fitted.fit_spells(fault_phase);
+    let fitted = fitted.spells()[0];
     let degraded = commonware_consensus_fuzz_core::degraded_link();
     let class = slow::SIMPLEX_CLASSES[1].apply(&degraded);
+    let healed = default_link();
     let last = slow::NODES - 1;
     let mut swaps = Vec::new();
     for (loss_only, plan) in [(false, plan.clone()), (true, plan.loss_only())] {
@@ -36,13 +41,19 @@ fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
             );
             slow::log()
         });
-        slow::check_log(&log, &plan, &slow::SIMPLEX_CLASSES, |sender, receiver| {
-            if sender == last || receiver == last {
-                degraded.clone()
-            } else {
-                default_link()
-            }
-        });
+        slow::check_log_healed(
+            &log,
+            &plan,
+            &slow::SIMPLEX_CLASSES,
+            |sender, receiver| {
+                if sender == last || receiver == last {
+                    degraded.clone()
+                } else {
+                    default_link()
+                }
+            },
+            |_, _| default_link(),
+        );
         let extra = if loss_only {
             Duration::ZERO
         } else {
@@ -60,19 +71,26 @@ fn a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u() {
                 (class.latency, class.jitter, rate, false),
                 (class.latency + extra, class.jitter, rate, false),
                 (class.latency, class.jitter, rate, false),
-                (degraded.latency, degraded.jitter, rate, true),
+                (healed.latency, healed.jitter, healed.success_rate, true),
             ],
             "loss_only={loss_only} {log:?}"
         );
         swaps.push(log.iter().filter_map(|call| call.spell).collect::<Vec<_>>());
     }
+    // Spell times count from the fault onset.
     assert_eq!(swaps[0], swaps[1]);
     assert_eq!(swaps[0].len(), 2, "{swaps:?}");
-    assert!(swaps[0][0] >= ms(300) && swaps[0][0] < ms(320), "{swaps:?}");
-    assert!(swaps[0][1] >= ms(320) && swaps[0][1] < ms(400), "{swaps:?}");
+    assert!(
+        swaps[0][0] >= fitted.start && swaps[0][0] < fitted.start + ms(20),
+        "{fitted:?} {swaps:?}"
+    );
+    assert!(
+        swaps[0][1] >= fitted.end() && swaps[0][1] < fitted.end() + ms(80),
+        "{fitted:?} {swaps:?}"
+    );
 }
 
-/// The spell of [`a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_u`]
+/// The spell of [`a_spell_on_a_degraded_edge_runs_c_then_slower_then_c_then_the_healthy_link`]
 /// in a degraded run that checks progress: the edge runs `C`, then `C` with the
 /// spell's extra latency, then `C` again, and from its GST the loss-free
 /// default link; the run heals once.
@@ -138,10 +156,11 @@ fn a_spell_on_a_degraded_edge_that_checks_progress_ends_on_the_default_link() {
     );
 }
 
-/// A run with an adaptive cut keeps its classes but runs no spell: its
-/// scheduler changes the links by view.
+/// A run with an adaptive cut runs its spells too: a spell and the cut's
+/// scheduler commute (see `commonware_consensus_fuzz_core::slow`), so a spell
+/// on a pair the scheduler cuts changes no link.
 #[test]
-fn spells_stay_off_under_an_adaptive_cut() {
+fn spells_run_under_an_adaptive_cut() {
     let ms = Duration::from_millis;
     let input = FuzzInput {
         partition: Partition::Adaptive(Vec::new()),
@@ -171,5 +190,5 @@ fn spells_stay_off_under_an_adaptive_cut() {
         slow::log()
     });
     assert!(log.iter().any(|call| call.after_gst), "{log:?}");
-    assert!(log.iter().all(|call| call.spell.is_none()), "{log:?}");
+    assert!(log.iter().any(|call| call.spell.is_some()), "{log:?}");
 }

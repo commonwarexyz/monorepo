@@ -5,40 +5,41 @@
 //! third axis is a cut: a connected input gets a static cut drawn from the
 //! envelope's cut stream, among the 14 non-trivial cuts of four nodes, so the
 //! run gets a GST; an input with its own cut keeps it. Degraded links come
-//! from the inner input, as in a Standard run.
+//! from the inner input, as in a Standard run, which degrades only a connected
+//! run: a connected input that the third axis cuts runs without its degraded
+//! links, and its budget does not count them.
 //!
-//! Before the run `prepare` builds the run's [`FaultBudget`] of four
-//! validators and one tolerated fault:
+//! The Standard runner runs every network fault in one fault phase, from its
+//! onset after a lead-in to GST, the fault phase's length after the onset (see
+//! `FaultSchedule`). Before the run `prepare` builds the run's [`FaultBudget`] of
+//! four validators and one tolerated fault, with its times counted from the
+//! onset:
 //! - a run that checks only safety (see `should_bound_standard_liveness`)
 //!   enters [`Phase::SafetyOnly`] first, so nothing is refused;
-//! - otherwise the barrier is the run's GST, or [`CLOG_WINDOW`] for a connected
-//!   run, whose last clog ends by then and whose progress wait starts after
-//!   `clog::settle`;
-//! - the clogs of a run with a GST are fitted into the time before it
-//!   ([`FaultEnvelope::fit_clogs`]): GST comes 1 to 5 s after setup, and the
-//!   heal would release clogs drawn over 30 s before most of them start;
-//! - the Byzantine nodes are persistent faults; with a GST, a cut makes every
-//!   node [`Fault::Partitioned`] and degraded links make the last node
+//! - otherwise the barrier is GST;
+//! - the clogs are fitted into the fault phase ([`FaultEnvelope::fit_clogs`]):
+//!   it lasts 1 to 5 s, and the heal would release clogs drawn over 30 s
+//!   before most of them start;
+//! - the Byzantine nodes are persistent faults; a cut makes every node
+//!   [`Fault::Partitioned`] and degraded links make the last node
 //!   [`Fault::Slowed`] until GST; the clogs and slow links go through
 //!   [`FaultEnvelope::admit`], the clogs until their end or GST, the slow links
-//!   until GST (the time `gst_after` draws, also in a connected run).
+//!   until GST.
 //!
-//! The Standard runner then heals at GST (or settles the clogs of a connected
-//! run) and opens the budget's measured window ([`open_window`]), which panics
-//! if a temporary fault is still recorded. Progress is measured from that
-//! heal: each reporter must finalize a view above the highest any had
-//! finalized by then (a connected run: and at least the required one).
+//! The Standard runner then heals at GST and opens the budget's measured
+//! window ([`open_window`]), which panics if a temporary fault is still
+//! recorded. Progress is measured from that heal: each reporter must finalize
+//! a view above the highest any had finalized by then, and at least the
+//! required one. A run left with no network fault (every clog and slow link
+//! refused, no cut and no degraded links) has no fault phase and no heal.
 //!
 //! [`open_window`]: commonware_consensus_fuzz_core::progress::open_window
 
 use crate::{
-    CodeCoverage, FuzzInput, Standard, fuzz as standard, gst_after, gst_of,
-    should_bound_standard_liveness,
+    CodeCoverage, FuzzInput, Standard, fuzz as standard, gst_after, should_bound_standard_liveness,
 };
 use commonware_consensus_fuzz_core::{
-    N4F1C3,
-    clog::{self, CLOG_WINDOW},
-    default_link,
+    clog, default_link,
     fault_budget::{self, Fault, FaultBudget, Lifetime, Phase},
     fault_envelope::{Axes, CUT_TAG, FaultEnvelope, Heal, grant},
     simplex::Simplex,
@@ -136,42 +137,33 @@ pub(crate) fn prepare(
     }
     let input = &envelope.inner;
     let n = input.configuration.n as usize;
-    let gst = gst_of(input, false);
-    let slow_by = gst_after(input.runtime_tape());
+    // GST, counted from the fault onset: the fault phase the run's schedule
+    // draws.
+    let gst = gst_after(input.runtime_tape());
     let temporary = |heal_by| Lifetime::Temporary { heal_by };
 
-    let mut budget =
-        FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(gst.unwrap_or(CLOG_WINDOW));
+    let mut budget = FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(gst);
     if !should_bound_standard_liveness(input) {
         budget.enter(Phase::SafetyOnly);
     }
     for node in 0..input.configuration.faults as usize {
         grant(&mut budget, node, Fault::Byzantine, Lifetime::Persistent);
     }
-    if let Some(gst) = gst
-        && !input.partition.is_connected()
-    {
+    if !input.partition.is_connected() {
         for node in 0..n {
             grant(&mut budget, node, Fault::Partitioned, temporary(gst));
         }
     }
-    if input.partition.is_connected() && input.configuration == N4F1C3 && input.degraded_network {
-        grant(
-            &mut budget,
-            n - 1,
-            Fault::Slowed,
-            temporary(gst.unwrap_or(slow_by)),
-        );
+    if input.degraded_links_active() {
+        grant(&mut budget, n - 1, Fault::Slowed, temporary(gst));
     }
-    if let Some(gst) = gst {
-        envelope.fit_clogs(gst);
-    }
+    envelope.fit_clogs(gst);
     envelope.admit(
         &mut budget,
         n,
         Heal {
-            clogs_by: gst,
-            slow_by,
+            clogs_by: Some(gst),
+            slow_by: gst,
         },
     );
     (envelope, budget)
@@ -181,7 +173,7 @@ pub(crate) fn prepare(
 mod tests {
     use super::*;
     use crate::{
-        NO_PROGRESS, NO_PROGRESS_AFTER_GST, SimplexCertificateMock, run_standard_once,
+        NO_PROGRESS_AFTER_GST, SimplexCertificateMock, run_standard_once,
         tests::panic_without_progress_after_gst,
     };
     use arbitrary::{Arbitrary as _, Unstructured};
@@ -231,7 +223,9 @@ mod tests {
         assert!(envelope.clogs.is_empty() && envelope.slow.is_empty());
         let report = run(envelope, standard_run);
         assert_eq!((report.held, report.slowed, report.cut), (0, 0, false));
-        assert_eq!(report.budget.phase(), Phase::MeasuredProgress);
+        // No network fault: no fault phase, so no heal opens the measured
+        // window.
+        assert_eq!(report.budget.phase(), Phase::PreGst);
     }
 
     /// The cut axis cuts a connected input, with a cut drawn from its stream,
@@ -271,7 +265,7 @@ mod tests {
     fn an_unhealed_fault_stops_the_run_at_the_barrier() {
         let [envelope, ..] = pinned();
         let (envelope, mut budget) = prepare(envelope);
-        let heal_by = gst_of(&envelope.inner, false).expect("a cut run has a GST");
+        let heal_by = gst_after(envelope.inner.runtime_tape());
         grant(
             &mut budget,
             2,
@@ -304,12 +298,12 @@ mod tests {
         assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
     }
 
-    /// A connected run (clogs, no cut) that passed its required view before
-    /// its clogs settled is measured from that heal: its target lies above
-    /// every view finalized by then, so finalizations from before the heal do
-    /// not count. A stall after the heal fails with the named panic.
+    /// A connected run (clogs, no cut) heals at its GST and is measured from
+    /// there: its target lies above every view finalized by then and is at
+    /// least the required one, so finalizations from before the heal do not
+    /// count. A stall after the heal fails with the named post-GST panic.
     #[test]
-    fn a_connected_run_measures_from_its_last_heal() {
+    fn a_connected_run_measures_from_its_heal_at_gst() {
         let mut envelope = decode(&bytes(0, 64));
         assert_eq!(envelope.axes, Axes::new(Axes::CLOG));
         envelope.inner.partition = Partition::Connected;
@@ -322,17 +316,14 @@ mod tests {
         assert!(report.held > 0 && !report.cut, "{report}");
         assert_eq!(report.budget.phase(), Phase::MeasuredProgress, "{report}");
         assert!(
-            matches!(heals[..], [target] if target > required),
+            matches!(heals[..], [target] if target >= required),
             "{heals:?}"
         );
 
         let message = panic_without_progress_after_gst(|| {
             run(envelope, standard_run);
         });
-        assert!(
-            message.starts_with(NO_PROGRESS) && !message.starts_with(NO_PROGRESS_AFTER_GST),
-            "{message}"
-        );
+        assert!(message.starts_with(NO_PROGRESS_AFTER_GST), "{message}");
     }
 
     /// The 400-input sweep: seeds 0 to 399, 256 bytes each, through the
