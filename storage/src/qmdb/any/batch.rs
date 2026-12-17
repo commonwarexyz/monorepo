@@ -24,6 +24,7 @@ use crate::{
         operation::{Key, Operation as OperationTrait},
         value::ValueEncoding,
     },
+    translator::{Translator as _, TwoCap},
 };
 use ahash::AHashSet;
 use commonware_codec::Codec;
@@ -169,6 +170,75 @@ pub(crate) fn lookup_sorted<'a, K: Ord, V>(entries: &'a [(K, V)], key: &K) -> Op
         .binary_search_by(|(candidate, _)| candidate.cmp(key))
         .ok()
         .map(|idx| &entries[idx].1)
+}
+
+/// A sorted diff shared by the workers of one read. [Key] orders keys by their
+/// index bytes, so a prefix always names a contiguous range of entries.
+///
+/// ```text
+/// prefix     0  0  1  3  3
+/// index      0  1  2  3  4
+/// offsets    [0, 2, 3, 3, 5]    prefix 2 is empty
+/// ```
+struct ReadDiff<'a, K, F: Family> {
+    entries: &'a DiffSlice<K, F>,
+    offsets: Vec<usize>,
+    shift: u32,
+}
+
+impl<'a, K: Key, F: Family> ReadDiff<'a, K, F> {
+    fn new(entries: &'a DiffSlice<K, F>, probes: usize) -> Self {
+        // Small or sparse reads cannot amortize a scan of the diff.
+        let mut diff = Self {
+            entries,
+            offsets: Vec::new(),
+            shift: 0,
+        };
+        if probes < 1024 || entries.len() < 1024 || probes < entries.len() / 16 {
+            return diff;
+        }
+
+        // Use at most one bucket per key. A single occupied bucket cannot narrow a search.
+        let bits = entries.len().ilog2().min(u16::BITS);
+        diff.shift = u16::BITS - bits;
+        if diff.bucket(&entries[0].0) == diff.bucket(&entries[entries.len() - 1].0) {
+            return diff;
+        }
+
+        // Prefix sums give each bucket's start and the end of the preceding bucket.
+        diff.offsets.resize((1 << bits) + 1, 0);
+        for (key, _) in entries {
+            let bucket = diff.bucket(key);
+            diff.offsets[bucket + 1] += 1;
+        }
+        for i in 1..diff.offsets.len() {
+            diff.offsets[i] += diff.offsets[i - 1];
+        }
+        diff
+    }
+
+    fn bucket(&self, key: &K) -> usize {
+        usize::from(TwoCap.transform(key.as_ref()) >> self.shift)
+    }
+
+    fn get(&self, key: &K) -> Option<&'a DiffEntry<F>> {
+        if self.offsets.is_empty() {
+            return lookup_sorted(self.entries, key);
+        }
+
+        // Compare full keys even when only one entry has this prefix. Keep
+        // logarithmic search when many keys share a prefix.
+        let bucket = self.bucket(key);
+        let entries = &self.entries[self.offsets[bucket]..self.offsets[bucket + 1]];
+        if entries.len() <= 8 {
+            entries
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, entry)| entry)
+        } else {
+            lookup_sorted(entries, key)
+        }
+    }
 }
 
 /// Returns whether `items`, sorted and unique by `key`, holds an item keyed `target`, advancing
@@ -721,17 +791,17 @@ impl<'a, K: Key> Shadow<'a, K> {
 fn resolve_reads<'a, K, F: Family, V, R, S: Strategy>(
     keys: &'a [impl Borrow<K> + Sync],
     local: impl Fn(&K) -> Option<Option<V>> + Sync,
-    diffs: &[&DiffSlice<K, F>],
+    diffs: &[ReadDiff<'_, K, F>],
     strategy: &S,
     mut staged: Option<&mut [R]>,
     value_at: impl Fn(Location<F>, Option<&mut R>) -> V + Sync,
 ) -> UncommittedReadResolution<'a, K, V>
 where
-    K: Ord + Sync,
+    K: Key,
     V: Clone + Send,
     R: Send,
 {
-    // Binary search bounds the cost of sparse reads even when the keys arrive in order.
+    // A local write shadows every diff, including when it deletes the key.
     let resolve = |range: Range<usize>, values: &mut [Option<V>], mut stage: Option<&mut [R]>| {
         let mut pending = Vec::with_capacity(range.len());
         for (i, slot) in range.enumerate() {
@@ -740,7 +810,7 @@ where
                 values[i] = value;
                 continue;
             }
-            match diffs.iter().find_map(|diff| lookup_sorted(diff, key)) {
+            match diffs.iter().find_map(|diff| diff.get(key)) {
                 Some(DiffEntry::Active { loc, .. }) => {
                     let record = stage.as_deref_mut().map(|slots| &mut slots[i]);
                     values[i] = Some(value_at(*loc, record));
@@ -2032,10 +2102,17 @@ where
             return (vec![None; keys.len()], pending);
         }
 
+        // Local mutations may answer every key. Only build prefix ranges when
+        // all reads will reach the ancestor chain.
+        let probes = if self.mutations.is_empty() {
+            keys.len()
+        } else {
+            0
+        };
+
         // All workers must see the same boundary even if an applied ancestor is dropped.
         let parent = self.base.parent();
-        let diffs: Vec<_> =
-            parent.map_or_else(Vec::new, |parent| parent.read_diffs(db_size).collect());
+        let diffs = parent.map_or_else(Vec::new, |parent| parent.read_lookups(db_size, probes));
         resolve_reads(
             keys,
             |key| self.mutations.get(key).cloned(),
@@ -2968,6 +3045,13 @@ where
 }
 
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
+    /// Prepare each visible diff once, newest first.
+    fn read_lookups(&self, db_size: Location<F>, probes: usize) -> Vec<ReadDiff<'_, U::Key, F>> {
+        self.read_diffs(db_size)
+            .map(|diff| ReadDiff::new(diff, probes))
+            .collect()
+    }
+
     /// Yield this batch's diff, then the ancestor diffs a read consults before a compatible
     /// database at `db_size` operations: each reachable or unapplied ancestor's, newest first.
     ///
@@ -3188,7 +3272,7 @@ where
             return Ok(Vec::new());
         }
 
-        let diffs: Vec<_> = self.read_diffs(db.bounds().end).collect();
+        let diffs = self.read_lookups(db.bounds().end, keys.len());
         let (mut results, unresolved) = resolve_reads(
             keys,
             |_| None,
@@ -8816,6 +8900,43 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn read_diff_matches_binary_search() {
+        // Include short keys that collide under zero padding and a dense shared prefix.
+        let mut keys = vec![vec![], vec![0], vec![0, 0], vec![255], vec![255, 255]];
+        keys.extend((0..1024u32).map(|i| i.to_be_bytes().to_vec()));
+        keys.extend((0..4096u16).map(|i| (i << 4).to_be_bytes().to_vec()));
+        keys.sort_unstable();
+        keys.dedup();
+        let entries: DiffVec<_, mmr::Family> = keys
+            .into_iter()
+            .enumerate()
+            .map(|(i, key)| (key, active(i as u64)))
+            .collect();
+
+        // The first 1024 keys all have the same two leading bytes after padding.
+        assert!(ReadDiff::new(&entries[..1024], 1024).offsets.is_empty());
+
+        // Dense and sparse reads must find the same operation for every key.
+        for probes in [1, entries.len()] {
+            let diff = ReadDiff::new(&entries, probes);
+            assert_eq!(diff.offsets.is_empty(), probes == 1);
+            for (i, (key, _)) in entries.iter().enumerate() {
+                assert_eq!(diff.get(key).unwrap().loc(), Some(loc(i as u64)));
+            }
+
+            // Check misses inside populated buckets and at the end of the key space.
+            for key in [
+                vec![0, 0, 255],
+                vec![0, 1],
+                vec![254, 255],
+                vec![255, 255, 0],
+            ] {
+                assert!(diff.get(&key).is_none());
+            }
+        }
+    }
+
     /// Compare each output slot and the ordered database misses across batch shapes.
     fn check_pending_resolution(strategy: &Explorer) {
         // The nearest update wins. Deleting a key shadows all older updates.
@@ -8824,14 +8945,14 @@ pub(crate) mod tests {
             parent_loc: Some(Location::new(value + 1)),
         };
         let deleted = || DiffEntry::<mmr::Family>::Deleted { parent_loc: None };
-        let near = vec![(1u64, deleted()), (2, active(20)), (5, active(50))];
-        let far = vec![
-            (1u64, active(10)),
-            (2, active(200)),
-            (3, active(30)),
-            (8, deleted()),
+        let near = [([1], deleted()), ([2], active(20)), ([5], active(50))];
+        let far = [
+            ([1], active(10)),
+            ([2], active(200)),
+            ([3], active(30)),
+            ([8], deleted()),
         ];
-        let expected = |key: u64| match key {
+        let expected = |[key]: [u8; 1]| match key {
             1 | 8 => Some(None),
             2 => Some(Some(20)),
             3 => Some(Some(30)),
@@ -8840,8 +8961,8 @@ pub(crate) mod tests {
         };
 
         // Interleave local hits with repeated ancestor reads, deletions and misses.
-        let keys = [9u64, 1, 2, 1, 4, 0, 8, 3, 9, 5, 6, 2, 3];
-        let local = |key: &u64| match key {
+        let keys = [9u8, 1, 2, 1, 4, 0, 8, 3, 9, 5, 6, 2, 3].map(|k| [k]);
+        let local = |[key]: &[u8; 1]| match key {
             0 => Some(Some(100)),
             5 => Some(None),
             _ => None,
@@ -8852,7 +8973,7 @@ pub(crate) mod tests {
             let (values, pending) = resolve_reads(
                 keys,
                 local,
-                &[&near, &far],
+                &[ReadDiff::new(&near, len), ReadDiff::new(&far, len)],
                 strategy,
                 Some(&mut staged),
                 |loc, slot| {
