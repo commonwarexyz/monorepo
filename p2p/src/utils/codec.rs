@@ -927,6 +927,7 @@ mod tests {
     #[test_traced]
     fn test_background_recv_transform_skips_trailing_bytes() {
         deterministic::Runner::default().start(|context| async move {
+            // Queue a valid frame and the same frame with a trailing byte.
             let sender = pk(0);
             let valid = 42u32.encode();
             let mut trailing = valid.to_vec();
@@ -937,6 +938,7 @@ mod tests {
             tx.send((sender.clone(), IoBuf::from(trailing))).unwrap();
             drop(tx);
 
+            // Count transform calls independently of delivered messages.
             let calls = Arc::new(AtomicUsize::new(0));
             let calls_cb = calls.clone();
             let (bg, mut rx) = WrappedBackgroundReceiver::with_transform(
@@ -955,6 +957,7 @@ mod tests {
             );
             bg.start().await.unwrap();
 
+            // Only the valid frame should reach the transform and the inbox.
             assert_eq!(rx.recv().await, Some((sender, 84u64)));
             assert!(rx.recv().await.is_none());
             assert_eq!(calls.load(Ordering::Relaxed), 1);
