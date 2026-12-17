@@ -14,7 +14,7 @@ use super::{
             waiter::{Observer, WaiterId},
         },
         operation::{Operation, start_sync},
-        sched::task::Task,
+        sched::{task::Task, timers},
         slab::Id,
     },
     *,
@@ -53,6 +53,21 @@ use std::{
 
 /// Bound individual synchronous channel waits within the test process.
 pub(super) const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+impl Context {
+    /// Shift the clock of the worker running the caller forward by `offset`,
+    /// as if that much time had passed, and take a new service time so that
+    /// I/O admission on this worker sees the shift at once. The shift lasts
+    /// for the rest of the calling thread.
+    pub fn advance_clock(&self, offset: Duration) {
+        timers::tests::advance_clock(offset);
+        Local::current()
+            .expect("a worker must be current")
+            .borrow_mut()
+            .clock_mut()
+            .sample();
+    }
+}
 
 thread_local! {
     /// Whether the current test root requires progress without entering the idle path.

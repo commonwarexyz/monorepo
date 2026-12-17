@@ -825,7 +825,6 @@ mod tests {
             {
                 let mut receive = pin!(stream.recv(2));
                 assert!(receive.poll_unpin(&mut cx).is_pending());
-                let after_first_poll = Instant::now();
 
                 // Let the first refill complete without observing its result.
                 context
@@ -840,21 +839,23 @@ mod tests {
                     io::ErrorKind::WouldBlock
                 );
 
-                // Ensure the real clock has moved past `after_first_poll` so a
-                // recomputed deadline exceeds `after_first_poll + timeout`.
-                while Instant::now() <= after_first_poll {
+                // Advance this worker's clock by the timeout, which puts its
+                // service time past the deadline the receive computed at its
+                // start. Wait for the real clock to tick, so a deadline
+                // recomputed now would fall after that service time.
+                context.advance_clock(timeout);
+                let advanced = Instant::now();
+                while Instant::now() <= advanced {
                     std::hint::spin_loop();
                 }
 
-                // Advance the worker's cached service time to the upper bound
-                // on the first call's deadline. The second refill carries that
-                // deadline and times out synchronously on admission without
-                // reading the second byte.
-                iouring::tests::set_service_time(after_first_poll + timeout);
+                // The second refill carries the first call's deadline and
+                // times out on admission without reading the second byte.
                 peer.write_all(b"y").unwrap();
-                let second = receive.poll_unpin(&mut cx);
-                iouring::tests::set_service_time(Instant::now());
-                assert!(matches!(second, Poll::Ready(Err(Error::Timeout))));
+                assert!(matches!(
+                    receive.poll_unpin(&mut cx),
+                    Poll::Ready(Err(Error::Timeout))
+                ));
             }
 
             // The second byte is still in the socket.

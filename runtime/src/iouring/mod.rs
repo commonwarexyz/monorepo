@@ -157,8 +157,3 @@ mod wheel;
 
 pub use runtime::{Config, Context, Runner};
 pub use spinner::Config as SpinnerConfig;
-
-#[cfg(test)]
-pub(crate) mod tests {
-    pub use super::sched::timers::tests::set_service_time;
-}
