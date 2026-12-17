@@ -33,7 +33,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     num::NonZeroUsize,
     ops::RangeInclusive,
-    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
+    panic::{AssertUnwindSafe, RefUnwindSafe, catch_unwind, resume_unwind},
     path::PathBuf,
     pin::pin,
     sync::Arc,
@@ -112,6 +112,8 @@ impl Default for NetworkConfig {
     }
 }
 
+type ThreadStart = Arc<dyn Fn() + Send + Sync + RefUnwindSafe>;
+
 /// Configuration for the `tokio` runtime.
 #[derive(Clone)]
 pub struct Config {
@@ -150,6 +152,7 @@ pub struct Config {
     ///
     /// See [utils::thread::system_thread_stack_size].
     thread_stack_size: usize,
+    thread_start: Option<ThreadStart>,
 
     /// Whether or not to catch panics.
     catch_panics: bool,
@@ -180,6 +183,7 @@ impl Config {
             global_queue_interval: None,
             max_blocking_threads: 512,
             thread_stack_size: utils::thread::system_thread_stack_size(),
+            thread_start: None,
             catch_panics: false,
             storage_directory,
             storage_blob_layouts: BlobLayout::ALL,
@@ -188,6 +192,21 @@ impl Config {
     }
 
     // Setters
+    /// Runs once on each new Tokio worker, blocking thread, dedicated thread, and
+    /// Rayon worker created through this runtime, before it executes user work.
+    /// The thread calling [crate::Runner::start] is already running and is excluded.
+    ///
+    /// The callback may run concurrently. It must return promptly and must not panic.
+    /// A panic on a Rayon worker can abort the process.
+    #[stability(ALPHA)]
+    pub fn with_thread_start(
+        mut self,
+        hook: impl Fn() + Send + Sync + RefUnwindSafe + 'static,
+    ) -> Self {
+        self.thread_start = Some(Arc::new(hook));
+        self
+    }
+
     /// See [Config]
     pub const fn with_worker_threads(mut self, n: usize) -> Self {
         self.worker_threads = n;
@@ -314,6 +333,7 @@ pub struct Executor {
     shutdown: Mutex<Stopper>,
     panicker: Panicker,
     thread_stack_size: usize,
+    thread_start: Option<ThreadStart>,
 }
 
 /// Closes task admission and tracks wrappers through user-future drop and descendant cleanup.
@@ -406,6 +426,9 @@ impl crate::Runner for Runner {
             .max_blocking_threads(self.cfg.max_blocking_threads)
             .thread_stack_size(self.cfg.thread_stack_size)
             .enable_all();
+        if let Some(hook) = self.cfg.thread_start.clone() {
+            builder.on_thread_start(move || hook());
+        }
         if let Some(global_queue_interval) = self.cfg.global_queue_interval {
             builder.global_queue_interval(global_queue_interval);
         }
@@ -459,6 +482,7 @@ impl crate::Runner for Runner {
             shutdown: Mutex::new(Stopper::default()),
             panicker,
             thread_stack_size: self.cfg.thread_stack_size,
+            thread_start: self.cfg.thread_start,
         });
 
         // Get metrics
@@ -606,7 +630,11 @@ impl crate::Spawner for Context {
             utils::thread::spawn(executor.thread_stack_size, {
                 // Ensure the task can access the tokio runtime
                 let handle = executor.runtime.clone();
+                let hook = executor.thread_start.clone();
                 move || {
+                    if let Some(hook) = hook {
+                        hook();
+                    }
                     handle.block_on(f);
                 }
             });
@@ -653,8 +681,12 @@ impl crate::Spawner for Context {
 #[stability(BETA)]
 impl crate::Strategizer for Context {
     fn strategy(&self, parallelism: NonZeroUsize) -> Rayon {
-        Rayon::new(ThreadPoolBuilder::new(parallelism).stack_size(self.executor.thread_stack_size))
-            .expect("the Tokio Rayon thread pool must build")
+        let mut builder =
+            ThreadPoolBuilder::new(parallelism).stack_size(self.executor.thread_stack_size);
+        if let Some(hook) = self.executor.thread_start.clone() {
+            builder = builder.start_handler(move |_| hook());
+        }
+        Rayon::new(builder).expect("the Tokio Rayon thread pool must build")
     }
 }
 
@@ -1793,6 +1825,40 @@ mod tests {
         runner.join().unwrap();
         let _ = std::fs::remove_dir_all(storage_directory);
         assert_eq!(strategy.block_on(strategy.spawn(1, |_| 42)), 42);
+    }
+
+    #[test]
+    fn thread_start_runs_once_before_work_on_each_runtime_thread() {
+        thread_local! {
+            static STARTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+
+        let cfg = Config::new()
+            .with_worker_threads(1)
+            .with_max_blocking_threads(1)
+            .with_thread_start(|| STARTS.set(STARTS.get() + 1));
+        let directory = cfg.storage_directory().clone();
+        Runner::new(cfg).start(|context| async move {
+            assert_eq!(STARTS.get(), 0);
+            for _ in 0..2 {
+                for execution in [
+                    Execution::Shared(false),
+                    Execution::Shared(true),
+                    Execution::Dedicated,
+                ] {
+                    let starts = placed(context.child("probe"), execution)
+                        .spawn(|_| async { STARTS.get() })
+                        .await
+                        .unwrap();
+                    assert_eq!(starts, 1, "{execution:?}");
+                }
+            }
+            let strategy = context.strategy(NZUsize!(2));
+            let pool = commonware_parallel::mocks::Explorer::parallel(&strategy);
+            assert_eq!(pool.spawn(1, |_| STARTS.get()).await, 1);
+            assert_eq!(STARTS.get(), 0);
+        });
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[test]
