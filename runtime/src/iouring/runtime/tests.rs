@@ -31,6 +31,7 @@ use super::{
     pool::BACKLOG_SLICE,
     *,
 };
+pub(super) use crate::iouring::panics::tests::PanicPayload;
 use crate::{
     Blob as _, IoBufMut, IoBufsMut, Listener as _, Metrics as _, Network as _, ReadOptions,
     Resolver as _, Runner as _, Sink as _, Storage as _, Strategizer as _, Stream as _,
@@ -52,7 +53,6 @@ use std::{
     future::{Pending, Ready},
     io::{self, Write as _},
     os::{fd::OwnedFd, unix::net::UnixStream},
-    panic::panic_any,
     process::Command,
     ptr,
     sync::{
@@ -333,26 +333,6 @@ struct UnwindObserver(Arc<Mutex<Option<bool>>>);
 impl Drop for UnwindObserver {
     fn drop(&mut self) {
         *self.0.lock() = Some(thread::panicking());
-    }
-}
-
-/// Panic payload that can raise one further panic during destruction.
-pub(super) struct PanicPayload {
-    /// Number of payloads destroyed, including an incorrectly dropped secondary payload.
-    pub(super) drops: Arc<AtomicUsize>,
-    /// Whether destruction should panic with a non-panicking replacement payload.
-    pub(super) panics: bool,
-}
-
-impl Drop for PanicPayload {
-    fn drop(&mut self) {
-        self.drops.fetch_add(1, Ordering::Relaxed);
-        if self.panics {
-            panic_any(Self {
-                drops: self.drops.clone(),
-                panics: false,
-            });
-        }
     }
 }
 
@@ -4033,25 +4013,6 @@ fn test_ready_future_destructor_closes_handle_and_leaves_runner_usable() {
 }
 
 #[test]
-fn test_contain_handles_panicking_payloads() {
-    assert_eq!(Panics::contain(|| 7), Some(7));
-
-    for panics in [false, true] {
-        let drops = Arc::new(AtomicUsize::new(0));
-        let payload = PanicPayload {
-            drops: drops.clone(),
-            panics,
-        };
-
-        assert!(Panics::contain(|| panic_any(payload)).is_none());
-
-        // Dispose of the original payload, but leave a secondary panic's
-        // payload untouched so destruction cannot start another failure.
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-}
-
-#[test]
 fn test_callback_failure_does_not_skip_siblings() {
     /// Record a wake before optionally panicking so later callbacks remain observable.
     struct Callback {
@@ -4094,32 +4055,6 @@ fn test_callback_failure_does_not_skip_siblings() {
         Some(&"wake failed")
     );
     assert!(panics.take().is_none());
-}
-
-#[test]
-fn test_unreported_panic_payloads_are_not_destroyed() {
-    /// Detect destruction of payloads that panic accumulation must leave untouched.
-    struct Dangerous;
-
-    impl Drop for Dangerous {
-        fn drop(&mut self) {
-            panic!("payload destructor must not run");
-        }
-    }
-
-    let mut panics = Panics::default();
-    panics.retain(Box::new("first"));
-    panics.retain(Box::new(Dangerous));
-
-    // A later failure must preserve the original payload without dropping its own.
-    assert_eq!(
-        panics.take().unwrap().downcast_ref::<&str>(),
-        Some(&"first")
-    );
-
-    // Dropping the accumulator must also leave an unclaimed payload alone.
-    panics.retain(Box::new(Dangerous));
-    drop(panics);
 }
 
 #[test]
