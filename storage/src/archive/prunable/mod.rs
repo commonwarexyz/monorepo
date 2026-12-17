@@ -99,27 +99,30 @@
 //!
 //! # Pruning
 //!
-//! [Archive::prune] and [Archive::start_prune] hide indices below the requested boundary from
-//! index, key and range queries. Puts below the boundary do nothing. The boundary only advances
-//! until restart. Only whole sections are deleted, so earlier entries in the first retained
-//! section can reappear. Complete index pages before its first surviving record leave the page
-//! cache.
+//! Pruning hides records below the boundary from index, key and range queries. Puts below it
+//! do nothing. The boundary only moves forward until restart. Only whole sections are deleted.
 //!
-//! [Archive::prune] waits for deletion. [Archive::start_prune] returns a handle for
-//! deletion so the caller can keep writing. A crash can bring back whole sections whose
-//! deletion was still pending. [Archive::wait_for_removals] waits for all submitted
-//! deletions without advancing the boundary.
+//! ```text
+//! Visible indices                Section A   Section B
+//! After sync                     [0 1 2 3]   [4 5 6 7]
+//! start_prune(6)                 [. . . .]   [. . 6 7]
+//!   +-- restart with A's index   [0 1 2 3]   [4 5 6 7]
+//!   `-- restart without it       [. . . .]   [4 5 6 7]
+//! ```
 //!
-//! While writes continue, the archive can defer the recovery marker for one partly pruned
-//! section. Recovery checks values after its last marker, or the whole section if it has none.
-//! Pruning clears markers before deleting files. If a crash interrupts deletion, recovery
-//! starts at the first value of every retired section whose index survives.
+//! [Archive::prune] waits for deletion. [Archive::start_prune] returns a handle so writes can
+//! continue. [Archive::wait_for_removals] waits for all deletions without pruning further.
+//!
+//! Ongoing writes can defer the recovery marker for the partly pruned section (B). Pruning
+//! clears markers before deletion. Recovery checks values past each marker, or from the start
+//! of any unmarked section whose index survives.
 //!
 //! ## Index Cleanup
 //!
 //! A partial prune clears each hidden index's positions and removes all its key handles.
-//! The translated keys stay in journal order so live handles still point to the same slots.
-//! The section tracks disjoint runs of retired positions after the first live record.
+//! The cache drops whole index pages before the first live record. The translated keys stay
+//! in journal order so live handles still point to the same slots. The section tracks
+//! disjoint runs of retired positions after the first live record.
 //!
 //! Dropping a whole section removes its remaining handles and frees its in-memory state.
 //! Both paths use the translated keys to find handles without reading the journal or scanning
