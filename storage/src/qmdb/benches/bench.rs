@@ -9,6 +9,8 @@ mod common;
 mod generate;
 mod init;
 mod merkleize;
+mod snapshot;
+mod snapshot_drop;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
@@ -18,5 +20,7 @@ criterion_main!(
     chained_growth::benches,
     generate::benches,
     init::benches,
-    merkleize::benches
+    merkleize::benches,
+    snapshot::benches,
+    snapshot_drop::benches
 );

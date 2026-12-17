@@ -1,59 +1,48 @@
-//! Concurrent speculative requests for the processing loop.
+//! The actor polls acquisition and speculative execution alongside its other work.
 //!
-//! A verification, or a proposal whose parent state may be missing, becomes a [`Work`] that the
-//! [`Handler`] polls alongside the actor's other duties. A request first acquires its blocks and
-//! the missing path back to known state, then runs one execution step per missing block (see
-//! [`Verifier::next`]), and finally answers its caller or, for a proposal, queues a build.
-//! Maintenance pauses acquisition and waits only for the execution steps it cannot retain, so
-//! unrelated requests keep progressing.
+//! Each request keeps its path to known state as finalization advances. It processes one block at a
+//! time and checks for conflicts before using a shared result.
+//!
+//! A proposal builds in a supervised child task once its parent is ready. Finalization can proceed
+//! alongside independent requests. It waits for its own block's processing and any storage calls
+//! that hold a read guard.
 
-use super::{
-    mailbox::{ProposalRequest, Verification, WeakAncestry},
-    processing::Action,
-};
+use super::mailbox::{AncestrySlot, Proposal, ProposalRequest, Verification};
 use crate::stateful::{
-    Application,
-    actor::{
-        BlockDigest,
-        processor::{
-            Disposition, ExecutionStep, FinalizationBoundary, PrepareBatchesError, Prepared,
-            Verifier,
-        },
-    },
+    Application, Input,
+    actor::processor::{Next, PrepareBatchesError, Prepared, Verifier},
 };
 use commonware_consensus::simplex::marshal::{
-    ancestry::BlockProvider,
+    ancestry::{BlockProvider, BoxedAncestry},
     core::{Mailbox as MarshalMailbox, Variant},
 };
 use commonware_macros::select;
-use commonware_runtime::{Clock, Supervisor};
-use commonware_utils::Array;
-use futures::{FutureExt as _, StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
+use commonware_parallel::Strategy;
+use commonware_runtime::{Clock, Spawner};
+use commonware_utils::{Array, futures::Pool};
+use futures::FutureExt as _;
 use std::{
-    collections::VecDeque,
-    future::{Future, pending},
-    pin::Pin,
-    task::{Context, Poll, ready},
+    future::{Future, poll_fn},
+    sync::Weak,
+    task::{Context, Poll},
 };
 use tracing::{Instrument as _, Span, info_span};
 
-/// A verification request that holds its caller's ancestry through a [`WeakAncestry`].
+/// A queued verification holds a weak reference to its caller's cursor.
 pub(super) struct VerificationRequest<E, A>
 where
     A: Application<E>,
 {
-    pub(super) span: Span,
-    pub(super) ancestry: WeakAncestry<A::Block>,
+    pub(super) ancestry: Weak<AncestrySlot<A::Block>>,
     pub(super) verification: Verification,
 }
 
-/// A speculative request: a verification, or a proposal that recovers any missing parent state
-/// before it builds.
+/// A verification or a proposal recovering its parent before it builds.
 pub(super) enum Request<E, A>
 where
     A: Application<E>,
 {
-    Verify(VerificationRequest<E, A>),
+    Verify(Verification),
     Recover(ProposalRequest<E, A>),
 }
 
@@ -62,9 +51,9 @@ where
     A: Application<E>,
 {
     /// Returns whether the caller has dropped its response channel.
-    pub(super) fn is_cancelled(&self) -> bool {
+    fn is_cancelled(&self) -> bool {
         match self {
-            Self::Verify(request) => request.verification.is_cancelled(),
+            Self::Verify(request) => request.is_cancelled(),
             Self::Recover(request) => request.proposal.is_cancelled(),
         }
     }
@@ -72,7 +61,7 @@ where
     /// Resolves once the caller drops its response channel.
     fn poll_cancelled(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         match self {
-            Self::Verify(request) => request.verification.poll_cancelled(cx),
+            Self::Verify(request) => request.poll_cancelled(cx),
             Self::Recover(request) => request.proposal.poll_cancelled(cx),
         }
     }
@@ -85,133 +74,24 @@ where
         }
     }
 
-    /// Answers the request negatively: a verification votes `false` and a proposal declines.
-    pub(super) fn reject(self) {
+    /// Reject a verification or decline a proposal.
+    fn reject(self) {
         match self {
-            Self::Verify(request) => request.verification.respond(false),
+            Self::Verify(request) => request.respond(false),
             Self::Recover(request) => request.proposal.decline(),
         }
     }
 }
 
-/// The outcome of an acquisition or execution phase.
-type PhaseResult<B> = Result<Prepared<B>, PrepareBatchesError>;
+/// A completed step returns the request and the work remaining on its acquired path.
+/// Cancellation and terminal builds leave no further work.
+type Completion<E, A> = Option<(
+    Request<E, A>,
+    Result<Prepared<<A as Application<E>>::Block>, PrepareBatchesError>,
+)>;
 
-/// The current phase of a [`Work`].
-enum Phase<E, A>
-where
-    A: Application<E>,
-{
-    /// A finished execution step awaiting the end of pruning.
-    Ready { prepared: Prepared<A::Block> },
-    /// Acquiring the request's blocks. `future` is `None` while maintenance pauses acquisition.
-    Acquiring {
-        future: Option<BoxFuture<'static, PhaseResult<A::Block>>>,
-    },
-    /// Running one execution step.
-    Executing {
-        step: ExecutionStep<BlockDigest<A, E>>,
-        future: BoxFuture<'static, PhaseResult<A::Block>>,
-    },
-}
-
-/// A request and its current phase. The request outlives each phase's future, so maintenance can
-/// drop a paused acquisition and start a new one later.
-struct Work<E, A>
-where
-    A: Application<E>,
-{
-    request: Option<Request<E, A>>,
-    phase: Phase<E, A>,
-}
-
-// Polling pins only the boxed phase futures, so the request and phase metadata may move.
-impl<E, A: Application<E>> Unpin for Work<E, A> {}
-
-impl<E, A: Application<E>> Work<E, A> {
-    /// Returns the execution step this work is running, if any.
-    const fn step(&self) -> Option<ExecutionStep<BlockDigest<A, E>>> {
-        match self.phase {
-            Phase::Acquiring { .. } | Phase::Ready { .. } => None,
-            Phase::Executing { step, .. } => Some(step),
-        }
-    }
-}
-
-/// A request whose current phase ended. `result` is `None` if its caller cancelled.
-struct Completion<E, A>
-where
-    A: Application<E>,
-{
-    request: Request<E, A>,
-    step: Option<ExecutionStep<BlockDigest<A, E>>>,
-    result: Option<PhaseResult<A::Block>>,
-}
-
-impl<E, A: Application<E>> Future for Work<E, A> {
-    type Output = Completion<E, A>;
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let work = self.get_mut();
-        let step = work.step();
-
-        // A caller's cancellation ends its work in any phase, including one whose future is
-        // paused. The step is reported so a paused maintenance operation stops waiting for it.
-        if work
-            .request
-            .as_mut()
-            .expect("pending work must retain its request")
-            .poll_cancelled(cx)
-            .is_ready()
-        {
-            return Poll::Ready(Completion {
-                request: work.request.take().unwrap(),
-                step,
-                result: None,
-            });
-        }
-
-        // Parked work and paused acquisitions wait for `Handler::resume`. Any other phase ends
-        // the work with its future's result.
-        let result = match &mut work.phase {
-            Phase::Ready { .. } | Phase::Acquiring { future: None } => return Poll::Pending,
-            Phase::Acquiring {
-                future: Some(future),
-            }
-            | Phase::Executing { future, .. } => ready!(future.as_mut().poll(cx)),
-        };
-        Poll::Ready(Completion {
-            request: work.request.take().unwrap(),
-            step,
-            result: Some(result),
-        })
-    }
-}
-
-/// Which execution steps may start or continue during the actor's current operation.
-enum Admission<D> {
-    /// No maintenance is running, so every step is admitted.
-    Open,
-    /// A block is being finalized, and [`FinalizationBoundary::disposition`] classifies each step.
-    Finalizing(FinalizationBoundary<D>),
-    /// Pruning is running, and every step parks.
-    Pruning,
-}
-
-impl<D: Copy + Eq + std::hash::Hash> Admission<D> {
-    /// Classifies `step` under the current operation.
-    fn disposition(&self, step: &ExecutionStep<D>) -> Disposition {
-        match self {
-            Self::Open => Disposition::Retain,
-            Self::Finalizing(boundary) => boundary.disposition(step),
-            Self::Pruning => Disposition::Join,
-        }
-    }
-}
-
-/// Runs speculative requests concurrently. Finished recoveries queue their builds for the actor,
-/// and [`Handler::pause`] holds back execution steps that conflict with maintenance.
-pub(super) struct Handler<E, A, V, N>
+/// Runs speculative requests concurrently, each through its phases.
+pub(super) struct Handler<E, A, V, T, N>
 where
     A: Application<E>,
     V: Variant,
@@ -219,297 +99,200 @@ where
 {
     /// Source of blocks for acquisition and for ancestry reads during execution.
     marshal: MarshalMailbox<A::Verifier, V, N>,
-    /// Template for the application instance each execution step runs on.
+    /// Template for the application instance each execution step and each build runs on.
     verifier: Verifier<E, A>,
-    /// Runtime context for acquisition and shared processing. Shared processing may outlive
-    /// any individual request, so it uses the actor's context.
+    /// Provider cloned into each build.
+    provider: A::Provider,
+    /// Computes the digest of each built block.
+    strategy: T,
+    /// Runtime context for acquisition, shared processing, and application tasks. Shared
+    /// processing may outlive any individual request, so it uses the actor's context.
     context: E,
     /// Every live request, in any phase.
-    jobs: FuturesUnordered<Work<E, A>>,
-    /// Which execution steps the actor's current operation admits.
-    admission: Admission<BlockDigest<A, E>>,
+    jobs: Pool<'static, Completion<E, A>>,
 }
 
-impl<E, A, V, N> Handler<E, A, V, N>
+impl<E, A, V, T, N> Handler<E, A, V, T, N>
 where
-    E: Supervisor + Clock,
+    E: Spawner + Clock,
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
     MarshalMailbox<A::Verifier, V, N>: BlockProvider<Block = A::Block>,
+    T: Strategy,
 {
     pub(super) fn new(
         marshal: MarshalMailbox<A::Verifier, V, N>,
         verifier: Verifier<E, A>,
+        provider: A::Provider,
+        strategy: T,
         context: E,
     ) -> Self {
         Self {
             marshal,
             verifier,
+            provider,
+            strategy,
             context,
-            jobs: FuturesUnordered::new(),
-            admission: Admission::Open,
+            jobs: Pool::default(),
         }
     }
 
-    /// Returns the future that acquires `request`'s blocks, or `None` if its caller has cancelled
-    /// or released its ancestry.
-    fn acquisition(
-        &self,
-        request: &Request<E, A>,
-    ) -> Option<BoxFuture<'static, PhaseResult<A::Block>>> {
+    /// A queued verification owns no blocks until it gets a cursor from its caller.
+    pub(super) fn verify(&mut self, request: VerificationRequest<E, A>) {
+        if let Some(owner) = request.ancestry.upgrade() {
+            let ancestry = owner
+                .lock()
+                .take()
+                .expect("a verification must be admitted only once");
+            self.acquire(Request::Verify(request.verification), ancestry);
+        }
+    }
+
+    /// Move the cursor into acquisition. A new subscription may never yield the same block.
+    pub(super) fn acquire(&mut self, request: Request<E, A>, ancestry: BoxedAncestry<A::Block>) {
         if request.is_cancelled() {
-            return None;
-        }
-
-        // A verification reads the ancestry its caller still owns and recovers state for the
-        // block's parent. A proposal owns its ancestry, and its first block is the parent to build
-        // on.
-        let (ancestry, verify) = match request {
-            Request::Verify(request) => (request.ancestry.upgrade()?, true),
-            Request::Recover(request) => (request.ancestry.clone(), false),
-        };
-        Some(
-            self.verifier
-                .prepare(
-                    self.context.child("acquire"),
-                    self.marshal.clone(),
-                    ancestry,
-                    verify,
-                )
-                .instrument(request.process_span())
-                .boxed(),
-        )
-    }
-
-    /// Starts acquiring `request`'s blocks, or drops the request if its caller has cancelled or
-    /// released its ancestry.
-    pub(super) fn schedule(&mut self, request: Request<E, A>) {
-        assert!(matches!(self.admission, Admission::Open));
-        let Some(future) = self.acquisition(&request) else {
             return;
-        };
-        self.jobs.push(Work {
-            request: Some(request),
-            phase: Phase::Acquiring {
-                future: Some(future),
-            },
-        });
+        }
+        let phase = self.verifier.prepare(
+            self.context.child("acquire"),
+            self.marshal.clone(),
+            ancestry,
+            matches!(request, Request::Verify(_)),
+        );
+        self.push(request, phase);
     }
 
-    /// Handles every request whose current phase has already ended.
-    pub(super) fn complete_ready(&mut self, actions: &mut VecDeque<Action<E, A>>) {
-        while let Some(Some(result)) = self.jobs.next().now_or_never() {
-            self.complete(result, actions);
+    /// Each holder cancels only its own wait for shared processing.
+    fn push(
+        &mut self,
+        mut request: Request<E, A>,
+        phase: impl Future<Output = Result<Prepared<A::Block>, PrepareBatchesError>> + Send + 'static,
+    ) {
+        let span = request.process_span();
+        self.jobs.push(
+            async move {
+                let result = select! {
+                    _ = poll_fn(|cx| request.poll_cancelled(cx)) => return None,
+                    result = phase => result,
+                };
+                Some((request, result))
+            }
+            .instrument(span),
+        );
+    }
+
+    /// Handle every step that can finish without waiting.
+    pub(super) fn complete_ready(&mut self) {
+        while let Some(completion) = self.jobs.next_completed().now_or_never() {
+            self.complete(completion);
         }
     }
 
-    /// Waits for the next request's phase to end and handles it. Stays pending while no request is
-    /// scheduled.
-    pub(super) async fn complete_next(&mut self, actions: &mut VecDeque<Action<E, A>>) {
-        let Some(result) = self.jobs.next().await else {
-            return pending().await;
-        };
-        self.complete(result, actions);
+    /// Wait for one step, staying pending while there are no requests.
+    #[cfg(test)]
+    pub(super) async fn complete_next(&mut self) {
+        let completion = self.jobs.next_completed().await;
+        self.complete(completion);
+    }
+
+    /// Surface the first failure without waiting on unfinished calls or cleanup.
+    pub(super) fn check_builds(&self) {
+        self.verifier.build_failure.check(&self.context);
     }
 
     /// Awaits `operation` while continuing to handle requests.
-    pub(super) async fn drive<T>(
-        &mut self,
-        operation: impl Future<Output = T>,
-        actions: &mut VecDeque<Action<E, A>>,
-    ) -> T {
+    pub(super) async fn drive<O>(&mut self, operation: impl Future<Output = O>) -> O {
         futures::pin_mut!(operation);
         loop {
             select! {
+                _ = self.verifier.build_failure.ready.notified() => self.check_builds(),
                 output = &mut operation => break output,
-                _ = self.complete_next(actions) => {},
+                completion = self.jobs.next_completed() => self.complete(completion),
             }
         }
     }
 
-    /// Pauses every acquisition and waits for each running execution step that the next
-    /// maintenance operation does not retain.
-    ///
-    /// `boundary` is the block about to be finalized, or `None` for pruning. Finalization retains
-    /// steps that descend from that block, pruning retains none, and [`Handler::resume`] restarts
-    /// the paused acquisitions.
-    pub(super) async fn pause(
-        &mut self,
-        boundary: Option<FinalizationBoundary<BlockDigest<A, E>>>,
-        actions: &mut VecDeque<Action<E, A>>,
-    ) {
-        assert!(matches!(self.admission, Admission::Open));
-        self.admission = boundary.map_or(Admission::Pruning, Admission::Finalizing);
-
-        // Drop every acquisition future, keeping its request, and count the running steps that
-        // maintenance must wait for. The count stays exact because a step starts only once its
-        // parent's state is cached, so the completion of a retained step cannot make a counted
-        // step retained. `advance` also rejects a request rather than start a step that
-        // maintenance does not retain.
-        let mut pending = 0;
-        for work in self.jobs.iter_mut() {
-            match &mut work.phase {
-                Phase::Ready { .. } => {}
-                Phase::Acquiring { future } => *future = None,
-                Phase::Executing { step, .. } => {
-                    pending += usize::from(self.admission.disposition(step) != Disposition::Retain);
-                }
-            }
-        }
-
-        // Each counted completion releases one step, including caller cancellation.
-        // Completed requests may advance only to retained steps.
-        while pending != 0 {
-            let result = self
-                .jobs
-                .next()
-                .await
-                .expect("pending execution must remain scheduled");
-            let selected = result
-                .step
-                .as_ref()
-                .is_some_and(|step| self.admission.disposition(step) != Disposition::Retain);
-            self.complete(result, actions);
-            pending -= usize::from(selected);
-        }
-    }
-
-    /// Reopens admission after maintenance. Parked requests advance from the state it left, and
-    /// paused acquisitions restart unless their callers have gone.
-    pub(super) fn resume(&mut self, actions: &mut VecDeque<Action<E, A>>) {
-        assert!(!matches!(self.admission, Admission::Open));
-        self.admission = Admission::Open;
-        for work in std::mem::take(&mut self.jobs) {
-            // A parked request kept the inputs of its finished step and selects its next step
-            // directly.
-            let mut work = match work {
-                Work {
-                    request,
-                    phase: Phase::Ready { prepared },
-                } => {
-                    self.advance(
-                        request.expect("ready request must be retained"),
-                        prepared,
-                        actions,
-                    );
-                    continue;
-                }
-                work => work,
-            };
-
-            // A paused acquisition starts over against the branch maintenance left, because the
-            // state it was walking toward may have been applied or discarded since.
-            if let Phase::Acquiring { future } = &mut work.phase {
-                *future = self.acquisition(
-                    work.request
-                        .as_ref()
-                        .expect("parked request must be retained"),
-                );
-                if future.is_none() {
-                    continue;
-                }
-            }
-            self.jobs.push(work);
-        }
-    }
-
-    /// Handles a request whose phase ended: a cancelled request is dropped, a failed phase
-    /// rejects it, a finished step is classified under the current admission, and an admitted
-    /// request advances.
-    fn complete(&mut self, completion: Completion<E, A>, actions: &mut VecDeque<Action<E, A>>) {
-        let Completion {
-            request,
-            step,
-            result,
-        } = completion;
-
-        // A cancelled request is dropped without a reply, and a failed phase rejects it.
-        let Some(result) = result else {
+    /// Advance a live request or report why it cannot proceed.
+    fn complete(&mut self, completion: Completion<E, A>) {
+        let Some((request, result)) = completion else {
             return;
         };
-        let Ok(prepared) = result else {
-            request.reject();
-            return;
-        };
-
-        // Pruning holds completed requests. Finalization admits successors of the winner and
-        // records each completed descendant as a compatible parent.
-        if let Some(step) = step {
-            match self.admission.disposition(&step) {
-                Disposition::Join => {
-                    if matches!(self.admission, Admission::Pruning) {
-                        self.jobs.push(Work {
-                            request: Some(request),
-                            phase: Phase::Ready { prepared },
-                        });
-                        return;
-                    }
-                }
-                Disposition::Reject => {
-                    request.reject();
-                    return;
-                }
-                Disposition::Retain => {
-                    if let Admission::Finalizing(boundary) = &mut self.admission {
-                        boundary.completed(&step);
-                    }
-                }
-            }
+        match result {
+            Ok(prepared) => self.advance(request, prepared),
+            Err(
+                PrepareBatchesError::Invalid
+                | PrepareBatchesError::Incomplete
+                | PrepareBatchesError::Stale,
+            ) => request.reject(),
+            Err(PrepareBatchesError::Closed) => {}
         }
-        self.advance(request, prepared, actions);
     }
 
-    /// Starts the request's next execution step, or answers the request once no step remains.
-    ///
-    /// A next step that the current admission does not retain rejects the request.
-    fn advance(
-        &mut self,
-        request: Request<E, A>,
-        mut prepared: Prepared<A::Block>,
-        actions: &mut VecDeque<Action<E, A>>,
-    ) {
+    /// Starts the request's next execution step. Once no step remains, answers a verification
+    /// and starts a proposal's build.
+    fn advance(&mut self, request: Request<E, A>, mut prepared: Prepared<A::Block>) {
         if request.is_cancelled() {
             return;
         }
 
-        // Each processing call owns an application clone, so different blocks can execute
-        // concurrently and a shared call can outlive the request that started it. A step joins
-        // the block's processing as it is admitted, so it stays alive for that step even if every
-        // other holder is dropped before the step is first polled.
-        if let Some((step, ancestry)) =
-            self.verifier
-                .next(&self.context, &self.marshal, &mut prepared)
+        // Join shared processing before yielding. Otherwise the last other holder could cancel it
+        // before this request's first poll.
+        match self
+            .verifier
+            .next(&self.context, &self.marshal, &mut prepared)
         {
-            if self.admission.disposition(&step) != Disposition::Retain {
-                request.reject();
+            Next::Process(ancestry) => {
+                let processing = self
+                    .verifier
+                    .process(self.context.child("process"), ancestry);
+                self.push(request, async move { processing.await.map(|()| prepared) });
                 return;
             }
-            let span = request.process_span();
-            let processing = self
-                .verifier
-                .process(self.context.child("process"), ancestry);
-            self.jobs.push(Work {
-                request: Some(request),
-                phase: Phase::Executing {
-                    step,
-                    future: async move { processing.await.map(|()| prepared) }
-                        .instrument(span)
-                        .boxed(),
-                },
-            });
-            return;
+            Next::CheckHistory(ancestry) => return self.acquire(request, ancestry),
+            Next::Complete => {}
         }
 
-        // Every step is done. A verification accepts, and a recovered proposal queues its build
-        // with the ancestry it acquired.
+        // A verification accepts, and a recovered proposal builds on the ancestry it acquired.
         let ancestry = prepared.finish(&self.context);
         match request {
-            Request::Verify(request) => request.verification.respond(true),
-            Request::Recover(mut request) => {
-                request.ancestry = ancestry;
-                actions.push_back(Action::Build(request));
-            }
+            Request::Verify(request) => request.respond(true),
+            Request::Recover(request) => self.build(request, ancestry),
         }
+    }
+
+    /// A build consumes its inputs and answers directly. It cannot restart.
+    fn build(&mut self, request: ProposalRequest<E, A>, ancestry: BoxedAncestry<A::Block>) {
+        let ProposalRequest {
+            span,
+            context,
+            upstream,
+            mut proposal,
+        } = request;
+        let span = match &proposal {
+            Proposal::Prepare(_) => info_span!(parent: &span, "stateful.actor.prepare"),
+            Proposal::Propose(_) => info_span!(parent: &span, "stateful.actor.propose"),
+        };
+        let input = Input {
+            upstream,
+            provider: self.provider.clone(),
+        };
+        let verifier = self.verifier.clone();
+        let actor = self.context.child("build");
+        let strategy = self.strategy.clone();
+        self.jobs.push(
+            async move {
+                match verifier
+                    .build(actor, strategy, context, ancestry, input, &mut proposal)
+                    .await
+                {
+                    Ok(built) => proposal.respond(built),
+                    Err(PrepareBatchesError::Closed) => {}
+                    Err(_) => proposal.decline(),
+                }
+                None
+            }
+            .instrument(span),
+        );
     }
 }

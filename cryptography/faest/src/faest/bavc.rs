@@ -4,15 +4,13 @@
 //! carry-less multiplication as the field operations.
 
 use super::{
-    fields::{
-        ClmulEngine, ClmulKernel, dispatch_clmul, get_bit, leaf_hash_128_with, leaf_hash_192_with,
-        leaf_hash_256_with,
-    },
+    fields::{get_bit, leaf_hash_128_with, leaf_hash_192_with, leaf_hash_256_with},
     params::{IV_SIZE, MAX_LAMBDA_BYTES, Params},
     prg_batch,
     ro::{DOMAIN_H0, DOMAIN_H1, ShakeCtx, shake_h1_batch},
 };
 use alloc::{vec, vec::Vec};
+use commonware_simd::{Operation, Simd, dispatch};
 use zeroize::Zeroize;
 
 pub(crate) struct Bavc {
@@ -108,11 +106,11 @@ fn leaf_hash_batch(
         lambda: usize,
     }
 
-    impl ClmulKernel for LeafHashBatch<'_> {
+    impl<S: Simd> Operation<S> for LeafHashBatch<'_> {
         type Output = ();
 
         #[inline(always)]
-        fn run<E: ClmulEngine>(self, eng: E) {
+        fn portable(self, simd: S) {
             let lb = self.lambda / 8;
             let com_size = 3 * lb;
             let prg_stride = 4 * lb;
@@ -120,9 +118,9 @@ fn leaf_hash_batch(
                 let buf = &self.prg_buf[j * prg_stride..(j + 1) * prg_stride];
                 let com = &mut self.com_out[j * com_size..(j + 1) * com_size];
                 match self.lambda {
-                    128 => leaf_hash_128_with(com, self.uhash, buf, eng),
-                    192 => leaf_hash_192_with(com, self.uhash, buf, eng),
-                    256 => leaf_hash_256_with(com, self.uhash, buf, eng),
+                    128 => leaf_hash_128_with(com, self.uhash, buf, simd),
+                    192 => leaf_hash_192_with(com, self.uhash, buf, simd),
+                    256 => leaf_hash_256_with(com, self.uhash, buf, simd),
                     _ => unreachable!(),
                 }
                 self.sd_out[j * lb..(j + 1) * lb].copy_from_slice(&buf[..lb]);
@@ -130,7 +128,7 @@ fn leaf_hash_batch(
         }
     }
 
-    dispatch_clmul(LeafHashBatch {
+    dispatch(LeafHashBatch {
         sd_out,
         com_out,
         prg_buf,

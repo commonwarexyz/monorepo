@@ -2,9 +2,10 @@
 
 use super::metrics::PrefetchMetrics;
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         Error,
+        durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix, decompress},
     },
 };
@@ -13,12 +14,13 @@ use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, 
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
+    SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
-use commonware_utils::futures::try_join_all;
-use futures::{FutureExt as _, future};
-use std::{collections::BTreeMap, num::NonZeroUsize, ops::Range, sync::Arc};
+use commonware_utils::{futures::try_join_all, radix::Map};
+use futures::future;
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
 
 /// Metrics for a journal's blobs.
@@ -196,14 +198,12 @@ pub(super) struct Writable<E: Context> {
     /// The writable tail.
     tail: Writer<E::Blob>,
 
-    /// Index of the first blob in [Self::sealed].
+    /// The sealed range is `oldest_blob_index..tail_blob_index`.
     oldest_blob_index: u64,
+    tail_blob_index: u64,
 
-    /// Sealed historical blobs.
-    sealed: Vec<Sealed<E::Blob>>,
-
-    /// Cached owned snapshot of [Self::sealed].
-    sealed_snapshot: Option<Arc<[Sealed<E::Blob>]>>,
+    /// Absolute indices let snapshots share every untouched subtree across rolls and prunes.
+    sealed: Map<Sealed<E::Blob>>,
 
     /// Sync of the tail's predecessor.
     tail_predecessor_sync: Option<SyncCompletion>,
@@ -231,7 +231,7 @@ impl<E: Context> Writable<E> {
             )));
         }
         let oldest = pending.keys().next().copied();
-        let mut sealed = Vec::with_capacity(pending.len());
+        let mut sealed = Map::new();
         let mut syncs = Vec::with_capacity(pending.len());
         let mut tail: Option<Writer<E::Blob>> = None;
         let mut expected = oldest;
@@ -248,33 +248,35 @@ impl<E: Context> Writable<E> {
             } else {
                 let (sealed_blob, sync) = writer.seal().await?;
                 syncs.push(sync);
-                sealed.push(sealed_blob);
+                sealed.insert(blob, sealed_blob);
             }
         }
+
+        // Each sealed blob contributes one sync, excluding the writable tail.
+        let sealed_count = syncs.len();
         try_join_all(syncs).await?;
         let tail = match tail {
             Some(writer) => writer,
             None => partition.open(tail_blob).await?,
         };
 
-        // The retained blobs must reach the tail: `oldest_blob_index = tail_blob - sealed.len()`.
-        // A gap (scanned blobs that do not end at `tail_blob`) is corruption.
+        // A nonempty sealed range must reach the writable tail.
         let oldest_blob_index = tail_blob
-            .checked_sub(sealed.len() as u64)
-            .filter(|&idx| sealed.is_empty() || Some(idx) == oldest)
+            .checked_sub(sealed_count as u64)
+            .filter(|&idx| sealed_count == 0 || Some(idx) == oldest)
             .ok_or_else(|| {
                 Error::Corruption(format!("retained blobs must end at tail blob {tail_blob}"))
             })?;
 
         let metrics = Metrics::new(&partition.context);
-        let _ = metrics.tracked.try_set(sealed.len() + 1);
+        let _ = metrics.tracked.try_set(sealed_count + 1);
         Ok(Self {
             partition,
             metrics,
-            oldest_blob_index,
             tail,
+            oldest_blob_index,
+            tail_blob_index: tail_blob,
             sealed,
-            sealed_snapshot: None,
             tail_predecessor_sync: None,
         })
     }
@@ -286,7 +288,7 @@ impl<E: Context> Writable<E> {
 
     /// Index of the newest blob.
     pub(super) const fn tail_blob_index(&self) -> u64 {
-        self.oldest_blob_index + self.sealed.len() as u64
+        self.tail_blob_index
     }
 
     /// Encode a value directly into the tail's write buffer if it fits, returning its logical
@@ -309,32 +311,22 @@ impl<E: Context> Writable<E> {
     }
 
     /// Borrow the current blobs for a live reader.
-    pub(super) fn reader(&self) -> Blobs<'_, E::Blob> {
+    pub(super) const fn reader(&self) -> Blobs<'_, E::Blob> {
         Blobs {
-            oldest_blob_index: self.oldest_blob_index,
-            sealed: SealedBlobs::Borrowed(&self.sealed),
+            tail_blob_index: self.tail_blob_index,
+            sealed: Cow::Borrowed(&self.sealed),
             tail: Blob::Writer(&self.tail),
         }
     }
 
     /// Capture owned blob handles for a snapshot reader.
     pub(super) async fn snapshot(mut self) -> Result<(Self, Blobs<'static, E::Blob>), Error> {
-        // Reuse the immutable history shared by snapshots until its membership changes.
-        let sealed = match &self.sealed_snapshot {
-            Some(sealed) => sealed.clone(),
-            None => {
-                let sealed: Arc<[Sealed<E::Blob>]> = Arc::from(self.sealed.as_slice());
-                self.sealed_snapshot = Some(sealed.clone());
-                sealed
-            }
-        };
-
         // Freeze the live tail before combining it with the immutable history.
         let (tail, snapshot) = self.tail.snapshot().await?;
         self.tail = tail;
         let blobs = Blobs {
-            oldest_blob_index: self.oldest_blob_index,
-            sealed: SealedBlobs::Owned(sealed),
+            tail_blob_index: self.tail_blob_index,
+            sealed: Cow::Owned(self.sealed.clone()),
             tail: Blob::Sealed(snapshot),
         };
         Ok((self, blobs))
@@ -356,10 +348,10 @@ impl<E: Context> Writable<E> {
         let (sealed, handle) = old_writer.seal().await?;
         self.metrics.tracked.inc();
         self.metrics.synced.inc();
-        self.sealed.push(sealed);
-        self.sealed_snapshot = None;
+        self.sealed.insert(self.tail_blob_index, sealed);
+        self.tail_blob_index = next_blob;
         assert!(self.tail_predecessor_sync.is_none());
-        self.tail_predecessor_sync = Some(handle.boxed().shared());
+        self.tail_predecessor_sync = Some(handle.share_sync());
         Ok(self)
     }
 
@@ -393,10 +385,9 @@ impl<E: Context> Writable<E> {
         self.drain_tail_predecessor_sync().await?;
         self.tail = self.tail.wait_for_sync().await?;
 
-        let drop_count = (min_blob - self.oldest_blob_index) as usize;
+        // Release the prefix in the live view before unlinking its blobs.
         let prev_oldest_blob_index = self.oldest_blob_index;
-        self.sealed.drain(..drop_count);
-        self.sealed_snapshot = None;
+        self.sealed.remove_below(min_blob);
         self.oldest_blob_index = min_blob;
 
         for blob in prev_oldest_blob_index..min_blob {
@@ -412,7 +403,7 @@ impl<E: Context> Writable<E> {
     /// pruned bytes leave the page cache, and snapshots taken earlier read them from the blob
     /// without caching them again.
     pub(super) fn prune_below(&self, offset: u64) {
-        match self.sealed.first() {
+        match self.sealed.get(self.oldest_blob_index) {
             Some(sealed) => sealed.prune(offset),
             None => self.tail.prune(offset),
         }
@@ -434,8 +425,8 @@ impl<E: Context> Writable<E> {
         self.tail = self.partition.open(tail_blob).await?;
         self.metrics.tracked.inc();
         self.oldest_blob_index = tail_blob;
-        self.sealed.clear();
-        self.sealed_snapshot = None;
+        self.tail_blob_index = tail_blob;
+        self.sealed = Map::new();
         Ok(self)
     }
 
@@ -449,26 +440,22 @@ impl<E: Context> Writable<E> {
 
     /// Start syncing the tail, returning a handle that completes once both the tail and its
     /// predecessor are durable.
-    pub(super) async fn start_sync(mut self) -> Result<(Self, Handle<()>), Error> {
-        // Keep at most one tail sync in flight. A pending predecessor sync is not awaited here:
-        // the returned handle joins it, so handles from consecutive calls can be pending at once.
-        self.tail = self.tail.wait_for_sync().await?;
+    pub(super) async fn start_sync(self) -> Result<(Self, Handle<()>), Error> {
+        let (blobs, writes) = self.start_syncs().await?;
+        Ok((blobs, sync_handle(writes.into_iter().flatten())))
+    }
 
-        // The tail writer retains its completion. The returned handle also joins the predecessor.
-        let (tail, tail_sync) = self.tail.start_sync().await?;
+    /// The sealed predecessor and writable tail can finish independently.
+    pub(super) async fn start_syncs(
+        mut self,
+    ) -> Result<(Self, [Option<SyncCompletion>; 2]), Error> {
+        // Only the preceding sync of this same tail must finish before submission.
+        self.tail = self.tail.wait_for_sync().await?;
+        let (tail, sync) = self.tail.start_sync().await?;
         self.tail = tail;
         self.metrics.synced.inc();
-        let predecessor = self.tail_predecessor_sync.clone();
-        let handle = Handle::from_future(async move {
-            if let Some(predecessor) = predecessor {
-                let (predecessor, tail) = future::join(predecessor, tail_sync).await;
-                predecessor?;
-                tail
-            } else {
-                tail_sync.await
-            }
-        });
-        Ok((self, handle))
+        let writes = [self.tail_predecessor_sync.clone(), Some(sync.share_sync())];
+        Ok((self, writes))
     }
 
     /// Wait for every started sync to complete, surfacing a failure without changing any blob.
@@ -598,6 +585,11 @@ impl Budget {
         })
     }
 
+    /// Whether [Self::admit] has skipped a range, after which it skips every later one.
+    pub(super) const fn exhausted(&self) -> bool {
+        self.exhausted
+    }
+
     /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
     /// consecutive ranges once. Once a range does not fit, every later range is skipped.
     pub(super) fn admit<B: RBlob>(
@@ -683,29 +675,11 @@ impl Budget {
 ///
 /// Stores sealed history separately from the tail because the tail can use a different read path.
 pub(super) struct Blobs<'a, B: RBlob> {
-    /// Index of the first sealed blob.
-    oldest_blob_index: u64,
-    /// Sealed historical blobs.
-    sealed: SealedBlobs<'a, B>,
+    tail_blob_index: u64,
+    /// Live readers borrow the map. An owned snapshot shares its root.
+    sealed: Cow<'a, Map<Sealed<B>>>,
     /// Tail blob.
     tail: Blob<'a, B>,
-}
-
-/// Storage for the sealed history slice.
-enum SealedBlobs<'a, B: RBlob> {
-    /// Borrowed sealed slice.
-    Borrowed(&'a [Sealed<B>]),
-    /// Owned sealed slice.
-    Owned(Arc<[Sealed<B>]>),
-}
-
-impl<B: RBlob> SealedBlobs<'_, B> {
-    fn as_slice(&self) -> &[Sealed<B>] {
-        match self {
-            Self::Borrowed(sealed) => sealed,
-            Self::Owned(sealed) => sealed,
-        }
-    }
 }
 
 /// A read handle for one journal blob.
@@ -1095,8 +1069,8 @@ impl<B: RBlob> bytes::Buf for ViewReplay<'_, B> {
 
 impl<'a, B: RBlob> Blobs<'a, B> {
     /// Index of the newest blob (the tail).
-    pub(super) fn tail_blob_index(&self) -> u64 {
-        self.oldest_blob_index + self.sealed.as_slice().len() as u64
+    pub(super) const fn tail_blob_index(&self) -> u64 {
+        self.tail_blob_index
     }
 
     /// Return an immutable view of blob `blob`, if retained. The view is a sealed blob, or the
@@ -1113,11 +1087,7 @@ impl<'a, B: RBlob> Blobs<'a, B> {
         if blob == self.tail_blob_index() {
             return Some(self.tail.clone());
         }
-        self.sealed
-            .as_slice()
-            .get(blob.checked_sub(self.oldest_blob_index)? as usize)
-            .cloned()
-            .map(Blob::Sealed)
+        self.sealed.get(blob).cloned().map(Blob::Sealed)
     }
 }
 
@@ -1184,6 +1154,44 @@ mod tests {
     }
 
     const PAGE: u64 = 64;
+
+    #[test]
+    fn snapshots_share_untouched_blobs_across_rollover_and_prune() {
+        deterministic::Runner::default().start(|context| async move {
+            // Keep a sealed blob well away from both the prune and the rollover.
+            let partition =
+                Partition::new(context, "shared".into(), budget_cache(), NZUsize!(1024));
+            let mut journal = Writable::recover(partition, BTreeMap::new(), 0)
+                .await
+                .unwrap();
+            let blobs = 64;
+            for _ in 0..blobs {
+                assert_eq!(journal.try_append(&[7]), Some(0));
+                journal = journal.seal_tail().await.unwrap();
+            }
+
+            // Keep all three generations live. The middle handle must stay in place.
+            let (mut journal, before) = journal.snapshot().await.unwrap();
+            assert_eq!(journal.try_append(&[8]), Some(0));
+            let journal = journal.seal_tail().await.unwrap();
+            let (journal, rolled) = journal.snapshot().await.unwrap();
+            let journal = journal.prune(1).await.unwrap();
+            let (_, pruned) = journal.snapshot().await.unwrap();
+            let middle = blobs / 2;
+            let handle = before.sealed.get(middle).unwrap();
+            assert!(std::ptr::eq(handle, rolled.sealed.get(middle).unwrap()));
+            assert!(std::ptr::eq(handle, pruned.sealed.get(middle).unwrap()));
+
+            // The snapshots still have distinct bounds and tails.
+            assert!(pruned.get(0).is_none());
+            assert_eq!(
+                before.get(0).unwrap().read_at(0, 1).await.unwrap().chunk(),
+                &[7]
+            );
+            assert_eq!(before.get(before.tail_blob_index()).unwrap().size(), 0);
+            assert_eq!(rolled.get(before.tail_blob_index()).unwrap().size(), 1);
+        });
+    }
 
     #[test]
     fn test_budget_counts_each_page_once_and_stops_at_the_first_misfit() {

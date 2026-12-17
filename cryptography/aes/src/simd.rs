@@ -543,7 +543,11 @@ fn load_round_keys_neon<S: Neon, const RK: usize>(
     simd: S,
     round_keys: &[[u32; 4]; RK],
 ) -> [S::U8; RK] {
-    core::array::from_fn(|r| simd.u32_as_u8(simd.u32_load(&round_keys[r])))
+    let mut keys = [simd.u8_splat(0); RK];
+    for (dst, words) in keys.iter_mut().zip(round_keys) {
+        *dst = simd.u32_as_u8(simd.u32_load(words));
+    }
+    keys
 }
 
 #[inline(always)]
@@ -1195,7 +1199,10 @@ impl<S: Simd, const K: usize, const RK: usize> Operation<S> for TweakedBatchOp<'
                 let lo = [lo0, lo1];
                 let hi = [hi0, hi1];
                 let mut a = [iv0, iv1];
-                let mut b = a.map(|iv| simd.u32_as_u8(simd.u32_add(simd.u8_as_u32(iv), inc1)));
+                let mut b = [
+                    simd.u32_as_u8(simd.u32_add(simd.u8_as_u32(a[0]), inc1)),
+                    simd.u32_as_u8(simd.u32_add(simd.u8_as_u32(a[1]), inc1)),
+                ];
                 expand::<S, K, Vaes, RK, 2>(
                     simd,
                     lo,
@@ -1288,8 +1295,18 @@ impl<S: Simd, const K: usize, const RK: usize> Operation<S> for TweakedBatchOp<'
             let out = &mut self.outs[idx * self.out_stride..(idx + 4) * self.out_stride];
             if self.out_stride == 2 * BLOCK_SIZE {
                 let inc = simd.u32_load(&NEON_CTR_INC1);
-                let mut a = ctrs.map(|v| simd.u32_as_u8(v));
-                let mut b = ctrs.map(|v| simd.u32_as_u8(simd.u32_add(v, inc)));
+                let mut a = [
+                    simd.u32_as_u8(ctrs[0]),
+                    simd.u32_as_u8(ctrs[1]),
+                    simd.u32_as_u8(ctrs[2]),
+                    simd.u32_as_u8(ctrs[3]),
+                ];
+                let mut b = [
+                    simd.u32_as_u8(simd.u32_add(ctrs[0], inc)),
+                    simd.u32_as_u8(simd.u32_add(ctrs[1], inc)),
+                    simd.u32_as_u8(simd.u32_add(ctrs[2], inc)),
+                    simd.u32_as_u8(simd.u32_add(ctrs[3], inc)),
+                ];
                 expand::<S, K, Arm, RK, 4>(
                     simd,
                     k0s,
