@@ -97,7 +97,10 @@ mod tests {
     use commonware_runtime::{
         Clock, Error, Handle, Metrics, Quota, ReadOptions, Runner, Spawner, Storage,
         Supervisor as _, deterministic,
-        mocks::{DelayedSyncContext, MutationFaultContext, PendingSyncs, next_pending_sync},
+        mocks::{
+            DelayedSyncContext, MutationFaultContext, PendingSyncs, RecordingContext,
+            next_pending_sync,
+        },
         reschedule,
         telemetry::traces::collector::{RecordedEvents, TraceStorage},
     };
@@ -288,6 +291,7 @@ mod tests {
     /// the timeouts. Tests override only the fields they exercise.
     struct VoterOptions {
         views_per_section: NonZeroU64,
+        page_cache: CacheRef,
         leader_timeout: Duration,
         certification_timeout: Duration,
         timeout_retry: Duration,
@@ -326,6 +330,7 @@ mod tests {
         fn default() -> Self {
             Self {
                 views_per_section: VIEWS_PER_SECTION,
+                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 leader_timeout: Duration::from_millis(500),
                 certification_timeout: Duration::from_secs(1000),
                 timeout_retry: Duration::from_secs(1000),
@@ -447,7 +452,7 @@ mod tests {
             views_per_section: options.views_per_section,
             replay_buffer: NZUsize!(10240),
             write_buffer: NZUsize!(10240),
-            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            page_cache: options.page_cache,
         };
         let (voter, mailbox) = Actor::new(context.child("actor"), voter_cfg);
 
@@ -3652,8 +3657,11 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::nullification(false)]
+    #[case::notarization_then_finalization(true)]
     #[test_traced]
-    fn test_nullification_notification_omits_floor_but_retry_broadcasts_entry() {
+    fn test_retry_broadcasts_the_best_entry_certificate(#[case] certify: bool) {
         let n = 5;
         let quorum = quorum(n);
         let epoch = Epoch::new(333);
@@ -3663,7 +3671,7 @@ mod tests {
                 participants,
                 schemes,
                 ..
-            } = ed25519::fixture(&mut context, b"nullification_floor_broadcast", n);
+            } = ed25519::fixture(&mut context, b"retry_entry", n);
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
@@ -3706,16 +3714,14 @@ mod tests {
             ));
 
             advance_to_view(&mut mailbox, &mut batcher, &schemes, quorum, View::new(2)).await;
-            loop {
-                match batcher.recv().await.unwrap() {
-                    batcher::Message::Constructed(Vote::Notarize(notarize))
-                        if notarize.view() == View::new(2) =>
-                    {
-                        break;
-                    }
-                    _ => {}
+            let proposal = loop {
+                if let batcher::Message::Constructed(Vote::Notarize(notarize)) =
+                    batcher.recv().await.unwrap()
+                    && notarize.view() == View::new(2)
+                {
+                    break notarize.proposal;
                 }
-            }
+            };
             let (_, encoded) = certificates.recv().await.unwrap();
             let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
                 Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
@@ -3724,48 +3730,47 @@ mod tests {
                 Certificate::Finalization(finalization) if finalization.view() == View::new(1)
             ));
 
-            let (_, nullification) =
-                build_nullification(&schemes, Round::new(epoch, View::new(2)), quorum);
-            mailbox.recovered(Certificate::Nullification(nullification.clone()));
+            // The new proof is broadcast once, without the previous floor.
+            let entry = if certify {
+                Certificate::Notarization(build_notarization(&schemes, &proposal, quorum).1)
+            } else {
+                Certificate::Nullification(build_nullification(&schemes, proposal.round, quorum).1)
+            };
+            mailbox.recovered(entry.clone());
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
-                Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
-            assert!(matches!(
-                certificate,
-                Certificate::Nullification(received) if received == nullification
-            ));
-            select! {
-                message = certificates.recv() => {
-                    panic!("unexpected certificate after nullification: {message:?}");
-                },
-                _ = context.sleep(Duration::from_millis(10)) => {},
-            }
-
+            assert_eq!(encoded, entry.encode().as_ref());
             loop {
                 match batcher.recv().await.unwrap() {
                     batcher::Message::Update { current, .. } if current == View::new(3) => break,
                     _ => {}
                 }
             }
-            mailbox.timeout(Round::new(epoch, View::new(3)), TimeoutReason::Inactivity);
-            loop {
-                match batcher.recv().await.unwrap() {
-                    batcher::Message::Constructed(Vote::Nullify(nullify))
-                        if nullify.view() == View::new(3) =>
-                    {
-                        break;
-                    }
-                    _ => {}
-                }
-            }
 
+            // Only a retry carries the entry proof.
+            let view = View::new(3);
+            mailbox.timeout(Round::new(epoch, view), TimeoutReason::Inactivity);
+            wait_for_local_nullify(&mut batcher, view).await;
+            select! {
+                message = certificates.recv() => {
+                    panic!("unexpected certificate before retry {message:?}");
+                },
+                _ = context.sleep(Duration::from_millis(10)) => {},
+            }
+            wait_for_local_nullify(&mut batcher, view).await;
             let (_, encoded) = certificates.recv().await.unwrap();
-            let certificate: Certificate<ed25519::Scheme<PublicKey>, Sha256Digest> =
-                Certificate::decode_cfg(encoded, &schemes[0].certificate_codec_config()).unwrap();
-            assert!(matches!(
-                certificate,
-                Certificate::Nullification(received) if received == nullification
-            ));
+            assert_eq!(encoded, entry.encode().as_ref());
+
+            // A late finalization improves the proof without advancing the view.
+            if certify {
+                let finalization =
+                    Certificate::Finalization(build_finalization(&schemes, &proposal, quorum).1);
+                mailbox.recovered(finalization.clone());
+                let (_, encoded) = certificates.recv().await.unwrap();
+                assert_eq!(encoded, finalization.encode().as_ref());
+                wait_for_local_nullify(&mut batcher, view).await;
+                let (_, encoded) = certificates.recv().await.unwrap();
+                assert_eq!(encoded, finalization.encode().as_ref());
+            }
         });
     }
 
@@ -7247,6 +7252,84 @@ mod tests {
         );
     }
 
+    #[test_traced]
+    fn late_notarization_below_finalization_keeps_recent_proof() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Hold certification of view 11 while the voter records a late proof for view 9.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"late_notarization", 4);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (storage, recordings) = RecordingContext::new(context.child("voter"));
+            let page_cache = CacheRef::new(NZU16!(64), NZUsize!(1));
+            let requests = CertificationRequests::default();
+            let view = View::new(11);
+            let (mut mailbox, _batcher, mut resolver, _, reporter) = setup_voter(
+                &storage,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    page_cache: page_cache.clone(),
+                    certifier: hold(view, requests.clone()),
+                    stall_proposals: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let reader = expect_replayed(&mut resolver).await;
+
+            // The other three validators can certify the chain without the local voter.
+            let proposal = |v: u64| {
+                Proposal::new(
+                    Round::new(Epoch::new(333), View::new(v)),
+                    View::new(v - 1),
+                    Sha256::hash(&[&v.to_be_bytes()]),
+                )
+            };
+            let peers = &schemes[1..];
+            let (_, finalized) = build_finalization(peers, &proposal(10), quorum(4));
+            let (_, recent) = build_notarization(peers, &proposal(11), quorum(4));
+            let (_, late) = build_notarization(peers, &proposal(9), quorum(4));
+            mailbox.recovered(Certificate::Finalization(finalized));
+            mailbox.recovered(Certificate::Notarization(recent.clone()));
+            let verdict = take_certification_request(&context, &requests, view).await;
+            mailbox.recovered(Certificate::Notarization(late.clone()));
+            while !matches!(
+                resolver.recv().await.unwrap(),
+                MailboxMessage::Updated { certificate: Update::Notarization(v), .. }
+                    if v == late.view()
+            ) {}
+            assert_eq!(reporter.notarizations.lock().get(&late.view()), Some(&late));
+
+            // A cold journal must not delay reporting the pending proof.
+            page_cache.clear();
+            recordings.clear();
+            verdict.send(true).unwrap();
+            let MailboxMessage::Certified {
+                view: certified,
+                location: Some(location),
+                ..
+            } = resolver.recv().await.unwrap()
+            else {
+                panic!("expected successful certification");
+            };
+            assert_eq!(certified, view);
+            assert_eq!(reporter.certifications.lock().get(&view), Some(&recent));
+            assert!(recordings.snapshot().reads.is_empty());
+
+            // Reading the same record through the journal must actually reach storage.
+            let record = reader.get(location.section, location.offset).await.unwrap();
+            assert!(matches!(record, Some(Artifact::Notarization(n)) if n == recent));
+            assert!(!recordings.snapshot().reads.is_empty());
+        });
+    }
+
     /// Regression: a voter that misses one mid-term notarization must request
     /// it from the resolver. Certification of every later view in the term
     /// requires the exact-view certificate, so without a fetch the voter can
@@ -7372,6 +7455,7 @@ mod tests {
                         {
                             let location = location.expect("parent and child must both certify");
                             if judged == View::new(3) {
+                                // The parent displaced the child from the one-proof cache.
                                 let record = reader.get(location.section, location.offset).await.unwrap();
                                 assert!(matches!(record, Some(Artifact::Notarization(n)) if n == notarization_3));
                                 assert_eq!(reporter.certifications.lock().get(&judged), Some(&notarization_3));
