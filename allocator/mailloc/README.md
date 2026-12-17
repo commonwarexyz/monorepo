@@ -1,6 +1,6 @@
 # mailloc
 
-mailloc is a global allocator for Rust programs that run for a long time on many threads. It is the `mailloc` module of `commonware-allocator`, behind the `mailloc` feature, and the module's documentation in [`src/mailloc/mod.rs`](../src/mailloc/mod.rs) covers its use, configuration and limits. This directory holds everything else.
+mailloc is a global allocator for Rust programs that run for a long time on many threads. It is the `mailloc` module of `commonware-allocator`, behind the `mailloc` feature and [`WIP` stability](../../README.md#stability) (outside this repository, enable the `mailloc` feature and build with `RUSTFLAGS="--cfg commonware_stability_WIP"`). The module's documentation in [`src/mailloc/mod.rs`](../src/mailloc/mod.rs) covers its use, configuration and limits. This directory holds everything else.
 
 - [DESIGN.md](DESIGN.md) explains how it works.
 - [BENCHMARKS.md](BENCHMARKS.md) has every measurement, all of them from [benchmarks.json](benchmarks.json).
@@ -24,4 +24,4 @@ The fuzz targets are in [`allocator/fuzz`](../fuzz). The recipes in [`allocator/
 | mimalloc-bench, Linux, peak memory | -      | 1.45    | 1.37     | 1.39     |
 <!-- /generated:overview -->
 
-The development suite has 52 synthetic workloads and is what the allocator is tuned against. The Rust programs, built on serde_json, regex, syn, hyper, tokio, fjall and rayon, and the C programs of mimalloc-bench are never tuned against. Figures are relative to mimalloc, and above 1.00 is better, faster or less memory. [BENCHMARKS.md](BENCHMARKS.md) has the method, the machines, every table, and the programs where mailloc is not the fastest.
+The development suite has 52 synthetic workloads and is the primary tuning suite. The Rust programs (built on serde_json, regex, syn, hyper, tokio, fjall and rayon) and the C and C++ programs of mimalloc-bench test whether those gains carry over to external workloads. Figures are relative to mimalloc, and above 1.00 is better, faster or less memory. [BENCHMARKS.md](BENCHMARKS.md) has the method, build flags, machines, every table, and the programs where mailloc is not the fastest.
