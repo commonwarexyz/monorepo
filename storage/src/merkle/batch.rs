@@ -111,6 +111,8 @@
 //! mmr.apply_batch(&a1).unwrap();
 //! ```
 
+#[cfg(feature = "std")]
+use crate::merkle::hasher::POSITION_LEN;
 use crate::merkle::{
     Error, Family, Location, MAX_PINNED_NODES, Position, Readable, hasher::Hasher, mem::Mem,
     proof::Proof,
@@ -124,6 +126,8 @@ use alloc::{
 #[cfg(feature = "std")]
 use commonware_codec::Write;
 use commonware_cryptography::Digest;
+#[cfg(feature = "std")]
+use commonware_cryptography::StridedLayout;
 use commonware_parallel::{Sequential, Strategy};
 use commonware_utils::bitmap::BitMap;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
@@ -250,6 +254,134 @@ fn mark_dirty_subtree<F: Family>(
     }
 }
 
+/// Maximum internal nodes gathered on the stack before falling back to a heap scratch buffer.
+const STACK_NODES: usize = 16;
+
+/// Maximum leaf element byte length buffered in strided slots for batched leaf hashing.
+/// Larger leaves hash directly via [`Hasher::leaf_digest`] to avoid copying large payloads.
+#[cfg(feature = "std")]
+const MAX_BATCH_LEAF_LEN: usize = 1024;
+
+/// Maximum number of distinct small leaf lengths buffered concurrently in [`LeafBuffer`].
+#[cfg(feature = "std")]
+const MAX_LEAF_BUCKETS: usize = 4;
+
+/// Strided slot buffer for leaves of one encoded length.
+#[cfg(feature = "std")]
+struct LeafBucket<F: Family> {
+    len: usize,
+    layout: StridedLayout,
+    /// Contiguous slots of `layout.stride` bytes (up to `layout.width` slots).
+    buffer: Vec<u8>,
+    /// Leaf position of each buffered slot, in slot order.
+    positions: Vec<Position<F>>,
+}
+
+/// Reusable strided slot buckets for small leaves in [`build_range`].
+///
+/// Leaves of the same encoded length up to [`MAX_BATCH_LEAF_LEN`] accumulate in a shared bucket so
+/// alternating or multimodal small-leaf streams still fill wide SIMD batches. Uniform batches
+/// allocate a single bucket. Once [`MAX_LEAF_BUCKETS`] distinct lengths are active, leaves of any
+/// additional length hash directly via [`Hasher::leaf_digest`] without evicting active buckets.
+#[cfg(feature = "std")]
+struct LeafBuffer<F: Family, D: Digest> {
+    buckets: Vec<LeafBucket<F>>,
+    /// Scratch space shared by leaf groups and internal nodes.
+    digests: Vec<D>,
+}
+
+#[cfg(feature = "std")]
+impl<F: Family, D: Digest> LeafBuffer<F, D> {
+    const fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            digests: Vec::new(),
+        }
+    }
+
+    fn flush_bucket(
+        bucket: &mut LeafBucket<F>,
+        digests: &mut Vec<D>,
+        hasher: &impl Hasher<F, Digest = D>,
+        nodes: &mut [D],
+        first_pos: Position<F>,
+    ) {
+        let filled = bucket.positions.len();
+        if filled == 0 {
+            return;
+        }
+        let stride = bucket.layout.stride;
+        if digests.len() < filled {
+            digests.resize(filled, D::EMPTY);
+        }
+        let positions = &bucket.positions;
+        hasher.leaf_digests(
+            &mut bucket.buffer[..filled * stride],
+            stride,
+            bucket.len,
+            &mut digests[..filled],
+            |i| positions[i],
+        );
+        for (&pos, &digest) in bucket.positions.iter().zip(&digests[..filled]) {
+            nodes[(*pos - *first_pos) as usize] = digest;
+        }
+        bucket.positions.clear();
+    }
+
+    fn push(
+        &mut self,
+        hasher: &impl Hasher<F, Digest = D>,
+        pos: Position<F>,
+        element: &[u8],
+        nodes: &mut [D],
+        first_pos: Position<F>,
+    ) {
+        let len = element.len();
+        if len > MAX_BATCH_LEAF_LEN {
+            nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+            return;
+        }
+        let bucket = if let Some(bucket) = self.buckets.iter_mut().find(|b| b.len == len) {
+            bucket
+        } else if self.buckets.len() < MAX_LEAF_BUCKETS {
+            let Some(layout) = hasher.leaf_layout(len) else {
+                nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+                return;
+            };
+            let group_bytes = layout.width.get() * layout.stride;
+            self.buckets.push(LeafBucket {
+                len,
+                layout,
+                buffer: vec![0; group_bytes],
+                positions: Vec::with_capacity(layout.width.get()),
+            });
+            self.buckets.last_mut().expect("bucket just pushed")
+        } else {
+            nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
+            return;
+        };
+
+        let start = bucket.positions.len() * bucket.layout.stride + POSITION_LEN;
+        bucket.buffer[start..start + len].copy_from_slice(element);
+        bucket.positions.push(pos);
+        if bucket.positions.len() == bucket.layout.width.get() {
+            Self::flush_bucket(bucket, &mut self.digests, hasher, nodes, first_pos);
+        }
+    }
+
+    fn finish(
+        mut self,
+        hasher: &impl Hasher<F, Digest = D>,
+        nodes: &mut [D],
+        first_pos: Position<F>,
+    ) -> Vec<D> {
+        for bucket in &mut self.buckets {
+            Self::flush_bucket(bucket, &mut self.digests, hasher, nodes, first_pos);
+        }
+        self.digests
+    }
+}
+
 /// Hash the leaves `items`, from leaf `first` on, and each internal node in `nodes` (the batch's
 /// slice at the range's positions) whose leaves all lie in the range. Return the other internal
 /// nodes as `(height, position)` pairs in position order.
@@ -267,18 +399,79 @@ fn build_range<F: Family, D: Digest, Item: Write>(
         (nodes[index(left)], nodes[index(right)])
     };
 
-    // Append the leaves one at a time, visiting the nodes each one creates in position order. A
-    // left child waits for its sibling so the two hash as a pair. A parent is created after its
-    // right child, so both children are hashed by then.
+    // Probe the empty element before encoding. A hasher that batches only specific
+    // nonempty lengths can still stream when it has no layout for internal nodes.
     let mut unhashed = Vec::new();
-    // Left children waiting for their sibling, by height.
-    let mut waiting: [Option<Position<F>>; 64] = [None; 64];
-    let mut buf = Vec::new();
+    let node_layout = hasher.node_layout();
+    let batch_leaves = hasher
+        .leaf_layout(0)
+        .is_some_and(|layout| items.len() >= layout.min_width.get());
+    let batch_nodes = node_layout.is_some_and(|layout| items.len() / 2 >= layout.min_width.get());
+    if !batch_leaves && !batch_nodes {
+        // Append the leaves one at a time, visiting the nodes each one creates in position order.
+        // Each height can have one left child waiting for a sibling. The pair is ready
+        // before the parent needs either digest.
+        let mut buf = Vec::new();
+        let mut waiting: [Option<Position<F>>; 64] = [None; 64];
+        let mut pos = first_pos;
+        for (loc, item) in (*first..).zip(items) {
+            buf.clear();
+            item.write(&mut buf);
+            nodes[index(pos)] = hasher.leaf_digest(pos, &buf);
+            for height in F::parent_heights(Location::new(loc)) {
+                pos += 1;
+                // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
+                let leftmost = loc + 1 - F::birth_offset(height);
+                if leftmost < *first {
+                    unhashed.push((height, pos));
+                    continue;
+                }
+                let h = height as usize;
+                let is_left_child = (leftmost >> height).is_multiple_of(2);
+                if is_left_child {
+                    // At each height, the right sibling takes the slot before the next left child.
+                    debug_assert!(waiting[h].is_none());
+                    waiting[h] = Some(pos);
+                    continue;
+                }
+                let (rl, rr) = child_digests(nodes, pos, height);
+                match waiting[h].take() {
+                    Some(left) => {
+                        let (ll, lr) = child_digests(nodes, left, height);
+                        let (left_digest, right_digest) =
+                            hasher.node_digest_pair([(left, &ll, &lr), (pos, &rl, &rr)]);
+                        nodes[index(left)] = left_digest;
+                        nodes[index(pos)] = right_digest;
+                    }
+                    None => nodes[index(pos)] = hasher.node_digest(pos, &rl, &rr),
+                }
+            }
+            pos += 1;
+        }
+
+        // Hash each remaining left child on its own. Its sibling falls outside this range.
+        for (height, left) in (0u32..).zip(waiting) {
+            if let Some(left) = left {
+                let (ll, lr) = child_digests(nodes, left, height);
+                nodes[index(left)] = hasher.node_digest(left, &ll, &lr);
+            }
+        }
+        return unhashed;
+    }
+
+    // Group leaves by encoded length and keep one position per internal node.
+    //
+    //   leaves          -> buckets by length -> child digests
+    //   local parents   -> levels by height  -> hash from the leaves up
+    //   shared parents  -> unhashed          -> caller joins the ranges
+    let mut local_levels: Vec<Vec<Position<F>>> = Vec::new();
+    let mut leaves = LeafBuffer::new();
+    let mut encoded = Vec::new();
     let mut pos = first_pos;
     for (loc, item) in (*first..).zip(items) {
-        buf.clear();
-        item.write(&mut buf);
-        nodes[index(pos)] = hasher.leaf_digest(pos, &buf);
+        encoded.clear();
+        item.write(&mut encoded);
+        leaves.push(hasher, pos, &encoded, nodes, first_pos);
         for height in F::parent_heights(Location::new(loc)) {
             pos += 1;
             // The count is now `loc + 1`, `birth_offset` past this node's leftmost leaf.
@@ -287,34 +480,72 @@ fn build_range<F: Family, D: Digest, Item: Write>(
                 unhashed.push((height, pos));
                 continue;
             }
-            let h = height as usize;
-            let is_left_child = (leftmost >> height).is_multiple_of(2);
-            if is_left_child {
-                // At each height, the right sibling takes the slot before the next left child.
-                debug_assert!(waiting[h].is_none());
-                waiting[h] = Some(pos);
-                continue;
-            }
-            let (rl, rr) = child_digests(nodes, pos, height);
-            match waiting[h].take() {
-                Some(left) => {
-                    let (ll, lr) = child_digests(nodes, left, height);
-                    let (left_digest, right_digest) =
-                        hasher.node_digest_pair([(left, &ll, &lr), (pos, &rl, &rr)]);
-                    nodes[index(left)] = left_digest;
-                    nodes[index(pos)] = right_digest;
-                }
-                None => nodes[index(pos)] = hasher.node_digest(pos, &rl, &rr),
-            }
+            push_node(&mut local_levels, height, pos);
         }
         pos += 1;
     }
+    let mut node_out = leaves.finish(hasher, nodes, first_pos);
 
-    // Hash alone the left children whose sibling is created after this range.
-    for (height, left) in (0u32..).zip(waiting) {
-        if let Some(left) = left {
-            let (ll, lr) = child_digests(nodes, left, height);
-            nodes[index(left)] = hasher.node_digest(left, &ll, &lr);
+    // Finish each level before its parents. Short groups read child pairs directly.
+    let max_level_len = local_levels.iter().map(Vec::len).max().unwrap_or(0);
+    if max_level_len == 0 {
+        return unhashed;
+    }
+    let hash_nodes_in_pairs = |nodes: &mut [D], positions: &[Position<F>], height: u32| {
+        let (pairs, rem) = positions.as_chunks::<2>();
+        for &[a, b] in pairs {
+            let ((al, ar), (bl, br)) = (F::children(a, height), F::children(b, height));
+            let (da, db) = hasher.node_digest_pair([
+                (a, &nodes[index(al)], &nodes[index(ar)]),
+                (b, &nodes[index(bl)], &nodes[index(br)]),
+            ]);
+            nodes[index(a)] = da;
+            nodes[index(b)] = db;
+        }
+        if let [a] = rem {
+            let (l, r) = F::children(*a, height);
+            nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
+        }
+    };
+    let Some(layout) = node_layout.filter(|l| max_level_len >= l.min_width.get()) else {
+        for (h, level) in local_levels.iter().enumerate() {
+            hash_nodes_in_pairs(nodes, level, h as u32);
+        }
+        return unhashed;
+    };
+    let chunk_len = layout.width.get();
+    let min_width = layout.min_width.get();
+    let scratch_len = chunk_len.min(max_level_len);
+    let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
+    let mut heap_req;
+    let node_req: &mut [(Position<F>, D, D)] = if scratch_len <= STACK_NODES {
+        &mut stack_req[..scratch_len]
+    } else {
+        heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
+        &mut heap_req
+    };
+    if node_out.len() < scratch_len {
+        node_out.resize(scratch_len, D::EMPTY);
+    }
+    for (h, level) in local_levels.iter().enumerate() {
+        if level.is_empty() {
+            continue;
+        }
+        let height = h as u32;
+        for chunk in level.chunks(chunk_len) {
+            let n = chunk.len();
+            if n < min_width {
+                hash_nodes_in_pairs(nodes, chunk, height);
+                continue;
+            }
+            for (slot, &npos) in node_req[..n].iter_mut().zip(chunk) {
+                let (l, r) = child_digests(nodes, npos, height);
+                *slot = (npos, l, r);
+            }
+            hasher.node_digest_many(&node_req[..n], &mut node_out[..n]);
+            for (&npos, &digest) in chunk.iter().zip(&node_out[..n]) {
+                nodes[index(npos)] = digest;
+            }
         }
     }
     unhashed
@@ -703,8 +934,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         (left, right)
     }
 
-    /// Compute the digests of `positions` two at a time so the hasher can make progress on both
-    /// concurrently, writing each to its position's place in `digests`.
+    /// Compute the digests of `positions`, using [`Hasher::node_digest_many`] when the hasher
+    /// reports a wide node layout and enough nodes are present, and [`Hasher::node_digest_pair`]
+    /// otherwise. Writes each digest to its position's place in `digests`.
     fn zip_nodes(
         &self,
         base: &Mem<F, D>,
@@ -713,27 +945,56 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         height: u32,
         digests: &mut [D],
     ) {
-        let (pairs, remainder) = positions.as_chunks::<2>();
-        let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
-        for (pair, digests) in pairs.iter().zip(pair_digests) {
-            let (left, right) = (pair[0], pair[1]);
-            let (ll, lr) = self.child_digests(base, left, height);
-            let (rl, rr) = self.child_digests(base, right, height);
-            let (left_digest, right_digest) =
-                hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
-            *digests = [left_digest, right_digest];
-        }
-        if let ([pos], [digest]) = (remainder, remainder_digest) {
-            let (left, right) = self.child_digests(base, *pos, height);
-            *digest = hasher.node_digest(*pos, &left, &right);
+        let Some(layout) = hasher
+            .node_layout()
+            .filter(|layout| positions.len() >= layout.min_width.get())
+        else {
+            let (pairs, remainder) = positions.as_chunks::<2>();
+            let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
+            for (pair, digests) in pairs.iter().zip(pair_digests) {
+                let (left, right) = (pair[0], pair[1]);
+                let (ll, lr) = self.child_digests(base, left, height);
+                let (rl, rr) = self.child_digests(base, right, height);
+                let (left_digest, right_digest) =
+                    hasher.node_digest_pair([(left, &ll, &lr), (right, &rl, &rr)]);
+                *digests = [left_digest, right_digest];
+            }
+            if let ([pos], [digest]) = (remainder, remainder_digest) {
+                let (left, right) = self.child_digests(base, *pos, height);
+                *digest = hasher.node_digest(*pos, &left, &right);
+            }
+            return;
+        };
+
+        let chunk_len = layout.width.get();
+        let scratch_len = chunk_len.min(positions.len());
+        let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
+        let mut heap_req;
+        let req: &mut [(Position<F>, D, D)] = if scratch_len <= STACK_NODES {
+            &mut stack_req[..scratch_len]
+        } else {
+            heap_req = vec![(Position::new(0), D::EMPTY, D::EMPTY); scratch_len];
+            &mut heap_req
+        };
+        for (pos_chunk, out_chunk) in positions
+            .chunks(chunk_len)
+            .zip(digests.chunks_mut(chunk_len))
+        {
+            for (slot, &pos) in req.iter_mut().zip(pos_chunk) {
+                let (l, r) = self.child_digests(base, pos, height);
+                *slot = (pos, l, r);
+            }
+            hasher.node_digest_many(&req[..pos_chunk.len()], out_chunk);
         }
     }
 
     /// Compute digests for one height's dirty nodes via the configured strategy, overwriting
     /// `digests`, which holds one slot per position, with each position's digest.
     ///
-    /// The strategy splits the positions into batches of adjacent pairs, so every pair reaches
-    /// [`Hasher::node_digest_pair`] together and only the last batch can end in a lone node.
+    /// The strategy splits the positions into whole batches of the hasher's node batch width (or
+    /// adjacent pairs when the hasher has no wide layout), so every batch reaches
+    /// [`Hasher::node_digest_many`] or [`Hasher::node_digest_pair`] filled and only the last batch
+    /// can be partial.
     fn merkleize_level(
         &mut self,
         base: &Mem<F, D>,
@@ -742,17 +1003,18 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         height: u32,
         digests: &mut [D],
     ) {
-        let pairs = positions.len().div_ceil(2);
+        let unit = hasher.node_layout().map_or(2, |layout| layout.width.get());
+        let units = positions.len().div_ceil(unit);
         self.parent
             .strategy
-            .run_batches(pairs, NonZeroUsize::MIN, 2, |batches| {
-                // The ranges cover the pairs in order, so each takes its digests off the front.
+            .run_batches(units, NonZeroUsize::MIN, unit, |batches| {
+                // The ranges cover the units in order, so each takes its digests off the front.
                 let mut rest = &mut *digests;
                 batches.map_collect_vec(
                     |ranges| {
                         ranges.into_iter().map(move |range| {
-                            let positions =
-                                &positions[2 * range.start..positions.len().min(2 * range.end)];
+                            let positions = &positions
+                                [unit * range.start..positions.len().min(unit * range.end)];
                             let digests = rest
                                 .split_off_mut(..positions.len())
                                 .expect("range ends within the level");
@@ -1075,7 +1337,12 @@ mod tests {
     use super::*;
     #[cfg(feature = "std")]
     use crate::merkle::Graftable;
-    use crate::merkle::{Bagging::ForwardFold, hasher::Standard, mem::Mem, path};
+    use crate::merkle::{
+        Bagging::ForwardFold,
+        hasher::{HINTED_SLOTS, Hinted, Standard, Unbatched, Usable},
+        mem::Mem,
+        path,
+    };
     use alloc::collections::BTreeSet;
     use commonware_cryptography::{Sha256, sha256};
     use commonware_parallel::mocks::explore;
@@ -2492,5 +2759,329 @@ mod tests {
     #[test]
     fn mmb_add_many_hash_plan_is_exact() {
         add_many_hash_plan_is_exact::<crate::mmb::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    struct RawLeaf(Vec<u8>);
+
+    #[cfg(feature = "std")]
+    impl Write for RawLeaf {
+        fn write(&self, buf: &mut impl bytes::BufMut) {
+            buf.put_slice(&self.0);
+        }
+    }
+
+    /// Batched `add_many` matches unbatched hashing across small (streaming), large, mixed-length,
+    /// and oversized leaf ranges, on empty and non-empty bases, for both serial and parallel runs.
+    #[cfg(feature = "std")]
+    fn add_many_batched_matches_unbatched<F: Family>() {
+        let standard: H = Standard::new(ForwardFold);
+        let unbatched = Unbatched(standard.clone());
+        let usable: Standard<Usable> = Standard::new(ForwardFold);
+        let wide: Standard<Hinted<32, 3, 128, 128>> = Standard::new(ForwardFold);
+
+        // Limit 64 disables node batching (72 > 64), so `HINTED_SLOTS` counts leaf batches alone.
+        let leaf_only: Standard<Hinted<4, 2, 128, 64>> = Standard::new(ForwardFold);
+        assert!(Hasher::<F>::node_layout(&leaf_only).is_none());
+
+        // Small range (< min_width = 2) stays on the streaming path and invokes no strided hash.
+        let one = [RawLeaf(vec![0x11; 32])];
+        let empty = Mem::<F, D>::new();
+        HINTED_SLOTS.with(|s| s.set(0));
+        let b = empty
+            .new_batch()
+            .add_many(&usable, &one)
+            .merkleize(&empty, &usable);
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 0);
+        let expected = empty
+            .new_batch()
+            .add_many(&unbatched, &one)
+            .merkleize(&empty, &unbatched);
+        assert_eq!(
+            b.root(&standard, 0).unwrap(),
+            expected.root(&standard, 0).unwrap()
+        );
+
+        // Count leaf slots with internal node batching disabled.
+        let leaf_cases: [(&str, &[usize], usize); 4] = [
+            // Oversized leaf (> MAX_BATCH_LEAF_LEN) hashes directly and preserves pending batch.
+            (
+                "oversized_preserves_batch",
+                &[48, MAX_BATCH_LEAF_LEN + 1, 48],
+                2,
+            ),
+            // Unsupported length (leaf_layout == None) also leaves pending buckets untouched.
+            ("unsupported_preserves_batch", &[48, 100, 48], 2),
+            // Alternating lengths fill two independent buckets.
+            ("alternating_lengths", &[32, 48, 32, 48], 4),
+            // Once MAX_LEAF_BUCKETS distinct lengths are active, additional lengths hash directly
+            // without evicting active buckets.
+            (
+                "bucket_cap_overflow_hashes_directly",
+                &[16, 20, 24, 28, 32, 32, 16, 20, 24, 28],
+                8,
+            ),
+        ];
+        for (case, lens, expected_slots) in leaf_cases {
+            let items: Vec<RawLeaf> = lens
+                .iter()
+                .enumerate()
+                .map(|(i, &len)| RawLeaf(vec![i as u8; len]))
+                .collect();
+            let expected = empty
+                .new_batch()
+                .add_many(&unbatched, &items)
+                .merkleize(&empty, &unbatched);
+            HINTED_SLOTS.with(|s| s.set(0));
+            let actual = empty
+                .new_batch()
+                .add_many(&leaf_only, &items)
+                .merkleize(&empty, &leaf_only);
+            assert_eq!(
+                actual.root(&standard, 0).unwrap(),
+                expected.root(&standard, 0).unwrap(),
+                "{case}"
+            );
+            assert_eq!(
+                HINTED_SLOTS.with(core::cell::Cell::get),
+                expected_slots,
+                "{case}"
+            );
+        }
+
+        // Let the hasher accept larger messages to isolate the leaf buffer's size cap.
+        // Two leaves produce at most one parent, below the two-node minimum.
+        let high_limit: Standard<Hinted<4, 2, 1088, 1088>> = Standard::new(ForwardFold);
+        assert!(Hasher::<F>::leaf_layout(&high_limit, MAX_BATCH_LEAF_LEN + 1).is_some());
+        for (len, expected_slots) in [(MAX_BATCH_LEAF_LEN, 2), (MAX_BATCH_LEAF_LEN + 1, 0)] {
+            let items = [RawLeaf(vec![0x33; len]), RawLeaf(vec![0x44; len])];
+            let expected = empty
+                .new_batch()
+                .add_many(&unbatched, &items)
+                .merkleize(&empty, &unbatched);
+            HINTED_SLOTS.with(|s| s.set(0));
+            let actual = empty
+                .new_batch()
+                .add_many(&high_limit, &items)
+                .merkleize(&empty, &high_limit);
+            assert_eq!(
+                actual.root(&standard, 0).unwrap(),
+                expected.root(&standard, 0).unwrap(),
+                "cap_boundary len={len}"
+            );
+            assert_eq!(
+                HINTED_SLOTS.with(core::cell::Cell::get),
+                expected_slots,
+                "cap_boundary len={len}"
+            );
+        }
+
+        // Position-prefixed leaves exceed the hasher's limit. Only parents can use slots.
+        assert!(Hasher::<F>::leaf_layout(&usable, 128).is_none());
+        assert!(Hasher::<F>::node_layout(&usable).is_some());
+        let node_only_items: Vec<RawLeaf> = (0..16u8).map(|i| RawLeaf(vec![i; 128])).collect();
+        let expected_node_only = empty
+            .new_batch()
+            .add_many(&unbatched, &node_only_items)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        let actual_node_only = empty
+            .new_batch()
+            .add_many(&usable, &node_only_items)
+            .merkleize(&empty, &usable);
+        assert_eq!(
+            actual_node_only.root(&standard, 0).unwrap(),
+            expected_node_only.root(&standard, 0).unwrap(),
+            "internal_node_batching"
+        );
+        assert!(
+            HINTED_SLOTS.with(core::cell::Cell::get) > 0,
+            "expected strided slots from internal nodes"
+        );
+
+        // When leaves qualify for batching but no internal level reaches `node_layout.min_width`,
+        // the internal levels use pairs.
+        let min4: Standard<Hinted<4, 4, 256, 128>> = Standard::new(ForwardFold);
+        let six: Vec<RawLeaf> = (0..6u8).map(|i| RawLeaf(vec![i; 32])).collect();
+        let expected_six = empty
+            .new_batch()
+            .add_many(&unbatched, &six)
+            .merkleize(&empty, &unbatched);
+        HINTED_SLOTS.with(|s| s.set(0));
+        crate::merkle::hasher::HINTED_PAIRS.with(|p| p.set(0));
+        let actual_six = empty
+            .new_batch()
+            .add_many(&min4, &six)
+            .merkleize(&empty, &min4);
+        assert_eq!(
+            actual_six.root(&standard, 0).unwrap(),
+            expected_six.root(&standard, 0).unwrap(),
+            "below_node_min_width"
+        );
+        assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), 4);
+        assert!(crate::merkle::hasher::HINTED_PAIRS.with(core::cell::Cell::get) > 0);
+
+        // Interrupt a run with leaves beyond the buffer and hasher limits.
+        let mut mixed = Vec::new();
+        for i in 0..10u8 {
+            mixed.push(RawLeaf(vec![i; 48]));
+        }
+        mixed.push(RawLeaf(vec![0xAB; MAX_BATCH_LEAF_LEN + 17]));
+        for i in 10..25u8 {
+            mixed.push(RawLeaf(vec![i; 48]));
+        }
+        mixed.push(RawLeaf(vec![0xCD; 200]));
+        for i in 25..40u8 {
+            mixed.push(RawLeaf(vec![i; 19]));
+        }
+        mixed.push(RawLeaf(vec![0xEF; MAX_BATCH_LEAF_LEN]));
+        mixed.push(RawLeaf(Vec::new()));
+
+        let base_items: Vec<RawLeaf> = (0..13u8).map(|i| RawLeaf(vec![i; 32])).collect();
+        let mut base = Mem::<F, D>::new();
+        let seed = base
+            .new_batch()
+            .add_many(&unbatched, &base_items)
+            .merkleize(&base, &unbatched);
+        base.apply_batch(&seed).unwrap();
+
+        fn check_mixed<F: Family>(
+            start_base: &Mem<F, D>,
+            parallel: &Explorer,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            items: &[RawLeaf],
+            expected_root: D,
+            expect_slots: bool,
+        ) {
+            HINTED_SLOTS.with(|s| s.set(0));
+            let serial = start_base
+                .new_batch()
+                .add_many(hasher, items)
+                .merkleize(start_base, hasher);
+            assert_eq!(serial.root(root_hasher, 0).unwrap(), expected_root);
+            if expect_slots {
+                assert!(HINTED_SLOTS.with(core::cell::Cell::get) > 0);
+            }
+            let par = start_base
+                .new_batch_with_strategy(parallel.clone())
+                .add_many(hasher, items)
+                .merkleize(start_base, hasher);
+            assert_eq!(par.root(root_hasher, 0).unwrap(), expected_root);
+        }
+
+        let pool = mocks::pooled(NZUsize!(4), NZUsize!(8));
+        let parallel = Explorer::parallel(&pool);
+        for start_base in [&empty, &base] {
+            let expected = start_base
+                .new_batch()
+                .add_many(&unbatched, &mixed)
+                .merkleize(start_base, &unbatched);
+            let expected_root = expected.root(&standard, 0).unwrap();
+
+            check_mixed(
+                start_base,
+                &parallel,
+                &standard,
+                &standard,
+                &mixed,
+                expected_root,
+                false,
+            );
+            check_mixed(
+                start_base,
+                &parallel,
+                &usable,
+                &standard,
+                &mixed,
+                expected_root,
+                true,
+            );
+            check_mixed(
+                start_base,
+                &parallel,
+                &wide,
+                &standard,
+                &mixed,
+                expected_root,
+                true,
+            );
+        }
+    }
+
+    /// Batched `zip_nodes` / `merkleize_level` matches unbatched updates for both stack-buffered
+    /// (`width <= 16`) and heap-buffered (`width > 16`) node layouts, sequentially and in parallel.
+    fn updates_batched_zip_nodes_matches_unbatched<F: Family>() {
+        fn apply_updates<F: Family, S: Strategy>(
+            base: &Mem<F, D>,
+            strategy: S,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            updates: &[(Location<F>, D)],
+        ) -> D {
+            let mut batch = base.new_batch_with_strategy(strategy);
+            for (loc, digest) in updates {
+                batch = batch.update_leaf(hasher, *loc, digest).unwrap();
+            }
+            batch.merkleize(base, hasher).root(root_hasher, 0).unwrap()
+        }
+
+        fn check<F: Family>(
+            base: &Mem<F, D>,
+            hasher: &impl Hasher<F, Digest = D>,
+            root_hasher: &H,
+            updates: &[(Location<F>, D)],
+            expected_root: D,
+            expect_slots: bool,
+        ) {
+            HINTED_SLOTS.with(|s| s.set(0));
+            let serial = apply_updates(base, Sequential, hasher, root_hasher, updates);
+            assert_eq!(serial, expected_root);
+            if expect_slots {
+                assert!(HINTED_SLOTS.with(core::cell::Cell::get) > 0);
+            }
+            let explored = explore(|strategy| {
+                apply_updates(base, strategy.clone(), hasher, root_hasher, updates)
+            });
+            assert_eq!(explored, expected_root);
+        }
+
+        let standard: H = Standard::new(ForwardFold);
+        let unbatched = Unbatched(standard.clone());
+        let usable: Standard<Usable> = Standard::new(ForwardFold);
+        let wide: Standard<Hinted<32, 3, 128, 128>> = Standard::new(ForwardFold);
+
+        let base = build_reference::<F>(&standard, 100);
+        let updates: Vec<_> = (0..100u64)
+            .step_by(2)
+            .map(|i| (Location::new(i), standard.digest(&(i + 1000).to_be_bytes())))
+            .collect();
+        let expected_root = apply_updates(&base, Sequential, &unbatched, &standard, &updates);
+
+        check(&base, &usable, &standard, &updates, expected_root, true);
+        check(&base, &wide, &standard, &updates, expected_root, true);
+        check(&base, &standard, &standard, &updates, expected_root, false);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmr_add_many_batched_matches_unbatched() {
+        add_many_batched_matches_unbatched::<crate::mmr::Family>();
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn mmb_add_many_batched_matches_unbatched() {
+        add_many_batched_matches_unbatched::<crate::mmb::Family>();
+    }
+
+    #[test]
+    fn mmr_updates_batched_zip_nodes_matches_unbatched() {
+        updates_batched_zip_nodes_matches_unbatched::<crate::mmr::Family>();
+    }
+
+    #[test]
+    fn mmb_updates_batched_zip_nodes_matches_unbatched() {
+        updates_batched_zip_nodes_matches_unbatched::<crate::mmb::Family>();
     }
 }
