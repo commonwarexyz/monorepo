@@ -1,5 +1,4 @@
 use commonware_simd::{Neon, Simd, X86V4C};
-use core::array;
 
 /// Initial chaining words in SHA-256 digest order.
 pub const IV: [u32; 8] = [
@@ -260,8 +259,13 @@ pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
     state: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
-    let mut abcd: [S::U32x4; L] = array::from_fn(|s| state[s][0]);
-    let mut efgh: [S::U32x4; L] = array::from_fn(|s| state[s][1]);
+    let zero_init = simd.u32x4_load(&[0; 4]);
+    let mut abcd = [zero_init; L];
+    let mut efgh = [zero_init; L];
+    for s in 0..L {
+        abcd[s] = state[s][0];
+        efgh[s] = state[s][1];
+    }
 
     // SHA256H overwrites ABCD and SHA256H2 still needs the original. For short
     // groups, hide the zero from LLVM so it copies the input for SHA256H2
@@ -295,12 +299,14 @@ pub(super) fn arm_rounds<S: Neon, const L: usize, const FIXED: bool>(
     }
 
     // Add the incoming chaining words to the working state.
-    array::from_fn(|s| {
-        [
+    let mut out = [[zero_init; 2]; L];
+    for s in 0..L {
+        out[s] = [
             simd.u32x4_add(abcd[s], state[s][0]),
             simd.u32x4_add(efgh[s], state[s][1]),
-        ]
-    })
+        ];
+    }
+    out
 }
 
 /// Compresses one block per stream with SHA-NI. Both input and output use digest order.
@@ -316,8 +322,17 @@ pub fn compress_sha_ni<S: X86V4C, const L: usize>(
     w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
     // Convert at the block boundary for callers that store words in digest order.
-    let initial = state.map(|words| sha_ni_load(simd, words));
-    intel_rounds::<_, L, false>(simd, &initial, w).map(|words| sha_ni_store(simd, words))
+    let zero = simd.u32x4_load(&[0; 4]);
+    let mut initial = [[zero; 2]; L];
+    for (dst, &words) in initial.iter_mut().zip(state) {
+        *dst = sha_ni_load(simd, words);
+    }
+    let rounded = intel_rounds::<_, L, false>(simd, &initial, w);
+    let mut out = [[zero; 2]; L];
+    for (dst, words) in out.iter_mut().zip(rounded) {
+        *dst = sha_ni_store(simd, words);
+    }
+    out
 }
 
 /// Keep ABEF and CDGH in instruction order between consecutive blocks.
@@ -344,8 +359,13 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
     initial: &[[S::U32x4; 2]; L],
     mut w: [[S::U32x4; 4]; L],
 ) -> [[S::U32x4; 2]; L] {
-    let mut abef: [S::U32x4; L] = array::from_fn(|s| initial[s][0]);
-    let mut cdgh: [S::U32x4; L] = array::from_fn(|s| initial[s][1]);
+    let zero = simd.u32x4_load(&[0; 4]);
+    let mut abef = [zero; L];
+    let mut cdgh = [zero; L];
+    for s in 0..L {
+        abef[s] = initial[s][0];
+        cdgh[s] = initial[s][1];
+    }
 
     // Constant schedule indices keep the four words of each group in registers.
     // Interleave the first two rounds of every stream before the next two.
@@ -389,18 +409,21 @@ pub(super) fn intel_rounds<S: X86V4C, const L: usize, const FIXED: bool>(
     }
 
     // Feed the working words back into the corresponding chaining words.
-    array::from_fn(|s| {
-        [
+    let mut out = [[zero; 2]; L];
+    for s in 0..L {
+        out[s] = [
             simd.u32x4_add(abef[s], initial[s][0]),
             simd.u32x4_add(cdgh[s], initial[s][1]),
-        ]
-    })
+        ];
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use commonware_simd::{Operation, check_consistent, dispatch, emulated::EmulatedScalar};
+    use core::array;
 
     // Distinct chaining values and block words expose lane or register swaps.
     fn state(lane: usize) -> [u32; 8] {

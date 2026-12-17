@@ -30,6 +30,50 @@ struct Aligned32<T>(T);
 #[repr(C, align(16))]
 struct Aligned16<T>(T);
 
+/// Forces the enclosing frame to align its stack to 64 bytes for AVX-512 spills.
+#[inline(always)]
+const fn align_stack_64() {
+    let mut anchor = Aligned64(0u8);
+    let _ = core::hint::black_box(&mut anchor);
+}
+
+/// Forces the enclosing frame to align its stack to 32 bytes for AVX2 spills.
+#[inline(always)]
+const fn align_stack_32() {
+    let mut anchor = Aligned32(0u8);
+    let _ = core::hint::black_box(&mut anchor);
+}
+
+/// Prevents LLVM from hoisting loop-invariant constants (IV, keys, counters, flags, lengths)
+/// into SIMD registers across compression rounds.
+#[inline(always)]
+const fn no_hoist<T>(value: T) -> T {
+    core::hint::black_box(value)
+}
+
+/// Pins a stack buffer in memory so LLVM folds loads into vector additions instead of
+/// promoting the array into registers.
+#[inline(always)]
+const fn keep_in_mem<T: ?Sized>(buf: &T) -> &T {
+    core::hint::black_box(buf)
+}
+
+/// Marks `buf` opaque between iterations so LLVM reloads words inside the round body instead
+/// of hoisting them out.
+#[inline(always)]
+const fn barrier_mem<T: ?Sized>(buf: &mut T) {
+    let _ = core::hint::black_box(buf);
+}
+
+/// Returns a range of `count` iterations whose trip count is opaque to LLVM.
+///
+/// With `count == 1`, holding live vectors across the loop header keeps LLVM folding message
+/// loads into additions when all 32 ZMM registers are in use.
+#[inline(always)]
+const fn opaque_range(count: usize) -> core::ops::Range<usize> {
+    0..core::hint::black_box(count)
+}
+
 // Spell out the vector loads to keep them in the selected target-feature scope. A closure in
 // `array::from_fn` can introduce a call across that boundary.
 #[inline(always)]
@@ -708,7 +752,7 @@ macro_rules! round_vec_mem8_mut {
      $s4:literal, $s5:literal, $s6:literal, $s7:literal,
      $s8:literal, $s9:literal, $s10:literal, $s11:literal,
      $s12:literal, $s13:literal, $s14:literal, $s15:literal) => {{
-        let _ = core::hint::black_box(&mut *$m);
+        barrier_mem(&mut *$m);
         g2_vec_mem8!($simd, $v, $m, 0, 1, 4, 5, 8, 9, 12, 13, $s0, $s2, $s1, $s3);
         g2_vec_mem8!(
             $simd, $v, $m, 2, 3, 6, 7, 10, 11, 14, 15, $s4, $s6, $s5, $s7
@@ -735,10 +779,10 @@ fn compress_vec_mem_8_lazy<S: Simd>(
     blk_len: u32,
     flags: u32,
 ) {
-    let _ = core::hint::black_box(&mut *m);
-    let iv_ref = core::hint::black_box(&IV);
-    let t_lo_ref: &[u32; 8] = core::hint::black_box(t_lo);
-    let t_hi_ref: &[u32; 8] = core::hint::black_box(t_hi);
+    barrier_mem(&mut *m);
+    let iv_ref = no_hoist(&IV);
+    let t_lo_ref: &[u32; 8] = no_hoist(t_lo);
+    let t_hi_ref: &[u32; 8] = no_hoist(t_hi);
     let mut v = [
         cv[0],
         cv[1],
@@ -760,8 +804,8 @@ fn compress_vec_mem_8_lazy<S: Simd>(
     g2_vec_mem8!(simd, v, m, 0, 1, 4, 5, 8, 9, 12, 13, 0, 2, 1, 3);
     v[10] = simd.u32_splat(iv_ref[2]);
     v[11] = simd.u32_splat(iv_ref[3]);
-    v[14] = simd.u32_splat(core::hint::black_box(blk_len));
-    v[15] = simd.u32_splat(core::hint::black_box(flags));
+    v[14] = simd.u32_splat(no_hoist(blk_len));
+    v[15] = simd.u32_splat(no_hoist(flags));
     g2_vec_mem8!(simd, v, m, 2, 3, 6, 7, 10, 11, 14, 15, 4, 6, 5, 7);
     g2_vec_mem8!(simd, v, m, 0, 1, 5, 6, 10, 11, 15, 12, 8, 10, 9, 11);
     g2_vec_mem8!(simd, v, m, 2, 3, 7, 4, 8, 9, 13, 14, 12, 14, 13, 15);
@@ -1446,13 +1490,13 @@ fn compress_vec_2x_rolled_compact<S: X86V4C>(
     blk_len: u32,
     flags: u32,
 ) {
-    let iv_p: &[u32; 8] = core::hint::black_box(&IV);
+    let iv_p: &[u32; 8] = no_hoist(&IV);
     let iv0 = simd.u32_splat(iv_p[0]);
     let iv1 = simd.u32_splat(iv_p[1]);
     let iv2 = simd.u32_splat(iv_p[2]);
     let iv3 = simd.u32_splat(iv_p[3]);
     let zero = simd.u32_splat(0);
-    let vlen = simd.u32_splat(core::hint::black_box(blk_len));
+    let vlen = simd.u32_splat(no_hoist(blk_len));
     let vfl = simd.u32_splat(flags);
     let mut va = [
         cv_a[0], cv_a[1], cv_a[2], cv_a[3], cv_a[4], cv_a[5], cv_a[6], cv_a[7], iv0, iv1, iv2, iv3,
@@ -1462,8 +1506,8 @@ fn compress_vec_2x_rolled_compact<S: X86V4C>(
         cv_b[0], cv_b[1], cv_b[2], cv_b[3], cv_b[4], cv_b[5], cv_b[6], cv_b[7], iv0, iv1, iv2, iv3,
         zero, zero, vlen, vfl,
     ];
-    for row in core::hint::black_box(&MSG_SCHEDULE_OFF16[..]) {
-        let _ = core::hint::black_box(m_ab);
+    for row in no_hoist(&MSG_SCHEDULE_OFF16[..]) {
+        let _ = keep_in_mem(m_ab);
         g1_vec_mem_compact(
             simd,
             &mut va,
@@ -1679,16 +1723,16 @@ fn compress_vec_2x_rolled_ctr<S: X86V4C>(
     blk_len: u32,
     flags: u32,
 ) {
-    let iv_p: &[u32; 8] = core::hint::black_box(&IV);
+    let iv_p: &[u32; 8] = no_hoist(&IV);
     let iv0 = simd.u32_splat(iv_p[0]);
     let iv1 = simd.u32_splat(iv_p[1]);
     let iv2 = simd.u32_splat(iv_p[2]);
     let iv3 = simd.u32_splat(iv_p[3]);
-    let t_lo_a_ref: &[u32; 16] = core::hint::black_box(t_lo_a);
-    let t_hi_a_ref: &[u32; 16] = core::hint::black_box(t_hi_a);
-    let t_lo_b_ref: &[u32; 16] = core::hint::black_box(t_lo_b);
-    let t_hi_b_ref: &[u32; 16] = core::hint::black_box(t_hi_b);
-    let vlen = simd.u32_splat(core::hint::black_box(blk_len));
+    let t_lo_a_ref: &[u32; 16] = no_hoist(t_lo_a);
+    let t_hi_a_ref: &[u32; 16] = no_hoist(t_hi_a);
+    let t_lo_b_ref: &[u32; 16] = no_hoist(t_lo_b);
+    let t_hi_b_ref: &[u32; 16] = no_hoist(t_hi_b);
+    let vlen = simd.u32_splat(no_hoist(blk_len));
     let vfl = simd.u32_splat(flags);
     let mut va = [
         cv_a[0],
@@ -1726,8 +1770,8 @@ fn compress_vec_2x_rolled_ctr<S: X86V4C>(
         vlen,
         vfl,
     ];
-    for row in core::hint::black_box(&MSG_SCHEDULE_OFF16[..]) {
-        let _ = core::hint::black_box(m_ab);
+    for row in no_hoist(&MSG_SCHEDULE_OFF16[..]) {
+        let _ = keep_in_mem(m_ab);
         g1_vec_mem_compact(
             simd,
             &mut va,
@@ -1987,7 +2031,7 @@ fn compress_vec_2x_rolled<S: X86V4C>(
 
     // The single iteration keeps the state live across the loop boundary. This encourages the
     // compiler to fold message loads into additions under register pressure.
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem, simd, va, vb ; m_ab);
     }
     for i in 0..8 {
@@ -2025,7 +2069,7 @@ fn compress_vec_2x<S: X86V4C>(
         cv_b[0], cv_b[1], cv_b[2], cv_b[3], cv_b[4], cv_b[5], cv_b[6], cv_b[7], iv0, iv1, iv2, iv3,
         t_lo_b, t_hi_b, vlen, vfl,
     ];
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem, simd, va, vb ; m_ab);
     }
     for i in 0..8 {
@@ -2059,10 +2103,10 @@ fn compress_vec_2x_xof<S: X86V4C>(
         cva[0], cva[1], cva[2], cva[3], cva[4], cva[5], cva[6], cva[7], iv[0], iv[1], iv[2], iv[3],
         t_lo_b, t_hi_b, blk_len, flags,
     ];
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem, simd, va, vb ; m_ab);
     }
-    let cv_out = core::hint::black_box(cv_words);
+    let cv_out = no_hoist(cv_words);
     let mut out_a = [va[0]; 16];
     let mut out_b = [vb[0]; 16];
     for i in 0..8 {
@@ -2231,7 +2275,7 @@ fn compress_vec_2x_8b_general<S: X86V4C>(
         cv_b[0], cv_b[1], cv_b[2], cv_b[3], cv_b[4], cv_b[5], cv_b[6], cv_b[7], iv0, iv1, iv2, iv3,
         zero, zero, vlen, vfl,
     ];
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem_8b, simd, va, vb ; m_ab);
     }
     for i in 0..8 {
@@ -2397,7 +2441,7 @@ fn compress_vec_2x_32b_root_len<S: X86V4C>(
         simd.u32_splat(CHUNK_START | CHUNK_END | ROOT),
     ];
     let mut vb = va;
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem_32b, simd, va, vb ; m_ab);
     }
     let mut cv_a = [va[0]; 8];
@@ -2439,7 +2483,7 @@ fn compress_vec_2x_32b_general<S: X86V4C>(
         cv_b[0], cv_b[1], cv_b[2], cv_b[3], cv_b[4], cv_b[5], cv_b[6], cv_b[7], iv0, iv1, iv2, iv3,
         zero, zero, vlen, vfl,
     ];
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem_32b, simd, va, vb ; m_ab);
     }
     for i in 0..8 {
@@ -2474,7 +2518,7 @@ fn compress_vec_2x_64b_root_len<S: X86V4C>(
         simd.u32_splat(CHUNK_START | CHUNK_END | ROOT),
     ];
     let mut vb = va;
-    for _ in 0..core::hint::black_box(1usize) {
+    for _ in opaque_range(1) {
         unroll_rounds!(round_vec_2x_mem, simd, va, vb ; m_ab);
     }
     let mut cv_a = [va[0]; 8];
@@ -2944,7 +2988,7 @@ fn compress_9x_hybrid_arm_v9_32b<S: ArmV9>(
         scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7], IV[0], IV[1], IV[2], IV[3],
         0, 0, 32, s_flags,
     ];
-    for row in core::hint::black_box(&MSG_SCHEDULE_OFF4_LO8[..]) {
+    for row in no_hoist(&MSG_SCHEDULE_OFF4_LO8[..]) {
         g8_arm_v9_dyn!(
             simd, va, vb, m_ab, 36, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, row[0],
             row[2], row[4], row[6], row[1], row[3], row[5], row[7]
@@ -3064,7 +3108,7 @@ fn compress_9x_hybrid_arm_v9<S: ArmV9>(
         scv[0], scv[1], scv[2], scv[3], scv[4], scv[5], scv[6], scv[7], IV[0], IV[1], IV[2], IV[3],
         0, 0, s_len, s_flags,
     ];
-    for row in core::hint::black_box(&MSG_SCHEDULE_OFF4[..]) {
+    for row in no_hoist(&MSG_SCHEDULE_OFF4[..]) {
         g8_arm_v9_dyn!(
             simd, va, vb, m_ab, 64, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, row[0],
             row[2], row[4], row[6], row[1], row[3], row[5], row[7]
@@ -3951,15 +3995,15 @@ fn hash_16_chunks_x86_v4c<S: X86V4C>(
             ],
         );
         let bf = flags | if b == 0 { CHUNK_START } else { 0 } | if b == 15 { CHUNK_END } else { 0 };
-        let iv_ref: &[u32; 8] = core::hint::black_box(&IV);
+        let iv_ref: &[u32; 8] = no_hoist(&IV);
         let iv = [
             simd.u32_splat(iv_ref[0]),
             simd.u32_splat(iv_ref[1]),
             simd.u32_splat(iv_ref[2]),
             simd.u32_splat(iv_ref[3]),
         ];
-        let t_lo_ref: &[u32; 16] = core::hint::black_box(&t_lo.0);
-        let t_hi_ref: &[u32; 16] = core::hint::black_box(&t_hi.0);
+        let t_lo_ref: &[u32; 16] = no_hoist(&t_lo.0);
+        let t_hi_ref: &[u32; 16] = no_hoist(&t_hi.0);
         compress_vec(
             simd,
             &mut cv,
@@ -3967,7 +4011,7 @@ fn hash_16_chunks_x86_v4c<S: X86V4C>(
             &m,
             simd.u32_load(t_lo_ref),
             simd.u32_load(t_hi_ref),
-            simd.u32_splat(core::hint::black_box(64u32)),
+            simd.u32_splat(no_hoist(64u32)),
             simd.u32_splat(bf),
         );
     }
@@ -4007,15 +4051,15 @@ fn hash_8_chunks_x86_v4c<S: X86V4C>(
             ],
         );
         let bf = flags | if b == 0 { CHUNK_START } else { 0 } | if b == 15 { CHUNK_END } else { 0 };
-        let iv_ref: &[u32; 8] = core::hint::black_box(&IV);
+        let iv_ref: &[u32; 8] = no_hoist(&IV);
         let iv = [
             simd.u32_splat(iv_ref[0]),
             simd.u32_splat(iv_ref[1]),
             simd.u32_splat(iv_ref[2]),
             simd.u32_splat(iv_ref[3]),
         ];
-        let t_lo_ref: &[u32; 16] = core::hint::black_box(&t_lo.0);
-        let t_hi_ref: &[u32; 16] = core::hint::black_box(&t_hi.0);
+        let t_lo_ref: &[u32; 16] = no_hoist(&t_lo.0);
+        let t_hi_ref: &[u32; 16] = no_hoist(&t_hi.0);
         compress_vec(
             simd,
             &mut cv,
@@ -4023,7 +4067,7 @@ fn hash_8_chunks_x86_v4c<S: X86V4C>(
             &m,
             simd.u32_load(t_lo_ref),
             simd.u32_load(t_hi_ref),
-            simd.u32_splat(core::hint::black_box(64u32)),
+            simd.u32_splat(no_hoist(64u32)),
             simd.u32_splat(bf),
         );
     }
@@ -4054,15 +4098,15 @@ fn hash_4_chunks_x86_v4c<S: X86V4C>(
     for b in 0..16 {
         let m = load_transpose_4x16(simd, [&c0[b], &c1[b], &c2[b], &c3[b]]);
         let bf = flags | if b == 0 { CHUNK_START } else { 0 } | if b == 15 { CHUNK_END } else { 0 };
-        let iv_ref: &[u32; 8] = core::hint::black_box(&IV);
+        let iv_ref: &[u32; 8] = no_hoist(&IV);
         let iv4 = [
             simd.u32x4_load(&[iv_ref[0]; 4]),
             simd.u32x4_load(&[iv_ref[1]; 4]),
             simd.u32x4_load(&[iv_ref[2]; 4]),
             simd.u32x4_load(&[iv_ref[3]; 4]),
         ];
-        let t_lo_ref: &[u32; 4] = core::hint::black_box(&t_lo.0);
-        let t_hi_ref: &[u32; 4] = core::hint::black_box(&t_hi.0);
+        let t_lo_ref: &[u32; 4] = no_hoist(&t_lo.0);
+        let t_hi_ref: &[u32; 4] = no_hoist(&t_hi.0);
         compress_4x_u32x4_lockstep(
             simd,
             &mut cv,
@@ -4070,7 +4114,7 @@ fn hash_4_chunks_x86_v4c<S: X86V4C>(
             &m,
             simd.u32x4_load(t_lo_ref),
             simd.u32x4_load(t_hi_ref),
-            simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
+            simd.u32x4_load(&[no_hoist(64u32); 4]),
             simd.u32x4_load(&[bf; 4]),
         );
     }
@@ -4092,8 +4136,7 @@ fn exec_hash_n32_chunks_to_packed<S: X86V4C, const PF: bool>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
+            align_stack_64();
             let mut m_ab = Aligned64([0u32; 512]);
             let mut t_lo_a = Aligned64([0u32; 16]);
             let mut t_hi_a = Aligned64([0u32; 16]);
@@ -4136,7 +4179,7 @@ fn exec_hash_n32_chunks_to_packed<S: X86V4C, const PF: bool>(
                 }
 
                 // Advance all 32 chunks one block at a time.
-                let mut cv_a = splat_cv8(simd, core::hint::black_box(key));
+                let mut cv_a = splat_cv8(simd, no_hoist(key));
                 let mut cv_b = cv_a;
                 for b in 0..16 {
                     let (pfa, pfb, pf_b) = if PF && b + 4 < 16 {
@@ -4238,8 +4281,8 @@ fn exec_reduce_16_packed_to_cv<S: X86V4C>(
             ];
 
             // Finish the subtree with row-wise compression.
-            let key_row: &[u32; 8] = core::hint::black_box(key);
-            let iv_row: &[u32; 8] = core::hint::black_box(&IV);
+            let key_row: &[u32; 8] = no_hoist(key);
+            let iv_row: &[u32; 8] = no_hoist(&IV);
             let k0_arr: [u32; 4] = key_row[0..4].try_into().unwrap();
             let k1_arr: [u32; 4] = key_row[4..8].try_into().unwrap();
             let iv_arr: [u32; 4] = iv_row[0..4].try_into().unwrap();
@@ -4281,8 +4324,7 @@ fn exec_reduce_packed_inplace<S: X86V4C>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
+            align_stack_64();
 
             // Each write lands in a group that has already been read.
             // packed[2*i], packed[2*i + 1] -> packed[i]
@@ -4290,7 +4332,7 @@ fn exec_reduce_packed_inplace<S: X86V4C>(
             while cur_len >= 2 {
                 let half = cur_len / 2;
                 for i in 0..half {
-                    let mut cv_a = splat_cv8(simd, core::hint::black_box(key));
+                    let mut cv_a = splat_cv8(simd, no_hoist(key));
                     let mut cv_b = cv_a;
                     {
                         let m_ab: &[u32; 512] =
@@ -4372,7 +4414,7 @@ impl<S: Simd> Operation<S> for Compress32ParentsOp<'_> {
         transpose_16x16_pairs_into(simd, self.pairs_a, ma_dst.try_into().unwrap());
         transpose_16x16_pairs_into(simd, self.pairs_b, mb_dst.try_into().unwrap());
         let zero = Aligned64([0u32; 16]);
-        let key_ref: &[u32; 8] = core::hint::black_box(self.key);
+        let key_ref: &[u32; 8] = no_hoist(self.key);
         let mut cv_a = splat_cv8(simd, key_ref);
         let mut cv_b = cv_a;
         compress_vec_2x_rolled(
@@ -4616,7 +4658,7 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
     }
 
     while idx + 4 <= count {
-        let mut cv = splat_cv8_u32x4(simd, core::hint::black_box(key));
+        let mut cv = splat_cv8_u32x4(simd, no_hoist(key));
         let m = load_transpose_4x16(
             simd,
             [
@@ -4626,14 +4668,14 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
                 &pairs[idx + 3],
             ],
         );
-        let iv_ref = core::hint::black_box(&IV);
+        let iv_ref = no_hoist(&IV);
         let iv4 = [
             simd.u32x4_load(&[iv_ref[0]; 4]),
             simd.u32x4_load(&[iv_ref[1]; 4]),
             simd.u32x4_load(&[iv_ref[2]; 4]),
             simd.u32x4_load(&[iv_ref[3]; 4]),
         ];
-        let zero4 = simd.u32x4_load(&[core::hint::black_box(0u32); 4]);
+        let zero4 = simd.u32x4_load(&[no_hoist(0u32); 4]);
         compress_4x_u32x4_lockstep(
             simd,
             &mut cv,
@@ -4641,8 +4683,8 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
             &m,
             zero4,
             zero4,
-            simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-            simd.u32x4_load(&[core::hint::black_box(flags); 4]),
+            simd.u32x4_load(&[no_hoist(64u32); 4]),
+            simd.u32x4_load(&[no_hoist(flags); 4]),
         );
         store_transpose_4x8(simd, &cv, &mut out_cvs[idx..idx + 4]);
         idx += 4;
@@ -4650,21 +4692,21 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
 
     if count - idx >= 2 {
         let take = count - idx;
-        let mut cv = splat_cv8_u32x4(simd, core::hint::black_box(key));
+        let mut cv = splat_cv8_u32x4(simd, no_hoist(key));
         let p2 = if take == 3 {
             &pairs[idx + 2]
         } else {
             &pairs[idx]
         };
         let m = load_transpose_4x16(simd, [&pairs[idx], &pairs[idx + 1], p2, &pairs[idx]]);
-        let iv_ref = core::hint::black_box(&IV);
+        let iv_ref = no_hoist(&IV);
         let iv4 = [
             simd.u32x4_load(&[iv_ref[0]; 4]),
             simd.u32x4_load(&[iv_ref[1]; 4]),
             simd.u32x4_load(&[iv_ref[2]; 4]),
             simd.u32x4_load(&[iv_ref[3]; 4]),
         ];
-        let zero4 = simd.u32x4_load(&[core::hint::black_box(0u32); 4]);
+        let zero4 = simd.u32x4_load(&[no_hoist(0u32); 4]);
         compress_4x_u32x4_lockstep(
             simd,
             &mut cv,
@@ -4672,8 +4714,8 @@ fn compress_parents_in_x86_v4c<S: X86V4C, const ALLOW_32: bool>(
             &m,
             zero4,
             zero4,
-            simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-            simd.u32x4_load(&[core::hint::black_box(flags); 4]),
+            simd.u32x4_load(&[no_hoist(64u32); 4]),
+            simd.u32x4_load(&[no_hoist(flags); 4]),
         );
         let mut out4 = [[0u8; 32]; 4];
         store_transpose_4x8(simd, &cv, &mut out4);
@@ -4841,28 +4883,28 @@ fn compress_parents_in_arm_v9<S: ArmV9>(
         }
         let mut scv = *key;
         let sm = words_from_le_bytes_64(&pairs[idx + 8]);
-        let key_ref = core::hint::black_box(key);
+        let key_ref = no_hoist(key);
         let mut cv_a = splat_cv8_u32x4(simd, key_ref);
         let mut cv_b = splat_cv8_u32x4(simd, key_ref);
-        let iv_ref = core::hint::black_box(&IV);
+        let iv_ref = no_hoist(&IV);
         let iv = [
             simd.u32x4_load(&[iv_ref[0]; 4]),
             simd.u32x4_load(&[iv_ref[1]; 4]),
             simd.u32x4_load(&[iv_ref[2]; 4]),
             simd.u32x4_load(&[iv_ref[3]; 4]),
         ];
-        let m_ab_mem = core::hint::black_box(&m_ab.0);
+        let m_ab_mem = keep_in_mem(&m_ab.0);
         compress_9x_hybrid_arm_v9(
             simd,
             &mut cv_a,
             &mut cv_b,
             &iv,
             m_ab_mem,
-            simd.u32x4_load(&[core::hint::black_box(0u32); 4]),
-            simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-            simd.u32x4_load(&[core::hint::black_box(flags); 4]),
+            simd.u32x4_load(&[no_hoist(0u32); 4]),
+            simd.u32x4_load(&[no_hoist(64u32); 4]),
+            simd.u32x4_load(&[no_hoist(flags); 4]),
             &mut scv,
-            core::hint::black_box(&sm),
+            keep_in_mem(&sm),
             64,
             flags,
         );
@@ -5001,13 +5043,13 @@ fn hash_4_chunks_u32x4<S: Simd>(
         t_lo_arr.0[l] = c as u32;
         t_hi_arr.0[l] = (c >> 32) as u32;
     }
-    let mut cv = splat_cv8_u32x4(simd, core::hint::black_box(key));
+    let mut cv = splat_cv8_u32x4(simd, no_hoist(key));
     let mut m_buf = Aligned16([0u32; 64]);
     let c0 = chunks[0].as_chunks::<64>().0;
     let c1 = chunks[1].as_chunks::<64>().0;
     let c2 = chunks[2].as_chunks::<64>().0;
     let c3 = chunks[3].as_chunks::<64>().0;
-    let n_blocks = core::hint::black_box(16usize);
+    let n_blocks = no_hoist(16usize);
     let mut bf_start = flags | CHUNK_START;
     for b in 0..n_blocks {
         if b + 2 < 16 {
@@ -5019,7 +5061,7 @@ fn hash_4_chunks_u32x4<S: Simd>(
         load_transpose_4x16_into(simd, [&c0[b], &c1[b], &c2[b], &c3[b]], &mut m_buf.0);
         let bf = bf_start | if b == 15 { CHUNK_END } else { 0 };
         bf_start = flags;
-        let iv_ref = core::hint::black_box(&IV);
+        let iv_ref = no_hoist(&IV);
         let iv = [
             simd.u32x4_load(&[iv_ref[0]; 4]),
             simd.u32x4_load(&[iv_ref[1]; 4]),
@@ -5030,10 +5072,10 @@ fn hash_4_chunks_u32x4<S: Simd>(
             simd,
             &mut cv,
             &iv,
-            core::hint::black_box(&m_buf.0),
-            simd.u32x4_load(core::hint::black_box(&t_lo_arr.0)),
-            simd.u32x4_load(core::hint::black_box(&t_hi_arr.0)),
-            simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
+            keep_in_mem(&m_buf.0),
+            simd.u32x4_load(no_hoist(&t_lo_arr.0)),
+            simd.u32x4_load(no_hoist(&t_hi_arr.0)),
+            simd.u32x4_load(&[no_hoist(64u32); 4]),
             simd.u32x4_load(&[bf; 4]),
         );
     }
@@ -5056,7 +5098,7 @@ fn hash_8_chunks_portable8<S: Simd>(
         t_lo_arr.0[l] = c as u32;
         t_hi_arr.0[l] = (c >> 32) as u32;
     }
-    let mut cv = splat_cv8(simd, core::hint::black_box(key));
+    let mut cv = splat_cv8(simd, no_hoist(key));
     let mut m_buf = Aligned32([0u32; 128]);
     let c0 = chunks[0].as_chunks::<64>().0;
     let c1 = chunks[1].as_chunks::<64>().0;
@@ -5066,7 +5108,7 @@ fn hash_8_chunks_portable8<S: Simd>(
     let c5 = chunks[5].as_chunks::<64>().0;
     let c6 = chunks[6].as_chunks::<64>().0;
     let c7 = chunks[7].as_chunks::<64>().0;
-    let n_blocks = core::hint::black_box(16usize);
+    let n_blocks = no_hoist(16usize);
     let mut bf_start = flags | CHUNK_START;
     for b in 0..n_blocks {
         if b + 2 < 16 {
@@ -5088,7 +5130,7 @@ fn hash_8_chunks_portable8<S: Simd>(
         );
         let bf = bf_start | if b == 15 { CHUNK_END } else { 0 };
         bf_start = flags;
-        let iv_ref = core::hint::black_box(&IV);
+        let iv_ref = no_hoist(&IV);
         let iv = [
             simd.u32_splat(iv_ref[0]),
             simd.u32_splat(iv_ref[1]),
@@ -5099,10 +5141,10 @@ fn hash_8_chunks_portable8<S: Simd>(
             simd,
             &mut cv,
             &iv,
-            core::hint::black_box(&m_buf.0),
-            simd.u32_load(core::hint::black_box(&t_lo_arr.0)),
-            simd.u32_load(core::hint::black_box(&t_hi_arr.0)),
-            simd.u32_splat(core::hint::black_box(64u32)),
+            keep_in_mem(&m_buf.0),
+            simd.u32_load(no_hoist(&t_lo_arr.0)),
+            simd.u32_load(no_hoist(&t_hi_arr.0)),
+            simd.u32_splat(no_hoist(64u32)),
             simd.u32_splat(bf),
         );
     }
@@ -5644,24 +5686,24 @@ fn compress_parents_in_portable<S: Simd>(
                 ],
                 &mut m_buf.0,
             );
-            let mut cv = splat_cv8(simd, core::hint::black_box(key));
-            let iv_ref = core::hint::black_box(&IV);
+            let mut cv = splat_cv8(simd, no_hoist(key));
+            let iv_ref = no_hoist(&IV);
             let iv = [
                 simd.u32_splat(iv_ref[0]),
                 simd.u32_splat(iv_ref[1]),
                 simd.u32_splat(iv_ref[2]),
                 simd.u32_splat(iv_ref[3]),
             ];
-            let zero = simd.u32_splat(core::hint::black_box(0u32));
+            let zero = simd.u32_splat(no_hoist(0u32));
             compress_vec_mem_8(
                 simd,
                 &mut cv,
                 &iv,
-                core::hint::black_box(&m_buf.0),
+                keep_in_mem(&m_buf.0),
                 zero,
                 zero,
-                simd.u32_splat(core::hint::black_box(64u32)),
-                simd.u32_splat(core::hint::black_box(flags)),
+                simd.u32_splat(no_hoist(64u32)),
+                simd.u32_splat(no_hoist(flags)),
             );
             store_transpose_8x8_portable(simd, &cv, dst);
         }
@@ -5674,24 +5716,24 @@ fn compress_parents_in_portable<S: Simd>(
         let out_groups = out[idx..].as_chunks_mut::<4>().0;
         for (inp, dst) in in_groups.iter().zip(out_groups.iter_mut()) {
             load_transpose_4x16_into(simd, [&inp[0], &inp[1], &inp[2], &inp[3]], &mut m_buf.0);
-            let mut cv = splat_cv8_u32x4(simd, core::hint::black_box(key));
-            let iv_ref = core::hint::black_box(&IV);
+            let mut cv = splat_cv8_u32x4(simd, no_hoist(key));
+            let iv_ref = no_hoist(&IV);
             let iv = [
                 simd.u32x4_load(&[iv_ref[0]; 4]),
                 simd.u32x4_load(&[iv_ref[1]; 4]),
                 simd.u32x4_load(&[iv_ref[2]; 4]),
                 simd.u32x4_load(&[iv_ref[3]; 4]),
             ];
-            let zero = simd.u32x4_load(&[core::hint::black_box(0u32); 4]);
+            let zero = simd.u32x4_load(&[no_hoist(0u32); 4]);
             compress_4x_u32x4_mem(
                 simd,
                 &mut cv,
                 &iv,
-                core::hint::black_box(&m_buf.0),
+                keep_in_mem(&m_buf.0),
                 zero,
                 zero,
-                simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-                simd.u32x4_load(&[core::hint::black_box(flags); 4]),
+                simd.u32x4_load(&[no_hoist(64u32); 4]),
+                simd.u32x4_load(&[no_hoist(flags); 4]),
             );
             store_transpose_4x8(simd, &cv, dst);
         }
@@ -6175,7 +6217,7 @@ fn reduce_8_cvs_rowwise_zmm<S: X86V4C>(
     let m1 = simd.u32_shuffle_groups::<0x88>(cv_a1, cv_b1);
     let m2 = simd.u32_shuffle_groups::<0xDD>(cv_a0, cv_b0);
     let m3 = simd.u32_shuffle_groups::<0xDD>(cv_a1, cv_b1);
-    let seven = core::hint::black_box(7usize);
+    let seven = no_hoist(7usize);
     let r3_p = broadcast_quad_zmm(simd, &[0, 0, 64, parent_flags]);
     let (p4_0, p4_1) = compress_4_rowwise_zmm(
         simd,
@@ -6256,8 +6298,7 @@ fn hash_pow2_to_cv_x86_v4c<S: X86V4C>(
 ) -> [u8; 32] {
     let n = chunks.len();
     debug_assert!((32..=MAX_REC_CHUNKS_X86_V4C).contains(&n) && n.is_power_of_two());
-    let mut align_anchor = Aligned32(0u8);
-    let _ = core::hint::black_box(&mut align_anchor);
+    align_stack_32();
     let parent_flags = flags | PARENT;
     let blocks32 = chunks.as_chunks::<32>().0;
 
@@ -6384,8 +6425,7 @@ fn hash_4_chunks_tree_x86_v4c<S: X86V4C>(
     flags: u32,
     is_root: bool,
 ) -> [u8; 32] {
-    let mut align_anchor = Aligned32(0u8);
-    let _ = core::hint::black_box(&mut align_anchor);
+    align_stack_32();
     let parent_flags = flags | PARENT;
     let final_flags = if is_root {
         parent_flags | ROOT
@@ -6439,7 +6479,7 @@ fn hash_4_chunks_tree_x86_v4c<S: X86V4C>(
     let blks1 = full_chunks[1].as_chunks::<64>().0;
     let blks2 = full_chunks[2].as_chunks::<64>().0;
     let blks3 = full_chunks[3].as_chunks::<64>().0;
-    let seven = core::hint::black_box(7usize);
+    let seven = no_hoist(7usize);
     for b in 0..16 {
         let r3 = if b == 0 {
             r3_start
@@ -6476,8 +6516,7 @@ fn hash_8_chunks_tree_x86_v4c<S: X86V4C>(
     is_root: bool,
 ) -> [u8; 32] {
     let full_chunks = input.as_chunks::<1024>().0;
-    let mut align_anchor = Aligned32(0u8);
-    let _ = core::hint::black_box(&mut align_anchor);
+    align_stack_32();
     let parent_flags = flags | PARENT;
     let final_flags = if is_root {
         parent_flags | ROOT
@@ -6634,8 +6673,7 @@ fn hash_16_chunks_to_cv_portable8<S: Simd>(
     for (h, (sub, dst)) in halves.iter().zip(out_halves.iter_mut()).enumerate() {
         hash_8_chunks_portable8(simd, key, sub, base_counter + (h * 8) as u64, flags, dst);
     }
-    let mut align_anchor = Aligned32(0u8);
-    let _ = core::hint::black_box(&mut align_anchor);
+    align_stack_32();
     let parent_flags = flags | PARENT;
     let mut p8 = [[0u8; 32]; 8];
     compress_parents_in_portable(
@@ -7012,8 +7050,6 @@ impl<S: Simd> Operation<S> for HashPairs64BulkOp<'_> {
     where
         S: X86V4C,
     {
-        let mut align_anchor = Aligned64(0u8);
-        let _ = core::hint::black_box(&mut align_anchor);
         let in_groups = self.pairs.as_chunks::<32>().0;
         let out_groups = self.outputs.as_chunks_mut::<32>().0;
         for (inp, out) in in_groups.iter().zip(out_groups.iter_mut()) {
@@ -7247,8 +7283,6 @@ impl<S: Simd> Operation<S> for HashMany32BulkOp<'_> {
     where
         S: X86V4C,
     {
-        let mut align_anchor = Aligned64(0u8);
-        let _ = core::hint::black_box(&mut align_anchor);
         let in_groups = self.inputs.as_chunks::<32>().0;
         let out_groups = self.outputs.as_chunks_mut::<32>().0;
         for (inp, out) in in_groups.iter().zip(out_groups.iter_mut()) {
@@ -7330,7 +7364,7 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
                     ],
                     &mut m_buf.0,
                 );
-                let iv_ref = core::hint::black_box(&IV);
+                let iv_ref = no_hoist(&IV);
                 let mut cv = splat_cv8(simd, iv_ref);
                 let iv = [
                     simd.u32_splat(iv_ref[0]),
@@ -7338,16 +7372,16 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
                     simd.u32_splat(iv_ref[2]),
                     simd.u32_splat(iv_ref[3]),
                 ];
-                let zero = simd.u32_splat(core::hint::black_box(0u32));
+                let zero = simd.u32_splat(no_hoist(0u32));
                 compress_vec_mem_8_32b(
                     simd,
                     &mut cv,
                     &iv,
-                    core::hint::black_box(&m_buf.0),
+                    keep_in_mem(&m_buf.0),
                     zero,
                     zero,
-                    simd.u32_splat(core::hint::black_box(32u32)),
-                    simd.u32_splat(core::hint::black_box(fl)),
+                    simd.u32_splat(no_hoist(32u32)),
+                    simd.u32_splat(no_hoist(fl)),
                 );
                 store_transpose_8x8_portable(simd, &cv, dst);
             }
@@ -7363,7 +7397,7 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
                 for w in 0..8 {
                     simd.u32x4_store(lo[w], &mut m_buf.0[w * 4..w * 4 + 4]);
                 }
-                let iv_ref = core::hint::black_box(&IV);
+                let iv_ref = no_hoist(&IV);
                 let mut cv = splat_cv8_u32x4(simd, iv_ref);
                 let iv = [
                     simd.u32x4_load(&[iv_ref[0]; 4]),
@@ -7371,16 +7405,16 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
                     simd.u32x4_load(&[iv_ref[2]; 4]),
                     simd.u32x4_load(&[iv_ref[3]; 4]),
                 ];
-                let zero = simd.u32x4_load(&[core::hint::black_box(0u32); 4]);
+                let zero = simd.u32x4_load(&[no_hoist(0u32); 4]);
                 compress_4x_u32x4_mem(
                     simd,
                     &mut cv,
                     &iv,
-                    core::hint::black_box(&m_buf.0),
+                    keep_in_mem(&m_buf.0),
                     zero,
                     zero,
-                    simd.u32x4_load(&[core::hint::black_box(32u32); 4]),
-                    simd.u32x4_load(&[core::hint::black_box(fl); 4]),
+                    simd.u32x4_load(&[no_hoist(32u32); 4]),
+                    simd.u32x4_load(&[no_hoist(fl); 4]),
                 );
                 store_transpose_4x8(simd, &cv, dst);
             }
@@ -7457,8 +7491,8 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
         // start at word offsets 32 and 68.
         while idx + 9 <= count {
             let mut m_ab = Aligned16([0u32; 72]);
-            let mut cv_a = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
-            let mut cv_b = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
+            let mut cv_a = splat_cv8_u32x4(simd, no_hoist(&IV));
+            let mut cv_b = splat_cv8_u32x4(simd, no_hoist(&IV));
             let m_a = load_transpose_4x8(
                 simd,
                 [
@@ -7488,25 +7522,25 @@ impl<S: Simd> Operation<S> for HashMany32Op<'_> {
             let sm = [
                 sm8[0], sm8[1], sm8[2], sm8[3], sm8[4], sm8[5], sm8[6], sm8[7], 0,
             ];
-            let iv_ref = core::hint::black_box(&IV);
+            let iv_ref = no_hoist(&IV);
             let iv = [
                 simd.u32x4_load(&[iv_ref[0]; 4]),
                 simd.u32x4_load(&[iv_ref[1]; 4]),
                 simd.u32x4_load(&[iv_ref[2]; 4]),
                 simd.u32x4_load(&[iv_ref[3]; 4]),
             ];
-            let m_ab_mem = core::hint::black_box(&m_ab.0);
+            let m_ab_mem = keep_in_mem(&m_ab.0);
             compress_9x_hybrid_arm_v9_32b(
                 simd,
                 &mut cv_a,
                 &mut cv_b,
                 &iv,
                 m_ab_mem,
-                simd.u32x4_load(&[core::hint::black_box(0u32); 4]),
-                simd.u32x4_load(&[core::hint::black_box(32u32); 4]),
-                simd.u32x4_load(&[core::hint::black_box(fl); 4]),
+                simd.u32x4_load(&[no_hoist(0u32); 4]),
+                simd.u32x4_load(&[no_hoist(32u32); 4]),
+                simd.u32x4_load(&[no_hoist(fl); 4]),
                 &mut scv,
-                core::hint::black_box(&sm),
+                keep_in_mem(&sm),
                 fl,
             );
             store_transpose_4x8(simd, &cv_a, &mut self.outputs[idx..idx + 4]);
@@ -7606,7 +7640,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
                 /// All eight independent messages start at chunk zero.
                 const ZEROS8: [u32; 8] = [0u32; 8];
 
-                let mut cv = splat_cv8(simd, core::hint::black_box(&IV));
+                let mut cv = splat_cv8(simd, no_hoist(&IV));
                 compress_vec_mem_8_lazy(simd, &mut cv, &mut m_buf.0, &ZEROS8, &ZEROS8, 64, fl);
                 store_transpose_8x8_portable(simd, &cv, dst);
                 idx += 8;
@@ -7627,7 +7661,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
                     break;
                 };
                 load_transpose_4x16_into(simd, [b0, b1, b2, b3], &mut m_buf.0);
-                let iv_ref = core::hint::black_box(&IV);
+                let iv_ref = no_hoist(&IV);
                 let mut cv = splat_cv8_u32x4(simd, iv_ref);
                 let iv = [
                     simd.u32x4_load(&[iv_ref[0]; 4]),
@@ -7635,16 +7669,16 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
                     simd.u32x4_load(&[iv_ref[2]; 4]),
                     simd.u32x4_load(&[iv_ref[3]; 4]),
                 ];
-                let zero = simd.u32x4_load(&[core::hint::black_box(0u32); 4]);
+                let zero = simd.u32x4_load(&[no_hoist(0u32); 4]);
                 compress_4x_u32x4_mem(
                     simd,
                     &mut cv,
                     &iv,
-                    core::hint::black_box(&m_buf.0),
+                    keep_in_mem(&m_buf.0),
                     zero,
                     zero,
-                    simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-                    simd.u32x4_load(&[core::hint::black_box(fl); 4]),
+                    simd.u32x4_load(&[no_hoist(64u32); 4]),
+                    simd.u32x4_load(&[no_hoist(fl); 4]),
                 );
                 store_transpose_4x8(simd, &cv, dst);
                 idx += 4;
@@ -7673,8 +7707,6 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
     where
         S: X86V4C,
     {
-        let mut align_anchor = Aligned64(0u8);
-        let _ = core::hint::black_box(&mut align_anchor);
         let len = self.inputs.len().min(self.outputs.len());
         let in_groups = self.inputs[..len].as_chunks::<32>().0;
         let out_groups = self.outputs[..len].as_chunks_mut::<32>().0;
@@ -7757,28 +7789,28 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany64AsRefOp<'_, T> {
             }
             let mut scv = IV;
             let sm = words_from_le_bytes_64(b8);
-            let key_ref = core::hint::black_box(&IV);
+            let key_ref = no_hoist(&IV);
             let mut cv_a = splat_cv8_u32x4(simd, key_ref);
             let mut cv_b = splat_cv8_u32x4(simd, key_ref);
-            let iv_ref = core::hint::black_box(&IV);
+            let iv_ref = no_hoist(&IV);
             let iv = [
                 simd.u32x4_load(&[iv_ref[0]; 4]),
                 simd.u32x4_load(&[iv_ref[1]; 4]),
                 simd.u32x4_load(&[iv_ref[2]; 4]),
                 simd.u32x4_load(&[iv_ref[3]; 4]),
             ];
-            let m_ab_mem = core::hint::black_box(&m_ab.0);
+            let m_ab_mem = keep_in_mem(&m_ab.0);
             compress_9x_hybrid_arm_v9(
                 simd,
                 &mut cv_a,
                 &mut cv_b,
                 &iv,
                 m_ab_mem,
-                simd.u32x4_load(&[core::hint::black_box(0u32); 4]),
-                simd.u32x4_load(&[core::hint::black_box(64u32); 4]),
-                simd.u32x4_load(&[core::hint::black_box(fl); 4]),
+                simd.u32x4_load(&[no_hoist(0u32); 4]),
+                simd.u32x4_load(&[no_hoist(64u32); 4]),
+                simd.u32x4_load(&[no_hoist(fl); 4]),
                 &mut scv,
-                core::hint::black_box(&sm),
+                keep_in_mem(&sm),
                 64,
                 fl,
             );
@@ -7893,7 +7925,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
             ) else {
                 break;
             };
-            let mut cv_a = splat_cv8(simd, core::hint::black_box(&IV));
+            let mut cv_a = splat_cv8(simd, no_hoist(&IV));
             let mut cv_b = cv_a;
             for b in 0..16 {
                 let boff = b * 64;
@@ -7977,8 +8009,8 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
             for w in 0..16 {
                 simd.u32_store(pairs16[w], &mut pairs16_buf.0[w * 16..(w + 1) * 16]);
             }
-            let mut p_cv = splat_cv8(simd, core::hint::black_box(&IV));
-            let iv_ref = core::hint::black_box(&IV);
+            let mut p_cv = splat_cv8(simd, no_hoist(&IV));
+            let iv_ref = no_hoist(&IV);
             let iv = [
                 simd.u32_splat(iv_ref[0]),
                 simd.u32_splat(iv_ref[1]),
@@ -7990,7 +8022,7 @@ impl<S: Simd, T: AsRef<[u8]>> Operation<S> for HashMany4kAsRefOp<'_, T> {
                 simd,
                 &mut p_cv,
                 &iv,
-                core::hint::black_box(&pairs16_buf.0),
+                keep_in_mem(&pairs16_buf.0),
                 zero,
                 zero,
                 simd.u32_splat(64u32),
@@ -8152,7 +8184,7 @@ impl<S: Simd> Operation<S> for HashPair1BlockOp<'_> {
             broadcast_quad_zmm(simd, &[0, 0, self.right_len, flags]),
         );
         let msg = load_2_blocks_rowwise_zmm(simd, self.left, self.right);
-        let seven = core::hint::black_box(7usize);
+        let seven = no_hoist(7usize);
         let (o0, o1) = compress_4_rowwise_zmm(simd, iv0, iv1, iv0, r3, msg, seven);
         extract_pair_from_zmm(simd, o0, o1)
     }
@@ -8298,7 +8330,7 @@ impl<S: Simd> Operation<S> for HashPair2BlocksOp<'_> {
     {
         let iv0 = broadcast_quad_zmm(simd, &[IV[0], IV[1], IV[2], IV[3]]);
         let iv1 = broadcast_quad_zmm(simd, &[IV[4], IV[5], IV[6], IV[7]]);
-        let seven = core::hint::black_box(7usize);
+        let seven = no_hoist(7usize);
         let r3_0 = broadcast_quad_zmm(simd, &[0, 0, 64, CHUNK_START]);
         let msg0 = load_2_blocks_rowwise_zmm(simd, self.left0, self.right0);
         let (cv0, cv1) = compress_4_rowwise_zmm(simd, iv0, iv1, iv0, r3_0, msg0, seven);
@@ -8384,8 +8416,6 @@ fn exec_hash_many_32_to_63_bulk<S: X86V4C>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
             let in_groups = inputs.as_chunks::<32>().0;
             let out_groups = outputs.as_chunks_mut::<32>().0;
             let mut buf = Aligned64([[0u8; 64]; 16]);
@@ -8413,8 +8443,6 @@ fn exec_hash_many_lt32_bulk<S: X86V4C>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
             let in_groups = inputs.as_chunks::<32>().0;
             let out_groups = outputs.as_chunks_mut::<32>().0;
             for (inp, out) in in_groups.iter().zip(out_groups.iter_mut()) {
@@ -8438,8 +8466,6 @@ fn exec_hash_many_multi_block_bulk<S: X86V4C>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
             let num_blocks = len.div_ceil(64).max(1);
             let last_len = len - (num_blocks - 1) * 64;
             let zero = simd.u32_splat(0);
@@ -8666,7 +8692,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
                         simd,
                         &mut cv,
                         &iv,
-                        core::hint::black_box(&m_buf.0),
+                        keep_in_mem(&m_buf.0),
                         zero,
                         zero,
                         blk_len,
@@ -8722,7 +8748,7 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
                             simd,
                             &mut cv,
                             &iv,
-                            core::hint::black_box(&m_buf.0),
+                            keep_in_mem(&m_buf.0),
                             zero,
                             zero,
                             simd.u32_splat(blen as u32),
@@ -8919,8 +8945,8 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
 
         // Process nine messages per group across all blocks.
         while idx + 9 <= count {
-            let mut cv_a = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
-            let mut cv_b = splat_cv8_u32x4(simd, core::hint::black_box(&IV));
+            let mut cv_a = splat_cv8_u32x4(simd, no_hoist(&IV));
+            let mut cv_b = splat_cv8_u32x4(simd, no_hoist(&IV));
             let mut scv = IV;
             let mut m_ab = Aligned16([0u32; 128]);
             for b in 0..num_blocks {
@@ -8966,25 +8992,25 @@ impl<S: Simd> Operation<S> for HashManyShortOp<'_> {
                     }
                     words_from_le_bytes_64(&tmp[8])
                 };
-                let iv_ref = core::hint::black_box(&IV);
+                let iv_ref = no_hoist(&IV);
                 let iv = [
                     simd.u32x4_load(&[iv_ref[0]; 4]),
                     simd.u32x4_load(&[iv_ref[1]; 4]),
                     simd.u32x4_load(&[iv_ref[2]; 4]),
                     simd.u32x4_load(&[iv_ref[3]; 4]),
                 ];
-                let m_ab_mem = core::hint::black_box(&m_ab.0);
+                let m_ab_mem = keep_in_mem(&m_ab.0);
                 compress_9x_hybrid_arm_v9(
                     simd,
                     &mut cv_a,
                     &mut cv_b,
                     &iv,
                     m_ab_mem,
-                    simd.u32x4_load(&[core::hint::black_box(0u32); 4]),
-                    simd.u32x4_load(&[core::hint::black_box(blen as u32); 4]),
-                    simd.u32x4_load(&[core::hint::black_box(bf); 4]),
+                    simd.u32x4_load(&[no_hoist(0u32); 4]),
+                    simd.u32x4_load(&[no_hoist(blen as u32); 4]),
+                    simd.u32x4_load(&[no_hoist(bf); 4]),
                     &mut scv,
-                    core::hint::black_box(&sm),
+                    keep_in_mem(&sm),
                     blen as u32,
                     bf,
                 );
@@ -9141,9 +9167,6 @@ fn exec_fill_xof_32_bulk<S: X86V4C>(
     simd.execute(
         #[inline(always)]
         move |simd: S| {
-            let mut align_anchor = Aligned64(0u8);
-            let _ = core::hint::black_box(&mut align_anchor);
-
             // All output blocks share the root message and chaining value.
             let block_words = words_from_le_bytes_64(block);
             let mut m_shared = Aligned64([0u32; 512]);
@@ -9155,7 +9178,7 @@ fn exec_fill_xof_32_bulk<S: X86V4C>(
 
             // Build both halves of each counter when a group crosses a 32-bit boundary.
             for (chunk_idx, dst) in out.iter_mut().enumerate() {
-                let _ = core::hint::black_box(&mut m_shared.0);
+                barrier_mem(&mut m_shared.0);
                 let c0 = base_counter + (chunk_idx * 32) as u64;
                 let (t_lo_a, t_hi_a, t_lo_b, t_hi_b) = if (c0 as u32) <= u32::MAX - 31 {
                     let base_lo = simd.u32_splat(c0 as u32);
@@ -9288,7 +9311,7 @@ impl<S: Simd> Operation<S> for FillXofBlocksOp<'_> {
                     vlen,
                     vflags,
                 ];
-                run_rounds_mem8_rolled(simd, &mut v, core::hint::black_box(&m_shared.0));
+                run_rounds_mem8_rolled(simd, &mut v, keep_in_mem(&m_shared.0));
                 for i in 0..8 {
                     let lo = simd.u32_xor(v[i], v[i + 8]);
                     let hi = simd.u32_xor(v[i + 8], cv_splat[i]);
@@ -9845,8 +9868,8 @@ impl<S: Simd> Operation<S> for HashChainsOp<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backends;
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use core::array;
 
     fn pattern(len: usize) -> Vec<u8> {
@@ -9872,7 +9895,7 @@ mod tests {
                 }
             }
             let c4: &[[u8; 1024]; 4] = data4.as_chunks::<1024>().0.try_into().unwrap();
-            assert_eq!(backends::run!(&Run4(c4)), *blake3::hash(&data4).as_bytes());
+            assert_eq!(check_dispatch(&Run4(c4)), *blake3::hash(&data4).as_bytes());
 
             let data8 = pattern(8192);
             struct Run8<'a>(&'a [u8]);
@@ -9889,7 +9912,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&Run8(&data8)),
+                check_dispatch(&Run8(&data8)),
                 *blake3::hash(&data8).as_bytes()
             );
 
@@ -9908,7 +9931,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&Run16(&data16)),
+                check_dispatch(&Run16(&data16)),
                 *blake3::hash(&data16).as_bytes()
             );
         }
@@ -9934,7 +9957,7 @@ mod tests {
             (35_000, (1u64 << 32) - 3, false),
         ] {
             let data = pattern(len);
-            let got = backends::run!(&RunHashSlice {
+            let got = check_dispatch(&RunHashSlice {
                 data: &data,
                 base_counter,
                 is_root,
@@ -9970,7 +9993,7 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunPairs(&pairs)), expected);
+            assert_eq!(check_dispatch(&RunPairs(&pairs)), expected);
 
             // The bulk operation accepts only complete groups of 32 pairs.
             if count >= 32 && count % 32 == 0 {
@@ -9986,7 +10009,7 @@ mod tests {
                         out
                     }
                 }
-                assert_eq!(backends::run!(&RunPairsBulk(&pairs)), expected);
+                assert_eq!(check_dispatch(&RunPairsBulk(&pairs)), expected);
             }
         }
 
@@ -10014,7 +10037,7 @@ mod tests {
             }
             let expected: Vec<[u8; 32]> =
                 pairs.iter().map(|p| *blake3::hash(p).as_bytes()).collect();
-            assert_eq!(backends::run!(&RunParents32(pa, pb)), expected);
+            assert_eq!(check_dispatch(&RunParents32(pa, pb)), expected);
         }
 
         // Check packed 32-byte messages across full groups and tails.
@@ -10036,7 +10059,7 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunMany32(&inputs)), expected);
+            assert_eq!(check_dispatch(&RunMany32(&inputs)), expected);
 
             // Use the packed bulk operation only when no messages remain for a tail.
             if count >= 32 && count % 32 == 0 {
@@ -10052,7 +10075,7 @@ mod tests {
                         out
                     }
                 }
-                assert_eq!(backends::run!(&RunMany32Bulk(&inputs)), expected);
+                assert_eq!(check_dispatch(&RunMany32Bulk(&inputs)), expected);
             }
         }
 
@@ -10086,7 +10109,7 @@ mod tests {
                     assert_eq!(out[i], *blake3::hash(&msgs[i]).as_bytes());
                 }
             } else {
-                let (done, out) = backends::run!(&RunMany64(&msgs));
+                let (done, out) = check_dispatch(&RunMany64(&msgs));
                 assert_eq!(done, count);
                 for (m, got) in msgs.iter().zip(&out) {
                     assert_eq!(*got, *blake3::hash(m).as_bytes());
@@ -10123,7 +10146,7 @@ mod tests {
                     out
                 }
             }
-            assert_eq!(backends::run!(&RunManyShort(&refs, len)), expected);
+            assert_eq!(check_dispatch(&RunManyShort(&refs, len)), expected);
         }
 
         // Check paired inputs that use one or two blocks each.
@@ -10153,7 +10176,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunPair1(&l_blk, &r_blk, l_len as u32, r_len as u32)),
+                check_dispatch(&RunPair1(&l_blk, &r_blk, l_len as u32, r_len as u32)),
                 expected
             );
         }
@@ -10196,7 +10219,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                backends::run!(&RunPair2(&l0, &l1, l1_len as u32, &r0, &r1, r1_len as u32)),
+                check_dispatch(&RunPair2(&l0, &l1, l1_len as u32, &r0, &r1, r1_len as u32)),
                 expected
             );
         }
@@ -10226,7 +10249,7 @@ mod tests {
                     out
                 }
             }
-            let got = backends::run!(&RunXof(&block, out_len, base_counter));
+            let got = check_dispatch(&RunXof(&block, out_len, base_counter));
             let mut expected = vec![0u8; out_len];
             let mut xof = blake3::Hasher::new().update(&block).finalize_xof();
             xof.set_position(base_counter * 64);
@@ -10258,7 +10281,7 @@ mod tests {
                 (a, v)
             }
         }
-        backends::run!(&RunChains(&prefix, &adrs, &vals));
+        check_dispatch(&RunChains(&prefix, &adrs, &vals));
     }
 
     struct RunHashSlice<'a> {
@@ -10322,7 +10345,7 @@ mod tests {
                     .map(|i| seed.wrapping_add((i.wrapping_mul(31) ^ (i >> 8)) as u8))
                     .collect();
                 assert_eq!(
-                    backends::run!(&RunHashSlice {
+                    check_dispatch(&RunHashSlice {
                         data: &data,
                         base_counter: 0,
                         is_root: true,
@@ -10335,7 +10358,7 @@ mod tests {
                 let pairs: Vec<[u8; 64]> = (0..count)
                     .map(|i| array::from_fn(|j| seed.wrapping_add((i * 17 + j * 13) as u8)))
                     .collect();
-                let got = backends::run!(&RunPairsRoot(&pairs));
+                let got = check_dispatch(&RunPairsRoot(&pairs));
                 for (p, h) in pairs.iter().zip(&got) {
                     assert_eq!(*h, *blake3::hash(p).as_bytes());
                 }
@@ -10365,7 +10388,7 @@ mod tests {
         }
 
         // Every backend must hash exactly the first 32 bytes of each slice.
-        let got = backends::run!(&RunShort(&refs));
+        let got = check_dispatch(&RunShort(&refs));
         for (buf, h) in storage.iter().zip(&got) {
             assert_eq!(*h, *blake3::hash(&buf[..32]).as_bytes());
         }

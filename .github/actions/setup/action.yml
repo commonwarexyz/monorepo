@@ -151,11 +151,21 @@ runs:
         WORKFLOW_NAME: ${{ github.workflow }}
         ADDITIONAL_CACHE_KEY: ${{ inputs.additional-cache-key }}
       run: |
-        key="${WORKFLOW_NAME}"
+        raw="${WORKFLOW_NAME}"
         if [ -n "$ADDITIONAL_CACHE_KEY" ]; then
-          key="${key}-${ADDITIONAL_CACHE_KEY}"
+          raw="${raw}-${ADDITIONAL_CACHE_KEY}"
         fi
-        key="$(printf '%s' "$key" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')"
+        key="$(printf '%s' "$raw" | LC_ALL=C tr -c 'A-Za-z0-9._-' '-')"
+        # GitHub Actions rejects cache keys over 512 characters, and rust-cache appends the job
+        # name, OS, architecture, and hashes to this prefix. Hash long keys to stay bounded.
+        if [ "${#key}" -gt 256 ]; then
+          if command -v sha256sum >/dev/null 2>&1; then
+            hash="$(printf '%s' "$raw" | sha256sum | cut -c1-32)"
+          else
+            hash="$(printf '%s' "$raw" | shasum -a 256 | cut -c1-32)"
+          fi
+          key="${key:0:200}-${hash}"
+        fi
         echo "key=${key}" >> "$GITHUB_OUTPUT"
     - name: Configure rust cache workspace
       if: inputs.rust-cache-enabled == 'true'

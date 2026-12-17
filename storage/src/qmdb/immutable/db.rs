@@ -634,7 +634,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, K, V, C, H, T, S> Db<F, E, K, V, C, H, T, S>
 where
     F: Family,

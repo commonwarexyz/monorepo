@@ -29,7 +29,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{
     AbortOnDrop, Metrics as RuntimeMetrics, ReadOptions, Spawner, telemetry::metrics::GaugeExt as _,
 };
-use commonware_utils::channel::mpsc;
+use commonware_utils::{channel::mpsc, radix::Map};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, pin_mut, stream};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -44,24 +44,38 @@ const REPLAY_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Regions filled concurrently by one request.
 const CONCURRENT_FILLS: usize = 8;
 
-/// Digests in each sealed segment of a [Level]. A clone and its drop touch one reference count per
-/// sealed segment, and a clone copies fewer than this many digests per level.
-const SEGMENT_LEN: usize = 16 * 1024;
+/// Digests per sealed chunk of a [Level]. With 32-byte digests, 63 entries leave room for the
+/// reference counts within 2048 bytes. A clone copies at most 62 tail digests per level.
+const CHUNK_LEN: usize = 63;
 
 /// Born nodes of one resident height at or past the boundary, in ordinal order.
 ///
-/// Nodes are only appended and dropped from the front, so full segments are sealed and shared:
-/// a clone shares them and copies only the unsealed tail.
+/// Nodes enter at the tail and leave from the front. Clones share sealed chunks
+/// and copy only the unsealed tail.
+///
+/// ```text
+/// ordinal:  origin                 first                          end
+///             |                      |                             |
+///             [ - - - - - ][ - - - - x x ][ x x x x x x ][ x x x ]
+/// chunk:           0             1              2           tail
+///               dropped       sealed         sealed
+/// ```
+///
+/// Ordinals and chunk indices use `u64` because they keep increasing across prunes.
+/// Only the count of resident digests must fit in `usize`.
 #[derive(Clone)]
 struct Level<D> {
     /// Ordinal of the first node.
     first: u64,
-    /// Sealed segments of [SEGMENT_LEN] digests. The first `skip` digests of the front segment
-    /// are dropped. `skip` is 0 when there are no segments. A sealed segment takes over the tail's
-    /// buffer, so sealing a tail of exactly [SEGMENT_LEN] capacity copies no digests.
-    segments: VecDeque<Arc<Box<[D]>>>,
-    skip: usize,
-    /// Digests after the last sealed segment, fewer than [SEGMENT_LEN].
+    /// Ordinal of the first digest of chunk 0. A chunk is dropped once `first` passes its last
+    /// digest.
+    origin: u64,
+    /// Full chunks of [CHUNK_LEN] digests. Sealing or trimming copies only shared nodes on the
+    /// affected map path.
+    sealed: Map<Arc<[D; CHUNK_LEN]>>,
+    /// Chunks sealed so far, including dropped ones.
+    chunks: u64,
+    /// Digests after the last sealed chunk, fewer than [CHUNK_LEN].
     tail: Vec<D>,
 }
 
@@ -69,80 +83,96 @@ impl<D: Copy> Level<D> {
     const fn new(first: u64) -> Self {
         Self {
             first,
-            segments: VecDeque::new(),
-            skip: 0,
+            origin: first,
+            sealed: Map::new(),
+            chunks: 0,
             tail: Vec::new(),
         }
     }
 
     fn get(&self, ordinal: u64) -> Option<D> {
-        let index = usize::try_from(ordinal.checked_sub(self.first)?).ok()? + self.skip;
-        let sealed = self.segments.len() * SEGMENT_LEN;
-        if index < sealed {
-            return Some(self.segments[index / SEGMENT_LEN][index % SEGMENT_LEN]);
+        if ordinal < self.first {
+            return None;
         }
-        self.tail.get(index - sealed).copied()
+        let index = ordinal - self.origin;
+        let chunk = index / CHUNK_LEN as u64;
+        if chunk < self.chunks {
+            return Some(self.sealed.get(chunk)?[(index % CHUNK_LEN as u64) as usize]);
+        }
+        let index = usize::try_from(index - self.chunks * CHUNK_LEN as u64).ok()?;
+        self.tail.get(index).copied()
     }
 
     /// The number of nodes held.
-    fn len(&self) -> usize {
-        self.segments.len() * SEGMENT_LEN - self.skip + self.tail.len()
+    const fn len(&self) -> usize {
+        (self.end() - self.first) as usize
     }
 
     /// The number of nodes of this height born so far.
-    fn end(&self) -> u64 {
-        self.first + self.len() as u64
+    const fn end(&self) -> u64 {
+        self.origin + self.chunks * CHUNK_LEN as u64 + self.tail.len() as u64
+    }
+
+    /// The chunk that holds the first node, or the number of sealed chunks if the tail holds it.
+    const fn first_chunk(&self) -> u64 {
+        (self.first - self.origin) / CHUNK_LEN as u64
     }
 
     fn push(&mut self, digest: D) {
         self.tail.push(digest);
-        if self.tail.len() == SEGMENT_LEN {
-            let sealed = core::mem::replace(&mut self.tail, Vec::with_capacity(SEGMENT_LEN));
-            self.segments.push_back(Arc::new(sealed.into_boxed_slice()));
+        if let Ok(chunk) = <[D; CHUNK_LEN]>::try_from(self.tail.as_slice()) {
+            self.tail.clear();
+            self.sealed.insert(self.chunks, Arc::new(chunk));
+            self.chunks += 1;
         }
     }
 
     /// Drop the first `count` nodes, which must be held.
-    fn drop_front(&mut self, mut count: usize) {
+    fn drop_front(&mut self, count: usize) {
+        let dropped = self.first_chunk();
         self.first += count as u64;
-        while count > 0 {
-            if self.segments.is_empty() {
-                self.tail.drain(..count);
-                return;
-            }
-            let held = SEGMENT_LEN - self.skip;
-            if count < held {
-                self.skip += count;
-                return;
-            }
-            self.segments.pop_front();
-            self.skip = 0;
-            count -= held;
+
+        // Unlink whole chunks. Snapshots keep any chunks they still reference.
+        let first = self.first_chunk();
+        if dropped < first {
+            self.sealed.remove_below(first);
         }
     }
 
     /// Digests this level has room for.
-    fn capacity(&self) -> usize {
-        self.segments.len() * SEGMENT_LEN + self.tail.capacity()
+    const fn capacity(&self) -> usize {
+        (self.chunks - self.first_chunk()) as usize * CHUNK_LEN + self.tail.capacity()
     }
 }
 
 /// Nodes at or above `height`. Nodes of one height are born in ordinal order, including delayed
 /// MMB parents.
+///
+/// Only heights with a node born need a level. With seven leaves and resident
+/// height zero, MMR and MMB have the same counts.
+///
+/// ```text
+/// node height     0     1     2      3
+/// nodes born      7     3     1      0
+/// level          [0]   [1]   [2]   (none)
+/// ```
 #[derive(Clone)]
 struct Resident<D> {
     /// The lowest resident height.
     height: u32,
-    /// Level `i` holds height `height + i`.
+    /// Level `i` holds height `height + i`. A height past the last level has had no node born.
     levels: Vec<Level<D>>,
 }
 
 impl<D: Copy> Resident<D> {
     /// Empty levels for a tree pruned to `boundary`.
     fn new<F: Family>(height: u32, boundary: Position<F>) -> Self {
+        // A peak contains a subtree at every lower height, so populated heights form a prefix.
         let levels = born(boundary)[height as usize..]
             .iter()
-            .map(|&first| Level::new(first))
+            .copied()
+            .take_while(|&count| count > 0)
+            .map(Level::new)
             .collect();
         Self { height, levels }
     }
@@ -172,13 +202,15 @@ impl<D: Copy> Resident<D> {
         mut node: impl FnMut(u32, u64) -> Result<D, merkle::Error<F>>,
     ) -> Result<(), merkle::Error<F>> {
         let born = born(end);
-        for (index, (level, &to)) in self
-            .levels
-            .iter_mut()
-            .zip(&born[self.height as usize..])
-            .enumerate()
-        {
+        for (index, &to) in born[self.height as usize..].iter().enumerate() {
+            if to == 0 {
+                break;
+            }
+            if index == self.levels.len() {
+                self.levels.push(Level::new(0));
+            }
             let height = self.height + index as u32;
+            let level = &mut self.levels[index];
             for ordinal in level.end()..to {
                 level.push(node(height, ordinal)?);
             }
@@ -517,7 +549,7 @@ struct TaskJournal<C> {
 
 /// The Merkle digests of an authenticated journal. Only `mem` is shared with batches.
 ///
-/// Cloning shares `mem` and the sealed resident segments. Mutating one copy does not affect the
+/// Cloning shares `mem` and the sealed resident chunks. Mutating one copy does not affect the
 /// other.
 #[derive(Clone)]
 pub(crate) struct Tree<F: Family, D: Digest, S: Strategy> {
@@ -960,7 +992,6 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     ///
     /// The snapshot's `mem` keeps only the current peaks and boundary pins. `self` keeps earlier
     /// peaks for applied batches until [Self::flush].
-    #[commonware_macros::stability(ALPHA)]
     pub(crate) fn snapshot(&self) -> Self {
         Self {
             mem: Arc::new(self.mem.compacted(&self.pins)),
@@ -1190,7 +1221,8 @@ mod tests {
     use commonware_runtime::{
         Handle, ReadOptions, Runner as _, Supervisor as _, deterministic, reschedule,
     };
-    use commonware_utils::NZU64;
+    use commonware_utils::{NZU64, TestRng};
+    use rand::RngExt as _;
     use std::{
         ops::Range,
         sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -1398,64 +1430,265 @@ mod tests {
         }
     }
 
-    /// A level reads every held ordinal across sealed segments and its tail, and drops from the
-    /// front within a segment, exactly one segment, and into the tail.
-    #[test]
-    fn level_reads_across_segments_and_drops_from_front() {
-        let segment = SEGMENT_LEN as u64;
-        let mut level = Level::new(7);
-        for ordinal in 7..7 + 2 * segment + 5 {
-            level.push(ordinal);
-        }
-        assert_eq!(level.segments.len(), 2);
-        assert_eq!(level.end(), 7 + 2 * segment + 5);
-        for ordinal in [
-            7,
-            6 + segment,
-            7 + segment,
-            7 + 2 * segment,
-            11 + 2 * segment,
-        ] {
+    /// Check that `level` holds exactly the ordinals in `held`, each read as its own value, and
+    /// has room for little more.
+    fn assert_holds(level: &Level<u64>, held: Range<u64>) {
+        assert_eq!((level.first, level.end()), (held.start, held.end));
+        assert_eq!(level.len() as u64, held.end - held.start);
+        assert_eq!(level.get(held.start.wrapping_sub(1)), None);
+        assert_eq!(level.get(held.end), None);
+        for ordinal in held {
             assert_eq!(level.get(ordinal), Some(ordinal));
         }
-        assert_eq!(level.get(6), None);
-        assert_eq!(level.get(level.end()), None);
-
-        level.drop_front(3);
-        assert_eq!((level.get(9), level.get(10)), (None, Some(10)));
-        level.drop_front(segment as usize);
-        assert_eq!(level.segments.len(), 1);
-        assert_eq!(level.get(10 + segment), Some(10 + segment));
-        level.drop_front(segment as usize);
-        assert!(level.segments.is_empty());
-        assert_eq!(level.skip, 0);
-        assert_eq!(level.get(10 + 2 * segment), Some(10 + 2 * segment));
-        level.drop_front(2);
-        assert_eq!(level.len(), 0);
-        assert_eq!(level.end(), 7 + 2 * segment + 5);
+        for chunk in 0..level.first_chunk() {
+            assert!(
+                level.sealed.get(chunk).is_none(),
+                "trimmed chunk {chunk} must be absent"
+            );
+        }
+        let capacity = level.capacity();
+        assert!(capacity >= level.len());
+        assert!(capacity <= level.len() + 2 * CHUNK_LEN);
     }
 
-    /// A clone keeps serving its nodes while the original appends and drops past them.
+    /// Check every retained ordinal across trims inside a chunk, at a chunk boundary,
+    /// across many chunks and into the tail.
+    #[test]
+    fn level_reads_across_chunks_and_drops_from_front() {
+        let chunk = CHUNK_LEN as u64;
+        let start = 7;
+        let mut level = Level::new(start);
+        let push_to = |level: &mut Level<u64>, end: u64| {
+            for ordinal in level.end()..end {
+                level.push(ordinal);
+            }
+        };
+
+        // Grow from a single partial chunk to more than a thousand sealed chunks.
+        for chunks in [0, 1, 2, 32, 33, 1024, 1025] {
+            let end = start + chunks * chunk + 5;
+            push_to(&mut level, end);
+            assert_eq!(level.chunks, chunks);
+            assert_holds(&level, start..end);
+        }
+        let end = level.end();
+
+        // Each drop leaves exactly the later ordinals held.
+        let mut first = start;
+        for to in [
+            3,
+            chunk,
+            2 * chunk + 1,
+            32 * chunk - 1,
+            35 * chunk,
+            1024 * chunk + 9,
+            end - start - 3,
+        ] {
+            level.drop_front((start + to - first) as usize);
+            first = start + to;
+            assert_holds(&level, first..end);
+        }
+
+        // A level with nothing held keeps appending, and drops chunks sealed later.
+        level.drop_front((end - first) as usize);
+        assert_holds(&level, end..end);
+        let (first, end) = (end, end + 3 * chunk);
+        push_to(&mut level, end);
+        assert_holds(&level, first..end);
+        level.drop_front(2 * CHUNK_LEN);
+        assert_holds(&level, first + 2 * chunk..end);
+    }
+
+    /// A clone keeps serving its nodes while the original appends and drops past them. The clone
+    /// shares the sealed chunks and copies less than one chunk.
     #[test]
     fn level_clone_is_frozen() {
-        let segment = SEGMENT_LEN as u64;
+        let chunk = CHUNK_LEN as u64;
+        let captured = 31 * chunk + 3;
         let mut level = Level::new(0);
-        for ordinal in 0..segment + 3 {
+        for ordinal in 0..captured {
             level.push(ordinal);
         }
         let frozen = level.clone();
-        for ordinal in segment + 3..3 * segment {
+        assert!(frozen.tail.capacity() < CHUNK_LEN);
+
+        // Appending to the original leaves the captured chunks shared.
+        let end = 96 * chunk;
+        for ordinal in captured..end {
             level.push(ordinal);
         }
-        level.drop_front(2 * segment as usize);
-
-        assert_eq!(frozen.end(), segment + 3);
-        for ordinal in 0..segment + 3 {
-            assert_eq!(frozen.get(ordinal), Some(ordinal));
+        for index in 0..frozen.chunks {
+            assert!(Arc::ptr_eq(
+                level.sealed.get(index).unwrap(),
+                frozen.sealed.get(index).unwrap()
+            ));
         }
-        assert_eq!(frozen.get(segment + 3), None);
-        assert_eq!(level.get(0), None);
-        assert_eq!(level.get(3 * segment - 1), Some(3 * segment - 1));
+
+        // Trim past every chunk in the clone.
+        let dropped = 64 * CHUNK_LEN;
+        level.drop_front(dropped);
+        assert_holds(&frozen, 0..captured);
+        assert_holds(&level, dropped as u64..end);
+    }
+
+    /// Random appends, drops and clones leave a level and every clone holding exactly the ordinals
+    /// each held when it was last changed.
+    #[test]
+    fn level_and_clones_match_model() {
+        let mut rng = TestRng::new(0);
+        let mut level = Level::new(11);
+        let mut clones = VecDeque::new();
+        for step in 0..1000 {
+            // Append up to a few chunks, or drop up to everything held.
+            if rng.random_bool(0.6) {
+                let end = level.end();
+                for ordinal in end..end + rng.random_range(0..4 * CHUNK_LEN as u64) {
+                    level.push(ordinal);
+                }
+            } else {
+                let count = rng.random_range(0..=level.len().min(8 * CHUNK_LEN));
+                level.drop_front(count);
+            }
+
+            // Hold a few clones across later changes, and check the oldest when it retires.
+            if step % 7 == 0 {
+                clones.push_back((level.clone(), level.first..level.end()));
+            }
+            if clones.len() > 4 {
+                let (clone, held) = clones.pop_front().unwrap();
+                assert_holds(&clone, held);
+            }
+        }
+        assert!(level.chunks > 1024);
+        assert_holds(&level, level.first..level.end());
+        for (clone, held) in clones {
+            assert_holds(&clone, held);
+        }
+    }
+
+    /// A level that has dropped `2^32` digests since it opened appends, reads and drops like a
+    /// new one. Only the digests it holds are ever allocated.
+    #[test]
+    fn level_counts_past_u32() {
+        // A level whose dropped chunks end four digests short of `2^32`.
+        let chunk = CHUNK_LEN as u64;
+        let dropped = (1u64 << 32) / chunk;
+        let origin = 5;
+        let first = origin + dropped * chunk;
+        assert_eq!(first - origin, (1 << 32) - 4);
+        let mut level = Level {
+            first,
+            origin,
+            sealed: Map::new(),
+            chunks: dropped,
+            tail: Vec::new(),
+        };
+
+        // Appends seal chunks past the boundary.
+        let end = first + 3 * chunk + 5;
+        for ordinal in first..end {
+            level.push(ordinal);
+        }
+        assert_eq!(level.chunks, dropped + 3);
+        assert_eq!((level.end(), level.len() as u64), (end, end - first));
+        assert_eq!(level.get(first - 1), None);
+        assert_eq!(level.get(end), None);
+        for ordinal in first..end {
+            assert_eq!(level.get(ordinal), Some(ordinal));
+        }
+        assert_eq!(level.capacity(), 3 * CHUNK_LEN + level.tail.capacity());
+
+        // A drop past the boundary releases the chunks before the new first node.
+        level.drop_front(2 * CHUNK_LEN + 1);
+        let first = first + 2 * chunk + 1;
+        assert_eq!(level.first_chunk(), dropped + 2);
+        assert!(level.sealed.get(dropped).is_none());
+        assert!(level.sealed.get(dropped + 1).is_none());
+        assert_eq!(level.get(first - 1), None);
+        for ordinal in first..end {
+            assert_eq!(level.get(ordinal), Some(ordinal));
+        }
+        assert_eq!(level.len() as u64, end - first);
+    }
+
+    /// A dropped chunk is freed once no clone holds it.
+    #[test]
+    fn level_frees_dropped_chunks() {
+        let mut level = Level::new(0);
+        for ordinal in 0..2 * CHUNK_LEN as u64 {
+            level.push(ordinal);
+        }
+        let [first, second] = [0, 1]
+            .map(|index| Arc::downgrade(level.sealed.get(index).expect("chunk must be sealed")));
+
+        // A clone keeps the chunk the original drops.
+        let frozen = level.clone();
+        level.drop_front(CHUNK_LEN);
+        assert!(first.upgrade().is_some());
+        assert_eq!(frozen.get(0), Some(0));
+        drop(frozen);
+        assert!(first.upgrade().is_none());
+
+        // With no clone, the drop itself frees the chunk.
+        level.drop_front(CHUNK_LEN);
+        assert!(second.upgrade().is_none());
+    }
+
+    /// A resident holds a level for exactly the heights that have had a node born, whether it
+    /// starts empty or pruned, and both hold the same nodes from the boundary on.
+    fn holds_populated_levels<F: Family>() {
+        let height = 2;
+        let size = |leaves: u64| F::location_to_position(Location::new(leaves));
+        let node = |h: u32, ordinal: u64| Ok(u64::from(h) << 32 | ordinal);
+        let populated = |leaves: u64| {
+            let born = born(size(leaves));
+            born[height as usize..].iter().filter(|&&b| b > 0).count()
+        };
+        let check = |resident: &Resident<u64>, leaves: u64| {
+            assert_eq!(resident.levels.len(), populated(leaves), "{leaves} leaves");
+            let born = born(size(leaves));
+            for (level, &end) in resident.levels.iter().zip(&born[height as usize..]) {
+                assert_eq!(level.end(), end, "{leaves} leaves");
+            }
+        };
+
+        // An empty tree holds no level. Levels appear as the tree grows.
+        let mut full = Resident::<u64>::new(height, size(0));
+        assert!(full.levels.is_empty());
+        for leaves in [1, 3, 4, 5, 8, 9, 64, 100, 1_000] {
+            full.extend_with(size(leaves), node).unwrap();
+            check(&full, leaves);
+        }
+        assert!(populated(1_000) > 5);
+
+        // A tree pruned to a boundary starts with the levels born before it, all empty, and
+        // then holds the same nodes as the tree that was never pruned.
+        let mut pruned = Resident::<u64>::new(height, size(1_000));
+        check(&pruned, 1_000);
+        assert!(pruned.levels.iter().all(|level| level.len() == 0));
+        for resident in [&mut full, &mut pruned] {
+            resident.extend_with(size(5_000), node).unwrap();
+            check(resident, 5_000);
+        }
+        for (full, pruned) in full.levels.iter().zip(&pruned.levels) {
+            assert_eq!(pruned.get(pruned.first.wrapping_sub(1)), None);
+            for ordinal in pruned.first..pruned.end() {
+                assert_eq!(pruned.get(ordinal), full.get(ordinal));
+                assert!(pruned.get(ordinal).is_some());
+            }
+        }
+
+        // Trimming drops nodes and keeps the levels.
+        full.trim(size(4_000));
+        check(&full, 5_000);
+    }
+    #[test]
+    fn holds_populated_levels_mmr() {
+        holds_populated_levels::<mmr::Family>();
+    }
+    #[test]
+    fn holds_populated_levels_mmb() {
+        holds_populated_levels::<mmb::Family>();
     }
 
     /// A replay batch holds at most `max_items` items, carrying the rest of a journal batch over.
@@ -1579,23 +1812,22 @@ mod tests {
         deterministic::Runner::default().start(matches_oracle::<mmb::Family>);
     }
 
-    /// A clone keeps every node it held, across its levels' sealed segments and tails, while the
-    /// original appends and prunes inside and then past a segment.
+    /// A clone keeps its sealed chunks and tails while the original appends and prunes.
     async fn clone_is_frozen<F: Family>(context: deterministic::Context) {
         let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
-        let segment = SEGMENT_LEN as u64;
-        let ops = Operations::new(3 * segment);
-        let captured = 2 * segment + 5;
+        let span = 32 * CHUNK_LEN as u64;
+        let ops = Operations::new(3 * span);
+        let captured = 2 * span + 5;
         let expected = oracle::<F>(&Operations::new(captured), &hasher);
         let tree = replayed::<F>(&context, &ops, &hasher, 0, captured).await;
         let frozen = tree.clone();
 
         let mut tree = tree
-            .replay(&ops, &hasher, Location::new(3 * segment), NZU64!(7))
+            .replay(&ops, &hasher, Location::new(3 * span), NZU64!(7))
             .await
             .unwrap();
         let full = oracle::<F>(&ops, &hasher);
-        for boundary in [5, segment + 5] {
+        for boundary in [5, span + 5] {
             let boundary = Location::new(boundary);
             let pins = F::nodes_to_pin(boundary)
                 .map(|pos| full.get_node(pos).unwrap())
