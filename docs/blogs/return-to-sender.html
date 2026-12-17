@@ -133,13 +133,13 @@ Clabby</a></div>
         <strong>32% less memory at peak</strong>.</p>
         <h2 id="finding-the-owner-of-a-block">Finding the owner of a
         block</h2>
-        <p>When thread B drops our 96-byte buffer, Rust tells the
-        allocator its address, size, and alignment. The address alone
-        tells us where to look. <code>bcmalloc</code> asks the OS for
-        one contiguous range of virtual addresses on first use and never
-        maps growth segments afterward. We divide that range into 64 KiB
-        chunks and keep one entry per chunk in a flat array called the
-        chunk map.</p>
+        <p>When thread B drops our 96-byte buffer, Rust hands the
+        allocator its address, size, and alignment, and that address is
+        all we need to find its owner. <code>bcmalloc</code> asks the OS
+        for one contiguous range of virtual addresses on first use and
+        never maps growth segments afterward. We divide that range into
+        64 KiB chunks and keep one entry per chunk in a flat array
+        called the chunk map.</p>
         <p>A slab holds equal-sized blocks carved out of those chunks.
         For any block in a slab, subtracting the data start address and
         shifting right by 16 gives the chunk index, and one array load

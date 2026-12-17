@@ -25,7 +25,7 @@ So we built [`bcmalloc`](https://github.com/commonwarexyz/monorepo/tree/main/all
 
 ## Finding the owner of a block
 
-When thread B drops our 96-byte buffer, Rust tells the allocator its address, size, and alignment. The address alone tells us where to look. `bcmalloc` asks the OS for one contiguous range of virtual addresses on first use and never maps growth segments afterward. We divide that range into 64 KiB chunks and keep one entry per chunk in a flat array called the chunk map.
+When thread B drops our 96-byte buffer, Rust hands the allocator its address, size, and alignment, and that address is all we need to find its owner. `bcmalloc` asks the OS for one contiguous range of virtual addresses on first use and never maps growth segments afterward. We divide that range into 64 KiB chunks and keep one entry per chunk in a flat array called the chunk map.
 
 A slab holds equal-sized blocks carved out of those chunks. For any block in a slab, subtracting the data start address and shifting right by 16 gives the chunk index, and one array load returns both the owning heap and the size class. On Linux we reserve 16 TiB of virtual address space by default (not 16 TiB of RAM). On a 64-bit machine that range is just a block of addresses on paper, so the uncommitted middle stays inaccessible and uses zero physical memory until the program actually grows into it. Single chunks grow upward from the low end while multi-chunk runs grow downward from the high end, keeping large buffers from fragmenting small slabs.
 
