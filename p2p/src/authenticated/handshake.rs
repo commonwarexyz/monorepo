@@ -69,7 +69,8 @@ impl<E: Clock + Metrics> Limiter<E> {
 
     /// Charges the IP quota, then the subnet quota, then tries to reserve a handshake slot.
     ///
-    /// Stops at the first rejection and returns `None` without refunding earlier charges.
+    /// Stops at the first rejection and returns `None` without refunding earlier charges, so the
+    /// IP quota still limits retries after a subnet or concurrency rejection.
     pub(crate) fn try_acquire(&mut self, ip: IpAddr) -> Option<Reservation> {
         // Cleanup the rate limiters periodically
         if self.accepted > CLEANUP_INTERVAL {
