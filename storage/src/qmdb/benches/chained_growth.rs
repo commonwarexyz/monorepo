@@ -5,9 +5,15 @@
 //!
 //! Timed: do `batches` more merkleize + apply iterations on top of the pre-built chain, with a
 //! single random update per batch so each overlay covers a tiny fraction of chunks.
+//!
+//! The applied-parent benchmark grows a chain in the other order: each parent is applied after its
+//! child is created and before the child is merkleized, so the child merkleizes over a parent the
+//! database already holds.
 
-use crate::common::{Digest, REPLAY_BUFFER_SIZE, WRITE_BUFFER_SIZE, seed_db, write_random_updates};
-use commonware_cryptography::Sha256;
+use crate::common::{
+    Digest, REPLAY_BUFFER_SIZE, WRITE_BUFFER_SIZE, make_fixed_value, seed_db, write_random_updates,
+};
+use commonware_cryptography::{Hasher as _, Sha256};
 use commonware_parallel::Rayon;
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Strategizer, Supervisor as _,
@@ -19,7 +25,7 @@ use commonware_storage::{
     journal::{authenticated::Config as MerkleConfig, contiguous::fixed::Config as FConfig},
     merkle::{self, mmb::Family as Mmb},
     qmdb::{
-        any::traits::{DbAny, MerkleizedBatch as _, UnmerkleizedBatch as _},
+        any::traits::{DbAny, MerkleizedBatch as _, UnmerkleizedBatch},
         current::{
             Config as CurrentConfig, ordered::fixed::Db as OCFixed, unordered::fixed::Db as UCFixed,
         },
@@ -28,6 +34,7 @@ use commonware_storage::{
 };
 use commonware_utils::{NZU64, NZUsize, TestRng};
 use criterion::{Criterion, criterion_group};
+use rand::Rng as _;
 use std::{
     hint::black_box,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
@@ -101,6 +108,16 @@ const PREBUILT_CHAIN: u64 = 10_000;
 
 /// Number of additional batches to grow during the timed region.
 const GROW_COUNTS: [u64; 1] = [100];
+
+/// Updates per batch when each parent is applied before its child is merkleized.
+const APPLIED_PARENT_UPDATES: u64 = 1_000;
+
+/// Batches grown during the timed region when each parent is applied before its child is
+/// merkleized.
+const APPLIED_PARENT_BATCHES: u64 = 200;
+
+/// Percent of each child's keys that its parent also wrote.
+const OVERLAPS: [u64; 2] = [0, 100];
 
 #[derive(Debug, Clone, Copy)]
 enum CurrentVariant {
@@ -198,6 +215,63 @@ async fn run_chained_growth<
     total
 }
 
+/// Write an update for each seeded key index in `keys`.
+fn write_keys<B, Db>(mut batch: B, keys: &[u64], rng: &mut TestRng) -> B
+where
+    B: UnmerkleizedBatch<Db, Key = Digest, Value = Digest>,
+    Db: ?Sized,
+{
+    for idx in keys {
+        let key = Sha256::hash(&[&idx.to_be_bytes()]);
+        batch = batch.write(key, Some(make_fixed_value(rng)));
+    }
+    batch
+}
+
+/// Grow a chain in which each parent is applied after its child is created and before the child
+/// is merkleized. `overlap` percent of each child's keys are keys its parent wrote.
+async fn run_applied_parent<
+    F: merkle::Family,
+    C: DbAny<Family = F, Key = Digest, Value = Digest>,
+    Fork: Fn(&C::Merkleized) -> C::Batch,
+>(
+    db: C,
+    batches: u64,
+    overlap: u64,
+    fork_child: Fork,
+) -> Duration {
+    let db = seed_db(db, NUM_KEYS).await;
+    let mut db = db.sync().await.unwrap();
+    let mut rng = TestRng::new(99);
+
+    // The first `shared` keys carry over from each parent to its child.
+    let shared = (APPLIED_PARENT_UPDATES * overlap / 100) as usize;
+    let mut keys: Vec<u64> = (0..APPLIED_PARENT_UPDATES)
+        .map(|_| rng.next_u64() % NUM_KEYS)
+        .collect();
+    let mut parent = write_keys(db.new_batch(), &keys, &mut rng)
+        .merkleize(&db)
+        .await
+        .unwrap();
+
+    let start = Instant::now();
+    for _ in 0..batches {
+        for key in &mut keys[shared..] {
+            *key = rng.next_u64() % NUM_KEYS;
+        }
+        let child_batch = write_keys(fork_child(&parent), &keys, &mut rng);
+        db = db.apply_batch(parent).await.unwrap();
+        let child = child_batch.merkleize(&db).await.unwrap();
+        black_box(child.root());
+        parent = child;
+    }
+    let db = db.apply_batch(parent).await.unwrap();
+    let total = start.elapsed();
+
+    db.destroy().await.unwrap();
+    total
+}
+
 fn bench_chained_growth(c: &mut Criterion) {
     let runner = tokio::Runner::new(Config::default());
     for batches in GROW_COUNTS {
@@ -225,8 +299,38 @@ fn bench_chained_growth(c: &mut Criterion) {
     }
 }
 
+fn bench_applied_parent(c: &mut Criterion) {
+    let runner = tokio::Runner::new(Config::default());
+    let batches = APPLIED_PARENT_BATCHES;
+    for overlap in OVERLAPS {
+        for &variant in &CURRENT_VARIANTS {
+            c.bench_function(
+                &format!(
+                    "{}::applied_parent/variant={} overlap={overlap} batches={batches}",
+                    module_path!(),
+                    variant.name()
+                ),
+                |b| {
+                    b.to_async(&runner).iter_custom(|iters| async move {
+                        let ctx = context::get::<Context>();
+                        let mut total = Duration::ZERO;
+                        for _ in 0..iters {
+                            with_current_db!(ctx.child("storage"), variant, |mut db| {
+                                total +=
+                                    run_applied_parent(db, batches, overlap, |p| p.new_batch())
+                                        .await;
+                            });
+                        }
+                        total
+                    });
+                },
+            );
+        }
+    }
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default().sample_size(10);
-    targets = bench_chained_growth
+    targets = bench_chained_growth, bench_applied_parent
 }
