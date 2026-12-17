@@ -895,23 +895,10 @@ where
                 (self, _) = self
                     .ingest(block.clone(), buffer, application, resolver)
                     .await?;
-                let digest = block.digest();
 
-                // A block the verified archive already holds needs no second copy:
-                // the verified archive's covering sync handle vouches for it. At
-                // most one notarization exists per round, so the notarized slot can
-                // never belong to a different payload: a duplicate put is a no-op
-                // whose handle still covers the original write. If the round has
-                // already been pruned by tip advancement, both writes are no-ops
-                // because the round is below the retention floor.
+                // Certification needs a durable block even if verification is still syncing it.
                 let block_sync;
-                if self.cache.has_verified(round, &digest).await {
-                    debug!(?round, "certified block covered by verified write");
-                    (self.cache, block_sync) = self.cache.start_sync_verified(round).await;
-                } else {
-                    (self.cache, block_sync) =
-                        self.cache.put_notarized(round, digest, &block).await;
-                }
+                (self, (block_sync, _)) = self.persist_notarized(round, &block).await;
 
                 // Hold the certify barrier until the round's notarization
                 // certificate (when one was accepted before this message) is
@@ -1603,6 +1590,28 @@ where
         Ok(self)
     }
 
+    /// Return the sync covering this block and the name of its archive.
+    async fn persist_notarized(
+        mut self: Box<Self>,
+        round: Round,
+        block: &V::Block,
+    ) -> (Box<Self>, (Handle<()>, &'static str)) {
+        // A view can have competing candidates. A matching digest at an earlier view
+        // can also be pruned while this round still needs the block.
+        let digest = block.digest();
+        let sync;
+        if self.cache.has_verified(round, &digest).await {
+            debug!(?round, "notarized block covered by verified write");
+            (self.cache, sync) = self.cache.start_sync_verified(round).await;
+            return (self, (sync, "verified"));
+        }
+
+        // Only one payload can be notarized at a round. A duplicate put covers the
+        // original write, and a round below the retention floor needs no write.
+        (self.cache, sync) = self.cache.put_notarized(round, digest, block).await;
+        (self, (sync, "notarized"))
+    }
+
     /// Ingests `block` and persists it as a verify-stage candidate for `round`,
     /// delivering the write's durable-sync handle through `ack`.
     ///
@@ -2105,13 +2114,11 @@ where
                     let digest = V::commitment_to_inner(commitment);
                     debug!(?round, ?digest, "received notarization");
 
-                    // Cache the notarization and block, blocking until both are
-                    // durable (or the runtime is shutting down) so the repair
-                    // bookkeeping below never runs ahead of storage.
+                    // Verification can store the block while the reply is in flight.
+                    // Repair needs both the block and its notarization to be durable.
                     let height = block.height();
                     let block_sync;
-                    (self.cache, block_sync) =
-                        self.cache.put_notarized(round, digest, &block).await;
+                    (self, block_sync) = self.persist_notarized(round, &block).await;
                     let notarization_sync;
                     (self.cache, notarization_sync) = self
                         .cache
@@ -2119,7 +2126,7 @@ where
                         .await;
                     observe(
                         Some(round),
-                        (block_sync, "notarized"),
+                        block_sync,
                         Some((notarization_sync, "notarization")),
                     )
                     .await?;
