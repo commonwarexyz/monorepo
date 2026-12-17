@@ -29,6 +29,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, ops::RangeInclusive};
 pub struct History<S: Scheme<D>, D: Digest> {
     pub(super) epoch: Epoch,
     pub(super) scheme: S,
+    #[cfg(not(target_arch = "wasm32"))]
     range: RangeInclusive<Height>,
     remaining: RangeInclusive<u64>,
     window: BTreeMap<Height, Slot<S, D>>,
@@ -92,6 +93,7 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         Self {
             epoch,
             scheme: scheme.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
             range,
             remaining,
             window,
@@ -113,6 +115,7 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
     }
 
     /// Only serve checked records from this range, including durable suffixes beyond a gap.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn archived(&self, height: Height) -> bool {
         self.range.contains(&height)
             && (self.first().is_none_or(|first| height < first)
