@@ -18,6 +18,7 @@ use commonware_storage::{
         prunable::{Archive, Config},
     },
     journal::Error as JournalError,
+    metadata::{self, Metadata},
     translator::EightCap,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize, probability, sequence::U64};
@@ -253,6 +254,37 @@ fn test_reopen_partly_pruned_section_with_an_unfinished_append(#[case] wrote_zer
             );
         }
         assert_eq!(archive.get(Identifier::Index(3)).await.unwrap(), None);
+    });
+}
+
+/// Deferring the partly pruned section leaves other idle sections eligible for a marker.
+#[test_traced]
+fn test_only_the_partly_pruned_section_defers_its_marker() {
+    let (_, checkpoint) =
+        deterministic::Runner::default().start_and_recover(|context| async move {
+            // Keep index 1 live in section 0 and retire index 0 before writing to sections 4 and 8.
+            let archive = Records::init(context, config()).await.unwrap();
+            let archive = archive.put(0, U64::new(0), &10).await.unwrap();
+            let archive = archive.put_sync(1, U64::new(1), &11).await.unwrap();
+            let archive = archive.prune(1).await.unwrap();
+            let archive = archive.put_sync(4, U64::new(4), &14).await.unwrap();
+            archive.put_sync(8, U64::new(8), &18).await.unwrap();
+        });
+
+    // Read the durable markers before archive recovery can publish new ones.
+    deterministic::Runner::from(checkpoint).start(|context| async move {
+        let markers = Metadata::<_, U64, u64>::init(
+            context,
+            metadata::Config {
+                partition: config().metadata_partition,
+                codec_config: (),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(markers.get(&U64::new(0)), None);
+        assert_eq!(markers.get(&U64::new(4)), Some(&1));
+        assert_eq!(markers.get(&U64::new(8)), None);
     });
 }
 

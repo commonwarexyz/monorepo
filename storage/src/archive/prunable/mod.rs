@@ -110,8 +110,10 @@
 //! deletion was still pending. [Archive::wait_for_removals] waits for all submitted
 //! deletions without advancing the boundary.
 //!
-//! While writes continue, the archive defers advancing the partially pruned section's recovery
-//! marker. Reopening checks the values after its last marker, or the whole section if it has none.
+//! While writes continue, the archive can defer the recovery marker for one partly pruned
+//! section. Recovery checks values after its last marker, or the whole section if it has none.
+//! Pruning clears markers before deleting files. If a crash interrupts deletion, recovery
+//! starts at the first value of every retired section whose index survives.
 //!
 //! ## Index Cleanup
 //!
