@@ -41,6 +41,11 @@ impl<E: Clock> Throttle<E> {
 
 /// Counts a message under `received`. If `limiter` rejects the message, counts it under
 /// `limited` and waits until `limiter` admits it.
+///
+/// The receive loop reads nothing from the connection during the wait, so a flooding peer cannot
+/// make it work faster than the quota allows. If the loop dropped the message and kept reading,
+/// it would still receive every frame of a flood. If it closed the connection, it would
+/// disconnect an honest peer whose messages arrive together after a stall.
 async fn admit<E: Clock>(limiter: &mut RateLimiter<E>, received: &Counter, limited: &Counter) {
     received.inc();
     if limiter.check().is_ok() {

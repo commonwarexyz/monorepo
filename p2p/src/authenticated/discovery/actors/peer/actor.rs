@@ -152,9 +152,10 @@ where
             self.send_batch_size,
         );
 
-        // Use half the gossip frequency for rate limiting to allow for timing
-        // jitter at message boundaries. The burst of two admits two messages
-        // that a delay brings together.
+        // A burst of two admits two messages that a delay brings together. Refill one cell per
+        // half of the gossip interval: with the full interval, the quota would refill only as
+        // fast as an honest peer sends, and the second cell would not come back while the peer
+        // sends once per interval.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));

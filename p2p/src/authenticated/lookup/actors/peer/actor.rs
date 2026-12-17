@@ -85,9 +85,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // Use half the ping frequency for rate limiting to allow for timing
-        // jitter at message boundaries. The burst of two admits two pings
-        // that a delay brings together.
+        // A burst of two admits two pings that a delay brings together. Refill one cell per half
+        // of the ping interval: with the full interval, the quota would refill only as fast as
+        // an honest peer sends, and the second cell would not come back while the peer sends
+        // once per interval.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
