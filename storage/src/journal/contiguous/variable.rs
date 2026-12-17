@@ -1221,11 +1221,12 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
             }
             groups.push((blob_num, blob, ranges));
         }
-        let groups = try_join_all(
-            groups
-                .into_iter()
-                .map(|(blob_num, blob, ranges)| self.read_frames(blob_num, blob, ranges)),
-        )
+
+        // Borrow only the codec configuration. Capturing the reader would pull the runtime
+        // context behind its metrics into the Send check for each blob read.
+        let groups = try_join_all(groups.into_iter().map(|(blob_num, blob, ranges)| {
+            Self::read_frames(blob_num, blob, ranges, &self.codec_config, self.compressed)
+        }))
         .await?;
 
         self.metrics.cache_misses.inc_by(misses.len() as u64);
@@ -1237,10 +1238,11 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
     /// read and return their decoded items in `ranges` order. `blob_num` only names the blob in
     /// errors.
     async fn read_frames(
-        &self,
         blob_num: u64,
         blob: Blob<'_, E::Blob>,
         ranges: Vec<(u64, usize)>,
+        codec_config: &V::Cfg,
+        compressed: bool,
     ) -> Result<Vec<V>, Error> {
         // The checked total bounds both the read buffer and every merged span.
         let total =
@@ -1263,8 +1265,8 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
                 span,
                 blob_num,
                 offset,
-                &self.codec_config,
-                self.compressed,
+                codec_config,
+                compressed,
             )?);
         }
         Ok(items)

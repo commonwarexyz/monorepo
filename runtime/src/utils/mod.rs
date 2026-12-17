@@ -45,11 +45,13 @@ impl Default for Execution {
     }
 }
 
-/// Check a bounded completion once, even if the task has spent its scheduling budget.
+/// Poll once with a no-op waker, bypassing the task's cooperative budget if it has one.
 ///
-/// This uses a no-op waker. If you pass a mutable reference, poll again with
-/// the task's waker before relying on a wakeup. A composite future can still
-/// return [`Poll::Pending`] without checking every child.
+/// The check itself needs no runtime. The future still has its usual runtime requirements.
+/// Use only for bounded work. A composite future can return [`Poll::Pending`] without
+/// checking every child.
+///
+/// If you pass a mutable reference, poll again with the task's waker before relying on a wakeup.
 pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
     tokio::task::unconstrained(future).now_or_never()
 }
@@ -143,7 +145,8 @@ mod tests {
 
     #[test]
     fn poll_once_without_a_runtime_or_remaining_budget() {
-        // A pending check outside a runtime leaves the receiver usable.
+        // Both ready and pending completions can be checked outside a runtime.
+        assert!(matches!(poll_once(Handle::ready(Ok(42))), Some(Ok(42))));
         let (send, mut receive) = oneshot::channel();
         assert!(poll_once(&mut receive).is_none());
         send.send(42).unwrap();

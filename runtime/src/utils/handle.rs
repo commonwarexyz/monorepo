@@ -428,16 +428,16 @@ where
 }
 
 impl Handle<()> {
-    /// Check a submitted storage sync with the caller's waker. A spent
-    /// scheduling budget alone cannot defer a ready result.
+    /// Poll this handle once with the caller's waker.
     ///
-    /// Use only for bounded completion checks.
+    /// Use only for bounded completion checks. The poll bypasses the task's
+    /// cooperative budget when one applies.
     pub fn poll_sync(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Error>> {
         unconstrained(self).poll_unpin(cx)
     }
 
-    /// Let the writer and its callers observe the same submitted storage sync.
-    /// Each poll checks for completion without yielding to a scheduling budget.
+    /// Let multiple observers wait independently for this handle's result.
+    /// Each poll uses the same scheduling rules as [`Self::poll_sync`].
     pub fn share_sync(self) -> SyncCompletion {
         // Shared remembers Pending until the next wake. A scheduling yield here
         // would hide a delivered result even from a caller with budget left.
@@ -445,7 +445,7 @@ impl Handle<()> {
     }
 }
 
-/// A sync result retained for the writer and every observer.
+/// A sync result shared by all observers.
 ///
 /// Clones can wait concurrently. Dropping one leaves the others able to
 /// observe the same result, including a failure.
