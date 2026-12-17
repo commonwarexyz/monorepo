@@ -412,10 +412,11 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Clogged<I> {
 impl<I> Clogged<I> {
     /// Runs `f` on the inner input with the plan armed on this thread: every
     /// [`attach`] that `f` reaches gets the plan. The plan is disarmed when `f`
-    /// returns or unwinds. [`log`] and [`held_messages`] are cleared at the
-    /// start.
+    /// returns or unwinds. [`log`], [`log_origin`] and [`held_messages`] are
+    /// cleared at the start.
     pub fn run<R>(self, f: impl FnOnce(I) -> R) -> R {
         LOG.with_borrow_mut(Vec::clear);
+        LOG_ORIGIN.set(None);
         HELD.set(0);
         let _armed = Armed::new(self.plan);
         f(self.inner)
@@ -423,15 +424,15 @@ impl<I> Clogged<I> {
 }
 
 /// One change of a node's hold: when the clogger applied it, counted from the
-/// clogger's origin ([`attach`], or [`start`] for a plan prepared with
-/// [`prepare`]), the node, and whether its sends and its receives are held
-/// from then on.
+/// clogger's origin ([`log_origin`]: the call of [`attach`], or the onset given
+/// to [`start`] for a plan prepared with [`prepare`]), the node, and whether
+/// its sends and its receives are held from then on.
 ///
 /// The clogger is a spawned task, and it stamps a change when it applies it,
 /// on a poll at or after the change's planned time. Its first poll comes at
 /// least one runtime cycle (1 ms by default in the deterministic runtime) after
-/// the origin, so the first entry of a clog that starts at zero is not at zero.
-/// Compare times against bounds, not exact values.
+/// it is spawned, so the first entry of a clog that starts at zero is not at
+/// zero. Compare times against bounds, not exact values.
 pub type HoldCall = (Duration, usize, bool, bool);
 
 /// The hold of the current run and its clogger task, as [`start`],
@@ -547,6 +548,8 @@ thread_local! {
     static GATE_OPEN: RefCell<Option<oneshot::Sender<()>>> = const { RefCell::new(None) };
     static CLOGGED: Cell<bool> = const { Cell::new(false) };
     static LOG: RefCell<Vec<HoldCall>> = const { RefCell::new(Vec::new()) };
+    /// The origin of the last clogger spawned on this thread, for [`log_origin`].
+    static LOG_ORIGIN: Cell<Option<SystemTime>> = const { Cell::new(None) };
     static HELD: Cell<usize> = const { Cell::new(0) };
     /// The hold that the last [`release_all`] released, an `Arc<Hold<P>>`,
     /// for [`drain`]. Cleared when an armed plan starts or ends, and by
@@ -654,7 +657,14 @@ pub fn attach<P: Array>(context: &deterministic::Context, participants: &[P]) {
         None => (None, None),
     };
     GATE_OPEN.set(gate);
-    let clogger = spawn_clogger(context, hold.clone(), participants, plan, opened);
+    let clogger = spawn_clogger(
+        context,
+        hold.clone(),
+        participants,
+        plan,
+        context.current(),
+        opened,
+    );
     ACTIVE.set(Some(Active {
         clogger: Some(clogger),
         hold,
@@ -683,13 +693,20 @@ pub fn prepare<P: Array>(participants: &[P]) {
 }
 
 /// The second step after [`prepare`]: fits the armed plan into `window`
-/// ([`ClogPlan::fit`]) and spawns the clogger, which applies the plan from now
-/// on, as [`attach`] does but with no onset gate. So every clog holds only
-/// between now and `window` from now.
+/// ([`ClogPlan::fit`]) and spawns the clogger, which applies the plan with its
+/// times counted from `onset`, the start of the fault phase, as [`attach`] does
+/// but with no onset gate. A change whose time has passed when the clogger
+/// starts (the run set up other faults after `onset`) applies at its first
+/// poll. So every clog holds only between `onset` and `window` after it.
 ///
 /// Without a prepared hold for the key type `P`, or once the clogger has
 /// started, it does nothing and creates no context.
-pub fn start<P: Array>(context: &deterministic::Context, participants: &[P], window: Duration) {
+pub fn start<P: Array>(
+    context: &deterministic::Context,
+    participants: &[P],
+    onset: SystemTime,
+    window: Duration,
+) {
     let Some(mut plan) = ARMED.with_borrow(|armed| armed.clone()) else {
         return;
     };
@@ -702,7 +719,7 @@ pub fn start<P: Array>(context: &deterministic::Context, participants: &[P], win
         return;
     };
     plan.fit(window);
-    let clogger = spawn_clogger(context, hold, participants, plan, None);
+    let clogger = spawn_clogger(context, hold, participants, plan, onset, None);
     ACTIVE.with_borrow_mut(|active| {
         if let Some(active) = active {
             active.clogger = Some(clogger);
@@ -710,17 +727,19 @@ pub fn start<P: Array>(context: &deterministic::Context, participants: &[P], win
     });
 }
 
-/// Spawns the clogger of `plan` over `hold`, with its times counted from now.
+/// Spawns the clogger of `plan` over `hold`, with its times counted from
+/// `origin`.
 fn spawn_clogger<P: Array>(
     context: &deterministic::Context,
     hold: Arc<Hold<P>>,
     participants: &[P],
     plan: ClogPlan,
+    origin: SystemTime,
     gate: Option<(oneshot::Receiver<()>, Duration)>,
 ) -> Clogger {
     let (stop, stopped) = oneshot::channel();
     let participants = participants.to_vec();
-    let origin = context.current();
+    LOG_ORIGIN.set(Some(origin));
     let handle = context
         .child("clogger")
         .spawn(move |context| clogger(context, hold, participants, plan, origin, gate, stopped));
@@ -880,6 +899,13 @@ pub fn clogged_run() -> bool {
 /// [`Clogged::run`] starts.
 pub fn log() -> Vec<HoldCall> {
     LOG.with_borrow(Clone::clone)
+}
+
+/// The instant the times of [`log`] count from: the origin of the last
+/// clogger on this thread, or `None` before one starts. Cleared when
+/// [`Clogged::run`] starts.
+pub fn log_origin() -> Option<SystemTime> {
+    LOG_ORIGIN.get()
 }
 
 /// The number of messages that wrapped receivers queued because a clog or a
@@ -1631,7 +1657,12 @@ mod tests {
                 world.sleep_to(SECOND * 2).await;
                 assert!(log().is_empty());
 
-                start(&world.context, &world.peers, SECOND * 3);
+                start(
+                    &world.context,
+                    &world.peers,
+                    world.context.current(),
+                    SECOND * 3,
+                );
                 world.send(1, 0, b"held");
                 assert_eq!(world.recv_until(0, SECOND * 3 - EARLY).await, None);
                 assert_eq!(world.recv(0).await, Some((1, b"held".to_vec())));
@@ -1650,13 +1681,42 @@ mod tests {
         });
     }
 
+    /// [`start`] counts the plan from the onset it is given, not from its
+    /// call: a run that sets up other faults first still ends every clog by
+    /// the onset plus the window. Here the onset is at 2 s and the call at
+    /// 2.5 s, and a receive clog over the whole clog window, fitted into 3 s,
+    /// holds until 5 s.
+    #[test]
+    fn a_started_plan_counts_from_its_onset() {
+        let plan = ClogPlan::new(vec![clog(0, Dir::Receive, 0, 30)]);
+        Clogged { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|context| async move {
+                let mut world = World::with(context, LINK, |_, peers| prepare(peers)).await;
+                world.sleep_to(SECOND * 2).await;
+                let onset = world.context.current();
+                world.sleep_to(SECOND * 5 / 2).await;
+                start(&world.context, &world.peers, onset, SECOND * 3);
+                assert_eq!(log_origin(), Some(onset));
+                world.send(1, 0, b"held");
+                assert_eq!(world.recv_until(0, SECOND * 5 - EARLY).await, None);
+                assert_eq!(world.recv(0).await, Some((1, b"held".to_vec())));
+                assert!(world.now() < SECOND * 5 + Duration::from_millis(100));
+            });
+        });
+    }
+
     /// Without an armed plan, [`prepare`] creates no hold and [`start`]
     /// nothing: receivers only forward and the run is not clogged.
     #[test]
     fn an_unarmed_prepare_and_start_change_nothing() {
         deterministic::Runner::seeded(1).start(|context| async move {
             let mut world = World::with(context, LINK, |_, peers| prepare(peers)).await;
-            start(&world.context, &world.peers, SECOND);
+            start(
+                &world.context,
+                &world.peers,
+                world.context.current(),
+                SECOND,
+            );
             assert!(!clogged_run());
             world.send(1, 0, b"plain");
             assert_eq!(world.recv(0).await, Some((1, b"plain".to_vec())));

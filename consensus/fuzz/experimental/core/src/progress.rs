@@ -712,6 +712,7 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                     &participants,
                     &baseline,
                     Some(&cut),
+                    context.current(),
                     Duration::from_secs(2),
                 )
                 .await;

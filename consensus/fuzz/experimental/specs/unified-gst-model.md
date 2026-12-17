@@ -330,3 +330,12 @@ The timing of a Standard run with a network fault:
 11. **Planted controls use a test-only override of the lead-in.** Tests that
     need nothing finalized before the cut set an empty lead-in (`LEAD_IN` in the
     Simplex tests). A fuzz run always draws its lead-in.
+12. **The faults start in a setup that follows the onset, on the onset's
+    schedule.** The onset is the instant the lead-in ends, and GST counts from
+    it. The cut, the degraded links and the slow classes are installed one link
+    update at a time, each awaiting the network, so they take effect some
+    milliseconds after the onset (12 ms for degraded links and 24 ms for a
+    static cut in the tests). `slow::start` and `clog::start` take the onset and
+    count the spells and the clogs from it, not from their calls, so every timed
+    event still lies between the onset and GST and no plan is shortened; an
+    event whose time passed during the setup applies when its task first runs.

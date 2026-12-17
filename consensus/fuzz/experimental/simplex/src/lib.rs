@@ -572,7 +572,9 @@ async fn wait_lead_in<K, R>(
 ///    nothing but this function changes a link, so the links that steps 2
 ///    and 3 install are the ones the cut of step 1 leaves.
 ///
-/// GST is `fault_duration` after the onset.
+/// GST is `fault_duration` after the onset. Steps 1 to 3 await the network,
+/// so they take time; the spells and the clogs still count their times from
+/// the onset, so each ends by GST.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn start_fault_phase<P, R>(
     context: &deterministic::Context,
@@ -636,11 +638,12 @@ where
         participants,
         baseline,
         initial.as_ref(),
+        onset,
         schedule.fault_duration,
     )
     .await;
     let in_flight = longest_in_flight(baseline, input.degraded_links_active());
-    clog::start(context, participants, schedule.fault_duration);
+    clog::start(context, participants, onset, schedule.fault_duration);
     let scheduler = spawn_network_fault_scheduler_over::<P, _>(
         context,
         oracle,
@@ -5188,6 +5191,141 @@ mod tests {
         assert!(message.starts_with(BLIND_AFTER_GST), "{message}");
     }
 
+    /// The faults that the fault phase sets up after its onset keep the
+    /// onset's schedule. With a static cut, and in a connected run with
+    /// degraded links, the setup awaits the network, so it takes time; the
+    /// clogger and the spells still count from the onset, so a clog over the
+    /// whole window and a spell that ends with it have ended within a few
+    /// runtime cycles of GST. Fake nodes stand in for the engines; messages
+    /// are held and the spell's link swaps before GST.
+    #[test]
+    fn faults_set_up_after_the_onset_end_by_gst() {
+        onset_run(Partition::Static(SetPartition::n4(2)), false);
+        onset_run(Partition::Connected, true);
+    }
+
+    /// One run of [`faults_set_up_after_the_onset_end_by_gst`].
+    fn onset_run(partition: Partition, degraded_network: bool) {
+        use commonware_cryptography::{Signer as _, ed25519};
+        use commonware_p2p::{
+            Receiver as _, Recipients, Sender as _,
+            simulated::{Config as NetworkConfig, Network},
+        };
+        const PHASE: Duration = Duration::from_secs(2);
+        // The clogger and the spell task apply a change a few runtime cycles
+        // (1 ms each) after its time; the setup takes longer (12 to 24 ms).
+        const SLACK: Duration = Duration::from_millis(5);
+        let mut input = FuzzInput {
+            partition,
+            degraded_network,
+            ..test_input(SEED, 1, TermLength::ONE)
+        };
+        assert_eq!(input.degraded_links_active(), degraded_network);
+        let schedule = FaultSchedule {
+            lead_in_blocks: 0,
+            lead_in_timeout: LEAD_IN_TIMEOUT,
+            fault_duration: PHASE,
+        };
+        let clogs = clog::ClogPlan::new(vec![clog::Clog {
+            node: 0,
+            dir: clog::Dir::Receive,
+            start: Duration::ZERO,
+            length: clog::CLOG_WINDOW,
+        }]);
+        let spells =
+            slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]).with_spells(vec![slow::Spell {
+                sender: 1,
+                receiver: 0,
+                start: clog::CLOG_WINDOW - Duration::from_secs(3),
+                length: Duration::from_secs(3),
+                extra: Duration::from_millis(300),
+            }]);
+        clog::Clogged {
+            inner: (),
+            plan: clogs,
+        }
+        .run(|()| {
+            slow::Slowed {
+                inner: (),
+                plan: spells,
+            }
+            .run(|()| {
+                deterministic::Runner::seeded(0).start(|context| async move {
+                    let participants: Vec<_> = (0..4u64)
+                        .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
+                        .collect();
+                    let (network, oracle) = Network::new_with_peers(
+                        context.child("network"),
+                        NetworkConfig {
+                            max_size: 1024,
+                            max_peers_per_set: NZUsize!(participants.len()),
+                            disconnect_on_block: false,
+                            tracked_peer_sets: NZUsize!(1),
+                        },
+                        participants.clone(),
+                    )
+                    .await;
+                    network.start();
+                    slow::prepare(&slow::SIMPLEX_CLASSES);
+                    clog::prepare(&participants);
+                    let mut senders = Vec::new();
+                    for key in &participants {
+                        let (sender, receiver) = oracle
+                            .control(key.clone())
+                            .register(0, commonware_runtime::Quota::per_second(NZU32!(1_024)))
+                            .await
+                            .unwrap();
+                        let mut receiver = clog::wrap(key, receiver);
+                        context
+                            .child("node")
+                            .spawn(move |_| async move { while receiver.recv().await.is_ok() {} });
+                        senders.push(sender);
+                    }
+                    let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+                    apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
+                    let mut sender = senders.swap_remove(1);
+                    let target = participants[0].clone();
+                    context.child("sender").spawn(move |context| async move {
+                        loop {
+                            sender.send(Recipients::One(target.clone()), vec![1], false);
+                            context.sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+
+                    let mut reporters: Vec<(_, FakeReporter)> = Vec::new();
+                    let onset = context.current();
+                    let _phase = start_fault_phase::<simplex::SimplexCertificateMock, _>(
+                        &context,
+                        &schedule,
+                        &mut input,
+                        &oracle,
+                        &participants,
+                        &baseline,
+                        None,
+                        &mut reporters,
+                    )
+                    .await;
+                    assert!(context.current() > onset, "the setup takes time");
+                    context.sleep_until(onset + PHASE + SLACK).await;
+
+                    assert_eq!(clog::log_origin(), Some(onset));
+                    let holds = clog::log();
+                    assert_eq!(holds.len(), 2, "{holds:?}");
+                    assert!(
+                        holds.iter().all(|(at, ..)| *at <= PHASE + SLACK),
+                        "{holds:?}"
+                    );
+                    assert!(clog::held_messages() > 0);
+                    assert_eq!(slow::spells_origin(), Some(onset));
+                    let swaps: Vec<Duration> =
+                        slow::log().iter().filter_map(|call| call.spell).collect();
+                    assert_eq!(swaps.len(), 2, "{swaps:?}");
+                    assert!(swaps.iter().all(|at| *at <= PHASE + SLACK), "{swaps:?}");
+                });
+            })
+        });
+    }
+
     /// The message of the panic of `run`, which must panic.
     fn catch_panic(run: impl FnOnce()) -> String {
         let payload =
@@ -5311,8 +5449,8 @@ mod tests {
                 send(1);
                 context.sleep(Duration::from_secs(1)).await;
 
-                clog::start(&context, &participants, FAULT_PHASE);
                 let onset = context.current();
+                clog::start(&context, &participants, onset, FAULT_PHASE);
                 if before == BeforeGst::InFlight {
                     for peer in &participants[..HONEST] {
                         oracle
@@ -6683,7 +6821,8 @@ mod tests {
 
     #[test]
     fn twins_runs_ignore_a_drawn_degraded_link() {
-        // The decode draws a degraded link only for a connected N4F1C3 input.
+        // The decode draws degraded links for any connected input that is not
+        // a quiet pair, whatever its configuration; Twins ignores them.
         for role in [TwinsRole::Campaign, TwinsRole::Mutator] {
             let ends = [false, true].map(|degraded_network| {
                 twin_config::observe::start();

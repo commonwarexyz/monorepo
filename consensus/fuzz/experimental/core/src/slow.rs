@@ -53,7 +53,11 @@ use commonware_utils::{
     channel::{fallible::OneshotExt as _, oneshot},
 };
 use rand::RngExt as _;
-use std::{cell::RefCell, collections::BTreeMap, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::BTreeMap,
+    time::{Duration, SystemTime},
+};
 
 /// A plan has a class for each directed pair among this many participants, the
 /// committee size of every target that uses it. A pair with a participant past
@@ -133,7 +137,7 @@ pub struct Spell {
     pub sender: usize,
     /// The receiving participant's index.
     pub receiver: usize,
-    /// When the spell starts, from [`spells`].
+    /// When the spell starts, from the spells' origin ([`spells_origin`]).
     pub start: Duration,
     /// How long the spell lasts.
     pub length: Duration,
@@ -142,7 +146,7 @@ pub struct Spell {
 }
 
 impl Spell {
-    /// When the spell ends, from [`spells`].
+    /// When the spell ends, from the spells' origin ([`spells_origin`]).
     pub fn end(&self) -> Duration {
         self.start + self.length
     }
@@ -421,9 +425,11 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for Slowed<I> {
 impl<I> Slowed<I> {
     /// Runs `f` on the inner input with the plan armed on this thread: the first
     /// [`attach`] that `f` reaches starts it. The plan is disarmed and detached
-    /// when `f` returns or unwinds. [`log`] is cleared at the start.
+    /// when `f` returns or unwinds. [`log`] and [`spells_origin`] are cleared
+    /// at the start.
     pub fn run<R>(self, f: impl FnOnce(I) -> R) -> R {
         LOG.with_borrow_mut(Vec::clear);
+        SPELLS_ORIGIN.set(None);
         let _armed = Armed::new(self.plan);
         f(self.inner)
     }
@@ -445,7 +451,8 @@ pub struct LinkCall {
     pub success_rate: Probability,
     /// Whether [`gst`] had been called.
     pub after_gst: bool,
-    /// For a link a spell installed, when it was in place, from [`spells`];
+    /// For a link a spell installed, when it was in place, from the spells'
+    /// origin ([`spells_origin`]);
     /// `None` for a link that [`link`] gave.
     pub spell: Option<Duration>,
 }
@@ -490,6 +497,8 @@ thread_local! {
     static ACTIVE: RefCell<Option<Active>> = const { RefCell::new(None) };
     static SPELLS: RefCell<Option<Spells>> = const { RefCell::new(None) };
     static LOG: RefCell<Vec<LinkCall>> = const { RefCell::new(Vec::new()) };
+    /// The origin of the last spell task on this thread, for [`spells_origin`].
+    static SPELLS_ORIGIN: Cell<Option<SystemTime>> = const { Cell::new(None) };
 }
 
 /// Arms a plan for the life of the guard.
@@ -559,13 +568,15 @@ pub fn prepare(table: &'static ClassTable) {
     });
 }
 
-/// The second step after [`prepare`], at the fault onset: fits the spells into
-/// `window` ([`SlowPlan::fit_spells`]), so that each one starts and ends within
-/// `window` from now; slows the links now installed, each directed pair of
-/// `participants` that is an edge of `baseline` and that `partition` (the cut
-/// active now, if any) leaves connected, from its underlying link or else its
-/// baseline link, updating only links that exist; and starts the spells,
-/// with times counted from now.
+/// The second step after [`prepare`], in the fault phase that starts at
+/// `onset`: fits the spells into `window` ([`SlowPlan::fit_spells`]), so that
+/// each one starts and ends within `window` from `onset`; slows the links now
+/// installed, each directed pair of `participants` that is an edge of
+/// `baseline` and that `partition` (the cut active now, if any) leaves
+/// connected, from its underlying link or else its baseline link, updating
+/// only links that exist; and starts the spells, with times counted from
+/// `onset`. A spell swap whose time has passed when the spell task starts (the
+/// run set up other faults after `onset`) runs at its first poll.
 ///
 /// Without a plan attached by [`prepare`], or once it has started, it does
 /// nothing and creates no context.
@@ -575,6 +586,7 @@ pub async fn start<P: Array>(
     participants: &[P],
     baseline: &BaselineTopology,
     partition: Option<&SetPartition>,
+    onset: SystemTime,
     window: Duration,
 ) {
     let Some(slowed) = ACTIVE.with_borrow_mut(|active| {
@@ -620,7 +632,7 @@ pub async fn start<P: Array>(
             Err(error) => panic!("slowing a link failed: {error:?}"),
         }
     }
-    spells(context, oracle, participants);
+    spawn_spells(context, oracle, participants, Some(onset));
 }
 
 /// Whether this run attached a plan that slows a link. Checks that assume no
@@ -741,7 +753,8 @@ fn class_link(sender: usize, receiver: usize) -> Option<Link> {
 }
 
 /// Starts the slow spells of the attached plan on the links of `participants`
-/// that the harness has installed. Times count from this call.
+/// that the harness has installed. Times count from the start of the spell
+/// task, one runtime cycle or more after this call ([`spells_origin`]).
 ///
 /// Call it once, after the harness installed its links for the time before
 /// GST (a static cut included), in a run that changes no link until GST: not
@@ -755,6 +768,17 @@ pub fn spells<P: Array>(
     context: &deterministic::Context,
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
+) {
+    spawn_spells(context, oracle, participants, None);
+}
+
+/// [`spells`] with its times counted from `origin`, or with `None` from the
+/// start of the spell task.
+fn spawn_spells<P: Array>(
+    context: &deterministic::Context,
+    oracle: &Oracle<P, deterministic::Context>,
+    participants: &[P],
+    origin: Option<SystemTime>,
 ) {
     let Some((spells, churn, phased)) = ACTIVE.with_borrow(|active| {
         active
@@ -781,6 +805,7 @@ pub fn spells<P: Array>(
             spells,
             churn,
             phased,
+            origin,
             stopped,
         )
     });
@@ -794,7 +819,9 @@ pub fn spells<P: Array>(
 /// first records the pair's extra latency, which [`link`] adds for whoever
 /// installs the pair's link, and then updates the link if it exists: a spell
 /// on a cut pair changes no link, and the cut's re-added link carries the
-/// spell while it lasts.
+/// spell while it lasts. Times count from `origin`, or with `None` from the
+/// task's first poll.
+#[allow(clippy::too_many_arguments)]
 async fn run_spells<P: Array>(
     context: deterministic::Context,
     oracle: Oracle<P, deterministic::Context>,
@@ -802,9 +829,11 @@ async fn run_spells<P: Array>(
     spells: Vec<Spell>,
     churn: Churn,
     phased: bool,
+    origin: Option<SystemTime>,
     mut stopped: oneshot::Receiver<()>,
 ) {
-    let origin = context.current();
+    let origin = origin.unwrap_or_else(|| context.current());
+    SPELLS_ORIGIN.set(Some(origin));
     // Each spell's start and end; at one time, ends come first.
     let mut events: Vec<(Duration, bool, usize)> = spells
         .iter()
@@ -925,6 +954,13 @@ pub async fn gst_to_heal() {
 /// Cleared when [`Slowed::run`] starts.
 pub fn log() -> Vec<LinkCall> {
     LOG.with_borrow(Clone::clone)
+}
+
+/// The instant the spell times of [`log`] count from: the origin of the last
+/// spell task on this thread, or `None` before one starts. Cleared when
+/// [`Slowed::run`] starts.
+pub fn spells_origin() -> Option<SystemTime> {
+    SPELLS_ORIGIN.get()
 }
 
 /// Checks the links of a run of `plan` with the classes of `table`, as [`log`]
@@ -1310,6 +1346,7 @@ mod tests {
                     &participants,
                     &baseline,
                     None,
+                    context.current(),
                     FAULT_PHASE,
                 )
                 .await;
@@ -1365,6 +1402,55 @@ mod tests {
         assert_eq!(speed(&slowest(&default_link())), speed(&default_link()));
     }
 
+    /// [`start`] counts the spells from the onset it is given, not from its
+    /// call: a run that sets up other faults first still ends every spell by
+    /// the onset plus the window. Here the call comes 500 ms after the onset,
+    /// and a spell that ends with the window has swapped its pair on and back
+    /// by then.
+    #[test]
+    fn started_spells_count_from_the_onset() {
+        let ms = Duration::from_millis;
+        let window = Duration::from_secs(2);
+        let plan = SlowPlan::new([[0u8; NODES]; NODES]).with_spells(vec![Spell {
+            sender: 0,
+            receiver: 1,
+            start: FAULT_PHASE - ms(1_500),
+            length: ms(1_500),
+            extra: ms(300),
+        }]);
+        Slowed { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let baseline = BaselineTopology::full_mesh(NODES, &default_link());
+                let (oracle, participants, _, _registrations) = setup_baseline_network::<
+                    SimplexCertificateMock,
+                >(
+                    &mut context, N4F1C3, &baseline
+                )
+                .await;
+                let onset = context.current();
+                context.sleep(ms(500)).await;
+                start(
+                    &context,
+                    &oracle,
+                    &participants,
+                    &baseline,
+                    None,
+                    onset,
+                    window,
+                )
+                .await;
+                context.sleep_until(onset + window + ms(100)).await;
+                assert_eq!(spells_origin(), Some(onset));
+                let swaps: Vec<Duration> = log().iter().filter_map(|call| call.spell).collect();
+                assert_eq!(swaps.len(), 2, "{:?}", log());
+                assert!(
+                    swaps.iter().all(|at| *at <= window + ms(100)),
+                    "window of {window:?}, swaps at {swaps:?}"
+                );
+            });
+        });
+    }
+
     fn speed_of(call: &LinkCall) -> (Duration, Duration, Probability) {
         (call.latency, call.jitter, call.success_rate)
     }
@@ -1400,6 +1486,7 @@ mod tests {
                     &participants,
                     &baseline,
                     None,
+                    context.current(),
                     FAULT_PHASE,
                 )
                 .await;
@@ -1488,6 +1575,7 @@ mod tests {
                         &participants,
                         &baseline,
                         None,
+                        context.current(),
                         FAULT_PHASE,
                     )
                     .await;

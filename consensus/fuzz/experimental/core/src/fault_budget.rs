@@ -67,8 +67,10 @@ impl fmt::Display for Fault {
 /// How long a requested fault lasts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lifetime {
-    /// The run lifts the fault itself by `heal_by`, a simulated time since the
-    /// start of the runtime.
+    /// The run lifts the fault itself by `heal_by`, a simulated time counted
+    /// from the origin the caller chose for the budget, the same origin as its
+    /// barrier deadline: the fault onset for Simplex compound runs, the end
+    /// of setup for Marshal runs.
     Temporary { heal_by: Duration },
     /// The fault lasts for the rest of the run.
     Persistent,
