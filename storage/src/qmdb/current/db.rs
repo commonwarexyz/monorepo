@@ -339,14 +339,15 @@ where
         self.any.prefetch(keys)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache. See
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active into the page cache. See
     /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
-        self.any.prefetch_floor(candidates)
+        self.any.prefetch_floor(floor, candidates)
     }
 
     /// Return the readable operation range `[start, end)`.

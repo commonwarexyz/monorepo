@@ -780,6 +780,7 @@ dependencies = [
  "chacha20poly1305",
  "commonware-codec",
  "commonware-cryptography-crc",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -814,6 +815,15 @@ version = "2026.11.0"
 dependencies = [
  "commonware-macros",
  "commonware-simd",
+]
+
+[[package]]
+name = "commonware-cryptography-keccak"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "zeroize",
 ]
 
 [[package]]

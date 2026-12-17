@@ -69,14 +69,16 @@ struct PruneGate {
     release: oneshot::Receiver<()>,
 }
 
-/// Shared observer for a gated [`TestDb`]: parked flush releases, applied batches, and recorded
-/// prune targets. The waiters below resolve once the database reports the matching progress.
+/// Shared observer for a gated [`TestDb`]: parked flush releases, applied batches, recorded prune
+/// targets, and floor prefetches run. The waiters below resolve once the database reports the
+/// matching progress.
 /// They share one wakeup registration, so only one task may await them at a time.
 #[derive(Clone, Default)]
 pub(crate) struct FlushControl {
     pub(crate) flushes: Arc<Mutex<Vec<FlushRelease>>>,
     pub(crate) pruned: Arc<Mutex<Vec<u64>>>,
     pub(crate) applied: Arc<AtomicUsize>,
+    pub(crate) prefetched: Arc<AtomicUsize>,
     prune_gate: Arc<Mutex<Option<PruneGate>>>,
     progress: Arc<AtomicWaker>,
 }
@@ -94,6 +96,12 @@ impl FlushControl {
     /// Waits until the database has applied at least `count` batches.
     pub(crate) async fn applied_at_least(&self, count: usize) {
         self.wait_for(|| (self.applied.load(Ordering::Relaxed) >= count).then_some(()))
+            .await
+    }
+
+    /// Waits until at least `count` floor prefetches of the database have run.
+    pub(crate) async fn prefetched_at_least(&self, count: usize) {
+        self.wait_for(|| (self.prefetched.load(Ordering::Relaxed) >= count).then_some(()))
             .await
     }
 
@@ -219,6 +227,19 @@ impl<E: Send> ManagedDb<E> for TestDb {
 
     fn sync_target(&self) -> Self::SyncTarget {
         0
+    }
+
+    fn prefetch_floor(
+        &self,
+        _batch: &Self::Merkleized,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let control = self.control.clone();
+        async move {
+            if let Some(control) = control {
+                control.prefetched.fetch_add(1, Ordering::Relaxed);
+                control.progress.wake();
+            }
+        }
     }
 }
 

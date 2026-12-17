@@ -400,8 +400,8 @@ pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
-    /// Signs a subject, or returns `None` if the scheme cannot sign (a verifier or member
-    /// instance).
+    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
+    /// stateful signer that has exhausted its slots.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -432,7 +432,6 @@ pub trait Scheme: Roster {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: Send,
     {
         let mut invalid = BTreeSet::new();
 
@@ -472,9 +471,8 @@ pub trait Scheme: Roster {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: ExactSizeIterator + Send,
-        J: IntoIterator<Item = &'a Attestation<Self>>,
-        J::IntoIter: Send;
+        I::IntoIter: ExactSizeIterator,
+        J: IntoIterator<Item = &'a Attestation<Self>>;
 
     /// Assembles a non-empty stream of attestations into a candidate certificate.
     ///
@@ -490,7 +488,22 @@ pub trait Scheme: Roster {
         strategy: &impl Strategy,
     ) -> Result<Self::Certificate, AssemblyError>
     where
-        I: Iterator<Item = Attestation<Self>> + Send;
+        I: Iterator<Item = Attestation<Self>>;
+
+    /// Returns whether this instance has signing state that must survive restarts and pruning.
+    ///
+    /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
+    /// both `is_stateful` and `recover_signature` to the underlying scheme.
+    fn is_stateful(&self) -> bool {
+        false
+    }
+
+    /// Returns the slot of a local signature and advances the signer past it. Repeated or
+    /// out-of-order signatures must never move the signer backwards. Stateless instances return
+    /// `None`.
+    fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
+        None
+    }
 
     /// Returns whether per-participant fault evidence can be safely exposed.
     ///
@@ -526,9 +539,7 @@ where
     R: CryptoRng,
     D: Digest,
     I: IntoIterator<Item = Attestation<S>>,
-    I::IntoIter: Send,
     J: IntoIterator<Item = &'a Attestation<S>>,
-    J::IntoIter: Send,
 {
     // Empty input already has a known verification result. Preserve rejected signer
     // evidence for non-empty input even when the accepted attestations could certify.
@@ -572,9 +583,8 @@ where
     R: CryptoRng,
     D: Digest,
     I: IntoIterator<Item = Attestation<S>>,
-    I::IntoIter: ExactSizeIterator + Send,
+    I::IntoIter: ExactSizeIterator,
     J: IntoIterator<Item = &'a Attestation<S>>,
-    J::IntoIter: Send,
 {
     let pending = pending.into_iter();
     let verified = verified.into_iter();
@@ -2051,7 +2061,6 @@ mod tests {
             R: CryptoRng,
             D: Digest,
             I: IntoIterator<Item = Attestation<Self>>,
-            I::IntoIter: Send,
         {
             let attestations: Vec<_> = attestations.into_iter().collect();
             self.calls
@@ -2082,9 +2091,8 @@ mod tests {
             R: CryptoRng,
             D: Digest,
             I: IntoIterator<Item = Attestation<Self>>,
-            I::IntoIter: ExactSizeIterator + Send,
+            I::IntoIter: ExactSizeIterator,
             J: IntoIterator<Item = &'a Attestation<Self>>,
-            J::IntoIter: Send,
         {
             crate::certificate::optimistic_assemble::<Self, _, D, _, _>(
                 self, rng, subject, pending, verified, strategy,
@@ -2097,13 +2105,21 @@ mod tests {
             strategy: &impl Strategy,
         ) -> Result<Self::Certificate, AssemblyError>
         where
-            I: Iterator<Item = Attestation<Self>> + Send,
+            I: Iterator<Item = Attestation<Self>>,
         {
             self.calls.assemblies.fetch_add(1, Ordering::Relaxed);
             self.inner.assemble(
                 non_empty![@attestations.into_iter().map(Self::inner)],
                 strategy,
             )
+        }
+
+        fn is_stateful(&self) -> bool {
+            self.inner.is_stateful()
+        }
+
+        fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+            self.inner.recover_signature(signature)
         }
 
         fn is_attributable() -> bool {

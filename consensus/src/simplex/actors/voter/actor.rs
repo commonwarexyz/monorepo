@@ -168,6 +168,7 @@ pub struct Actor<
     page_cache: CacheRef,
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
+    last_signed: Option<(u64, View)>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
 
@@ -256,6 +257,7 @@ impl<
                 page_cache: cfg.page_cache,
                 journal: None,
                 dirty_view: None,
+                last_signed: None,
 
                 mailbox_receiver,
 
@@ -289,7 +291,7 @@ impl<
         view.get() / self.views_per_section
     }
 
-    /// Drops inactive views and the journal sections entirely below the activity floor.
+    /// Prunes inactive rounds and keeps the journal evidence needed to recover the signer.
     async fn prune_views(mut self) -> Self {
         for view in self.state.prune() {
             debug!(
@@ -299,17 +301,27 @@ impl<
             );
         }
 
-        // The floor can cross a section boundary without evicting a round if
-        // the voter skipped the last view of that section.
-        let min_active = self.state.min_active();
-        let section = self.journal_section(min_active);
+        // A quorum can advance without us. Stop pruning at the vote that spent our highest slot,
+        // even if its round has left memory.
+        let mut min = self.state.min_active();
+        if let Some((_, view)) = self.last_signed {
+            min = min.min(view);
+        }
+
+        // A skipped view or a newly synced vote can release a section even
+        // when no in-memory round was evicted.
+        let section = self.journal_section(min);
         if let Some(oldest) = self.journal.as_ref().and_then(Journal::oldest_section)
             && oldest < section
         {
+            assert!(
+                self.dirty_view.is_none(),
+                "the journal must be synced before pruning"
+            );
             let span = info_span!(
                 "simplex.voter.journal.prune",
                 epoch = self.state.epoch().traced(),
-                min = min_active.traced()
+                min = min.traced()
             );
             rebind(&mut self.journal, |journal| {
                 journal.prune(section).instrument(span)
@@ -318,6 +330,23 @@ impl<
             .expect("unable to prune journal");
         }
         self
+    }
+
+    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
+    /// earlier view, so journal order alone cannot identify it.
+    ///
+    /// ```text
+    /// signing order     nullify(2)    finalize(1)
+    /// slot                   0             1
+    /// per-view scan        second        first
+    /// same-section scan    first         second
+    /// ```
+    fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
+        if let Some(slot) = self.state.recover_artifact(artifact)
+            && self.last_signed.is_none_or(|(highest, _)| slot > highest)
+        {
+            self.last_signed = Some((slot, artifact.view()));
+        }
     }
 
     /// Appends a verified message to the journal.
@@ -330,6 +359,7 @@ impl<
     /// replay do not re-journal the artifacts they restore.
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> Self {
         if self.journal.is_some() {
+            self.record_signed_slot(&artifact);
             let view = artifact.view();
             let section = self.journal_section(view);
             rebind(&mut self.journal, |journal| {
@@ -595,24 +625,19 @@ impl<
         }
     }
 
-    /// Handle a timeout.
-    ///
-    /// Builds a nullify vote for the current view (as many times as required
-    /// until we exit the view) and records it on the first attempt. Returns
-    /// the vote for broadcast by [Self::notify], along with the best entry
-    /// certificate for the current view (on retry) to help others enter it
-    /// (see [State::get_best_certificate]).
+    /// Returns the current view's nullify vote for [Self::notify] to broadcast. A retry pairs the
+    /// cached vote with the best available entry certificate from [State::get_best_certificate].
     async fn timeout(
         mut self,
         reason: TimeoutReason,
     ) -> (Self, Option<(Nullify<S>, Option<Certificate<S, D>>)>) {
-        // Construct a nullify vote for the current view
+        // A listener or a signer without a vote has nothing to broadcast.
         let view = self.state.current_view();
         let Some((retry, nullify)) = self.state.construct_nullify(view, reason) else {
             return (self, None);
         };
 
-        // Persist the nullify if it is a first attempt
+        // Journal the vote once. Retries reuse the signed bytes, including after replay.
         if !retry {
             self = self
                 .append_journal(Artifact::Nullify(nullify.clone()))
@@ -620,10 +645,8 @@ impl<
             return (self, Some((nullify, None)));
         }
 
-        // Include entry to help others enter the view (if on retry).
-        //
-        // We don't worry about recording this certificate because it must've already existed (and thus
-        // we must've already broadcast and persisted it).
+        // The entry certificate can help a peer catch up to this view. Sending it again adds no new
+        // decision to the journal.
         let entry = self.state.get_best_certificate();
         (self, Some((nullify, entry)))
     }
@@ -1154,8 +1177,7 @@ impl<
         .await
         .expect("unable to open journal");
 
-        // Add initial view from the configured floor. Replay skips all
-        // artifacts at or below the floor's view.
+        // Apply the floor to round replay only after recovering the signing slot.
         let floor = self.floor.take().expect("floor not initialized");
         let replay_floor = floor.view();
 
@@ -1211,6 +1233,9 @@ impl<
                     view,
                     self.views_per_section
                 );
+
+                // The vote that spent our highest slot can be at or below the replay floor.
+                self.record_signed_slot(&artifact);
 
                 // A journaled finalization at or above the floor already anchors later restarts
                 // there, so the configured floor need not be journaled.

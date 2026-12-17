@@ -17,11 +17,18 @@ members = [
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/aes",
+    "cryptography/blake3",
     "cryptography/crc",
     "cryptography/curve25519",
+    "cryptography/faest",
     "cryptography/fn-dsa",
+    "cryptography/keccak",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
+    "cryptography/sha2",
+    "cryptography/slh-dsa",
+    "cryptography/wots-c",
     "deployer",
     "formatting",
     "glue",
@@ -36,6 +43,7 @@ members = [
     "simd",
     "storage",
     "stream",
+    "stream/wots-c",
     "invariants",
     "utils",
     "examples/bridge",
@@ -155,11 +163,18 @@ commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-aes = { version = "2026.11.0", path = "cryptography/aes", default-features = false }
+commonware-cryptography-blake3 = { version = "2026.11.0", path = "cryptography/blake3", default-features = false }
 commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
+commonware-cryptography-faest = { version = "2026.11.0", path = "cryptography/faest", default-features = false }
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
+commonware-cryptography-keccak = { version = "2026.11.0", path = "cryptography/keccak", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
+commonware-cryptography-sha2 = { version = "2026.11.0", path = "cryptography/sha2", default-features = false }
+commonware-cryptography-slh-dsa = { version = "2026.11.0", path = "cryptography/slh-dsa", default-features = false }
+commonware-cryptography-wots-c = { version = "2026.11.0", path = "cryptography/wots-c", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
 commonware-invariants = { version = "2026.11.0", path = "invariants" }
@@ -174,6 +189,7 @@ commonware-runtime-macros = { version = "2026.11.0", path = "runtime/macros" }
 commonware-simd = { version = "2026.11.0", path = "simd", default-features = false }
 commonware-storage = { version = "2026.11.0", path = "storage", default-features = false }
 commonware-stream = { version = "2026.11.0", path = "stream" }
+commonware-stream-wots-c = { version = "2026.11.0", path = "stream/wots-c" }
 commonware-utils = { version = "2026.11.0", path = "utils", default-features = false }
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
@@ -338,10 +354,34 @@ opt-level = 3
 [profile.test.package.commonware-cryptography-fn-dsa]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-keccak]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-ml-dsa]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-aes]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-blake3]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-faest]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-ml-kem]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-sha2]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-slh-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-wots-c]
+opt-level = 3
+
+[profile.test.package.commonware-stream-wots-c]
 opt-level = 3
 
 [profile.test.package.ctutils]

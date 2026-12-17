@@ -202,7 +202,6 @@ impl CertificateScheme for Scheme {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: Send,
     {
         let verification = self.inner.verify_attestations(
             rng,
@@ -232,9 +231,8 @@ impl CertificateScheme for Scheme {
         R: CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: ExactSizeIterator + Send,
+        I::IntoIter: ExactSizeIterator,
         J: IntoIterator<Item = &'a Attestation<Self>>,
-        J::IntoIter: Send,
     {
         certificate::optimistic_assemble::<Self, _, D, _, _>(
             self, rng, subject, pending, verified, strategy,
@@ -247,7 +245,7 @@ impl CertificateScheme for Scheme {
         strategy: &impl Strategy,
     ) -> Result<Self::Certificate, AssemblyError>
     where
-        I: Iterator<Item = Attestation<Self>> + Send,
+        I: Iterator<Item = Attestation<Self>>,
     {
         let attestations: Vec<_> = attestations.into_iter().map(Self::to_inner).collect();
         let signers: Vec<_> = attestations

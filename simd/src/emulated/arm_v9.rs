@@ -1,6 +1,7 @@
 //! Emulation of the Armv9 with SVE2 instruction profile.
 
 use crate::{ArmV9, Neon};
+use core::array;
 
 /// Emulated Armv9 with SVE2 execution token with 16 byte, eight u16, four u32, and two u64 lanes.
 ///
@@ -22,25 +23,88 @@ super::common::impl_common!(EmulatedArmV9, 16, 8, 4, 2, arm_v9);
 super::common::impl_clmul!(EmulatedArmV9);
 
 impl ArmV9 for EmulatedArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h(self, [v1, v0]: [u64; 2], [f, g]: [u64; 2], [d, e]: [u64; 2]) -> [u64; 2] {
+        const fn t1(v: u64, x: u64, y: u64, z: u64) -> u64 {
+            let sum = x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41);
+            v.wrapping_add(sum).wrapping_add((x & y) ^ (!x & z))
+        }
+
+        // The first round supplies E for the second.
+        let first = t1(v0, e, f, g);
+        [t1(v1, d.wrapping_add(first), e, f), first]
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_h2(self, [t1, t0]: [u64; 2], [c, _]: [u64; 2], [a, b]: [u64; 2]) -> [u64; 2] {
+        const fn next(t: u64, x: u64, y: u64, z: u64) -> u64 {
+            let sum = x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39);
+            t.wrapping_add(sum)
+                .wrapping_add((x & y) ^ (x & z) ^ (y & z))
+        }
+
+        // The first round supplies A for the second.
+        let first = next(t0, a, b, c);
+        [next(t1, first, a, b), first]
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su0(self, a: [u64; 2], b: [u64; 2]) -> [u64; 2] {
+        let next = [a[1], b[0]];
+        array::from_fn(|i| {
+            let x = next[i];
+            a[i].wrapping_add(x.rotate_right(1) ^ x.rotate_right(8) ^ (x >> 7))
+        })
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn sha512_su1(self, a: [u64; 2], b: [u64; 2], c: [u64; 2]) -> [u64; 2] {
+        array::from_fn(|i| {
+            let x = b[i];
+            let sum = x.rotate_right(19) ^ x.rotate_right(61) ^ (x >> 6);
+            a[i].wrapping_add(sum).wrapping_add(c[i])
+        })
+    }
+
     #[inline]
     fn u32_xor_rotate_right<const N: u32>(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         assert!(N < 32);
-        core::array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
+        array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
+    }
+
+    #[inline]
+    fn u32x4_xor_rotate_right<const N: u32>(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4 {
+        self.u32_xor_rotate_right::<N>(a, b)
     }
 
     #[inline]
     fn u64_xor_rotate_right<const N: u32>(self, a: Self::U64, b: Self::U64) -> Self::U64 {
         assert!(N < 64);
-        core::array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
+        array::from_fn(|i| (a[i] ^ b[i]).rotate_right(N))
     }
 
     #[inline]
     fn u64_bcax(self, a: Self::U64, b: Self::U64, c: Self::U64) -> Self::U64 {
-        core::array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
+        array::from_fn(|i| a[i] ^ (b[i] & !c[i]))
+    }
+
+    #[inline]
+    fn u64_leading_zeros(self, value: Self::U64) -> Self::U64 {
+        value.map(|v| u64::from(v.leading_zeros()))
     }
 }
 
 impl Neon for EmulatedArmV9 {
+    #[commonware_macros::stability(ALPHA)]
+    #[inline]
+    fn u64_ext(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        super::neon::EmulatedNeon.u64_ext(a, b)
+    }
+
     #[inline]
     fn sha256_h(self, abcd: Self::U32x4, efgh: Self::U32x4, wk: Self::U32x4) -> Self::U32x4 {
         super::neon::EmulatedNeon.sha256_h(abcd, efgh, wk)
@@ -79,6 +143,16 @@ impl Neon for EmulatedArmV9 {
     }
 
     #[inline]
+    fn u16_widen_madd_lo(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        super::neon::EmulatedNeon.u16_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u16_widen_madd_hi(self, acc: Self::U32, a: Self::U16, b: Self::U16) -> Self::U32 {
+        super::neon::EmulatedNeon.u16_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16 {
         super::neon::EmulatedNeon.u16_doubling_mul_high(a, b)
     }
@@ -111,8 +185,28 @@ impl Neon for EmulatedArmV9 {
     }
 
     #[inline]
+    fn u32_widen_madd_lo(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        super::neon::EmulatedNeon.u32_widen_madd_lo(acc, a, b)
+    }
+
+    #[inline]
+    fn u32_widen_madd_hi(self, acc: Self::U64, a: Self::U32, b: Self::U32) -> Self::U64 {
+        super::neon::EmulatedNeon.u32_widen_madd_hi(acc, a, b)
+    }
+
+    #[inline]
     fn u32_doubling_mul_high(self, a: Self::U32, b: Self::U32) -> Self::U32 {
         super::neon::EmulatedNeon.u32_doubling_mul_high(a, b)
+    }
+
+    #[inline]
+    fn aes_enc(self, state: Self::U8, round_key: Self::U8) -> Self::U8 {
+        super::neon::EmulatedNeon.aes_enc(state, round_key)
+    }
+
+    #[inline]
+    fn aes_mix_columns(self, state: Self::U8) -> Self::U8 {
+        super::neon::EmulatedNeon.aes_mix_columns(state)
     }
 }
 
@@ -120,12 +214,14 @@ impl Neon for EmulatedArmV9 {
 mod tests {
     use super::{super::test_utils::words, EmulatedArmV9};
     use crate::ArmV9;
+    use core::array;
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
         vec::Vec,
     };
 
     fn arm<S: ArmV9>(simd: S) {
+        // Vary the operands by lane to expose swaps during XOR and rotation.
         let a: Vec<u32> = (0..S::U32_LANES)
             .map(|i| 0xf13a_75c9u32.rotate_left(i as u32 * 3))
             .collect();
@@ -149,6 +245,30 @@ mod tests {
         );
         assert_eq!(words(simd, av), a);
         assert_eq!(words(simd, bv), b);
+
+        // Check the fixed-width operation on the same four inputs.
+        let a4: [u32; 4] = array::from_fn(|i| a[i]);
+        let b4: [u32; 4] = array::from_fn(|i| b[i]);
+        let av4 = simd.u32x4_load(&a4);
+        let bv4 = simd.u32x4_load(&b4);
+        macro_rules! rotations4 { ($($n:literal),*) => { $(
+            let mut got = [0u32; 4];
+            simd.u32x4_store(simd.u32x4_xor_rotate_right::<$n>(av4, bv4), &mut got);
+            assert_eq!(got, array::from_fn(|i| (a4[i] ^ b4[i]).rotate_right($n)));
+        )* }; }
+        rotations4!(0, 1, 7, 8, 12, 16, 31);
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || simd.u32x4_xor_rotate_right::<32>(av4, bv4)
+            ))
+            .is_err()
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(
+                || simd.u32x4_xor_rotate_right::<{ u32::MAX }>(av4, bv4)
+            ))
+            .is_err()
+        );
     }
 
     fn arm_u64<S: ArmV9>(simd: S) {

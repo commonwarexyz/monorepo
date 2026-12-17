@@ -190,7 +190,6 @@ library LibBLS12381 {
                 digest := mload(0)
             }
             let b := mload(0x40)
-            let end := add(b, scratchLength)
             let s := add(b, 0x100)
             mstore(s, 0)
             mstore(add(s, 0x20), 0)
@@ -229,7 +228,9 @@ library LibBLS12381 {
             if iszero(and(ok, eq(returndatasize(), pointSize))) { fail() }
             ok := staticcall(gas(), add(0x0b, shl(1, g2)), s, shl(1, pointSize), out, pointSize)
             if iszero(and(ok, eq(returndatasize(), pointSize))) { fail() }
-            for { let p := b } lt(p, end) { p := add(p, 0x20) } { mstore(p, 0) }
+
+            // Copying past the end of calldata clears the hash-to-curve scratch space.
+            calldatacopy(b, calldatasize(), scratchLength)
         }
     }
 
