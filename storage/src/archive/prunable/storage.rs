@@ -14,7 +14,6 @@ use crate::{
             },
         },
     },
-    radix::Map,
     rmap::RMap,
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
@@ -22,7 +21,7 @@ use commonware_runtime::{
     BufMut, Error as RError, Handle, SyncCompletion,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _},
 };
-use commonware_utils::{Array, handles::Table};
+use commonware_utils::{Array, handles::Table, radix::Map};
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,

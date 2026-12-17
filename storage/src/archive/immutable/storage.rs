@@ -9,14 +9,13 @@ use crate::{
     journal::segmented::glob,
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
-    radix::Map,
 };
 use commonware_codec::{Buf, CodecShared, EncodeSize, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
     BufMut,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
-use commonware_utils::{Array, bitmap::BitMap, sequence::prefixed_u64::U64};
+use commonware_utils::{Array, bitmap::BitMap, radix::Map, sequence::prefixed_u64::U64};
 use futures::{TryFutureExt as _, try_join};
 use std::{collections::BTreeMap, sync::Arc};
 use tracing::{debug, warn};

@@ -8,7 +8,6 @@ use crate::{
         durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
     },
-    radix::Map,
 };
 use bytes::Bytes;
 use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, ReadExt, Write};
@@ -19,7 +18,7 @@ use commonware_runtime::{
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
-use commonware_utils::futures::try_join_all;
+use commonware_utils::{futures::try_join_all, radix::Map};
 use futures::future;
 use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
@@ -1141,14 +1140,14 @@ mod tests {
     #[test]
     fn snapshots_share_untouched_blobs_across_rollover_and_prune() {
         deterministic::Runner::default().start(|context| async move {
-            // Fill two leaves so a rollover and a prefix prune touch opposite ends.
+            // Keep a sealed blob well away from both the prune and the rollover.
             let partition =
                 Partition::new(context, "shared".into(), budget_cache(), NZUsize!(1024));
             let mut journal = Writable::recover(partition, BTreeMap::new(), 0)
                 .await
                 .unwrap();
-            let middle = crate::radix::FANOUT as u64;
-            for _ in 0..2 * middle {
+            let blobs = 64;
+            for _ in 0..blobs {
                 assert_eq!(journal.try_append(&[7]), Some(0));
                 journal = journal.seal_tail().await.unwrap();
             }
@@ -1160,6 +1159,7 @@ mod tests {
             let (journal, rolled) = journal.snapshot().await.unwrap();
             let journal = journal.prune(1).await.unwrap();
             let (_, pruned) = journal.snapshot().await.unwrap();
+            let middle = blobs / 2;
             let handle = before.sealed.get(middle).unwrap();
             assert!(std::ptr::eq(handle, rolled.sealed.get(middle).unwrap()));
             assert!(std::ptr::eq(handle, pruned.sealed.get(middle).unwrap()));

@@ -22,7 +22,6 @@ use crate::{
         contiguous::{Batch, Contiguous},
     },
     merkle::{self, Family, Location, Position, Readable, batch, hasher::Hasher, mem::Mem},
-    radix::Map,
 };
 use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::Digest;
@@ -30,7 +29,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{
     AbortOnDrop, Metrics as RuntimeMetrics, ReadOptions, Spawner, telemetry::metrics::GaugeExt as _,
 };
-use commonware_utils::channel::mpsc;
+use commonware_utils::{channel::mpsc, radix::Map};
 use futures::{Stream, StreamExt as _, TryStreamExt as _, pin_mut, stream};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -1207,7 +1206,6 @@ mod tests {
             contiguous::{Batch, Many, Mutable},
         },
         merkle::{Bagging, hasher::Standard, mmb, mmr},
-        radix::FANOUT,
     };
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
@@ -1444,12 +1442,11 @@ mod tests {
         assert!(capacity <= level.len() + 2 * CHUNK_LEN);
     }
 
-    /// Check every retained ordinal as the map grows to three levels. Trim inside a chunk, at a
-    /// chunk boundary, past whole subtrees, into the tail and finally to the end.
+    /// Check every retained ordinal across trims inside a chunk, at a chunk boundary,
+    /// across many chunks and into the tail.
     #[test]
     fn level_reads_across_chunks_and_drops_from_front() {
         let chunk = CHUNK_LEN as u64;
-        let fanout = FANOUT as u64;
         let start = 7;
         let mut level = Level::new(start);
         let push_to = |level: &mut Level<u64>, end: u64| {
@@ -1458,16 +1455,14 @@ mod tests {
             }
         };
 
-        // The map gains a level once its root is full.
-        for chunks in [0, 1, 2, fanout, fanout + 1] {
+        // Grow from a single partial chunk to more than a thousand sealed chunks.
+        for chunks in [0, 1, 2, 32, 33, 1024, 1025] {
             let end = start + chunks * chunk + 5;
             push_to(&mut level, end);
             assert_eq!(level.chunks, chunks);
             assert_holds(&level, start..end);
         }
-        let end = start + (fanout * fanout + fanout + 2) * chunk + 5;
-        push_to(&mut level, end);
-        assert_holds(&level, start..end);
+        let end = level.end();
 
         // Each drop leaves exactly the later ordinals held.
         let mut first = start;
@@ -1475,10 +1470,10 @@ mod tests {
             3,
             chunk,
             2 * chunk + 1,
-            fanout * chunk - 1,
-            (fanout + 3) * chunk,
-            (fanout * fanout + 1) * chunk + 9,
-            (fanout * fanout + fanout + 2) * chunk + 2,
+            32 * chunk - 1,
+            35 * chunk,
+            1024 * chunk + 9,
+            end - start - 3,
         ] {
             level.drop_front((start + to - first) as usize);
             first = start + to;
@@ -1500,7 +1495,7 @@ mod tests {
     #[test]
     fn level_clone_is_frozen() {
         let chunk = CHUNK_LEN as u64;
-        let captured = (FANOUT as u64 - 1) * chunk + 3;
+        let captured = 31 * chunk + 3;
         let mut level = Level::new(0);
         for ordinal in 0..captured {
             level.push(ordinal);
@@ -1508,9 +1503,8 @@ mod tests {
         let frozen = level.clone();
         assert!(frozen.tail.capacity() < CHUNK_LEN);
 
-        // Appending past the clone grows the original's map by a level. Both still share every
-        // chunk the clone holds.
-        let end = 3 * FANOUT as u64 * chunk;
+        // Appending to the original leaves the captured chunks shared.
+        let end = 96 * chunk;
         for ordinal in captured..end {
             level.push(ordinal);
         }
@@ -1520,10 +1514,12 @@ mod tests {
                 frozen.sealed.get(index).unwrap()
             ));
         }
-        level.drop_front(2 * FANOUT * CHUNK_LEN);
 
+        // Trim past every chunk in the clone.
+        let dropped = 64 * CHUNK_LEN;
+        level.drop_front(dropped);
         assert_holds(&frozen, 0..captured);
-        assert_holds(&level, 2 * FANOUT as u64 * chunk..end);
+        assert_holds(&level, dropped as u64..end);
     }
 
     /// Random appends, drops and clones leave a level and every clone holding exactly the ordinals
@@ -1554,7 +1550,7 @@ mod tests {
                 assert_holds(&clone, held);
             }
         }
-        assert!(level.chunks > (FANOUT * FANOUT) as u64);
+        assert!(level.chunks > 1024);
         assert_holds(&level, level.first..level.end());
         for (clone, held) in clones {
             assert_holds(&clone, held);
@@ -1807,11 +1803,10 @@ mod tests {
         deterministic::Runner::default().start(matches_oracle::<mmb::Family>);
     }
 
-    /// A clone keeps every node it held, across its levels' sealed chunks and tails, while the
-    /// original appends and prunes inside and then past the chunks under one node of a chunk map.
+    /// A clone keeps its sealed chunks and tails while the original appends and prunes.
     async fn clone_is_frozen<F: Family>(context: deterministic::Context) {
         let hasher = Standard::<Sha256>::new(Bagging::ForwardFold);
-        let span = (FANOUT * CHUNK_LEN) as u64;
+        let span = 32 * CHUNK_LEN as u64;
         let ops = Operations::new(3 * span);
         let captured = 2 * span + 5;
         let expected = oracle::<F>(&Operations::new(captured), &hasher);

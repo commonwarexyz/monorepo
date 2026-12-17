@@ -1,12 +1,15 @@
-//! A map from `u64` keys to values whose clones share structure.
+//! A copy-on-write radix map for `u64` keys.
 
+#[cfg(not(feature = "std"))]
+use alloc::sync::Arc;
+#[cfg(feature = "std")]
 use std::sync::Arc;
 
 /// Bits of a key consumed by each node.
 const BITS: u32 = 5;
 
 /// Slots per node. Updating a shared node copies its child references or clones its leaf values.
-pub(crate) const FANOUT: usize = 1 << BITS;
+const FANOUT: usize = 1 << BITS;
 
 /// A [Map] copies a shared node before changing it.
 ///
@@ -21,10 +24,11 @@ enum Node<T> {
     Leaf([Option<T>; FANOUT]),
 }
 
-/// A map from `u64` keys to values whose clones share structure.
+/// A radix map keyed by `u64`. Clones share unchanged subtrees.
 ///
 /// Cloning a populated map increments one reference count. Updating a key copies only
-/// the shared nodes on the path from the root to that key.
+/// shared nodes on its path, including the values in a shared leaf. Use [`Arc`] for
+/// values that are expensive to clone.
 ///
 /// ```text
 /// clone and map share all nodes         map.insert(0x41, v) copied the path to 0x41
@@ -37,10 +41,26 @@ enum Node<T> {
 ///                                       \_____________/
 /// ```
 ///
-/// The key is read [BITS] bits per level from the top, and the map grows a level when a key
-/// does not fit, so small keys stay shallow. A lookup or a change visits one node per level,
-/// and a `u64` key has at most 13 levels.
-pub(crate) struct Map<T> {
+/// The tree grows with the largest key and has at most 13 levels.
+///
+/// # Examples
+///
+/// ```
+/// use commonware_utils::radix::Map;
+///
+/// let mut map = Map::new();
+/// map.insert(41, "a");
+/// map.insert(42, "b");
+/// let snapshot = map.clone();
+///
+/// map.remove_below(42);
+/// map.insert(42, "c");
+/// assert_eq!(map.get(41), None);
+/// assert_eq!(map.get(42), Some(&"c"));
+/// assert_eq!(snapshot.get(41), Some(&"a"));
+/// assert_eq!(snapshot.get(42), Some(&"b"));
+/// ```
+pub struct Map<T> {
     root: Option<Arc<Node<T>>>,
 
     /// Levels of nodes under `root`, counting the leaves. The root covers keys below
@@ -57,8 +77,15 @@ impl<T> Clone for Map<T> {
     }
 }
 
+impl<T> Default for Map<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<T> Map<T> {
-    pub(crate) const fn new() -> Self {
+    /// Creates an empty map without allocating.
+    pub const fn new() -> Self {
         Self {
             root: None,
             levels: 1,
@@ -76,7 +103,7 @@ impl<T> Map<T> {
     }
 
     /// Returns the value at `key`, if any.
-    pub(crate) fn get(&self, key: u64) -> Option<&T> {
+    pub fn get(&self, key: u64) -> Option<&T> {
         if !Self::covers(self.levels, key) {
             return None;
         }
@@ -95,13 +122,13 @@ impl<T> Map<T> {
 }
 
 impl<T: Clone> Map<T> {
-    /// Store `value` at `key` and return the previous value, if any.
-    pub(crate) fn insert(&mut self, key: u64, value: T) -> Option<T> {
+    /// Stores `value` at `key` and returns the previous value, if any.
+    pub fn insert(&mut self, key: u64, value: T) -> Option<T> {
         self.place(key).replace(value)
     }
 
-    /// Return a mutable reference to the value at `key`, inserting `default()` if absent.
-    pub(crate) fn get_or_insert_with(&mut self, key: u64, default: impl FnOnce() -> T) -> &mut T {
+    /// Returns a mutable reference to the value at `key`, calling `default` only if absent.
+    pub fn get_or_insert_with(&mut self, key: u64, default: impl FnOnce() -> T) -> &mut T {
         self.place(key).get_or_insert_with(default)
     }
 
@@ -142,7 +169,7 @@ impl<T: Clone> Map<T> {
         }
     }
 
-    /// Removes every key below `bound`, dropping the nodes that leaves empty.
+    /// Removes all keys strictly below `bound`.
     ///
     /// Only the path to `bound` needs copying. Unlinking a subtree drops its nodes
     /// and values when this map owns their last references.
@@ -155,7 +182,7 @@ impl<T: Clone> Map<T> {
     ///               x  x  .
     ///                     ^ bound
     /// ```
-    pub(crate) fn remove_below(&mut self, bound: u64) {
+    pub fn remove_below(&mut self, bound: u64) {
         if !Self::covers(self.levels, bound) {
             self.root = None;
             return;
@@ -194,14 +221,14 @@ impl<T: Clone> Map<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_utils::TestRng;
+    use crate::TestRng;
     use rand::RngExt as _;
     use std::{
         collections::{BTreeMap, BTreeSet},
         sync::atomic::{AtomicUsize, Ordering},
     };
 
-    /// Keys that exercise every level count, including the widest key.
+    /// Keys near node boundaries and at both ends of the key space.
     const KEYS: [u64; 9] = [0, 1, 31, 32, 1023, 1024, 0xDEAD_BEEF, 1 << 60, u64::MAX];
 
     /// A value that counts how often it is cloned.

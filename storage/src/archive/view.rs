@@ -16,8 +16,9 @@
 //! The archive and its readers hold the cell's lock only to swap or load the view.
 //! All I/O happens outside this lock.
 //!
-//! Cloning a [map](crate::radix::Map) shares its root. A write copies only shared nodes on the path
-//! it changes. Dropping the last reference to a view releases its unshared nodes and sections.
+//! Cloning a [map](commonware_utils::radix::Map) shares its root. A write copies only shared
+//! nodes on the path it changes. Dropping the last reference to a view releases its unshared
+//! nodes and sections.
 //!
 //! A prunable read needs only the selected section during I/O. An immutable read keeps the view
 //! while it follows a cursor from the index to a separate value section.
