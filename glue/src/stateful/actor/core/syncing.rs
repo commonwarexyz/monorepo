@@ -469,7 +469,7 @@ mod tests {
         mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
     };
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
-    use futures::poll;
+    use futures::{FutureExt as _, poll};
     use std::{
         collections::VecDeque,
         num::NonZeroUsize,
@@ -940,52 +940,76 @@ mod tests {
     #[should_panic(expected = "database sync failed")]
     #[case::failed(true)]
     fn stopping_during_handoff_flush_cancels_ack(#[case] failed: bool) {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let harness = TestHarness::new(context.child("harness")).await;
-            let control = FlushControl::default();
-            let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
-
-            let (acknowledgement, waiter) = Exact::handle();
-            let sync_done = harness.syncing.metrics.sync_done.clone();
-            let syncing = harness.syncing;
-            let transition = context.child("transition").spawn(move |_| {
-                syncing.transition(
-                    artifact,
-                    Some(FinalizedHandoff::Apply(
-                        digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
-                        acknowledgement,
-                    )),
-                )
-            });
-
-            // Make shutdown and any storage failure visible in the same poll.
-            let held = control.next_flush().await;
-            let mut stop = std::pin::pin!(context.child("stopper").stop(0, None));
-            assert!(poll!(&mut stop).is_pending());
-            if failed {
-                held.send(Err(RuntimeError::WriteFailed)).unwrap();
+        struct OnDrop<F: Fn()>(F);
+        impl<F: Fn()> Drop for OnDrop<F> {
+            fn drop(&mut self) {
+                (self.0)();
             }
-            transition.await.expect("the handoff must end on stop");
-            assert!(
-                waiter.await.is_err(),
-                "a stopped handoff must cancel marshal's acknowledgement",
-            );
-            assert_eq!(
-                sync_done.get(),
-                0,
-                "a stopped handoff must not report completion",
-            );
-            stop.await.expect("runtime should stop");
+        }
 
-            // A recorded completion would skip peer sync on restart.
-            let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
-                context.child("plan"),
-                "syncing-test",
-                (),
-            )
-            .await;
-            assert_eq!(reopened.completed(), None);
-        });
+        let (acknowledgement, waiter) = Exact::handle();
+        let unchanged = std::cell::Cell::new(false);
+        let mut completed = None;
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let completed = &mut completed;
+            let unchanged = &unchanged;
+            deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+                let harness = TestHarness::new(context.child("harness")).await;
+                let control = FlushControl::default();
+                let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
+
+                *completed = Some(harness.syncing.metrics.sync_done.clone());
+                // A failed run has no checkpoint to reopen. Observe the metadata
+                // store before the handoff and when the controller is dropped.
+                let original = context.storage_audit();
+                let _audit = OnDrop(|| unchanged.set(context.storage_audit() == original));
+                let syncing = harness.syncing;
+                let transition = context.child("transition").spawn(move |_| {
+                    syncing.transition(
+                        artifact,
+                        Some(FinalizedHandoff::Apply(
+                            digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
+                            acknowledgement,
+                        )),
+                    )
+                });
+
+                // Make shutdown and any storage failure visible in the same poll.
+                let held = control.next_flush().await;
+                let mut stop = std::pin::pin!(context.child("stopper").stop(0, None));
+                assert!(poll!(&mut stop).is_pending());
+                if failed {
+                    held.send(Err(RuntimeError::WriteFailed)).unwrap();
+                }
+                transition.await.expect("the handoff must end on stop");
+                stop.await.expect("runtime should stop");
+
+                // A recorded completion would skip peer sync on restart.
+                let reopened = SyncPlan::<_, TestScheme, TestVariant>::init(
+                    context.child("plan"),
+                    "syncing-test",
+                    (),
+                )
+                .await;
+                assert_eq!(reopened.completed(), None);
+            });
+        }));
+        assert!(
+            waiter.now_or_never().unwrap().is_err(),
+            "a stopped handoff must cancel marshal's acknowledgement"
+        );
+        assert_eq!(
+            completed.unwrap().get(),
+            0,
+            "a stopped handoff must not report completion"
+        );
+        if let Err(payload) = run {
+            assert!(
+                unchanged.get(),
+                "a failed handoff must not persist completion"
+            );
+            std::panic::resume_unwind(payload);
+        }
     }
 
     /// A live floor during state sync redelivers receipts. The handoff applies each block once

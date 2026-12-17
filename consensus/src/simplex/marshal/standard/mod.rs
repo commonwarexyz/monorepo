@@ -11943,88 +11943,98 @@ mod tests {
         #[values(true, false)] floor: bool,
     ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(15));
-        runner.start(|mut context| async move {
-            // Keep each certificate in its own section so it has its own recovery marker.
-            let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let prefix = "floor-marker";
-            let pending = PendingSyncs::default();
-            let certificates = DelayedSyncContext {
-                inner: context.child("certificates"),
-                pending: pending.clone(),
-            };
-            let (certificates, blocks) =
-                with_certificate_storage(&context, prefix, certificates, NZU64!(1)).await;
-            let pace = Duration::from_millis(100);
-            let blocks = PacedStore {
-                inner: blocks,
-                context: context.child("pace"),
-                pace,
-            };
-            let config = test_config(
-                prefix,
-                ConstantProvider::new(schemes[0].clone()),
-                NZUsize!(4),
-            );
-            let (actor, mut mailbox, _) =
-                Actor::init(context.child("actor"), certificates, blocks, config).await;
-            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
-            let application = Application::<B>::default();
-            let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
+        let application = Application::<B>::default();
+        let pending = PendingSyncs::default();
+        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let application = application.clone();
+            let pending = pending.clone();
+            runner.start(|mut context| async move {
+                // Keep each certificate in its own section so it has its own recovery marker.
+                let Fixture { schemes, .. } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let prefix = "floor-marker";
+                let certificates = DelayedSyncContext {
+                    inner: context.child("certificates"),
+                    pending: pending.clone(),
+                };
+                let (certificates, blocks) =
+                    with_certificate_storage(&context, prefix, certificates, NZU64!(1)).await;
+                let pace = Duration::from_millis(100);
+                let blocks = PacedStore {
+                    inner: blocks,
+                    context: context.child("pace"),
+                    pace,
+                };
+                let config = test_config(
+                    prefix,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(4),
+                );
+                let (actor, mut mailbox, _) =
+                    Actor::init(context.child("actor"), certificates, blocks, config).await;
+                let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+                let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
 
-            // Only section 1 has proven data when the covering sync starts.
-            //
-            // floor    start 1, start 2 -> finish 1 -> set floor 2
-            // pooled   start 1          -> finish 1 -> start 2
-            let [first, second] = verified_pair(&mailbox, &schemes).await;
-            StandardHarness::report_finalization(&mut mailbox, first).await;
-            if floor {
-                StandardHarness::report_finalization(&mut mailbox, second.clone()).await;
-            }
-            let _ = mailbox.get_processed().await;
-            assert_eq!(pending.starts(), if floor { 4 } else { 2 });
-            release_next_pending_syncs(&pending, 2);
-            context.sleep(pace).await;
-            while mailbox.get_processed().await != Some(Processed::Block(Height::new(1))) {
-                reschedule().await;
-            }
+                // Only section 1 has proven data when the covering sync starts.
+                //
+                // floor    start 1, start 2 -> finish 1 -> set floor 2
+                // pooled   start 1          -> finish 1 -> start 2
+                let [first, second] = verified_pair(&mailbox, &schemes).await;
+                StandardHarness::report_finalization(&mut mailbox, first).await;
+                if floor {
+                    StandardHarness::report_finalization(&mut mailbox, second.clone()).await;
+                }
+                let _ = mailbox.get_processed().await;
+                assert_eq!(pending.starts(), if floor { 4 } else { 2 });
+                release_next_pending_syncs(&pending, 2);
+                context.sleep(pace).await;
+                while mailbox.get_processed().await != Some(Processed::Block(Height::new(1))) {
+                    reschedule().await;
+                }
 
-            // Lose the marker for 1 before the certificate data for 2 finishes.
-            let started = context.current();
-            if floor {
-                mailbox.set_floor(second);
-            } else {
-                StandardHarness::report_finalization(&mut mailbox, second).await;
-            }
-            wait_until(
-                &context,
-                Duration::from_secs(5),
-                "first marker submitted",
-                || pending.starts() >= 5,
-            )
-            .await;
-            assert_eq!(pending.starts(), 5);
-            assert_eq!(pending.completions(), 2);
-            let marker = pending.lock().pop().unwrap();
-            if matches!(error, commonware_runtime::Error::Closed) {
-                drop(marker.release);
-            } else {
-                marker.release.send(Err(error)).unwrap();
-            }
-            release_next_pending_syncs(&pending, 2);
+                // Lose the marker for 1 before the certificate data for 2 finishes.
+                let started = context.current();
+                if floor {
+                    mailbox.set_floor(second);
+                } else {
+                    StandardHarness::report_finalization(&mut mailbox, second).await;
+                }
+                wait_until(
+                    &context,
+                    Duration::from_secs(5),
+                    "first marker submitted",
+                    || pending.starts() >= 5,
+                )
+                .await;
+                assert_eq!(pending.starts(), 5);
+                assert_eq!(pending.completions(), 2);
+                let marker = pending.lock().pop().unwrap();
+                if matches!(error, commonware_runtime::Error::Closed) {
+                    drop(marker.release);
+                } else {
+                    marker.release.send(Err(error)).unwrap();
+                }
+                release_next_pending_syncs(&pending, 2);
 
-            // Latest always reads on the actor. Even while the block sync is
-            // outstanding, the failed certificate store cannot serve a lookup.
-            marker.blocked.await.unwrap();
-            assert!(context.current() < started + pace);
-            assert!(mailbox.get_info(Identifier::Latest).await.is_none());
+                // Latest always reads on the actor. Even while the block sync is
+                // outstanding, the failed certificate store cannot serve a lookup.
+                marker.blocked.await.unwrap();
+                assert!(context.current() < started + pace);
+                assert!(mailbox.get_info(Identifier::Latest).await.is_none());
 
-            // Only an actual storage failure should panic the actor.
-            let result = actor.await;
-            assert_eq!(pending.completions(), 4);
-            assert!(!application.blocks().contains_key(&Height::new(2)));
-            result.expect("an interrupted sync must stop cleanly");
-        });
+                // Only an actual storage failure should panic the actor.
+                actor.await.expect("an interrupted sync must stop cleanly");
+            });
+        }));
+        // Check delivery even if the actor panicked in the same turn as the failure.
+        assert_eq!(pending.completions(), 4);
+        assert!(!application.blocks().contains_key(&Height::new(2)));
+        if let Err(payload) = run {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     const BLOCK_PACE: Duration = Duration::from_secs(1);
