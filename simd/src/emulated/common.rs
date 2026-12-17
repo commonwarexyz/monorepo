@@ -10,11 +10,24 @@ pub(super) fn crc32c(mut crc: u32, bytes: &[u8]) -> u32 {
     crc
 }
 
-pub(super) fn clmul(a: u64, mut b: u64) -> u128 {
-    let mut product = 0;
-    while b != 0 {
-        product ^= u128::from(a) << b.trailing_zeros();
-        b &= b - 1;
+/// Computes the 128-bit carry-less product of `a` and `b` with a fixed 16-step schedule.
+#[inline]
+pub(super) fn clmul(a: u64, b: u64) -> u128 {
+    let a0 = u128::from(a);
+    let a1 = a0 << 1;
+    let a2 = a0 << 2;
+    let a3 = a0 << 3;
+    let mut product = 0u128;
+    let mut shift = 0u32;
+    while shift < 64 {
+        let nibble = (b >> shift) & 0x0f;
+        let m0 = 0u128.wrapping_sub(u128::from(nibble & 1));
+        let m1 = 0u128.wrapping_sub(u128::from((nibble >> 1) & 1));
+        let m2 = 0u128.wrapping_sub(u128::from((nibble >> 2) & 1));
+        let m3 = 0u128.wrapping_sub(u128::from((nibble >> 3) & 1));
+        let term = (a0 & m0) ^ (a1 & m1) ^ (a2 & m2) ^ (a3 & m3);
+        product ^= term << shift;
+        shift += 4;
     }
     product
 }
@@ -55,6 +68,7 @@ macro_rules! impl_common {
         const _: () = $crate::core::assert_lane_relation::<$backend>();
 
         impl $crate::Simd for $backend {
+            #[inline]
             fn clmul_u64(self, a: u64, b: u64) -> u128 {
                 super::common::clmul(a, b)
             }

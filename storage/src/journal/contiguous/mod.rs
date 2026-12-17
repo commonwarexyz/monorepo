@@ -256,6 +256,18 @@ pub trait Contiguous: Send + Sync {
         std::future::ready(())
     }
 
+    /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
+    /// through the last costs less than locating each item. The items between them may be warmed
+    /// too.
+    ///
+    /// The default implementation calls [Self::prefetch].
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+        self.prefetch(positions)
+    }
+
     /// Return a stream of the items in `range` as [`Batch`]es of consecutive items, in position
     /// order. `range` must fall within `bounds()`. An empty range within `bounds()` yields an
     /// empty stream.
@@ -403,7 +415,6 @@ pub trait Mutable: Contiguous + Sized {
 }
 
 /// A [Contiguous] journal that can capture an owned snapshot reader of itself.
-#[commonware_macros::stability(ALPHA)]
 pub trait Snapshottable: Contiguous + Sized {
     /// The owned reader type produced by [Self::snapshot], with bounds frozen at capture.
     type Reader: Contiguous<Item = Self::Item> + 'static;

@@ -1,10 +1,10 @@
 {
-  "backward-inactive-range-calldata": "102547",
-  "backward-inactive-range-memory": "97819",
-  "backward-inactive-sparse-calldata": "51420",
-  "backward-inactive-sparse-memory": "57628",
-  "forward-inactive-range-calldata": "101712",
-  "forward-inactive-range-memory": "97543",
-  "forward-inactive-sparse-calldata": "51404",
-  "forward-inactive-sparse-memory": "57612"
+  "backward-inactive-range-calldata": "97544",
+  "backward-inactive-range-memory": "88543",
+  "backward-inactive-sparse-calldata": "45501",
+  "backward-inactive-sparse-memory": "51709",
+  "forward-inactive-range-calldata": "98432",
+  "forward-inactive-range-memory": "89990",
+  "forward-inactive-sparse-calldata": "45485",
+  "forward-inactive-sparse-memory": "51693"
 }

@@ -9,8 +9,8 @@
 //!   [`Shift`](pool::Shift) handles each worker's pick cadence.
 //! - [`idle`] owns worker wake selection and the search and park protocol.
 //! - [`timers`] owns sleep registrations, cached bounds and peer rescue.
-//! - [`local`] holds the worker's state, including its pool seat, if any,
-//!   driver, mailbox, timers and deferred callbacks.
+//! - [`local`] holds the worker's state, including its pool seat and driver, if
+//!   any, mailbox, timers and deferred callbacks.
 //! - [`sync`] provides the cell used by native and loom builds.
 //!
 //! # Wakes and placement

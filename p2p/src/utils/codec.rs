@@ -169,7 +169,7 @@ impl<N: Array, V> BackgroundReceiver<N, V> {
 /// the wrapped [`Receiver`] reports through [`Receiver::capacity`]. If the consumer falls behind
 /// and the mailbox fills, the receiver drops further decoded messages, since they would likely be
 /// stale by the time the consumer reached them.
-pub struct WrappedBackgroundReceiver<E, N, B, R, V, T>
+pub struct WrappedBackgroundReceiver<E, N, B, R, V, T, O = V, F = fn(V, &T) -> O>
 where
     E: Spawner,
     N: Array,
@@ -177,14 +177,16 @@ where
     R: Receiver<Name = N>,
     V: Decode + Send,
     T: Strategy,
+    O: Send,
 {
     context: ContextCell<E>,
     receiver: R,
     codec_config: V::Cfg,
     blocker: B,
-    sender: mailbox::UnreliableSender<Decoded<N, V>>,
+    sender: mailbox::UnreliableSender<Decoded<N, O>>,
     strategy: T,
     decode: status::Counter,
+    transform: F,
 }
 
 impl<E, N, B, R, V, T> WrappedBackgroundReceiver<E, N, B, R, V, T>
@@ -204,6 +206,31 @@ where
         blocker: B,
         strategy: T,
     ) -> (Self, BackgroundReceiver<N, V>) {
+        Self::with_transform(context, receiver, codec_config, blocker, strategy, |v, _| v)
+    }
+}
+
+impl<E, N, B, R, V, T, O, F> WrappedBackgroundReceiver<E, N, B, R, V, T, O, F>
+where
+    E: Spawner + Metrics,
+    N: Array,
+    B: Blocker<Name = N>,
+    R: Receiver<Name = N>,
+    V: Decode + Send + 'static,
+    T: Strategy,
+    O: Send + 'static,
+    F: Fn(V, &T) -> O + Clone + Send + 'static,
+{
+    /// Create a new [`WrappedBackgroundReceiver`] that transforms each decoded message on the
+    /// same strategy job after [`Decode::decode_cfg`] succeeds.
+    pub fn with_transform(
+        context: E,
+        receiver: R,
+        codec_config: V::Cfg,
+        blocker: B,
+        strategy: T,
+        transform: F,
+    ) -> (Self, BackgroundReceiver<N, O>) {
         let (tx, rx) = mailbox::new_unreliable(context.child("mailbox"), receiver.capacity());
         (
             Self {
@@ -214,6 +241,7 @@ where
                 blocker,
                 sender: tx,
                 strategy,
+                transform,
             },
             BackgroundReceiver { receiver: rx },
         )
@@ -256,8 +284,10 @@ where
                 continue;
             } => {
                 let config = self.codec_config.clone();
-                let handle = self.strategy.spawn(bytes.len(), move |_| {
-                    let result = V::decode_cfg(bytes, &config);
+                let transform = self.transform.clone();
+                let handle = self.strategy.spawn(bytes.len(), move |strategy| {
+                    let result = V::decode_cfg(bytes, &config)
+                        .map(|value| transform(value, &strategy));
                     (peer, result)
                 });
                 decode_pool.push(handle);
@@ -265,7 +295,7 @@ where
         }
     }
 
-    fn handle_decode_result(&mut self, result: (N, Result<V, commonware_codec::Error>)) {
+    fn handle_decode_result(&mut self, result: (N, Result<O, commonware_codec::Error>)) {
         let (peer, decode_result) = result;
         match decode_result {
             Ok(value) => {
@@ -891,6 +921,46 @@ mod tests {
                 assert_eq!(decoded, value);
                 assert!(rx.recv().await.is_none());
             }
+        });
+    }
+
+    #[test_traced]
+    fn test_background_recv_transform_skips_trailing_bytes() {
+        deterministic::Runner::default().start(|context| async move {
+            // Queue a valid frame and the same frame with a trailing byte.
+            let sender = pk(0);
+            let valid = 42u32.encode();
+            let mut trailing = valid.to_vec();
+            trailing.push(0xff);
+
+            let (tx, receiver) = mpsc::unbounded_channel();
+            tx.send((sender.clone(), IoBuf::from(valid))).unwrap();
+            tx.send((sender.clone(), IoBuf::from(trailing))).unwrap();
+            drop(tx);
+
+            // Count transform calls independently of delivered messages.
+            let calls = Arc::new(AtomicUsize::new(0));
+            let calls_cb = calls.clone();
+            let (bg, mut rx) = WrappedBackgroundReceiver::with_transform(
+                context.child("transform"),
+                MockReceiver {
+                    receiver,
+                    capacity: NZUsize!(4),
+                },
+                (),
+                NoopBlocker::default(),
+                Sequential,
+                move |value: u32, _strategy: &Sequential| {
+                    calls_cb.fetch_add(1, Ordering::Relaxed);
+                    u64::from(value) * 2
+                },
+            );
+            bg.start().await.unwrap();
+
+            // Only the valid frame should reach the transform and the inbox.
+            assert_eq!(rx.recv().await, Some((sender, 84u64)));
+            assert!(rx.recv().await.is_none());
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
         });
     }
 }

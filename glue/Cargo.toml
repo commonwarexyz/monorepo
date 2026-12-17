@@ -37,6 +37,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-bench.workspace = true
 commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-conformance.workspace = true
@@ -50,6 +51,7 @@ commonware-storage = { workspace = true, features = ["test-traits"] }
 criterion.workspace = true
 rand = { workspace = true, features = ["alloc"] }
 rstest.workspace = true
+tokio = { workspace = true, features = ["rt"] }
 tracing-subscriber.workspace = true
 
 [features]
@@ -68,6 +70,11 @@ arbitrary = [
 
 [lib]
 bench = false
+
+[[bench]]
+name = "stateful"
+harness = false
+path = "src/stateful/benches/bench.rs"
 
 [[bench]]
 name = "transfers"
