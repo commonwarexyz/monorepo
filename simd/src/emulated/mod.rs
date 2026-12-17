@@ -35,6 +35,9 @@ pub use x86_v4c::EmulatedX86V4C;
 mod test_utils {
     //! Shared scalar oracles for emulator unit tests.
 
+    use super::{EmulatedArmV9, EmulatedNeon};
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    use crate::native::{NativeArmV9, NativeNeon};
     use crate::{Neon, Simd};
     use std::{
         panic::{AssertUnwindSafe, catch_unwind},
@@ -870,6 +873,13 @@ mod test_utils {
                 ))
                 .is_err()
             );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32_load_le(&output))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(
+                    || simd.u32_store_le(simd.u32_splat(0), &mut output)
+                ))
+                .is_err()
+            );
             assert_eq!(output, vec![42; len]);
         }
         for len in 0..S::U16_LANES {
@@ -1042,6 +1052,44 @@ mod test_utils {
         }
     }
 
+    #[commonware_macros::test_group("miri")]
+    #[test]
+    fn widening_multiply_adds() {
+        fn check<S: Neon>(simd: S) {
+            // Distinct halves expose lane swaps. The first sum in each half wraps.
+            let a = simd.u16_load(&[u16::MAX, 1, 2, 3, 4, 5, 6, 7]);
+            let b = simd.u16_load(&[u16::MAX, 8, 7, 6, 5, 4, 3, 2]);
+            let acc = simd.u32_load(&[u32::MAX, 1, 2, 3]);
+            let lo = simd.u16_widen_madd_lo(acc, a, b);
+            let hi = simd.u16_widen_madd_hi(acc, a, b);
+            assert_eq!(words(simd, lo), [0xfffe_0000, 9, 16, 21]);
+            assert_eq!(words(simd, hi), [19, 21, 20, 17]);
+
+            // A full product needs all 64 bits before the wrapping addition.
+            let a = simd.u32_load(&[u32::MAX, 2, 3, 4]);
+            let b = simd.u32_load(&[u32::MAX, 5, 6, 7]);
+            let acc = simd.u64_load(&[u64::MAX, 1]);
+            assert_eq!(
+                longs(simd, simd.u32_widen_madd_lo(acc, a, b)),
+                [0xffff_fffe_0000_0000, 11]
+            );
+            assert_eq!(longs(simd, simd.u32_widen_madd_hi(acc, a, b)), [17, 29]);
+        }
+
+        // Check the scalar models on every host and the hardware profiles where available.
+        check(EmulatedNeon);
+        check(EmulatedArmV9);
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            if let Some(simd) = NativeNeon::new() {
+                check(simd);
+            }
+            if let Some(simd) = NativeArmV9::new() {
+                check(simd);
+            }
+        }
+    }
+
     pub fn widening<S: Neon>(simd: S) {
         let input = [u64::MAX, 0x1234_5678_9abc_def0];
         let a = simd.u64_narrow(simd.u64_load(&input));
@@ -1071,7 +1119,11 @@ mod test_utils {
 mod fixed4_tests {
     use super::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C};
     use crate::Simd;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind},
+        vec,
+        vec::Vec,
+    };
 
     fn words<S: Simd>(simd: S, value: S::U32x4) -> [u32; 4] {
         let mut output = [0xa5; 5];
@@ -1090,6 +1142,50 @@ mod fixed4_tests {
             words(simd, simd.u32x4_add(av, bv)),
             [u32::MAX, u32::MAX, 0, 0]
         );
+        assert_eq!(
+            words(simd, simd.u32x4_xor(av, bv)),
+            [a[0] ^ b[0], a[1] ^ b[1], a[2] ^ b[2], a[3] ^ b[3]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_zip_lo(av, bv)),
+            [a[0], b[0], a[1], b[1]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_zip_hi(av, bv)),
+            [a[2], b[2], a[3], b[3]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_zip64_lo(av, bv)),
+            [a[0], a[1], b[0], b[1]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_zip64_hi(av, bv)),
+            [a[2], a[3], b[2], b[3]]
+        );
+        macro_rules! rot4_test { ($($n:literal),*) => { $(
+            assert_eq!(words(simd, simd.u32x4_rotate_right::<$n>(av)), a.map(|x| x.rotate_right($n)));
+        )* }; }
+        rot4_test!(0, 1, 7, 8, 12, 16, 24, 31);
+        assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_rotate_right::<32>(av))).is_err());
+        let mut le_buf = [0u8; 18];
+        simd.u32x4_store_le(av, &mut le_buf[1..]);
+        assert_eq!(words(simd, simd.u32x4_load_le(&le_buf[1..])), a);
+        let mut full_le = vec![0u8; S::U8_LANES + 2];
+        let full_a: Vec<u32> = (0..S::U32_LANES)
+            .map(|i| 0x1122_3344u32.wrapping_add(i as u32 * 0x0102_0304))
+            .collect();
+        let full_av = simd.u32_load(&full_a);
+        simd.u32_store_le(full_av, &mut full_le[1..]);
+        assert_eq!(
+            full_le[1..1 + S::U8_LANES],
+            full_a
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
+        let mut reloaded = vec![0u32; S::U32_LANES];
+        simd.u32_store(simd.u32_load_le(&full_le[1..]), &mut reloaded);
+        assert_eq!(reloaded, full_a);
         let joined = [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
         macro_rules! aligns { ($($n:literal),*) => { $(
             assert_eq!(words(simd, simd.u32x4_align::<$n>(av, bv)), joined[$n..$n+4]);
@@ -1106,7 +1202,10 @@ mod fixed4_tests {
         macro_rules! shuffles { ($($mask:literal),*) => { $(
             let mut selectors = $mask;
             let mut expected = [0; 4];
-            for word in &mut expected { *word = a[selectors % 4]; selectors /= 4; }
+            for word in &mut expected {
+                *word = a[selectors % 4];
+                selectors /= 4;
+            }
             assert_eq!(words(simd, simd.u32x4_shuffle::<$mask>(av)), expected);
         )* }; }
         shuffles!(
@@ -1176,6 +1275,13 @@ mod fixed4_tests {
                 ))
                 .is_err()
             );
+            assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_load_le(&output[..len]))).is_err());
+            assert!(
+                catch_unwind(AssertUnwindSafe(
+                    || simd.u32x4_store_le(av, &mut output[..len])
+                ))
+                .is_err()
+            );
             assert_eq!(output, [0xa5; 16]);
             if len < 8 {
                 assert!(
@@ -1194,6 +1300,14 @@ mod fixed4_tests {
         }
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_align::<-1>(av, bv))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_align::<5>(av, bv))).is_err());
+        assert_eq!(
+            words(simd, simd.u32x4_unzip_lo(av, bv)),
+            [a[0], a[2], b[0], b[2]]
+        );
+        assert_eq!(
+            words(simd, simd.u32x4_unzip_hi(av, bv)),
+            [a[1], a[3], b[1], b[3]]
+        );
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_blend::<-1>(av, bv))).is_err());
         assert!(catch_unwind(AssertUnwindSafe(|| simd.u32x4_blend::<16>(av, bv))).is_err());
     }
@@ -1231,7 +1345,15 @@ mod fixed4_tests {
             macro_rules! shuffle { ($($mask:literal),*) => { $(
                 assert_eq!(words(native,native.u32x4_shuffle::<$mask>(av)),emulated.u32x4_shuffle::<$mask>(a));
             )* }; }
-            shuffle!(0x00, 0x1b, 0x4e, 0xb1, 0xff);
+            shuffle!(0x00, 0x1b, 0x4e, 0x88, 0xb1, 0xd6, 0xdd, 0xfa, 0xff);
+            assert_eq!(
+                words(native, native.u32x4_unzip_lo(av, bv)),
+                emulated.u32x4_unzip_lo(a, b)
+            );
+            assert_eq!(
+                words(native, native.u32x4_unzip_hi(av, bv)),
+                emulated.u32x4_unzip_hi(a, b)
+            );
             let bytes: [u8; 33] =
                 core::array::from_fn(|i| (seed as u8).wrapping_add(i as u8).wrapping_mul(73));
             let input = &bytes[(seed as usize % 17)..];

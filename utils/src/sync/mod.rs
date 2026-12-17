@@ -91,6 +91,11 @@ impl<T> TracedAsyncRwLock<T> {
     pub async fn write(&self) -> AsyncRwLockWriteGuard<'_, T> {
         self.inner.write().await
     }
+
+    /// Acquire a shared read guard if one is available without waiting.
+    pub fn try_read(&self) -> Option<AsyncRwLockReadGuard<'_, T>> {
+        self.inner.try_read().ok()
+    }
 }
 
 /// A Tokio-based async rwlock with an upgradable read mode.

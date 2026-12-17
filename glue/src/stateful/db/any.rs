@@ -5,7 +5,7 @@
 
 use crate::stateful::db::{
     Shared,
-    qmdb::{Merkleized, Qmdb, Unmerkleized},
+    qmdb::{Merkleized, Qmdb, Unmerkleized, floor_candidates},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
@@ -302,6 +302,18 @@ where
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
     }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let bounds = batch.bounds();
+        Db::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Db::bounds(self).end),
+        )
+    }
 }
 
 impl<F, E, C, I, H, K, V, S> Qmdb for Db<F, E, C, I, H, ordered::Update<K, V>, S>
@@ -339,19 +351,32 @@ where
     async fn start_sync(self) -> Result<(Self, Handle<()>), Error<F>> {
         self.start_sync().await
     }
+
+    fn prefetch_floor(
+        &self,
+        batch: &Arc<Self::MerkleizedBatch>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let bounds = batch.bounds();
+        Db::prefetch_floor(
+            self,
+            bounds.inactivity_floor,
+            floor_candidates(bounds, Db::bounds(self).end),
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::ManagedDb;
+    use crate::stateful::db::{ManagedDb, Merkleized as _};
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        Runner as _, Supervisor as _,
+        Metrics as _, Runner as _, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
         mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
+        telemetry::metrics::metric_samples,
     };
     use commonware_storage::{
         journal::{
@@ -444,6 +469,92 @@ mod tests {
                 pre_finalization.get(&key).await,
                 Err(qmdb::Error::StaleRead)
             ));
+        });
+    }
+
+    /// Prefetching the floor after a pending batch lets merkleizing a child that writes no more
+    /// keys raise its inactivity floor without reading the log from storage.
+    #[test]
+    fn prefetch_floor_covers_child_floor_raise() {
+        deterministic::Runner::default().start(|context| async move {
+            // The prefetch budget covers the child's floor raise but not the parent's as well.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let mut config = fixed_config("unordered-fixed-prefetch-floor");
+            config.log.page_cache = cache.clone();
+            let db = <UnorderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
+                .await
+                .unwrap();
+            let db = Shared::new("test", db);
+
+            // Creating keys supersedes nothing, so the floor stays below the seeded keys.
+            let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+            let seed = (0..300).fold(db.new_batch_for_test::<_>().await, |batch, i| {
+                batch.write(key(i), Some(key(i + 1000)))
+            });
+            let seed = crate::stateful::db::Unmerkleized::merkleize(seed)
+                .await
+                .unwrap();
+            let (slot, database) = db.write().await;
+            slot.put(
+                <UnorderedFixedDb as ManagedDb<_>>::apply(database, seed)
+                    .await
+                    .unwrap(),
+            );
+
+            // The pending parent and its child each update keys their floor raises do not reach.
+            // The parent's raise passes about three times as many operations as the child's.
+            let parent = (150..210).fold(db.new_batch_for_test::<_>().await, |batch, i| {
+                batch.write(key(i), Some(key(i + 2000)))
+            });
+            let parent = crate::stateful::db::Unmerkleized::merkleize(parent)
+                .await
+                .unwrap();
+            let child_keys: Vec<_> = (240..260).map(key).collect();
+            let child = || {
+                child_keys.iter().fold(parent.new_batch(), |batch, key| {
+                    batch.write(*key, Some(Sha256::hash(&[b"child"])))
+                })
+            };
+            let misses = || {
+                metric_samples(&context.encode(), "log_journal_cache_misses_total")
+                    .map(|(_, value)| value.parse::<u64>().unwrap())
+                    .sum::<u64>()
+            };
+
+            // With only its keys prefetched, the child reads its floor candidates from storage.
+            cache.clear();
+            let prefetch = db.read().await.prefetch(&child_keys);
+            prefetch.await;
+            let before = misses();
+            drop(
+                crate::stateful::db::Unmerkleized::merkleize(child())
+                    .await
+                    .unwrap(),
+            );
+            assert!(
+                misses() > before,
+                "the floor raise must read cold candidates"
+            );
+
+            // Prefetching the floor after the parent starts where the child's floor raise does, so
+            // the operations the parent's raise passed do not exhaust the budget first.
+            cache.clear();
+            let prefetch = db.read().await.prefetch(&child_keys);
+            prefetch.await;
+            let prefetch =
+                <UnorderedFixedDb as ManagedDb<_>>::prefetch_floor(&*db.read().await, &parent);
+            prefetch.await;
+            let before = misses();
+            drop(
+                crate::stateful::db::Unmerkleized::merkleize(child())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(misses(), before, "a prefetched floor raise must not miss");
+
+            // Prefetching the floor of a database an interrupted mutation lost reads nothing.
+            drop(db.write().await);
+            crate::stateful::db::prefetch_floor_shared::<_, UnorderedFixedDb>(&db, &parent).await;
         });
     }
 

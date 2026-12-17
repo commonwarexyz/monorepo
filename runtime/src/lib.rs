@@ -2452,7 +2452,10 @@ mod tests {
             context.child("stop").stop(0, None).await.unwrap();
 
             // The original binding still conflicts and a free port still works.
-            assert!(matches!(context.bind(occupied).await, Err(Error::BindFailed)));
+            assert!(matches!(
+                context.bind(occupied).await,
+                Err(Error::BindFailed)
+            ));
             context.bind(loopback).await.unwrap();
         });
     }

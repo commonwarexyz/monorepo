@@ -524,7 +524,10 @@ async fn read_phase<E: Ctx + Spawner>(ctx: &E, mut db: AnyDb<E>, args: &Args) ->
                             .entries
                             + updates
                     };
-                    let floor = db.prefetch_floor(span(keys.len()) + span(next_keys.len()));
+                    let floor = db.prefetch_floor(
+                        db.inactivity_floor(),
+                        span(keys.len()) + span(next_keys.len()),
+                    );
                     let keys = db.prefetch(next_keys);
                     async move {
                         join!(keys, floor);

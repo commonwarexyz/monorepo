@@ -2039,8 +2039,11 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
+ "commonware-cryptography-slh-dsa",
+ "commonware-cryptography-wots-c",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2191,6 +2194,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography-crc",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2219,6 +2223,30 @@ dependencies = [
  "sha3",
  "thiserror 2.0.18",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-aes"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-blake3"
+version = "2026.11.0"
+dependencies = [
+ "blake3",
+ "commonware-allocator",
+ "commonware-invariants",
+ "commonware-macros",
+ "commonware-simd",
+ "commonware-utils",
+ "criterion",
+ "rand 0.10.2",
  "zeroize",
 ]
 
@@ -2276,7 +2304,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-cryptography-fn-dsa"
+name = "commonware-cryptography-faest"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
@@ -2284,11 +2312,36 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-aes",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
  "commonware-parallel",
+ "commonware-simd",
  "commonware-utils",
+ "rand_core 0.10.1",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-fn-dsa"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-allocator",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-keccak",
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "criterion",
  "num-bigint",
  "num-traits",
  "rand_core 0.10.1",
@@ -2330,6 +2383,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-cryptography-keccak"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+ "commonware-simd",
+ "sha3",
+ "zeroize",
+]
+
+[[package]]
 name = "commonware-cryptography-ml-dsa"
 version = "2026.11.0"
 dependencies = [
@@ -2341,6 +2404,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2377,6 +2441,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2402,6 +2467,69 @@ dependencies = [
  "libfuzzer-sys",
  "rand_core 0.10.1",
  "sha3",
+]
+
+[[package]]
+name = "commonware-cryptography-sha2"
+version = "2026.11.0"
+dependencies = [
+ "commonware-formatting",
+ "commonware-macros",
+ "commonware-simd",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-slh-dsa"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
+ "commonware-formatting",
+ "commonware-invariants",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "zeroize",
+]
+
+[[package]]
+name = "commonware-cryptography-wots-c"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "blake3",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
+ "commonware-cryptography-slh-dsa",
+ "commonware-formatting",
+ "commonware-invariants",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
+ "rstest",
+ "sha2 0.11.0",
+ "sha3",
+ "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]
@@ -2916,6 +3044,27 @@ dependencies = [
  "commonware-utils",
  "futures",
  "libfuzzer-sys",
+]
+
+[[package]]
+name = "commonware-stream-wots-c"
+version = "2026.11.0"
+dependencies = [
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-slh-dsa",
+ "commonware-cryptography-wots-c",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-runtime",
+ "commonware-stream",
+ "commonware-utils",
+ "futures",
+ "rand 0.10.2",
+ "rand_core 0.10.1",
+ "thiserror 2.0.18",
+ "zeroize",
 ]
 
 [[package]]

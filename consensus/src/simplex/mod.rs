@@ -419,12 +419,13 @@
 //!
 //! ### Batched Verification
 //!
-//! Unlike other consensus constructions that verify all incoming messages received from peers, for schemes
-//! where [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable) returns `true`
-//! (such as [scheme::ed25519], [scheme::bls12381_multisig] and [scheme::bls12381_threshold]), `simplex` lazily
-//! verifies messages (only when a quorum is met), enabling efficient batch verification. For schemes where
-//! `is_batchable()` returns `false` (such as [scheme::secp256r1], [scheme::ml_dsa] and [scheme::fn_dsa]), signatures are verified
-//! eagerly as they arrive since there is no batching benefit.
+//! [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable) controls
+//! when the batcher checks pending votes. For [scheme::ed25519], [scheme::bls12381_multisig],
+//! [scheme::bls12381_threshold] and [scheme::wots_c], verification can wait until pending and
+//! verified votes together reach quorum.
+//!
+//! For [scheme::secp256r1], [scheme::ml_dsa], [scheme::fn_dsa], [scheme::faest] and
+//! [scheme::slh_dsa], the batcher checks each signature as it arrives.
 //!
 //! When buffered votes of one kind reach quorum, the `Batcher` asks the scheme to construct an
 //! authenticated certificate using
@@ -565,6 +566,27 @@
 //! quorum size. For 34 FN-DSA-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with
 //! integers only, so every target produces the same signatures (see `commonware_cryptography_fn_dsa`).
 //!
+//! ### [scheme::faest]
+//!
+//! [commonware_cryptography_faest] implements FAEST v3.0 with AES or Rijndael and VOLE-in-the-Head.
+//! FAEST-EM-128s and FAEST-EM-128f both use 32-byte public keys. Their signatures occupy 3,466 and
+//! 4,170 bytes respectively. A certificate carries one signature per signer, about 142 KB in total
+//! for 34 FAEST-EM-128f signers.
+//!
+//! ### [scheme::slh_dsa]
+//!
+//! [commonware_cryptography_slh_dsa] provides stateless hash-based signatures using SHA-2 or SHAKE
+//! (FIPS 205) or BLAKE3 (PQC Suite B). Certificates carry one signature per signer.
+//!
+//! ### [scheme::wots_c]
+//!
+//! [commonware_cryptography_wots_c] authenticates each vote with a one-time key from the signer's
+//! epoch tree. Verification can batch work across signatures. Certificates carry a signature and a
+//! Merkle path for each signer.
+//!
+//! Every new vote spends a slot. Timeouts can advance views indefinitely at one height.
+//! [scheme::wots_c] describes how to budget slots and when exhaustion can halt finalization.
+//!
 //! ### [scheme::bls12381_threshold]
 //!
 //! [scheme::bls12381_threshold] employs threshold cryptography (BLS12-381 threshold signatures with a `2f+1` of `3f+1` quorum)
@@ -615,16 +637,32 @@
 //! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
 //! unverified [`types::Activity`].
 //!
-//! The voter writes each view to section `view / views_per_section`. Each section holds one open
-//! file. Larger [sections](config::Config::views_per_section) reduce file creation and deletion,
-//! but pruning keeps the whole section containing the oldest active view. Startup can replay up
-//! to `views_per_section - 1` extra views. The journal keeps growing while finalization stalls.
+//! The voter writes each view to section `view / views_per_section` in the configured
+//! [partition](config::Config::partition). It syncs each iteration's appends together before
+//! broadcasting a vote or certificate so a restart cannot lead to a conflicting vote.
 //!
-//! Before broadcasting a vote or certificate, the voter syncs the `Journal` appends of that event
-//! loop iteration in a single sync, so a restart cannot sign a conflicting vote. The proposal
-//! payload relay (see [`Plan::Propose`]), a staged handoff candidate (see [`Plan::Prepare`]), and
-//! a certificate handed to the resolver for serving do not wait for it, since none commits the
-//! node to anything a restart could contradict.
+//! Each section holds one open file. Larger [sections](config::Config::views_per_section)
+//! reduce file creation and deletion but can retain up to `views_per_section - 1` extra views
+//! in the first retained section. The journal grows while finalization stalls.
+//!
+//! Listeners and stateless signers keep sections from the activity floor onward. A stateful signer
+//! stops pruning at the earlier of that floor and the view that spent its highest slot. If peers
+//! keep finalizing without that signer, its journal can grow without bound.
+//!
+//! On restart, the voter recovers signing slots even from local votes at or below the replay floor.
+//!
+//! ```text
+//! 4 views per section, activity floor 10, highest spent slot in view 5
+//!
+//! section          0       1       2       3
+//! views           1-3     4-7     8-11    12-15
+//! signer          drop    keep    keep    keep
+//! listener        drop    drop    keep    keep
+//! ```
+//!
+//! The voter can relay a proposal payload ([`Plan::Propose`]), stage a handoff candidate
+//! ([`Plan::Prepare`]) or give the resolver a certificate to serve before the sync. None of these
+//! actions commits the voter to a decision it could contradict after a restart.
 //!
 //! ## Pending or Final Feedback
 //!
@@ -719,6 +757,8 @@ pub mod scheme;
 pub mod types;
 
 use crate::types::{TermLength, View, ViewDelta};
+#[cfg(test)]
+use commonware_utils::{Faults, N3f1};
 
 /// Defines term boundaries and optimistic lookahead.
 ///
@@ -943,8 +983,6 @@ pub mod mocks;
 /// Convenience alias for [`N3f1::quorum`].
 #[cfg(test)]
 pub(crate) fn quorum(n: u32) -> u32 {
-    use commonware_utils::{Faults, N3f1};
-
     N3f1::quorum(n)
 }
 
@@ -969,7 +1007,7 @@ mod tests {
                     standard as bls12381_threshold_std,
                     vrf::{self as bls12381_threshold_vrf, Seedable},
                 },
-                ed25519, fn_dsa, ml_dsa, secp256r1,
+                ed25519, faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
             },
             types::{
                 Certificate, Finalization as TFinalization, Finalize as TFinalize,
@@ -987,8 +1025,11 @@ mod tests {
         ed25519::{PrivateKey, PublicKey},
         sha256::{Digest as Sha256Digest, Digest as D},
     };
+    use commonware_cryptography_faest::FaestEm128f;
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
+    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+    use commonware_cryptography_wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1002,7 +1043,7 @@ mod tests {
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
-        Faults, N3f1, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
+        NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng, Widen,
         channel::{fallible::OneshotExt as _, oneshot},
         non_empty,
         ordered::Set,
@@ -1636,6 +1677,39 @@ mod tests {
     fn test_all_online_fn_dsa() {
         all_online::<_, _, RoundRobin, _>(
             fn_dsa::fixture::<FnDsa512, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks that an online committee reaches consensus using FAEST-EM-128f.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_faest() {
+        all_online::<_, _, RoundRobin, _>(
+            faest::fixture::<FaestEm128f, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks that an online committee reaches consensus using SLH-DSA-BLAKE3-128f.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_slh_dsa() {
+        all_online::<_, _, RoundRobin, _>(
+            slh_dsa::fixture::<SlhDsaBlake3_128f, _>,
+            RoundRobin::default(),
+            |_| Sequential,
+        );
+    }
+
+    /// Checks that an online committee reaches consensus using WOTS+C with BLAKE3 and W512.
+    #[test_group("slow")]
+    #[test_traced]
+    fn test_all_online_wots_c() {
+        all_online::<_, _, RoundRobin, _>(
+            wots_c::fixture::<WotsCBlake3W512, Epoch2p10Roots4, _>,
             RoundRobin::default(),
             |_| Sequential,
         );

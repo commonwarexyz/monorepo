@@ -31,9 +31,13 @@ jobs:
         include:
           - package: commonware-cryptography
             test_flags: ""
+          - package: commonware-cryptography-blake3
+            test_flags: ""
           - package: commonware-cryptography-crc
             test_flags: ""
           - package: commonware-cryptography-curve25519
+            test_flags: ""
+          - package: commonware-cryptography-fn-dsa
             test_flags: ""
           - package: commonware-cryptography-ml-dsa
             test_flags: ""
@@ -374,10 +378,18 @@ jobs:
       with:
         tool: cargo-nextest@0.9.152
     - name: Download conformance tests
-      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-      with:
+      id: download-tests
+      timeout-minutes: 10
+      continue-on-error: true
+      uses: &download-artifact actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with: &test-archive
         name: conformance-${{ matrix.name }}
         path: ${{ runner.temp }}
+    - name: Retry conformance test download
+      if: steps.download-tests.outcome == 'failure'
+      timeout-minutes: 10
+      uses: *download-artifact
+      with: *test-archive
     - name: Run conformance tests
       run: >-
         cargo-nextest nextest run --archive-file "$RUNNER_TEMP/conformance.tar.zst"

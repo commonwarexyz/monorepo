@@ -155,9 +155,9 @@ where
     /// remain stable across both key spaces; if the order diverges, validators will reject votes as coming from
     /// the wrong validator.
     ///
-    /// Schemes must provide deterministic signatures (a participant must produce the same
-    /// signature encoding every time it signs the same subject) because Simplex compares
-    /// encoded votes when detecting equivocation.
+    /// Simplex compares encoded votes to detect equivocation. Retransmissions must preserve the
+    /// signature bytes. Stateless schemes sign deterministically. The voter caches signed nullify
+    /// votes and restores them on replay.
     pub scheme: S,
 
     /// Leader election configuration.
@@ -205,10 +205,10 @@ where
     /// Strategy for parallel operations.
     pub strategy: T,
 
-    /// Partition for the consensus engine.
+    /// Journal partition for this node and epoch. Give each listener its own partition too.
     ///
-    /// The partition must be unique per epoch, since journal artifacts written under
-    /// another epoch are not valid state for this engine.
+    /// A stateful signer must retain exclusive use of its journal for the lifetime of the signing
+    /// tree. Losing the journal can cause one-time key reuse.
     pub partition: String,
 
     /// Maximum number of messages held in the ready queue of each mailbox inside the
@@ -254,8 +254,10 @@ where
     pub timeout_retry: NonZeroDuration,
 
     /// Number of views behind the finalized tip to track for recent activity.
-    /// The [journal](crate::simplex#persistence) retains the whole section containing
-    /// the oldest active view.
+    ///
+    /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
+    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
+    /// spent its highest slot if that vote is older.
     pub view_retention: ViewDelta,
 
     /// Policy governing whether `nullify(v)` may be broadcast before the normal round deadlines.
