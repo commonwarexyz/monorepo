@@ -64,7 +64,7 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Quota, Runner, Spawner, Storage, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
+    mocks::{DeferredRemoveContext, DelayedSyncContext, PendingSyncs, next_pending_sync},
     telemetry::metrics::{
         MetricsExt as _,
         histogram::{Buckets, Timed},
@@ -6649,6 +6649,96 @@ pub fn cache_finalization_syncs(metrics: &str) -> Vec<String> {
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// A verified write acknowledged while an older view section awaits deletion must survive
+/// a crash. Its finalization alone must then be enough to deliver the block.
+pub fn restart_during_view_prune<H: TestHarness>() {
+    // Park only the actor's cache deletions. The finalized stores run normally.
+    const PREFIX: &str = "restart-during-view-prune";
+    let start = async |context: &deterministic::Context, provider: P| {
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(context, PREFIX).await;
+        let (storage, deletes) = DeferredRemoveContext::new(context.child("marshal"));
+        let application = Application::<H::ApplicationBlock>::manual_ack();
+        let config = Config {
+            prunable_items_per_section: NZU64!(4),
+            view_retention: ViewDelta::new(1),
+            ..actor_config::<H>(PREFIX, provider, NZUsize!(1))
+        };
+        let marshal = start_actor::<H, _, _, _>(
+            &storage,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        (marshal, application, deletes)
+    };
+
+    // Start at genesis with an application that acknowledges one block at a time.
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, retired, next), checkpoint) = runner.start_and_recover(async |mut context| {
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(schemes[0].clone());
+        let (mut marshal, application, deletes) = start(&context, provider.clone()).await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+
+        // Acknowledging view 6 prunes behind view 5, keeping one earlier view.
+        //
+        // views     1 2 3 | 4 5 6 7
+        //           prune | retain
+        let [processed @ .., next] = finalized_chain::<H, 7>(&schemes);
+        let retired = Round::new(Epoch::zero(), View::new(3));
+        for pair @ (block, finalization) in &processed {
+            assert!(deletes.is_empty());
+            assert!(
+                marshal
+                    .mailbox
+                    .verified(finalization.round(), block.clone().into())
+                    .await
+            );
+            H::report_finalization(&mut marshal.mailbox, finalization.clone()).await;
+            assert_processed_block_is_covered(&context, &marshal, &application, pair).await;
+        }
+
+        // The verified block and finalization batches stay parked through the next receipt.
+        assert_eq!(deletes.len(), 2);
+        assert!(marshal.mailbox.get_verified(retired).await.is_none());
+        assert!(
+            marshal
+                .mailbox
+                .verified(next.1.round(), next.0.clone().into())
+                .await
+        );
+        assert_eq!(deletes.len(), 2);
+        (provider, retired, next)
+    });
+
+    deterministic::Runner::from(checkpoint).start(async |context| {
+        // The old section reappears without rolling back application progress.
+        let (mut marshal, application, _) = start(&context, provider).await;
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(6)))
+        );
+        assert!(marshal.mailbox.get_verified(retired).await.is_some());
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_verified(next.1.round())
+                .await
+                .map(application_encoding::<H>),
+            Some(application_encoding::<H>(next.0.clone().into()))
+        );
+
+        // Supply only the certificate. Processing the recovered block prunes the old view again.
+        H::report_finalization(&mut marshal.mailbox, next.1.clone()).await;
+        assert_processed_block_is_covered(&context, &marshal, &application, &next).await;
+        assert!(marshal.mailbox.get_verified(retired).await.is_none());
+    });
 }
 
 /// Runs the interrupted-sync restore for a finalization that consensus reported. The crash

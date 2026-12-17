@@ -1089,6 +1089,14 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn test_standard_restart_during_view_prune<H: TestHarness>(#[case] _harness: PhantomData<H>) {
+        harness::restart_during_view_prune::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_restart_restores_reported_finalization_after_interrupted_sync<
         H: TestHarness,
     >(
