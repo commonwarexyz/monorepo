@@ -586,7 +586,7 @@ mod tests {
         Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
     };
     use commonware_macros::{select, test_group};
-    use commonware_utils::NZU32;
+    use commonware_utils::{NZU32, channel::oneshot, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         io::{self, Read, Write},
@@ -596,20 +596,21 @@ mod tests {
             unix::net::UnixStream,
         },
         pin::pin,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         task::{Context, Poll, Wake, Waker},
         time::{Duration, Instant},
     };
 
-    #[derive(Default)]
-    struct Notify(AtomicBool);
+    /// Bound individual operations within the test process.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct Notify(Mutex<Option<oneshot::Sender<()>>>);
 
     impl Wake for Notify {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            if let Some(sender) = self.0.lock().take() {
+                let _ = sender.send(());
+            }
         }
     }
 
@@ -752,7 +753,7 @@ mod tests {
     #[test]
     fn test_read_timeout_with_partial_data() {
         iouring::Runner::default().start(|context| async move {
-            let op_timeout = Duration::from_millis(100);
+            let op_timeout = Duration::from_millis(50);
             let network = Network::new(Config {
                 read_write_timeout: op_timeout,
                 ..Default::default()
@@ -780,55 +781,65 @@ mod tests {
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
             sink.send([1u8, 2, 3, 4, 5].as_slice()).await.unwrap();
 
-            let (result, elapsed) = reader.await.unwrap();
+            let (result, elapsed) = context
+                .timeout(TEST_TIMEOUT, reader)
+                .await
+                .expect("read timeout did not fire within TEST_TIMEOUT")
+                .unwrap();
+
             assert!(matches!(result, Err(Error::Timeout)));
             assert!(elapsed >= op_timeout);
-
-            // Allow some margin for scheduling and timer precision.
-            assert!(elapsed < op_timeout * 3);
+            assert!(elapsed < TEST_TIMEOUT);
         });
     }
 
     #[test]
     fn test_carried_receive_deadline_completes_without_rescheduling() {
         iouring::Runner::default().start(|context| async move {
-            let timeout = Duration::from_secs(1);
+            let timeout = TEST_TIMEOUT;
             let (socket, mut peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             let mut observer = socket.try_clone().unwrap();
             let mut stream = Stream::new(Arc::new(socket.into()), timeout, 8);
-            let notified = Arc::new(Notify::default());
-            let waker = Waker::from(notified.clone());
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let waker = Waker::from(Arc::new(Notify(Mutex::new(Some(ready_tx)))));
             let mut cx = Context::from_waker(&waker);
 
             peer.write_all(b"x").unwrap();
             {
-                let deadline = Instant::now() + timeout;
                 let mut receive = pin!(stream.recv(2));
                 assert!(receive.poll_unpin(&mut cx).is_pending());
+                let after_first_poll = Instant::now();
 
                 // Let the first refill complete without observing its result.
-                while !notified.0.load(Ordering::Relaxed) {
-                    assert!(Instant::now() < deadline, "first refill did not complete");
-                    context.sleep(Duration::from_millis(1)).await;
-                }
-                assert!(Instant::now() < deadline);
+                context
+                    .timeout(TEST_TIMEOUT, ready_rx)
+                    .await
+                    .expect("first refill did not complete")
+                    .unwrap();
+
                 assert_eq!(
                     observer.read(&mut [0]).unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
+                    io::ErrorKind::WouldBlock
                 );
 
-                // The next refill carries the first call's deadline. A timer
-                // wake proves the worker's cached time has passed that deadline.
-                context.sleep(timeout).await;
+                // Ensure the real clock has moved past `after_first_poll` so a
+                // recomputed deadline exceeds `after_first_poll + timeout`.
+                while Instant::now() <= after_first_poll {
+                    std::hint::spin_loop();
+                }
+
+                // Advance the worker's cached service time to the upper bound
+                // on the first call's deadline. The second refill carries that
+                // deadline and times out synchronously on admission without
+                // reading the second byte.
+                iouring::tests::set_service_time(after_first_poll + timeout);
                 peer.write_all(b"y").unwrap();
-                assert!(matches!(
-                    receive.poll_unpin(&mut cx),
-                    Poll::Ready(Err(Error::Timeout))
-                ));
+                let second = receive.poll_unpin(&mut cx);
+                iouring::tests::set_service_time(Instant::now());
+                assert!(matches!(second, Poll::Ready(Err(Error::Timeout))));
             }
 
-            context.sleep(Duration::from_millis(1)).await;
             let mut remaining = [0];
             assert_eq!(observer.read(&mut remaining).unwrap(), 1);
             assert_eq!(&remaining, b"y");

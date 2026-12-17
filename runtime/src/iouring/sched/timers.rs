@@ -1541,6 +1541,12 @@ pub mod tests {
             }
             self.now
         }
+
+        /// Set the cached service time directly, without marking it stale.
+        fn set(&mut self, now: Instant) {
+            self.now = now;
+            self.stale = false;
+        }
     }
 
     impl WorkerTimers {
@@ -1586,6 +1592,13 @@ pub mod tests {
         let local = Local::current()?;
         let mut local = local.borrow_mut();
         Some(local.clock_mut().current())
+    }
+
+    /// Set the current worker's cached service time to `now`, without marking
+    /// it stale, so synchronous I/O admission compares deadlines against `now`.
+    pub fn set_service_time(now: Instant) {
+        let local = Local::current().expect("a worker must be current");
+        local.borrow_mut().clock_mut().set(now);
     }
 
     /// Counts wakes.
