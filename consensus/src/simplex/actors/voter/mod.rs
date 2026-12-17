@@ -90,8 +90,8 @@ mod tests {
     use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::{select, test_collect_traces, test_traced};
     use commonware_p2p::{
-        Receiver as _, Recipients,
-        simulated::{Config as NConfig, Link, Network, Oracle},
+        Channel, Receiver as _, Recipients,
+        simulated::{self, Config as NConfig, Link, Network, Oracle},
     };
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -219,6 +219,33 @@ mod tests {
         .await;
         network.start();
         oracle
+    }
+
+    /// Observe participant 0's broadcasts at participant 1 without simulated packet loss.
+    async fn observe_broadcasts(
+        oracle: &Oracle<PublicKey, deterministic::Context>,
+        participants: &[PublicKey],
+        channel: Channel,
+    ) -> simulated::Receiver<PublicKey> {
+        let observer = participants[1].clone();
+        let (_, receiver) = oracle
+            .control(observer.clone())
+            .register(channel, TEST_QUOTA)
+            .await
+            .unwrap();
+        oracle
+            .add_link(
+                participants[0].clone(),
+                observer,
+                Link {
+                    latency: Duration::ZERO,
+                    jitter: Duration::ZERO,
+                    success_rate: probability!(1.0),
+                },
+            )
+            .await
+            .unwrap();
+        receiver
     }
 
     fn build_notarization<S: Scheme<Sha256Digest>>(
@@ -361,6 +388,31 @@ mod tests {
             panic!("expected the replay marker");
         };
         reader
+    }
+
+    /// Resolve the location from the replayed verdict through the reader that follows it.
+    async fn expect_replayed_notarization<S: Scheme<Sha256Digest>>(
+        receiver: &mut mailbox::Receiver<ResolverMessage<S>>,
+        expected: &Notarization<S, Sha256Digest>,
+    ) {
+        let mut certified = None;
+        let reader = loop {
+            match receiver.recv().await.unwrap() {
+                MailboxMessage::Certified { view, location, .. } if view == expected.view() => {
+                    certified = location;
+                }
+                MailboxMessage::Replayed { reader, .. } => break reader,
+                _ => {}
+            }
+        };
+
+        // The local vote and the certification verdict can both share the proof's view.
+        let location = certified.expect("missing replayed certification");
+        let record = reader.get(location.section, location.offset).await.unwrap();
+        let Some(Artifact::Notarization(found)) = record else {
+            panic!("replayed location did not name a notarization");
+        };
+        assert_eq!(&found, expected);
     }
 
     /// Helper to set up a voter actor for tests.
@@ -1182,24 +1234,7 @@ mod tests {
                     .await;
 
             // Observe the certificates the voter broadcasts.
-            let observer = participants[1].clone();
-            let (_, mut certificates) = oracle
-                .control(observer.clone())
-                .register(1, TEST_QUOTA)
-                .await
-                .unwrap();
-            oracle
-                .add_link(
-                    participants[0].clone(),
-                    observer,
-                    Link {
-                        latency: Duration::ZERO,
-                        jitter: Duration::ZERO,
-                        success_rate: probability!(1.0),
-                    },
-                )
-                .await
-                .unwrap();
+            let mut certificates = observe_broadcasts(&oracle, &participants, 1).await;
 
             // Start from a finalized floor at view 8.
             let finalization = |view: View| {
@@ -3675,25 +3710,7 @@ mod tests {
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
-            let me = participants[0].clone();
-            let observer = participants[1].clone();
-            let (_, mut certificates) = oracle
-                .control(observer.clone())
-                .register(1, TEST_QUOTA)
-                .await
-                .unwrap();
-            oracle
-                .add_link(
-                    me,
-                    observer,
-                    Link {
-                        latency: Duration::ZERO,
-                        jitter: Duration::ZERO,
-                        success_rate: probability!(1.0),
-                    },
-                )
-                .await
-                .unwrap();
+            let mut certificates = observe_broadcasts(&oracle, &participants, 1).await;
 
             let (mut mailbox, mut batcher, _, _, _) = setup_voter(
                 &context,
@@ -7327,6 +7344,125 @@ mod tests {
             let record = reader.get(location.section, location.offset).await.unwrap();
             assert!(matches!(record, Some(Artifact::Notarization(n)) if n == recent));
             assert!(!recordings.snapshot().reads.is_empty());
+        });
+    }
+
+    #[test_traced]
+    fn replay_serves_notarized_proposal_after_equivocation() {
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = ed25519::fixture(&mut test_rng(), b"equivocation_replay", 4);
+        let epoch = Epoch::new(333);
+        let view = View::new(1);
+        let round = Round::new(epoch, view);
+        let genesis = mocks::application::genesis::<Sha256>(epoch);
+        let contents = (round, genesis, 0u64).encode();
+        let a = Proposal::new(round, View::zero(), Sha256::hash(&[contents.as_ref()]));
+        let b = Proposal::new(round, View::zero(), Sha256::hash(&[b"proposal B"]));
+        let (_, proof) = build_notarization(&schemes[1..], &b, quorum(4));
+        let new_cache = || CacheRef::new(NZU16!(64), NZUsize!(1));
+
+        // The local voter signs A. The other three validators notarize B.
+        let runner = deterministic::Runner::timed(Duration::from_secs(10));
+        let ((), checkpoint) = runner.start_and_recover(async |context| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let (storage, recordings) = RecordingContext::new(context.child("voter"));
+            let page_cache = new_cache();
+            let (requests, mut certifications) = mpsc::unbounded_channel();
+            let (mut mailbox, mut batcher, mut resolver, relay, reporter) = setup_voter(
+                &storage,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    page_cache: page_cache.clone(),
+                    certifier: Certifier::Controlled(Box::new(move |round, payload, reply| {
+                        requests.send((round, payload, reply)).unwrap();
+                    })),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let batcher::Message::Update { leader, .. } = batcher.recv().await.unwrap() else {
+                panic!("expected the initial leader");
+            };
+            relay.broadcast(
+                &participants[usize::from(leader)],
+                Recipients::All,
+                (a.payload, contents),
+            );
+            mailbox.proposal(a.clone());
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Constructed(Vote::Notarize(vote)) if vote.proposal == a
+            ));
+            mailbox.recovered(Certificate::Notarization(proof.clone()));
+            let (requested, payload, verdict) = certifications.recv().await.unwrap();
+            assert_eq!((requested, payload), (round, b.payload));
+
+            // Displace B from the one-proof cache before its certification completes.
+            let child = Proposal::new(
+                Round::new(epoch, view.next()),
+                view,
+                Sha256::hash(&[b"child of B"]),
+            );
+            let (_, next) = build_notarization(&schemes[1..], &child, quorum(4));
+            mailbox.recovered(Certificate::Notarization(next));
+            while !matches!(
+                resolver.recv().await.unwrap(),
+                MailboxMessage::Updated { certificate: Update::Notarization(v), .. }
+                    if v == view.next()
+            ) {}
+
+            // Certification reloads B from storage. Equivocation rules out a local finalize.
+            page_cache.clear();
+            recordings.clear();
+            verdict.send(true).unwrap();
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, forwardable_proposal, .. }
+                    if current == view.next() && forwardable_proposal.as_ref() == Some(&b)
+            ));
+            assert!(!recordings.snapshot().reads.is_empty());
+            assert_eq!(reporter.certifications.lock().get(&view), Some(&proof));
+        });
+
+        // Replay keeps the vote for A and gives the resolver the exact proof for B.
+        deterministic::Runner::from(checkpoint).start(async |context| {
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let mut certificates = observe_broadcasts(&oracle, &participants, 1).await;
+            let (_mailbox, mut batcher, mut resolver, _, reporter) = setup_voter(
+                &context,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    page_cache: new_cache(),
+                    certifier: Certifier::Pending,
+                    certification_timeout: Duration::from_secs(1),
+                    timeout_retry: Duration::from_millis(100),
+                    ..Default::default()
+                },
+            )
+            .await;
+            expect_replayed_notarization(&mut resolver, &proof).await;
+            assert!(reporter.notarizes.lock()[&view][&a.payload].contains(&participants[0]));
+            assert_eq!(reporter.certifications.lock().get(&view), Some(&proof));
+            assert!(!reporter.finalizes.lock().contains_key(&view));
+
+            // The child remains uncertified, so the retry carries B as its entry proof.
+            wait_for_local_nullify(&mut batcher, view.next()).await;
+            wait_for_local_nullify(&mut batcher, view.next()).await;
+            let (_, encoded) = certificates.recv().await.unwrap();
+            assert_eq!(encoded, Certificate::Notarization(proof).encode().as_ref());
         });
     }
 
@@ -13697,24 +13833,7 @@ mod tests {
                 .register(1, TEST_QUOTA)
                 .await
                 .unwrap();
-            let observer = participants[1].clone();
-            let (_, mut observer_vote_receiver) = oracle
-                .control(observer.clone())
-                .register(0, TEST_QUOTA)
-                .await
-                .unwrap();
-            oracle
-                .add_link(
-                    me.clone(),
-                    observer,
-                    Link {
-                        latency: Duration::ZERO,
-                        jitter: Duration::ZERO,
-                        success_rate: probability!(1.0),
-                    },
-                )
-                .await
-                .unwrap();
+            let mut observer_vote_receiver = observe_broadcasts(&oracle, &participants, 0).await;
             let handle = voter.start(
                 batcher::Mailbox::new(batcher_sender),
                 resolver::Mailbox::new(resolver_sender),
@@ -13767,7 +13886,7 @@ mod tests {
 
             // Send notarization to trigger certification.
             let (_, notarization) = build_notarization(&schemes, &proposal, quorum);
-            mailbox.recovered(Certificate::Notarization(notarization));
+            mailbox.recovered(Certificate::Notarization(notarization.clone()));
 
             // Wait until the first durability operation reaches the gate. Both artifacts must have
             // been appended by this point, but notify must still be waiting behind the sync.
@@ -13985,34 +14104,12 @@ mod tests {
                 cert_sender,
             );
 
-            // Wait for both replay notifications. Certification advances exactly one view.
-            let mut replayed_certified = false;
-            let mut advanced = false;
-            while !(replayed_certified && advanced) {
-                select! {
-                    msg = resolver_receiver.recv() => match msg.unwrap() {
-                        MailboxMessage::Certified { view: judged, location, .. }
-                            if judged == target_view =>
-                        {
-                            assert!(location.is_some(), "replayed certification should be successful");
-                            replayed_certified = true;
-                        }
-                        _ => {}
-                    },
-                    msg = batcher_receiver.recv() => {
-                        if let batcher::Message::Update {
-                            current, ..
-                        } = msg.unwrap()
-                            && current >= target_view.next() {
-                                assert_eq!(current, target_view.next());
-                                advanced = true;
-                            }
-                    },
-                    _ = context.sleep(Duration::from_secs(5)) => {
-                        panic!("timed out waiting for restarted voter to advance past view {target_view}");
-                    },
-                }
-            }
+            // The replayed proof is readable and advances the voter exactly one view.
+            expect_replayed_notarization(&mut resolver_receiver, &notarization).await;
+            assert!(matches!(
+                batcher_receiver.recv().await.unwrap(),
+                batcher::Message::Update { current, .. } if current == target_view.next()
+            ));
 
             // The voter should NOT have called certify on the automaton for
             // target_view (it was replayed from journal).
@@ -15084,7 +15181,8 @@ mod tests {
             let oracle =
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
-            setup_voter(
+            let votes = observe_broadcasts(&oracle, &participants, 0).await;
+            let (mailbox, batcher, resolver, _, reporter) = setup_voter(
                 context,
                 &oracle,
                 &participants,
@@ -15098,14 +15196,15 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .await
+            .await;
+            (mailbox, batcher, resolver, votes, reporter)
         };
 
         // Let peer certificates move the activity floor past the local vote before restart.
         let runner = deterministic::Runner::timed(Duration::from_secs(20));
         let ((), checkpoint) = runner.start_and_recover(async |context| {
             // Only the local timeout spends a slot on this signer.
-            let (mut mailbox, mut batcher, _resolver, _, _) = start(&context, &schemes).await;
+            let (mut mailbox, mut batcher, _resolver, _votes, _) = start(&context, &schemes).await;
             let epoch = Epoch::new(333);
             advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(2)).await;
             assert_eq!(schemes[0].next_slot(), Some(0));
@@ -15142,7 +15241,7 @@ mod tests {
         let (signed, checkpoint) =
             deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
                 let schemes = wots_fixture().schemes;
-                let (mut mailbox, mut batcher, _resolver, _, reporter) =
+                let (mut mailbox, mut batcher, _resolver, mut votes, reporter) =
                     start(&context, &schemes).await;
                 advance_to_view(&mut mailbox, &mut batcher, &others, 3, View::new(23)).await;
                 assert!(reporter.notarizations.lock().contains_key(&View::new(3)));
@@ -15159,16 +15258,26 @@ mod tests {
                 };
                 assert_eq!(vote.view(), View::new(23));
                 assert_eq!(vote.attestation.signature.get().unwrap().slot, 1);
-                vote.encode()
+                let signed = Vote::<Wots, Sha256Digest>::Nullify(vote).encode();
+                let (_, broadcast) = votes.recv().await.unwrap();
+                assert_eq!(broadcast, signed.as_ref());
+                signed
             });
 
-        // Restart in the same view. The first retry must deliver the journaled
-        // vote to the fresh batcher without spending another signing slot.
+        // Restart in the same view with an empty batcher.
         deterministic::Runner::from(checkpoint).start(async |context| {
             let schemes = wots_fixture().schemes;
-            let (_mailbox, mut batcher, _resolver, _, _) = start(&context, &schemes).await;
-            let Vote::Nullify(retry) = next_wots_vote(&mut batcher).await else {
-                panic!("expected a nullify retry");
+            let (_mailbox, mut batcher, _resolver, mut votes, _) = start(&context, &schemes).await;
+            assert!(matches!(
+                batcher.recv().await.unwrap(),
+                batcher::Message::Update { current, .. } if current == View::new(23)
+            ));
+
+            // The batcher must already have the vote when the first retry reaches a peer.
+            let (_, broadcast) = votes.recv().await.unwrap();
+            assert_eq!(broadcast, signed.as_ref());
+            let Ok(batcher::Message::Constructed(retry)) = batcher.try_recv() else {
+                panic!("the first retry missed the fresh batcher");
             };
             assert_eq!(retry.encode(), signed);
             assert_eq!(schemes[0].next_slot(), Some(2));
