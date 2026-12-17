@@ -123,8 +123,8 @@ pub struct Config<U: Upgrader> {
     /// Frequency at which we send ping messages to peers.
     ///
     /// This also determines the rate limit for incoming ping messages (one per half this
-    /// frequency to account for jitter). A ping over this limit is dropped and counted as rate
-    /// limited.
+    /// frequency to account for jitter, with a burst of two). A ping over this limit waits, and
+    /// so do the messages behind it on the connection.
     pub ping_frequency: NonZeroDuration,
 
     /// Average frequency at which we make a single dial attempt across all peers.

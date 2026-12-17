@@ -5,7 +5,7 @@ use crate::authenticated::{
     data::EncodedData,
     lookup::{metrics, types},
     relay::{Receivers, Relay},
-    throttle::{Counters, Throttle},
+    throttle::Throttle,
 };
 use commonware_codec::Decode;
 use commonware_macros::select_loop;
@@ -13,7 +13,7 @@ use commonware_runtime::{
     Clock, Metrics, Quota, RateLimiter, Spawner, telemetry::metrics::CounterFamily,
 };
 use commonware_stream::{Receiver, Sender};
-use commonware_utils::{Array, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
+use commonware_utils::{Array, NZU32, Widen, channel::oneshot, time::SYSTEM_TIME_PRECISION};
 use rand_core::CryptoRng;
 use std::{future, time::Duration};
 use tracing::debug;
@@ -86,13 +86,13 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
         );
 
         // Use half the ping frequency for rate limiting to allow for timing
-        // jitter at message boundaries.
+        // jitter at message boundaries. The burst of two admits two pings
+        // that a delay brings together.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
-        let ping_rate = Quota::with_period(half).unwrap();
+        let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
-        let mut ping_throttle = Throttle::new(limiter);
-        let ping_counters =
-            Counters::new(received, rate_limited, &metrics::Message::new_ping(&peer));
+        let label = metrics::Message::new_ping(&peer);
+        let mut ping_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let mut outbox = Outbox::new(
             peer.clone(),
             self.kill,
@@ -150,10 +150,10 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
                 match msg {
                     types::Message::Data(data) => inbox.deliver(data).await?,
                     types::Message::Ping => {
-                        // Pings keep the connection alive. The throttle drops excess pings.
-                        if ping_throttle.admit(&ping_counters).await {
-                            ping_counters.received.inc();
-                        }
+                        ping_throttle.receive().await;
+
+                        // We ignore ping messages, they are only used to keep
+                        // the connection alive
                     }
                 }
             }
@@ -183,13 +183,12 @@ mod tests {
         ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
-    use commonware_macros::select;
     use commonware_runtime::{
         Error as RuntimeError, IoBuf, IoBufs, Runner, Spawner, Supervisor as _, deterministic,
         mocks, reschedule, telemetry::metrics::MetricsExt as _,
     };
     use commonware_stream::{SakeCups, SakeCupsSuite, Upgrader as _, cups, sake, utils::Timeout};
-    use commonware_utils::{NZDuration, NZU32, NZUsize, channel::mpsc};
+    use commonware_utils::{NZDuration, NZUsize, channel::mpsc};
     use rstest::rstest;
     use std::{
         num::NonZeroU32,
@@ -653,119 +652,53 @@ mod tests {
         });
     }
 
-    /// Checks that a ping over quota is dropped without delaying the data behind it, and that the
-    /// receive loop yields after each drop.
+    /// Checks that the receiver admits two pings at once and holds a third, with the data behind
+    /// it, until the next cell. The quota allows a burst of two and refills one cell every 15
+    /// seconds.
     #[test]
-    fn test_ping_over_quota_does_not_delay_data() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let signer = PrivateKey::from_seed(1);
-            let remote_signer = PrivateKey::from_seed(2);
-            let local_pk = signer.public_key();
-            let remote_pk = remote_signer.public_key();
-
-            let (local_sink, remote_stream) = mocks::Channel::init();
-            let (remote_sink, local_stream) = mocks::Channel::init();
-            let local_handshake = handshake(signer.clone());
-            let remote_handshake = handshake(remote_signer.clone());
-            let listener_handle = context.child("listener").spawn({
-                move |ctx| async move {
-                    remote_handshake
-                        .listen(
-                            ctx,
-                            STREAM_NAMESPACE,
-                            MAX_MESSAGE_SIZE,
-                            |_| async move {
-                                vec![SakeCupsSuite::keyed::<PublicKey, _>(
-                                    sake::X25519,
-                                    sake::Legacy::V1,
-                                    cups::Version::V1,
-                                )]
-                                .into()
-                            },
-                            remote_stream,
-                            remote_sink,
-                        )
-                        .await
-                        .map(|(_, _, _, sender, receiver)| (sender, receiver))
-                }
-            });
-            let (mut local_sender, _local_receiver) = local_handshake
-                .dial(
-                    context.child("dialer"),
-                    STREAM_NAMESPACE,
-                    MAX_MESSAGE_SIZE,
-                    remote_pk.clone(),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
-                        sake::X25519,
-                        sake::Legacy::V1,
-                        cups::Version::V1,
-                    ),
-                    None,
-                    local_stream,
-                    local_sink,
-                )
-                .await
-                .map(|(_, sender, receiver)| (sender, receiver))
-                .expect("dial failed");
-            let (remote_sender, remote_receiver) = listener_handle
-                .await
-                .expect("listen failed")
-                .expect("listen result failed");
-
+    fn test_ping_quota_admits_a_burst_of_two() {
+        deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
+            let peer = PrivateKey::from_seed(1).public_key();
             let cfg = default_peer_config(context.child("config"));
-            let received = cfg.received_messages.clone();
-            let rate_limited = cfg.rate_limited.clone();
             let (peer_actor, _mailbox, _relay) =
                 Actor::<deterministic::Context, PublicKey>::new(context.child("actor"), cfg);
             let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) =
-                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-
-            // The first ping takes the only cell of the period. The next three are over quota.
-            for _ in 0..4 {
-                local_sender
-                    .send(types::Message::Ping.encode())
-                    .await
-                    .expect("send failed");
-            }
-            let msg = types::Message::Data(Data {
-                channel: 0,
-                message: IoBuf::from(b"data"),
+            let (_sender, mut app_rx) = channels.register(
+                0,
+                Quota::per_second(NonZeroU32::new(100).unwrap()),
+                context.child("channel"),
+            );
+            let (sender, _batches, _release) = GatedSender::new();
+            let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+            let _handle = context.child("peer").spawn(move |_| {
+                peer_actor.run(peer, (sender, ChannelReceiver(inbound_rx)), channels)
             });
-            local_sender.send(msg.encode()).await.expect("send failed");
-
-            // Start the actor when the stream holds every frame, so that it can read them all
-            // without a wait.
-            let peer = local_pk.clone();
-            let _handle = context
-                .child("peer")
-                .spawn(move |_| peer_actor.run(peer, (remote_sender, remote_receiver), channels));
-
-            let ping = metrics::Message::new_ping(&local_pk);
-            let dropped = || rate_limited.get(&ping).map_or(0, |count| count.get());
-            let observe = async {
-                // The mock can read the whole burst without waiting. The runner polls each ready
-                // entry once per pass, so two drops can occur between checks if the receiver
-                // runs last in one pass and first in the next. Without a yield after each drop,
-                // all three occur in one poll.
-                while dropped() == 0 {
-                    reschedule().await;
-                }
-                assert!(dropped() < 3);
-                receiver.recv().await
+            let ping = || {
+                inbound_tx
+                    .send(types::Message::Ping.encode().into())
+                    .unwrap()
+            };
+            let data = || {
+                let frame = types::Message::Data(Data {
+                    channel: 0,
+                    message: IoBuf::from(b"data".as_slice()),
+                });
+                inbound_tx.send(frame.encode().into()).unwrap();
             };
 
-            // The data does not wait 15 seconds for the next cell.
-            select! {
-                result = observe => {
-                    result.unwrap();
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the data was not delivered at once");
-                },
-            }
-            assert_eq!(received.get(&ping).map(|c| c.get()), Some(4));
-            assert_eq!(dropped(), 3);
+            // Two pings take both cells, so the data behind them does not wait.
+            let start = context.current();
+            ping();
+            ping();
+            data();
+            AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert!(context.current() < start + Duration::from_secs(1));
+
+            // A third ping waits for the cell that refills 15 seconds after the first.
+            ping();
+            data();
+            AppReceiver::recv(&mut app_rx).await.unwrap();
+            assert!(context.current() >= start + Duration::from_secs(15));
         });
     }
 

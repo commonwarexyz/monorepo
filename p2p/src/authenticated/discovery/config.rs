@@ -166,9 +166,9 @@ where
     /// and should be sent more often than the read_timeout.
     ///
     /// This also determines the rate limit for incoming BitVec messages and for incoming Peers
-    /// and NamedPeers messages: at most one message per half this frequency, to account for
-    /// jitter, with a burst of two. A message over this limit is dropped and counted as rate
-    /// limited.
+    /// and NamedPeers messages (one per half this frequency to account for jitter, with a burst
+    /// of two). A message over this limit waits, and so do the messages behind it on the
+    /// connection.
     pub gossip_bit_vec_frequency: NonZeroDuration,
 
     /// Maximum number of peers we will send or consider valid when receiving in a single message.

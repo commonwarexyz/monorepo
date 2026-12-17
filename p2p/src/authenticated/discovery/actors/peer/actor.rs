@@ -11,7 +11,7 @@ use crate::authenticated::{
         types::{self, InfoVerifier},
     },
     relay::{Receivers, Relay},
-    throttle::{Counters, Throttle},
+    throttle::Throttle,
 };
 use commonware_actor::mailbox;
 use commonware_codec::Decode;
@@ -152,18 +152,20 @@ where
             self.send_batch_size,
         );
 
-        // Refill every half interval to allow for jitter. A burst of two covers messages that
-        // arrive together after a delay at the sender or on the network.
+        // Use half the gossip frequency for rate limiting to allow for timing
+        // jitter at message boundaries. The burst of two admits two messages
+        // that a delay brings together.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
-        let mut bit_vec_throttle = Throttle::new(limiter);
+        let label = metrics::Message::new_bit_vec(&peer);
+        let mut bit_vec_throttle = Throttle::new(limiter, received, rate_limited, &label);
         let limiter = RateLimiter::new(rate, self.context.child("peers_rate_limiter"));
-        let mut peers_throttle = Throttle::new(limiter);
-        let counters = |label| Counters::new(received, rate_limited, &label);
-        let bit_vec_counters = counters(metrics::Message::new_bit_vec(&peer));
-        let peers_counters = counters(metrics::Message::new_peers(&peer));
-        let named_peers_counters = counters(metrics::Message::new_named_peers(&peer));
+        let label = metrics::Message::new_peers(&peer);
+        let mut peers_throttle = Throttle::new(limiter, received, rate_limited, &label);
+        let named_peers_label = metrics::Message::new_named_peers(&peer);
+        let received_named_peers = received.get_or_create_owned(&named_peers_label);
+        let limited_named_peers = rate_limited.get_or_create_owned(&named_peers_label);
 
         // A bootstrapper's greeting can guide refreshes after its key retires.
         // Share its time only with the sender on this connection.
@@ -225,27 +227,8 @@ where
                 // greeting check local to the receiver.
                 let mut pending_greeting = Some(peer_start);
                 loop {
-                    // Receive a message from the peer.
+                    // Receive and decode a message from the peer.
                     let msg = conn_receiver.recv().await.map_err(Error::ReceiveFailed)?;
-
-                    // After the greeting, use the tag to drop over-quota gossip before decoding the
-                    // body. Peers and NamedPeers share a quota.
-                    if pending_greeting.is_none()
-                        && let Some(kind) = types::gossip_kind(&msg, &cfg)
-                    {
-                        let (throttle, counters) = match kind {
-                            types::GossipKind::BitVec => (&mut bit_vec_throttle, &bit_vec_counters),
-                            types::GossipKind::Peers => (&mut peers_throttle, &peers_counters),
-                            types::GossipKind::NamedPeers => {
-                                (&mut peers_throttle, &named_peers_counters)
-                            }
-                        };
-                        if !throttle.admit(counters).await {
-                            continue;
-                        }
-                    }
-
-                    // Decode the message.
                     let msg = match types::Payload::decode_cfg(msg, &cfg) {
                         Ok(msg) => msg,
                         Err(err) => {
@@ -305,15 +288,15 @@ where
                             return Err(Error::MissingGreeting);
                         }
                         types::Payload::Data(data) => inbox.deliver(data).await?,
-                        // Gossip quotas are checked from the frame tag before decoding.
                         types::Payload::BitVec(bit_vec) => {
-                            bit_vec_counters.received.inc();
+                            bit_vec_throttle.receive().await;
 
                             // Gather useful peers
                             tracker.bit_vec(peer.clone(), id, bit_vec);
                         }
                         types::Payload::Peers(peers) => {
-                            peers_counters.received.inc();
+                            // Peers and NamedPeers share one quota
+                            peers_throttle.receive().await;
 
                             // Verify each info under the key its name is
                             self.info_verifier
@@ -324,7 +307,10 @@ where
                             tracker.keyed(peers);
                         }
                         types::Payload::NamedPeers(peers) => {
-                            named_peers_counters.received.inc();
+                            // Peers and NamedPeers share one quota
+                            peers_throttle
+                                .receive_as(&received_named_peers, &limited_named_peers)
+                                .await;
 
                             // Verify each record under the suite the set of the message
                             // registers for its peer
@@ -1301,16 +1287,14 @@ mod tests {
         connection: Connection,
     ) -> Running {
         let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-        let channels = create_channels(context.child("channels"));
-        start_with(context, cfg, channels, &local, peer, suite, connection)
+        start_with(context, cfg, &local, peer, suite, connection)
     }
 
-    /// Starts a peer actor for `local` on `connection` with `peer` under `suite`, using `cfg` and
-    /// `channels`.
+    /// Runs the peer actor configured by `cfg` for the holder of `local` on `connection` with
+    /// the peer `peer`, authenticated under `suite`.
     fn start_with(
         context: &deterministic::Context,
         cfg: Config<TestUpgrader>,
-        channels: Channels<PublicKey>,
         local: &PrivateKey,
         peer: PublicKey,
         suite: Suite,
@@ -1344,6 +1328,7 @@ mod tests {
             Actor::<deterministic::Context, TestUpgrader>::new(context.child("peer"), cfg);
         let (tracker_mailbox, tracker_receiver) =
             mailbox::new(context.child("tracker_mailbox"), NZUsize!(1024));
+        let channels = create_channels(context.child("channels"));
         let handle = context.child("run").spawn(move |_| {
             actor.run(
                 peer,
@@ -1482,22 +1467,8 @@ mod tests {
     /// Connects a remote peer named by its key to a peer actor and greets it. Returns the
     /// remote's halves of the connection and the running actor.
     async fn greeted(context: &deterministic::Context) -> (Connection, Running) {
-        let local = PrivateKey::from_seed(2);
-        let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-        let channels = create_channels(context.child("channels"));
-        greeted_with(context, cfg, channels, local).await
-    }
-
-    /// Starts the local actor and sends it a greeting from a peer with key
-    /// `PrivateKey::from_seed(1)`. The peer uses its public key as its name. Returns the remote end
-    /// of the connection and the running actor.
-    async fn greeted_with(
-        context: &deterministic::Context,
-        cfg: Config<TestUpgrader>,
-        channels: Channels<PublicKey>,
-        local: PrivateKey,
-    ) -> (Connection, Running) {
         let remote_signer = PrivateKey::from_seed(1);
+        let local = PrivateKey::from_seed(2);
         let remote_pk = remote_signer.public_key();
         let (mut remote, connection) = connect(
             context,
@@ -1508,15 +1479,7 @@ mod tests {
             keyed_suite(),
         )
         .await;
-        let mut running = start_with(
-            context,
-            cfg,
-            channels,
-            &local,
-            remote_pk.clone(),
-            keyed_suite(),
-            connection,
-        );
+        let mut running = start(context, local, remote_pk.clone(), keyed_suite(), connection);
         let greeting = record(context, remote_pk, &remote_signer);
         send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
         assert_keyed(&keyed(&mut running.2).await, &greeting);
@@ -1830,68 +1793,76 @@ mod tests {
         });
     }
 
-    /// Checks that a `BitVec` message over quota is dropped without delaying the data behind it.
+    /// Checks that a throttled `NamedPeers` message is counted as rate limited under its own
+    /// label rather than under the label of `Peers`.
     #[test]
-    fn test_bit_vec_over_quota_is_dropped() {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+    fn test_named_peers_rate_limited_under_own_label() {
+        deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
+            let remote_signer = PrivateKey::from_seed(1);
             let local = PrivateKey::from_seed(2);
+            let remote_pk = remote_signer.public_key();
+            let (mut remote, connection) = connect(
+                &context,
+                remote_pk.clone(),
+                remote_signer.clone(),
+                local.clone(),
+                keyed_suite(),
+                keyed_suite(),
+            )
+            .await;
             let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-            let received = cfg.received_messages.clone();
             let rate_limited = cfg.rate_limited.clone();
-            let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) =
-                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let (mut remote, (_actor, _known, mut tracker, _handle)) =
-                greeted_with(&context, cfg, channels, local).await;
+            let (_actor, _known, mut tracker, _handle) = start_with(
+                &context,
+                cfg,
+                &local,
+                remote_pk.clone(),
+                keyed_suite(),
+                connection,
+            );
+            let greeting = record(&context, remote_pk.clone(), &remote_signer);
+            send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
+            assert_keyed(&keyed(&mut tracker).await, &greeting);
 
-            // The burst of two admits the first two messages, so the third is over quota.
+            // The first two messages take both cells of the burst, so the third waits for the
+            // limiter.
             for _ in 0..3 {
-                send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
+                send(
+                    &mut remote,
+                    types::Payload::NamedPeers(types::NamedPeers {
+                        index: 0,
+                        named: Vec::new(),
+                    }),
+                )
+                .await;
             }
-            let data = Data {
-                channel: 0,
-                message: IoBuf::from(b"data"),
-            };
-            send(&mut remote, types::Payload::Data(data)).await;
+            context.sleep(Duration::from_secs(1)).await;
 
-            // The data does not wait 15 seconds for the next cell.
-            select! {
-                result = receiver.recv() => {
-                    result.unwrap();
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the data was not delivered at once");
-                },
-            }
-
-            // Only the two admitted messages reach the tracker.
-            let mut bit_vecs = 0;
-            while let Ok(message) = tracker.try_recv() {
-                if matches!(message, tracker::Message::BitVec { .. }) {
-                    bit_vecs += 1;
-                }
-            }
-            assert_eq!(bit_vecs, 2);
-            let label = metrics::Message::new_bit_vec(&PrivateKey::from_seed(1).public_key());
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
+            let named_peers = metrics::Message::new_named_peers(&remote_pk);
+            let peers = metrics::Message::new_peers(&remote_pk);
+            assert_eq!(rate_limited.get(&named_peers).map(|c| c.get()), Some(1));
+            assert_eq!(rate_limited.get(&peers).map_or(0, |c| c.get()), 0);
         });
     }
 
-    /// Checks that the receiver admits bit vectors at 0, 12 and 16 seconds and drops the one at 24
-    /// seconds. The quota allows a burst of two and refills one cell every 15 seconds.
+    /// Checks that the receiver admits bit vectors at 0, 12 and 16 seconds at once and holds the
+    /// one at 24 seconds until 30 seconds. The quota allows a burst of two and refills one cell
+    /// every 15 seconds.
     #[test]
     fn test_bit_vec_quota_admits_a_burst_of_two() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
-            let local = PrivateKey::from_seed(2);
-            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-            let received = cfg.received_messages.clone();
-            let rate_limited = cfg.rate_limited.clone();
-            let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) =
-                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let (mut remote, (_actor, _known, mut tracker, _handle)) =
-                greeted_with(&context, cfg, channels, local).await;
+            let (mut remote, (_actor, _known, mut tracker, _handle)) = greeted(&context).await;
+
+            // Returns the indices of the bit vectors that reached the tracker since the last call.
+            let mut admitted = move || {
+                let mut indices = Vec::new();
+                while let Ok(message) = tracker.try_recv() {
+                    if let tracker::Message::BitVec { bit_vec, .. } = message {
+                        indices.push(bit_vec.index);
+                    }
+                }
+                indices
+            };
 
             send(&mut remote, types::Payload::BitVec(bit_vec(0))).await;
             context.sleep(Duration::from_secs(12)).await;
@@ -1899,174 +1870,14 @@ mod tests {
             context.sleep(Duration::from_secs(4)).await;
             send(&mut remote, types::Payload::BitVec(bit_vec(2))).await;
             context.sleep(Duration::from_secs(8)).await;
+            assert_eq!(admitted(), [0, 1, 2]);
+
+            // The fourth waits for the cell that refills 30 seconds after the first.
             send(&mut remote, types::Payload::BitVec(bit_vec(3))).await;
-            let data = Data {
-                channel: 0,
-                message: IoBuf::from(b"data"),
-            };
-            send(&mut remote, types::Payload::Data(data)).await;
-            receiver.recv().await.unwrap();
-
-            // Only the first three messages reach the tracker.
-            let mut indices = Vec::new();
-            while let Ok(message) = tracker.try_recv() {
-                if let tracker::Message::BitVec { bit_vec, .. } = message {
-                    indices.push(bit_vec.index);
-                }
-            }
-            assert_eq!(indices, [0, 1, 2]);
-            let label = metrics::Message::new_bit_vec(&PrivateKey::from_seed(1).public_key());
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(4));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
-        });
-    }
-
-    /// Checks that `Peers` and `NamedPeers` messages share one quota and are counted under their
-    /// own labels, and that a message over quota is dropped before its records are verified.
-    #[rstest]
-    #[case::peers_first(false)]
-    #[case::named_peers_first(true)]
-    fn test_peers_over_quota_are_dropped(#[case] named_first: bool) {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let local = PrivateKey::from_seed(2);
-            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-            let received = cfg.received_messages.clone();
-            let rate_limited = cfg.rate_limited.clone();
-            let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) =
-                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let (mut remote, (_actor, known, mut tracker, _handle)) =
-                greeted_with(&context, cfg, channels, local).await;
-
-            // Set 0 is not tracked. Set 1 registers a legacy suite, so a `NamedPeers` message for
-            // set 1 closes the connection if it is verified.
-            let third = PrivateKey::from_seed(3);
-            track(&known, 1, vec![(third.public_key(), keyed_suite())]);
-            let named_peers = |index| {
-                types::Payload::NamedPeers(types::NamedPeers {
-                    index,
-                    named: Vec::new(),
-                })
-            };
-
-            // The burst of two admits the first two messages in both orders. The record of the
-            // `Peers` message reaches the tracker.
-            let info = record(&context, third.public_key(), &third);
-            let mut first = [types::Payload::Peers(vec![info.clone()]), named_peers(0)];
-            if named_first {
-                first.reverse();
-            }
-            for payload in first {
-                send(&mut remote, payload).await;
-            }
-
-            // Two `NamedPeers` messages for set 1 and a `Peers` message with a bad signature are
-            // over quota. Each of them closes the connection if it is verified.
-            for _ in 0..2 {
-                send(&mut remote, named_peers(1)).await;
-            }
-            let forged = record(&context, third.public_key(), &PrivateKey::from_seed(4));
-            send(&mut remote, types::Payload::Peers(vec![forged])).await;
-            let data = Data {
-                channel: 0,
-                message: IoBuf::from(b"data"),
-            };
-            send(&mut remote, types::Payload::Data(data)).await;
-
-            // The connection stays open and the data does not wait 15 seconds for the next cell.
-            select! {
-                result = receiver.recv() => {
-                    result.unwrap();
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the data was not delivered at once");
-                },
-            }
-
-            // Only the record of the admitted `Peers` message reaches the tracker.
-            assert_keyed(&keyed(&mut tracker).await, &info);
-            while let Ok(message) = tracker.try_recv() {
-                assert!(
-                    !matches!(
-                        message,
-                        tracker::Message::Keyed { .. } | tracker::Message::Peers { .. }
-                    ),
-                    "unexpected records: {message:?}"
-                );
-            }
-            let remote_pk = PrivateKey::from_seed(1).public_key();
-            let label = metrics::Message::new_peers(&remote_pk);
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(2));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
-            let label = metrics::Message::new_named_peers(&remote_pk);
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(2));
-        });
-    }
-
-    /// Checks how the receiver counts a malformed `NamedPeers` frame. Within quota, the receiver
-    /// counts it as invalid and closes the connection. Over quota, it counts the frame as received
-    /// and rate limited and drops it without decoding the body.
-    #[rstest]
-    #[case::within_quota(false)]
-    #[case::over_quota(true)]
-    fn test_malformed_named_peers(#[case] over_quota: bool) {
-        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let local = PrivateKey::from_seed(2);
-            let cfg = default_peer_config(context.child("config"), local.clone(), 10);
-            let received = cfg.received_messages.clone();
-            let rate_limited = cfg.rate_limited.clone();
-            let mut channels = create_channels(context.child("channels"));
-            let (_sender, mut receiver) =
-                channels.register(0, Quota::per_second(NZU32!(1)), context.child("channel"));
-            let (mut remote, (_actor, _known, _tracker, handle)) =
-                greeted_with(&context, cfg, channels, local).await;
-
-            // Set 0 is not tracked, so a valid message for it is skipped. The burst of two admits
-            // two valid messages.
-            let named_peers = types::Payload::NamedPeers(types::NamedPeers {
-                index: 0,
-                named: Vec::new(),
-            });
-            let admitted = if over_quota { 2 } else { 0 };
-            for _ in 0..admitted {
-                send(&mut remote, named_peers.clone()).await;
-            }
-
-            // Truncate to a valid tag byte with no body.
-            let malformed = named_peers.encode().slice(..1);
-            remote.0.send(malformed).await.expect("send failed");
-            let remote_pk = PrivateKey::from_seed(1).public_key();
-            let label = metrics::Message::new_named_peers(&remote_pk);
-            let invalid = metrics::Message::new_invalid(&remote_pk);
-            if !over_quota {
-                let result = handle.await.unwrap();
-                assert!(
-                    matches!(result, Err(Error::DecodeFailed(_))),
-                    "Expected DecodeFailed error, got: {result:?}"
-                );
-                assert_eq!(received.get(&label).map(|c| c.get()), Some(0));
-                assert_eq!(received.get(&invalid).map(|c| c.get()), Some(1));
-                return;
-            }
-
-            // The connection stays open and delivers the data behind the frame.
-            let data = Data {
-                channel: 0,
-                message: IoBuf::from(b"data"),
-            };
-            send(&mut remote, types::Payload::Data(data)).await;
-            select! {
-                result = receiver.recv() => {
-                    result.unwrap();
-                },
-                _ = context.sleep(Duration::from_secs(1)) => {
-                    panic!("the data was not delivered at once");
-                },
-            }
-            assert_eq!(received.get(&label).map(|c| c.get()), Some(3));
-            assert_eq!(rate_limited.get(&label).map(|c| c.get()), Some(1));
-            assert_eq!(received.get(&invalid).map(|c| c.get()), Some(0));
+            context.sleep(Duration::from_secs(5)).await;
+            assert!(admitted().is_empty());
+            context.sleep(Duration::from_secs(2)).await;
+            assert_eq!(admitted(), [3]);
         });
     }
 

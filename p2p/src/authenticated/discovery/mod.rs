@@ -215,20 +215,15 @@
 //! separate namespace. The byte identifies the registry entry. A later peer set may give
 //! the peer a new key under the same byte.
 //!
-//! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named suite uses
-//! `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a receiver decode
-//! named entries without consulting peer sets. After the greeting, the receiver checks the gossip
-//! quota from the frame tag. `BitVec` has its own quota. `Peers` and `NamedPeers` share another.
-//! Each allows a burst of two and refills one cell per half of `gossip_bit_vec_frequency`. The
-//! receiver drops excess gossip before decoding or checking the body, so a malformed body in a
-//! dropped frame leaves the connection open. When peer names are not signing keys, `Peers` always
-//! closes the connection, even over quota. A `NamedPeers` message carries the index of the peer set
-//! it answers and named records only, and the receiver verifies each one under the suite that set
-//! registers for the record's peer. A message for a set the receiver does not track is skipped as a
-//! whole, so peer-set skew closes nothing. A record whose peer that set does not register under a
-//! suite with a scheme byte is not covered by the set and closes the connection, as a bad signature
-//! does. A record is held under the suite it verified under, so two suites of one peer that share a
-//! byte and differ in key hold separate records.
+//! A greeting must match the connection's suite. A legacy suite uses `Greeting`. A named
+//! suite uses `NamedGreeting` with its scheme byte. The self-delimited gossip encoding lets a
+//! receiver decode named entries without consulting peer sets. A `NamedPeers` message carries the
+//! index of the peer set it answers and named records only, and the receiver verifies each one
+//! under the suite that set registers for the record's peer. A message for a set the receiver does
+//! not track is skipped as a whole, so peer-set skew closes nothing. A record whose peer that set
+//! does not register under a suite with a scheme byte is not covered by the set and closes the
+//! connection, as a bad signature does. A record is held under the suite it verified under, so two
+//! suites of one peer that share a byte and differ in key hold separate records.
 //!
 //! Peer sets may map several names to one key, and p2p does not check this. An application that
 //! needs one name per key, or that takes keys from parties it does not trust, must check that keys
@@ -274,11 +269,10 @@
 //! use established connections, including discovery gossip. Nodes dial primary peers and
 //! configured bootstrappers, but only primary peers have a bit in a set's `BitVec`.
 //!
-//! When a peer admits a `BitVec` message within its quota, it compares the message with its own
-//! knowledge for the same index. If the receiving peer knows addresses that the sender marked as
-//! '0' (unknown), it selects a random subset of these known records (up to
-//! `peer_gossip_max_count`) and sends them back in a `Payload::Peers` or `Payload::NamedPeers`
-//! message. To save bandwidth, peers will only
+//! Upon receiving a `BitVec` message, a peer compares it against its own knowledge for the same
+//! index. If the receiving peer knows addresses that the sender marked as '0' (unknown), it
+//! selects a random subset of these known records (up to `peer_gossip_max_count`) and sends them
+//! back in a `Payload::Peers` or `Payload::NamedPeers` message. To save bandwidth, peers will only
 //! gossip records for peers that they currently have a connection with. This prevents them from
 //! repeatedly sending records that they cannot verify are still valid. A peer shares its own
 //! record without that condition, signed with the key the set gives it. It shares none for a set
@@ -326,8 +320,6 @@
 //!     |<---------------------------------- Peers --|   set i has a legacy entry (no scheme byte)
 //!     |<---------------- NamedPeers { index: i } --|   set i has an entry with a scheme byte
 //! ```
-//!
-//! The receiver applies the checks below only to replies that pass the quota.
 //!
 //! - `Payload::Peers` holds only legacy `Info` made under suites with no scheme byte (legacy
 //!   keyed suites). Each `Info` is verified under the key its name is, and one that fails closes
