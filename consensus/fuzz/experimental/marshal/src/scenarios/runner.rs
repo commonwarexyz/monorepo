@@ -55,7 +55,7 @@ use commonware_consensus_fuzz_core::{
     progress::{self, HealMode, Phase, TargetPolicy},
     simplex::Simplex,
     state_bounds,
-    utils::{apply_partition, set_link},
+    utils::{BaselineTopology, apply_partition, set_link},
 };
 use commonware_cryptography::{
     Digestible, Sha256, certificate::Verifier as _, sha256::Digest as Sha256Digest,
@@ -492,7 +492,8 @@ where
 
         // Heal unconditionally (no slow links here), then capture each honest
         // node's baseline.
-        progress::heal(&oracle, &participants, &LINK, HealMode::Progress).await;
+        let baseline = BaselineTopology::full_mesh(participants.len(), &LINK);
+        progress::heal(&oracle, &participants, &baseline, HealMode::Progress).await;
         let baselines: Vec<(usize, u64, _)> = honest_progress
             .iter()
             .map(|(idx, progress)| {

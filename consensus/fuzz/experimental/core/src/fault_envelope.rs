@@ -27,7 +27,7 @@
 
 use crate::{
     MAX_RAW_BYTES,
-    clog::{self, CLOG_WINDOW, Clog, ClogPlan, Clogged, ONSET_FALLBACK, PLAN_TAIL_BYTES},
+    clog::{self, ClogPlan, Clogged, ONSET_FALLBACK, PLAN_TAIL_BYTES},
     fault_budget::{self, Decision, Fault, FaultBudget, Lifetime},
     slow::{self, SlowPlan, Slowed},
 };
@@ -227,39 +227,10 @@ impl<I> FaultEnvelope<I> {
             .then(|| self.tail.iter().map(|byte| byte ^ tag).collect())
     }
 
-    /// Fits the clogs into `window`, a heal before [`CLOG_WINDOW`]: each
-    /// clog's start and length are scaled by `window / CLOG_WINDOW`, a length to
-    /// at least 1 ms (at most `window`) and a start to end by `window`, so the
-    /// clogs keep their order and end by `window` instead of being released
-    /// before most of them start. A `window` of at least [`CLOG_WINDOW`] leaves
-    /// them as they are; an empty `window` removes them.
+    /// Fits the clogs into `window`, a heal before [`clog::CLOG_WINDOW`]
+    /// ([`ClogPlan::fit`]).
     pub fn fit_clogs(&mut self, window: Duration) {
-        if window >= CLOG_WINDOW {
-            return;
-        }
-        if window.is_zero() {
-            self.clogs = ClogPlan::default();
-            return;
-        }
-        let scale = |span: Duration| {
-            let nanos = span.as_nanos() * window.as_nanos() / CLOG_WINDOW.as_nanos();
-            Duration::from_nanos(u64::try_from(nanos).expect("below the clog window"))
-        };
-        let clogs = self
-            .clogs
-            .clogs()
-            .iter()
-            .map(|clog| {
-                let length = scale(clog.length).max(Duration::from_millis(1)).min(window);
-                let start = scale(clog.start).min(window - length);
-                Clog {
-                    start,
-                    length,
-                    ..*clog
-                }
-            })
-            .collect();
-        self.clogs = ClogPlan::new(clogs);
+        self.clogs.fit(window);
     }
 
     /// Asks `budget` for the clogs and slow links of the run, among `n`
@@ -269,22 +240,15 @@ impl<I> FaultEnvelope<I> {
     /// spell is [`Fault::Slowed`] until `heal.slow_by`; when that is refused,
     /// its pairs keep their underlying links and lose their spells.
     pub fn admit(&mut self, budget: &mut FaultBudget, n: usize, heal: Heal) {
-        let clogs = self
-            .clogs
-            .clogs()
-            .iter()
-            .filter(|clog| {
-                let end = clog.start + clog.length;
-                let heal_by = heal.clogs_by.map_or(end, |by| end.min(by));
-                budget.request(
-                    usize::from(clog.node) % n,
-                    Fault::Clogged,
-                    Lifetime::Temporary { heal_by },
-                ) == Decision::Granted
-            })
-            .copied()
-            .collect();
-        self.clogs = ClogPlan::new(clogs);
+        self.clogs.retain(|clog| {
+            let end = clog.start + clog.length;
+            let heal_by = heal.clogs_by.map_or(end, |by| end.min(by));
+            budget.request(
+                usize::from(clog.node) % n,
+                Fault::Clogged,
+                Lifetime::Temporary { heal_by },
+            ) == Decision::Granted
+        });
 
         let nodes = n.min(slow::NODES);
         let mut classes = [[0u8; slow::NODES]; slow::NODES];
@@ -316,12 +280,28 @@ impl<I> FaultEnvelope<I> {
 
     /// Runs `f` on the inner input with `budget` armed ([`fault_budget::arm`])
     /// and, inside it, the clogs and the slow links armed as
-    /// [`Clogged::run`] and [`Slowed::run`] arm them, with the clogs' onset
-    /// gated on the run's first progress ([`clog::gated`], at most
-    /// [`ONSET_FALLBACK`] after the clogs attach): a clog keeps its drawn end
-    /// and so stays inside what `budget` recorded. Everything is disarmed
+    /// [`Clogged::run`] and [`Slowed::run`] arm them. Everything is disarmed
     /// when `f` returns or unwinds.
     pub fn run<R>(self, budget: FaultBudget, f: impl FnOnce(I) -> R) -> R {
+        let _armed = fault_budget::arm(budget);
+        Clogged {
+            inner: self.inner,
+            plan: self.clogs,
+        }
+        .run(|inner| {
+            Slowed {
+                inner,
+                plan: self.slow,
+            }
+            .run(f)
+        })
+    }
+
+    /// [`Self::run`] with the clogs' onset gated on the run's first progress
+    /// ([`clog::gated`], at most [`ONSET_FALLBACK`] after the clogs attach), for
+    /// a runner that attaches its clogs at network setup: a clog keeps its
+    /// drawn end and so stays inside what `budget` recorded.
+    pub fn run_gated<R>(self, budget: FaultBudget, f: impl FnOnce(I) -> R) -> R {
         let _armed = fault_budget::arm(budget);
         Clogged {
             inner: self.inner,
@@ -366,7 +346,7 @@ impl<'a, I: Arbitrary<'a>> Arbitrary<'a> for FaultEnvelope<I> {
 mod tests {
     use super::*;
     use crate::{
-        clog::{self, Clog, Dir},
+        clog::{self, CLOG_WINDOW, Clog, Dir},
         fault_budget::Phase,
     };
     use std::collections::BTreeSet;

@@ -2,7 +2,7 @@
 //! wait that then requires the watched nodes to make progress.
 //!
 //! [`heal`] ends the faults the shared layers apply: the slow links
-//! ([`crate::slow`]), cuts (a full mesh again) and clogs ([`crate::clog`]), as
+//! ([`crate::slow`]), cuts (the baseline topology again) and clogs ([`crate::clog`]), as
 //! its [`HealMode`] says. [`TargetPolicy`] turns each watched node's progress at
 //! the start of a phase (its baseline) into the progress it must reach.
 //!
@@ -26,10 +26,10 @@ use crate::{
     clog,
     fault_budget::{self, Fault},
     gray_failure, rollback, slow, state_bounds,
-    utils::apply_partition,
+    utils::{BaselineTopology, apply_partition_over_topology},
 };
 use commonware_macros::select;
-use commonware_p2p::simulated::{Link, Oracle};
+use commonware_p2p::simulated::Oracle;
 use commonware_runtime::{Clock, deterministic};
 use commonware_utils::Array;
 use std::{
@@ -52,30 +52,33 @@ pub enum HealMode {
     /// misses its window panics.
     Progress,
     /// The run checks safety only. A pair with slow links gets its underlying
-    /// link back ([`slow::gst`]), so a lossy link stays lossy. A wait that
+    /// link back ([`slow::gst`]), so a lossy link stays lossy, unless the run
+    /// attached its slow links after a lead-in ([`slow::prepare`]): then every
+    /// pair gets the heal's link, as under [`HealMode::Progress`]. A wait that
     /// misses its window returns `false` and never panics.
     SafetyOnly,
 }
 
 /// Ends the network faults of a run at its heal point: ends the slow links as
-/// `mode` says, installs `link` on every directed pair of `participants` (a
-/// full mesh, through [`slow::link`] and [`apply_partition`]), then stops every
+/// `mode` says, installs on every edge of `baseline` among `participants` its
+/// healthy link and removes every other directed pair's link (through
+/// [`slow::link`] and [`apply_partition_over_topology`]), then stops every
 /// clog and releases what the clogs hold ([`clog::release_all`]).
 ///
 /// Without slow links or clogs those two steps do nothing, so the heal is the
-/// full mesh alone. Under [`HealMode::Progress`] the heal then opens the
-/// measured window of an armed fault budget ([`open_window`]).
+/// baseline topology alone. Under [`HealMode::Progress`] the heal then opens
+/// the measured window of an armed fault budget ([`open_window`]).
 pub async fn heal<P: Array>(
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
-    link: &Link,
+    baseline: &BaselineTopology,
     mode: HealMode,
 ) {
     match mode {
         HealMode::Progress => slow::gst_to_heal().await,
         HealMode::SafetyOnly => slow::gst().await,
     }
-    apply_partition(oracle, participants, None, link).await;
+    apply_partition_over_topology(oracle, participants, baseline, None).await;
     clog::release_all().await;
     if mode == HealMode::Progress {
         open_window(participants.len());
@@ -376,12 +379,14 @@ pub fn voter_gauges(metrics: &str, engines: &[(usize, state_bounds::Node)]) -> S
 mod tests {
     use super::*;
     use crate::{
-        FuzzInput, N4F1C3, default_link, degraded_link, setup_network,
+        FuzzInput, N4F1C3, default_link, degraded_link, setup_baseline_network,
+        setup_degraded_network, setup_network,
         simplex::SimplexCertificateMock,
-        slow::{SIMPLEX_CLASSES, SlowPlan, Slowed},
-        utils::Partition,
+        slow::{SIMPLEX_CLASSES, SlowPlan, Slowed, Spell},
+        utils::{Partition, SetPartition},
     };
     use arbitrary::{Arbitrary as _, Unstructured};
+    use commonware_p2p::simulated::Link;
     use commonware_runtime::{Runner as _, Supervisor as _};
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -612,7 +617,8 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 input.degraded_network = true;
                 let (oracle, participants, _, _registrations) =
                     setup_network::<SimplexCertificateMock>(&mut context, &input).await;
-                heal(&oracle, &participants, &default_link(), mode).await;
+                let baseline = BaselineTopology::full_mesh(participants.len(), &default_link());
+                heal(&oracle, &participants, &baseline, mode).await;
                 slow::log()
             })
         })
@@ -649,5 +655,158 @@ engine_voter_state_tracked_views{public_key=\"a\"} 4
                 .any(|call| call.after_gst && call.success_rate == degraded_link().success_rate),
             "{log:?}"
         );
+    }
+
+    /// A baseline of four nodes with two pairs missing (0 to 2 and 3 to 1, each
+    /// in one direction only) and one edge (1 to 2) slower than the rest.
+    fn partial_baseline() -> BaselineTopology {
+        let slower = Link {
+            latency: Duration::from_millis(20),
+            ..default_link()
+        };
+        BaselineTopology::from_edges(
+            (0..slow::NODES)
+                .flat_map(|sender| (0..slow::NODES).map(move |receiver| (sender, receiver)))
+                .filter(|edge| *edge != (0, 2) && *edge != (3, 1))
+                .map(|edge| {
+                    let link = if edge == (1, 2) {
+                        slower.clone()
+                    } else {
+                        default_link()
+                    };
+                    (edge, link)
+                }),
+        )
+    }
+
+    /// Each directed pair and whether it had a link at the end of a run.
+    type Linked = Vec<((usize, usize), bool)>;
+
+    /// Builds `baseline`, then applies a cut, degraded links on the last node's
+    /// edges, slow classes on every pair and a spell, and heals under `mode`.
+    /// Returns the links [`slow::link`] gave and, for each directed pair, its
+    /// link at the end, probed by removing it: `true` when it had one.
+    fn heal_faulted(baseline: BaselineTopology, mode: HealMode) -> (Vec<slow::LinkCall>, Linked) {
+        let plan = every_pair_slowed().with_spells(vec![Spell {
+            sender: 1,
+            receiver: 3,
+            start: Duration::ZERO,
+            length: Duration::from_secs(1),
+            extra: Duration::from_millis(300),
+        }]);
+        Slowed { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let (oracle, participants, _, _registrations) = setup_baseline_network::<
+                    SimplexCertificateMock,
+                >(
+                    &mut context, N4F1C3, &baseline
+                )
+                .await;
+                // {{0, 1, 3}, {2}}
+                let cut = SetPartition::n4(2);
+                apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
+                setup_degraded_network(&oracle, &participants, &baseline, Some(&cut)).await;
+                slow::start(
+                    &context,
+                    &oracle,
+                    &participants,
+                    &baseline,
+                    Some(&cut),
+                    context.current(),
+                    Duration::from_secs(2),
+                )
+                .await;
+                context.sleep(Duration::from_millis(500)).await;
+                heal(&oracle, &participants, &baseline, mode).await;
+                let mut linked = Vec::new();
+                for (i1, v1) in participants.iter().enumerate() {
+                    for (i2, v2) in participants.iter().enumerate() {
+                        if i1 != i2 {
+                            let had = oracle.remove_link(v1.clone(), v2.clone()).await.is_ok();
+                            linked.push(((i1, i2), had));
+                        }
+                    }
+                }
+                (slow::log(), linked)
+            })
+        })
+    }
+
+    /// The degraded links follow the cut active when they are set up: each
+    /// edge of the victim (the last node) that the cut leaves is linked, and
+    /// each edge the cut removes stays unlinked.
+    #[test]
+    fn degraded_links_skip_the_edges_a_cut_removes() {
+        deterministic::Runner::seeded(1).start(|mut context| async move {
+            let baseline = BaselineTopology::full_mesh(4, &default_link());
+            let (oracle, participants, _, _registrations) =
+                setup_baseline_network::<SimplexCertificateMock>(&mut context, N4F1C3, &baseline)
+                    .await;
+            // {{0, 1, 3}, {2}}: cuts the victim, 3, from 2.
+            let cut = SetPartition::n4(2);
+            apply_partition_over_topology(&oracle, &participants, &baseline, Some(&cut)).await;
+            setup_degraded_network(&oracle, &participants, &baseline, Some(&cut)).await;
+            for (sender, receiver, linked) in [
+                (3, 0, true),
+                (0, 3, true),
+                (3, 1, true),
+                (1, 3, true),
+                (3, 2, false),
+                (2, 3, false),
+            ] {
+                let had = oracle
+                    .remove_link(participants[sender].clone(), participants[receiver].clone())
+                    .await
+                    .is_ok();
+                assert_eq!(had, linked, "{sender} -> {receiver}");
+            }
+        });
+    }
+
+    /// In a run whose slow links start after a lead-in, the heal under either
+    /// mode restores exactly the baseline topology: every baseline edge, the
+    /// cut, degraded and slowed ones included, gets its own healthy link, and
+    /// a pair absent from the baseline gets no link, before or after the heal.
+    #[test]
+    fn a_heal_restores_exactly_the_baseline_topology() {
+        let baseline = partial_baseline();
+        for mode in [HealMode::Progress, HealMode::SafetyOnly] {
+            let (log, linked) = heal_faulted(baseline.clone(), mode);
+            for ((sender, receiver), had) in linked {
+                assert_eq!(
+                    had,
+                    baseline.contains(sender, receiver),
+                    "{mode:?} {sender}->{receiver}"
+                );
+            }
+            assert!(
+                log.iter()
+                    .all(|call| baseline.contains(call.sender, call.receiver)),
+                "{mode:?} {log:?}"
+            );
+            // The faults took effect before the heal.
+            assert!(
+                log.iter().any(
+                    |call| !call.after_gst && call.success_rate == degraded_link().success_rate
+                ),
+                "{mode:?} {log:?}"
+            );
+            assert!(
+                log.iter().any(|call| call.spell.is_some()),
+                "{mode:?} {log:?}"
+            );
+            let healed: Vec<_> = log.iter().filter(|call| call.after_gst).collect();
+            assert_eq!(healed.len(), baseline.iter().count(), "{mode:?} {log:?}");
+            for call in healed {
+                let base = baseline
+                    .link(call.sender, call.receiver)
+                    .expect("a healed pair is a baseline edge");
+                assert_eq!(
+                    (call.latency, call.jitter, call.success_rate),
+                    (base.latency, base.jitter, base.success_rate),
+                    "{mode:?} {call:?}"
+                );
+            }
+        }
     }
 }

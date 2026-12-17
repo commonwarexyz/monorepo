@@ -16,15 +16,17 @@
 //!   while the byzantine `Disrupter` runs. If every honest marshal delivers the
 //!   target number of ordered finalized blocks (`required_containers`, sampled
 //!   within a single-epoch bound; see `MAX_REQUIRED`) during this phase, the
-//!   run passes.
+//!   run passes. A checked slow run without a crash instead heals when the
+//!   highest honest height leaves two heights of headroom, or at GST.
 //! - GST: the network heals (`apply_partition(None)`); the `Disrupter` stays
 //!   active (its faults are not gated by GST).
-//! - Phase 2 (post-GST): each honest marshal must reach its target (`required`,
-//!   or baseline + 1 unless already at `MAX_REQUIRED`) within the marshal
-//!   runner's post-GST budget; failure to make progress panics with a per-node
-//!   diagnostic. Only the pinned extensions get this verdict: under a sampled
-//!   extension (see `Liveness`) the window closes silently and the run checks
-//!   safety only.
+//! - Phase 2 (post-GST): each honest marshal below `MAX_REQUIRED` must reach its
+//!   target (`required`, or baseline + 1) within the marshal runner's post-GST
+//!   budget; failure to make progress panics with a per-node diagnostic. A
+//!   saturated node is excluded, and an empty checked set is counted and
+//!   reported as unmeasured. Only the pinned extensions get this verdict: under
+//!   a sampled extension (see `Liveness`) the window closes silently and the run
+//!   checks safety only.
 //!
 //! Safety invariants then assert in-order delivery and cross-node agreement.
 //!
@@ -38,9 +40,9 @@
 //! planned downtime starts the node again on the same storage, the same
 //! application sink and fresh network registrations, behind the cut, before
 //! GST. Phase 1 then lasts until GST without the early exit, so every crash run
-//! heals and, under the pinned extensions, requires every honest node, the
-//! restarted one included, to progress. The delivery check gets a restart
-//! marker for the node: its new incarnation may replay from the height its
+//! heals and, under the pinned extensions, requires every honest node below the
+//! epoch boundary, the restarted one included, to progress. The delivery check
+//! gets a restart marker for the node: its new incarnation may replay from the height its
 //! marshal recovered, never above its last delivery, and with the digests it
 //! delivered before. On the coding stack the node's shard engine restarts with
 //! it, empty: the shard checks (RD-1, RB-1 and RB-2) judge its first
@@ -120,7 +122,7 @@ use commonware_consensus::{
     types::{Epoch, Height, Participant, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BYZANTINE_IDX, FAULT_PHASE, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
+    BYZANTINE_IDX, FAULT_PHASE, FUZZ_LOG_ENV, NetworkChannels, PINNED_OPTIMISTIC_VIEWS, clog,
     continuation::{
         Channel, Hook, ReplicaTap, gate, tap_automaton, tap_blocker, tap_elector, tap_finalized,
         tap_reporter,
@@ -132,10 +134,11 @@ use commonware_consensus_fuzz_core::{
     journaled_votes, journaled_votes_with_digest,
     network::{ActivityKind, CertificatePoison, CertificatePoisonReceiver},
     progress::{self, HealMode, Phase, TargetPolicy},
+    reach,
     simplex::Simplex,
     slow, start_disrupter_with_epoch, state_bounds,
     strategy::StrategyChoice,
-    utils::{Partition, SetPartition, apply_partition, set_link},
+    utils::{BaselineTopology, Partition, SetPartition, apply_partition, set_link},
     yielding_sync,
 };
 use commonware_cryptography::{
@@ -186,6 +189,17 @@ type Durability<D> = Option<(Participant, Arc<Mutex<ReportedArtifacts<D>>>)>;
 /// The start of the failure message of a run that makes no progress after its
 /// GST.
 const NO_POST_GST_PROGRESS: &str = "marshal: no post-GST progress";
+
+/// Heights left below the epoch boundary when a checked slow run heals early.
+const POST_GST_HEADROOM: u64 = 2;
+/// Highest honest height that triggers the early headroom heal.
+const HEADROOM_TRIGGER: u64 = MAX_REQUIRED - POST_GST_HEADROOM;
+/// A checked post-GST phase with at least one honest node below the boundary.
+const POST_GST_MEASURED: &str = "marshal_post_gst_measured";
+/// A checked post-GST phase whose honest nodes are all at the boundary.
+const POST_GST_UNMEASURED_SATURATED: &str = "marshal_post_gst_unmeasured_saturated";
+/// A checked slow run whose headroom trigger ended phase 1 before GST.
+const POST_GST_HEADROOM_HEAL: &str = "marshal_post_gst_headroom_heal";
 
 /// Honest validator whose certificate backfill the poison target attacks. The
 /// degraded-network path degrades the last participant's links, so this is the
@@ -320,14 +334,103 @@ pub(super) async fn wait_for_targets<B: Block>(
     }
 }
 
+/// How phase 1 ends for one marshal run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultPhase {
+    /// End when every honest node reaches its required height, or at the bound.
+    UntilTargets,
+    /// Heal at `gst`, or at the headroom trigger when `headroom` is set.
+    UntilGst { gst: SystemTime, headroom: bool },
+}
+
+/// Selects the phase-1 policy without reading or changing runtime state.
+fn fault_phase(now: SystemTime, liveness: Liveness, crashed: bool, slowed: bool) -> FaultPhase {
+    if !crashed && !slowed {
+        return FaultPhase::UntilTargets;
+    }
+    FaultPhase::UntilGst {
+        gst: now + FAULT_PHASE,
+        headroom: liveness == Liveness::Checked && slowed && !crashed,
+    }
+}
+
+/// What ended a fixed-GST phase 1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultPhaseEnd {
+    Gst,
+    Headroom,
+}
+
+/// Waits until `highest` reaches the headroom trigger or `gst` arrives. A
+/// trigger first seen at `gst` counts as GST.
+async fn wait_for_headroom(
+    context: &deterministic::Context,
+    gst: SystemTime,
+    mut highest: impl FnMut() -> u64,
+) -> FaultPhaseEnd {
+    loop {
+        let Ok(remaining) = gst.duration_since(context.current()) else {
+            return FaultPhaseEnd::Gst;
+        };
+        if remaining.is_zero() {
+            return FaultPhaseEnd::Gst;
+        }
+        if highest() >= HEADROOM_TRIGGER {
+            return FaultPhaseEnd::Headroom;
+        }
+        context.sleep(POLL.min(remaining)).await;
+    }
+}
+
+/// The checked post-GST measurement, before its bounded wait starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PostGstMeasurement {
+    Measured(Vec<progress::Watch>),
+    Unmeasured { saturated: Vec<(usize, u64)> },
+}
+
+/// Builds a checked watch set without targets already met at the epoch ceiling.
+fn post_gst_measurement(nodes: &[usize], baselines: &[u64], required: u64) -> PostGstMeasurement {
+    assert_eq!(nodes.len(), baselines.len(), "one baseline per node");
+    let (measurable, saturated): (Vec<_>, Vec<_>) = nodes
+        .iter()
+        .copied()
+        .zip(baselines.iter().copied())
+        .partition(|(_, baseline)| *baseline < MAX_REQUIRED);
+    if measurable.is_empty() {
+        return PostGstMeasurement::Unmeasured { saturated };
+    }
+    let (nodes, baselines): (Vec<_>, Vec<_>) = measurable.into_iter().unzip();
+    PostGstMeasurement::Measured(progress::watch(
+        &nodes,
+        &baselines,
+        TargetPolicy::AdvanceAtLeast {
+            required,
+            cap: Some(MAX_REQUIRED),
+        },
+    ))
+}
+
+/// Counts and reports an empty checked watch set.
+fn report_unmeasured(saturated: &[(usize, u64)]) {
+    reach::record(POST_GST_UNMEASURED_SATURATED);
+    if cfg!(not(fuzzing)) || std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!(
+            "marshal liveness: outcome=unmeasured reason=saturated \
+             ceiling={MAX_REQUIRED} excluded={saturated:?}"
+        );
+    }
+}
+
 /// Shared pre-GST / GST / post-GST liveness window, used by both the standard
 /// and coding liveness runners. A post-GST window that closes short is a
 /// failure only under `Liveness::Checked`.
 ///
-/// Without `gst`, phase 1 lasts [`FAULT_PHASE`] from now and ends early once
-/// every honest node reached `required`. With `gst` (a run with a crash or with
-/// slow links), it lasts until `gst` and never ends early, so the run always
-/// heals and checks progress after it.
+/// Without a fixed GST, phase 1 lasts [`FAULT_PHASE`] from now and ends early
+/// once every honest node reached `required`. A crash or safety-only slow run
+/// holds to its fixed GST. A checked slow run without a crash can end at the
+/// headroom trigger. Every run that enters phase 2 heals before it reads its
+/// baselines; checked runs measure only nodes still below the epoch boundary.
 #[allow(clippy::too_many_arguments)]
 async fn run_liveness_phases<BL, KEY>(
     context: &deterministic::Context,
@@ -336,25 +439,45 @@ async fn run_liveness_phases<BL, KEY>(
     honest_apps: &[(usize, Application<BL>)],
     required: u64,
     liveness: Liveness,
-    gst: Option<SystemTime>,
+    fault_phase: FaultPhase,
     on_stall: Option<StallReport<'_>>,
     stack: &str,
 ) where
     BL: Block,
     KEY: commonware_utils::Array,
 {
-    // Phase 1: hold the pre-GST network fault until either every honest
-    // marshal reaches `required` or the fault phase expires. The root
-    // future polls progress directly so timed-out phase-1 watchers do not
-    // keep running into the post-GST phase.
+    // Phase 1: hold the pre-GST network fault until the selected target,
+    // headroom trigger or GST. The root future polls progress directly so
+    // timed-out phase-1 watchers do not keep running into the post-GST phase.
     let phase1_targets: Vec<(usize, u64)> = honest_apps
         .iter()
         .map(|(idx, _)| (*idx, required))
         .collect();
-    let phase1_early_complete = match gst {
-        None => wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await,
-        Some(gst) => {
-            context.sleep_until(gst).await;
+    let phase1_early_complete = match fault_phase {
+        FaultPhase::UntilTargets => {
+            wait_for_targets(context, honest_apps, &phase1_targets, FAULT_PHASE).await
+        }
+        FaultPhase::UntilGst { gst, headroom } => {
+            if headroom {
+                let highest = || {
+                    honest_apps
+                        .iter()
+                        .map(|(_, app)| highest_delivered(app))
+                        .max()
+                        .unwrap_or(0)
+                };
+                if wait_for_headroom(context, gst, highest).await == FaultPhaseEnd::Headroom {
+                    reach::record(POST_GST_HEADROOM_HEAL);
+                    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+                        eprintln!(
+                            "marshal liveness: outcome=headroom trigger={HEADROOM_TRIGGER} \
+                             ceiling={MAX_REQUIRED}"
+                        );
+                    }
+                }
+            } else {
+                context.sleep_until(gst).await;
+            }
             false
         }
     };
@@ -363,28 +486,6 @@ async fn run_liveness_phases<BL, KEY>(
     }
 
     if !phase1_early_complete {
-        // Highest height deliverable in this single-epoch harness (the
-        // epoch-0 boundary). A fast honest node can reach it during the
-        // fault phase, so the post-GST target must not exceed it. Record
-        // post-GST targets before healing (stable diagnostics): a node below
-        // `required` must reach it; one already at/above must advance by one,
-        // unless it is already at the epoch boundary.
-        let (nodes, baselines): (Vec<usize>, Vec<u64>) = honest_apps
-            .iter()
-            .map(|(idx, app)| (*idx, highest_delivered(app)))
-            .unzip();
-        #[allow(unused_mut, reason = "a test seam raises targets")]
-        let mut watches = progress::watch(
-            &nodes,
-            &baselines,
-            TargetPolicy::AdvanceAtLeast {
-                required,
-                cap: Some(MAX_REQUIRED),
-            },
-        );
-        #[cfg(test)]
-        seams::raise_phase2_targets(&mut watches);
-
         // GST heals the network topology and ends the slow links. A run that
         // checks progress gives every pair the loss-free `LINK`, a degraded edge
         // included: post-GST progress is promised only when no honest message is
@@ -396,10 +497,45 @@ async fn run_liveness_phases<BL, KEY>(
         } else {
             HealMode::Progress
         };
-        progress::heal(oracle, participants, &LINK, mode).await;
+        let baseline = BaselineTopology::full_mesh(participants.len(), &LINK);
+        progress::heal(oracle, participants, &baseline, mode).await;
 
-        // Phase 2: each honest marshal must reach its target within the
-        // post-GST window.
+        // Read baselines after the heal. A checked run leaves a saturated node
+        // out of the measured set and reports an empty set as unmeasured.
+        let (nodes, baselines): (Vec<usize>, Vec<u64>) = honest_apps
+            .iter()
+            .map(|(idx, app)| (*idx, highest_delivered(app)))
+            .unzip();
+        #[allow(unused_mut, reason = "a test seam raises targets")]
+        let mut watches = match liveness {
+            Liveness::Checked if required <= MAX_REQUIRED => {
+                match post_gst_measurement(&nodes, &baselines, required) {
+                    PostGstMeasurement::Measured(watches) => {
+                        reach::record(POST_GST_MEASURED);
+                        watches
+                    }
+                    PostGstMeasurement::Unmeasured { saturated } => {
+                        report_unmeasured(&saturated);
+                        return;
+                    }
+                }
+            }
+            // Safety-only runs and directed impossible-target controls keep
+            // the old target policy.
+            _ => progress::watch(
+                &nodes,
+                &baselines,
+                TargetPolicy::AdvanceAtLeast {
+                    required,
+                    cap: Some(MAX_REQUIRED),
+                },
+            ),
+        };
+        #[cfg(test)]
+        seams::raise_phase2_targets(&mut watches);
+
+        // Phase 2: each measured honest marshal must reach its target within
+        // the post-GST window.
         let phase = Phase {
             failure: NO_POST_GST_PROGRESS,
             name: "post-gst",
@@ -1260,8 +1396,15 @@ where
             }
         });
 
-        // A run with a crash or with slow links lasts until GST.
-        let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
+        // A crash or safety-only slow run holds to GST. A checked slow run
+        // without a crash can heal once the highest honest height leaves two
+        // heights of epoch headroom.
+        let fault_phase = fault_phase(
+            context.current(),
+            liveness,
+            crash.is_some(),
+            slow::slowed_run(),
+        );
 
         // The crash: after the lead-in, cut the network; then stop the node's whole
         // task tree, let its storage go, and restart it on the same storage and
@@ -1405,7 +1548,7 @@ where
                 &honest_apps,
                 required,
                 liveness,
-                gst,
+                fault_phase,
                 Some(&on_stall),
                 &stack_label,
             )
@@ -2538,9 +2681,16 @@ where
         // the same storage and sink behind the cut, before GST. Its new
         // incarnation's first delivery is recorded as a restart. A rollback takes
         // its steps around the crash of its leader instead (see [`Schedule`]).
-        // A run with a crash or with slow links lasts until GST.
+        // A crash or safety-only slow run holds to GST. A checked slow run
+        // without a crash can heal once the highest honest height leaves two
+        // heights of epoch headroom.
         let mut restarts = Vec::new();
-        let gst = (crash.is_some() || slow::slowed_run()).then(|| context.current() + FAULT_PHASE);
+        let fault_phase = fault_phase(
+            context.current(),
+            liveness,
+            crash.is_some(),
+            slow::slowed_run(),
+        );
         if let (Some(schedule), Some((node, application, header_mismatch, mailbox, reported))) =
             (schedule.as_mut(), crashed)
         {
@@ -2668,7 +2818,7 @@ where
                 &honest_apps,
                 required,
                 liveness,
-                gst,
+                fault_phase,
                 None,
                 &stack_label,
             )
@@ -2790,6 +2940,115 @@ mod tests {
             .filter(|event| matches!(event, seams::Event::Restarted(..)))
             .collect();
         (honest, end, restarts)
+    }
+
+    #[test]
+    fn phase1_policy_preserves_headroom_only_for_checked_slow_runs() {
+        let now = SystemTime::UNIX_EPOCH;
+        for liveness in [Liveness::Checked, Liveness::SafetyOnly] {
+            assert_eq!(
+                fault_phase(now, liveness, false, false),
+                FaultPhase::UntilTargets
+            );
+        }
+        for (liveness, crashed, slowed, headroom) in [
+            (Liveness::Checked, false, true, true),
+            (Liveness::SafetyOnly, false, true, false),
+            (Liveness::Checked, true, true, false),
+            (Liveness::Checked, true, false, false),
+            (Liveness::SafetyOnly, true, true, false),
+            (Liveness::SafetyOnly, true, false, false),
+        ] {
+            assert_eq!(
+                fault_phase(now, liveness, crashed, slowed),
+                FaultPhase::UntilGst {
+                    gst: now + FAULT_PHASE,
+                    headroom,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn headroom_wait_uses_the_trigger_and_stops_at_gst() {
+        assert_eq!(HEADROOM_TRIGGER, 17);
+        deterministic::Runner::default().start(|context| async move {
+            let gst = context.current() + Duration::from_secs(1);
+            assert_eq!(
+                wait_for_headroom(&context, gst, || 16).await,
+                FaultPhaseEnd::Gst
+            );
+
+            let gst = context.current() + Duration::from_secs(1);
+            let mut heights = [16, HEADROOM_TRIGGER].into_iter();
+            assert_eq!(
+                wait_for_headroom(&context, gst, || heights.next().unwrap_or(HEADROOM_TRIGGER))
+                    .await,
+                FaultPhaseEnd::Headroom
+            );
+
+            let gst = context.current() + Duration::from_secs(1);
+            assert_eq!(
+                wait_for_headroom(&context, gst, || HEADROOM_TRIGGER + 1).await,
+                FaultPhaseEnd::Headroom
+            );
+
+            // The trigger is first seen after the last poll, at GST.
+            let gst = context.current() + POLL;
+            let mut heights = [16, HEADROOM_TRIGGER].into_iter();
+            assert_eq!(
+                wait_for_headroom(&context, gst, || heights.next().unwrap_or(HEADROOM_TRIGGER))
+                    .await,
+                FaultPhaseEnd::Gst
+            );
+        });
+    }
+
+    #[test]
+    fn post_gst_watch_set_excludes_saturated_nodes() {
+        let measurement = post_gst_measurement(&[1, 2, 3, 4], &[19, 4, 18, 5], 5);
+        let PostGstMeasurement::Measured(watches) = measurement else {
+            panic!("nodes below the epoch boundary must be measured");
+        };
+        assert_eq!(
+            watches,
+            [
+                progress::Watch {
+                    node: 2,
+                    baseline: 4,
+                    target: 5,
+                },
+                progress::Watch {
+                    node: 3,
+                    baseline: 18,
+                    target: 19,
+                },
+                progress::Watch {
+                    node: 4,
+                    baseline: 5,
+                    target: 6,
+                },
+            ]
+        );
+        assert!(
+            watches
+                .iter()
+                .all(|watch| watch.target > watch.baseline && watch.target <= MAX_REQUIRED)
+        );
+    }
+
+    #[test]
+    fn an_all_saturated_watch_set_is_counted_unmeasured() {
+        reach::reset();
+        let measurement = post_gst_measurement(&[1, 2, 3], &[19, 20, 19], 3);
+        let PostGstMeasurement::Unmeasured { saturated } = measurement else {
+            panic!("an all-saturated set must not be measured");
+        };
+        assert_eq!(saturated, [(1, 19), (2, 20), (3, 19)]);
+        report_unmeasured(&saturated);
+        assert_eq!(reach::count(POST_GST_UNMEASURED_SATURATED), 1);
+        assert_eq!(reach::count(POST_GST_MEASURED), 0);
+        reach::reset();
     }
 
     /// A started sync has settled once its turns and two more cycles passed
@@ -3478,6 +3737,26 @@ mod tests {
         assert!(any_scope > 0 && other > 0, "{any_scope} {other}");
     }
 
+    /// Classes 0, 1 and 3 on different directed pairs.
+    fn varied_slow_plan() -> slow::SlowPlan {
+        slow::SlowPlan::new(std::array::from_fn(|sender| {
+            std::array::from_fn(|receiver| {
+                if sender == receiver {
+                    0
+                } else {
+                    ((sender + receiver) % slow::CLASSES) as u8
+                }
+            })
+        }))
+    }
+
+    /// The smallest nonzero class on every directed pair.
+    fn gentle_slow_plan() -> slow::SlowPlan {
+        slow::SlowPlan::new(std::array::from_fn(|sender| {
+            std::array::from_fn(|receiver| u8::from(sender != receiver))
+        }))
+    }
+
     /// Runs the disrupter on `input` with `plan` armed, over the inline wrapper
     /// when `inline`, else the deferred one, and returns the run's end and the
     /// links the slow layer gave.
@@ -3502,24 +3781,24 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_checked_slow_headroom_run_is_reproducible() {
+        let input = smoke_input(vec![0], 2);
+        let first = slow_run(false, input.clone(), gentle_slow_plan());
+        let second = slow_run(false, input, gentle_slow_plan());
+        assert_eq!(first, second);
+    }
+
     /// A connected degraded run with slow links, on either wrapper: until GST
     /// each pair runs its class over its own link, the degraded link with its
-    /// success rate on the last node's six edges. The run checks progress and
-    /// lasts until GST, which gives every pair the loss-free `LINK`, the
-    /// degraded ones included, and every honest node then progresses.
+    /// success rate on the last node's six edges. Class-3 delays keep this
+    /// fixture below the headroom trigger until GST. The heal gives every pair
+    /// the loss-free `LINK`, and every measured honest node then progresses.
     #[test]
     fn slow_classes_compose_with_degraded_links_and_end_at_gst() {
         // `(sender + receiver) % 4` on each pair: classes 0, 1 and 3 on the last
         // node's edges.
-        let plan = slow::SlowPlan::new(std::array::from_fn(|sender| {
-            std::array::from_fn(|receiver| {
-                if sender == receiver {
-                    0
-                } else {
-                    ((sender + receiver) % slow::CLASSES) as u8
-                }
-            })
-        }));
+        let plan = varied_slow_plan();
         let last = NUM_VALIDATORS as usize - 1;
         for inline in [false, true] {
             let input = MarshalDisrupterInput {

@@ -22,10 +22,10 @@ pub const BASELINE_MAX_BYTES: usize = 1;
 pub const SCENARIO_BYTES: usize = 256;
 
 /// The tag of the plan stream.
-const PLAN_TAG: u8 = 0x5a;
+pub(crate) const PLAN_TAG: u8 = 0x5a;
 
 /// The tag of the scenario stream.
-const SCENARIO_TAG: u8 = 0xc3;
+pub(crate) const SCENARIO_TAG: u8 = 0xc3;
 
 /// The input of the new target: the plan and the scenario of one run. The
 /// schedule of the run is the field `raw_bytes` of the scenario.

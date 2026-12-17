@@ -8,7 +8,7 @@
 
 #![deny(missing_docs)]
 
-mod input;
+pub(crate) mod input;
 mod probe;
 mod runner;
 mod table;

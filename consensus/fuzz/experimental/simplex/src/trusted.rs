@@ -907,9 +907,10 @@ mod tests {
         }
     }
 
-    /// One honest node clogged in both directions from 1 s for 5 s: the run passes
-    /// with the hold and its release applied, and differs from the unclogged run. The
-    /// quiet input passes only because the quiet-run check is off in a clogged run.
+    /// One honest node clogged in both directions from 1 s for 5 s of the clog
+    /// window, fitted into the run's fault phase: the run passes with the hold and
+    /// its release applied, and differs from the unclogged run. The quiet input
+    /// passes only because the quiet-run check is off in a clogged run.
     #[test]
     fn clogged_standard_runs_pass() {
         let plan = ClogPlan::new(vec![Clog {
@@ -923,6 +924,9 @@ mod tests {
         let quiet = input(11, 2, N4F0C4);
         for input in [connected, quiet] {
             let unclogged = ordinary_standard_state(input.clone(), false);
+            let mut fitted = plan.clone();
+            fitted.fit(crate::gst_after(input.runtime_tape()));
+            let fitted = fitted.clogs()[0];
             let clogged = Clogged {
                 inner: input,
                 plan: plan.clone(),
@@ -939,8 +943,12 @@ mod tests {
             let calls: Vec<_> = log.iter().map(|(_, node, e, i)| (*node, *e, *i)).collect();
             assert_eq!(calls, vec![(1, true, true), (1, false, false)]);
             assert!(clog::held_messages() > 0);
-            assert!(log[0].0 >= Duration::from_secs(1));
-            assert!(log[1].0 >= Duration::from_secs(6));
+            // Times count from the fault onset.
+            assert!(log[0].0 >= fitted.start, "{fitted:?} {log:?}");
+            assert!(
+                log[1].0 >= fitted.start + fitted.length,
+                "{fitted:?} {log:?}"
+            );
         }
     }
 
