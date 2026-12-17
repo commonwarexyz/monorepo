@@ -6,7 +6,7 @@
 //! read from each snapshot of its region.
 
 use crate::telemetry::metrics::{Counter, Gauge, GaugeExt, Register, raw};
-use commonware_allocator::mailloc::{self, Mailloc, Kind, METRICS, Region, Stats};
+use commonware_allocator::mailloc::{self, Kind, METRICS, Mailloc, Region, Stats};
 use std::sync::{LazyLock, atomic::Ordering};
 use tracing::warn;
 

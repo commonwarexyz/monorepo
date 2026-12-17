@@ -14,7 +14,7 @@
     ))
 ))]
 
-use commonware_allocator::mailloc::{Mailloc, Capacity, Config};
+use commonware_allocator::mailloc::{Capacity, Config, Mailloc};
 use commonware_runtime::{Metrics as _, Runner as _, tokio};
 use std::hint::black_box;
 

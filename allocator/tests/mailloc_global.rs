@@ -16,7 +16,7 @@
     ))
 ))]
 
-use commonware_allocator::mailloc::{Mailloc, Capacity, Commit, Config};
+use commonware_allocator::mailloc::{Capacity, Commit, Config, Mailloc};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::mpsc,

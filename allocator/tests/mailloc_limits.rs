@@ -21,7 +21,7 @@
     reason = "commonware-allocator does not depend on commonware-utils, whose locks the lint prefers"
 )]
 
-use commonware_allocator::mailloc::{Mailloc, Capacity, Config, Heap, Mapping};
+use commonware_allocator::mailloc::{Capacity, Config, Heap, Mailloc, Mapping};
 use core::{alloc::Layout, ptr::NonNull, time::Duration};
 use std::{collections::BTreeMap, sync::Mutex, thread};
 

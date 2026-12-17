@@ -17,7 +17,7 @@
     ))
 ))]
 
-use commonware_allocator::mailloc::{Mailloc, Capacity, Commit, Config};
+use commonware_allocator::mailloc::{Capacity, Commit, Config, Mailloc};
 use core::ptr::NonNull;
 use std::{
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},

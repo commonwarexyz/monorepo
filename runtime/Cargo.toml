@@ -90,10 +90,7 @@ arbitrary = [
 # Exports mailloc's statistics as runtime metrics when commonware-allocator's
 # mailloc is the global allocator. This turns on the allocator's per-heap
 # counters for the whole binary.
-mailloc = [
-	"commonware-allocator/mailloc-metrics",
-	"dep:commonware-allocator",
-]
+mailloc = [ "commonware-allocator/mailloc-metrics", "dep:commonware-allocator" ]
 external = [ "pin-project" ]
 loom = [ "dep:loom" ]
 # Exports mimalloc's statistics as runtime metrics when commonware-allocator's

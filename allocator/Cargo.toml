@@ -56,4 +56,4 @@ mailloc-metrics = [ "mailloc" ]
 fuzz = [ "mailloc" ]
 # Replace mailloc's atomics with loom's to model check its lock-free code.
 # This removes the global allocator front end.
-loom = [ "mailloc", "dep:loom" ]
+loom = [ "dep:loom", "mailloc" ]

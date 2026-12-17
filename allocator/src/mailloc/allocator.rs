@@ -24,9 +24,9 @@
     reason = "the mailloc-allocator-api feature needs Rust 1.100"
 )]
 
+use crate::mailloc::Heap;
 #[cfg(not(feature = "loom"))]
 use crate::mailloc::Mailloc;
-use crate::mailloc::Heap;
 #[cfg(not(feature = "loom"))]
 use core::alloc::GlobalAlloc;
 use core::{
