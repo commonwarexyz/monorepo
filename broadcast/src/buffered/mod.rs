@@ -64,7 +64,9 @@ mod tests {
         Feedback,
         mailbox::{Overflow, Policy},
     };
-    use commonware_codec::{Encode as _, RangeCfg};
+    use commonware_codec::{
+        Buf, Encode as _, EncodeSize, Error as CodecError, RangeCfg, Read, Write,
+    };
     use commonware_cryptography::{
         Digested, Digestible, Hasher, Sha256, Signer as _,
         ed25519::{PrivateKey, PublicKey},
@@ -74,9 +76,9 @@ mod tests {
         Manager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
         simulated::{Control, Link, Manager, Network, Oracle, Receiver, Sender},
     };
-    use commonware_parallel::Sequential;
+    use commonware_parallel::{Sequential, Strategy};
     use commonware_runtime::{
-        Clock, Error, IoBuf, Metrics as _, Quota, Runner, Supervisor as _, deterministic,
+        BufMut, Clock, Error, IoBuf, Metrics as _, Quota, Runner, Supervisor as _, deterministic,
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{NZU32, NZUsize, Probability, probability};
@@ -155,6 +157,52 @@ mod tests {
         fn digest(&self) -> Self::Digest {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Sha256::hash(&[&self.value.to_be_bytes()])
+        }
+    }
+
+    /// Message that tracks `digest` vs `digest_across` invocations.
+    #[derive(Clone, Debug)]
+    struct StrategyCountingMessage {
+        payload: u64,
+        digest_calls: Arc<AtomicUsize>,
+        digest_across_calls: Arc<AtomicUsize>,
+    }
+
+    impl Digestible for StrategyCountingMessage {
+        type Digest = <Sha256 as Hasher>::Digest;
+
+        fn digest(&self) -> Self::Digest {
+            self.digest_calls.fetch_add(1, Ordering::Relaxed);
+            Sha256::hash(&[&self.payload.to_be_bytes()])
+        }
+
+        fn digest_across(&self, _strategy: &impl Strategy) -> Self::Digest {
+            self.digest_across_calls.fetch_add(1, Ordering::Relaxed);
+            Sha256::hash(&[&self.payload.to_be_bytes()])
+        }
+    }
+
+    impl Write for StrategyCountingMessage {
+        fn write(&self, buf: &mut impl BufMut) {
+            self.payload.write(buf);
+        }
+    }
+
+    impl EncodeSize for StrategyCountingMessage {
+        fn encode_size(&self) -> usize {
+            self.payload.encode_size()
+        }
+    }
+
+    impl Read for StrategyCountingMessage {
+        type Cfg = (Arc<AtomicUsize>, Arc<AtomicUsize>);
+
+        fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+            Ok(Self {
+                payload: u64::read_cfg(buf, &())?,
+                digest_calls: cfg.0.clone(),
+                digest_across_calls: cfg.1.clone(),
+            })
         }
     }
 
@@ -2162,6 +2210,67 @@ mod tests {
                 Some(&msg),
                 "message should survive when another peer in the primary set still references it"
             );
+        });
+    }
+
+    #[test_traced]
+    fn test_network_receive_uses_digest_across_and_skips_trailing_bytes() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let (peers, mut registrations, oracle) =
+                initialize_simulation(context.child("network"), 2, probability!(1.0)).await;
+            let sender = peers[0].clone();
+            let receiver = peers[1].clone();
+
+            let digest_calls = Arc::new(AtomicUsize::new(0));
+            let digest_across_calls = Arc::new(AtomicUsize::new(0));
+            let cfg = Config {
+                name: receiver.clone(),
+                mailbox_size: NZUsize!(16),
+                deque_size: 16,
+                priority: false,
+                codec_config: (digest_calls.clone(), digest_across_calls.clone()),
+                peer_provider: oracle.manager(),
+                blocker: oracle.control(receiver.clone()),
+                strategy: Sequential,
+            };
+            let (engine, mailbox) = Engine::<_, _, StrategyCountingMessage, _, _, _>::new(
+                context.child("receiver"),
+                cfg,
+            );
+            engine.start(registrations.remove(&receiver).unwrap());
+            let (mut raw_sender, _raw_receiver) = registrations.remove(&sender).unwrap();
+            context.sleep(A_JIFFY).await;
+
+            // Valid frame must be digested via digest_across (not digest()).
+            let valid = 77u64.encode();
+            let expected_digest = Sha256::hash(&[&77u64.to_be_bytes()]);
+            let sent =
+                raw_sender.send(Recipients::One(receiver.clone()), IoBuf::from(valid), false);
+            assert_eq!(sent, vec![receiver.clone()]);
+            context.sleep(NETWORK_SPEED_WITH_BUFFER).await;
+            assert_eq!(
+                mailbox
+                    .get(expected_digest)
+                    .await
+                    .map(|d| d.inner().payload),
+                Some(77)
+            );
+            assert_eq!(digest_across_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(digest_calls.load(Ordering::Relaxed), 0);
+
+            // Valid frame plus a trailing byte must be rejected before hashing.
+            let mut trailing = 88u64.encode().to_vec();
+            trailing.push(0xAA);
+            let sent = raw_sender.send(
+                Recipients::One(receiver.clone()),
+                IoBuf::from(trailing),
+                false,
+            );
+            assert_eq!(sent, vec![receiver]);
+            context.sleep(NETWORK_SPEED_WITH_BUFFER).await;
+            assert_eq!(digest_across_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(digest_calls.load(Ordering::Relaxed), 0);
         });
     }
 }
