@@ -49,7 +49,7 @@ use futures::{
 use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
-    fs::{self, File},
+    fs,
     future::{Pending, Ready},
     io::{self, Write as _},
     os::{fd::OwnedFd, unix::net::UnixStream},
@@ -270,24 +270,6 @@ pub(super) fn take_worker_fault(
     }
 }
 
-/// Model a rejected thread destroying `launch` before reporting launch failure.
-pub(super) fn before_dedicated_launch(
-    launch: Launch<dedicated::Reservation>,
-) -> Launch<dedicated::Reservation> {
-    if take_worker_fault(ptr::from_ref(&*launch.shared.dedicated).cast(), |fault| {
-        matches!(fault, WorkerFault::Launch)
-    })
-    .is_some()
-    {
-        // Dispose before raising the injected panic so a destructor can itself
-        // panic without causing a second panic during unwinding.
-        drop(launch);
-        panic!("failed to spawn thread: injected worker launch failure");
-    }
-
-    launch
-}
-
 /// Reject native initialization before the io_uring ring is created, on the
 /// worker an injected fault selects or on the thread that armed
 /// `FAIL_STARTUP`.
@@ -338,7 +320,7 @@ impl Drop for UnwindObserver {
 
 /// Dedicated gate or blocking pool whose reservation count stays active during
 /// rejected-payload disposal.
-enum ReservationOwner {
+pub(super) enum ReservationOwner {
     /// Dedicated gate, checking its live count.
     Dedicated(Arc<dedicated::Gate>),
     /// Blocking pool, checking its reservation count.
@@ -358,13 +340,13 @@ impl ReservationOwner {
 
 /// Future of a failed launch whose destructor checks that its reservation still
 /// counts it.
-struct RejectedPayload {
+pub(super) struct RejectedPayload {
     /// Gate or blocking pool kept unlocked with one reservation during disposal.
-    owner: ReservationOwner,
+    pub(super) owner: ReservationOwner,
     /// Number of times the rejected future was destroyed.
-    drops: Arc<AtomicUsize>,
+    pub(super) drops: Arc<AtomicUsize>,
     /// Whether disposal also raises a failure for containment to handle.
-    panic_on_drop: bool,
+    pub(super) panic_on_drop: bool,
 }
 
 impl Future for RejectedPayload {
@@ -2396,61 +2378,6 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
 }
 
 #[test]
-fn test_dedicated_reservation_before_close_remains_counted_until_release() {
-    let gate = Arc::new(dedicated::Gate::default());
-    let holder_gate = gate.clone();
-    let (reserved, reserving) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-
-    let holder = thread::spawn(move || {
-        let reservation = holder_gate.reserve().unwrap();
-        reserved.send(()).unwrap();
-        released.recv_timeout(TEST_TIMEOUT).unwrap();
-        drop(reservation);
-    });
-
-    // Close only after the holder thread owns a reservation. Closure refuses
-    // new reservations and keeps counting this one.
-    reserving.recv_timeout(TEST_TIMEOUT).unwrap();
-    gate.close();
-    assert_eq!(gate.state().live, 1);
-    assert!(gate.reserve().is_none());
-
-    let waiting_gate = gate.clone();
-    let (finished, completion) = mpsc::channel();
-    let (waiter, waiting) = spawn_waiter(move || {
-        waiting_gate.wait();
-        assert_eq!(waiting_gate.state().live, 0);
-        finished.send(()).unwrap();
-    });
-
-    waiting
-        .recv_timeout(TEST_TIMEOUT)
-        .expect("the dedicated gate must wait for the reservation");
-
-    // Releasing the last reservation permits the gate wait to finish.
-    release.send(()).unwrap();
-    completion.recv_timeout(TEST_TIMEOUT).unwrap();
-    holder.join().unwrap();
-    waiter.join().unwrap();
-
-    assert_eq!(gate.state().live, 0);
-}
-
-#[test]
-fn test_dedicated_closure_before_reservation_refuses_without_counting() {
-    let gate = Arc::new(dedicated::Gate::default());
-    gate.close();
-    let holder_gate = gate.clone();
-    thread::spawn(move || assert!(holder_gate.reserve().is_none()))
-        .join()
-        .unwrap();
-
-    assert_eq!(gate.state().live, 0);
-    gate.wait();
-}
-
-#[test]
 fn test_shutdown_does_not_wait_for_an_unpublished_ordinary_factory() {
     let drops = Arc::new(AtomicUsize::new(0));
     let polled = Arc::new(AtomicBool::new(false));
@@ -2585,31 +2512,6 @@ fn test_ordinary_spawn_refused_between_close_and_abort() {
                         panic_on_drop,
                         None,
                         move |_| assert!(context.shared.tasks.is_closed()),
-                    )
-                    .await
-                })
-                .check();
-        }
-    }
-}
-
-#[test]
-fn test_dedicated_launch_refused_between_close_and_abort() {
-    for catch in [false, true] {
-        for panic_on_drop in [false, true] {
-            Runner::new(config().with_catch_panics(catch))
-                .start(|context| async move {
-                    let gate = context.shared.dedicated.clone();
-                    refuse_launch(
-                        context.child("refused").dedicated(),
-                        context.child("sibling"),
-                        panic_on_drop,
-                        Some(FaultKey::Dedicated(Arc::downgrade(&gate))),
-                        move |reserved| {
-                            let state = gate.state();
-                            assert!(state.closed);
-                            assert_eq!(state.live, reserved);
-                        },
                     )
                     .await
                 })
@@ -3064,76 +2966,6 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking() {
         assert!(extract_panic_message(&*panic).contains("failed to spawn thread"));
         assert_eq!(observed.load(Ordering::SeqCst), 1);
     }
-}
-
-#[test]
-fn test_creation_failure_in_caught_task_leaves_runner_usable() {
-    for dedicated in [false, true] {
-        Runner::new(config().with_catch_panics(true)).start(|context| async move {
-            let caller = context.child("launch_caller");
-            let caller = if dedicated {
-                caller.dedicated()
-            } else {
-                caller
-            };
-            let result = caller
-                .spawn(|context| async move {
-                    let _fault = inject_worker_fault(
-                        FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
-                        WorkerFault::Launch,
-                    );
-                    context
-                        .child("failed_launch")
-                        .dedicated()
-                        .spawn(|_| async {})
-                        .await
-                        .unwrap();
-                })
-                .await;
-
-            assert!(matches!(result, Err(Error::Exited)));
-            assert_eq!(
-                context
-                    .child("survivor")
-                    .spawn(|_| async { 7 })
-                    .await
-                    .unwrap(),
-                7
-            );
-        });
-    }
-}
-
-#[test]
-fn test_startup_failure_survives_rejected_payload_destructor_panic() {
-    let drops = Arc::new(AtomicUsize::new(0));
-    let observed = drops.clone();
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config().with_catch_panics(false)).start(|context| async move {
-            let payload = RejectedPayload {
-                owner: ReservationOwner::Dedicated(context.shared.dedicated.clone()),
-                drops,
-                panic_on_drop: true,
-            };
-            let _fault = inject_worker_fault(
-                FaultKey::Shared(Arc::downgrade(&context.shared)),
-                WorkerFault::Startup,
-            );
-            drop(
-                context
-                    .child("failed_launch")
-                    .dedicated()
-                    .spawn(move |_| payload),
-            );
-            pending::<()>().await;
-        });
-    }));
-
-    let panic = result.expect_err("native startup failure must fail the runner");
-    assert!(
-        extract_panic_message(&*panic).contains("injected native worker initialization failure")
-    );
-    assert_eq!(observed.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -3697,62 +3529,6 @@ fn test_teardown_drops_every_future_before_closing_timers() {
     drop(idle);
 }
 
-#[test]
-fn test_shutdown_waits_for_dedicated_task_destruction() {
-    /// Hold task disposal open until the test inspects the shutdown wait.
-    struct HeldDestructor {
-        /// Tell the test that destruction has begun.
-        entered: mpsc::Sender<()>,
-        /// Keep the worker active until the test permits destruction to finish.
-        release: mpsc::Receiver<()>,
-    }
-
-    impl Drop for HeldDestructor {
-        fn drop(&mut self) {
-            let _ = self.entered.send(());
-            let _ = self.release.recv_timeout(TEST_TIMEOUT);
-        }
-    }
-
-    let (metadata, received) = mpsc::channel();
-    let (entered, entering) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-
-    let (runner, waiting) = spawn_waiter(move || {
-        Runner::new(config()).start(|context| async move {
-            metadata.send(context.shared.dedicated.clone()).unwrap();
-            let (started, starting) = oneshot::channel();
-            context
-                .child("cancelled_worker")
-                .dedicated()
-                .spawn(move |_| async move {
-                    let _payload = HeldDestructor {
-                        entered,
-                        release: released,
-                    };
-                    started.send(()).unwrap();
-                    pending::<()>().await;
-                });
-            starting.await.unwrap();
-        });
-    });
-
-    // Destruction has started, but shutdown still waits for this dedicated
-    // task's reservation.
-    let gate = received.recv_timeout(TEST_TIMEOUT).unwrap();
-    entering.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert!(gate.state().closed);
-    assert_eq!(gate.state().live, 1);
-    waiting
-        .recv_timeout(TEST_TIMEOUT)
-        .expect("shutdown must wait for the reservation");
-
-    release.send(()).unwrap();
-    runner.join().unwrap();
-
-    assert_eq!(gate.state().live, 0);
-}
-
 /// Worker zero closes its I/O before shutdown waits for dedicated tasks, so a
 /// dedicated task's destructor can wait for the closure of a receive that the
 /// root keeps registered on worker zero.
@@ -3893,70 +3669,6 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
             assert_eq!(owner.count(), 0);
         }
     }
-}
-
-#[test]
-fn test_dedicated_worker_releases_storage_and_durable_io_before_its_reservation() {
-    let cfg = config();
-    let directory = cfg.storage_directory().clone();
-    let (released, after_release) = mpsc::channel();
-    let (finish, finished) = mpsc::channel();
-
-    let (shared, gate, _fault) = Runner::new(cfg).start(|context| async move {
-        let shared = Arc::downgrade(&context.shared);
-        let gate = context.shared.dedicated.clone();
-        let fault = inject_worker_fault(
-            FaultKey::Dedicated(Arc::downgrade(&gate)),
-            WorkerFault::AfterRelease(Box::new(move || {
-                // Keep the dropping reservation and the thread's locals alive
-                // after the live count reaches zero, so their destruction
-                // cannot hide a retained Shared reference.
-                let _ = released.send(());
-                let _ = finished.recv_timeout(TEST_TIMEOUT);
-            })),
-        );
-        context
-            .child("durable_worker")
-            .dedicated()
-            .spawn(move |context| async move {
-                let (blob, _) = context.open("partition", b"retained").await.unwrap();
-
-                // Drop the write after registration so shutdown must finish its
-                // durable I/O without an observer.
-                let write = blob.write_at(0, b"durable", WriteOptions::SYNC);
-                assert!(write.now_or_never().is_none());
-                drop(blob);
-            })
-            .await
-            .unwrap();
-        (shared, gate, fault)
-    });
-
-    // The live count reached zero while the thread's locals are deliberately
-    // held alive.
-    after_release.recv_timeout(TEST_TIMEOUT).unwrap();
-    assert_eq!(gate.state().live, 0);
-    assert!(shared.upgrade().is_none());
-
-    // Runtime cleanup must already have released both the lock and durable I/O.
-    let contender = File::options()
-        .write(true)
-        .open(directory.join(".hold"))
-        .unwrap();
-    contender
-        .try_lock()
-        .expect("runtime cleanup must release storage before the reservation is released");
-    let bytes = fs::read(
-        directory
-            .join("partition")
-            .join(commonware_formatting::hex(b"retained")),
-    )
-    .unwrap();
-    assert!(bytes.ends_with(b"durable"));
-
-    finish.send(()).unwrap();
-    drop(contender);
-    fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
