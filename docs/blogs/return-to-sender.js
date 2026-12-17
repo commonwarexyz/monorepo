@@ -507,8 +507,8 @@ function initBitFold() {
 
   function render() {
     const res = findRun(usedMask, k);
-    statA.textContent = res.usedA + '/32 used' + (res.usedA === 0 ? ' (empty 2 MiB)' : '');
-    statB.textContent = res.usedB + '/32 used' + (res.usedB === 0 ? ' (empty 2 MiB)' : '');
+    statA.textContent = res.usedA === 0 ? '0/32 (empty)' : (res.usedA + '/32 used');
+    statB.textContent = res.usedB === 0 ? '0/32 (empty)' : (res.usedB + '/32 used');
     halfAEl.className = 'rts-bf-half' + (res.usedA === 0 ? ' empty-thp' : (res.picked !== null && res.picked < 32 ? ' chosen' : ''));
     halfBEl.className = 'rts-bf-half' + (res.usedB === 0 ? ' empty-thp' : (res.picked !== null && res.picked >= 32 ? ' chosen' : ''));
 

@@ -71,14 +71,39 @@
   cursor: pointer;
 }
 
+#rts-fig1-svg {
+  aspect-ratio: 760 / 250;
+}
+
+#rts-fig2-svg {
+  aspect-ratio: 760 / 326;
+}
+
+#rts-fig1-pause,
+#rts-fig2-pause,
+#rts-bf-pause {
+  min-width: 52px;
+  text-align: center;
+}
+
 .rts-widget-note {
   margin-top: 8px;
   font-size: 11.5px;
+  line-height: 1.45;
   color: #555;
   display: flex;
-  flex-wrap: wrap;
-  justify-content: space-between;
-  gap: 6px;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rts-widget-note > span:first-child {
+  display: block;
+  min-height: 4.35em;
+}
+
+.rts-widget-note > span:last-child {
+  font-size: 10.8px;
+  color: #777;
 }
 
 .rts-bf-halves {
@@ -207,5 +232,8 @@ code.sourceCode span.op { color: #444; }
 @media (max-width: 640px) {
   .rts-bf-halves {
     grid-template-columns: 1fr;
+  }
+  .rts-widget-note > span:first-child {
+    min-height: 6.2em;
   }
 }
