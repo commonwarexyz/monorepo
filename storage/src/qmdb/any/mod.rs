@@ -1701,9 +1701,8 @@ pub(crate) mod test {
         write_all(db, model, &writes).await
     }
 
-    /// Apply the chain A <- B <- C. A is applied and dropped before C is merkleized on B, so C
-    /// resolves the keys A created through the base locations of the dropped prefix. B and C
-    /// touch only keys A created, so a lost base location duplicates them silently.
+    /// Applying C must replace each key once after A is applied and dropped.
+    /// Both B and C touch only keys that A created.
     #[boxed]
     async fn apply_dropped_chain<F: Family, U, S, D>(
         db: D,
@@ -1805,9 +1804,8 @@ pub(crate) mod test {
         db
     }
 
-    /// Apply the chain A <- B <- C <- D. A is applied and dropped before D is merkleized, and B
-    /// is applied before D. D then resolves B's keys through the applied ancestor and the keys A
-    /// shares with C through the base locations of the dropped prefix.
+    /// Drop A before building D, then apply B separately. The remaining
+    /// writes must replace keys from both sides of that boundary.
     #[boxed]
     async fn apply_crossed_chain<F: Family, U, S, D>(
         db: D,
@@ -3506,9 +3504,8 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Evicting a key a pending parent created leaves it absent once the child applies over the
-    /// still-pending parent: the child's diff deletes the key with no base location, the live
-    /// keys return to the base's, and the applied bitmap never marks the parent's create.
+    /// A child that evicts its parent's create must clear that update's bit
+    /// even if both batches are applied together.
     #[boxed]
     pub(crate) async fn test_any_policy_evicts_parent_created_key<F, D, Fut>(
         context: Context,
@@ -3551,7 +3548,7 @@ pub(crate) mod test {
             .await
             .unwrap();
         assert!(policy.visited.contains(&(created, k4, make_value(4))));
-        assert_eq!(D::changes(&child, &k4), [(None, None)]);
+        assert_eq!(D::changes(&child, &k4), [(Some(created), None)]);
 
         // Applying the child over the pending parent leaves the base's keys alone and the created
         // key absent, with an exact bitmap, through commit and reopen.
@@ -5374,7 +5371,7 @@ pub(crate) mod test {
     fn changes<F: Family>(diff: &[(Digest, batch::DiffEntry<F>)], key: &Digest) -> Vec<Change<F>> {
         diff.iter()
             .filter(|(k, _)| k == key)
-            .map(|(_, entry)| (entry.base_old_loc(), entry.loc()))
+            .map(|(_, entry)| (entry.parent_loc(), entry.loc()))
             .collect()
     }
 
@@ -5928,13 +5925,13 @@ pub(crate) mod test {
         db.destroy().await.unwrap();
     }
 
-    /// Evicting the first live update a child of two pending ancestors reaches rewrites the key's
-    /// predecessor, an update of the parent the walk leaves undecided, to link past it. Keys
-    /// A < B < C < D < E share one translated-key bucket. The grandparent writes B, the parent
-    /// updates it, and the child, with one entry, evicts C. The child appends the delete and then
-    /// B with the parent's value, and its diff holds one entry for B whose base is the update of B
-    /// in the database the ancestors were built on: none when the grandparent creates B
-    /// (rewriting A), and B's last applied update when the database holds it.
+    /// Five keys share a translated-key bucket. Removing C must relink the
+    /// exact update of B left by the parent.
+    ///
+    /// ```text
+    /// grandparent writes B -> parent updates B -> child evicts C
+    /// A -> B -> C -> D -> E                       A -> B -> D -> E
+    /// ```
     ///
     /// The child makes the same decision and appends the same operations under the same floor and
     /// root whether it applies directly over both pending ancestors, merkleizes after the
@@ -5996,7 +5993,6 @@ pub(crate) mod test {
                 for &i in updated {
                     fresh = hold(fresh, &[(keys[i], Some(make_value(100 + i as u64)))]).await;
                 }
-                let applied = fresh.live().await;
                 let mut live: BTreeMap<_, _> = seed
                     .iter()
                     .map(|(key, value)| (*key, value.unwrap()))
@@ -6054,12 +6050,12 @@ pub(crate) mod test {
                 );
                 assert_eq!(
                     D::changes(&merkleized, &b),
-                    [(applied.get(&b).copied(), Some(state.tip + 1))],
+                    [(Some(state.live[&b]), Some(state.tip + 1))],
                     "{label}: B's diff entries",
                 );
                 assert_eq!(
                     D::changes(&merkleized, &c),
-                    [(Some(applied[&c]), None)],
+                    [(Some(state.live[&c]), None)],
                     "{label}: C's diff entries",
                 );
                 assert_neighbors(&fresh, Some(&merkleized), &live, &all, &label).await;
