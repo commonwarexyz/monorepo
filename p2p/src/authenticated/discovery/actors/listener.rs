@@ -413,13 +413,21 @@ mod tests {
 
     #[test_traced("DEBUG")]
     fn blocks_private_ips() {
+        // The listener blocks a private IP before it charges a quota
         let metrics = dial_listener(
             false,
+            Quota::per_hour(NZU32!(1)),
             Quota::per_hour(NZU32!(100)),
-            Quota::per_hour(NZU32!(100)),
-            1,
+            2,
         );
-        assert!(metrics.contains("handshakes_blocked_total 1"), "{metrics}");
+        assert!(
+            metrics.contains("listener_handshakes_blocked_total 2"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_ip_rate_limited_total 0"),
+            "{metrics}"
+        );
     }
 
     #[test_traced("DEBUG")]
@@ -432,6 +440,10 @@ mod tests {
         );
         assert!(
             metrics.contains("listener_handshakes_blocked_total 0"),
+            "{metrics}"
+        );
+        assert!(
+            metrics.contains("listener_handshake_ip_rate_limited_total 0"),
             "{metrics}"
         );
         assert!(
