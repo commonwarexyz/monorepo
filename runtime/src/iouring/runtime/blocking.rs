@@ -19,8 +19,8 @@
 //! task ends, and takes a new mailbox and new timers before the thread waits
 //! for the next task. A worker that fails is replaced by a new one.
 //!
-//! Storage jobs share the FIFO with task launches. A blocking task can
-//! wait synchronously for a job, even indirectly through another task.
+//! Storage jobs and task launches share one submission order. A blocking
+//! task can wait synchronously for a job, even through another task.
 //! If all task slots are taken, storage can start one more ringless
 //! thread. Any thread can take the next task when a task slot is free.
 //! While all slots are taken a thread skips launches to serve storage
@@ -197,11 +197,6 @@ pub(super) struct State {
     pub(super) slots: usize,
     /// Threads currently running user tasks, capped independently of storage.
     running: usize,
-    /// Tasks waiting in the FIFO. Together with running tasks these can
-    /// claim a thread before a newly submitted close.
-    queued_tasks: usize,
-    /// Leading tasks already skipped while looking for storage at the task limit.
-    task_prefix: usize,
     /// Blocking threads that have not finished their final cleanup, including
     /// those that have given up their slot.
     pub(super) threads: usize,
@@ -209,34 +204,69 @@ pub(super) struct State {
     /// last.
     pub(super) idle: Vec<Unparker>,
     /// Blocking tasks and storage jobs waiting for a thread, oldest first.
-    pub(super) queue: VecDeque<Work>,
+    pub(super) queue: Queue,
     /// Which numbers the blocking threads holding a slot use in their names, so
     /// a new thread takes the lowest free one.
     pub(super) numbers: BitMap,
 }
 
-impl State {
-    /// Shutdown can run a close even when every task slot is occupied.
-    fn take_close(&mut self) -> Option<Job> {
-        let index = self
-            .queue
-            .iter()
-            .position(|work| matches!(work, Work::Close(_)))?;
-        let Work::Close(close) = self.queue.remove(index)? else {
-            unreachable!()
-        };
+/// Each consumer takes the oldest work it can run. A spare worker at
+/// the task limit can only take storage, and the runner can only take
+/// closes during shutdown. Keep a FIFO per kind so neither has to
+/// search past or move other work while holding the pool lock.
+#[derive(Default)]
+pub(super) struct Queue {
+    /// Submission order shared by all three queues. An empty front
+    /// compares as u64::MAX, which is never assigned.
+    next: u64,
+    tasks: VecDeque<(u64, Launch<Reservation>)>,
+    jobs: VecDeque<(u64, Job)>,
+    closes: VecDeque<(u64, Job)>,
+}
 
-        Some(close)
+impl Queue {
+    fn is_empty(&self) -> bool {
+        self.tasks.is_empty() && self.jobs.is_empty() && self.closes.is_empty()
     }
 
-    /// Append work in submission order and count launches ahead of storage.
-    fn enqueue(&mut self, work: Work) {
-        if matches!(work, Work::Task(_)) {
-            self.queued_tasks += 1;
+    /// Assign an order while the pool lock serializes submissions.
+    fn push(&mut self, work: Work) {
+        let order = self.next;
+        self.next = order
+            .checked_add(1)
+            .expect("blocking queue order exhausted");
+        match work {
+            Work::Task(task) => self.tasks.push_back((order, task)),
+            Work::Job(job) => self.jobs.push_back((order, job)),
+            Work::Close(close) => self.closes.push_back((order, close)),
         }
-        self.queue.push_back(work);
     }
 
+    /// At the task limit, skip launches without changing their order.
+    fn pop(&mut self, allow_task: bool) -> Option<Work> {
+        let job = self.jobs.front().map_or(u64::MAX, |entry| entry.0);
+        let close = self.closes.front().map_or(u64::MAX, |entry| entry.0);
+        if allow_task
+            && self
+                .tasks
+                .front()
+                .is_some_and(|entry| entry.0 < job.min(close))
+        {
+            self.tasks.pop_front().map(|(_, task)| Work::Task(task))
+        } else if job < close {
+            self.jobs.pop_front().map(|(_, job)| Work::Job(job))
+        } else {
+            self.take_close().map(Work::Close)
+        }
+    }
+
+    /// Shutdown can run a close even if older tasks and jobs are waiting.
+    fn take_close(&mut self) -> Option<Job> {
+        self.closes.pop_front().map(|(_, close)| close)
+    }
+}
+
+impl State {
     /// Whether shutdown has nothing left to wait for.
     const fn is_done(&self) -> bool {
         self.reservations == 0 && self.threads == 0
@@ -311,7 +341,7 @@ impl Pool {
 
     /// Take a close for the runner to execute outside both gate locks.
     pub(super) fn take_close(&self) -> Option<Job> {
-        self.state.lock().take_close()
+        self.state.lock().queue.take_close()
     }
 
     /// Wait until every reserved blocking task has finished its cleanup and
@@ -324,7 +354,7 @@ impl Pool {
             // A factory with a reservation can itself be waiting for the
             // directory hold owned by a close. Drain while waiting, including
             // closes whose first thread failed to start.
-            if let Some(close) = state.take_close() {
+            if let Some(close) = state.queue.take_close() {
                 MutexGuard::unlocked(&mut state, || Panics::contain(|| close(Ok(()))));
             } else if state.is_done() {
                 debug_assert!(state.queue.is_empty());
@@ -359,7 +389,7 @@ impl Pool {
 
             // Shutdown can be waiting on either gate. Release the pool
             // lock before taking the dedicated gate's lock.
-            state.enqueue(launch);
+            state.queue.push(launch);
             self.done.notify_one();
             drop(state);
             shared.dedicated.notify_close();
@@ -370,12 +400,12 @@ impl Pool {
         // next thread to finish a task checks the queue before parking.
         let max = shared.cfg.max_blocking_threads.get() as usize;
         if state.running == max && matches!(launch, Work::Task(_)) {
-            state.enqueue(launch);
+            state.queue.push(launch);
             return Ok(());
         }
 
         if let Some(unparker) = state.idle.pop() {
-            state.enqueue(launch);
+            state.queue.push(launch);
             drop(state);
             unparker.unpark();
             return Ok(());
@@ -383,7 +413,7 @@ impl Pool {
 
         // Count queued launches too. A thread woken for one of them
         // can take a task that waits synchronously for this job.
-        let tasks = state.running + state.queued_tasks;
+        let tasks = state.running + state.queue.tasks.len();
         let saturated = state.slots == max && tasks >= max && !matches!(launch, Work::Task(_));
 
         // An existing storage worker checks the FIFO before it parks or
@@ -398,7 +428,7 @@ impl Pool {
             return Err((launch, Error::Io(error.into())));
         }
 
-        state.enqueue(launch);
+        state.queue.push(launch);
         Ok(())
     }
 
@@ -480,21 +510,9 @@ impl Pool {
         }
 
         loop {
-            if state.running == cfg.max_blocking_threads.get() as usize {
-                // Only a front pop can shorten the prefix. Neither a
-                // storage job nor a close taken at shutdown is in it.
-                while matches!(state.queue.get(state.task_prefix), Some(Work::Task(_))) {
-                    state.task_prefix += 1;
-                }
-
-                let index = state.task_prefix;
-                if let Some(work) = state.queue.remove(index) {
-                    return Some(work);
-                }
-            } else if let Some(work) = state.queue.pop_front() {
-                state.task_prefix = state.task_prefix.saturating_sub(1);
+            let allow_task = state.running < cfg.max_blocking_threads.get() as usize;
+            if let Some(work) = state.queue.pop(allow_task) {
                 if matches!(work, Work::Task(_)) {
-                    state.queued_tasks -= 1;
                     state.running += 1;
                 }
                 return Some(work);
@@ -800,6 +818,13 @@ mod tests {
         thread::{self, ThreadId},
         time::Duration,
     };
+
+    impl blocking::Queue {
+        /// Count all work still waiting for a thread.
+        pub fn len(&self) -> usize {
+            self.tasks.len() + self.jobs.len() + self.closes.len()
+        }
+    }
 
     impl Pool {
         /// Access the locked pool for white-box tests.
@@ -1509,14 +1534,7 @@ mod tests {
             }
 
             // Retiring a write can also queue a descriptor close.
-            let queued = context
-                .shared
-                .blocking
-                .state()
-                .queue
-                .iter()
-                .filter(|work| matches!(work, blocking::Work::Task(_)))
-                .count();
+            let queued = context.shared.blocking.state().queue.tasks.len();
             assert_eq!(queued, 64);
             services(&context)
         });
@@ -2156,7 +2174,7 @@ mod tests {
             {
                 let mut state = pool.state();
                 assert_eq!(state.idle.len(), 1);
-                state.enqueue(blocking::Work::Task(launch));
+                state.queue.push(blocking::Work::Task(launch));
                 state.idle[0].unpark();
             }
 
@@ -2183,6 +2201,53 @@ mod tests {
 
             let next = spawn(&context, |_| async { thread::current().id() });
             assert_eq!(next.await.unwrap(), later);
+        });
+    }
+
+    /// Interleave a spare worker, a worker with a free task slot and
+    /// the shutdown drain. Each takes the oldest work it can run.
+    #[test]
+    fn test_queue_takes_oldest_eligible_work() {
+        Runner::new(config()).start(|context| async move {
+            let task = || {
+                blocking::Work::Task(Launch {
+                    task: Box::pin(async {}),
+                    shared: context.shared.clone(),
+                    reservation: context.shared.blocking.reserve().unwrap(),
+                })
+            };
+            let job = || blocking::Work::Job(Box::new(|_| {}));
+            let close = || blocking::Work::Close(Box::new(|_| {}));
+            let mut queue = blocking::Queue::default();
+            for work in [
+                task(),
+                job(),
+                close(),
+                task(),
+                close(),
+                job(),
+                task(),
+                close(),
+            ] {
+                queue.push(work);
+            }
+
+            // A spare worker can bypass a task, but the task still
+            // precedes the next close when a slot becomes available.
+            assert!(matches!(queue.pop(false), Some(blocking::Work::Job(_))));
+            assert!(matches!(queue.pop(true), Some(blocking::Work::Task(_))));
+            assert!(matches!(queue.pop(true), Some(blocking::Work::Close(_))));
+            assert!(matches!(queue.pop(false), Some(blocking::Work::Close(_))));
+
+            // Shutdown can take the last close past a task and a job.
+            // The skipped work retains its order.
+            assert!(queue.take_close().is_some());
+            assert!(queue.take_close().is_none());
+            assert!(matches!(queue.pop(true), Some(blocking::Work::Task(_))));
+            assert!(matches!(queue.pop(true), Some(blocking::Work::Job(_))));
+            assert!(queue.pop(false).is_none());
+            assert!(matches!(queue.pop(true), Some(blocking::Work::Task(_))));
+            assert!(queue.is_empty());
         });
     }
 
@@ -2219,12 +2284,12 @@ mod tests {
             };
 
             storage();
-            assert_eq!(pool.state().task_prefix, 2);
+            assert_eq!(pool.state().queue.tasks.len(), 2);
             release.send(()).unwrap();
             first.await.unwrap();
             entering.await.unwrap();
             storage();
-            assert_eq!(pool.state().task_prefix, 1);
+            assert_eq!(pool.state().queue.tasks.len(), 1);
             finish.send(()).unwrap();
             second.await.unwrap();
             third.await.unwrap();
