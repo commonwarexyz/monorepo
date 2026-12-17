@@ -6,10 +6,10 @@
 //! any worker starts, every worker reaches it through the runner's shared
 //! services, and every task's header holds a weak reference to it, so a wake
 //! from any thread can find the task's pool without keeping the pool alive.
-//! [`Threads`] starts the workers after worker zero, each on a thread of its
+//! The [runtime] starts the workers after worker zero, each on a thread of its
 //! own, and joins them at shutdown.
 //!
-//! [`Threads`]: crate::iouring::runtime::Threads
+//! [runtime]: crate::iouring::runtime
 //!
 //! [`Idle`] tracks idle publications and search responsibility, and selects
 //! pool workers to wake, holding the unparkers that deliver the notifications.
@@ -142,8 +142,8 @@
 //! cleanup, so an unwind that skips the runner's shutdown still releases the
 //! barrier.
 //!
-//! No worker closes its mailbox or its timers, drops the messages it took from
-//! its mailbox, or destroys its io_uring ring until every pool worker has
+//! No pool worker closes its mailbox or its timers, drops the messages it took
+//! from its mailbox, or destroys its io_uring ring until every pool worker has
 //! drained the set and finished its last poll, since a task polled on one
 //! worker can hold registrations on another, whose mailbox forwards their
 //! results and whose timers its sleeps poll.
@@ -194,8 +194,8 @@ struct Closing {
     /// Whether worker zero has stopped the pool, which ends the root of every
     /// other worker.
     stopped: bool,
-    /// Workers that have entered the barrier and not yet finished, which may
-    /// still poll a task or clear one from the set.
+    /// Pool workers that have entered the barrier and not yet finished, which
+    /// may still poll a task or clear one from the set.
     active: usize,
 }
 

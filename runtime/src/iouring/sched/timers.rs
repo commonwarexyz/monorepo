@@ -6,7 +6,7 @@
 //! slab of registrations and a hierarchical wheel of their deadlines
 //! ([`Wheel`] with 1024 ns ticks), plus a published bound that is never later
 //! than their earliest live firing time. The pool owns every pool worker's
-//! timers, so that peers can reach them, and a dedicated worker owns private
+//! timers, so that peers can reach them, and a solo worker owns private
 //! ones.
 //!
 //! Three types divide the state. [`Timers`] is the shared part: the lock, the
@@ -20,7 +20,7 @@
 //! worker, acting through its [`WorkerTimers`].
 //!
 //! Timers count time in nanoseconds since their origin, an instant given at
-//! their creation. A pool's timers share the pool's origin, and a dedicated
+//! their creation. A pool's timers share the pool's origin, and a solo
 //! worker's take the instant of their creation. Registration converts a
 //! deadline to that count, zero for one before the origin, which is due at
 //! once, and the wheel rounds it up to its firing time, never before the
@@ -91,7 +91,7 @@
 //! stored waker's identity and is of one of two kinds. One is a runtime
 //! task's waker. The other is the waker that the polling thread's worker
 //! polls its root with, which serves the runner's root future and the task of
-//! a dedicated worker, and which gives a registration an identity only when
+//! a solo worker, and which gives a registration an identity only when
 //! that thread stores it. Only the sleep writes its registration's waker, and
 //! every other party that ends a waiting registration whose sleep can still
 //! poll it (expiry, rescue, closure) advances the timers' epoch inside its
@@ -183,7 +183,7 @@
 //! is held. An owner that is still draining a backlog keeps it, since a
 //! rescuer's wakes join the rescuer's run queue, and a run queue they overflow
 //! moves its newest runnables, such as a task that has just requeued itself,
-//! behind the backlog in the global queue. A dedicated worker's timers are
+//! behind the backlog in the global queue. A solo worker's timers are
 //! private, so no peer checks them.
 //!
 //! A parked worker, or one spinning idle before it parks, runs no service pass

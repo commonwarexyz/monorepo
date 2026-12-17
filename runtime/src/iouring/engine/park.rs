@@ -34,9 +34,10 @@
 //! release sequence of the increments before it.
 //!
 //! A producer first makes its condition visible (a mailbox message, a pool
-//! claim, or a driver permit grant), then calls [`Unparker::unpark`]. The
-//! worker never acknowledges a notification, so it detects one only by
-//! finding the sequence changed. Each turn it:
+//! claim, a driver permit grant, or, for an idle blocking thread, a blocking
+//! task queued in the blocking pool or the blocking pool's closing), then calls
+//! [`Unparker::unpark`]. The worker never acknowledges a notification, so it
+//! detects one only by finding the sequence changed. Each turn it:
 //! - loads the sequence with [`Parker::observe`] after its task polls and before
 //!   checking any source of work,
 //! - runs again if it found work, left a mailbox batch untaken, or the sequence
@@ -49,7 +50,10 @@
 //! `IORING_OP_FUTEX_WAIT` while it has unfinished requests, and with a thread
 //! futex wait ([`Parker::park`]) when fully idle. Before either queues, the
 //! kernel compares the word with the armed snapshot under its futex lock and
-//! fails the wait at once if they differ.
+//! fails the wait at once if they differ. A blocking worker has no ring, so it
+//! always waits with a thread futex wait. So does a blocking thread between
+//! tasks, on its blocking worker's word, which it observes under the blocking
+//! pool's lock after it lists itself idle there.
 //!
 //! The thread wait uses futex2 `futex_wait` rather than `FUTEX_WAIT`, whose
 //! timeout the kernel may delay by up to the thread's timer slack, 50 us by
@@ -108,16 +112,18 @@
 //! another search and publication, so the last looks of a turn collect at most
 //! one claim. Permit grants wake the worker at most once per poll of the
 //! driver's set of permit futures, and each further poll advances one of the
-//! worker's requests, so they are bounded by the requests it holds. A
-//! notification can also lag behind its condition, but only while its producer
-//! thread is inside the call, one per thread.
+//! worker's requests, so they are bounded by the requests it holds. The
+//! blocking pool notifies an idle blocking thread at most once per listing as
+//! idle, since a spawn or the blocking pool's closing removes the listing that
+//! it notifies. A notification can also lag behind its condition, but only
+//! while its producer thread is inside the call, one per thread.
 //!
 //! The types bound who waits. A word has one [`Parker`], which is neither
 //! [`Clone`] nor [`Sync`], so one thread at a time can arm it or wait on it,
 //! and the arguments of a ring wait can be taken only from a live [`ArmGuard`].
 //! [`Unparker`]s can only notify. The rest of the bound rests on each worker
-//! owning one driver. The driver stages a ring wait while it holds the guard
-//! that supplied the arguments, and stages another only after reaping the
+//! owning at most one driver. The driver stages a ring wait while it holds the
+//! guard that supplied the arguments, and stages another only after reaping the
 //! completion of the last, so at most one ring wait is live.
 //!
 //! The kernel keeps only the word's address for a queued ring wait, so the
@@ -703,8 +709,8 @@ impl Unparker {
     /// Wake one waiter on the futex word whose futex bitset matches `waiter`,
     /// the waiter bit this notification cleared, and return how many woke.
     ///
-    /// A thread wake passes over a ring wait that an earlier park left
-    /// queued. The word has one parker, whose worker owns one driver, which
+    /// A thread wake passes over a ring wait that an earlier park left queued.
+    /// The word has one parker, whose worker owns at most one driver, which
     /// keeps at most one ring wait live, so one waiter per wake suffices.
     #[cfg(not(feature = "loom"))]
     fn futex_wake(&self, waiter: u32) -> u32 {
