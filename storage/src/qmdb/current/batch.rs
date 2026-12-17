@@ -656,7 +656,11 @@ where
                 .ok_or(Error::StaleBatch)?;
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
-            .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
+            .walk_floor_and_merkleize(
+                any::batch::Writes::Merge(Vec::new()),
+                &bitmap_parent,
+                policy,
+            )
             .await?;
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
     }
