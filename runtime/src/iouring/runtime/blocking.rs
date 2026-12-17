@@ -8,10 +8,11 @@
 //!
 //! A blocking thread that finds no queued task waits idle on its blocking
 //! worker's parker, listed in [`Pool`]. A spawn wakes the most recently idle
-//! thread, so surplus threads reach their keep-alive and exit, down to the
-//! configured minimum. The runner starts that minimum before its root, and the
-//! threads that remain at the minimum wait without a deadline. A new thread
-//! takes the lowest number that no thread holding a slot uses for its name.
+//! thread that can take a task. Surplus threads reach their keep-alive and
+//! exit, down to the configured minimum. The runner starts that minimum
+//! before its root, and the threads that remain at the minimum wait without
+//! a deadline. A new thread takes the lowest number that no thread holding a
+//! slot uses for its name.
 //!
 //! A blocking thread runs each task as the root of its blocking worker, a solo
 //! worker without a ring. The worker closes the task's I/O and sleeps when the
@@ -166,9 +167,9 @@ pub(crate) async fn offload<T: Send + 'static>(
 /// Registration, dispatch, and cleanup barrier for blocking tasks and the
 /// threads that run them.
 ///
-/// A blocking task waits in the queue until a blocking thread takes it. Its
-/// spawn wakes the most recently idle blocking thread, or starts a new thread
-/// while fewer than the configured maximum hold slots. Every blocking thread
+/// A blocking task waits in the queue until a blocking thread takes it.
+/// Below the task limit, a spawn wakes the most recently idle blocking thread
+/// or starts a new one if a slot is available. Every blocking thread
 /// checks the queue under the lock before it waits idle or gives up its slot,
 /// so each queued task has a thread that will take it. If starting the
 /// first thread fails, only a close can wait without a thread. Shutdown
@@ -337,9 +338,9 @@ impl Pool {
         }
     }
 
-    /// Queue a task or storage job and wake the most recently idle blocking
-    /// thread. Without one, grow up to the task limit and, for storage
-    /// behind a full set of tasks, by one additional thread.
+    /// Queue a task or storage job and wake the most recently idle thread
+    /// that can run it. At the task limit only storage can wake an idle
+    /// thread or start one additional thread.
     /// A task joins the queue once its factory has returned. Closing the pool
     /// refuses tasks and jobs, leaving the caller to drop them after unlocking.
     /// The runner still drains closes.

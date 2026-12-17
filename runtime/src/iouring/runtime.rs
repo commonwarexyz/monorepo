@@ -150,8 +150,8 @@
 //! blocking spawn:
 //!   blocking::Pool::reserve --> factory --> blocking::Pool::submit
 //!                                             +-- closed --> abort, drop unpolled
-//!                                             `-- open --> queue, then wake an idle thread
-//!                                                          or start one below the limit
+//!                                             `-- open --> queue, then below the task limit
+//!                                                          wake or start a thread if possible
 //!                                                                 |
 //!                                                                 v
 //!                                     a blocking thread takes the oldest queued task
@@ -547,9 +547,9 @@ impl Config {
     /// exits, while more than [`Self::with_min_blocking_threads`] blocking
     /// threads exist. Defaults to 10 seconds.
     ///
-    /// The wait starts when the thread finds no queued task. A spawn wakes the
-    /// most recently idle thread first, so the threads idle longest are the
-    /// ones that reach this keep-alive and exit.
+    /// The wait starts when the thread finds no work it can run. A spawn
+    /// wakes the most recently idle eligible thread first, so the threads
+    /// idle longest are the ones that reach this keep-alive and exit.
     pub const fn with_blocking_keep_alive(mut self, keep_alive: NonZeroDuration) -> Self {
         self.blocking_keep_alive = keep_alive;
         self
