@@ -338,7 +338,10 @@ where
                     )
                     .await
                 };
-                let (verdict, durable) = futures::join!(verify, store);
+
+                // Poll the store first, so its request reaches marshal before
+                // verification does any work.
+                let (durable, verdict) = futures::join!(store, verify);
 
                 // Publish only when the block is both valid and durable. App-invalid
                 // candidates may already be in the cache from the concurrent store above,

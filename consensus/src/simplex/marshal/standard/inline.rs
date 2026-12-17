@@ -529,7 +529,10 @@ where
                     }
                     valid
                 };
-                futures::join!(verify_then_vote, store);
+
+                // Poll the store first, so its request reaches marshal before
+                // verification does any work.
+                futures::join!(store, verify_then_vote);
             }
             .instrument(span)
         });

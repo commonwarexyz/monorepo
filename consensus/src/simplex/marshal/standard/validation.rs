@@ -118,8 +118,8 @@ where
 pub(super) enum ParentCheck<B> {
     /// Structurally valid. Carries the parent for application verification.
     Valid(B),
-    /// Structurally invalid (bad parent linkage or non-contiguous height); the verdict is
-    /// `false` and the block must not be stored.
+    /// Structurally invalid (bad parent linkage or non-contiguous height). The verdict is
+    /// `false`.
     Invalid,
 }
 
