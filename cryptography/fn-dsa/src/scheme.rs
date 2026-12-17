@@ -14,7 +14,7 @@ use crate::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::{boxed::Box, sync::Arc, vec};
-use bytes::BufMut;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
@@ -27,6 +27,7 @@ use core::{
     cmp::Ordering,
     fmt::{Debug, Display},
     hash::{Hash, Hasher as CoreHasher},
+    marker::PhantomData,
     ops::Deref,
 };
 use rand_core::CryptoRng;
@@ -176,7 +177,10 @@ impl<V: Variant> Signer for PrivateKey<V> {
             .signer
             .sign_shared(&RND, &DOMAIN_NONE, &HASH_ID_EXTMU, &mu, &mut signature)
             .expect("fn-dsa must sign with a key it generated");
-        Signature::decode(signature).expect("a signature of the parameter set's size must decode")
+        Signature {
+            raw: signature.into(),
+            _variant: PhantomData,
+        }
     }
 
     fn public_key(&self) -> Self::PublicKey {
@@ -386,17 +390,18 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
 /// FN-DSA signature of the parameter set `V`.
 ///
 /// Any bytes of the size of the parameter set's signature decode. Verification checks the
-/// encoding and accepts one encoding of a signature only.
+/// encoding and accepts one encoding of a signature only. Clones share the signature bytes.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Signature<V: Variant> {
-    raw: V::Signature,
+    raw: Bytes,
+    _variant: PhantomData<V>,
 }
 
 impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
 impl<V: Variant> Write for Signature<V> {
     fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
+        buf.put_slice(&self.raw);
     }
 }
 
@@ -404,8 +409,11 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        let raw = V::Signature::read(buf)?;
-        Ok(Self { raw })
+        // A certificate should retain only the signature bytes from each vote.
+        Ok(Self {
+            raw: u8::read_vec(buf, Self::SIZE, &())?.into(),
+            _variant: PhantomData,
+        })
     }
 }
 
@@ -526,7 +534,6 @@ mod tests {
     use commonware_codec::{DecodeExt, Encode};
     use commonware_formatting::{from_hex, hex};
     use commonware_utils::{TestRng, union_unique};
-    use core::marker::PhantomData;
     use rand_core::Rng as _;
     use rstest::rstest;
     use std::collections::HashSet;
@@ -855,8 +862,18 @@ mod tests {
         let key = PrivateKey::<V>::from_seed(0);
         check_codec(&key);
         check_codec(&key.public_key());
-        check_codec(&key.sign(NAMESPACE, MESSAGE));
 
+        // Decoding releases the input buffer. Clones share the signature bytes.
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        check_codec(&signature);
+        let encoded = signature.encode();
+        let decoded = Signature::<V>::decode(encoded.clone()).unwrap();
+        assert!(encoded.is_unique());
+        for sig in [signature, decoded] {
+            assert!(core::ptr::eq(sig.as_ref(), sig.clone().as_ref()));
+        }
+
+        // A decoded key must still match the original in a set.
         let public_key = key.public_key();
         let decoded = PublicKey::<V>::decode(public_key.encode()).unwrap();
         assert_eq!(public_key, decoded);
