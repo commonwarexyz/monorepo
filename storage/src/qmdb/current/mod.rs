@@ -5410,17 +5410,13 @@ pub mod tests {
         });
     }
 
-    /// Regression: C's diff entry has a stale `base_old_loc` (255) pointing into a chunk that
-    /// was pruned after parent P was committed. Applied-ancestor diff precedence in
-    /// `any::Db::apply_batch` must override the stale value with P's rewrite location, so the
-    /// `set_bit(false)` call targets P's post-walk loc, not the pruned chunk.
+    /// A child must clear the bit the parent's floor walk moved. The
+    /// original bit can be in a chunk that has since been pruned.
     ///
-    /// With N=32, CHUNK_SIZE_BITS=256. Seed places key(0) at loc 255 (end of chunk 0). P
-    /// overwrites keys 1..254. P's floor walk moves key(0) from 255 to a fresh loc above 255.
-    /// C is built from P and writes key(0) again. After committing P and pruning chunk 0, C's
-    /// pre-merkleize `base_old_loc=255` is no longer the right clear target. P's applied diff
-    /// supplies its rewrite loc instead. If that precedence path broke, apply would panic
-    /// (`set_bit` on a pruned bit).
+    /// ```text
+    /// seed        P moves key 0     prune       C rewrites key 0
+    /// bit 255 --> bit >= 256        chunk 0     clear the moved bit
+    /// ```
     #[test_traced("WARN")]
     fn test_current_stale_bitmap_clears_after_prune() {
         let executor = deterministic::Runner::default();
@@ -5451,7 +5447,7 @@ pub mod tests {
             }
             let p_m = p.merkleize(&db).await.unwrap();
 
-            // C: built from P. Writes key(0). base_old_loc = 255 (chunk 0).
+            // Build the child before the parent reaches the database.
             let c_m = p_m
                 .new_batch()
                 .write(key(0), Some(val(9999)))
@@ -5611,15 +5607,8 @@ pub mod tests {
         });
     }
 
-    /// Regression: the bitmap chunks produced by the speculative bitmap overlays during
-    /// merkleize must equal the bytes that `any::Db::apply_batch` writes via diff-driven
-    /// updates. `current::Db::apply_batch` relies on this equivalence to install the precomputed
-    /// `batch.grafted` against the now-current bitmap.
-    ///
-    /// The workload spans multiple bitmap chunks and exercises:
-    /// - parent/child same-key overwrite (applied-ancestor diff precedence in `apply_batch`),
-    /// - parent-create then child-delete (unapplied-ancestor precedence),
-    /// - mixed deletes and overwrites in different chunks (clear-bit + set-bit paths).
+    /// The speculative bitmap must match the applied bitmap across chunk
+    /// boundaries, including parent writes the child replaces or deletes.
     #[test_traced("INFO")]
     fn test_current_apply_chunks_match_speculative_chunks() {
         const N: usize = 32;

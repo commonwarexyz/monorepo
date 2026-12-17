@@ -319,12 +319,8 @@ pub mod test {
         open_db
     );
 
-    /// A staged read that resolved in a grandparent's diff must survive that grandparent
-    /// being applied and dropped before `Staged::merkleize`, through the current layer:
-    /// the re-derived bases feed the grafted bitmap and `compute_current_layer`, so the
-    /// staged root must match the explicit path's and the full lifecycle must read back.
-    /// Mirrors the `any::unordered::variable` coverage of this interleaving (see
-    /// `StagedLoc`).
+    /// A staged write must replace the update it read even if the
+    /// grandparent that wrote it has since been applied and dropped.
     #[test_traced("WARN")]
     pub fn test_current_unordered_fixed_staged_ancestor_applied_before_merkleize() {
         fn key(i: u64) -> Digest {
@@ -366,8 +362,7 @@ pub mod test {
             let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(val(1_000)), Some(val(1_001))]);
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             let slots = vec![Slot::Put(val(2_000)), Slot::Put(val(2_001))];
