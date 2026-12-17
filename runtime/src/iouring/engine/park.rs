@@ -903,6 +903,7 @@ pub mod tests {
             assert_eq!(libc::sigemptyset(&mut action.sa_mask), 0);
             assert_eq!(libc::sigaction(libc::SIGUSR2, &action, &mut previous), 0);
         }
+
         let _restore = RestoreSignal(previous);
 
         // Signal this thread repeatedly once it arms, until it returns.
@@ -945,6 +946,7 @@ pub mod tests {
                 }
             });
 
+            // Park until a signal or the deadline ends the wait.
             ready_rx.recv_timeout(TEST_TIMEOUT).unwrap();
             let deadline = Instant::now() + window;
             let first = parker.park(0, Some(deadline));
@@ -959,6 +961,8 @@ pub mod tests {
                 break deadline;
             }
 
+            // The deadline passed before a signal arrived, so retry with a
+            // longer window.
             window *= 2;
         };
 

@@ -169,8 +169,11 @@ mod tests {
         launch
     }
 
+    /// A reservation taken before [`Gate::close`] stays counted after it, and
+    /// [`Gate::wait`] blocks until that reservation is dropped.
     #[test]
     fn test_dedicated_reservation_before_close_remains_counted_until_release() {
+        // The holder thread keeps its reservation until the test releases it.
         let gate = Arc::new(dedicated::Gate::default());
         let holder_gate = gate.clone();
         let (reserved, reserving) = mpsc::channel();
@@ -190,6 +193,7 @@ mod tests {
         assert_eq!(gate.state().live, 1);
         assert!(gate.reserve().is_none());
 
+        // The waiter signals once it blocks in the gate wait.
         let waiting_gate = gate.clone();
         let (finished, completion) = mpsc::channel();
         let (waiter, waiting) = spawn_waiter(move || {
@@ -211,19 +215,32 @@ mod tests {
         assert_eq!(gate.state().live, 0);
     }
 
+    /// A reservation attempted after [`Gate::close`] is refused without
+    /// changing the live count, so [`Gate::wait`] returns at once.
     #[test]
     fn test_dedicated_closure_before_reservation_refuses_without_counting() {
         let gate = Arc::new(dedicated::Gate::default());
         gate.close();
+
+        // Reserve from another thread, as a spawning caller would.
         let holder_gate = gate.clone();
         thread::spawn(move || assert!(holder_gate.reserve().is_none()))
             .join()
             .unwrap();
 
+        // Nothing was counted, so the wait cannot block.
         assert_eq!(gate.state().live, 0);
         gate.wait();
     }
 
+    /// A dedicated spawn whose factory returns after the gate closes but before
+    /// the runner aborts the tree is refused without creating a thread. Its
+    /// future is destroyed unpolled on the caller while its reservation is
+    /// still counted, with and without panic catching and a panicking
+    /// destructor.
+    ///
+    /// [`refuse_launch`] holds the factory until closure and arms an injected
+    /// launch failure, so an attempted thread creation would panic.
     #[test]
     fn test_dedicated_launch_refused_between_close_and_abort() {
         for catch in [false, true] {
@@ -236,6 +253,8 @@ mod tests {
                             context.child("sibling"),
                             panic_on_drop,
                             Some(FaultKey::Dedicated(Arc::downgrade(&gate))),
+                            // The gate is closed and counts the refused task
+                            // only while its reservation is held.
                             move |reserved| {
                                 let state = gate.state();
                                 assert!(state.closed);
@@ -249,6 +268,9 @@ mod tests {
         }
     }
 
+    /// A failed dedicated thread creation panics in the spawning task. With
+    /// panic catching, only that task exits and the runner keeps running other
+    /// tasks, whether the caller is a shared or a dedicated task.
     #[test]
     fn test_creation_failure_in_caught_task_leaves_runner_usable() {
         for dedicated in [false, true] {
@@ -259,8 +281,10 @@ mod tests {
                 } else {
                     caller
                 };
+
                 let result = caller
                     .spawn(|context| async move {
+                        // The next dedicated thread creation fails.
                         let _fault = inject_worker_fault(
                             FaultKey::Dedicated(Arc::downgrade(&context.shared.dedicated)),
                             WorkerFault::Launch,
@@ -274,6 +298,7 @@ mod tests {
                     })
                     .await;
 
+                // The caller exited with the panic, and a new task still runs.
                 assert!(matches!(result, Err(Error::Exited)));
                 assert_eq!(
                     context
@@ -287,17 +312,24 @@ mod tests {
         }
     }
 
+    /// A dedicated worker whose ring initialization fails destroys its unpolled
+    /// future once, with its reservation still counted, and fails the runner
+    /// with the startup error even when that destructor panics.
     #[test]
     fn test_startup_failure_survives_rejected_payload_destructor_panic() {
         let drops = Arc::new(AtomicUsize::new(0));
         let observed = drops.clone();
         let result = catch_unwind(AssertUnwindSafe(|| {
             Runner::new(config().with_catch_panics(false)).start(|context| async move {
+                // The payload panics when destroyed and checks that its
+                // reservation is still counted.
                 let payload = RejectedPayload {
                     owner: ReservationOwner::Dedicated(context.shared.dedicated.clone()),
                     drops,
                     panic_on_drop: true,
                 };
+
+                // The new dedicated worker fails before creating its ring.
                 let _fault = inject_worker_fault(
                     FaultKey::Shared(Arc::downgrade(&context.shared)),
                     WorkerFault::Startup,
@@ -312,6 +344,8 @@ mod tests {
             });
         }));
 
+        // The startup error, not the destructor's panic, fails the runner, and
+        // the payload was destroyed exactly once.
         let panic = result.expect_err("native startup failure must fail the runner");
         assert!(
             extract_panic_message(&*panic)
@@ -320,6 +354,12 @@ mod tests {
         assert_eq!(observed.load(Ordering::SeqCst), 1);
     }
 
+    /// Shutdown closes the dedicated gate and aborts a pending dedicated task,
+    /// then waits for that task's destruction to finish before the runner
+    /// returns.
+    ///
+    /// The task's future holds a destructor that blocks until the test releases
+    /// it, so the test can observe the gate while shutdown waits.
     #[test]
     fn test_shutdown_waits_for_dedicated_task_destruction() {
         /// Hold task disposal open until the test inspects the shutdown wait.
@@ -338,13 +378,17 @@ mod tests {
             }
         }
 
+        // The runner hands the test its dedicated gate.
         let (metadata, received) = mpsc::channel();
         let (entered, entering) = mpsc::channel();
         let (release, released) = mpsc::channel();
 
+        // The root returns once the dedicated task is running, which starts
+        // shutdown while the task is pending.
         let (runner, waiting) = spawn_waiter(move || {
             Runner::new(config()).start(|context| async move {
                 metadata.send(context.shared.dedicated.clone()).unwrap();
+
                 let (started, starting) = oneshot::channel();
                 context
                     .child("cancelled_worker")
@@ -357,6 +401,7 @@ mod tests {
                         started.send(()).unwrap();
                         pending::<()>().await;
                     });
+
                 starting.await.unwrap();
             });
         });
@@ -371,12 +416,17 @@ mod tests {
             .recv_timeout(TEST_TIMEOUT)
             .expect("shutdown must wait for the reservation");
 
+        // Finishing destruction releases the reservation and lets the runner
+        // return.
         release.send(()).unwrap();
         runner.join().unwrap();
 
         assert_eq!(gate.state().live, 0);
     }
 
+    /// A dedicated worker releases its storage lock, finishes its durable
+    /// writes, and drops its Shared reference before it releases its gate
+    /// reservation, so shutdown never returns with storage still held.
     #[test]
     fn test_dedicated_worker_releases_storage_and_durable_io_before_its_reservation() {
         let cfg = config();
@@ -397,6 +447,7 @@ mod tests {
                     let _ = finished.recv_timeout(TEST_TIMEOUT);
                 })),
             );
+
             context
                 .child("durable_worker")
                 .dedicated()
@@ -411,6 +462,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
+
             (shared, gate, fault)
         });
 
@@ -429,6 +481,7 @@ mod tests {
         contender
             .try_lock()
             .expect("runtime cleanup must release storage before the reservation is released");
+
         let bytes = fs::read(
             directory
                 .join("partition")
@@ -437,6 +490,7 @@ mod tests {
         .unwrap();
         assert!(bytes.ends_with(b"durable"));
 
+        // Let the held thread finish before removing the directory.
         finish.send(()).unwrap();
         drop(contender);
         fs::remove_dir_all(directory).unwrap();

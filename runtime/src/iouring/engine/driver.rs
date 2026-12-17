@@ -4212,6 +4212,7 @@ pub mod tests {
         assert_eq!(harness.driver.state.waiters.in_flight(), 1);
         let _ = take_last_enter();
 
+        // The enter that runs deferred task work without waiting.
         let task_work = EnterRecord {
             min_complete: 0,
             getevents: true,
@@ -4228,7 +4229,7 @@ pub mod tests {
             assert_eq!(take_last_enter(), Some(task_work));
         }
 
-        // The data's completion now waits in deferred task work, which a park
+        // The data's completion then waits in deferred task work, which a park
         // whose deadline already passed must still run without sleeping.
         right.write_all(b"x").unwrap();
         assert_eq!(harness.driver.ring.completion().len(), 0);

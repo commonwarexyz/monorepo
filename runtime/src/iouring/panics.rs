@@ -135,10 +135,14 @@ pub mod tests {
         }
     }
 
+    /// [`Panics::contain`] returns the output of a call that does not panic.
+    /// For one that does, it destroys the payload once and leaks the payload of
+    /// any panic that destruction raises.
     #[test]
     fn test_contain_handles_panicking_payloads() {
         assert_eq!(Panics::contain(|| 7), Some(7));
 
+        // On the second pass, destroying the payload panics again.
         for panics in [false, true] {
             let drops = Arc::new(AtomicUsize::new(0));
             let payload = PanicPayload {
@@ -154,6 +158,8 @@ pub mod tests {
         }
     }
 
+    /// [`Panics`] keeps the first payload it retains and leaks every later one,
+    /// and dropping it leaks an unclaimed payload rather than destroying it.
     #[test]
     fn test_unreported_panic_payloads_are_not_destroyed() {
         /// Detect destruction of payloads that panic accumulation must leave
@@ -166,6 +172,7 @@ pub mod tests {
             }
         }
 
+        // The second payload would panic if destroyed.
         let mut panics = Panics::default();
         panics.retain(Box::new("first"));
         panics.retain(Box::new(Dangerous));

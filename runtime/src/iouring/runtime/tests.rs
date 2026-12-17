@@ -1568,15 +1568,19 @@ pub(super) fn thread_name() -> Option<String> {
     thread::current().name().map(str::to_string)
 }
 
+/// The context's fallible RNG methods never fail and draw from the system RNG,
+/// so repeated draws differ and a fill overwrites its buffer.
 #[test]
 fn test_context_fallible_rng_supplies_entropy() {
     Runner::new(config()).start(|mut context| async move {
+        // Four equal draws in a row are vanishingly unlikely from real entropy.
         let words: [u32; 4] = std::array::from_fn(|_| context.try_next_u32().unwrap());
         assert!(words.iter().any(|word| *word != words[0]));
 
         let words: [u64; 4] = std::array::from_fn(|_| context.try_next_u64().unwrap());
         assert!(words.iter().any(|word| *word != words[0]));
 
+        // A fill replaces a known pattern.
         let mut bytes = [0x42; 32];
         context.try_fill_bytes(&mut bytes).unwrap();
         assert_ne!(bytes, [0x42; 32]);
@@ -1915,8 +1919,13 @@ fn test_failure_queued_before_root_poll_interrupts_root() {
     );
 }
 
+/// A task of every placement, including the unmodified default, spawns its
+/// ordinary children on the pool, while its dedicated and blocking children
+/// each get a worker of their own. A child of a configured context starts with
+/// ordinary placement.
 #[test]
 fn test_execution_modes_share_ordinary_descendants() {
+    // The only pool worker, worker zero, runs on the runner's thread.
     let ordinary = thread::current().id();
     Runner::new(config()).start(|context| async move {
         for mode in [
@@ -1954,8 +1963,12 @@ fn test_execution_modes_share_ordinary_descendants() {
                         } else {
                             nested.dedicated()
                         };
+
                         nested
                             .spawn(move |context| async move {
+                                // It runs apart from the pool and from its
+                                // parent, and its own ordinary child runs on
+                                // the pool.
                                 assert_ne!(thread::current().id(), ordinary);
                                 assert_ne!(thread::current().id(), parent);
                                 assert_eq!(
@@ -1986,6 +1999,7 @@ fn test_execution_modes_share_ordinary_descendants() {
                 .await
                 .unwrap();
 
+            // Only the ordinary placements run the parent on the pool.
             assert_eq!(
                 parent == ordinary,
                 matches!(mode, None | Some(Execution::Shared(false)))
@@ -2123,9 +2137,14 @@ fn test_foreign_context_can_spawn_await_and_abort_ordinary_work() {
     });
 }
 
+/// An aborted context refuses a spawn in every placement without invoking its
+/// factory, drops the factory's captures, and holds no dedicated or blocking
+/// reservation afterward.
 #[test]
 fn test_aborted_context_skips_factories_for_every_placement() {
     Runner::new(config()).start(|context| async move {
+        // Abort the root's subtree, so every child created below starts
+        // aborted.
         context.tree.abort();
 
         for execution in [
@@ -2133,6 +2152,7 @@ fn test_aborted_context_skips_factories_for_every_placement() {
             Execution::Dedicated,
             Execution::Shared(true),
         ] {
+            // The factory's capture counts its destruction.
             let drops = Arc::new(AtomicUsize::new(0));
             let payload = DropCount(drops.clone());
             let mut refused = context.child("refused");
@@ -2142,15 +2162,19 @@ fn test_aborted_context_skips_factories_for_every_placement() {
                 panic!("an aborted context must not invoke its factory");
             });
 
+            // The handle resolves closed at once and the capture is dropped.
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
 
+        // No refused spawn left a reservation behind.
         assert_eq!(context.shared.dedicated.state().live, 0);
         assert_eq!(context.shared.blocking.state().reservations, 0);
     });
 }
 
+/// A closed task set refuses an ordinary spawn, from a worker or from a foreign
+/// thread, without invoking its factory, and drops the factory's captures.
 #[test]
 fn test_closed_task_set_skips_local_and_foreign_factories() {
     for foreign in [false, true] {
@@ -2168,18 +2192,24 @@ fn test_closed_task_set_skips_local_and_foreign_factories() {
                     panic!("a closed task set must not invoke its factory");
                 })
             };
+
             let handle = if foreign {
                 thread::spawn(spawn).join().unwrap()
             } else {
                 spawn()
             };
 
+            // The handle resolves closed at once and the capture is dropped.
             assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         });
     }
 }
 
+/// A closed dedicated gate refuses a dedicated spawn, and a closed blocking
+/// pool a blocking spawn, without invoking the factory or leaving a
+/// reservation, while supervision stays open. Closing the gate leaves the
+/// blocking pool open.
 #[test]
 fn test_closed_gate_and_blocking_pool_skip_factories() {
     Runner::new(config()).start(|context| async move {
@@ -2197,6 +2227,8 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
                     panic!("a closed dedicated gate must not invoke its factory");
                 });
 
+        // The dedicated spawn resolves closed at once, drops its capture, and
+        // holds no live worker.
         assert!(matches!(dedicated.now_or_never(), Some(Err(Error::Closed))));
         assert_eq!(dedicated_drops.load(Ordering::SeqCst), 1);
         assert_eq!(context.shared.dedicated.state().live, 0);
@@ -2211,8 +2243,9 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
                 .unwrap(),
             7
         );
-        until_blocking(&context, |state| state.reservations == 0).await;
 
+        // Close the blocking pool once that task has released its reservation.
+        until_blocking(&context, |state| state.reservations == 0).await;
         context.shared.blocking.close();
         let blocking_drops = Arc::new(AtomicUsize::new(0));
         let blocking_payload = DropCount(blocking_drops.clone());
@@ -2225,6 +2258,7 @@ fn test_closed_gate_and_blocking_pool_skip_factories() {
                     panic!("a closed blocking pool must not invoke its factory");
                 });
 
+        // The blocking spawn is refused the same way and holds no reservation.
         assert!(matches!(blocking.now_or_never(), Some(Err(Error::Closed))));
         assert_eq!(blocking_drops.load(Ordering::SeqCst), 1);
         assert_eq!(context.shared.blocking.state().reservations, 0);
@@ -2267,6 +2301,10 @@ fn test_shutdown_does_not_wait_for_an_unpublished_ordinary_factory() {
     assert!(!polled.load(Ordering::Relaxed));
 }
 
+/// A dedicated or blocking spawn holds its reservation from before its factory
+/// runs until the refused launch disposes of the future, so shutdown waits for
+/// a foreign factory that is still constructing the future after the gate or
+/// pool closed. The future is then dropped without a poll.
 #[test]
 fn test_reservation_covers_factory_construction_through_shutdown() {
     /// Signal, while ordinary tasks are destroyed, that the dedicated gate and
@@ -2284,6 +2322,8 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
         let polled = Arc::new(AtomicBool::new(false));
         let payload = DropCount(drops.clone());
         let future_polled = polled.clone();
+        // The root hands out the gate, the pool and the publisher thread.
+        // `closing` reports shutdown and `release` unblocks the factory.
         let (metadata, received) = mpsc::channel();
         let (closing, closed) = mpsc::channel();
         let (release, released) = mpsc::channel();
@@ -2306,6 +2346,9 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
                 let (entered, entering) = oneshot::channel();
                 let mut child = context.child("foreign");
                 child.execution = execution;
+
+                // The foreign factory reports that it runs, then blocks until
+                // released.
                 let publisher = thread::spawn(move || {
                     child.spawn(move |_| {
                         entered.send(()).unwrap();
@@ -2333,6 +2376,9 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
             assert!(blocking.state().closed);
             assert_eq!(blocking.state().reservations, 1);
         }
+
+        // Shutdown waits for the reservation while the factory still owns its
+        // captures.
         waiting
             .recv_timeout(TEST_TIMEOUT)
             .expect("shutdown must wait for the reservation");
@@ -2345,6 +2391,8 @@ fn test_reservation_covers_factory_construction_through_shutdown() {
         let handle = publisher.join().unwrap();
         runner.join().unwrap();
 
+        // The launch was refused and the future dropped unpolled, and no
+        // reservation or blocking thread remains.
         assert!(matches!(handle.now_or_never(), Some(Err(Error::Closed))));
         assert_eq!(dedicated.state().live, 0);
         assert_eq!(blocking.state().reservations, 0);
@@ -2822,6 +2870,9 @@ fn test_launch_failure_destroys_reentrant_payload_after_unlocking() {
     }
 }
 
+/// When worker zero fails to start, the runner fails without calling the root
+/// builder and destroys the builder outside any unwind, so its captures are not
+/// dropped during a panic.
 #[test]
 fn test_startup_failure_drops_the_root_builder_outside_any_unwind() {
     // Record the thread's unwind state when the unbuilt root is destroyed.
@@ -2935,6 +2986,10 @@ fn test_service_error_preserves_completions_before_cleanup() {
     drop(retained);
 }
 
+/// A panic from a cancelled task's destructor is contained in every placement
+/// and under either task panic policy. The handle resolves closed, a retained
+/// descendant context is closed before it does, and the runner keeps running
+/// tasks.
 #[test]
 fn test_cancelled_task_disposal_is_contained() {
     for catch in [false, true] {
@@ -2943,6 +2998,7 @@ fn test_cancelled_task_disposal_is_contained() {
             Execution::Dedicated,
             Execution::Shared(true),
         ] {
+            // The task's guard counts its destruction and then panics.
             let drops = Arc::new(AtomicUsize::new(0));
             let task_drops = drops.clone();
 
@@ -2952,6 +3008,9 @@ fn test_cancelled_task_disposal_is_contained() {
                     Execution::Dedicated => child.dedicated(),
                     Execution::Shared(blocking) => child.shared(blocking),
                 };
+
+                // The task hands out a descendant context once its guard is in
+                // place.
                 let (started, ready) = oneshot::channel();
                 let handle = child.spawn(|context| async move {
                     let _guard = PanickingDrop(task_drops);
@@ -2975,37 +3034,48 @@ fn test_cancelled_task_disposal_is_contained() {
                         async {}
                     })
                     .await;
+
                 assert!(
                     !invoked.load(Ordering::Relaxed),
                     "cancelled descendant invoked its spawn factory"
                 );
+
                 assert!(matches!(result, Err(Error::Closed)));
 
+                // The runner still runs new tasks after the contained panic.
                 context.child("survivor").spawn(|_| async {}).await.unwrap();
             });
 
+            // The guard was destroyed exactly once.
             assert_eq!(drops.load(Ordering::Relaxed), 1);
         }
     }
 }
 
+/// Shutdown aborts the supervision tree and finishes the running-task metric
+/// before it destroys any task future, whether the task was never polled, still
+/// queued from another thread, or suspended, with one worker or two. Each
+/// handle then resolves closed.
 #[test]
 fn test_shutdown_cancels_tasks_before_destruction() {
     /// Inspect supervision and metrics when the user future is destroyed.
     struct Cleanup {
         /// Total future destructions, including those before a first poll.
         drops: Arc<AtomicUsize>,
-        /// Destructions that observed closed supervision and zero running tasks.
+        /// Destructions that observed closed supervision and zero running
+        /// tasks.
         cancelled: Arc<AtomicUsize>,
         /// Running-task metric updated by the execution wrapper.
         gauge: raw::Gauge,
-        /// Retained descendant used to probe whether the supervision tree is closed.
+        /// Retained descendant used to probe whether the supervision tree is
+        /// closed.
         descendant: Arc<Tree>,
     }
 
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            // Record ordering without panicking inside the task disposal boundary.
+            // Record ordering without panicking inside the task disposal
+            // boundary.
             if self.gauge.get() == 0 && Tree::child(&self.descendant).1 {
                 self.cancelled.fetch_add(1, Ordering::Relaxed);
             }
@@ -3039,6 +3109,7 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                     BEFORE_ABORT.with(|slot| {
                         *slot.borrow_mut() = Some(Box::new(move || {
                             assert!(!pool.is_stopped(), "the pool stopped before tree abort");
+
                             // A poll racing tree abort can drop the parent
                             // before cancellation reaches its descendant.
                             spin_until(
@@ -3048,13 +3119,15 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                         }));
                     });
                 }
+
                 let drops = &drops;
                 let cancelled = &cancelled;
                 let gauge = &gauge;
 
                 async move {
-                    // Build both wrappers directly so a shared gauge can check that the whole
-                    // subtree is cancelled before either future is destroyed.
+                    // Build both wrappers directly so a shared gauge can check
+                    // that the whole subtree is cancelled before either future
+                    // is destroyed.
                     let tree = Tree::child(&context.tree).0;
                     let descendant = Tree::child(&tree).0;
                     let mut handles = Vec::new();
@@ -3067,6 +3140,7 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                             gauge: gauge.clone(),
                             descendant: descendant.clone(),
                         };
+
                         let (started, ready) = oneshot::channel();
                         let (future, handle) = Handle::init(
                             async move {
@@ -3078,6 +3152,9 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                             context.shared.panicker.clone(),
                             tree,
                         );
+
+                        // A foreign registration leaves the first runnable in
+                        // the global queue.
                         let shared = context.shared.clone();
                         let pool = Arc::downgrade(&shared.pool);
                         if matches!(placement, Placement::Foreign) {
@@ -3106,6 +3183,8 @@ fn test_shutdown_cancels_tasks_before_destruction() {
                 }
             });
 
+            // Both futures saw the cancelled subtree and the finished metric
+            // when destroyed, and both handles resolve closed.
             let case = format!("workers={workers} placement={placement:?}");
             assert_eq!(drops.load(Ordering::Relaxed), 2, "{case}");
             assert_eq!(cancelled.load(Ordering::Relaxed), 2, "{case}");
@@ -3197,6 +3276,8 @@ fn test_spawn_refused_by_the_closed_task_set_is_disposed_on_its_caller() {
 fn test_dedicated_destructor_can_wait_for_pool_io_closure() {
     let (done, observed) = mpsc::channel();
     let kept = Runner::new(config()).start(|context| async move {
+        // The dedicated task's guard waits, when destroyed, for the receive's
+        // closure wake and reports whether it came.
         let (wake, woken) = mpsc::channel();
         let (started, starting) = oneshot::channel();
         context
@@ -3220,9 +3301,12 @@ fn test_dedicated_destructor_can_wait_for_pool_io_closure() {
             recv.poll_unpin(&mut TaskContext::from_waker(&signal))
                 .is_pending()
         );
+
         (recv, peer)
     });
 
+    // The destructor ran during shutdown, while the receive was still kept, so
+    // only worker zero's closure can have woken it.
     drop(kept);
     assert!(
         observed.recv_timeout(TEST_TIMEOUT).unwrap(),
@@ -3230,6 +3314,10 @@ fn test_dedicated_destructor_can_wait_for_pool_io_closure() {
     );
 }
 
+/// Shutdown waits for a dedicated or blocking reservation that a foreign thread
+/// still holds after the root has finished, and a task panic that thread
+/// publishes before releasing it does not replace the root's result, whether
+/// the root returned or failed.
 #[test]
 fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
     /// Signal the end of root execution before letting a late failure publish.
@@ -3264,6 +3352,8 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
             let (runner, waiting) = spawn_waiter(move || {
                 let result = catch_unwind(AssertUnwindSafe(|| {
                     Runner::new(config().with_catch_panics(false)).start(move |context| {
+                        // Take a reservation that only the publisher thread
+                        // releases.
                         let (owner, release_reservation): (
                             ReservationOwner,
                             Box<dyn FnOnce() + Send>,
@@ -3282,6 +3372,7 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
                                 Box::new(move || drop(reservation)),
                             )
                         };
+
                         let panicker = context.shared.panicker.clone();
                         let (dropped, root_dropped) = mpsc::channel();
                         let publisher = thread::spawn(move || {
@@ -3294,6 +3385,7 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
                             panicker.notify(Box::new("delayed worker failure"));
                             release_reservation();
                         });
+
                         metadata.send((owner, publisher)).unwrap();
 
                         RootWithLatePublisher {
@@ -3306,7 +3398,8 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
                 result.map_err(|panic| extract_panic_message(&*panic))
             });
 
-            // The root is finished, but its runner must wait for the late publisher.
+            // The root is finished, but its runner must wait for the late
+            // publisher.
             let (owner, publisher) = received.recv_timeout(TEST_TIMEOUT).unwrap();
             publication.recv_timeout(TEST_TIMEOUT).unwrap();
             assert_eq!(owner.count(), 1);
@@ -3314,7 +3407,8 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
                 .recv_timeout(TEST_TIMEOUT)
                 .expect("shutdown must wait for the reservation");
 
-            // Publish after root execution ends. It must not replace the root result.
+            // Publish after root execution ends. It must not replace the root
+            // result.
             release.send(()).unwrap();
             publisher.join().unwrap();
 
@@ -3327,6 +3421,8 @@ fn test_shutdown_waits_for_reservations_without_observing_late_panics() {
                 }
             );
 
+            // Shutdown returned only after the publisher released its
+            // reservation.
             assert_eq!(owner.count(), 0);
         }
     }
@@ -3867,13 +3963,18 @@ fn test_foreign_tls_destructor_can_wake_after_current_key_destruction() {
 fn test_partial_startup_failure_releases_all_workers() {
     let cases = [false, true]
         .map(|io| [false, true].map(|launch| [false, true].map(|catch| (io, launch, catch))));
+
     for (io, launch, catch) in cases.into_iter().flatten().flatten() {
+        // Fail the blocking I/O worker or the third pool worker, at launch or
+        // at startup.
         if io {
             BLOCKING_IO_FAIL.set(Some(launch));
         } else {
             POOL_FAIL_AT.set(Some((2, launch)));
         }
 
+        // Record whether the builder ran, and whether its capture was destroyed
+        // during an unwind.
         let called = Cell::new(false);
         let state = Arc::new(Mutex::new(None));
         let observer = UnwindObserver(state.clone());
@@ -3888,6 +3989,10 @@ fn test_partial_startup_failure_releases_all_workers() {
                 async {}
             });
         }));
+
+        // The runner fails with the injected error without calling the builder,
+        // drops the builder outside an unwind, releases its shared services,
+        // leaves no worker state on this thread, and frees every task cell.
         let panic = result.expect_err("partial startup must fail");
         assert!(extract_panic_message(&*panic).contains("injected"));
         assert!(!called.get());
@@ -3937,12 +4042,15 @@ fn test_network_and_storage_on_multiple_workers() {
 /// runner reads back every byte.
 #[test]
 fn test_shutdown_drains_queued_writes_on_every_ring() {
+    // Each worker's ring has a single slot, so later writes queue behind the
+    // first.
     let directory = config().storage_directory().clone();
     let cfg = config()
         .with_worker_threads(NZUsize!(2))
         .with_ring_size(NZU32!(1))
         .with_storage_queue_depth(NZU32!(1))
         .with_storage_directory(directory.clone());
+
     Runner::new(cfg.clone()).start(|context| async move {
         for actor in 0_u8..4 {
             let write = {
@@ -3957,6 +4065,7 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
                         // including submissions queued behind the single slot.
                         let _ = futures::poll!(&mut write);
                     }
+
                     pending::<()>().await;
                 }
             };
@@ -3973,6 +4082,8 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
         reschedule().await;
     });
 
+    // Shutdown completed every write, so a second runner over the same
+    // directory reads back every byte.
     assert!(directory.join("retained").is_dir());
     Runner::new(cfg).start(|context| async move {
         for actor in 0_u8..4 {
@@ -4162,15 +4273,21 @@ fn test_spinning_worker_sleeps_after_a_notified_spin() {
     });
 }
 
+/// A worker applies at most [`BATCH_SIZE`] messages from its mailbox in a turn,
+/// so a message queued behind a full batch waits for a later turn.
 #[test]
 fn test_worker_applies_at_most_a_batch_of_messages_per_turn() {
     Runner::new(config().with_worker_threads(NZUsize!(2))).start(|context| async move {
         let pool = &context.shared.pool;
+
+        // Hold worker one in a task while its mailbox fills.
         let (release, held) = mpsc::channel();
         let (_task, _) = spawn_elsewhere(&context, async move {
             held.recv_timeout(TEST_TIMEOUT).unwrap();
         });
 
+        // Fill a batch with cancellations of a waiter no request has, then
+        // queue a forward for that waiter behind them.
         let stale = stale_waiter();
         for _ in 0..BATCH_SIZE {
             assert!(pool.mailbox(1).send(Message::Cancel(stale)).is_ok());
@@ -4183,20 +4300,26 @@ fn test_worker_applies_at_most_a_batch_of_messages_per_turn() {
                 .is_ok()
         );
 
+        // When worker one parks after applying its first batch, record whether
+        // the forward is still unanswered and hand its reply back.
         let (checked, check) = oneshot::channel();
         on_next_park(pool, 1, ParkPoint::AfterMessages, move || {
             let pending = matches!(reply.try_recv(), Err(oneshot::error::TryRecvError::Empty));
             checked.send((pending, reply)).unwrap();
         });
 
+        // Release worker one to apply its mail.
         release.send(()).unwrap();
 
+        // The forward waited past the first batch.
         let (pending, reply) = check.await.unwrap();
         assert!(
             pending,
             "the forward exceeded the first turn's message budget"
         );
 
+        // A later turn applies it, and no request has the waiter, so it reports
+        // closure.
         assert!(matches!(reply.await, Ok(Err(Error::Closed))));
     });
 }
@@ -4371,13 +4494,17 @@ fn test_permit_released_after_cleanup_service_is_polled_before_waiting() {
 /// since task panics interrupt only a running root.
 #[test]
 fn test_task_panic_during_root_destruction_is_not_observed() {
+    /// A root, ready at once, that publishes a task panic when destroyed.
     struct PublishOnDrop(Option<Panicker>);
+
     impl Future for PublishOnDrop {
         type Output = u8;
+
         fn poll(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<u8> {
             Poll::Ready(7)
         }
     }
+
     impl Drop for PublishOnDrop {
         fn drop(&mut self) {
             self.0
@@ -4386,6 +4513,7 @@ fn test_task_panic_during_root_destruction_is_not_observed() {
                 .notify(Box::new("published during root destruction"));
         }
     }
+
     for workers in [1, 2] {
         let result = catch_unwind(AssertUnwindSafe(|| {
             Runner::new(
@@ -4395,6 +4523,8 @@ fn test_task_panic_during_root_destruction_is_not_observed() {
             )
             .start(|context| PublishOnDrop(Some(context.shared.panicker.clone())))
         }));
+
+        // The root's result stands, with one worker or two.
         assert_eq!(
             result.map_err(|panic| extract_panic_message(&*panic)),
             Ok(7)
@@ -4403,8 +4533,12 @@ fn test_task_panic_during_root_destruction_is_not_observed() {
 }
 
 /// Each pool worker contributes its pending requests to the aggregate gauge.
+/// Completing one worker's requests removes only its share, and shutdown
+/// returns the gauge to zero.
 #[test]
 fn test_pending_operations_gauge_returns_to_zero_across_workers() {
+    // Two one-byte receives wait on each socket. The local peer stays silent,
+    // so only the remote receives can complete.
     let (here, _local_peer) = UnixStream::pair().unwrap();
     let (there, mut remote_peer) = UnixStream::pair().unwrap();
     here.set_nonblocking(true).unwrap();
@@ -4416,17 +4550,22 @@ fn test_pending_operations_gauge_returns_to_zero_across_workers() {
             let _first = register_recv(here.clone());
             let _second = register_recv(here);
 
+            // Register the remote receives on worker one, and signal once that
+            // worker has submitted them and is about to wait.
             let (remote_serviced, remote_service) = oneshot::channel();
             let (handle, _) = spawn_elsewhere(&context, async move {
                 let there: Arc<OwnedFd> = Arc::new(there.into());
                 let first = register_recv(there.clone());
                 let second = register_recv(there);
                 when_current_worker_waits(move || remote_serviced.send(()).unwrap());
+
                 let (first, second) = futures::join!(first, second);
                 assert!(matches!(first.unwrap(), RequestOutput::Recv(Ok((_, 1)))));
                 assert!(matches!(second.unwrap(), RequestOutput::Recv(Ok((_, 1)))));
             });
 
+            // Signal once worker zero has submitted its receives and is about
+            // to wait, and unpark it so the root resumes.
             let (local_serviced, local_service) = oneshot::channel();
             let mailbox = context.shared.pool.mailbox(0).clone();
             when_current_worker_waits(move || {
@@ -4437,7 +4576,10 @@ fn test_pending_operations_gauge_returns_to_zero_across_workers() {
             local_service.await.unwrap();
             remote_service.await.unwrap();
 
+            // All four receives count while pending.
             assert_eq!(context.shared.pending_operations.get(), 4);
+
+            // Completing worker one's receives removes only its share.
             remote_peer.write_all(b"xy").unwrap();
             handle.await.unwrap();
             assert_eq!(context.shared.pending_operations.get(), 2);
@@ -4445,6 +4587,7 @@ fn test_pending_operations_gauge_returns_to_zero_across_workers() {
             context.shared.clone()
         });
 
+    // Shutdown released worker zero's pending receives.
     assert_eq!(shared.pending_operations.get(), 0);
 }
 
@@ -4679,16 +4822,24 @@ fn test_refused_wait_catches_up_before_the_next_poll(#[case] fail: bool) {
     let result = catch_unwind(AssertUnwindSafe(|| {
         let (fired, repolls) = (fired.clone(), repolls.clone());
         Runner::new(config()).start(|_| async move {
+            // A silent receive in the ring makes the turn after the first poll
+            // defer its kernel service.
             let (socket, _peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
             let _recv = register_recv(Arc::new(socket.into()));
+
             let mut hooked = false;
             poll_fn(|cx| {
+                // A later poll records whether the callback had run, then
+                // completes.
                 if mem::replace(&mut hooked, true) {
                     repolls.lock().push(fired.ran.load(Ordering::SeqCst));
                     return Poll::Ready(());
                 }
 
+                // Just before the worker waits, add a due timer, notify the
+                // worker's word so the wait is refused, and make the root
+                // ready.
                 let (root, fired) = (cx.waker().clone(), fired.clone());
                 when_current_worker_waits(move || {
                     assert_eq!(
@@ -4711,6 +4862,7 @@ fn test_refused_wait_catches_up_before_the_next_poll(#[case] fail: bool) {
 
     let repolls = mem::take(&mut *repolls.lock());
     if fail {
+        // The callback's failure ends the drive before another root poll.
         let panic = result.expect_err("the callback's failure must fail the runner");
         assert!(extract_panic_message(&*panic).contains("injected pool worker callback failure"));
         assert!(
@@ -4718,6 +4870,7 @@ fn test_refused_wait_catches_up_before_the_next_poll(#[case] fail: bool) {
             "the failed worker polled its root again"
         );
     } else {
+        // The callback ran before the root's second poll.
         result.unwrap();
         assert_eq!(repolls, [true], "the root was polled before the catch-up");
     }
@@ -4789,15 +4942,17 @@ fn test_paged_replay_survives_the_worker_that_issued_its_reads_closing(
     });
 }
 
-/// Direct reads registered on a dedicated worker complete when a plain thread observes them while
-/// that worker lives. A pending handle does not keep the worker alive, so a handle first observed
-/// after the worker finished its cleanup, or after the runner shut down, reports closure.
+/// Direct reads registered on a dedicated worker complete when a plain thread
+/// observes them while that worker lives. A pending handle does not keep the
+/// worker alive, so a handle first observed after the worker finished its
+/// cleanup, or after the runner shut down, reports closure.
 #[test]
 #[allow(clippy::async_yields_async)]
 fn test_direct_reads_outlive_their_origin_worker() {
     static RANGES: [(u64, usize); 4] = [(0, 4096), (100, 5000), (4096, 0), (8000, 4288)];
     let unobserved = Runner::new(config()).start(|context| async move {
-        // A blob of three blocks of patterned bytes, and a check of a batch's buffers against it.
+        // A blob of three blocks of patterned bytes, and a check of a batch's
+        // buffers against it.
         let data: Vec<u8> = (0..3 * 4096).map(|i| (i % 251) as u8).collect();
         let check = |bufs: Vec<IoBufsMut>| {
             for (bufs, &(offset, len)) in bufs.into_iter().zip(&RANGES) {
@@ -4805,13 +4960,16 @@ fn test_direct_reads_outlive_their_origin_worker() {
                 assert_eq!(bufs.coalesce().as_ref(), &data[offset..offset + len]);
             }
         };
+
         let (blob, _) = context.open("partition", b"direct").await.unwrap();
         blob.write_at(0, data.clone(), WriteOptions::default())
             .await
             .unwrap();
+
         let blob = Arc::new(blob);
 
-        // Observed from a plain thread while the origin worker services the reads.
+        // Observed from a plain thread while the origin worker services the
+        // reads.
         let origin = blob.clone();
         let bufs = context
             .child("alive")
@@ -4820,14 +4978,17 @@ fn test_direct_reads_outlive_their_origin_worker() {
                 let handle = origin
                     .start_read_many(&RANGES, ReadOptions::DONT_CACHE)
                     .await;
+
                 let observer = thread::spawn(move || block_on(handle));
                 while !observer.is_finished() {
                     context.sleep(Duration::from_millis(1)).await;
                 }
+
                 observer.join().unwrap()
             })
             .await
             .unwrap();
+
         check(bufs.unwrap());
 
         // First observed after the origin worker finished its cleanup.
@@ -4847,7 +5008,8 @@ fn test_direct_reads_outlive_their_origin_worker() {
         // its cleanup.
         until_dedicated(&context).await;
 
-        // The reads were never observed while their origin lived, so they report closure.
+        // The reads were never observed while their origin lived, so they
+        // report closure.
         let result = thread::spawn(move || block_on(handle)).join().unwrap();
         assert!(matches!(result, Err(Error::ReadFailed)));
 
@@ -4855,7 +5017,8 @@ fn test_direct_reads_outlive_their_origin_worker() {
         blob.start_read_many(&RANGES, ReadOptions::DONT_CACHE).await
     });
 
-    // The runner shut down before the handle was first polled, so it reports closure.
+    // The runner shut down before the handle was first polled, so it reports
+    // closure.
     assert!(matches!(block_on(unobserved), Err(Error::ReadFailed)));
 }
 
@@ -4866,10 +5029,13 @@ fn test_direct_reads_outlive_their_origin_worker() {
 fn test_gates_close_before_task_set() {
     let observed = Arc::new(Mutex::new(None));
     Runner::new(config()).start(|_| {
+        // Worker zero runs the builder on this thread, so it records the gate
+        // states when it closes the task set.
         TASK_SET_CLOSED.with(|slot| *slot.borrow_mut() = Some(observed.clone()));
         async {}
     });
 
+    // Both the dedicated gate and the blocking pool were already closed.
     assert_eq!(*observed.lock(), Some((true, true)));
 }
 
@@ -4882,10 +5048,13 @@ fn test_expired_sleep_created_during_root_construction_completes_on_first_poll()
         // first poll relies on Worker::drive sampling the clock after build().
         let duration = Duration::from_millis(2);
         let mut sleep = Box::pin(context.sleep(duration));
+
+        // Block the builder until the deadline has passed.
         let expires_by = Instant::now() + duration;
         thread::sleep(expires_by.saturating_duration_since(Instant::now()));
 
         async move {
+            // The root's first poll finds the sleep expired.
             assert!(
                 sleep.as_mut().now_or_never().is_some(),
                 "already-expired sleep created during root construction must complete on first poll"
@@ -4898,6 +5067,7 @@ fn test_expired_sleep_created_during_root_construction_completes_on_first_poll()
 /// running metric so retained contexts observe zero running root tasks.
 #[test]
 fn test_root_running_metric_finishes_on_exit() {
+    // A normal exit leaves the root's gauge at zero.
     let context = Runner::new(config()).start(|context| async move { context });
     assert_eq!(
         context
@@ -4909,6 +5079,7 @@ fn test_root_running_metric_finishes_on_exit() {
         0
     );
 
+    // A failing root hands out its gauge before it panics.
     let gauge = Arc::new(Mutex::new(None::<raw::Gauge>));
     let slot = gauge.clone();
     let result = catch_unwind(AssertUnwindSafe(move || {
@@ -4926,6 +5097,7 @@ fn test_root_running_metric_finishes_on_exit() {
         });
     }));
 
+    // Exiting through the panic also finishes the metric.
     assert!(result.is_err());
     assert_eq!(gauge.lock().as_ref().unwrap().get(), 0);
 }

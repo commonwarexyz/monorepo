@@ -153,13 +153,20 @@ mod tests {
         );
     }
 
+    /// [`Deferred::run`] drops wakers and retired owners before it sends
+    /// completions and forwarded results, so a receiver woken by a send sees
+    /// the request's buffers already destroyed. A panicking waker drop is
+    /// retained without skipping the rest of the batch.
     #[test]
     fn test_deferred_releases_owners_before_notifying_receivers() {
+        // Each receiver records its wake in the shared event log.
         let events = Events::default();
         let (synced, mut sync) = oneshot::channel();
         let (forwarded, mut forward) = oneshot::channel();
         observe(&mut sync, &events, "sync");
         observe(&mut forward, &events, "forward");
+
+        // The retired send buffer records its destruction in the same log.
         let (socket, _peer) = UnixStream::pair().unwrap();
         let owner = Bytes::from_owner(DropEvent(events.clone(), "owner"));
         let mut deferred = Deferred {
@@ -178,21 +185,27 @@ mod tests {
         let mut panics = Panics::default();
         deferred.run(&mut panics);
 
+        // The first drop's panic is retained for the caller.
         assert_eq!(
             panics.take().unwrap().downcast_ref::<&str>(),
             Some(&"first deferred drop failed")
         );
 
+        // Every lane drained, and the owner was destroyed after both waker
+        // drops but before either receiver was woken.
         assert!(deferred.is_empty());
         assert_eq!(
             *events.lock(),
             ["panicking drop", "second drop", "owner", "sync", "forward"]
         );
 
+        // Both receivers got the values that were deferred for them.
         assert!(matches!(sync.try_recv(), Ok(Ok(()))));
         assert!(matches!(forward.try_recv(), Ok(Err(Error::Closed))));
     }
 
+    /// A wake that panics does not stop [`Deferred::run`] from running the
+    /// remaining wakes in the batch, and its panic is retained exactly once.
     #[test]
     fn test_callback_failure_does_not_skip_siblings() {
         /// Record a wake before optionally panicking so later callbacks remain
@@ -211,6 +224,7 @@ mod tests {
             }
         }
 
+        // The first waker panics and the second does not.
         let calls = Arc::new(AtomicUsize::new(0));
         let callbacks = [true, false].map(|panics| {
             waker(Arc::new(Callback {
@@ -229,9 +243,11 @@ mod tests {
         // The first wake fails, but the rest of the batch must still run.
         deferred.run(&mut panics);
 
+        // Both wakes ran and the batch is empty.
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(deferred.is_empty());
 
+        // Only the first panic was retained.
         assert_eq!(
             panics.take().unwrap().downcast_ref::<&str>(),
             Some(&"wake failed")

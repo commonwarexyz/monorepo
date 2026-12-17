@@ -750,6 +750,9 @@ mod tests {
         );
     }
 
+    /// A receive that gets only part of its bytes before the read timeout fails
+    /// with [`Error::Timeout`], exposes none of the partial bytes, and leaves
+    /// the stream refusing later receives.
     #[test]
     fn test_read_timeout_with_partial_data() {
         iouring::Runner::default().start(|context| async move {
@@ -771,13 +774,15 @@ mod tests {
                 let result = stream.recv(100).await;
                 let elapsed = start.elapsed();
 
-                // Failed buffered reads expose no partial data and cannot resume.
+                // Failed buffered reads expose no partial data and cannot
+                // resume.
                 assert!(stream.peek(100).is_empty());
                 assert!(matches!(stream.recv(1).await, Err(Error::Closed)));
 
                 (result, elapsed)
             });
 
+            // Send fewer bytes than the reader asks for.
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
             sink.send([1u8, 2, 3, 4, 5].as_slice()).await.unwrap();
 
@@ -787,24 +792,35 @@ mod tests {
                 .expect("read timeout did not fire within TEST_TIMEOUT")
                 .unwrap();
 
+            // The receive failed with a timeout no earlier than the deadline.
             assert!(matches!(result, Err(Error::Timeout)));
             assert!(elapsed >= op_timeout);
             assert!(elapsed < TEST_TIMEOUT);
         });
     }
 
+    /// A receive that needs a second refill carries the deadline it computed at
+    /// its start into that refill. Once the worker's service time reaches that
+    /// deadline, the refill times out on admission without consuming the byte
+    /// the peer sent.
     #[test]
     fn test_carried_receive_deadline_completes_without_rescheduling() {
         iouring::Runner::default().start(|context| async move {
             let timeout = TEST_TIMEOUT;
             let (socket, mut peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
+
+            // The observer reads the socket directly to see what the stream has
+            // consumed.
             let mut observer = socket.try_clone().unwrap();
             let mut stream = Stream::new(Arc::new(socket.into()), timeout, 8);
+
+            // The waker signals when the first refill completes.
             let (ready_tx, ready_rx) = oneshot::channel();
             let waker = Waker::from(Arc::new(Notify(Mutex::new(Some(ready_tx)))));
             let mut cx = Context::from_waker(&waker);
 
+            // One byte completes the first refill but not the two-byte receive.
             peer.write_all(b"x").unwrap();
             {
                 let mut receive = pin!(stream.recv(2));
@@ -818,6 +834,7 @@ mod tests {
                     .expect("first refill did not complete")
                     .unwrap();
 
+                // The first refill consumed the only byte in the socket.
                 assert_eq!(
                     observer.read(&mut [0]).unwrap_err().kind(),
                     io::ErrorKind::WouldBlock
@@ -840,12 +857,16 @@ mod tests {
                 assert!(matches!(second, Poll::Ready(Err(Error::Timeout))));
             }
 
+            // The second byte is still in the socket.
             let mut remaining = [0];
             assert_eq!(observer.read(&mut remaining).unwrap(), 1);
             assert_eq!(&remaining, b"y");
         });
     }
 
+    /// With a zero read buffer size, a stream never allocates or fills an
+    /// internal buffer, so each receive takes only the bytes it asks for and
+    /// leaves the rest in the socket.
     #[test]
     fn test_unbuffered_mode() {
         iouring::Runner::default().start(|_| async move {
@@ -876,6 +897,7 @@ mod tests {
             assert!(stream.buffer.is_empty());
             assert!(stream.peek(100).is_empty());
 
+            // Each receive returned its own half of the payload, in order.
             assert_eq!(buf1.coalesce(), &[1u8, 2, 3, 4, 5]);
             assert_eq!(buf2.coalesce(), &[6u8, 7, 8, 9, 10]);
         });
@@ -983,6 +1005,8 @@ mod tests {
         });
     }
 
+    /// A receive at least as large as the internal buffer reads directly into
+    /// its own buffer and leaves the internal buffer empty.
     #[test]
     fn test_large_recv_skips_internal_buffer() {
         iouring::Runner::default().start(|context| async move {
@@ -1008,6 +1032,7 @@ mod tests {
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
             sink.send(expected).await.unwrap();
 
+            // The reader received the whole payload.
             assert_eq!(reader.await.unwrap().coalesce(), expected);
         });
     }
@@ -1042,8 +1067,11 @@ mod tests {
         });
     }
 
+    /// Dialing an IPv6 loopback address connects from the IPv6 loopback and
+    /// delivers what the dialer sends.
     #[test]
     fn test_dial_ipv6_loopback() {
+        // A host without IPv6 loopback skips the test.
         let listener = match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
             Ok(listener) => listener,
             Err(error)
@@ -1057,6 +1085,7 @@ mod tests {
             Err(error) => panic!("failed to bind IPv6 loopback: {error}"),
         };
 
+        // Dial and send one byte before the runner shuts down.
         let address = listener.local_addr().unwrap();
         iouring::Runner::default().start(|_| async move {
             let network = Network::new(Config::default());
@@ -1064,6 +1093,8 @@ mod tests {
             sink.send(b"x".as_slice()).await.unwrap();
         });
 
+        // The connection is already queued, so a nonblocking accept finds it.
+        // It came from the IPv6 loopback and carries the byte.
         listener.set_nonblocking(true).unwrap();
         let (mut peer, address) = listener.accept().unwrap();
         assert_eq!(address.ip(), Ipv6Addr::LOCALHOST);

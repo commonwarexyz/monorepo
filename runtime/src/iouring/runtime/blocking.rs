@@ -1190,6 +1190,14 @@ mod tests {
         });
     }
 
+    /// A blocking task still running at shutdown keeps working storage I/O
+    /// after worker zero closes its own I/O and while it waits for the blocking
+    /// pool. A read the aborted task polls to completion returns its data, and
+    /// a write it registers before yielding still reaches the file before the
+    /// runner returns.
+    ///
+    /// The root returns a pending receive whose waker tells the task when
+    /// worker zero closes its own I/O.
     #[test]
     fn test_blocking_task_io_works_while_the_pool_shuts_down() {
         let cfg = config();
@@ -1198,12 +1206,17 @@ mod tests {
         let kept = Runner::new(cfg).start(|context| async move {
             let (entered, entering) = oneshot::channel();
             let (waker, closed) = signal(None, false);
+
+            // Worker zero signals when it waits for the blocking pool.
             let waiting = arm_waiter();
             spawn(&context, move |context| async move {
                 let (blob, _) = context.open("partition", b"busy").await.unwrap();
                 blob.write_at(0, b"early", WriteOptions::default())
                     .await
                     .unwrap();
+
+                // Wait on this thread until worker zero closes its own I/O, by
+                // which time both pools are closed.
                 entered.send(()).unwrap();
                 closed.recv_timeout(TEST_TIMEOUT).unwrap();
                 assert!(context.shared.blocking.state().closed && context.shared.pool.is_stopped());
@@ -1230,6 +1243,8 @@ mod tests {
             pending_recv(waker)
         });
 
+        // The read saw the first write, and the write registered during
+        // shutdown finished before the runner returned.
         drop(kept);
         let bytes = read_outcome.recv_timeout(TEST_TIMEOUT).unwrap();
         assert_eq!(bytes.coalesce().as_ref(), b"early");
@@ -1468,14 +1483,22 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// The runner does not return until the blocking I/O worker exits, even
+    /// after every task and blocking thread has finished and worker zero has
+    /// reached the join.
     #[test]
     fn test_runner_waits_for_the_blocking_io_worker() {
         let (metadata, received) = mpsc::channel();
         let released = Arc::new(AtomicBool::new(false));
+
+        // The runner thread signals right before it joins the blocking I/O
+        // worker, and checks on return that the test released that worker.
         let (runner, joining) = spawn_io_join_waiter({
             let released = released.clone();
             move || {
                 Runner::new(config()).start(|context| async move {
+                    // The blocking I/O worker stays inside a waker until the
+                    // returned sender drops.
                     let release = spawn(&context, |_| async { hold_io(false).1 })
                         .await
                         .unwrap();
@@ -1504,6 +1527,9 @@ mod tests {
 
         assert!(!runner.is_finished());
         assert!(shared.upgrade().is_some());
+
+        // Releasing the blocking I/O worker lets the runner finish and drop
+        // every service.
         released.store(true, Ordering::Release);
         drop(release);
         runner.join().unwrap();
@@ -1993,18 +2019,23 @@ mod tests {
         });
     }
 
+    /// The runner waits in `Pool::wait` for a blocking thread that has given up
+    /// its slot to exit, even though every task has finished.
     #[test]
     fn test_runner_waits_for_blocking_threads_to_exit() {
         let (paused, pausing) = mpsc::channel();
         let (release, released) = mpsc::channel::<()>();
         let (metadata, received) = mpsc::channel();
         let exited = Arc::new(AtomicBool::new(false));
+
+        // The runner thread signals when it waits for the pool, and checks on
+        // return that the test released the held thread.
         let (runner, waiting) = spawn_waiter({
             let exited = exited.clone();
             move || {
                 let fault = Runner::new(config()).start(|context| async move {
+                    // Start one blocking thread and let it go idle.
                     spawn(&context, |_| async {}).await.unwrap();
-
                     until_blocking_idle(&context).await;
 
                     // Hold the idle thread once closure wakes it to exit.
@@ -2037,12 +2068,14 @@ mod tests {
             .recv_timeout(TEST_TIMEOUT)
             .expect("the runner must wait for blocking threads to exit");
 
+        // The thread gave up its slot but still counts as live.
         assert!(!runner.is_finished());
         {
             let state = pool.state();
             assert_eq!((state.reservations, state.slots, state.threads), (0, 0, 1));
         }
 
+        // Releasing the thread lets it exit and the runner return.
         exited.store(true, Ordering::Release);
         release.send(()).unwrap();
         drop(runner.join().unwrap());
@@ -2117,6 +2150,7 @@ mod tests {
         let (started, starting) = mpsc::channel();
         Runner::new(config().with_catch_panics(true)).start(|context| async move {
             let task = spawn(&context, move |_| async move {
+                // Destroying the task starts a sync and hands it to the test.
                 let _sync = OnDrop::new(move || {
                     let _ = started.send(start_sync(SyncRequest::new(file)));
                 });
@@ -2129,6 +2163,7 @@ mod tests {
             assert!(matches!(task.await, Err(Error::Closed)));
         });
 
+        // The sync already finished when the runner returned.
         let sync = starting.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(matches!(sync.now_or_never(), Some(Ok(Ok(())))));
         fs::remove_dir_all(directory).unwrap();

@@ -670,6 +670,8 @@ pub(crate) mod tests {
         assert!(polled.is_pending());
         drop(waker);
 
+        // The second poll takes the result sent during it and discards it as
+        // sent after the release.
         let polled = proxied.poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Ready(Err(Error::Closed))));
     }
@@ -689,12 +691,15 @@ pub(crate) mod tests {
         assert!(proxied.poll(&mut Context::from_waker(&waker)).is_pending());
         drop(waker);
 
+        // The drop releases the request, then the waker's panic reaches the
+        // dropping thread.
         let panic = catch_unwind(AssertUnwindSafe(|| drop(proxied))).unwrap_err();
         assert_eq!(
             panic.downcast_ref::<&str>(),
             Some(&"waker destructor failed")
         );
 
+        // The mailbox holds the admission followed by its release.
         let mut messages = Vec::new();
         assert!(mailbox.take(&mut messages));
         assert!(matches!(
@@ -705,6 +710,7 @@ pub(crate) mod tests {
             ]
         ));
 
+        // The ticket is already released, so the scope sends nothing more.
         drop(scope);
         assert!(!mailbox.has_mail());
     }

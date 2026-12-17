@@ -646,6 +646,9 @@ pub mod tests {
         }
     }
 
+    /// When the clone a poll makes of its waker installs an equivalent waker
+    /// for the same operation, one waker is left over. The worker drops it in
+    /// its next deferred batch, not during the poll that displaced it.
     #[test]
     fn test_clone_installing_an_equivalent_waker_defers_the_extra_drop() {
         runner().start(|_| async {
@@ -656,12 +659,15 @@ pub mod tests {
                 ..Reentrant::default()
             });
 
+            // The poll's clone installs an equivalent waker for this operation
+            // outside the worker borrow.
             INSTALL_DURING_CLONE.set(Some((operation.key(), callbacks.waker())));
             let waker = callbacks.waker();
             let mut cx = Context::from_waker(&waker);
             assert!(operation.poll_unpin(&mut cx).is_pending());
             assert_eq!(callbacks.drops.load(Ordering::Relaxed), 0);
 
+            // The next worker turn runs the deferred drop.
             reschedule().await;
             assert_eq!(callbacks.drops.load(Ordering::Relaxed), 1);
         });
@@ -1151,6 +1157,10 @@ pub mod tests {
         });
     }
 
+    /// Dropping a receive on a foreign thread releases its registration on the
+    /// owning worker, whether the receive is queued or in flight and whether
+    /// its observer was never forwarded, had just queued forwarding, or was
+    /// already promoted by the owner.
     #[test]
     fn test_foreign_drop_releases_registration() {
         runner().start(|_| async {
@@ -1188,6 +1198,7 @@ pub mod tests {
                         Some(true) => {
                             let operation =
                                 poll_on_foreign_thread(operation, Waker::noop().clone());
+
                             reschedule().await;
                             thread::spawn(move || drop(operation)).join().unwrap();
                         }
