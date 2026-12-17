@@ -123,10 +123,8 @@ Clabby</a></div>
         freed blocks themselves, pulling cache lines across cores on
         remote frees. Others hold onto memory long after a burst ends,
         or scatter allocations across 2 MiB huge pages so whole pages
-        rarely come back. Because they map new arenas as a process
-        grows, they also cannot enforce a hard upfront memory ceiling
-        without falling back to fresh OS mappings, and shipping one in
-        Rust meant maintaining a vendored C build.</p>
+        rarely come back. On top of that, shipping an off-the-shelf C
+        allocator in Rust meant maintaining a vendored C build.</p>
         <p>So we built <a
         href="https://github.com/commonwarexyz/monorepo/tree/main/allocator/src/mailloc"><code>mailloc</code></a>
         (pronounced “mail-lock”), a pure-Rust allocator that takes its
@@ -157,8 +155,9 @@ Clabby</a></div>
         addresses on paper, so the uncommitted middle stays inaccessible
         and uses zero physical memory until the program actually grows
         into it. Single chunks grow upward from the low end while
-        multi-chunk runs grow downward from the high end, keeping large
-        buffers from fragmenting small slabs.</p>
+        multi-chunk runs grow downward from the high end, keeping
+        long-lived small slabs from fragmenting the space large buffers
+        need.</p>
         <figure class="rts-widget" id="rts-fig1">
           <div class="rts-widget-head">
             <span class="rts-widget-title">One reservation on Linux (schematic)</span>
@@ -323,7 +322,9 @@ Clabby</a></div>
         memory at peak. Across the other seven Rust workloads,
         <code>mailloc</code> averaged 7% higher throughput than
         <code>mimalloc</code>. Across all five tested allocators, it
-        posted the highest median on six of the eight workloads.</p>
+        posted the highest median throughput on six of the eight
+        workloads, though <code>jemalloc</code> and the system allocator
+        used less peak memory still.</p>
         <p>Cross-thread traffic does not guarantee a win. In a synthetic
         one-way channel benchmark (<code>channel 1 pair</code>), one
         thread allocates blocks ranging from 32 to 512 bytes and sends
@@ -434,13 +435,17 @@ Clabby</a></div>
         maintaining a vendored C build or leaving performance on the
         table. <code>mimalloc</code> remains the default in <a
         href="https://github.com/commonwarexyz/monorepo/tree/main/allocator"><code>commonware-allocator</code></a>
-        while <code>mailloc</code> matures at <code>WIP</code> stability
-        on 64-bit Linux and macOS. If you want to dig deeper into the
-        design, concurrency tests, or full benchmark results, read <a
+        while <code>mailloc</code> matures at <a
+        href="https://github.com/commonwarexyz/monorepo#stability"><code>WIP</code>
+        stability</a> on 64-bit Linux and macOS. If you want to dig
+        deeper into the design, concurrency tests, or full benchmark
+        results, read <a
         href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/DESIGN.md"><code>DESIGN.md</code></a>
         and <a
-        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>
-        and give it a try.</p>
+        href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>,
+        or <a
+        href="https://github.com/commonwarexyz/monorepo/tree/main/allocator/mailloc#mailloc">give
+        it a try</a>.</p>
         <script type="module" src="return-to-sender.js"></script>
         <div id="footer-placeholder"></div>
         <script src="/shared.js"></script>
