@@ -228,7 +228,7 @@ jobs:
     strategy:
       matrix:
         include:
-          # Runtime, utils, p2p, and cryptography use strict Stacked Borrows and leak checks.
+          # The core group uses strict Stacked Borrows and leak checks.
           - { group: core, partition: 1, partitions: 12 }
           - { group: core, partition: 2, partitions: 12 }
           - { group: core, partition: 3, partitions: 12 }
@@ -275,7 +275,7 @@ jobs:
       run: |
         case "${{ matrix.group }}" in
           core)
-            just miri -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+            just miri -p commonware-coding -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
             ;;
           mailloc)
             just -f allocator/justfile mailloc-miri --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
