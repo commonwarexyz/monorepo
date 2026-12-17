@@ -178,7 +178,10 @@ pub struct Actor<
     dirty_view: Option<View>,
     last_signed: Option<(u64, View)>,
 
-    // A successful verdict tells the resolver where to find the original proof.
+    // Keep the entry proof for timeout retries and one recent notarization for
+    // certification. A late verdict can fetch the original proof by its offset.
+    entry: Option<Certificate<S, D>>,
+    recent: Option<Notarization<S, D>>,
     pending: BTreeMap<View, Location>,
 
     mailbox_receiver: mailbox::Receiver<Message<S, D>>,
@@ -269,6 +272,8 @@ impl<
                 journal: None,
                 dirty_view: None,
                 last_signed: None,
+                entry: None,
+                recent: None,
                 pending: BTreeMap::new(),
 
                 mailbox_receiver,
@@ -653,9 +658,9 @@ impl<
     /// Insert each certificate once. Only a new live insertion is journaled and broadcast.
     fn record_certificate(&mut self, certificate: &Certificate<S, D>) -> bool {
         let (added, equivocator) = match certificate {
-            Certificate::Notarization(n) => self.state.add_notarization(n.clone()),
-            Certificate::Nullification(n) => (self.state.add_nullification(n.clone()), None),
-            Certificate::Finalization(f) => self.state.add_finalization(f.clone()),
+            Certificate::Notarization(n) => self.state.add_notarization(n),
+            Certificate::Nullification(n) => (self.state.add_nullification(n), None),
+            Certificate::Finalization(f) => self.state.add_finalization(f),
         };
         self.block_equivocator(equivocator);
         added
@@ -663,12 +668,20 @@ impl<
 
     /// Index the same record on live insertion and replay.
     fn index_certificate(&mut self, certificate: &Certificate<S, D>, location: Location) -> Update {
+        // A late proof can improve a retry even if it did not advance the view.
+        // A notarization can become the entry proof only once it certifies.
+        if !matches!(certificate, Certificate::Notarization(_))
+            && self.state.get_best_certificate() == Some((certificate.view(), certificate.kind()))
+        {
+            self.entry = Some(certificate.clone());
+        }
         match certificate {
             Certificate::Notarization(n) => {
                 // A late proof covered by finalization cannot receive a certification verdict.
                 let view = n.view();
                 if view > self.state.last_finalized() {
                     self.pending.insert(view, location);
+                    self.recent = Some(n.clone());
                 }
                 Update::Notarization(view)
             }
@@ -677,18 +690,45 @@ impl<
         }
     }
 
-    fn verdict(&mut self, view: View, success: bool) -> Verdict<S, D> {
-        let notarization = self
-            .state
-            .certified(view, success)
-            .expect("certifying an unknown view");
+    /// Replay visits a view's notarization before its verdict, so only live, delayed
+    /// certification can miss the recent proof.
+    async fn verdict(&mut self, view: View, success: bool) -> Verdict<S, D> {
+        self.state.certified(view, success);
         let location = self
             .pending
             .remove(&view)
             .expect("missing notarization location");
+        let recent = self.recent.take_if(|n| n.view() == view);
+        if !success {
+            return Verdict {
+                view,
+                certified: None,
+            };
+        }
+
+        let notarization = if let Some(n) = recent {
+            n
+        } else {
+            let journal = self
+                .journal
+                .as_ref()
+                .expect("replayed verdict must follow its notarization");
+            let artifact = journal
+                .get(location.section, location.offset)
+                .await
+                .expect("unable to read notarization");
+            let Artifact::Notarization(n) = artifact else {
+                panic!("notarization location must name a notarization");
+            };
+            assert_eq!(n.view(), view);
+            n
+        };
+        if self.state.get_best_certificate() == Some((view, CertificateKind::Notarization)) {
+            self.entry = Some(Certificate::Notarization(notarization.clone()));
+        }
         Verdict {
             view,
-            certified: success.then_some((location, notarization)),
+            certified: Some((location, notarization)),
         }
     }
 
@@ -870,7 +910,7 @@ impl<
         if !certified {
             warn!(?round, "proposal failed certification");
         }
-        let verdict = self.verdict(round.view(), certified);
+        let verdict = self.verdict(round.view(), certified).await;
 
         // A lost verdict leaves the notarization eligible for certification on restart.
         (self, _) = self
@@ -982,7 +1022,7 @@ impl<
             self.publish_vote(batcher, vote_sender, Vote::Nullify(nullify));
 
             // A retry also helps peers enter this view.
-            if retry && let Some(entry) = self.state.get_best_certificate() {
+            if retry && let Some(entry) = &self.entry {
                 self.broadcast_certificate(certificate_sender, entry.kind(), entry.encode_iobufs());
             }
         }
@@ -1084,7 +1124,7 @@ impl<
                     continue;
                 }
                 Artifact::Certification(round, success) => {
-                    let verdict = self.verdict(round.view(), success);
+                    let verdict = self.verdict(round.view(), success).await;
                     self.report_verdict(resolver, verdict);
                     continue;
                 }
@@ -1158,6 +1198,7 @@ impl<
             let finalization = self.state.set_floor(floor)?;
             let certificate = Certificate::Finalization(finalization.clone());
             resolver.updated(Update::received(&certificate));
+            self.entry = Some(certificate);
             self.reporter
                 .report(Activity::Finalization(finalization.clone()));
             Some(finalization)
