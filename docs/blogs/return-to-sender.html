@@ -306,12 +306,14 @@ Clabby</a></div>
         per allocator in rotating order. We compared per-workload
         medians against our vendored <code>mimalloc</code> 3.5.3 and
         took the geometric mean of those ratios.</p>
-        <img src="/imgs/return-to-sender-apps.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired horizontal bar chart comparing mailloc with mimalloc across all eight Rust application workloads in warm throughput change and peak resident set size (RSS) change.">
+        <div class="image-container">
+        <img src="/imgs/return-to-sender-apps.svg" alt="Paired horizontal bar chart comparing mailloc with mimalloc across all eight Rust application workloads in warm throughput change and peak resident set size (RSS) change.">
         <div class="image-caption">
         <p>Figure 4. Warm throughput and peak resident set size (RSS)
         relative to <code>mimalloc</code> on eight Rust application
         workloads. Across the suite, <code>mailloc</code> ran 17% faster
         with 32% less peak memory.</p>
+        </div>
         </div>
         <p>The biggest jump came in a Rayon pipeline that builds, sorts,
         and groups 1.2 million records across worker threads before the
@@ -345,12 +347,14 @@ Clabby</a></div>
         <code>xmalloc-testN</code> by 8.7%, and <code>mimalloc</code>
         posted lower median runtimes on <code>mstressN</code> and
         <code>sh6benchN</code> with overlapping observed ranges.</p>
-        <img src="/imgs/return-to-sender-memory.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
+        <div class="image-container">
+        <img src="/imgs/return-to-sender-memory.svg" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
         <div class="image-caption">
         <p>Figure 5. Resident memory above the pre-test baseline on a
         common 0–280 MiB scale across the three development memory
         workloads. The whisker on <code>mailloc</code> shows the 95%
         bootstrap interval for the median.</p>
+        </div>
         </div>
         <p>We also measured how much memory a process kept after freeing
         256 MiB of 1 KiB blocks. We waited 400 ms, ran 10,000 small

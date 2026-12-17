@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 260" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="520" viewBox="0 0 820 260" role="img" aria-labelledby="title description">
   <title id="title">Retained memory across three development workloads</title>
   <desc id="description">Three-panel bar chart on a common 0 to 280 MiB scale comparing retained resident memory above pre-test baseline across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system. After the burst and settle window, system holds 0.2 MiB, mailloc holds 10.7 MiB (95% bootstrap interval 10.7 to 55.7 MiB), and mimalloc, jemalloc, and snmalloc each remain above 260 MiB. On half freed all four custom allocators are within 4 MiB of each other. On phase churn mailloc holds the most at 184.2 MiB.</desc>
   <rect width="820" height="260" fill="#fff"/>

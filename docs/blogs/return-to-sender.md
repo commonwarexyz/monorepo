@@ -148,12 +148,14 @@ Figure 3. Watch four allocations of three chunks pack into Huge Page 0 before th
 
 We tuned `mailloc` on 52 synthetic workloads, then measured it on two Linux suites (eight Rust application workloads and 27 C and C++ benchmark cases), taking ten samples per allocator in rotating order. We compared per-workload medians against our vendored `mimalloc` 3.5.3 and took the geometric mean of those ratios.
 
+::: {.image-container}
 ```{=html}
-<img src="/imgs/return-to-sender-apps.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Paired horizontal bar chart comparing mailloc with mimalloc across all eight Rust application workloads in warm throughput change and peak resident set size (RSS) change.">
+<img src="/imgs/return-to-sender-apps.svg" alt="Paired horizontal bar chart comparing mailloc with mimalloc across all eight Rust application workloads in warm throughput change and peak resident set size (RSS) change.">
 ```
 
 ::: {.image-caption}
 Figure 4. Warm throughput and peak resident set size (RSS) relative to `mimalloc` on eight Rust application workloads. Across the suite, `mailloc` ran 17% faster with 32% less peak memory.
+:::
 :::
 
 The biggest jump came in a Rayon pipeline that builds, sorts, and groups 1.2 million records across worker threads before the caller thread drops the groups. With `mailloc`, throughput reached 2.80 million records per second, up from 1.33 million with `mimalloc` (2.11×), while using 10% less memory at peak. Across the other seven Rust workloads, `mailloc` averaged 7% higher throughput than `mimalloc`. Across all five tested allocators, it posted the highest median on six of the eight workloads.
@@ -162,12 +164,14 @@ Cross-thread traffic does not guarantee a win. In a synthetic one-way channel be
 
 We also tested `mailloc`, `mimalloc`, `snmalloc`, and `jemalloc` across 27 C and C++ benchmark cases from `mimalloc-bench`. `mailloc` ran about 2% faster than `mimalloc` (ahead of `snmalloc` at 0.94× and `jemalloc` at 0.82×) and used 31% less memory at peak, the lowest geometric mean footprint of the four. `jemalloc` still beat `mailloc` on `xmalloc-testN` by 8.7%, and `mimalloc` posted lower median runtimes on `mstressN` and `sh6benchN` with overlapping observed ranges.
 
+::: {.image-container}
 ```{=html}
-<img src="/imgs/return-to-sender-memory.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
+<img src="/imgs/return-to-sender-memory.svg" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
 ```
 
 ::: {.image-caption}
 Figure 5. Resident memory above the pre-test baseline on a common 0–280 MiB scale across the three development memory workloads. The whisker on `mailloc` shows the 95% bootstrap interval for the median.
+:::
 :::
 
 We also measured how much memory a process kept after freeing 256 MiB of 1 KiB blocks. We waited 400 ms, ran 10,000 small allocations and frees, and waited another 400 ms. The system allocator dropped to 0.2 MiB above baseline, `mailloc` held 10.7 MiB, and `mimalloc`, `jemalloc`, and `snmalloc` each stayed above 260 MiB. `mailloc` begins returning idle chunks after 10 ms (100 ms for huge pages), whereas our default `mimalloc` configuration waits four seconds before purging, so this test sampled well before `mimalloc`'s deadline.

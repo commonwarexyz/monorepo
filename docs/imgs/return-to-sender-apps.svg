@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 820 390" role="img" aria-labelledby="title description">
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="780" viewBox="0 0 820 390" role="img" aria-labelledby="title description">
   <title id="title">Rust application workloads: mailloc compared with mimalloc</title>
   <desc id="description">Paired horizontal bar chart comparing mailloc with mimalloc across eight Rust application workloads on an AMD EPYC 9R45 VM (10 runs each). Warm throughput change ranges from +111% on rayon pipeline and +28% on tokio channels to -2.3% on http 8-client, averaging +17% overall (+7% excluding rayon). Peak RSS drops on all eight workloads, averaging 32% less memory at peak.</desc>
   <rect width="820" height="390" fill="#fff"/>
