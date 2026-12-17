@@ -218,9 +218,9 @@
 //! channel, then wakes worker zero's root, which takes the failure before its
 //! next poll and unwinds with it, whether or not task panics are caught. A
 //! worker that fails while the pool runs reports before its cleanup, since
-//! cleanup waits for the pool to close, which needs the root to end. The
-//! channel outlives the root, so a failure after the root completes is taken
-//! once the pool is joined. Only the first failure is delivered.
+//! cleanup waits for worker zero to stop the pool, which needs the root to end.
+//! The channel outlives the root, so a failure after the root completes is
+//! taken once the pool is joined. Only the first failure is delivered.
 
 use super::{
     engine::{
@@ -1361,10 +1361,9 @@ impl Worker {
 
             // Worker zero shuts the runner down. It first closes the task set,
             // so a spawn from then on is refused and disposed of on its caller.
-            // It then closes the global queue, which releases workers waiting
-            // for the pool to close. Because the set closed first, it retains
-            // the task of every runnable the closed queue discards. Cleanup
-            // drains the set. Closing again does nothing.
+            // It then closes the global queue. Because the set closed first, it
+            // retains the task of every runnable the closed queue discards.
+            // Cleanup drains the set. Closing again does nothing.
             if role.owns_runner() {
                 self.shared.tasks.close();
                 self.shared.pool.close();
@@ -1393,10 +1392,11 @@ impl Worker {
     /// failure before kernel retirement aborts the process through
     /// [`RetirementGuard`].
     ///
-    /// A pool worker first waits for the pool to close, discards its run queue,
-    /// and drains the task set, then waits for every other pool worker to
-    /// finish polling and draining. Worker zero stops the other pool workers
-    /// before it drains, so they reach that barrier too.
+    /// A pool worker other than worker zero first waits for worker zero to stop
+    /// the pool. Each pool worker then discards its run queue and drains the
+    /// task set, then waits for every other pool worker to finish polling and
+    /// draining. Worker zero stops the other pool workers before it drains, so
+    /// they reach that barrier too.
     pub fn cleanup(&mut self) {
         if self.finished {
             return;
@@ -1407,25 +1407,21 @@ impl Worker {
         let retirement = RetirementGuard;
         self.begin_close();
 
-        // A pool worker that stopped early, after a failure, waits for the
-        // runner to close the pool, so the set it drains below is closed and
-        // retains the task of every runnable it discards.
+        // Worker zero gets here after closing the task set and, on the
+        // runner's normal path, after its call to abort the supervision tree
+        // returns. The other pool workers wait for it to stop the pool, so one
+        // that stopped early, after a failure, also drains a closed set only
+        // after that call. Stopping in cleanup also releases the barrier below
+        // when an unwind skips the runner's shutdown.
         let role = self.local.borrow().role();
         let shared = self.shared.clone();
-        if role.is_pool() {
+        if role.owns_runner() {
+            shared.pool.stop();
+        } else if role.is_pool() {
             // The drive loop withdrew this worker from the idle set and
             // returned its search count when it ended, unwinding included, so
             // no wake is spent on it and no kick waits for it here.
-            shared.pool.wait_closed();
-        }
-
-        // On the runner's normal path, worker zero gets here after the
-        // supervision tree is aborted, so the workers it stops destroy only
-        // cancelled tasks and the runner's metrics task. Stopping them in
-        // cleanup also releases the barrier below when an unwind skips the
-        // runner's shutdown.
-        if role.owns_runner() {
-            shared.pool.stop();
+            shared.pool.wait_stopped();
         }
 
         if let Role::Pool(index) = role {
@@ -2049,8 +2045,8 @@ impl Drop for Threads {
 ///
 /// Once started, the worker sends every failure to `failures` and wakes worker
 /// zero's root, which takes the failure before its next poll. A failure that
-/// ends the worker early goes before cleanup, since cleanup waits for the pool
-/// to close, which happens only once worker zero's root ends.
+/// ends the worker early goes before cleanup, since cleanup waits for worker
+/// zero to stop the pool, which happens only once worker zero's root ends.
 fn run_pool_worker(
     shared: Arc<Shared>,
     index: u32,

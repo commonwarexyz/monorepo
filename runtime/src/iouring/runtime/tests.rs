@@ -16,7 +16,7 @@ use super::{
         operation::{Operation, start_sync},
         sched::{
             idle::tests::{WakePoint, on_wake_point},
-            pool::tests::on_next_overflow,
+            pool::tests::{on_next_overflow, on_next_stop_wait},
             queue::CAPACITY,
             task::{
                 Task,
@@ -2798,6 +2798,86 @@ fn test_shutdown_cancels_tasks_before_destruction() {
             }
         }
     }
+}
+
+/// A pool worker that fails while the pool runs drains the task set only after
+/// worker zero's call to abort the supervision tree returns, as the other
+/// workers do.
+#[test]
+fn test_failed_pool_worker_drains_only_after_the_abort() {
+    /// Records whether the runner's supervision tree was aborted when the
+    /// task's future is destroyed, and reports the destruction.
+    struct Disposal {
+        tree: Arc<Tree>,
+        aborted: Arc<Mutex<Option<bool>>>,
+        witness: mpsc::Sender<()>,
+    }
+
+    impl Drop for Disposal {
+        fn drop(&mut self) {
+            *self.aborted.lock() = Some(Tree::child(&self.tree).1);
+            let _ = self.witness.send(());
+        }
+    }
+
+    let destroyed = Arc::new(Mutex::new(None));
+    let waited = Arc::new(Mutex::new(None));
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let cfg = config().with_worker_threads(NZUsize!(2));
+        Runner::new(cfg).start(|context| {
+            // Record whether the tree was aborted when the failed worker blocks
+            // waiting for the stop, and report that it blocked.
+            let (witness, observed) = mpsc::channel();
+            on_next_stop_wait(&context.shared.pool, {
+                let tree = context.tree.clone();
+                let waited = waited.clone();
+                let witness = witness.clone();
+                move || {
+                    *waited.lock() = Some(Tree::child(&tree).1);
+                    let _ = witness.send(());
+                }
+            });
+
+            // Hold worker zero between the pool's close and the abort until
+            // the failed worker has blocked waiting for the stop or destroyed
+            // the task. The bound only guards progress.
+            BEFORE_ABORT.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let _ = observed.recv_timeout(TEST_TIMEOUT);
+                }));
+            });
+            let disposal = Disposal {
+                tree: context.tree.clone(),
+                aborted: destroyed.clone(),
+                witness,
+            };
+            async move {
+                spawn_elsewhere(&context, async move {
+                    let _disposal = disposal;
+
+                    // The worker polling this task fails once the poll returns.
+                    Local::current()
+                        .unwrap()
+                        .borrow_mut()
+                        .defer_drop(waker(Arc::new(PanicOnDrop)));
+                    pending::<()>().await;
+                });
+                pending::<()>().await;
+            }
+        });
+    }));
+    let panic = result.expect_err("a pool worker failure must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("injected pool worker failure"));
+    assert_eq!(
+        *destroyed.lock(),
+        Some(true),
+        "the failed worker destroyed a task before the abort"
+    );
+    assert_eq!(
+        *waited.lock(),
+        Some(false),
+        "the failed worker must wait for the stop before the abort"
+    );
 }
 
 /// A foreign spawn's task joins the set before a worker takes the first

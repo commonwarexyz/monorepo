@@ -105,8 +105,8 @@
 //!
 //! Worker zero runs on the runner's thread. It starts the others one at a time,
 //! each creating its io_uring ring and joining the shutdown barrier before the
-//! next starts, and builds the root only once all of them run. The root of
-//! every other worker ends when worker zero stops the pool.
+//! next starts, and builds the root only once all of them have started. A
+//! healthy peer ends its root when worker zero stops the pool.
 //!
 //! ```text
 //! worker zero                            worker i (1..n)
@@ -135,12 +135,12 @@
 //! up. It polls what it took, or discards it in its own cleanup, before it
 //! reaches the barrier.
 //!
-//! On the runner's normal path the pool stops after the supervision tree is
-//! aborted, so the other workers destroy only cancelled tasks and the runner's
-//! metrics task. A worker that failed earlier is the exception. It drains the
-//! set as soon as the pool closes. Worker zero stops the pool from its own
-//! cleanup, so an unwind that skips the runner's shutdown still releases the
-//! barrier.
+//! On the runner's normal path worker zero stops the pool after its call to
+//! abort the supervision tree returns. A worker that failed earlier waits for
+//! that stop too. The call can return while another thread still aborts a
+//! subtree it took earlier, so a drained task is not always cancelled yet.
+//! Worker zero stops the pool from its own cleanup, so an unwind that skips the
+//! runner's shutdown still releases the barrier.
 //!
 //! No worker closes its mailbox or its timers, drops the messages it took from
 //! its mailbox, or destroys its io_uring ring until every pool worker has
@@ -148,10 +148,10 @@
 //! worker can hold registrations on another, whose mailbox forwards their
 //! results and whose timers its sleeps poll.
 //!
-//! The barrier's state is [`Closing`], under a lock of its own: `closed`
-//! releases the workers waiting in [`Pool::wait_closed`], `stopped` ends the
-//! roots of the workers after worker zero, and `active` counts the workers
-//! [`Pool::finish`] waits for. One condition variable signals both the close
+//! The barrier's state is [`Closing`], under a lock of its own: `stopped`
+//! ends the roots of the workers after worker zero and releases the workers
+//! waiting in [`Pool::wait_stopped`], and `active` counts the workers
+//! [`Pool::finish`] waits for. One condition variable signals both the stop
 //! and the last finish.
 
 use super::{
@@ -188,11 +188,8 @@ pub enum Origin {
 /// Progress of the pool's shutdown, guarded by its own lock and signaled
 /// through the pool's `progress` condition variable.
 struct Closing {
-    /// Whether worker zero has closed the task set and the global queue. Pool
-    /// workers wait for it before they drain the set.
-    closed: bool,
     /// Whether worker zero has stopped the pool, which ends the root of every
-    /// other worker.
+    /// other worker. Pool workers wait for it before they drain the set.
     stopped: bool,
     /// Workers that have entered the barrier and not yet finished, which may
     /// still poll a task or clear one from the set.
@@ -214,7 +211,7 @@ pub struct Pool {
     timers: Box<[Arc<Timers>]>,
     /// Shutdown progress, which workers wait on through `progress`.
     closing: Mutex<Closing>,
-    /// Signaled when the pool closes and when the last active worker
+    /// Signaled when the pool stops and when the last active worker
     /// finishes.
     progress: Condvar,
 }
@@ -248,7 +245,6 @@ impl Pool {
                 .map(|_| Arc::new(Timers::new(origin)))
                 .collect(),
             closing: Mutex::new(Closing {
-                closed: false,
                 stopped: false,
                 active: 0,
             }),
@@ -420,9 +416,9 @@ impl Pool {
         self.closing().active += 1;
     }
 
-    /// Close the global queue, discarding its runnables, and release the
-    /// workers waiting for the pool to close. The caller has closed the task
-    /// set, so teardown clears each discarded runnable's task or already has.
+    /// Close the global queue, discarding its runnables. The caller has closed
+    /// the task set, so teardown clears each discarded runnable's task or
+    /// already has.
     pub fn close(&self) {
         // Refuse later pushes and take what is queued under one lock, so every
         // runnable is either discarded here or handed back to its pusher.
@@ -433,16 +429,13 @@ impl Pool {
         for runnable in runnables {
             runnable.discard();
         }
-
-        // Release every worker waiting in `wait_closed`.
-        self.closing().closed = true;
-        self.progress.notify_all();
     }
 
-    /// End the root of every pool worker other than worker zero. Worker zero
-    /// must call this before it reaches [`Self::finish`], while every pool
-    /// mailbox is still open. Ending a worker's root starts its shutdown.
-    /// Repeated calls do nothing.
+    /// End the root of every pool worker other than worker zero and release the
+    /// workers waiting in [`Self::wait_stopped`]. Worker zero must call this
+    /// after closing the task set and before it reaches [`Self::finish`],
+    /// while every pool mailbox is still open. Ending a worker's root starts
+    /// its shutdown. Repeated calls do nothing.
     pub fn stop(&self) {
         // Set the flag before waking the roots, so a root polled after its wake
         // sees it and one not polled yet sees it on its first poll.
@@ -453,6 +446,7 @@ impl Pool {
             }
             closing.stopped = true;
         }
+        self.progress.notify_all();
 
         // Worker zero polls the runner's root rather than a stop root, so it
         // is skipped. The others close their mailboxes only after the shutdown
@@ -468,14 +462,18 @@ impl Pool {
         self.closing().stopped
     }
 
-    /// Block until the pool has closed. A pool worker must wait here before it
-    /// drains the task set, so one that stopped early after a failure drains
-    /// only a closed set.
-    pub fn wait_closed(&self) {
+    /// Block until worker zero has stopped the pool. A pool worker other than
+    /// worker zero must wait here before it drains the task set, so one that
+    /// stopped early after a failure drains only a closed set, and on the
+    /// runner's normal path only after worker zero's abort call returns.
+    pub fn wait_stopped(&self) {
         let mut closing = self.closing();
 
         // Recheck after every wakeup, since one can be spurious.
-        while !closing.closed {
+        while !closing.stopped {
+            #[cfg(test)]
+            tests::before_stop_wait(self);
+
             closing = self.wait(closing);
         }
     }
@@ -589,8 +587,8 @@ impl<'a> Shift<'a> {
     }
 }
 
-/// Pool fixtures, the hook that pauses a run queue at its overflow, and tests
-/// of queueing, stealing, and shutdown.
+/// Pool fixtures, the hooks that pause a run queue at its overflow and a worker
+/// at its wait for the stop, and tests of queueing, stealing, and shutdown.
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -659,6 +657,41 @@ pub mod tests {
         let key = ptr::from_ref(pool).addr();
         let hook = {
             let mut hooks = OVERFLOW_HOOKS.lock();
+            hooks
+                .iter()
+                .position(|hook| hook.0 == key)
+                .map(|at| hooks.swap_remove(at).1)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    /// A callback for the next wait for a pool's stop that blocks, keyed by the
+    /// pool's address.
+    type StopWaitHook = (usize, Box<dyn FnOnce() + Send>);
+
+    /// Callbacks each run once by the next worker that blocks waiting for its
+    /// pool to stop.
+    static STOP_WAIT_HOOKS: Mutex<Vec<StopWaitHook>> = Mutex::new(Vec::new());
+
+    /// Run `hook` when a worker of `pool` next blocks in
+    /// [`Pool::wait_stopped`], once it has found the pool not stopped. The hook
+    /// runs on that worker's thread under the pool's shutdown lock, which the
+    /// worker releases only by waiting, so a stop that follows the hook
+    /// releases the worker. The hook must not reach the pool's shutdown state.
+    pub fn on_next_stop_wait(pool: &Pool, hook: impl FnOnce() + Send + 'static) {
+        STOP_WAIT_HOOKS
+            .lock()
+            .push((ptr::from_ref(pool).addr(), Box::new(hook)));
+    }
+
+    /// Remove the hook installed for this pool's next blocking wait for its
+    /// stop, if any, and run it once the hook list is unlocked.
+    pub(super) fn before_stop_wait(pool: &Pool) {
+        let key = ptr::from_ref(pool).addr();
+        let hook = {
+            let mut hooks = STOP_WAIT_HOOKS.lock();
             hooks
                 .iter()
                 .position(|hook| hook.0 == key)
@@ -1100,26 +1133,34 @@ pub mod tests {
         }
     }
 
-    /// Close releases the first wait, and only the last finish releases the barrier.
+    /// Only the stop releases the first wait, even once the global queue has
+    /// closed, and only the last finish releases the barrier.
     #[test]
-    fn test_workers_wait_for_the_close_and_for_every_finish() {
+    fn test_workers_wait_for_the_stop_and_for_every_finish() {
         let pool = Arc::new(pool(2));
         pool.enter();
         pool.enter();
+        pool.close();
         let (progress, observed) = mpsc::channel();
+        on_next_stop_wait(&pool, {
+            let progress = progress.clone();
+            move || progress.send("waiting").unwrap()
+        });
         let other = thread::spawn({
             let pool = pool.clone();
             move || {
-                pool.wait_closed();
-                progress.send("closed").unwrap();
+                pool.wait_stopped();
+                progress.send("stopped").unwrap();
                 pool.finish();
                 progress.send("finished").unwrap();
             }
         });
 
-        assert!(observed.recv_timeout(BLOCKED).is_err());
-        pool.close();
-        assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "closed");
+        // The other worker blocks although the global queue has closed, and
+        // the stop then releases it.
+        assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "waiting");
+        pool.stop();
+        assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), "stopped");
 
         // The other worker waits until this one finishes too.
         assert!(observed.recv_timeout(BLOCKED).is_err());
