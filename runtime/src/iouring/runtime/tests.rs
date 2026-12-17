@@ -4013,51 +4013,6 @@ fn test_ready_future_destructor_closes_handle_and_leaves_runner_usable() {
 }
 
 #[test]
-fn test_callback_failure_does_not_skip_siblings() {
-    /// Record a wake before optionally panicking so later callbacks remain observable.
-    struct Callback {
-        /// Total invocations across both wakers.
-        calls: Arc<AtomicUsize>,
-        /// Whether this callback fails after recording its invocation.
-        panics: bool,
-    }
-
-    impl ArcWake for Callback {
-        fn wake_by_ref(arc_self: &Arc<Self>) {
-            arc_self.calls.fetch_add(1, Ordering::Relaxed);
-            assert!(!arc_self.panics, "wake failed");
-        }
-    }
-
-    let calls = Arc::new(AtomicUsize::new(0));
-    let callbacks = [true, false].map(|panics| {
-        waker(Arc::new(Callback {
-            calls: calls.clone(),
-            panics,
-        }))
-    });
-    let mut deferred = Deferred {
-        wakes: callbacks.into(),
-        ..Deferred::default()
-    };
-    let mut panics = Panics::default();
-
-    assert!(panics.take().is_none());
-
-    // The first wake fails, but the rest of the batch must still run.
-    deferred.run(&mut panics);
-
-    assert_eq!(calls.load(Ordering::Relaxed), 2);
-    assert!(deferred.is_empty());
-
-    assert_eq!(
-        panics.take().unwrap().downcast_ref::<&str>(),
-        Some(&"wake failed")
-    );
-    assert!(panics.take().is_none());
-}
-
-#[test]
 fn test_callback_generated_work_prevents_parking() {
     /// Progress produced only when the final deferred destructor runs.
     enum Work {
