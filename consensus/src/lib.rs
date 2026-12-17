@@ -64,7 +64,7 @@ stability_scope!(BETA {
 
     impl<T: Epochable + Viewable> Roundable for T {}
 
-    /// Block is the interface for an application-defined block.
+    /// Block is the interface for an application-defined block or a wrapper around one.
     ///
     /// A block type that is also decoded, such as an application block received over the wire or
     /// read from storage, must use a canonical encoding. Every byte sequence `bytes` accepted by
