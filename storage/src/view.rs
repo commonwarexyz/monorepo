@@ -1,10 +1,10 @@
-//! An archive publishes a view of its flushed data for concurrent reads.
+//! A writer publishes a view of its flushed data for concurrent reads.
 //!
-//! The archive owns the mutable index. Each read loads one immutable view, even if the archive
+//! The writer owns the mutable index. Each read loads one immutable view, even if the writer
 //! publishes again or drops during the read.
 //!
 //! ```text
-//! archive                             cell                 reader
+//! writer                              cell                 reader
 //! -------                             ----                 ------
 //! put, put, ...
 //! start_sync: flush, build view -->  [view 1]  <-- load -- get(7) selects a section
@@ -13,23 +13,23 @@
 //! drop                          -->  [      ]  <-- load -- get(8): miss
 //! ```
 //!
-//! The archive and its readers hold the cell's lock only to swap or load the view.
+//! The writer and its readers hold the cell's lock only to swap or load the view.
 //! All I/O happens outside this lock.
 //!
 //! Cloning a [map](commonware_utils::radix::Map) shares its root. A write copies only shared
 //! nodes on the path it changes. Dropping the last reference to a view releases its unshared
 //! nodes and sections.
 //!
-//! A prunable read needs only the selected section during I/O. An immutable read keeps the view
+//! Journal and prunable archive reads hold one section during I/O. An immutable archive holds the view
 //! while it follows a cursor from the index to a separate value section.
 
 use commonware_utils::sync::Mutex;
 use std::sync::Arc;
 
-/// The cell that holds the latest published view while the archive lives.
+/// The cell that holds the latest published view while the writer lives.
 type Cell<V> = Arc<Mutex<Option<Arc<V>>>>;
 
-/// The archive's end of the cell that holds its latest view.
+/// The writer's end of the cell that holds its latest view.
 ///
 /// The publisher keeps the view under construction. Readers see it only once it is published,
 /// and see nothing once the publisher drops.
@@ -77,13 +77,13 @@ impl<V: Clone> Publisher<V> {
 
 impl<V: Clone> Drop for Publisher<V> {
     fn drop(&mut self) {
-        // Clear the view so idle readers release the archive's storage.
+        // Clear the view so idle readers release the writer's storage.
         let closed = self.cell.lock().take();
         drop(closed);
     }
 }
 
-/// A reader's end of the cell that holds an archive's latest view.
+/// A reader's end of the cell that holds the latest published view.
 pub(crate) struct Latest<V> {
     cell: Cell<V>,
 }
@@ -97,7 +97,7 @@ impl<V> Clone for Latest<V> {
 }
 
 impl<V> Latest<V> {
-    /// Returns the latest published view, or `None` once the archive is gone.
+    /// Returns the latest published view, or `None` once the writer is gone.
     ///
     /// A held view keeps every section open. Release it once the read has the handles it needs.
     pub(crate) fn load(&self) -> Option<Arc<V>> {
