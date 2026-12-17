@@ -367,9 +367,8 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         let stride = layout.stride;
         let group_bytes = width * stride;
 
-        // Stack-allocate common layouts (e.g. 16 * 128 = 2048 bytes for SHA-256) and allocate on
-        // the heap only for larger layouts.
-        const STACK_BYTES: usize = 2048;
+        // Hold a full group of 32 BLAKE3 nodes or 16 padded SHA-256 nodes on the stack.
+        const STACK_BYTES: usize = 32 * (POSITION_LEN + 2 * 32);
         let mut stack_buf = [0u8; STACK_BYTES];
         let mut heap_buf = alloc::vec::Vec::new();
         let buf: &mut [u8] = if group_bytes <= STACK_BYTES {
