@@ -16,8 +16,8 @@ type Window = History<Scheme, Digest>;
 impl driver::Archive<Scheme, Digest> for Archive {
     type Error = Infallible;
 
-    fn get(&self, height: Height) -> Option<&Proof> {
-        self.get(&U64::new(height.get()))
+    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
+        Ok(self.get(&U64::new(height.get())).cloned())
     }
 
     async fn commit(self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {

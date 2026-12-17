@@ -3,14 +3,17 @@ use super::{
     digest, network, runner,
 };
 use commonware_codec::{DecodeExt as _, Encode as _};
-use commonware_consensus::{aggregation::History, types::Height};
+use commonware_consensus::{
+    aggregation::{History, driver},
+    types::Height,
+};
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Digest};
 use commonware_macros::select;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _};
 use commonware_utils::{NZUsize, probability, sequence::U64};
-use futures::future::join_all;
+use futures::{FutureExt as _, future::join_all, stream};
 use std::{
     pin::pin,
     sync::atomic::{AtomicBool, Ordering},
@@ -208,5 +211,58 @@ fn an_explicit_request_takes_priority_over_a_stale_vote() {
                 assert_eq!(Proof::decode(bytes).unwrap().item.height, Height::new(2));
             },
         }
+    });
+}
+
+#[test]
+fn replay_polls_requests_before_reaching_a_corrupt_suffix() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants[..2];
+        let oracle = network(&context, peers).await;
+        connect(&oracle, peers, peers).await;
+        let mut server = Driver::open(&context, &oracle, peers, 0).await;
+        let mut client = Driver::open(&context, &oracle, peers, 1).await;
+        let last = Height::new(4);
+        let mut proofs: Vec<_> = (1..=last.get())
+            .map(|h| super::proof(&committee, h))
+            .collect();
+        proofs.last_mut().unwrap().item.digest = digest(0);
+        let archive = server.archive.commit(proofs).await;
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=last,
+            NZUsize!(1),
+            &committee.schemes[0],
+        );
+
+        // Queue a request for the unchecked suffix before the first window opens.
+        let sent = client.driver.requests.0.send(
+            Recipients::One(peers[0].clone()),
+            (EPOCH, last).encode(),
+            false,
+        );
+        assert_eq!(sent, vec![peers[0].clone()]);
+        context.sleep(Duration::from_millis(10)).await;
+        let result = server
+            .driver
+            .drive(
+                &mut history,
+                archive,
+                |height| Some(digest(height.get())),
+                stream::pending(),
+                History::complete,
+            )
+            .await;
+        assert!(matches!(result, Err(driver::Error::Archive(h)) if h == last));
+        assert_eq!(history.first(), Some(last));
+        assert!(history.own().next().is_none());
+
+        // The request left the queue before replay failed. Neither a vote nor
+        // the corrupt archive entry may cross the fixed two-millisecond link.
+        context.sleep(Duration::from_millis(10)).await;
+        assert!(server.driver.requests.1.recv().now_or_never().is_none());
+        assert!(client.driver.votes.1.recv().now_or_never().is_none());
+        assert!(client.driver.proofs.1.recv().now_or_never().is_none());
     });
 }

@@ -1,10 +1,12 @@
 use super::{EPOCH, EXACT, QUOTA, archive, connect, digest, network, runner};
+use commonware_codec::DecodeExt as _;
 use commonware_consensus::{
     aggregation::{History, driver::Driver, scheme::bls12381_threshold},
-    types::Height,
+    types::{Epoch, Height},
 };
 use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use commonware_macros::select;
+use commonware_p2p::Receiver as _;
 use commonware_parallel::{
     Sequential,
     mocks::{Explorer, pooled},
@@ -163,5 +165,31 @@ fn verifier_repairs_the_oldest_gap_under_a_tight_request_quota() {
         assert_eq!(stored.item, item);
         assert!(stored.verify(&mut context, &committee.verifier, &Sequential));
         assert!(history.missing().eq((2..=4).map(Height::new)));
+    });
+}
+
+#[test]
+fn signer_requests_its_only_gap_from_a_peer_on_the_first_retry() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants[..2];
+        let oracle = network(&context, peers).await;
+        connect(&oracle, &peers[..1], &peers[1..]).await;
+        let mut signer = super::Driver::open(&context, &oracle, peers, 0).await;
+        let mut peer = super::Driver::open(&context, &oracle, peers, 1).await;
+        let height = Height::new(1);
+        let mut history = History::new(EPOCH, height..=height, NZUsize!(1), &committee.schemes[0]);
+
+        // The first roster entry is the signer. A skipped turn delays repair by a full retry.
+        signer.driver.retry = NZDuration!(Duration::from_secs(1));
+        select! {
+            _ = signer.drive(&mut history, |_| None, |_| false) => panic!("signer stopped"),
+            request = peer.driver.requests.1.recv() => {
+                let (sender, bytes) = request.unwrap();
+                assert_eq!(sender, peers[0]);
+                assert_eq!(<(Epoch, Height)>::decode(bytes).unwrap(), (EPOCH, height));
+            },
+            _ = context.sleep(Duration::from_millis(1500)) => panic!("missed the first retry"),
+        }
     });
 }

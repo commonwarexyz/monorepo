@@ -29,8 +29,8 @@ struct Store<S: Scheme<Digest>>(Metadata<Context, U64, Certificate<S, Digest>>);
 impl<S: Scheme<Digest>> Archive<S, Digest> for Store<S> {
     type Error = metadata::Error;
 
-    fn get(&self, height: Height) -> Option<&Certificate<S, Digest>> {
-        self.0.get(&height.into())
+    async fn get(&self, height: Height) -> Result<Option<Certificate<S, Digest>>, Self::Error> {
+        Ok(self.0.get(&height.into()).cloned())
     }
 
     async fn commit(mut self, proofs: Vec<Certificate<S, Digest>>) -> Result<Self, Self::Error> {
@@ -103,7 +103,8 @@ async fn collect<S: Scheme<Digest, Name = PublicKey>>(
                 .await
                 .unwrap();
             for height in [first, first.next()] {
-                assert_eq!(store.get(height).unwrap().item.digest, digest(height.get()));
+                let proof = store.get(height).await.unwrap().unwrap();
+                assert_eq!(proof.item.digest, digest(height.get()));
             }
         });
     }
@@ -129,7 +130,7 @@ async fn replay<S: Scheme<Digest>>(
     let store = open(context, epoch, 0, verifier).await;
     let mut history = History::new(epoch, first..=first.next(), NZUsize!(1), verifier);
     for height in [first, first.next()] {
-        let proof = store.get(height).unwrap();
+        let proof = store.get(height).await.unwrap().unwrap();
         assert_eq!(proof.item.epoch, epoch);
         assert_eq!(proof.item.height, height);
         assert_eq!(proof.item.digest, digest(height.get()));
@@ -172,7 +173,7 @@ fn rotate_while_the_old_committee_still_needs_votes() {
         let store = replay(&mut context, Epoch::new(2), Height::new(4), &new).await;
         replay(&mut context, Epoch::new(3), Height::new(6), &rekeyed).await;
 
-        let mut proof = store.get(Height::new(4)).unwrap().clone();
+        let mut proof = store.get(Height::new(4)).await.unwrap().unwrap();
         // A genuine proof cannot fill another epoch or another slot.
         for (epoch, height) in [
             (Epoch::new(3), Height::new(4)),

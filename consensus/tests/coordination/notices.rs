@@ -1,4 +1,7 @@
-use super::{Archive, Driver, EPOCH, EXACT, Proof, Scheme, connect, digest, network, runner};
+use super::{
+    Archive, Driver, EPOCH, EXACT, Proof, PublicKey, Scheme, connect, digest, network, runner,
+};
+use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     aggregation::{History, driver, scheme::bls12381_threshold},
@@ -6,11 +9,13 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Digest};
 use commonware_p2p::{Recipients, Sender as _};
+use commonware_parallel::Sequential;
 use commonware_runtime::Runner as _;
 use commonware_utils::{NZUsize, channel::ring, sequence::U64};
 use std::{
     convert::Infallible,
-    sync::atomic::{AtomicBool, Ordering},
+    future::ready,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 struct NotifyingArchive<'a> {
@@ -22,8 +27,8 @@ struct NotifyingArchive<'a> {
 impl driver::Archive<Scheme, Digest> for NotifyingArchive<'_> {
     type Error = Infallible;
 
-    fn get(&self, height: Height) -> Option<&Proof> {
-        self.archive.get(&U64::new(height.get()))
+    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
+        Ok(self.archive.get(&U64::new(height.get())).cloned())
     }
 
     async fn commit(mut self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {
@@ -74,5 +79,126 @@ fn conflicting_execution_during_the_final_commit_prevents_completion() {
             .await;
         assert!(available.load(Ordering::Acquire));
         assert!(matches!(result, Err(driver::Error::Diverged(h)) if h == height));
+    });
+}
+
+struct Silent;
+
+impl driver::Outbound for Silent {
+    type Name = PublicKey;
+
+    async fn broadcast(&mut self, _: Bytes) {
+        unreachable!()
+    }
+
+    async fn request(&mut self, _: PublicKey, _: Bytes) -> bool {
+        unreachable!()
+    }
+
+    async fn reply(&mut self, _: PublicKey, _: impl FnOnce() -> Bytes + Send) -> bool {
+        unreachable!()
+    }
+
+    async fn block(&mut self, _: PublicKey) {
+        unreachable!()
+    }
+}
+
+struct GatedArchive<'a> {
+    archive: Archive,
+    packets: ring::Sender<driver::Packet<PublicKey>>,
+    next: std::vec::IntoIter<driver::Packet<PublicKey>>,
+    accepted: ring::Receiver<Height>,
+    notices: ring::Sender<Height>,
+    writing: &'a AtomicU64,
+    published: &'a AtomicBool,
+}
+
+impl driver::Archive<Scheme, Digest> for GatedArchive<'_> {
+    type Error = Infallible;
+
+    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
+        Ok(self.archive.get(&U64::new(height.get())).cloned())
+    }
+
+    async fn commit(mut self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {
+        let [proof] = proofs.as_slice() else {
+            panic!("expected one proof")
+        };
+        let height = proof.item.height;
+        match height.get() {
+            1 => {}
+            2 => assert!(self.published.load(Ordering::Acquire)),
+            _ => panic!("started a third write before checking the retired height"),
+        }
+        self.writing.store(height.get(), Ordering::Release);
+        // Hold the sync until the driver accepts the next proof.
+        assert!(self.packets.send_lossy(self.next.next().unwrap()));
+        assert_eq!(self.accepted.recv().await, Some(height.next()));
+        if height.get() == 2 {
+            assert!(self.notices.send_lossy(Height::new(1)));
+        }
+        self.archive = self.archive.commit(proofs).await;
+        Ok(self)
+    }
+}
+
+#[test]
+fn consecutive_writes_publish_progress_and_check_retired_execution() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let packet = |h| {
+            driver::Packet::Proof(
+                committee.participants[0].clone(),
+                super::proof(&committee, h).encode(),
+            )
+        };
+        let (packets, incoming) = ring::channel(NZUsize!(1));
+        assert!(packets.send_lossy(packet(1)));
+        let (notices, executed) = ring::channel(NZUsize!(1));
+        let (accepted, received) = ring::channel(NZUsize!(1));
+        let writing = AtomicU64::new(0);
+        let published = AtomicBool::new(false);
+        let archive = GatedArchive {
+            archive: super::archive(&context, 0).await,
+            packets,
+            next: vec![packet(2), packet(3)].into_iter(),
+            accepted: received,
+            notices,
+            writing: &writing,
+            published: &published,
+        };
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(3),
+            NZUsize!(3),
+            &committee.verifier,
+        );
+        let result = driver::Exchange {
+            packets: incoming,
+            outbound: Silent,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            archive,
+            |height| {
+                let batch = writing.load(Ordering::Acquire);
+                if batch != 0 && height.get() == batch + 1 {
+                    assert!(accepted.send_lossy(height));
+                }
+                ready((batch == 2 && height == Height::new(1)).then(|| digest(99)))
+            },
+            executed,
+            |window| {
+                if window.first() == Some(Height::new(2)) && window.pending().next().is_some() {
+                    published.store(true, Ordering::Release);
+                }
+                false
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(driver::Error::Diverged(h)) if h == Height::new(1)));
     });
 }

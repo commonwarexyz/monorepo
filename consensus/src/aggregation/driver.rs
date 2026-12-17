@@ -15,6 +15,8 @@
 //! precedence over a vote so that different peers can repair different gaps.
 //! Budget for round trips, signature checks and storage when sizing the window.
 //! Startup verifies the archive from the beginning of the supplied range.
+//! The driver checks at most one window between event polls. It checks a
+//! height on disk before signing, requesting or serving that height.
 
 use super::{
     History,
@@ -22,17 +24,19 @@ use super::{
     types::{Ack, Certificate},
 };
 use crate::types::{Epoch, Height};
+use bytes::Bytes;
 use commonware_codec::{Copying, Decode, DecodeExt, Encode, Read, ReadExt};
 use commonware_cryptography::Digest;
 use commonware_macros::select;
 use commonware_p2p::{Blocker, CheckedSender as _, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
-use commonware_runtime::{Clock, IoBuf, Supervisor};
-use commonware_utils::NonZeroDuration;
-use futures::{Stream, StreamExt, future, stream};
+use commonware_runtime::{Clock, Supervisor, utils::reschedule};
+use commonware_utils::{Array, NonZeroDuration};
+use futures::{FutureExt as _, Stream, StreamExt, future, stream};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    future::Future,
     pin::pin,
 };
 use thiserror::Error;
@@ -40,13 +44,17 @@ use thiserror::Error;
 /// Durable proofs for one committee, chain and signing schedule.
 ///
 /// Reopen the archive after a failed or interrupted commit. A recovered entry
-/// must be durable before the driver confirms it to the window.
-pub trait Archive<S: Scheme<D>, D: Digest>: Sized + Send {
-    /// A failed batch write.
+/// must be durable before the driver confirms it to the window. Reads of a
+/// committed height must keep returning the same proof while the driver runs.
+pub trait Archive<S: Scheme<D>, D: Digest>: Sized + Send + Sync {
+    /// A failed proof read or batch write.
     type Error: std::error::Error + Send + Sync + 'static;
 
     /// Looks up the exact proof, including after collection completes.
-    fn get(&self, height: Height) -> Option<&Certificate<S, D>>;
+    fn get(
+        &self,
+        height: Height,
+    ) -> impl Future<Output = Result<Option<Certificate<S, D>>, Self::Error>> + Send;
 
     /// Returns only after the entire batch is durable.
     fn commit(
@@ -67,8 +75,8 @@ pub enum Error<E> {
     /// Verified evidence conflicts with execution.
     #[error("divergence at {0}")]
     Diverged(Height),
-    /// The archive failed to commit.
-    #[error("could not persist proofs: {0}")]
+    /// An archive operation failed.
+    #[error("archive operation failed: {0}")]
     Storage(E),
 }
 
@@ -102,23 +110,94 @@ enum Demand {
     Vote(Height),
 }
 
-enum Event<N> {
-    Vote(N, IoBuf),
-    Request(N, IoBuf),
-    Proof(N, IoBuf),
-    Notice(Height),
+/// Authenticated input or a timer tick for one epoch.
+pub enum Packet<N> {
+    /// A direct vote from its signer.
+    Vote(N, Bytes),
+    /// An exact proof request.
+    Request(N, Bytes),
+    /// A certificate from a peer.
+    Proof(N, Bytes),
+    /// Retry outstanding work and serve queued replies.
     Retry,
+    /// A channel closed.
     Closed,
+}
+
+/// Sends votes, requests and proofs over independently limited channels.
+pub trait Outbound: Send {
+    /// Authenticated peer identity.
+    type Name: Array;
+
+    /// Broadcast a local vote.
+    fn broadcast(&mut self, message: Bytes) -> impl Future<Output = ()> + Send;
+
+    /// Return true if the channel accepted the request for delivery.
+    fn request(&mut self, peer: Self::Name, message: Bytes) -> impl Future<Output = bool> + Send;
+
+    /// Encode a reply when quota permits. Return true if the channel accepted it.
+    fn reply(
+        &mut self,
+        peer: Self::Name,
+        message: impl FnOnce() -> Bytes + Send,
+    ) -> impl Future<Output = bool> + Send;
+
+    /// Exclude a peer that sent invalid evidence.
+    fn block(&mut self, peer: Self::Name) -> impl Future<Output = ()> + Send;
+}
+
+/// Drives the same protocol as [Driver] over caller-supplied channels and timers.
+pub struct Exchange<I, O, P> {
+    /// Poll all three authenticated channels and retry ticks fairly.
+    /// Emit [Packet::Closed] when a channel closes.
+    pub packets: I,
+    /// Submit messages with per-peer admission feedback.
+    pub outbound: O,
+    /// Parallelism for signing and verification.
+    pub strategy: P,
+}
+
+struct Channels<'a, T, B> {
+    votes: &'a mut T,
+    requests: &'a mut T,
+    proofs: &'a mut T,
+    blocker: &'a mut B,
+}
+
+impl<T: Sender, B: Blocker<Name = T::Name>> Outbound for Channels<'_, T, B> {
+    type Name = T::Name;
+
+    async fn broadcast(&mut self, message: Bytes) {
+        self.votes.send(Recipients::All, message, false);
+    }
+
+    async fn request(&mut self, peer: Self::Name, message: Bytes) -> bool {
+        !self
+            .requests
+            .send(Recipients::One(peer), message, false)
+            .is_empty()
+    }
+
+    async fn reply(&mut self, peer: Self::Name, message: impl FnOnce() -> Bytes + Send) -> bool {
+        let Ok(sender) = self.proofs.check(Recipients::One(peer)) else {
+            return false;
+        };
+        sender.send(message(), false).accepted()
+    }
+
+    async fn block(&mut self, peer: Self::Name) {
+        commonware_p2p::block!(self.blocker, peer, "invalid aggregation message");
+    }
 }
 
 fn incoming<R: Receiver>(
     receiver: &mut R,
-    wrap: fn(R::Name, IoBuf) -> Event<R::Name>,
-) -> impl Stream<Item = Event<R::Name>> + '_ {
+    wrap: fn(R::Name, Bytes) -> Packet<R::Name>,
+) -> impl Stream<Item = Packet<R::Name>> + '_ {
     stream::unfold(receiver, move |rx| async move {
         let event = match rx.recv().await {
-            Ok((peer, bytes)) => wrap(peer, bytes),
-            Err(_) => Event::Closed,
+            Ok((peer, bytes)) => wrap(peer, bytes.into()),
+            Err(_) => Packet::Closed,
         };
         Some((event, rx))
     })
@@ -132,13 +211,14 @@ where
     B: Blocker<Name = T::Name>,
     P: Strategy,
 {
-    /// Drives a range until `stop` returns true after all pending writes finish.
+    /// Drives a range until `stop` returns true with no writes pending.
+    /// The callback can observe durable progress while another batch is ready.
     ///
     /// Supply deterministic, finalized digests through `local`. Notify the driver
     /// when each result becomes available, including results that arrive after
     /// recovery of a proof. Retries also poll active heights. Check any execution
-    /// whose notice is still queued at return against the archive too. Keep a completed driver
-    /// running to serve lagging peers until another source takes over.
+    /// whose notice is still queued at return against the archive too. Keep a
+    /// completed driver running to serve lagging peers until another source takes over.
     ///
     /// On cancellation or error, reopen the archive and recreate the history.
     pub async fn drive<S, D, A>(
@@ -155,164 +235,261 @@ where
         A: Archive<S, D>,
     {
         let messages = stream::select(
-            incoming(&mut self.votes.1, Event::Vote),
+            incoming(&mut self.votes.1, Packet::Vote),
             stream::select(
-                incoming(&mut self.requests.1, Event::Request),
-                incoming(&mut self.proofs.1, Event::Proof),
+                incoming(&mut self.requests.1, Packet::Request),
+                incoming(&mut self.proofs.1, Packet::Proof),
             ),
         );
         let retry = self.retry.get();
         let ticks = stream::unfold(self.context.child("retry"), move |clock| async move {
             clock.sleep(retry).await;
-            Some((Event::Retry, clock))
+            Some((Packet::Retry, clock))
         });
         // Preserve in-flight receives and alternate ready sources, including
         // timers. Neither an execution backlog nor a busy peer can monopolize us.
-        let mut packets = pin!(stream::select(ticks, messages));
-        let notices = pin!(notices.map(Event::Notice));
-        let mut events = stream::select(packets.as_mut(), notices);
+        Exchange {
+            packets: stream::select(ticks, messages),
+            outbound: Channels {
+                votes: &mut self.votes.0,
+                requests: &mut self.requests.0,
+                proofs: &mut self.proofs.0,
+                blocker: &mut self.blocker,
+            },
+            strategy: self.strategy.clone(),
+        }
+        .drive(
+            &mut self.context,
+            window,
+            archive,
+            move |height| future::ready(local(height)),
+            notices,
+            stop,
+        )
+        .await
+    }
+}
+
+impl<I, O, P> Exchange<I, O, P>
+where
+    O: Outbound,
+    I: Stream<Item = Packet<O::Name>> + Send,
+    P: Strategy,
+{
+    /// Collect and serve exact certificates using asynchronous execution and proof reads.
+    ///
+    /// Supply the same deterministic digests and per-height notifications as [Driver::drive].
+    /// The progress callback sees the durable prefix even when another batch is
+    /// ready. Return true to stop when no writes remain.
+    /// The archive must have one writer. Reopen it after interruption or failure.
+    pub async fn drive<S, D, A, L>(
+        mut self,
+        rng: &mut (impl CryptoRng + Send),
+        window: &mut History<S, D>,
+        archive: A,
+        mut local: impl FnMut(Height) -> L + Send,
+        notices: impl Stream<Item = Height> + Send,
+        progress: impl Fn(&History<S, D>) -> bool + Send,
+    ) -> Result<A, Error<A::Error>>
+    where
+        S: Scheme<D, Name = O::Name>,
+        D: Digest,
+        A: Archive<S, D>,
+        L: Future<Output = Option<D>> + Send,
+    {
+        enum Event<N> {
+            Network(Packet<N>),
+            Executed(Height),
+        }
+        let packets = pin!(self.packets.map(Event::Network));
+        let notices = pin!(notices.map(Event::Executed).fuse());
+        let mut events = stream::select(packets, notices);
+        let mut checked = None;
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
         let mut turn = 0usize;
-        let mut offsets: Vec<_> = (0..window.scheme.participants().len()).collect();
-        let mut replies = BTreeMap::<T::Name, Demand>::new();
+        let me = window.scheme.me().map(|member| usize::from(member.index()));
+        let mut peers: Vec<_> = window
+            .scheme
+            .participants()
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != me)
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+        let mut replies = BTreeMap::<O::Name, Demand>::new();
         let mut serve = false;
         let mut sent = BTreeSet::new();
         let mut refresh = true;
+        let mut announce = false;
         loop {
             if let Some(conflict) = window.diverged() {
                 return Err(Error::Diverged(conflict.height));
             }
             if let Some(archive) = store.as_ref() {
                 if serve {
-                    replies.retain(|peer, demand| {
-                        let (Demand::Request(height) | Demand::Vote(height)) = *demand;
-                        let Some(proof) = archive.get(height) else {
-                            return false;
-                        };
-                        let Ok(sender) = self.proofs.0.check(Recipients::One(peer.clone())) else {
+                    for (peer, demand) in std::mem::take(&mut replies) {
+                        let (Demand::Request(height) | Demand::Vote(height)) = demand;
+                        if !window.archived(height) {
+                            continue;
+                        }
+                        let proof = archive
+                            .get(height)
+                            .await
+                            .map_err(Error::Storage)?
+                            .ok_or(Error::Archive(height))?;
+                        if !self.outbound.reply(peer.clone(), || proof.encode()).await {
                             // Preserve the oldest request until the quota refills.
-                            return true;
-                        };
-                        let _ = sender.send(proof.encode(), false);
-                        false
-                    });
+                            replies.insert(peer, demand);
+                        }
+                    }
                     serve = false;
                 }
                 if refresh {
-                    window.restore(&mut self.context, archive, &local, &self.strategy)?;
+                    refresh = window
+                        .restore(rng, archive, &mut local, &self.strategy, &mut checked)
+                        .await?;
+                    announce = true;
+                }
+                if announce {
+                    announce = false;
                     sent.retain(|h| window.first().is_some_and(|first| *h >= first));
                     // Under a tight quota every signer must favor the same gap.
                     // Rotating by timer tick can strand signers on disjoint slots.
                     for vote in window.own() {
                         if sent.insert(vote.item.height) {
-                            self.votes.0.send(Recipients::All, vote.encode(), false);
+                            self.outbound.broadcast(vote.encode()).await;
                         }
                     }
-                    refresh = false;
                 }
                 let batch: Vec<_> = window.pending().cloned().collect();
+                if progress(window) && batch.is_empty() {
+                    return Ok(store.take().unwrap());
+                }
                 if !batch.is_empty() {
                     let writer = store.take().unwrap();
                     writes.push(async move {
                         let items: Vec<_> = batch.iter().map(|p| p.item.clone()).collect();
                         writer.commit(batch).await.map(|archive| (archive, items))
                     });
-                } else if stop(window) {
-                    return Ok(store.take().unwrap());
                 }
             }
-            let commit = if writes.is_empty() {
-                future::Either::Left(future::pending())
-            } else {
-                future::Either::Right(writes.next())
-            };
-            let event = if store.is_some() {
-                future::Either::Left(events.next())
-            } else {
-                // A notice for an already retired height needs the archive.
-                future::Either::Right(events.get_mut().0.next())
-            };
-            let event = select! {
-                result = commit => {
-                    let (archive, items) = result.unwrap().map_err(Error::Storage)?;
-                    for item in items {
-                        if local(item.height).is_some_and(|digest| digest != item.digest) {
-                            return Err(Error::Diverged(item.height));
+            let event = if store.is_none() {
+                // A notice for a retired height needs the archive. Keep polling
+                // network traffic while the writer holds it.
+                select! {
+                    result = writes.next() => {
+                        let (archive, items) = result.unwrap().map_err(Error::Storage)?;
+                        for item in items {
+                            if local(item.height).await.is_some_and(|digest| digest != item.digest) {
+                                return Err(Error::Diverged(item.height));
+                            }
+                            assert!(window.durable(&item));
                         }
-                        assert!(window.durable(&item));
-                    }
-                    store = Some(archive);
-                    refresh = true;
+                        store = Some(archive);
+                        refresh = true;
+                        // A steady stream of ready batches must not starve late execution.
+                        let Some(notice) = events.get_mut().1.next().now_or_never().flatten() else {
+                            continue;
+                        };
+                        notice
+                    },
+                    event = events.get_mut().0.next() => event.ok_or(Error::Closed)?,
+                }
+            } else if refresh {
+                // Yield even when the archive and every receiver are ready.
+                reschedule().await;
+                let Some(event) = events.next().now_or_never() else {
                     continue;
-                },
-                event = event => event.unwrap(),
+                };
+                event.ok_or(Error::Closed)?
+            } else {
+                events.next().await.ok_or(Error::Closed)?
+            };
+            let event = match event {
+                Event::Network(packet) => packet,
+                Event::Executed(height) => {
+                    if window.archived(height) {
+                        let proof = store
+                            .as_ref()
+                            .unwrap()
+                            .get(height)
+                            .await
+                            .map_err(Error::Storage)?
+                            .ok_or(Error::Archive(height))?;
+                        if local(height)
+                            .await
+                            .is_some_and(|digest| digest != proof.item.digest)
+                        {
+                            return Err(Error::Diverged(height));
+                        }
+                    } else if window.first().is_some_and(|first| height >= first)
+                        && Some(height) <= checked
+                        && let Some(digest) = local(height).await
+                    {
+                        announce = window.local(height, digest, &self.strategy);
+                    }
+                    continue;
+                }
             };
             let (peer, demand) = match event {
-                Event::Retry => {
+                Packet::Retry => {
                     serve = true;
                     sent.clear();
                     refresh = true;
                     // Stripe gaps across peers, at most one request per peer.
                     // Advance a peer's cursor only when its quota admits a send.
                     // A periodic quota can otherwise skip the first gap forever.
-                    let peers = window.scheme.participants();
-                    let missing: Vec<_> = window.missing().take(peers.len()).collect();
+                    let missing: Vec<_> = window
+                        .missing()
+                        .take_while(|h| Some(*h) <= checked)
+                        .take(peers.len())
+                        .collect();
                     for i in 0..missing.len() {
                         let index = turn.wrapping_add(i) % peers.len();
-                        let offset = &mut offsets[index];
+                        let (peer, offset) = &mut peers[index];
                         let height = missing[*offset % missing.len()];
-                        let accepted = self.requests.0.send(
-                            Recipients::One(peers[index].clone()),
-                            (window.epoch, height).encode(),
-                            false,
-                        );
-                        if !accepted.is_empty() {
+                        if self
+                            .outbound
+                            .request(peer.clone(), (window.epoch, height).encode())
+                            .await
+                        {
                             *offset = offset.wrapping_add(1);
                         }
                     }
                     turn = turn.wrapping_add(1);
                     continue;
                 }
-                Event::Notice(height) => {
-                    if let Some(proof) = store.as_ref().unwrap().get(height)
-                        && local(height).is_some_and(|digest| digest != proof.item.digest)
-                    {
-                        return Err(Error::Diverged(height));
-                    }
-                    refresh = true;
-                    continue;
-                }
-                Event::Closed => return Err(Error::Closed),
-                Event::Vote(peer, bytes) => {
+                Packet::Closed => return Err(Error::Closed),
+                Packet::Vote(peer, bytes) => {
                     if Epoch::read(&mut Copying(bytes.as_ref()))
                         .is_ok_and(|epoch| epoch != window.epoch)
                     {
                         continue;
                     }
                     let Ok(vote) = Ack::<S, D>::decode(bytes) else {
-                        commonware_p2p::block!(self.blocker, peer, "malformed vote");
+                        self.outbound.block(peer).await;
                         continue;
                     };
                     let height = vote.item.height;
-                    match window.optimistic_ack(&mut self.context, &peer, vote, &self.strategy) {
+                    match window.optimistic_ack(rng, &peer, vote, &self.strategy) {
                         Err(_) => {
-                            commonware_p2p::block!(self.blocker, peer, "invalid vote");
+                            self.outbound.block(peer).await;
                             continue;
                         }
                         Ok(invalid) => {
                             for signer in invalid {
                                 let name =
                                     window.scheme.participants()[usize::from(signer)].clone();
-                                commonware_p2p::block!(self.blocker, name, "invalid vote in batch");
+                                self.outbound.block(name).await;
                             }
                         }
                     }
                     (peer, Demand::Vote(height))
                 }
-                Event::Request(peer, bytes) => {
+                Packet::Request(peer, bytes) => {
                     let Ok((epoch, height)) = <(Epoch, Height)>::decode(bytes) else {
-                        commonware_p2p::block!(self.blocker, peer, "malformed request");
+                        self.outbound.block(peer).await;
                         continue;
                     };
                     if epoch != window.epoch {
@@ -320,28 +497,28 @@ where
                     }
                     (peer, Demand::Request(height))
                 }
-                Event::Proof(peer, bytes) => {
+                Packet::Proof(peer, bytes) => {
                     let mut header = Copying(bytes.as_ref());
                     let Ok((epoch, height)) = <(Epoch, Height)>::read_cfg(&mut header, &((), ()))
                     else {
-                        commonware_p2p::block!(self.blocker, peer, "malformed proof header");
+                        self.outbound.block(peer).await;
                         continue;
                     };
-                    if epoch != window.epoch || !window.missing().any(|h| h == height) {
+                    if epoch != window.epoch
+                        || Some(height) > checked
+                        || !window.missing().any(|h| h == height)
+                    {
                         continue;
                     }
                     let cfg = window.scheme.certificate_codec_config();
                     let Ok(proof) = Certificate::<S, D>::decode_cfg(bytes, &cfg) else {
-                        commonware_p2p::block!(self.blocker, peer, "malformed proof");
+                        self.outbound.block(peer).await;
                         continue;
                     };
                     let digest = proof.item.digest;
-                    if window
-                        .certificate(&mut self.context, proof, &self.strategy)
-                        .is_err()
-                    {
-                        commonware_p2p::block!(self.blocker, peer, "invalid proof");
-                    } else if local(height).is_some_and(|d| d != digest) {
+                    if window.certificate(rng, proof, &self.strategy).is_err() {
+                        self.outbound.block(peer).await;
+                    } else if local(height).await.is_some_and(|d| d != digest) {
                         return Err(Error::Diverged(height));
                     }
                     continue;
@@ -356,41 +533,47 @@ where
 }
 
 impl<S: Scheme<D>, D: Digest> History<S, D> {
-    fn restore<A: Archive<S, D>>(
+    // Check one window per turn. Filling a gap may expose more archived positions.
+    async fn restore<A: Archive<S, D>, L: Future<Output = Option<D>> + Send>(
         &mut self,
-        rng: &mut impl CryptoRng,
+        rng: &mut (impl CryptoRng + Send),
         archive: &A,
-        local: &impl Fn(Height) -> Option<D>,
+        local: &mut (impl FnMut(Height) -> L + Send),
         strategy: &impl Strategy,
-    ) -> Result<(), Error<A::Error>> {
-        // Filling a gap can open more archived positions, even at width one.
-        loop {
-            let first = self.first();
-            for height in self.missing().collect::<Vec<_>>() {
-                let Some(proof) = archive.get(height) else {
+        checked: &mut Option<Height>,
+    ) -> Result<bool, Error<A::Error>> {
+        let mut ready = BTreeMap::new();
+        for height in self.missing().collect::<Vec<_>>() {
+            if Some(height) > *checked {
+                let proof = archive.get(height).await.map_err(Error::Storage)?;
+                *checked = Some(height);
+                if let Some(proof) = proof {
+                    let item = proof.item.clone();
+                    if item.epoch != self.epoch
+                        || item.height != height
+                        || self.certificate(rng, proof, strategy).is_err()
+                    {
+                        return Err(Error::Archive(height));
+                    }
+                    if self.diverged().is_some()
+                        || local(height)
+                            .await
+                            .is_some_and(|digest| digest != item.digest)
+                    {
+                        return Err(Error::Diverged(height));
+                    }
+                    assert!(self.durable(&item));
                     continue;
-                };
-                if proof.item.epoch != self.epoch
-                    || proof.item.height != height
-                    || self.certificate(rng, proof.clone(), strategy).is_err()
-                {
-                    return Err(Error::Archive(height));
                 }
-                if self.diverged().is_some()
-                    || local(height).is_some_and(|digest| digest != proof.item.digest)
-                {
-                    return Err(Error::Diverged(height));
-                }
-                assert!(self.durable(&proof.item));
             }
-            if self.first() == first {
-                break;
+            if let Some(digest) = local(height).await {
+                ready.insert(height, digest);
             }
         }
-        self.admit(local, strategy);
+        self.admit(|height| ready.get(&height).copied(), strategy);
         if let Some(conflict) = self.diverged() {
             return Err(Error::Diverged(conflict.height));
         }
-        Ok(())
+        Ok(self.missing().any(|height| Some(height) > *checked))
     }
 }

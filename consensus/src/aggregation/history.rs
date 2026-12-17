@@ -29,6 +29,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, ops::RangeInclusive};
 pub struct History<S: Scheme<D>, D: Digest> {
     pub(super) epoch: Epoch,
     pub(super) scheme: S,
+    range: RangeInclusive<Height>,
     remaining: RangeInclusive<u64>,
     window: BTreeMap<Height, Slot<S, D>>,
     diverged: Option<Item<D>>,
@@ -91,6 +92,7 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         Self {
             epoch,
             scheme: scheme.clone(),
+            range,
             remaining,
             window,
             diverged: None,
@@ -108,6 +110,16 @@ impl<S: Scheme<D>, D: Digest> History<S, D> {
         self.window
             .iter()
             .filter_map(|(&height, slot)| matches!(slot, Slot::Collecting(_)).then_some(height))
+    }
+
+    /// Only serve checked records from this range, including durable suffixes beyond a gap.
+    pub(super) fn archived(&self, height: Height) -> bool {
+        self.range.contains(&height)
+            && (self.first().is_none_or(|first| height < first)
+                || matches!(
+                    self.window.get(&height),
+                    Some(Slot::Certified { durable: true, .. })
+                ))
     }
 
     /// Returns local votes for broadcast or retry.
