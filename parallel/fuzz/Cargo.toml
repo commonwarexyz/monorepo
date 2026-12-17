@@ -39,3 +39,10 @@ path = "fuzz_targets/parallel_ops.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "parallel_adaptive"
+path = "fuzz_targets/parallel_adaptive.rs"
+test = false
+doc = false
+bench = false
