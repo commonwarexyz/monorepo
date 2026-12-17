@@ -1032,6 +1032,37 @@ mod tests {
     }
 
     #[test]
+    fn test_dial_ipv6_loopback() {
+        let listener = match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(listener) => listener,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+                ) =>
+            {
+                return;
+            }
+            Err(error) => panic!("failed to bind IPv6 loopback: {error}"),
+        };
+
+        let address = listener.local_addr().unwrap();
+        iouring::Runner::default().start(|_| async move {
+            let network = Network::new(Config::default());
+            let (mut sink, _stream) = network.dial(address).await.unwrap();
+            sink.send(b"x".as_slice()).await.unwrap();
+        });
+
+        listener.set_nonblocking(true).unwrap();
+        let (mut peer, address) = listener.accept().unwrap();
+        assert_eq!(address.ip(), Ipv6Addr::LOCALHOST);
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
+    }
+
+    #[test]
     fn test_accept_nonblocking_sets_both_flags_and_decodes_the_peer() {
         for address in [
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),

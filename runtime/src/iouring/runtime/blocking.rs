@@ -2049,6 +2049,33 @@ mod tests {
         assert!(extract_panic_message(&*panic).contains("injected worker failure"));
     }
 
+    /// A blocking worker that fails with its task still pending destroys the
+    /// task while the task's proxy is still on the thread, so a sync that the
+    /// task's destruction starts reaches the blocking I/O worker, which
+    /// finishes it before the runner returns.
+    #[test]
+    fn test_failed_blocking_worker_hands_over_io_of_its_tasks_destruction() {
+        let (directory, file) = make_file("failed_worker_destruction");
+        let (started, starting) = mpsc::channel();
+        Runner::new(config().with_catch_panics(true)).start(|context| async move {
+            let task = spawn(&context, move |_| async move {
+                let _sync = OnDrop::new(move || {
+                    let _ = started.send(start_sync(SyncRequest::new(file)));
+                });
+
+                // The worker fails once this poll returns.
+                fail_callback();
+                pending::<()>().await;
+            });
+
+            assert!(matches!(task.await, Err(Error::Closed)));
+        });
+
+        let sync = starting.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(sync.now_or_never(), Some(Ok(Ok(())))));
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn test_failed_blocking_worker_is_replaced_on_its_thread() {
         Runner::new(config().with_catch_panics(true)).start(|context| async move {

@@ -536,11 +536,13 @@ mod tests {
         },
         storage::{hold::Hold, iouring::open::Shared},
     };
+    use bytes::Bytes;
     use commonware_utils::{NZU32, sync::Mutex};
     use std::{
         env,
         fs::{self, File},
         os::{fd::OwnedFd, unix::net::UnixStream},
+        panic::{AssertUnwindSafe, catch_unwind},
         process,
         task::{Wake, Waker},
     };
@@ -565,6 +567,16 @@ mod tests {
         fn drop(&mut self) {
             (self.0.get_mut().take().unwrap())();
         }
+    }
+
+    /// A send of `bytes` on a socket whose peer is gone.
+    fn send_request(bytes: Bytes) -> Request {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        Request::Send(SendRequest {
+            fd: Arc::new(socket.into()),
+            write: IoBufs::from(IoBuf::from(bytes)).into(),
+            deadline: None,
+        })
     }
 
     #[test]
@@ -647,6 +659,41 @@ mod tests {
 
         let polled = proxied.poll(&mut Context::from_waker(Waker::noop()));
         assert!(matches!(polled, Poll::Ready(Err(Error::Closed))));
+    }
+
+    /// Dropping an operation releases its request before it destroys the waker
+    /// of its last poll, so the release reaches the blocking I/O worker's
+    /// mailbox even when the waker's destructor panics. Dropping the proxy
+    /// scope sends no second release.
+    #[test]
+    fn test_proxied_drop_releases_before_destroying_a_panicking_waker() {
+        let mailbox = Arc::new(Mailbox::new(Parker::new().unparker()));
+        let scope = Scope::install(mailbox.clone());
+        let mut proxied = Proxied::register(send_request(Bytes::from_static(b"hi"))).unwrap();
+
+        // The channel keeps the only copy of the waker.
+        let waker = OnDrop::waker(|| panic!("waker destructor failed"));
+        assert!(proxied.poll(&mut Context::from_waker(&waker)).is_pending());
+        drop(waker);
+
+        let panic = catch_unwind(AssertUnwindSafe(|| drop(proxied))).unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"waker destructor failed")
+        );
+
+        let mut messages = Vec::new();
+        assert!(mailbox.take(&mut messages));
+        assert!(matches!(
+            messages.as_slice(),
+            [
+                mailbox::Message::Proxy(Message::Admit(_)),
+                mailbox::Message::Proxy(Message::Release(_))
+            ]
+        ));
+
+        drop(scope);
+        assert!(!mailbox.has_mail());
     }
 
     /// Applying an admission admits it and records its waiter ID for a

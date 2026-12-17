@@ -92,3 +92,100 @@ impl Deferred {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IoBuf, IoBufs};
+    use bytes::Bytes;
+    use commonware_utils::sync::Mutex;
+    use std::{
+        future::Future as _,
+        os::unix::net::UnixStream,
+        pin::Pin,
+        sync::Arc,
+        task::{Context, Wake},
+    };
+
+    type Events = Arc<Mutex<Vec<&'static str>>>;
+
+    struct DropEvent(Events, &'static str);
+
+    impl AsRef<[u8]> for DropEvent {
+        fn as_ref(&self) -> &[u8] {
+            b"x"
+        }
+    }
+
+    // This waker records destruction through the event's Drop implementation.
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for DropEvent {
+        fn wake(self: Arc<Self>) {}
+    }
+
+    impl Drop for DropEvent {
+        fn drop(&mut self) {
+            self.0.lock().push(self.1);
+            if self.1 == "panicking drop" {
+                panic!("first deferred drop failed");
+            }
+        }
+    }
+
+    struct WakeEvent(Events, &'static str);
+
+    impl Wake for WakeEvent {
+        fn wake(self: Arc<Self>) {
+            self.0.lock().push(self.1);
+        }
+    }
+
+    fn observe<T>(receiver: &mut oneshot::Receiver<T>, events: &Events, name: &'static str) {
+        let waker = Waker::from(Arc::new(WakeEvent(events.clone(), name)));
+        assert!(
+            Pin::new(receiver)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+    }
+
+    #[test]
+    fn test_deferred_releases_owners_before_notifying_receivers() {
+        let events = Events::default();
+        let (synced, mut sync) = oneshot::channel();
+        let (forwarded, mut forward) = oneshot::channel();
+        observe(&mut sync, &events, "sync");
+        observe(&mut forward, &events, "forward");
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let owner = Bytes::from_owner(DropEvent(events.clone(), "owner"));
+        let mut deferred = Deferred {
+            drops: ["panicking drop", "second drop"]
+                .map(|name| Waker::from(Arc::new(DropEvent(events.clone(), name))))
+                .into(),
+            resources: vec![RetiredResources::Send {
+                _fd: Arc::new(socket.into()),
+                _write: IoBufs::from(IoBuf::from(owner)).into(),
+            }],
+            completions: vec![(synced, Ok(()))],
+            results: vec![(forwarded, Err(Error::Closed))],
+            ..Deferred::default()
+        };
+
+        let mut panics = Panics::default();
+        deferred.run(&mut panics);
+
+        assert_eq!(
+            panics.take().unwrap().downcast_ref::<&str>(),
+            Some(&"first deferred drop failed")
+        );
+
+        assert!(deferred.is_empty());
+        assert_eq!(
+            *events.lock(),
+            ["panicking drop", "second drop", "owner", "sync", "forward"]
+        );
+
+        assert!(matches!(sync.try_recv(), Ok(Ok(()))));
+        assert!(matches!(forward.try_recv(), Ok(Err(Error::Closed))));
+    }
+}

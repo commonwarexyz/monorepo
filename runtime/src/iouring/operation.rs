@@ -331,6 +331,18 @@ pub mod tests {
         on_clone: Option<fn()>,
     }
 
+    thread_local! {
+        static INSTALL_DURING_CLONE: RefCell<Option<(WaiterId, Waker)>> = const { RefCell::new(None) };
+    }
+
+    fn install_during_clone() {
+        let (id, waker) = INSTALL_DURING_CLONE.with_borrow_mut(Option::take).unwrap();
+        Local::current()
+            .unwrap()
+            .borrow_mut()
+            .install_waker(id, waker);
+    }
+
     /// The one vtable of every waker [`Reentrant`] makes.
     ///
     /// A static has a single address, so `will_wake` finds every clone of one
@@ -632,6 +644,27 @@ pub mod tests {
                 assert_eq!(buffer.as_ref(), b"x");
             });
         }
+    }
+
+    #[test]
+    fn test_clone_installing_an_equivalent_waker_defers_the_extra_drop() {
+        runner().start(|_| async {
+            let (fd, _peer) = socket();
+            let mut operation = recv(fd, None);
+            let callbacks = Arc::new(Reentrant {
+                on_clone: Some(install_during_clone),
+                ..Reentrant::default()
+            });
+
+            INSTALL_DURING_CLONE.set(Some((operation.key(), callbacks.waker())));
+            let waker = callbacks.waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(operation.poll_unpin(&mut cx).is_pending());
+            assert_eq!(callbacks.drops.load(Ordering::Relaxed), 0);
+
+            reschedule().await;
+            assert_eq!(callbacks.drops.load(Ordering::Relaxed), 1);
+        });
     }
 
     #[test]
