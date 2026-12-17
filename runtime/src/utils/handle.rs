@@ -634,23 +634,38 @@ impl Panicker {
 
     /// Notifies the [Panicker] that a panic has occurred.
     pub(crate) fn notify(&self, panic: Box<dyn Any + Send + 'static>) {
-        // Log the panic
+        self.notify_and_wake(panic, || {});
+    }
+
+    /// Notifies the [Panicker] that a panic has occurred, calling `wake` once
+    /// the panic is sent and before logging or destroying an unsent payload.
+    pub(crate) fn notify_and_wake(&self, panic: Panic, wake: impl FnOnce()) {
+        // Unless panics are caught or a panic was already sent, send the panic before waking and
+        // logging, so logging or a panicking subscriber cannot block or lose it.
         let err = extract_panic_message(&*panic);
-        error!(?err, "task panicked");
-
-        // If we are catching panics, just return
-        if self.catch {
-            return;
-        }
-
-        // If we've already sent a panic, ignore the new one
-        let mut sender = self.sender.lock();
-        let Some(sender) = sender.take() else {
-            return;
+        let sender = if self.catch {
+            None
+        } else {
+            self.sender.lock().take()
         };
 
-        // Send the panic
-        let _ = sender.send(panic);
+        let unsent = match sender {
+            Some(sender) => match sender.send(panic) {
+                Ok(()) => {
+                    wake();
+                    None
+                }
+                Err(panic) => Some(panic),
+            },
+            None => Some(panic),
+        };
+
+        // Destroy a panic that was not sent before logging and outside the lock, since its
+        // destructor can run user code that panics or notifies again.
+        drop(unsent);
+
+        // Log the panic
+        error!(?err, "task panicked");
     }
 }
 

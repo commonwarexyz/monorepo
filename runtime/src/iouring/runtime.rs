@@ -2047,10 +2047,10 @@ impl Drop for Threads {
 /// Run pool worker `index` on its own thread until worker zero stops the
 /// pool. Reports readiness, or the startup failure, through `ready`.
 ///
-/// Once started, the worker sends every failure to `failures` and wakes worker
-/// zero's root, which takes the failure before its next poll. A failure that
-/// ends the worker early goes before cleanup, since cleanup waits for the pool
-/// to close, which happens only once worker zero's root ends.
+/// Once started, the worker fails the runner with every failure through
+/// `failures` (see [`fail_runner`]). A failure that ends the worker early goes
+/// before cleanup, since cleanup waits for the pool to close, which happens
+/// only once worker zero's root ends.
 fn run_pool_worker(
     shared: Arc<Shared>,
     index: u32,
@@ -2088,9 +2088,9 @@ fn run_pool_worker(
 
         // A failure that ended the drive loop is reported before cleanup.
         if let Some(panic) = worker.take_panic() {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
+            fail_runner(&failures, &pool, panic);
         }
+
         worker.cleanup();
         Ok::<_, Panic>(worker.take_panic())
     }));
@@ -2111,11 +2111,20 @@ fn run_pool_worker(
 
         // A failure during cleanup, or one that escaped the worker, reaches
         // the runner the same way as one that ended the drive loop.
-        None => {
-            failures.notify(panic);
-            let _ = pool.mailbox(0).send(Message::WakeRoot);
-        }
+        None => fail_runner(&failures, &pool, panic),
     }
+}
+
+/// Send `panic`, a failure of a pool worker the runner cannot run without, to
+/// the pool failures, and wake worker zero's root before logging, which takes
+/// the failure before its next poll. Only the first failure is delivered, and
+/// logging or destroying a later one cannot unwind out of the worker's thread.
+fn fail_runner(failures: &Panicker, pool: &Pool, panic: Panic) {
+    Panics::contain(|| {
+        failures.notify_and_wake(panic, || {
+            let _ = pool.mailbox(0).send(Message::WakeRoot);
+        });
+    });
 }
 
 /// Native io_uring runner executing ordinary tasks on a pool of workers, the
@@ -2132,13 +2141,6 @@ pub struct Runner {
     cfg: Config,
 }
 
-impl Runner {
-    /// Construct a runner without acquiring storage or creating an io_uring ring.
-    pub const fn new(cfg: Config) -> Self {
-        Self { cfg }
-    }
-}
-
 impl Default for Runner {
     fn default() -> Self {
         Self::new(Config::default())
@@ -2148,7 +2150,36 @@ impl Default for Runner {
 impl crate::Runner for Runner {
     type Context = Context;
 
-    fn start<F, Fut>(mut self, f: F) -> Fut::Output
+    fn start<F, Fut>(self, f: F) -> Fut::Output
+    where
+        F: FnOnce(Context) -> Fut,
+        Fut: Future,
+    {
+        // A startup failure leaves the root factory unbuilt. Destroy it outside
+        // that failure's unwind, since its destructor may panic, and keep the
+        // startup failure rather than a panic of that destructor.
+        let mut factory = Some(f);
+        let result = catch_unwind(AssertUnwindSafe(|| self.run(&mut factory)));
+        if let Some(factory) = factory {
+            Panics::contain(|| drop(factory));
+        }
+
+        match result {
+            Ok(output) => output,
+            Err(panic) => resume_unwind(panic),
+        }
+    }
+}
+
+impl Runner {
+    /// Construct a runner without acquiring storage or creating an io_uring ring.
+    pub const fn new(cfg: Config) -> Self {
+        Self { cfg }
+    }
+
+    /// Start the runner and drive the root that `factory`, taken once every
+    /// pool worker has started, builds (see [`crate::Runner::start`]).
+    fn run<F, Fut>(mut self, factory: &mut Option<F>) -> Fut::Output
     where
         F: FnOnce(Context) -> Fut,
         Fut: Future,
@@ -2274,6 +2305,8 @@ impl crate::Runner for Runner {
                 for (index, parker) in (1..).zip(parkers) {
                     threads.start(&shared, &pool_panicker, index, parker);
                 }
+
+                let f = factory.take().expect("the root factory must run once");
                 let root = tasks.interrupt(f(Context {
                     name: label.name().to_string(),
                     attributes: Vec::new(),
@@ -2283,12 +2316,19 @@ impl crate::Runner for Runner {
                 }));
                 let failures = &mut pool_failures;
                 async move {
-                    let mut root = pin!(root);
+                    let mut root = pin!(Some(root));
                     poll_fn(|cx| {
                         if let Some(panic) = failures.try_take() {
+                            // Destroy the interrupted root outside the unwind,
+                            // since its destructor may panic, and then resume.
+                            Panics::contain(|| root.as_mut().set(None));
                             resume_unwind(panic);
                         }
-                        root.as_mut().poll(cx)
+
+                        root.as_mut()
+                            .as_pin_mut()
+                            .expect("an interrupted root cannot be polled again")
+                            .poll(cx)
                     })
                     .await
                 }

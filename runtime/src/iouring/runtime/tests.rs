@@ -260,12 +260,17 @@ impl Drop for DropCount {
     }
 }
 
-/// Record whether the thread was unwinding when the value was destroyed.
+/// Record whether the thread was unwinding when the value was destroyed, and
+/// fail the destruction unless it was.
 struct UnwindObserver(Arc<Mutex<Option<bool>>>);
 
 impl Drop for UnwindObserver {
     fn drop(&mut self) {
-        *self.0.lock() = Some(thread::panicking());
+        let panicking = thread::panicking();
+        *self.0.lock() = Some(panicking);
+        if !panicking {
+            panic!("root builder destructor failed");
+        }
     }
 }
 
@@ -2462,25 +2467,49 @@ fn test_startup_failure_survives_rejected_payload_destructor_panic() {
 
 #[test]
 fn test_startup_failure_drops_the_root_builder_outside_any_unwind() {
-    // Record the thread's unwind state when the unbuilt root is destroyed.
-    let state = Arc::new(Mutex::new(None));
-    let observer = UnwindObserver(state.clone());
+    let cases = [
+        // The configuration is invalid, so no worker starts.
+        (
+            config().with_worker_threads(NZUsize!(MAX_WORKERS + 1)),
+            false,
+            None,
+            "worker threads",
+        ),
+        // Worker zero fails on this thread.
+        (
+            config(),
+            true,
+            None,
+            "injected native worker initialization failure",
+        ),
+        // The second pool worker fails on its own thread.
+        (
+            config().with_worker_threads(NZUsize!(2)),
+            false,
+            Some((1, false)),
+            "injected native worker initialization failure",
+        ),
+    ];
+    for (cfg, fail_startup, pool_fail_at, message) in cases {
+        // Record the thread's unwind state when the unbuilt root is destroyed.
+        let state = Arc::new(Mutex::new(None));
+        let observer = UnwindObserver(state.clone());
+        FAIL_STARTUP.set(fail_startup);
+        POOL_FAIL_AT.set(pool_fail_at);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            Runner::new(cfg).start(move |_| async move {
+                drop(observer);
+            });
+        }));
 
-    // Fail worker zero before the root builder runs.
-    FAIL_STARTUP.set(true);
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        Runner::new(config()).start(move |_| async move {
-            drop(observer);
-        });
-    }));
-
-    // The startup failure fails the runner, and the builder was destroyed
-    // outside any unwind.
-    let panic = result.expect_err("native startup failure must fail the runner");
-    assert!(
-        extract_panic_message(&*panic).contains("injected native worker initialization failure")
-    );
-    assert_eq!(*state.lock(), Some(false));
+        // The startup failure fails the runner. The builder was destroyed
+        // outside any unwind, and the failure of its destruction did not
+        // replace the startup failure.
+        let panic = result.expect_err("a startup failure must fail the runner");
+        assert!(extract_panic_message(&*panic).contains(message));
+        assert_eq!(*state.lock(), Some(false));
+        POOL_KEPT.with(RefCell::take);
+    }
 }
 
 /// A native worker that fails to start is reported through the panic hook
@@ -6516,4 +6545,171 @@ fn test_due_sleep_fires_beside_a_full_run_queue() {
             spinner.await.unwrap();
         }
     });
+}
+
+/// A fatal pool worker failure destroys the interrupted root outside any
+/// unwind and contains a panic from its destructor, so the runner completes
+/// shutdown and propagates the worker failure instead of aborting.
+#[test]
+fn test_pool_worker_failure_destroys_the_root_outside_any_unwind() {
+    /// Record the thread's unwind state when the root drops, then panic.
+    struct FailingRootGuard(Arc<Mutex<Option<bool>>>);
+
+    impl Drop for FailingRootGuard {
+        fn drop(&mut self) {
+            *self.0.lock() = Some(thread::panicking());
+            panic!("root destructor failed");
+        }
+    }
+
+    let unwinding = Arc::new(Mutex::new(None));
+    let kept = KeptPool::default();
+    let keeper = kept.clone();
+    let cfg = config()
+        .with_worker_threads(NZUsize!(2))
+        .with_catch_panics(true);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let guard = FailingRootGuard(unwinding.clone());
+        Runner::new(cfg).start(|context| async move {
+            let _guard = guard;
+            keeper.keep(&context);
+            let _ = spawn_elsewhere(&context, async move {
+                let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
+                let (socket, mut peer) = UnixStream::pair().unwrap();
+                socket.set_nonblocking(true).unwrap();
+                peer.write_all(b"x").unwrap();
+                Operation::register(Request::Recv(RecvRequest {
+                    fd: Arc::new(socket.into()),
+                    buf: IoBufMut::with_capacity(1),
+                    offset: 0,
+                    len: 1,
+                    exact: true,
+                    deadline: None,
+                }))
+                .await
+                .unwrap();
+                pending::<()>().await;
+            });
+
+            pending::<()>().await;
+        });
+    }));
+
+    let panic = result.expect_err("losing a pool worker must fail the runner");
+    assert!(extract_panic_message(&*panic).contains("injected service failure after completion"));
+    assert_eq!(*unwinding.lock(), Some(false));
+    assert!(Local::current().is_none());
+    kept.check();
+}
+
+/// A fatal pool worker failure wakes the parked root before logging, so a
+/// subscriber that waits on a resource held by the root or panics cannot
+/// deadlock or lose the failure.
+#[test]
+fn test_pool_worker_failure_wakes_the_root_before_logging() {
+    /// Signal when the interrupted root is destroyed.
+    struct RootDropSignal(Option<mpsc::Sender<()>>);
+
+    impl Drop for RootDropSignal {
+        fn drop(&mut self) {
+            let _ = self.0.take().unwrap().send(());
+        }
+    }
+
+    /// Wait for root destruction, or panic, when the fatal error is logged.
+    struct BlockingSubscriber {
+        root_dropped: Mutex<mpsc::Receiver<()>>,
+        released: Arc<AtomicBool>,
+        panic_on_event: bool,
+    }
+
+    impl tracing::Subscriber for BlockingSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() == tracing::Level::ERROR
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if !event.metadata().target().ends_with("utils::handle") {
+                return;
+            }
+
+            if self.panic_on_event {
+                panic!("subscriber failed");
+            }
+
+            let released = self
+                .root_dropped
+                .lock()
+                .recv_timeout(Duration::from_secs(2))
+                .is_ok();
+            self.released.store(released, Ordering::SeqCst);
+        }
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    for panic_on_event in [false, true] {
+        let (dropped_tx, dropped_rx) = mpsc::channel();
+        let released = Arc::new(AtomicBool::new(false));
+        let subscriber = BlockingSubscriber {
+            root_dropped: Mutex::new(dropped_rx),
+            released: released.clone(),
+            panic_on_event,
+        };
+        let kept = KeptPool::default();
+        let keeper = kept.clone();
+        let cfg = config()
+            .with_worker_threads(NZUsize!(2))
+            .with_catch_panics(true);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let guard = RootDropSignal(Some(dropped_tx));
+            Runner::new(cfg).start(|context| async move {
+                let _guard = guard;
+                keeper.keep(&context);
+                let _ = spawn_elsewhere(&context, async move {
+                    mem::forget(tracing::subscriber::set_default(subscriber));
+                    let _fault = fail_after_completion(Local::current().unwrap().borrow().driver());
+                    let (socket, mut peer) = UnixStream::pair().unwrap();
+                    socket.set_nonblocking(true).unwrap();
+                    peer.write_all(b"x").unwrap();
+                    Operation::register(Request::Recv(RecvRequest {
+                        fd: Arc::new(socket.into()),
+                        buf: IoBufMut::with_capacity(1),
+                        offset: 0,
+                        len: 1,
+                        exact: true,
+                        deadline: None,
+                    }))
+                    .await
+                    .unwrap();
+                    pending::<()>().await;
+                });
+
+                pending::<()>().await;
+            });
+        }));
+
+        let panic = result.expect_err("losing a pool worker must fail the runner");
+        assert!(
+            extract_panic_message(&*panic).contains("injected service failure after completion")
+        );
+        if !panic_on_event {
+            assert!(
+                released.load(Ordering::SeqCst),
+                "the root must wake and drop before logging finishes"
+            );
+        }
+        assert!(Local::current().is_none());
+        kept.check();
+    }
 }

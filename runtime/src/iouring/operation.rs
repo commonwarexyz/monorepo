@@ -20,6 +20,7 @@ use super::{
         request::{Request, RequestOutput, SyncRequest},
         waiter::{Observation, Observer, WaiterId},
     },
+    panics::Panics,
     sched::local::Local,
 };
 use crate::Error;
@@ -30,6 +31,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Weak},
     task::{Context, Poll},
+    thread,
 };
 
 /// Ownership retained between polls.
@@ -97,7 +99,13 @@ impl Operation {
         } = mem::replace(&mut self.state, State::Done)
         {
             Local::release(&mailbox, id);
-            drop(receiver);
+            // The receiver destroys its waker at once. A destructor panic
+            // while unwinding would abort the process.
+            if thread::panicking() {
+                Panics::contain(|| drop(receiver));
+            } else {
+                drop(receiver);
+            }
         }
     }
 }
@@ -243,10 +251,10 @@ pub mod tests {
         pin::pin,
         ptr,
         sync::{
-            atomic::{AtomicUsize, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             mpsc,
         },
-        task::{Context, Poll, RawWaker, RawWakerVTable, Waker},
+        task::{Context, Poll, RawWaker, RawWakerVTable, Wake, Waker},
         thread,
         time::{Duration, Instant},
     };
@@ -972,6 +980,62 @@ pub mod tests {
         );
         assert_eq!(callbacks.wakes.load(Ordering::Relaxed), 1);
         drop(kept);
+    }
+
+    /// A waker whose destructor panics once armed and records whether the
+    /// thread was already unwinding.
+    #[derive(Default)]
+    struct Fragile {
+        armed: AtomicBool,
+        ran: AtomicBool,
+        unwinding: AtomicBool,
+        wakes: AtomicUsize,
+    }
+
+    /// Owns one reference to a [`Fragile`] and reports through it when dropped.
+    struct FragileWaker(Arc<Fragile>);
+
+    impl Wake for FragileWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.wakes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Drop for FragileWaker {
+        fn drop(&mut self) {
+            if self.0.armed.load(Ordering::Relaxed) {
+                self.0.ran.store(true, Ordering::Relaxed);
+                self.0
+                    .unwinding
+                    .store(thread::panicking(), Ordering::Relaxed);
+                panic!("waker destructor panic");
+            }
+        }
+    }
+
+    #[test]
+    fn test_unwind_contains_a_forwarded_receiver_waker_destructor() {
+        // A task that panics while it holds an operation observed through a
+        // forwarding channel drops that channel's waker during the unwind. A
+        // destructor panic there would abort the process, so it is contained.
+        let fragile = Arc::new(Fragile::default());
+        runner().start(|_| async {
+            let (fd, _peer) = socket();
+            let operation = recv(fd, None);
+            let waker = Waker::from(Arc::new(FragileWaker(fragile.clone())));
+            let operation = poll_on_foreign_thread(operation, waker);
+            fragile.armed.store(true, Ordering::Relaxed);
+
+            let panic = catch_unwind(AssertUnwindSafe(move || {
+                let _operation = operation;
+                panic!("task panic");
+            }))
+            .expect_err("the task must panic");
+            assert_eq!(extract_panic_message(&*panic), "task panic");
+            assert!(fragile.ran.load(Ordering::Relaxed));
+            assert!(fragile.unwinding.load(Ordering::Relaxed));
+            drained().await;
+        });
     }
 
     #[test]
