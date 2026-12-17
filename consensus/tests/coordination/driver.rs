@@ -53,6 +53,7 @@ impl Driver {
             votes: control.register(0, QUOTA).await.unwrap(),
             requests: control.register(1, QUOTA).await.unwrap(),
             proofs: control.register(2, QUOTA).await.unwrap(),
+            replicas: Default::default(),
             blocker: control,
             retry: NZDuration!(Duration::from_millis(20)),
             strategy: Sequential,

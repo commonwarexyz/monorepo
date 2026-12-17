@@ -1,0 +1,131 @@
+use super::{
+    Driver, EPOCH, EXACT, Vote, archive, bls12381_threshold, connect, digest, network, proof,
+    proof_at, runner,
+};
+use commonware_codec::Encode as _;
+use commonware_consensus::{
+    aggregation::{
+        History,
+        driver::{CoverageError, verify_range},
+    },
+    types::{Epoch, Height},
+};
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
+use commonware_macros::select;
+use commonware_p2p::{Recipients, Sender as _};
+use commonware_parallel::Sequential;
+use commonware_runtime::{Runner as _, deterministic::Runner};
+use commonware_utils::{NZUsize, non_empty};
+
+#[test]
+fn recover_from_a_replica_after_the_signers_leave() {
+    let first = || Height::new(1)..=Height::new(2);
+    let later = || Height::new(3)..=Height::new(4);
+    let next = Epoch::new(8);
+    let ((verifier, peers, vote), state) = runner().start_and_recover(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let successor = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = successor.participants[..3].to_vec();
+        assert!(
+            peers
+                .iter()
+                .all(|peer| !committee.participants.contains(peer))
+        );
+
+        // The same key serves two epochs. A later proof cannot fill the gap at 3.
+        let one = proof(&committee, 1);
+        let vote = Vote::sign(&committee.schemes[0], one.item.clone()).unwrap();
+        let replica = archive(&context, 0)
+            .await
+            .commit(vec![one, proof(&committee, 2)])
+            .await;
+        let partial = archive(&context, 3)
+            .await
+            .commit(vec![proof_at(&committee, next, 4)])
+            .await;
+        let check = async |rng: &mut _, second: &super::Archive| {
+            for (archive, epoch, range) in
+                non_empty![(&replica, EPOCH, first()), (second, next, later())]
+            {
+                verify_range(rng, archive, epoch, range, &committee.verifier, &Sequential).await?;
+            }
+            Ok::<_, CoverageError<_>>(())
+        };
+        assert!(matches!(
+            check(&mut context, &partial).await,
+            Err(CoverageError::Missing(h)) if h == Height::new(3)
+        ));
+        let complete = partial.commit(vec![proof_at(&committee, next, 3)]).await;
+        check(&mut context, &complete).await.unwrap();
+
+        // No signing key survives the handoff.
+        (committee.verifier, peers, vote)
+    });
+
+    Runner::from(state).start(|mut context| async move {
+        let oracle = network(&context, &peers).await;
+        connect(&oracle, &peers, &peers).await;
+        let server = Driver::open(&context, &oracle, &peers, 0).await;
+        let mut client = Driver::open(&context, &oracle, &peers, 1).await;
+        let mut attacker = Driver::open(&context, &oracle, &peers, 2).await;
+        client.driver.replicas = [peers[0].clone(), peers[2].clone()].try_into().unwrap();
+
+        // A replica cannot cast a genuine vote on the old signer's behalf.
+        attacker
+            .driver
+            .votes
+            .0
+            .send(Recipients::One(peers[1].clone()), vote.encode(), false);
+        let mut serve = History::new(EPOCH, first(), NZUsize!(1), &verifier);
+        let mut recover = History::new(EPOCH, first(), NZUsize!(1), &verifier);
+        let recovered = select! {
+            _ = server.drive(&mut serve, |_| None, |_| false) => panic!("replica stopped"),
+            client = client.drive(&mut recover, |_| None, History::complete) => client,
+        };
+        assert!(
+            oracle
+                .blocked()
+                .await
+                .unwrap()
+                .contains(&(peers[1].clone(), peers[2].clone()))
+        );
+        verify_range(
+            &mut context,
+            &recovered.archive,
+            EPOCH,
+            first(),
+            &verifier,
+            &Sequential,
+        )
+        .await
+        .unwrap();
+        let second = archive(&context, 3).await;
+        verify_range(&mut context, &second, next, later(), &verifier, &Sequential)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn coverage_requires_the_scheduled_range_and_verifier() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let other = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let mut forged = proof(&committee, 2);
+        forged.item.digest = digest(99);
+        let archive = archive(&context, 0).await.commit(vec![proof(&committee, 1), forged]).await;
+        let one = Height::new(1);
+        let two = Height::new(2);
+        let mut check = async |epoch, range, verifier: &super::Scheme| {
+            verify_range(&mut context, &archive, epoch, range, verifier, &Sequential).await
+        };
+        assert!(matches!(check(EPOCH, two..=one, &committee.verifier).await, Err(CoverageError::Empty)));
+        for (epoch, range, verifier, expected) in [
+            (Epoch::new(8), one..=one, &committee.verifier, one),
+            (EPOCH, one..=one, &other.verifier, one),
+            (EPOCH, one..=two, &committee.verifier, two),
+        ] {
+            assert!(matches!(check(epoch, range, verifier).await, Err(CoverageError::Invalid(h)) if h == expected));
+        }
+    });
+}

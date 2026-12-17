@@ -5,6 +5,13 @@
 //! the next committee starts. Retain signing inputs and keys until every required
 //! proof is durable, and serve old proofs while peers still need them.
 //!
+//! Before retiring a key, freeze the complete, nonempty list of ranges that
+//! depend on it. Call [verify_range] for each range in the authenticated
+//! schedule. Keep the archives through retirement. If retirement stops
+//! before the key is erased, repeat these checks on restart.
+//! Before disconnecting the old committee, give lagging peers reachable
+//! replicas that serve the historical proofs with the original verifier.
+//!
 //! Votes, requests and proofs have separate quotas. A request names an epoch
 //! and height. A delayed proof remains useful as long as that position is missing.
 //! Reserve capacity for each honest peer on all three channels. Size messages for
@@ -31,13 +38,14 @@ use commonware_macros::select;
 use commonware_p2p::{Blocker, CheckedSender as _, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Supervisor, utils::reschedule};
-use commonware_utils::{Array, NonZeroDuration};
+use commonware_utils::{Array, NonZeroDuration, ordered::Set};
 use futures::{FutureExt as _, Stream, StreamExt, future, stream};
 use rand_core::CryptoRng;
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
     num::NonZeroU8,
+    ops::RangeInclusive,
     pin::pin,
 };
 use thiserror::Error;
@@ -64,6 +72,63 @@ pub trait Archive<S: Scheme<D>, D: Digest>: Sized + Send + Sync {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 }
 
+/// Why an archive could not establish coverage of a signing range.
+#[derive(Debug, Error)]
+pub enum CoverageError<E> {
+    /// The schedule supplied an empty range.
+    #[error("empty signing range")]
+    Empty,
+    /// The archive has no durable certificate at this height.
+    #[error("missing certificate at {0}")]
+    Missing(Height),
+    /// The certificate has the wrong epoch, height or signature.
+    #[error("invalid certificate at {0}")]
+    Invalid(Height),
+    /// The archive could not read this height.
+    #[error("failed to read certificate at {0}: {1}")]
+    Storage(Height, #[source] E),
+}
+
+/// Verify every durable certificate in an inclusive signing range.
+///
+/// Take the epoch, range and namespace-bound verifier from the authenticated
+/// schedule. Keep the archive immutable during the scan. Success covers only
+/// this range. A key shared across ranges requires a successful check of each.
+pub async fn verify_range<S, D, A>(
+    rng: &mut (impl CryptoRng + Send),
+    archive: &A,
+    epoch: Epoch,
+    range: RangeInclusive<Height>,
+    verifier: &S,
+    strategy: &impl Strategy,
+) -> Result<(), CoverageError<A::Error>>
+where
+    S: Scheme<D>,
+    D: Digest,
+    A: Archive<S, D>,
+{
+    if range.is_empty() {
+        return Err(CoverageError::Empty);
+    }
+    for index in range.start().get()..=range.end().get() {
+        let height = Height::new(index);
+        let proof = archive
+            .get(height)
+            .await
+            .map_err(|err| CoverageError::Storage(height, err))?
+            .ok_or(CoverageError::Missing(height))?;
+        if proof.item.epoch != epoch
+            || proof.item.height != height
+            || !proof.verify(rng, verifier, strategy)
+        {
+            return Err(CoverageError::Invalid(height));
+        }
+        // In-memory archives can complete every read without yielding.
+        reschedule().await;
+    }
+    Ok(())
+}
+
 /// Reason to stop driving a range.
 #[derive(Debug, Error)]
 pub enum Error<E> {
@@ -86,7 +151,7 @@ pub enum Error<E> {
 /// The channels carry native [Ack]s, `(Epoch, Height)` requests and native
 /// [Certificate]s respectively. Route them by epoch before decoding signatures.
 /// The application supplies a bounded set of authenticated peers.
-pub struct Driver<E, T, R, B, P> {
+pub struct Driver<E, T: Sender, R, B, P> {
     /// Timer and verification randomness.
     pub context: E,
     /// Authenticated direct votes.
@@ -95,6 +160,8 @@ pub struct Driver<E, T, R, B, P> {
     pub requests: (T, R),
     /// Replies from durable storage.
     pub proofs: (T, R),
+    /// Additional authenticated sources for historical proofs. See [Outbound::replicas].
+    pub replicas: Set<T::Name>,
     /// Excludes peers that supply malformed or invalid evidence.
     pub blocker: B,
     /// Interval between retry rounds.
@@ -147,6 +214,15 @@ pub trait Outbound: Send {
     /// wastes bandwidth.
     const PROOFS_PER_REPLY: NonZeroU8 = NonZeroU8::MIN;
 
+    /// Additional peers to ask for proofs. The driver reads this set once at startup.
+    ///
+    /// Supply a bounded set of reachable replicas. Exclude the local transport
+    /// identity when the verifier has no participant index. Replicas outside
+    /// the committee can serve proofs but cannot contribute votes.
+    fn replicas(&self) -> Option<&Set<Self::Name>> {
+        None
+    }
+
     /// Broadcast a local vote.
     fn broadcast(&mut self, message: Bytes) -> impl Future<Output = ()> + Send;
 
@@ -175,7 +251,8 @@ pub struct Exchange<I, O, P> {
     pub strategy: P,
 }
 
-struct Channels<'a, T, B> {
+struct Channels<'a, T: Sender, B> {
+    replicas: &'a Set<T::Name>,
     votes: &'a mut T,
     requests: &'a mut T,
     proofs: &'a mut T,
@@ -184,6 +261,10 @@ struct Channels<'a, T, B> {
 
 impl<T: Sender, B: Blocker<Name = T::Name>> Outbound for Channels<'_, T, B> {
     type Name = T::Name;
+
+    fn replicas(&self) -> Option<&Set<Self::Name>> {
+        Some(self.replicas)
+    }
 
     async fn broadcast(&mut self, message: Bytes) {
         self.votes.send(Recipients::All, message, false);
@@ -269,6 +350,7 @@ where
         Exchange {
             packets: stream::select(ticks, messages),
             outbound: Channels {
+                replicas: &self.replicas,
                 votes: &mut self.votes.0,
                 requests: &mut self.requests.0,
                 proofs: &mut self.proofs.0,
@@ -327,13 +409,20 @@ where
         let mut writes = stream::FuturesUnordered::new();
         let mut turn = 0usize;
         let me = window.scheme.me().map(|member| usize::from(member.index()));
-        let mut peers: Vec<_> = window
-            .scheme
-            .participants()
+        let committee = window.scheme.participants();
+        let replicas = self
+            .outbound
+            .replicas()
+            .into_iter()
+            .flatten()
+            .filter(|name| committee.position(name).is_none());
+        let mut peers: Vec<_> = committee
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != me)
-            .map(|(_, name)| name.clone())
+            .map(|(_, name)| name)
+            .chain(replicas)
+            .cloned()
             .zip(0usize..)
             .collect();
         let mut replies = BTreeMap::<O::Name, Demand>::new();
