@@ -3,7 +3,7 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Artifact, Finalization, Notarization, Nullification, Proposal},
+        types::{Finalization, Notarization, Nullification, Proposal, Vote},
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
@@ -121,11 +121,8 @@ pub struct Round<S: Scheme, D: Digest> {
     // Certificates received from batcher (constructed or from network).
     notarization: Option<Notarization<S, D>>,
     broadcast_notarize: bool,
-    broadcast_notarization: bool,
     nullification: Option<Nullification<S>>,
-    broadcast_nullification: bool,
     finalization: Option<Finalization<S, D>>,
-    broadcast_finalization: bool,
     certify: CertifyState,
     last_ancestry_request: Option<View>,
 
@@ -153,11 +150,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
             stall_deadline: None,
             notarization: None,
             broadcast_notarize: false,
-            broadcast_notarization: false,
             nullification: None,
-            broadcast_nullification: false,
             finalization: None,
-            broadcast_finalization: false,
             certify: CertifyState::Ready,
             last_ancestry_request: None,
             verifying: None,
@@ -701,42 +695,6 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         (true, equivocator)
     }
 
-    /// Returns a notarization certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_notarization(&mut self) -> Option<Notarization<S, D>> {
-        if self.broadcast_notarization {
-            return None;
-        }
-        if let Some(notarization) = &self.notarization {
-            self.broadcast_notarization = true;
-            return Some(notarization.clone());
-        }
-        None
-    }
-
-    /// Returns a nullification certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_nullification(&mut self) -> Option<Nullification<S>> {
-        if self.broadcast_nullification {
-            return None;
-        }
-        if let Some(nullification) = &self.nullification {
-            self.broadcast_nullification = true;
-            return Some(nullification.clone());
-        }
-        None
-    }
-
-    /// Returns a finalization certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_finalization(&mut self) -> Option<Finalization<S, D>> {
-        if self.broadcast_finalization {
-            return None;
-        }
-        if let Some(finalization) = &self.finalization {
-            self.broadcast_finalization = true;
-            return Some(finalization.clone());
-        }
-        None
-    }
-
     /// Returns true if [Self::construct_notarize] would yield a proposal,
     /// without marking it broadcast.
     pub const fn can_construct_notarize(&self) -> bool {
@@ -796,9 +754,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.proposal.proposal()
     }
 
-    pub fn replay(&mut self, artifact: &Artifact<S, D>) {
-        match artifact {
-            Artifact::Notarize(notarize) => {
+    pub fn replay(&mut self, vote: &Vote<S, D>) {
+        match vote {
+            Vote::Notarize(notarize) => {
                 assert!(
                     self.is_signer(notarize.signer()),
                     "replaying notarize from another signer"
@@ -809,7 +767,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 self.proposal.record_verified(notarize.proposal.clone());
                 self.broadcast_notarize = true;
             }
-            Artifact::Nullify(nullify) => {
+            Vote::Nullify(nullify) => {
                 assert!(
                     self.is_signer(nullify.signer()),
                     "replaying nullify from another signer"
@@ -823,7 +781,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 );
                 self.decision = Decision::Nullify { retry: None };
             }
-            Artifact::Finalize(finalize) => {
+            Vote::Finalize(finalize) => {
                 assert!(
                     self.is_signer(finalize.signer()),
                     "replaying finalize from another signer"
@@ -837,18 +795,6 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 );
                 self.decision = Decision::Finalize;
             }
-            Artifact::Notarization(_) => {
-                self.broadcast_notarization = true;
-            }
-            Artifact::Nullification(_) => {
-                self.broadcast_nullification = true;
-            }
-            Artifact::Finalization(_) => {
-                self.broadcast_finalization = true;
-            }
-            Artifact::Certification(_, success) => {
-                self.certified(*success);
-            }
         }
     }
 }
@@ -859,9 +805,7 @@ mod tests {
     use crate::{
         simplex::{
             scheme::ed25519,
-            types::{
-                Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
-            },
+            types::{Finalization, Finalize, Notarization, Notarize, Nullify, Proposal},
         },
         types::{Epoch, Participant, View},
     };
@@ -997,7 +941,7 @@ mod tests {
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Should not vote again
         assert_eq!(round.construct_notarize(), None);
@@ -1054,7 +998,7 @@ mod tests {
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
-        assert_eq!(round.broadcast_finalization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Add conflicting notarization certificate
         let notarization_votes: Vec<_> = schemes
@@ -1071,7 +1015,7 @@ mod tests {
         let (accepted, equivocator) = round.add_notarization(certificate.clone());
         assert!(accepted);
         assert_eq!(equivocator, None); // already detected
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Should not vote again
         assert_eq!(round.construct_notarize(), None);
@@ -1106,7 +1050,7 @@ mod tests {
 
         // On restart, replay our journaled notarize for the leader's first proposal.
         let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
         // the conflicting proposal.
@@ -1154,7 +1098,7 @@ mod tests {
 
         // On restart, replay our journaled notarize for the leader's first proposal.
         let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
         // the conflicting proposal.
@@ -1255,10 +1199,10 @@ mod tests {
         assert!(!round.broadcast_notarize);
         assert_eq!(round.construct_notarize(), None);
 
-        // But we should still broadcast the recovered certificate.
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        // A duplicate cannot trigger another broadcast.
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.broadcast_notarize);
-        assert_eq!(round.broadcast_notarization(), None);
+        assert!(!round.add_notarization(certificate).0);
     }
 
     #[test]
@@ -1294,14 +1238,14 @@ mod tests {
         assert!(!round.decision.is_finalize());
         assert_eq!(round.construct_finalize(), None);
 
-        // But we should still broadcast the recovered certificate.
-        assert_eq!(round.broadcast_finalization(), Some(certificate));
+        // A duplicate cannot trigger another broadcast.
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.decision.is_finalize());
-        assert_eq!(round.broadcast_finalization(), None);
+        assert!(!round.add_finalization(certificate).0);
     }
 
     #[test]
-    fn replay_message_sets_broadcast_flags() {
+    fn replay_suppresses_duplicate_publication() {
         let mut rng = test_rng();
         let namespace = b"ns";
         let Fixture {
@@ -1327,15 +1271,6 @@ mod tests {
         )
         .expect("notarization");
 
-        // Create nullification
-        let nullify_votes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
-            .collect();
-        let nullification =
-            Nullification::from_nullifies(&verifier, non_empty![@&nullify_votes], &Sequential)
-                .expect("nullification");
-
         // Create finalize
         let finalize_votes: Vec<_> = schemes
             .iter()
@@ -1351,22 +1286,12 @@ mod tests {
         // Recovered votes and certificates both suppress duplicate publication.
         let mut round = Round::new(Arc::new(local_scheme), round);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Notarize(notarize_local));
+        round.replay(&Vote::Notarize(notarize_local));
         assert!(round.broadcast_notarize);
-        round.replay(&Artifact::Notarization(notarization.clone()));
-        assert!(round.broadcast_notarization);
-        round.replay(&Artifact::Nullification(nullification.clone()));
-        assert!(round.broadcast_nullification);
-        round.replay(&Artifact::Finalization(finalization.clone()));
-        assert!(round.broadcast_finalization);
-
-        // Replaying the certificate again should keep the flags set.
-        round.replay(&Artifact::Notarization(notarization));
-        assert!(round.broadcast_notarization);
-        round.replay(&Artifact::Nullification(nullification));
-        assert!(round.broadcast_nullification);
-        round.replay(&Artifact::Finalization(finalization));
-        assert!(round.broadcast_finalization);
+        assert!(round.add_notarization(notarization.clone()).0);
+        assert!(round.add_finalization(finalization.clone()).0);
+        assert!(!round.add_notarization(notarization).0);
+        assert!(!round.add_finalization(finalization).0);
     }
 
     /// A journal holding our finalize after our nullify for one view is
@@ -1382,8 +1307,8 @@ mod tests {
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
         let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
-        round.replay(&Artifact::Nullify(nullify));
-        round.replay(&Artifact::Finalize(finalize));
+        round.replay(&Vote::Nullify(nullify));
+        round.replay(&Vote::Finalize(finalize));
     }
 
     /// A journal holding our nullify after our finalize for one view is
@@ -1399,8 +1324,8 @@ mod tests {
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
         let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
-        round.replay(&Artifact::Finalize(finalize));
-        round.replay(&Artifact::Nullify(nullify));
+        round.replay(&Vote::Finalize(finalize));
+        round.replay(&Vote::Nullify(nullify));
     }
 
     /// Replaying a local notarize vote for a leader-owned proposal should
@@ -1422,7 +1347,7 @@ mod tests {
         // Replay the local notarize into a fresh round.
         let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Notarize(notarize_local));
+        round.replay(&Vote::Notarize(notarize_local));
 
         // Proposal should be restored as verified.
         assert_eq!(round.proposal.proposal(), Some(&proposal));
@@ -1475,7 +1400,7 @@ mod tests {
         // Replay finalize and verify nullify is blocked
         let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Finalize(finalize_local));
+        round.replay(&Vote::Finalize(finalize_local));
 
         assert!(round.reserve_nullify().is_none());
     }
@@ -2042,7 +1967,7 @@ mod tests {
 
         // Replaying our own notarize for it restores the verdict without a new request.
         let notarize = Notarize::sign(&schemes[0], proposal.clone()).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&proposal));
         assert_eq!(round.proposal.status(), ProposalStatus::Verified);
         assert!(round.broadcast_notarize);
@@ -2060,7 +1985,7 @@ mod tests {
 
         // Our notarize for a different proposal does not verify the certified one.
         let notarize = Notarize::sign(&schemes[0], voted).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&certified));
         assert_eq!(round.proposal.status(), ProposalStatus::Unverified);
         assert!(round.broadcast_notarize);
