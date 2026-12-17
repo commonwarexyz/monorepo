@@ -723,9 +723,9 @@ stability_scope!(BETA {
     /// entire partition.
     ///
     /// A partition name can have at most 255 bytes and a blob name at most 127 bytes. Partition
-    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, or scan
-    /// given an empty blob name or a name beyond these limits returns [Error::Io] with
-    /// [std::io::ErrorKind::InvalidInput] before changing the namespace.
+    /// syntax is checked first, returning [Error::PartitionNameInvalid]. An open, remove, scan, or
+    /// batch removal given an empty blob name or a name beyond these limits returns [Error::Io]
+    /// with [std::io::ErrorKind::InvalidInput] before changing the namespace.
     ///
     /// An open that fails while creating a blob can leave an empty partition or a blob file
     /// visible to [Storage::scan] behind.
@@ -886,9 +886,10 @@ stability_scope!(BETA {
         /// partition and removes nothing. It completes with `after`'s result, so it acts as a
         /// barrier for that lineage.
         ///
-        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
-        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
-        /// blob of the batch is removed.
+        /// A batch naming an invalid partition or blob (see Names) fails at submission. Its
+        /// [Removal] reports the error ([Error::PartitionNameInvalid], or [Error::Io] with
+        /// [std::io::ErrorKind::InvalidInput]) without waiting for `after`, and no blob of the
+        /// batch is removed.
         ///
         /// # Ordering
         ///

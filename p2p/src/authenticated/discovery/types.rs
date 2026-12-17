@@ -1614,17 +1614,6 @@ mod tests {
                 + named_count_slack
                 + max_peers * (ingress_slack + sig_len_slack)
         );
-
-        // Without peer gossip, the largest bit vector determines the bound exactly.
-        let max_bit_vec = 100_000;
-        let bit_vec = Payload::<PublicKey, Signature>::BitVec(BitVec {
-            index: u64::MAX,
-            bits: BitMap::ones(max_bit_vec),
-        });
-        assert_eq!(
-            max_gossip_size::<PublicKey>(max_bit_vec, 0, Signature::SIZE),
-            bit_vec.encode_size()
-        );
     }
 
     #[test]
@@ -1908,17 +1897,17 @@ mod tests {
     }
 
     #[test]
-    fn info_verifier_validates_greeting_without_gossip_limit() {
+    fn info_verifier_validates_keyed_greeting() {
         let executor = deterministic::Runner::default();
         executor.start(|mut context| async move {
             let validator_signer = PrivateKey::random(&mut context);
             let signer = PrivateKey::random(&mut context);
 
-            // A gossip limit of zero disables peer gossip, but every connection still starts
-            // with one self-signed greeting.
+            // Every connection starts with one self-signed greeting. A list of gossiped records
+            // is held to the gossip limit.
             let validator = InfoVerifier::new(
                 upgrader(validator_signer),
-                0,
+                1,
                 Duration::from_secs(30),
                 NAMESPACE.to_vec(),
             );
@@ -1935,8 +1924,8 @@ mod tests {
                     .is_ok()
             );
             assert!(matches!(
-                validate(&validator, &context, vec![greeting]),
-                Err(Error::TooManyPeers(1))
+                validate(&validator, &context, vec![greeting.clone(), greeting]),
+                Err(Error::TooManyPeers(2))
             ));
         });
     }

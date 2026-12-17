@@ -3010,8 +3010,6 @@ mod tests {
         });
     }
 
-    /// A local proposal from a round the full window declines still delivers each participant
-    /// its shard and resolves the proposer's subscriptions without retaining the block.
     /// A round of an epoch the provider names no verifier for is ignored: the proposer caches
     /// and sends nothing, and a gather call creates no record. The same block in a round of a
     /// known epoch then reaches every peer.
@@ -3056,6 +3054,8 @@ mod tests {
         );
     }
 
+    /// A local proposal from a round the full window declines still delivers each participant
+    /// its shard and resolves the proposer's subscriptions without retaining the block.
     #[test_traced]
     fn test_declined_proposal_still_dispersed() {
         let fixture = Fixture::<C> {

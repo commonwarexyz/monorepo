@@ -278,8 +278,6 @@ pub fn stock(signer: ed25519::PrivateKey) -> Stock {
 }
 
 /// Returns the port a peer listens on after peer set `set`.
-///
-/// The deterministic network never frees a bound port, so a restarted peer needs a new one.
 pub fn port(set: u64, index: usize) -> u16 {
     9_000 + 100 * u16::try_from(set).unwrap() + u16::try_from(index).unwrap()
 }

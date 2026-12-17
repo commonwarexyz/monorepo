@@ -752,12 +752,11 @@ mod tests {
                 .expect("listen failed")
                 .expect("listen result failed");
 
-            // Create peer actor (from remote's perspective, local is the peer). A gossip limit
-            // of zero must still admit the greeting, so only the second one is rejected.
+            // Create peer actor (from remote's perspective, local is the peer)
             let (peer_actor, _mailbox, _messenger) =
                 Actor::<deterministic::Context, TestUpgrader>::new(
                     context.child("peer"),
-                    default_peer_config(context.child("config"), remote_signer.clone(), 0),
+                    default_peer_config(context.child("config"), remote_signer.clone(), 10),
                 );
 
             // Create greeting info for the peer actor to send

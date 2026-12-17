@@ -392,10 +392,10 @@ fn get_bench(
         );
         let _ = std::io::stdout().flush();
 
-        let open_start = Instant::now();
         match index {
             IndexKind::Ordered => {
                 let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
+                let open_start = Instant::now();
                 let db = Arc::new(
                     AnyOFixP3Db::<Mmr>::init(ctx.child("db"), config, None)
                         .await
@@ -414,6 +414,7 @@ fn get_bench(
             }
             IndexKind::Unordered => {
                 let config = any_fix_cfg_full(&ctx, ITEMS_PER_BLOB, cache_pages, THREADS);
+                let open_start = Instant::now();
                 let db = Arc::new(
                     AnyUFixP64kDb::<Mmr>::init(ctx.child("db"), config, None)
                         .await

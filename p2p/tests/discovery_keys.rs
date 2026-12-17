@@ -278,8 +278,7 @@ impl Net {
     }
 
     /// Stops node `node` and starts it again at a new address, as [Self::start] does. The node
-    /// keeps its keys and tracks no peer set. The deterministic network never frees a bound
-    /// port, so the node listens on another one.
+    /// keeps its keys, tracks no peer set and listens on another port.
     fn restart(&mut self, node: usize, bootstrappers: &[(usize, Suite)], tracked: usize) {
         let (_, tasks) = self.peers[node]
             .running

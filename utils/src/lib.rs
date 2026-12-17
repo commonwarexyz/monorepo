@@ -448,7 +448,7 @@ macro_rules! NonEmptyBytes {
 #[macro_export]
 macro_rules! NZDuration {
     ($val:expr) => {
-        // This will panic at runtime if $val is zero.
+        // This panics if $val is zero, at compile time when evaluated in a const context.
         $crate::NonZeroDuration::new_panic($val)
     };
 }
@@ -621,7 +621,7 @@ mod tests {
         assert!(std::panic::catch_unwind(|| NZU32!(zero_u32)).is_err());
         assert!(std::panic::catch_unwind(|| NZU64!(zero_u64)).is_err());
 
-        // NZDuration is runtime-only since Duration has no literal syntax
+        // Outside a const context, a zero NZDuration panics at runtime
         assert!(std::panic::catch_unwind(|| NZDuration!(Duration::ZERO)).is_err());
         assert_eq!(
             NZDuration!(Duration::from_secs(1)).get(),
