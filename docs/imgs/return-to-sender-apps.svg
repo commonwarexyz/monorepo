@@ -19,7 +19,8 @@
   </style>
   <rect x="8" y="8" width="804" height="374" rx="4" fill="#fff" stroke="#d6d6d6" stroke-width="1"/>
   <text class="title" x="22" y="30">Rust application workloads: mailloc compared with mimalloc</text>
-  <text class="sub" x="22" y="47">Warm throughput change (positive = faster) and peak resident set size (RSS) change (negative = less memory). 10 runs each, AMD EPYC 9R45 VM.</text>
+  <text class="sub" x="798" y="30" text-anchor="end">10 runs · AMD EPYC 9R45 VM</text>
+  <text class="sub" x="22" y="47">Warm throughput change (positive = faster) and peak resident set size (RSS) change (negative = less memory).</text>
   <line x1="22" y1="60" x2="798" y2="60" stroke="#222" stroke-width="1.2"/>
   <text class="th" x="22" y="77">Workload</text>
   <text class="th" x="176" y="77">Throughput vs mimalloc</text>
