@@ -53,6 +53,7 @@ use std::{
 };
 #[commonware_macros::stability(ALPHA)]
 use std::{iter, ops::Range, sync::Arc};
+use zstd::zstd_safe::compress_bound;
 
 /// Physical overhead appended to every frame: the CRC32 of the frame's data.
 pub(crate) const CHECKSUM_SIZE: usize = crc32::Digest::SIZE;
@@ -289,7 +290,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         })
     }
 
-    /// Reserve the exact uncompressed size. Compressed lengths are known only after encoding.
+    /// Reserve the exact batch size for uncompressed values. Compressed frames reserve
+    /// the zstd bound and checksum one frame at a time.
     fn frame_buffer(&self, values: &[&V]) -> Result<Vec<u8>, Error> {
         if self.compression.is_some() {
             return Ok(Vec::new());
@@ -316,9 +318,16 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     /// A frame is the value's codec output (optionally zstd-compressed) followed by the CRC32
     /// of those bytes.
     fn frame(&self, value: &V, out: &mut Vec<u8>) -> Result<u32, Error> {
+        // The buffer must fit the compression bound. Only the stored length must fit the index.
         let start = out.len();
         if let Some(level) = self.compression {
-            frame::compress_into(level, &value.encode(), out)?;
+            let encoded = value.encode();
+            let max_frame_len = compress_bound(encoded.len())
+                .checked_add(CHECKSUM_SIZE)
+                .filter(|&len| len <= isize::MAX as usize - start)
+                .ok_or(Error::SizeOverflow)?;
+            out.reserve(max_frame_len);
+            frame::compress_into(level, &encoded, out)?;
         } else {
             value.write(out);
         }
@@ -1561,6 +1570,30 @@ mod tests {
             assert_eq!(retrieved, value);
 
             glob.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    #[test_traced]
+    fn test_compressed_frame_reserves_checksum() {
+        deterministic::Runner::default().start(|context| async move {
+            // Exercise the frame writer shared by single and batched appends.
+            let cfg = Config {
+                compression: Some(3),
+                ..test_cfg()
+            };
+            let glob = init_glob(context, cfg).await.unwrap();
+
+            // Leave the buffer one byte short of the largest frame, including its checksum.
+            let value = [0u8; 64];
+            let max_frame_len = compress_bound(value.encode_size()) + CHECKSUM_SIZE;
+            let mut frames = Vec::with_capacity(max_frame_len);
+            let start = frames.capacity() - (max_frame_len - 1);
+            frames.resize(start, 0);
+
+            // The stored frame fits, so only the full reservation forces the buffer to grow.
+            glob.0.frame(&value, &mut frames).unwrap();
+            assert!(frames.len() - start < max_frame_len);
+            assert!(frames.capacity() - start >= max_frame_len);
         });
     }
 
