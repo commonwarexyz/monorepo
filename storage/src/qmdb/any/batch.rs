@@ -224,11 +224,11 @@ pub(crate) fn lookup_sorted<'a, K: Ord, V>(entries: &'a [(K, V)], key: &K) -> Op
 
 /// Returns whether `items`, sorted and unique by `key`, holds an item keyed `target`, advancing
 /// `cursor` past items keyed below it. Successive calls must use non-decreasing `target`s.
-fn sorted_contains_by<T, Q: Ord>(
-    items: &[T],
+fn sorted_contains_by<'a, T, Q: Ord>(
+    items: &'a [T],
     cursor: &mut usize,
-    target: &Q,
-    key: impl Fn(&T) -> &Q,
+    target: Q,
+    key: impl Fn(&'a T) -> Q,
 ) -> bool {
     while items.get(*cursor).is_some_and(|item| key(item) < target) {
         *cursor += 1;
@@ -293,22 +293,17 @@ where
     })
 }
 
-/// Returns whether `staged` holds an update resolved at `target`, advancing `cursor` past updates
-/// resolved below it. Successive calls must use non-decreasing `target`s.
-fn contains_staged<F: Family, U: update::Update>(
+/// Remove locations already resolved by staging. Both inputs are sorted by location.
+fn exclude_staged<F: Family, U: update::Update>(
+    locations: &mut Vec<Location<F>>,
     staged: &[StagedUpdate<F, U>],
-    cursor: &mut usize,
-    target: &Location<F>,
-) -> bool {
-    while staged
-        .get(*cursor)
-        .is_some_and(|(_, sloc, _, _)| sloc.loc() < *target)
-    {
-        *cursor += 1;
+) {
+    if staged.is_empty() {
+        return;
     }
-    staged
-        .get(*cursor)
-        .is_some_and(|(_, sloc, _, _)| sloc.loc() == *target)
+    let mut cursor = 0;
+    locations
+        .retain(|&loc| !sorted_contains_by(staged, &mut cursor, loc, |(_, sloc, ..)| sloc.loc()));
 }
 
 /// Merge the `less`-sorted vectors `a` and `b` into one sorted vector. On ties, the element from
@@ -1182,8 +1177,9 @@ where
             assert!(candidates[kept..].is_sorted_by(|a, b| a < b));
             *scan = next;
 
-            // With no listed location left ahead, every new candidate counts.
-            if inactive_at == inactive.len() {
+            // Skip filtering when the next inactive location lies beyond this fill.
+            // A staged prefetch only lists the last commit, usually far ahead.
+            if inactive.get(inactive_at).is_none_or(|&loc| loc >= next) {
                 continue;
             }
 
@@ -1925,18 +1921,10 @@ where
         }
 
         // A key resolves to the same location in every resolved slot, and no two keys share a
-        // location. Sorting the pairs by location and then slot therefore groups each key's staged
-        // writes with the last one at the end, and the dedup keeps only that last slot. The pairs
-        // are distinct, so the unstable parallel sort is deterministic. Sorting these compact pairs
-        // before gathering the staged updates keeps memory traffic low.
-        strategy.sort_unstable_by(&mut order, |a, b| a.cmp(b));
-        order.dedup_by(|later, earlier| {
-            let same = later.0 == earlier.0;
-            if same {
-                earlier.1 = later.1;
-            }
-            same
-        });
+        // location. Sort the compact pairs by location, breaking ties by descending slot so
+        // dedup keeps the last write. Distinct pairs make the unstable sort deterministic.
+        strategy.sort_unstable_by(&mut order, |a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+        order.dedup_by_key(|(loc, _)| *loc);
 
         // Unstaged writes apply last, so they win over a staged write to the same key.
         if !order.is_empty() && !unstaged.is_empty() {
@@ -2686,12 +2674,7 @@ where
         // Resolve existing keys. Staged records already resolved their exact locations, so those
         // need no read.
         let mut locations = m.gather_existing_locations(&mutations, db);
-        if !staged_updates.is_empty() {
-            let mut staged_at = 0;
-            locations.retain(|loc| {
-                !contains_staged::<F, update::Unordered<K, V>>(&staged_updates, &mut staged_at, loc)
-            });
-        }
+        exclude_staged::<F, update::Unordered<K, V>>(&mut locations, &staged_updates);
         let results = m.read_ops(&locations, &db.log).await?;
 
         // Generate user mutation operations.
@@ -2865,12 +2848,7 @@ where
         // Resolve existing keys. Staged records already resolved their exact locations, so those
         // need no read. Other locations in their buckets still hold collision siblings.
         let mut locations = m.gather_existing_locations(&mutations, db);
-        if !staged_updates.is_empty() {
-            let mut staged_at = 0;
-            locations.retain(|loc| {
-                !contains_staged::<F, update::Ordered<K, V>>(&staged_updates, &mut staged_at, loc)
-            });
-        }
+        exclude_staged::<F, update::Ordered<K, V>>(&mut locations, &staged_updates);
 
         // Classify mutations into deleted, created, updated, collecting the successor and
         // predecessor candidates the link rewrites consult once they are sorted below. Each read
@@ -2931,12 +2909,7 @@ where
         }
         prev_locations.sort();
         prev_locations.dedup();
-        if !staged_updates.is_empty() {
-            let mut staged_at = 0;
-            prev_locations.retain(|loc| {
-                !contains_staged::<F, update::Ordered<K, V>>(&staged_updates, &mut staged_at, loc)
-            });
-        }
+        exclude_staged::<F, update::Ordered<K, V>>(&mut prev_locations, &staged_updates);
 
         // Those updates may precede the created and deleted keys, and their successors may
         // follow the created keys.
