@@ -1,8 +1,19 @@
-//! Mocks for certificate signing schemes.
+//! Mocks for certificate signing schemes and the tests every `Aggregator` implementation shares.
 
+#[commonware_macros::stability(ALPHA)]
+use super::{
+    Aggregator, Claim, Term, Verifier, list_signatures, listed_codec_config, max_listed_size,
+    stage_listed,
+};
 use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
 use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
+#[commonware_macros::stability(ALPHA)]
+use crate::{Digest, sha256::Digest as Sha256Digest};
 use bytes::Bytes;
+#[commonware_macros::stability(ALPHA)]
+use commonware_codec::{Decode, Encode, FixedSize, Read, types::lazy::Lazy};
+#[commonware_macros::stability(ALPHA)]
+use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_utils::{
     Array, Participant,
     iter::NonEmpty,
@@ -10,6 +21,8 @@ use commonware_utils::{
     sequence::U64,
     sync::Mutex,
 };
+#[commonware_macros::stability(ALPHA)]
+use commonware_utils::{NZUsize, non_empty, test_rng};
 use core::fmt;
 use rand_core::CryptoRng;
 use std::{
@@ -73,7 +86,7 @@ impl Signatures {
 #[derive(Debug, Default)]
 struct Certificates {
     next: u64,
-    by: HashMap<u64, SignedSubject>,
+    by: HashMap<u64, (SignedSubject, Signers)>,
     by_artifact: HashMap<(SignedSubject, Signers), u64>,
 }
 
@@ -267,16 +280,25 @@ where
         let Some(signature) = attestation.signature.get() else {
             return Self::invalid("attestation signature missing");
         };
-        let expected_subject = SignedSubject::new(subject, &self.namespace);
-        let signature = u64::from(signature);
+        self.matches_signature(attestation.signer, subject, signature)
+            || Self::invalid("attestation not found or subject mismatched")
+    }
+
+    fn matches_signature(
+        &self,
+        signer: Participant,
+        subject: impl Subject<Namespace = N>,
+        signature: &U64,
+    ) -> bool {
+        // Subject callbacks can consult this same ledger.
+        let expected = SignedSubject::new(subject, &self.namespace);
         let inner = self.shared.0.lock();
         inner
             .signatures
             .by_signer
-            .get(&attestation.signer)
-            .and_then(|entries| entries.by.get(&signature))
-            .is_some_and(|stored| stored == &expected_subject)
-            || Self::invalid("attestation not found or subject mismatched")
+            .get(&signer)
+            .and_then(|entries| entries.by.get(&u64::from(signature)))
+            .is_some_and(|stored| stored == &expected)
     }
 
     /// Verifies attestations one-by-one and returns verified attestations and invalid signers.
@@ -356,7 +378,7 @@ where
         let signers = signers.require(self.participants.quorum::<S::Faults>())?;
 
         let subject = signed_subject.expect("non-empty attestations establish a signed subject");
-        let stored_subject = subject.clone();
+        let stored = (subject.clone(), signers.clone());
         let artifact = (subject, signers);
         let certificate = inner
             .certificates
@@ -365,7 +387,7 @@ where
             .copied()
             .unwrap_or_else(|| {
                 let certificate = inner.certificates.next();
-                inner.certificates.by.insert(certificate, stored_subject);
+                inner.certificates.by.insert(certificate, stored);
                 inner.certificates.by_artifact.insert(artifact, certificate);
                 certificate
             });
@@ -390,8 +412,19 @@ where
             .certificates
             .by
             .get(&certificate)
-            .is_some_and(|subject| subject == &expected_subject)
+            .is_some_and(|(subject, _)| subject == &expected_subject)
             || Self::invalid("certificate not found or subject mismatched")
+    }
+
+    /// Returns the signers of a certificate this ledger assembled, or `None` for an unknown one.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn certificate_signers(&self, certificate: &U64) -> Option<Signers> {
+        let inner = self.shared.0.lock();
+        inner
+            .certificates
+            .by
+            .get(&u64::from(certificate))
+            .map(|(_, signers)| signers.clone())
     }
 
     /// Verifies a batch of certificates one-by-one.
@@ -417,6 +450,54 @@ where
     /// Returns whether this scheme supports batch verification.
     pub const fn is_batchable() -> bool {
         BATCHABLE
+    }
+
+    /// Lists the signatures of attestations over any subjects, in input order.
+    ///
+    /// Like real schemes, signatures are not checked against the ledger.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn aggregate<'a, S, I>(
+        &self,
+        attestations: NonEmpty<I>,
+    ) -> Result<Vec<Lazy<U64>>, AssemblyError>
+    where
+        S: Scheme<Signature = U64>,
+        I: Iterator<Item = &'a Attestation<S>>,
+    {
+        list_signatures(&self.participants, attestations).map_err(Self::assembly_error)
+    }
+
+    /// Verifies attestations and aggregates over any subjects one-by-one against the ledger, and
+    /// returns one verdict per claim.
+    ///
+    /// Listed signatures equal to their term's known attestation are not verified again.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn verify_aggregates<'a, S, D>(&self, claims: &[Claim<'_, 'a, S, D>]) -> Vec<bool>
+    where
+        S: Aggregator<Signature = U64, Aggregate = Vec<Lazy<U64>>>,
+        S::Subject<'a, D>: Subject<Namespace = N>,
+        D: Digest,
+    {
+        claims
+            .iter()
+            .map(|claim| {
+                stage_listed(&self.participants, claim, |signer, subject, signature| {
+                    self.matches_signature(signer, subject.clone(), signature)
+                }) || Self::invalid("aggregate claim invalid")
+            })
+            .collect()
+    }
+
+    /// Returns the maximum encoded size of an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn max_aggregate_size(terms: u32) -> usize {
+        max_listed_size(terms, U64::SIZE)
+    }
+
+    /// Returns the configuration that decodes an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn aggregate_codec_config(terms: u32) -> <Vec<Lazy<U64>> as Read>::Cfg {
+        listed_codec_config(terms)
     }
 
     /// Returns the codec bound for certificates produced by this participant set.
@@ -592,6 +673,18 @@ macro_rules! impl_certificate_mock {
                     ALLOW_INVALID,
                 >::certificate_codec_config_unbounded()
             }
+
+            $crate::cfg_aggregator! {
+                /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
+                /// an unknown one.
+                #[allow(dead_code)]
+                pub fn certificate_signers(
+                    &self,
+                    certificate: &commonware_utils::sequence::U64,
+                ) -> Option<$crate::certificate::Signers> {
+                    self.generic.certificate_signers(certificate)
+                }
+            }
         }
 
         impl<
@@ -605,13 +698,7 @@ macro_rules! impl_certificate_mock {
             fn certificate_codec_config_unbounded()
             -> <<Self as $crate::certificate::Verifier>::Certificate as commonware_codec::Read>::Cfg
             {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::certificate_codec_config_unbounded()
+                Self::certificate_codec_config_unbounded()
             }
         }
 
@@ -793,10 +880,459 @@ macro_rules! impl_certificate_mock {
                 >::is_batchable()
             }
         }
+
+        $crate::cfg_aggregator! {
+            impl<
+                N: commonware_utils::Array,
+                const ATTRIBUTABLE: bool,
+                const BATCHABLE: bool,
+                const ALLOW_INVALID: bool,
+            > $crate::certificate::Aggregator for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+            {
+                type Aggregate = $crate::certificate::__private::Vec<
+                    commonware_codec::types::lazy::Lazy<commonware_utils::sequence::U64>,
+                >;
+
+                fn aggregate<'a, I>(
+                    &self,
+                    attestations: commonware_utils::iter::NonEmpty<I>,
+                ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+                where
+                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+                {
+                    self.generic.aggregate::<Self, _>(attestations)
+                }
+
+                fn verify_aggregates<R, D>(
+                    &self,
+                    _rng: &mut R,
+                    claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
+                    _strategy: &impl commonware_parallel::Strategy,
+                ) -> $crate::certificate::__private::Vec<bool>
+                where
+                    R: rand_core::CryptoRng,
+                    D: $crate::Digest,
+                {
+                    self.generic.verify_aggregates(claims)
+                }
+
+                fn max_aggregate_size(terms: u32) -> usize {
+                    $crate::certificate::mocks::Generic::<
+                        N,
+                        $namespace,
+                        ATTRIBUTABLE,
+                        BATCHABLE,
+                        ALLOW_INVALID,
+                    >::max_aggregate_size(terms)
+                }
+
+                fn aggregate_codec_config(
+                    terms: u32,
+                ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                    $crate::certificate::mocks::Generic::<
+                        N,
+                        $namespace,
+                        ATTRIBUTABLE,
+                        BATCHABLE,
+                        ALLOW_INVALID,
+                    >::aggregate_codec_config(terms)
+                }
+            }
+        }
     };
 }
 
+/// Returns `terms` with `known[i].1` attached to term `known[i].0`.
+#[commonware_macros::stability(ALPHA)]
+fn with_known<'a, S: Scheme>(
+    terms: &[Term<'a, S, Sha256Digest>],
+    known: &[(usize, &'a Attestation<S>)],
+) -> Vec<Term<'a, S, Sha256Digest>> {
+    let mut terms = terms.to_vec();
+    for (index, attestation) in known {
+        terms[*index].known = Some(*attestation);
+    }
+    terms
+}
+
+/// Returns an attestation signature that fails to decode.
+#[commonware_macros::stability(ALPHA)]
+pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
+    let mut bytes = if S::Signature::SIZE == 0 {
+        Bytes::from_static(&[0])
+    } else {
+        Bytes::new()
+    };
+    Lazy::deferred(&mut bytes, ())
+}
+
+/// Signing schemes, a verifier, and distinct subjects for one [`Aggregator`].
+#[commonware_macros::stability(ALPHA)]
+pub struct Suite<'s, S, T> {
+    /// Signing schemes of at least three participants.
+    pub schemes: &'s [S],
+    /// A verifier over the same participants.
+    pub verifier: &'s S,
+    /// Returns subject `i`. Distinct indices give distinct subjects, all signable together.
+    pub subject: fn(usize) -> T,
+}
+
+#[commonware_macros::stability(ALPHA)]
+impl<S, T> Suite<'_, S, T>
+where
+    S: Aggregator + for<'a> Verifier<Subject<'a, Sha256Digest> = T>,
+    T: Subject,
+{
+    /// Runs every shared test.
+    pub fn run(&self) {
+        assert!(self.schemes.len() >= 3);
+        self.valid();
+        self.mixed();
+        self.discharge();
+        self.shared_subject();
+        self.codec();
+        self.assembly_errors();
+        self.empty();
+    }
+
+    fn sign(&self, signer: usize, subject: usize) -> Attestation<S> {
+        self.schemes[signer]
+            .sign::<Sha256Digest>((self.subject)(subject))
+            .expect("signer must sign")
+    }
+
+    /// Returns one attestation per signer, signer `i` signing subject `i`.
+    fn attestations(&self) -> Vec<Attestation<S>> {
+        (0..self.schemes.len()).map(|i| self.sign(i, i)).collect()
+    }
+
+    fn terms<'a>(&self, attestations: &'a [Attestation<S>]) -> Vec<Term<'a, S, Sha256Digest>> {
+        attestations
+            .iter()
+            .enumerate()
+            .map(|(i, attestation)| Term {
+                signer: attestation.signer,
+                subject: (self.subject)(i),
+                known: None,
+            })
+            .collect()
+    }
+
+    fn aggregate<'a>(
+        &self,
+        attestations: impl IntoIterator<Item = &'a Attestation<S>>,
+    ) -> S::Aggregate
+    where
+        S: 'a,
+    {
+        self.verifier
+            .aggregate(non_empty![@attestations])
+            .expect("aggregate must assemble")
+    }
+
+    fn verify(
+        &self,
+        claims: &[Claim<'_, '_, S, Sha256Digest>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool> {
+        self.verifier
+            .verify_aggregates(&mut test_rng(), claims, strategy)
+    }
+
+    fn verify_one(&self, terms: &[Term<'_, S, Sha256Digest>], aggregate: &S::Aggregate) -> bool {
+        let verdicts = self.verify(&[Claim::Aggregate { terms, aggregate }], &Sequential);
+        assert_eq!(verdicts.len(), 1);
+        verdicts[0]
+    }
+
+    /// Aggregates over every signer, over one signer, and verified by a signer all pass.
+    fn valid(&self) {
+        let attestations = self.attestations();
+        let terms = self.terms(&attestations);
+        let aggregate = self.aggregate(&attestations);
+        assert!(self.verify_one(&terms, &aggregate));
+        assert_eq!(
+            self.schemes[0].verify_aggregates(
+                &mut test_rng(),
+                &[Claim::Aggregate {
+                    terms: &terms,
+                    aggregate: &aggregate,
+                }],
+                &Sequential,
+            ),
+            vec![true]
+        );
+
+        let single = self.aggregate(&attestations[1..2]);
+        assert!(self.verify_one(&terms[1..2], &single));
+
+        // Signatures in a list follow term order.
+        let mut reversed = terms.clone();
+        reversed.reverse();
+        assert!(!self.verify_one(&reversed, &aggregate));
+    }
+
+    /// A batch mixing valid and invalid attestations and aggregates returns each claim's verdict.
+    fn mixed(&self) {
+        let n = self.schemes.len();
+        let attestations = self.attestations();
+        let terms = self.terms(&attestations);
+        let aggregate = self.aggregate(&attestations);
+        let single = self.aggregate(&attestations[1..2]);
+
+        let mut swapped = terms.clone();
+        swapped[1].subject = (self.subject)(n);
+        let mut unknown = terms.clone();
+        unknown[0].signer = Participant::from_usize(n);
+        let duplicate = vec![
+            terms[0].clone(),
+            Term {
+                signer: terms[0].signer,
+                subject: (self.subject)(1),
+                known: None,
+            },
+        ];
+        let pair = self.aggregate(&attestations[..2]);
+        let outsider = Attestation {
+            signer: Participant::from_usize(n),
+            signature: attestations[0].signature.clone(),
+        };
+
+        let claims = [
+            Claim::Attestation {
+                subject: (self.subject)(0),
+                attestation: &attestations[0],
+            },
+            Claim::Attestation {
+                subject: (self.subject)(1),
+                attestation: &attestations[0],
+            },
+            Claim::Aggregate {
+                terms: &terms,
+                aggregate: &aggregate,
+            },
+            Claim::Aggregate {
+                terms: &swapped,
+                aggregate: &aggregate,
+            },
+            Claim::Aggregate {
+                terms: &unknown,
+                aggregate: &aggregate,
+            },
+            Claim::Aggregate {
+                terms: &duplicate,
+                aggregate: &pair,
+            },
+            Claim::Aggregate {
+                terms: &[],
+                aggregate: &single,
+            },
+            Claim::Attestation {
+                subject: (self.subject)(0),
+                attestation: &outsider,
+            },
+            Claim::Aggregate {
+                terms: &terms[1..2],
+                aggregate: &single,
+            },
+            Claim::Aggregate {
+                terms: &terms[..2],
+                aggregate: &aggregate,
+            },
+        ];
+        let expected = vec![
+            true, false, true, false, false, false, false, false, true, false,
+        ];
+        assert_eq!(self.verify(&claims, &Sequential), expected);
+        let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+        assert_eq!(self.verify(&claims, &rayon), expected);
+
+        // Claims keep their verdicts in any order.
+        let reversed: Vec<_> = claims.iter().rev().cloned().collect();
+        let mut expected_reversed = expected;
+        expected_reversed.reverse();
+        assert_eq!(self.verify(&reversed, &Sequential), expected_reversed);
+
+        // A malformed attestation signature fails only its claim.
+        let malformed = Attestation {
+            signer: attestations[0].signer,
+            signature: malformed::<S>(),
+        };
+        assert_eq!(
+            self.verify(
+                &[
+                    Claim::Attestation {
+                        subject: (self.subject)(0),
+                        attestation: &malformed,
+                    },
+                    claims[0].clone(),
+                ],
+                &Sequential,
+            ),
+            vec![false, true]
+        );
+    }
+
+    /// Known attestations discharge terms only when they are the terms' signatures.
+    fn discharge(&self) {
+        let n = self.schemes.len();
+        let attestations = self.attestations();
+        let terms = self.terms(&attestations);
+        let aggregate = self.aggregate(&attestations);
+
+        // Some or all terms known.
+        let some = with_known(&terms, &[(0, &attestations[0]), (2, &attestations[2])]);
+        assert!(self.verify_one(&some, &aggregate));
+        let all: Vec<_> = (0..n).map(|i| (i, &attestations[i])).collect();
+        let all = with_known(&terms, &all);
+        assert!(self.verify_one(&all, &aggregate));
+
+        // A known signature by the right signer over another subject never discharges the term.
+        // Lists verify the listed signature instead, which is valid here.
+        let other = self.sign(0, n + 1);
+        assert!(self.verify_one(&with_known(&terms, &[(0, &other)]), &aggregate));
+
+        // A forged signature in the aggregate fails whether its own term or another is known.
+        let mut forged: Vec<_> = attestations.iter().collect();
+        forged[0] = &other;
+        let forged = self.aggregate(forged);
+        assert!(!self.verify_one(&with_known(&terms, &[(0, &attestations[0])]), &forged));
+        assert!(!self.verify_one(&with_known(&terms, &[(1, &attestations[1])]), &forged));
+        assert!(!self.verify_one(
+            &with_known(&terms, &[(0, &other)]),
+            &self.aggregate(&attestations[1..2])
+        ));
+
+        // A known attestation by another signer, or a malformed one, fails the claim.
+        assert!(!self.verify_one(&with_known(&terms, &[(0, &attestations[1])]), &aggregate));
+        let malformed = Attestation {
+            signer: attestations[0].signer,
+            signature: malformed::<S>(),
+        };
+        assert!(!self.verify_one(&with_known(&terms, &[(0, &malformed)]), &aggregate));
+
+        // An aggregate missing a known term fails.
+        let partial = self.aggregate(&attestations[1..]);
+        assert!(!self.verify_one(&all, &partial));
+
+        // A failing claim with known terms does not fail its neighbors.
+        let known_forged = with_known(&terms, &[(0, &attestations[0])]);
+        assert_eq!(
+            self.verify(
+                &[
+                    Claim::Aggregate {
+                        terms: &known_forged,
+                        aggregate: &forged,
+                    },
+                    Claim::Aggregate {
+                        terms: &some,
+                        aggregate: &aggregate,
+                    },
+                    Claim::Aggregate {
+                        terms: &all,
+                        aggregate: &aggregate,
+                    },
+                ],
+                &Sequential,
+            ),
+            vec![false, true, true]
+        );
+    }
+
+    /// Sharing a subject preserves the verdict for every subset of known attestations.
+    fn shared_subject(&self) {
+        let subjects = [0, 0, 1];
+        let attestations = [0, 1, 2].map(|i| self.sign(i, subjects[i]));
+        let aggregate = self.aggregate(&attestations);
+        let wrong = self.sign(1, 2);
+        let forged = self.aggregate([&attestations[0], &wrong, &attestations[2]]);
+
+        for mask in 0..8 {
+            let terms = [0, 1, 2].map(|i| Term {
+                signer: attestations[i].signer,
+                subject: (self.subject)(subjects[i]),
+                known: (mask & (1 << i) != 0).then_some(&attestations[i]),
+            });
+            assert!(self.verify_one(&terms, &aggregate), "known mask {mask:03b}");
+            assert!(!self.verify_one(&terms, &forged), "known mask {mask:03b}");
+        }
+    }
+
+    /// Aggregates round trip through their codec within the advertised bounds.
+    fn codec(&self) {
+        let n = self.schemes.len();
+        let attestations = self.attestations();
+        let terms = self.terms(&attestations);
+        let mut previous = 0;
+        for count in 1..=n {
+            let bound = u32::try_from(count).unwrap();
+            let aggregate = self.aggregate(&attestations[..count]);
+            let encoded = aggregate.encode();
+            let max = S::max_aggregate_size(bound);
+            assert!(encoded.len() <= max);
+            assert!(max >= previous);
+            previous = max;
+
+            let decoded =
+                S::Aggregate::decode_cfg(encoded.clone(), &S::aggregate_codec_config(bound))
+                    .unwrap();
+            assert_eq!(decoded, aggregate);
+            assert!(self.verify_one(&terms[..count], &decoded));
+
+            // Lists bound their length by the number of terms.
+            assert!(
+                S::Aggregate::decode_cfg(encoded, &S::aggregate_codec_config(bound - 1)).is_err()
+            );
+        }
+    }
+
+    /// Aggregation rejects unknown and duplicate signers and malformed signatures.
+    fn assembly_errors(&self) {
+        let n = self.schemes.len();
+        let attestations = self.attestations();
+        let unknown = Attestation {
+            signer: Participant::from_usize(n),
+            signature: attestations[0].signature.clone(),
+        };
+        assert_eq!(
+            self.verifier
+                .aggregate(non_empty![&attestations[0], &unknown]),
+            Err(AssemblyError::UnknownSigner(unknown.signer))
+        );
+        assert_eq!(
+            self.verifier.aggregate(non_empty![
+                &attestations[1],
+                &attestations[0],
+                &attestations[1]
+            ]),
+            Err(AssemblyError::DuplicateSigner(attestations[1].signer))
+        );
+        // A lazy iterator's size hint can exceed any possible signature list.
+        let repeated =
+            NonEmpty::try_new(core::iter::repeat_n(&attestations[0], usize::MAX)).unwrap();
+        assert_eq!(
+            self.verifier.aggregate(repeated),
+            Err(AssemblyError::DuplicateSigner(attestations[0].signer))
+        );
+        let malformed = Attestation {
+            signer: attestations[2].signer,
+            signature: malformed::<S>(),
+        };
+        assert_eq!(
+            self.verifier
+                .aggregate(non_empty![&attestations[0], &malformed]),
+            Err(AssemblyError::MalformedSignature(malformed.signer))
+        );
+    }
+
+    /// An empty batch has no verdicts.
+    fn empty(&self) {
+        assert!(self.verify(&[], &Sequential).is_empty());
+    }
+}
+
 #[cfg(test)]
+#[commonware_macros::stability(ALPHA)]
 mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
@@ -1216,6 +1752,42 @@ mod tests {
     }
 
     #[test]
+    fn certificates_report_their_signers() {
+        let mut rng = test_rng();
+        let fixture = fixture(&mut rng, b"mock-scheme", 4);
+        let subject = TestSubject { message: b"vote-1" };
+        let sign = |index: usize| {
+            fixture.schemes[index]
+                .sign::<Sha256Digest>(subject)
+                .unwrap()
+        };
+        let quorum = fixture
+            .verifier
+            .assemble(non_empty![sign(0), sign(1), sign(3)], &Sequential)
+            .unwrap();
+        let all = fixture
+            .verifier
+            .assemble(non_empty![sign(0), sign(1), sign(2), sign(3)], &Sequential)
+            .unwrap();
+
+        let signers = fixture.verifier.certificate_signers(&quorum).unwrap();
+        assert_eq!(
+            signers.iter().collect::<Vec<_>>(),
+            [0, 1, 3].map(Participant::new)
+        );
+        assert_eq!(
+            fixture.verifier.certificate_signers(&all).unwrap().count(),
+            4
+        );
+        assert!(
+            fixture
+                .verifier
+                .certificate_signers(&U64::new(u64::MAX))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn certificate_assembly_requires_matching_subjects_and_quorum() {
         let mut rng = test_rng();
         let fixture = fixture(&mut rng, b"mock-scheme", 4);
@@ -1380,5 +1952,221 @@ mod tests {
             ],
             &Sequential,
         );
+    }
+
+    mod aggregator {
+        use crate::{
+            certificate::{
+                Aggregator, Attestation, Claim, Roster as _, Scheme as _, Term,
+                mocks::{Suite, malformed},
+            },
+            ed25519::PublicKey,
+            sha256::Digest as Sha256Digest,
+        };
+        use bytes::Bytes;
+        use commonware_parallel::Sequential;
+        use commonware_utils::{N3f1, non_empty, sequence::U64, test_rng};
+
+        #[derive(Clone, Debug)]
+        pub struct TestSubject {
+            message: Bytes,
+            verifier: Option<Scheme<PublicKey>>,
+        }
+
+        impl crate::certificate::Subject for TestSubject {
+            type Namespace = Vec<u8>;
+
+            fn namespace<'a>(&self, namespace: &'a Self::Namespace) -> &'a [u8] {
+                namespace
+            }
+
+            fn message(&self) -> Bytes {
+                if let Some(verifier) = &self.verifier {
+                    // A subject may consult the same ledger to encode a prior certificate.
+                    assert!(verifier.generic.shared.0.try_lock().is_some());
+                }
+                self.message.clone()
+            }
+        }
+
+        impl_certificate_mock!(TestSubject, Vec<u8>, N3f1);
+
+        fn subject(index: usize) -> TestSubject {
+            TestSubject {
+                message: Bytes::from(format!("subject {index}")),
+                verifier: None,
+            }
+        }
+
+        #[test]
+        fn aggregate_builds_messages_outside_the_ledger_lock() {
+            let mut rng = test_rng();
+            let fixture = fixture(&mut rng, b"mock-scheme", 4);
+            let vote = fixture.schemes[0].sign::<Sha256Digest>(subject(0)).unwrap();
+            let claim = Claim::Attestation {
+                subject: TestSubject {
+                    verifier: Some(fixture.verifier.clone()),
+                    ..subject(0)
+                },
+                attestation: &vote,
+            };
+            assert_eq!(
+                fixture.verifier.verify_aggregates::<_, Sha256Digest>(
+                    &mut rng,
+                    &[claim],
+                    &Sequential
+                ),
+                [true]
+            );
+        }
+
+        type Fixture<const ALLOW_INVALID: bool> =
+            crate::certificate::mocks::Fixture<Scheme<PublicKey, true, true, ALLOW_INVALID>>;
+
+        fn sign_all<const ALLOW_INVALID: bool>(
+            fixture: &Fixture<ALLOW_INVALID>,
+        ) -> Vec<Attestation<Scheme<PublicKey, true, true, ALLOW_INVALID>>> {
+            fixture
+                .schemes
+                .iter()
+                .enumerate()
+                .map(|(i, scheme)| scheme.sign::<Sha256Digest>(subject(i)).unwrap())
+                .collect()
+        }
+
+        #[test]
+        fn aggregator_suite() {
+            let fixture = fixture(&mut test_rng(), b"mock-scheme", 5);
+            Suite {
+                schemes: &fixture.schemes,
+                verifier: &fixture.verifier,
+                subject,
+            }
+            .run();
+
+            // A member that does not sign verifies the same aggregates.
+            let member = Scheme::member(
+                b"mock-scheme",
+                fixture.verifier.participants().clone(),
+                &fixture.participants[0],
+                fixture.verifier.generic.shared.clone(),
+            )
+            .unwrap();
+            Suite {
+                schemes: &fixture.schemes,
+                verifier: &member,
+                subject,
+            }
+            .run();
+        }
+
+        /// A malformed or unrecorded listed signature fails its aggregate, whether or not its
+        /// term is known.
+        #[test]
+        fn aggregate_rejects_bad_listed_signature() {
+            let mut rng = test_rng();
+            let fixture = fixture(&mut rng, b"mock-scheme", 4);
+            let attestations = sign_all(&fixture);
+            let mut terms: Vec<Term<'_, _, Sha256Digest>> = attestations
+                .iter()
+                .enumerate()
+                .map(|(i, attestation)| Term {
+                    signer: attestation.signer,
+                    subject: subject(i),
+                    known: None,
+                })
+                .collect();
+            let verifier = &fixture.verifier;
+            let verify =
+                |rng: &mut _,
+                 terms: &[Term<'_, Scheme<PublicKey>, Sha256Digest>],
+                 aggregate: &<Scheme<PublicKey> as Aggregator>::Aggregate| {
+                    verifier.verify_aggregates(
+                        rng,
+                        &[Claim::Aggregate { terms, aggregate }],
+                        &Sequential,
+                    )[0]
+                };
+            let aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
+            assert!(verify(&mut rng, &terms, &aggregate));
+
+            let mut unrecorded = aggregate.clone();
+            unrecorded[1] = U64::new(u64::MAX).into();
+            assert!(!verify(&mut rng, &terms, &unrecorded));
+            let mut bad = aggregate;
+            bad[1] = malformed::<Scheme<PublicKey>>();
+            assert!(!verify(&mut rng, &terms, &bad));
+            terms[1].known = Some(&attestations[1]);
+            assert!(!verify(&mut rng, &terms, &bad));
+            assert!(!verify(&mut rng, &terms, &unrecorded));
+        }
+
+        /// Another signer's recorded signature over the same subject does not verify for a term.
+        #[test]
+        fn aggregate_rejects_swapped_signer() {
+            let mut rng = test_rng();
+            let fixture = fixture(&mut rng, b"mock-scheme", 4);
+            let first = fixture.schemes[0].sign::<Sha256Digest>(subject(0)).unwrap();
+            let second = fixture.schemes[1].sign::<Sha256Digest>(subject(0)).unwrap();
+            let terms = [Term::<'_, _, Sha256Digest> {
+                signer: first.signer,
+                subject: subject(0),
+                known: None,
+            }];
+            let verifier = &fixture.verifier;
+            let swapped = verifier
+                .aggregate(non_empty![&Attestation {
+                    signer: first.signer,
+                    signature: second.signature,
+                }])
+                .unwrap();
+            assert_eq!(
+                verifier.verify_aggregates(
+                    &mut rng,
+                    &[Claim::Aggregate {
+                        terms: &terms,
+                        aggregate: &swapped,
+                    }],
+                    &Sequential,
+                ),
+                vec![false]
+            );
+        }
+
+        #[test]
+        #[should_panic(expected = "invalid mock certificate request")]
+        fn strict_invalid_aggregate_panics() {
+            let mut rng = test_rng();
+            let fixture = fixture_with::<true, true, false, _>(&mut rng, b"mock-scheme", 4);
+            let attestations = sign_all(&fixture);
+            let _ = fixture
+                .verifier
+                .aggregate(non_empty![&attestations[0], &attestations[0]]);
+        }
+
+        #[test]
+        #[should_panic(expected = "invalid mock certificate request")]
+        fn strict_invalid_verify_aggregates_panics() {
+            let mut rng = test_rng();
+            let fixture = fixture_with::<true, true, false, _>(&mut rng, b"mock-scheme", 4);
+            let attestations = sign_all(&fixture);
+            let aggregate = fixture
+                .verifier
+                .aggregate(non_empty![@&attestations])
+                .unwrap();
+            let terms = [Term::<'_, _, Sha256Digest> {
+                signer: attestations[0].signer,
+                subject: subject(1),
+                known: None,
+            }];
+            let _ = fixture.verifier.verify_aggregates(
+                &mut rng,
+                &[Claim::Aggregate {
+                    terms: &terms,
+                    aggregate: &aggregate,
+                }],
+                &Sequential,
+            );
+        }
     }
 }
