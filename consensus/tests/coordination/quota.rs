@@ -201,7 +201,8 @@ fn the_first_retry_assigns_distinct_gaps_to_remote_signers() {
         let peers = &committee.participants[..];
         let oracle = network(&context, peers).await;
         connect(&oracle, &peers[2..3], peers).await;
-        let signer = super::Driver::open(&context, &oracle, peers, 2).await;
+        let mut signer = super::Driver::open(&context, &oracle, peers, 2).await;
+        signer.driver.retry = NZDuration!(Duration::from_secs(1));
         let mut requests = Vec::new();
         for index in [0, 1, 3] {
             let mut peer = super::Driver::open(&context, &oracle, peers, index).await;
@@ -222,6 +223,7 @@ fn the_first_retry_assigns_distinct_gaps_to_remote_signers() {
                 // Using roster indices assigns both peers 0 and 3 the first gap.
                 assert_eq!(received, [1, 2, 3].map(|h| (EPOCH, Height::new(h))));
             },
+            _ = context.sleep(Duration::from_millis(1500)) => panic!("missed the first retry"),
         }
     });
 }
