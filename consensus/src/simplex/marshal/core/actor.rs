@@ -652,8 +652,7 @@ where
             // for the batches it covers and resumes application dispatch.
             sync = next_sync => {
                 if let Some(seq) = sync? {
-                    self.dispatch_gate.release(seq);
-                    self = self.try_dispatch_blocks(&mut application).await;
+                    self = self.release_finalized(seq, &mut application).await;
                 }
             },
             // Handle waiter completions first
@@ -996,11 +995,15 @@ where
                 let commitment = finalization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
 
-                // Cache finalization by round.
-                self.cache = self
+                // Earlier blocks can become durable while this certificate syncs.
+                let sync;
+                (self.cache, sync) = self
                     .cache
-                    .put_finalization(round, digest, &finalization)
+                    .start_finalization(round, digest, &finalization)
                     .await;
+                self = self
+                    .wait_for_finalization(round, sync, syncs, application)
+                    .await?;
 
                 // Search for the finalized block locally, otherwise fetch it remotely.
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
@@ -2277,6 +2280,46 @@ where
             self.staged.retain(height.next());
         }
         self
+    }
+
+    /// Release only the batches covered by this pair of archive receipts.
+    async fn release_finalized(
+        mut self: Box<Self>,
+        seq: u64,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Box<Self> {
+        self.dispatch_gate.release(seq);
+        self.try_dispatch_blocks(application).await
+    }
+
+    /// Drive earlier receipts without admitting another message or advancing the tip.
+    ///
+    /// ```text
+    /// archives 1   [----- sync -----] -> deliver 1
+    /// cache 2           [----------- sync -----------] -> store 2
+    /// ```
+    async fn wait_for_finalization(
+        mut self: Box<Self>,
+        round: Round,
+        sync: Handle<()>,
+        syncs: &mut SyncPool,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<Box<Self>, Interrupted> {
+        let mut cached = durability::wait(sync, Some(round), "finalization");
+        loop {
+            select! {
+                Some(result) = syncs.next() => match result {
+                    Ok(Some(seq)) => self = self.release_finalized(seq, application).await,
+                    Ok(None) => {}
+                    Err(stopped) => {
+                        // Shutdown must still observe a ready cache write failure.
+                        syncs.push(cached.map(|_| Ok(None)).boxed());
+                        return Err(stopped);
+                    }
+                },
+                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted(None)),
+            }
+        }
     }
 
     /// Wait for both archives before advancing the processed floor or releasing delivery.

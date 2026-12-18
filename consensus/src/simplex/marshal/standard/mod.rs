@@ -6662,6 +6662,27 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn test_standard_dispatch_while_next_finalization_syncs<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::dispatch_while_next_finalization_syncs::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_archive_shutdown_during_finalization_sync<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] failed: bool,
+    ) {
+        harness::archive_shutdown_during_finalization_sync::<H>(failed);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_delivered_finalization_skips_cache<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {
