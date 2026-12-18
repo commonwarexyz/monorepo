@@ -142,9 +142,9 @@ pub trait Outbound: Send {
     /// One uses a native [Certificate]. Larger limits use a nonempty encoded
     /// vector of certificates. Size the channel for the largest such vector.
     /// The driver includes a full group only within the durable prefix.
-    /// Budget up to this many archive reads per outgoing reply and signature
-    /// checks per incoming reply. A group larger than the receiving window
-    /// wastes bandwidth.
+    /// Budget up to this many archive reads per outgoing reply and certificate
+    /// verifications per incoming reply. A group larger than the receiving
+    /// window wastes bandwidth.
     const PROOFS_PER_REPLY: NonZeroU8 = NonZeroU8::MIN;
 
     /// Broadcast a local vote.
