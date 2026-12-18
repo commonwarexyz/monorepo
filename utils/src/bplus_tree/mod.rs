@@ -198,10 +198,11 @@ impl<K: Ord + Copy, V> BPlusTree<K, V> {
         self.root.next(key)
     }
 
-    /// Insert a new key and return whether its leaf split. If the key already
-    /// exists, return the unused value and leave the map unchanged.
+    /// Insert a new key and return whether its leaf split. On a duplicate,
+    /// return the occupied slot in [Self::leaf_mut] and the unused value.
+    /// The slot remains valid until a key is inserted or removed.
     #[inline]
-    pub fn try_insert(&mut self, key: K, value: V) -> Result<bool, V> {
+    pub fn try_insert(&mut self, key: K, value: V) -> Result<bool, (usize, V)> {
         // A split that reaches the root adds a level above both siblings.
         let mut sibling = None;
         let split = self.root.insert(key, value, &mut sibling)?;
@@ -323,7 +324,7 @@ impl<K: Ord + Copy, V> Node<K, V> {
     /// Pass a new right sibling up to the parent only when this node splits.
     /// The return value tracks whether the leaf split, even if its parent had room.
     #[inline]
-    fn insert(&mut self, key: K, value: V, sibling: &mut Option<Self>) -> Result<bool, V> {
+    fn insert(&mut self, key: K, value: V, sibling: &mut Option<Self>) -> Result<bool, (usize, V)> {
         match self {
             Self::Leaf { keys, values } => {
                 // Sorted and reverse-sorted inserts need no search within the leaf.
@@ -333,7 +334,7 @@ impl<K: Ord + Copy, V> Node<K, V> {
                     keys.len()
                 } else {
                     match keys.binary_search(&key) {
-                        Ok(_) => return Err(value),
+                        Ok(slot) => return Err((slot, value)),
                         Err(pos) => pos,
                     }
                 };
@@ -698,13 +699,16 @@ mod tests {
         }
         assert_eq!(
             tree.try_insert(0, "unused".to_string()).unwrap_err(),
-            "unused"
+            (0, "unused".to_string())
         );
         assert_eq!(tree.get(&0).unwrap(), "0");
         assert!(tree.is_leaf());
 
         // Move a non-Copy value across a split, edit it and drain the map.
         assert!(tree.try_insert(n, n.to_string()).unwrap());
+        let (slot, unused) = tree.try_insert(n, "unused".to_string()).unwrap_err();
+        assert_eq!(unused, "unused");
+        assert_eq!(tree.leaf_mut(&n).0[slot], n);
         tree.get_mut(&(n - 1)).unwrap().push('!');
         assert_eq!(tree.remove(&(n - 1)).unwrap(), format!("{}!", n - 1));
         for key in 0..=n {
@@ -718,7 +722,7 @@ mod tests {
         // Zero-sized types need no allocation. Oversized values must still split.
         let mut empty = BPlusTree::new();
         assert_eq!(empty.try_insert((), ()), Ok(false));
-        assert_eq!(empty.try_insert((), ()), Err(()));
+        assert_eq!(empty.try_insert((), ()), Err((0, ())));
         assert_eq!(empty.remove(&()), Some(()));
         let mut wide = BPlusTree::new();
         for key in [u8::MAX, 0, 1] {
