@@ -135,6 +135,32 @@ impl Demand {
     }
 }
 
+// A pending reply can hold the only read permit. Keep polling it while
+// recovery or an execution check waits for the same storage.
+struct ReplyReads<F: Future> {
+    pending: stream::FuturesUnordered<F>,
+    ready: VecDeque<F::Output>,
+}
+
+impl<F: Future> ReplyReads<F> {
+    async fn during<T>(&mut self, foreground: impl Future<Output = T>) -> T {
+        let mut foreground = pin!(foreground);
+        loop {
+            select! {
+                result = &mut foreground => return result,
+                Some(reply) = self.pending.next() => self.ready.push_back(reply),
+            }
+        }
+    }
+
+    async fn next(&mut self) -> Option<F::Output> {
+        if let Some(reply) = self.ready.pop_front() {
+            return Some(reply);
+        }
+        self.pending.next().await
+    }
+}
+
 // Keep encoding behind the transport's quota check. Only grouped replies
 // allocate a vector, and their reads can finish in any order.
 async fn read_reply<S, D, R>(
@@ -370,7 +396,10 @@ where
         let mut events = stream::select(packets, notices);
         let mut checked = None;
         let reader = archive.reader();
-        let mut reads = stream::FuturesUnordered::new();
+        let mut reads = ReplyReads {
+            pending: stream::FuturesUnordered::new(),
+            ready: VecDeque::new(),
+        };
         let mut reading = BTreeSet::<O::Name>::new();
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
@@ -402,15 +431,17 @@ where
                     let limit = O::PROOFS_PER_REPLY;
                     let end = window.reply_end(height, limit);
                     let lookup = read_reply::<S, D, _>(&reader, height, end, limit);
-                    reads.push(async move { (peer, demand, lookup.await) });
+                    reads
+                        .pending
+                        .push(async move { (peer, demand, lookup.await) });
                 }
                 serve = false;
             }
             if store.is_some() {
                 if refresh {
-                    refresh = window
-                        .restore(rng, &reader, &mut local, &self.strategy, &mut checked)
-                        .await?;
+                    let restore =
+                        window.restore(rng, &reader, &mut local, &self.strategy, &mut checked);
+                    refresh = reads.during(restore).await?;
                     announce = true;
                 }
                 if announce {
@@ -451,7 +482,7 @@ where
                 Some(result) = writes.next() => {
                     let (archive, items) = result.map_err(Error::Storage)?;
                     for item in items {
-                        if local(item.height).await.is_some_and(|digest| digest != item.digest) {
+                        if reads.during(local(item.height)).await.is_some_and(|digest| digest != item.digest) {
                             return Err(Error::Diverged(item.height));
                         }
                         assert!(window.durable(&item));
@@ -484,12 +515,13 @@ where
                 Event::Network(packet) => packet,
                 Event::Executed(height) => {
                     if window.archived(height) {
-                        let proof = reader
-                            .get(height)
+                        let proof = reads
+                            .during(reader.get(height))
                             .await
                             .map_err(Error::Storage)?
                             .ok_or(Error::Archive(height))?;
-                        if local(height)
+                        if reads
+                            .during(local(height))
                             .await
                             .is_some_and(|digest| digest != proof.item.digest)
                         {
@@ -497,7 +529,7 @@ where
                         }
                     } else if window.first().is_some_and(|first| height >= first)
                         && Some(height) <= checked
-                        && let Some(digest) = local(height).await
+                        && let Some(digest) = reads.during(local(height)).await
                     {
                         announce = window.local(height, digest, &self.strategy);
                     }
@@ -617,7 +649,11 @@ where
                             self.outbound.block(peer).await;
                             break;
                         }
-                        if local(height).await.is_some_and(|d| d != digest) {
+                        if reads
+                            .during(local(height))
+                            .await
+                            .is_some_and(|d| d != digest)
+                        {
                             return Err(Error::Diverged(height));
                         }
                     }
