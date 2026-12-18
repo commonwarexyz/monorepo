@@ -1,7 +1,6 @@
 //! Keccak-256 implementation of the [Hasher] trait.
 //!
 //! Uses the `sha3` crate with Ethereum's original Keccak padding.
-//! For Commonware's implementation, use `commonware_cryptography_keccak::Keccak256`.
 //! Keccak-256 and SHA3-256 produce different digests.
 //!
 //! # Example

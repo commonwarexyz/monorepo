@@ -3,8 +3,8 @@
 //! Use [hash] for SHA3-256 over one slice, [hash_parts] for a message in pieces, or
 //! [Hasher] to take a digest while keeping the stream open. [hash_pair_parts] and
 //! [hash_many] hash independent messages. For Ethereum's Keccak-256, use
-//! [Hasher::finalize_keccak256] or [keccak256_many]. To use the
-//! [commonware_cryptography::Hasher] trait, import [Sha3_256] or [Keccak256].
+//! [Hasher::finalize_keccak256] or [keccak256_many]. [Sha3_256] and [Keccak256]
+//! implement [commonware_cryptography::Hasher].
 //!
 //! ```
 //! use commonware_cryptography_keccak::{Hasher, hash, hash_many, hash_parts};

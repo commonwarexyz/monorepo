@@ -1,12 +1,5 @@
 //! Generate keys, sign arbitrary messages, and deterministically verify signatures.
 //!
-//! # Choosing a hasher
-//!
-//! Import [Hasher] here and choose an implementation by crate. For example,
-//! `commonware_cryptography_blake3::Blake3` uses Commonware's BLAKE3 and [Blake3] uses
-//! the `blake3` crate. Both return [blake3::Digest]. The SHA-2, Keccak and CRC crates
-//! also implement [Hasher] directly.
-//!
 //! # Randomness
 //!
 //! Cryptographic operations that accept an RNG require a cryptographically secure and
