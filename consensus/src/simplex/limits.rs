@@ -80,7 +80,7 @@ mod tests {
         // Sign with every participant.
         let notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
         let nullifies: Vec<_> = schemes
             .iter()

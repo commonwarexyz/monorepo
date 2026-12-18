@@ -424,7 +424,10 @@ mod tests {
         let proposal = create_proposal(0, 1);
         let votes: Vec<_> = wrong_schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("signing failed"))
+            .map(|scheme| {
+                Notarize::sign(scheme, proposal.round.view(), proposal.clone())
+                    .expect("signing failed")
+            })
             .collect();
         let notarization =
             Notarization::from_notarizes(&wrong_schemes[0], non_empty![@&votes], &Sequential)

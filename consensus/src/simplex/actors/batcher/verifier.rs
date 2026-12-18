@@ -788,7 +788,7 @@ mod tests {
         payload_val: u8,
     ) -> Notarize<S, Sha256> {
         let proposal = Proposal::new(round, parent_view, sample_digest(payload_val));
-        Notarize::sign(scheme, proposal).unwrap()
+        Notarize::sign(scheme, round.view(), proposal).unwrap()
     }
 
     // Helper to create a Nullify message for any signing scheme
@@ -1307,10 +1307,14 @@ mod tests {
         let proposal_a = Proposal::new(round, View::new(0), sample_digest(10));
         let proposal_b = Proposal::new(round, View::new(0), sample_digest(20));
 
-        let leader_notarize = Notarize::sign(&schemes[0], proposal_a.clone()).unwrap();
-        let pending_notarize_b = Notarize::sign(&schemes[1], proposal_b.clone()).unwrap();
-        let verified_notarize_a = Notarize::sign(&schemes[2], proposal_a.clone()).unwrap();
-        let verified_notarize_b = Notarize::sign(&schemes[3], proposal_b.clone()).unwrap();
+        let leader_notarize =
+            Notarize::sign(&schemes[0], round.view(), proposal_a.clone()).unwrap();
+        let pending_notarize_b =
+            Notarize::sign(&schemes[1], round.view(), proposal_b.clone()).unwrap();
+        let verified_notarize_a =
+            Notarize::sign(&schemes[2], round.view(), proposal_a.clone()).unwrap();
+        let verified_notarize_b =
+            Notarize::sign(&schemes[3], round.view(), proposal_b.clone()).unwrap();
         let pending_finalize_a = Finalize::sign(&schemes[0], proposal_a.clone()).unwrap();
         let pending_finalize_b = Finalize::sign(&schemes[1], proposal_b.clone()).unwrap();
         let verified_finalize_a = Finalize::sign(&schemes[2], proposal_a.clone()).unwrap();
@@ -1615,7 +1619,7 @@ mod tests {
 
         verifier.set_leader(Participant::new(0), None);
         verifier.add(
-            Vote::Notarize(Notarize::sign(&schemes[0], conflicting.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], round.view(), conflicting.clone()).unwrap()),
             false,
         );
         assert_eq!(verifier.proposal(), Some(&conflicting));
@@ -1682,7 +1686,7 @@ mod tests {
 
         verifier.set_leader(Participant::new(0), None);
         verifier.add(
-            Vote::Notarize(Notarize::sign(&schemes[0], proposal_a.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], round.view(), proposal_a.clone()).unwrap()),
             false,
         );
         verifier.add(

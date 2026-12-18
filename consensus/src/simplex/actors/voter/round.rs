@@ -896,7 +896,9 @@ mod tests {
         let notarization_votes: Vec<_> = schemes
             .iter()
             .skip(1)
-            .map(|scheme| Notarize::sign(scheme, proposal_b.clone()).unwrap())
+            .map(|scheme| {
+                Notarize::sign(scheme, proposal_b.round.view(), proposal_b.clone()).unwrap()
+            })
             .collect();
         let certificate = Notarization::from_notarizes(
             &verifier,
@@ -971,7 +973,9 @@ mod tests {
         let notarization_votes: Vec<_> = schemes
             .iter()
             .skip(1)
-            .map(|scheme| Notarize::sign(scheme, proposal_b.clone()).unwrap())
+            .map(|scheme| {
+                Notarize::sign(scheme, proposal_b.round.view(), proposal_b.clone()).unwrap()
+            })
             .collect();
         let certificate = Notarization::from_notarizes(
             &verifier,
@@ -1016,7 +1020,8 @@ mod tests {
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
-        let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
+        let notarize =
+            Notarize::sign(&schemes[1], round_info.view(), proposal_x).expect("notarize");
         round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
@@ -1064,7 +1069,8 @@ mod tests {
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
-        let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
+        let notarize =
+            Notarize::sign(&schemes[1], round_info.view(), proposal_x).expect("notarize");
         round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
@@ -1075,7 +1081,9 @@ mod tests {
         // participants) notarized the conflicting proposal.
         let notarize_votes: Vec<_> = [0, 2, 3]
             .iter()
-            .map(|&i: &usize| Notarize::sign(&schemes[i], proposal_y.clone()).unwrap())
+            .map(|&i: &usize| {
+                Notarize::sign(&schemes[i], round_info.view(), proposal_y.clone()).unwrap()
+            })
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1120,7 +1128,7 @@ mod tests {
         // Add matching notarization certificate
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.round.view(), proposal.clone()).unwrap())
             .collect();
         let certificate = Notarization::from_notarizes(
             &verifier,
@@ -1150,7 +1158,7 @@ mod tests {
         let notarization_votes: Vec<_> = schemes
             .iter()
             .skip(1)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let certificate = Notarization::from_notarizes(
             &verifier,
@@ -1226,10 +1234,11 @@ mod tests {
         let proposal = Proposal::new(round, View::new(0), Sha256Digest::from([40u8; 32]));
 
         // Create notarization
-        let notarize_local = Notarize::sign(&local_scheme, proposal.clone()).expect("notarize");
+        let notarize_local =
+            Notarize::sign(&local_scheme, round.view(), proposal.clone()).expect("notarize");
         let notarize_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1309,7 +1318,8 @@ mod tests {
         // Create a proposal where we (participant 0) are the leader.
         let round_info = Rnd::new(Epoch::new(5), View::new(2));
         let proposal = Proposal::new(round_info, View::new(1), Sha256Digest::from([41u8; 32]));
-        let notarize_local = Notarize::sign(&local_scheme, proposal.clone()).expect("notarize");
+        let notarize_local =
+            Notarize::sign(&local_scheme, round_info.view(), proposal.clone()).expect("notarize");
 
         // Replay the local notarize into a fresh round.
         let mut round = Round::new(Arc::new(local_scheme), round_info);
@@ -1331,7 +1341,7 @@ mod tests {
         // A notarization leaves the restored proposal pending certification.
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1394,7 +1404,7 @@ mod tests {
         let notarization_votes: Vec<_> = schemes
             .iter()
             .skip(1)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1524,7 +1534,7 @@ mod tests {
         // Add notarization
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1569,7 +1579,7 @@ mod tests {
 
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1607,7 +1617,7 @@ mod tests {
         // Add notarization
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1653,7 +1663,7 @@ mod tests {
         // Add notarization
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1698,7 +1708,7 @@ mod tests {
         // from the certificate.
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1735,7 +1745,7 @@ mod tests {
         // Add notarization
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1789,7 +1799,7 @@ mod tests {
         // Add notarization
         let notarization_votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_info.view(), proposal.clone()).unwrap())
             .collect();
         let notarization = Notarization::from_notarizes(
             &verifier,
@@ -1878,7 +1888,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .skip(1)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.round.view(), proposal.clone()).unwrap())
             .collect();
         let notarization =
             Notarization::from_notarizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
@@ -1933,7 +1943,8 @@ mod tests {
         assert_eq!(round.proposal.status(), ProposalStatus::Unverified);
 
         // Replaying our own notarize for it restores the verdict without a new request.
-        let notarize = Notarize::sign(&schemes[0], proposal.clone()).expect("notarize");
+        let notarize =
+            Notarize::sign(&schemes[0], round_info.view(), proposal.clone()).expect("notarize");
         round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&proposal));
         assert_eq!(round.proposal.status(), ProposalStatus::Verified);
@@ -1951,7 +1962,7 @@ mod tests {
         let mut round = notarized_round(&schemes, &certified, Participant::new(1));
 
         // Our notarize for a different proposal does not verify the certified one.
-        let notarize = Notarize::sign(&schemes[0], voted).expect("notarize");
+        let notarize = Notarize::sign(&schemes[0], round_info.view(), voted).expect("notarize");
         round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&certified));
         assert_eq!(round.proposal.status(), ProposalStatus::Unverified);

@@ -172,7 +172,7 @@ mod test_helpers {
         );
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, view, proposal.clone()).unwrap())
             .collect();
         Notarization::from_notarizes(verifier, non_empty![@&votes], &Sequential)
             .expect("notarization quorum")

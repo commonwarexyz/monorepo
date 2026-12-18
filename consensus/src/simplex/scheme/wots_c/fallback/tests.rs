@@ -36,7 +36,7 @@ fn timeout(view: u64) -> Subject<'static, Hash> {
 fn proposal(view: u64) -> Proposal<Hash> {
     Proposal::new(
         Round::new(EPOCH, View::new(view)),
-        View::zero(),
+        View::new(view - 1),
         Hash([1; 32]),
     )
 }
@@ -253,19 +253,27 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
     // Leave exactly one key for the last mandatory WOTS+C vote.
     spend_pairs(voter, 7);
     let current = proposal(8);
-    let notarize = Subject::Notarize { proposal: &current };
-    let first = voter.sign_at(notarize, 8).unwrap();
+    let first = Notarize::sign(voter, View::new(8), current)
+        .unwrap()
+        .attestation;
     assert!(matches!(first.signature.get(), Some(Proof::Wots(s)) if s.slot == 14));
 
     // The optimistic vote uses fallback even with a key left.
     let next = proposal(9);
     let future = Subject::Notarize { proposal: &next };
-    let ahead = Notarize::sign_at(voter, View::new(8), next.clone())
+    let ahead = Notarize::sign(voter, View::new(8), next.clone())
         .unwrap()
         .attestation;
     assert!(matches!(ahead.signature.get(), Some(Proof::Fallback(_))));
     assert!(verifier.verify_attestation(&mut rng, future, &ahead, &Sequential));
     assert_eq!(voter.next_slot(), Some(15));
+
+    // With the same proposal and one key left, a voter in view 9 can spend it.
+    let caught_up = &schemes[1];
+    spend_pairs(caught_up, 7);
+    Notarize::sign(caught_up, View::new(8), proposal(8)).unwrap();
+    let on_time = Notarize::sign(caught_up, View::new(9), next).unwrap();
+    assert!(matches!(on_time.attestation.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
 
     // A fallback vote cannot advance or erase the counter during recovery.
     let restarted = committee(Policy::Counter).schemes.remove(0);
@@ -305,15 +313,20 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let prover = verifier.prover(&Sequential).unwrap();
     let light = Light::new(NS, EPOCH, Policy::Counter, prover.roots(), 4).unwrap();
 
-    // A validator that timed out and jumped a term has used only one key.
-    // Another spent every key. Neither signature type alone has a quorum.
+    // Three voters sign the same proposal. Only the third still needs
+    // a key for an earlier view. Neither signature type alone has a quorum.
     //
     // signer       0         1          2           3
-    // view 9       slot 1    slot 0     fallback    silent
+    // local view   9         9          8
+    // vote for 9   slot 1    slot 0     fallback    silent
     schemes[0].sign(timeout(1)).unwrap();
-    spend_pairs(&schemes[2], 8);
-    let late = timeout(9);
-    let [a, b, c] = [0, 1, 2].map(|i| schemes[i].sign(late).unwrap());
+    let next = proposal(9);
+    let late = Subject::Notarize { proposal: &next };
+    let [a, b, c] = [(0, 9), (1, 9), (2, 8)].map(|(i, current)| {
+        Notarize::sign(&schemes[i], View::new(current), next.clone())
+            .unwrap()
+            .attestation
+    });
     assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 1));
     assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
     assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
@@ -358,11 +371,14 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let mut wrong = mixed.clone();
     wrong.wots.as_mut().unwrap().signatures[0].slot = 2;
     let mut bad_fallback = mixed.clone();
+    let wrong_view = Subject::Notarize {
+        proposal: &proposal(10),
+    };
     bad_fallback.fallback = Some(
         verifier
             .fallback
             .assemble(
-                non_empty![schemes[2].fallback.sign(timeout(10)).unwrap()],
+                non_empty![schemes[2].fallback.sign(wrong_view).unwrap()],
                 &Sequential,
             )
             .unwrap(),

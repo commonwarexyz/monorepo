@@ -5328,7 +5328,7 @@ mod tests {
                 let votes: Vec<_> = schemes
                     .iter()
                     .take(quorum)
-                    .map(|scheme| TNotarize::sign(scheme, proposal.clone()).unwrap())
+                    .map(|scheme| TNotarize::sign(scheme, view, proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
                     .expect("notarization requires quorum")
@@ -6896,7 +6896,9 @@ mod tests {
             // Helper: assemble notarization from explicit signer indices
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..=quorum)
-                    .map(|i| TNotarize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| {
+                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
+                    })
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
@@ -7365,7 +7367,9 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNotarize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| {
+                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
+                    })
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
@@ -7576,7 +7580,9 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNotarize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| {
+                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
+                    })
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
@@ -7792,7 +7798,9 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNotarize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| {
+                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
+                    })
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
@@ -8042,7 +8050,7 @@ mod tests {
                 |proposal: &Proposal<D>, signers: [usize; 3]| -> TNotarization<_, D> {
                     let votes: Vec<_> = signers
                         .iter()
-                        .map(|i| TNotarize::sign(&schemes[*i], proposal.clone()).unwrap())
+                        .map(|i| TNotarize::sign(&schemes[*i], proposal.view(), proposal.clone()).unwrap())
                         .collect();
                     TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                         .expect("notarization quorum")

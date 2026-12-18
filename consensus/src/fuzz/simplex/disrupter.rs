@@ -280,7 +280,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(v) = Notarize::sign(&self.scheme, proposal) {
+                if let Some(v) = Notarize::sign(&self.scheme, proposal.view(), proposal) {
                     let msg = Vote::<S, Sha256Digest>::Notarize(v).encode();
                     let _ = sender.send(Recipients::All, msg, true);
                 }
@@ -456,7 +456,7 @@ where
                     self.last_notarized_view,
                     self.last_nullified_view,
                 );
-                if let Some(vote) = Notarize::sign(&self.scheme, proposal) {
+                if let Some(vote) = Notarize::sign(&self.scheme, proposal.view(), proposal) {
                     let msg = Vote::<S, Sha256Digest>::Notarize(vote).encode();
                     let _ = sender.send(recipients, msg, true);
                 }
