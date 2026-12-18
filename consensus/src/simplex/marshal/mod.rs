@@ -201,12 +201,60 @@
 //! opens its [`store::Certificates`] archive with `Provider::certificate_codec_config_unbounded`
 //! of the provider it gives marshal, as marshal does for its own caches.
 //!
+//! ## Reads of Finalized Heights
+//!
+//! The actor is the only writer of [`store::Blocks`] and [`store::Certificates`]. A separate
+//! task holds their [`store::BlockReader`] and [`store::CertificateReader`]. Height lookups from
+//! [`core::Mailbox`] go straight to that task. Peer requests wait for the actor to forward them.
+//! Once forwarded, their reads can finish while the actor writes or waits for a sync.
+//!
+//! ```text
+//!  lookup by height --> reader task --hit--------------------------> caller
+//!                            |
+//!                            +--miss, failed read, pending floor--> actor --> caller
+//!
+//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//! ```
+//!
+//! Each store publishes writes by the time their sync completes. A hit can precede durability.
+//! Unanswered lookups join the actor's queue behind earlier messages.
+//!
+//! A prune request leaves the published views available. Each store removes heights from
+//! its view as it prunes. A read that already loaded a view may still return a removed
+//! height. An overflowed lookup below a queued prune can miss immediately.
+//!
+//! After a floor request returns, the actor handles local height lookups until it applies
+//! or discards the floor, including while it waits for the anchor block. [`Start::Floor`]
+//! routes even the first lookup through the actor. Other startup modes let readers serve
+//! stored heights during recovery.
+//!
+//! Before reopening the archives, finish or cancel all outstanding reads.
+//!
+//! ## Serving Blocks and Notarizations
+//!
+//! Marshal uses its live index to prepare a read without copying the index. The reader
+//! keeps the selected records alive across I/O.
+//!
+//! ```text
+//! peer asks for       actor selects                    reader checks
+//! block commitment    one candidate per store  ----->  key and full commitment
+//! notarized round     proof and block by view  ----->  round and full commitment
+//! ```
+//!
+//! The actor pairs a proof and block only when both index entries are in memory and name
+//! the same digest. Otherwise it reads the proof first and looks up the commitment it names.
+//! If the key is ambiguous, the record is unflushed or the store cannot prepare the read,
+//! the actor handles the lookup itself.
+//!
 //! ## Durability
 //!
 //! Marshal stores finalized blocks in [`store::Blocks`] and their finalizations in
 //! [`store::Certificates`]. After it writes a block and its finalization, it syncs both stores
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
+//!
+//! If a storage worker stops during a sync, Marshal withholds deliveries that depend on
+//! that sync. A write failure is fatal even if another worker stops.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight

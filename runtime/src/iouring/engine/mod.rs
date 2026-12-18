@@ -1,11 +1,11 @@
 //! The I/O engine: one worker's io_uring ring, the requests on it, and the ways
 //! the worker's thread blocks and is notified.
 //!
-//! Each worker owns one [`Driver`](driver::Driver), created and dropped on its
-//! own thread. Only that thread enters the ring and advances its requests.
-//! Other threads hand it owned messages through its
-//! [`Mailbox`](mailbox::Mailbox) and notify it through
-//! [`Unparker`](park::Unparker)s of its futex word.
+//! Each worker with a ring, which is every worker but a blocking worker, owns
+//! one [`Driver`](driver::Driver), created and dropped on its own thread. Only
+//! that thread enters the ring and advances its requests. Other threads hand it
+//! owned messages through its [`Mailbox`](mailbox::Mailbox) and notify it
+//! through [`Unparker`](park::Unparker)s of its futex word.
 //!
 //! # Parts
 //!
@@ -36,7 +36,13 @@
 //!   in a thread futex wait and arms the word for the ring wait that the driver
 //!   stages, and [`Unparker`](park::Unparker)s notify.
 //! - [`mailbox`]: owned messages from other threads (a root wake, a forwarding
-//!   channel, a cancellation), which notify the worker once per batch.
+//!   channel, a cancellation, or a [`proxy::Message`]), which notify the
+//!   worker once per batch.
+//! - [`proxy`]: the handoff of a blocking worker's requests to the blocking I/O
+//!   worker: [`Message`](proxy::Message), the [`Admission`](proxy::Admission)
+//!   and its [`Ticket`](proxy::Ticket), the [`Scope`](proxy::Scope) that keeps
+//!   a proxy on the blocking thread while a root lives, and
+//!   [`Proxied`](proxy::Proxied), an operation's end of a handed-over request.
 //! - [`sockaddr`]: native socket addresses for connect and accept.
 //!
 //! # A request, from admission to its result
@@ -44,6 +50,8 @@
 //! ```text
 //! adapter (storage, network)
 //!   | builds a Request and registers it on the current worker
+//!   | (a blocking task's proxy sends it, with its result channel, to the
+//!   | blocking I/O worker's mailbox, and that worker admits it)
 //!   v
 //! Driver::admit --> Waiters::insert (slot, observer)
 //!   +-- already due: finished at once with a timeout
@@ -86,8 +94,10 @@
 //! wait ([`Parker::park`](park::Parker::park)), both against the sequence it
 //! observed on its word before it last checked for work. Another thread makes a
 //! condition visible and then unparks that word: a mailbox batch, a durability
-//! permit granted to the driver, or, from the scheduler, the claim of an idle
-//! pool worker. [`park`] describes the word's protocol.
+//! permit granted to the driver, the scheduler's claim of an idle pool worker,
+//! or, for an idle blocking thread, a blocking task queued in the blocking pool
+//! or the blocking pool's closing. A blocking worker has no ring, so it always
+//! waits in a thread futex wait. [`park`] describes the word's protocol.
 //!
 //! # Imports
 //!
@@ -101,6 +111,7 @@ pub(super) mod deferred;
 pub(super) mod driver;
 pub(super) mod mailbox;
 pub(super) mod park;
+pub(super) mod proxy;
 pub(crate) mod request;
 pub(crate) mod sockaddr;
 mod sys;

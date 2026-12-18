@@ -285,7 +285,6 @@ pub(super) async fn read_frame_at<V: Decode>(
 /// Compress `data` into one independent zstd frame appended to `buf`, returning its length.
 pub(super) fn compress_into(level: u8, data: &[u8], buf: &mut Vec<u8>) -> Result<usize, Error> {
     let start = buf.len();
-    buf.reserve(compress_bound(data.len()));
     let mut compressor = Cached::take(
         &COMPRESSOR,
         || CCtx::try_create().ok_or(Error::CompressionFailed),

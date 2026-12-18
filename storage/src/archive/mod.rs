@@ -14,6 +14,7 @@ use thiserror::Error;
 
 pub mod immutable;
 pub mod prunable;
+mod view;
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance;
@@ -22,6 +23,16 @@ mod conformance;
 pub enum Identifier<'a, K: Array> {
     Index(u64),
     Key(&'a K),
+}
+
+/// What the archive can tell from its in-memory index without starting I/O.
+pub enum Lookup<R> {
+    /// No retained record can match.
+    Missing,
+    /// An owned read can finish the lookup without borrowing the archive.
+    Read(R),
+    /// Only a lookup on the archive itself can answer.
+    Fallback,
 }
 
 /// Errors that can occur when interacting with the archive.
@@ -138,6 +149,8 @@ pub trait Archive: Send + Sized {
     fn last_index(&self) -> Option<u64>;
 
     /// Sync all pending writes.
+    ///
+    /// Reports any earlier sync failure, including one from [Archive::start_sync].
     fn sync(self) -> impl Future<Output = Result<Self, Error>> + Send;
 
     /// Request that all pending writes are synced.
@@ -146,8 +159,9 @@ pub trait Archive: Send + Sized {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// An error reported by the returned [Handle] is fatal to the archive: the caller must
-    /// stop using the returned archive.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A put or prune can succeed despite that failure. Stop using the archive if the handle
+    /// returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Error>> + Send {
         async move {
             let archive = self.sync().await?;

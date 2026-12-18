@@ -1688,11 +1688,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench"
+name = "commonware-allocator-fuzz"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "commonware-allocator",
+ "commonware-utils",
+ "libfuzzer-sys",
+ "rand_core 0.10.1",
+]
+
+[[package]]
+name = "commonware-allocator-mailloc-bench"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
- "commonware-allocator-bcmalloc-bench-data",
+ "commonware-allocator-mailloc-bench-data",
  "libc",
  "serde_json",
  "snmalloc-rs",
@@ -1700,7 +1711,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench-apps"
+name = "commonware-allocator-mailloc-bench-apps"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
@@ -1722,7 +1733,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-bench-data"
+name = "commonware-allocator-mailloc-bench-data"
 version = "2026.11.0"
 dependencies = [
  "serde",
@@ -1730,22 +1741,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "commonware-allocator-bcmalloc-cabi"
+name = "commonware-allocator-mailloc-cabi"
 version = "2026.11.0"
 dependencies = [
  "commonware-allocator",
  "libc",
-]
-
-[[package]]
-name = "commonware-allocator-fuzz"
-version = "2026.11.0"
-dependencies = [
- "arbitrary",
- "commonware-allocator",
- "commonware-utils",
- "libfuzzer-sys",
- "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2033,6 +2033,8 @@ dependencies = [
  "bytes",
  "cfg-if",
  "commonware-actor",
+ "commonware-allocator",
+ "commonware-bench",
  "commonware-broadcast",
  "commonware-codec",
  "commonware-coding",
@@ -2054,6 +2056,7 @@ dependencies = [
  "commonware-runtime",
  "commonware-storage",
  "commonware-utils",
+ "criterion",
  "futures",
  "paste",
  "pin-project",
@@ -2247,6 +2250,7 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "rand 0.10.2",
+ "subtle",
  "zeroize",
 ]
 
@@ -2594,6 +2598,7 @@ dependencies = [
  "bytes",
  "commonware-actor",
  "commonware-allocator",
+ "commonware-bench",
  "commonware-broadcast",
  "commonware-codec",
  "commonware-conformance",
@@ -2613,6 +2618,7 @@ dependencies = [
  "rand_core 0.10.1",
  "rstest",
  "thiserror 2.0.18",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

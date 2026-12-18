@@ -113,8 +113,16 @@ pub fn compress_many<S: Simd>(simd: S, state: &[S::U64; 8], mut w: [S::U64; 16])
             k, true, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
         );
     }
-    let working = [a, b, c, d, e, f, g, h];
-    array::from_fn(|i| simd.u64_add(state[i], working[i]))
+    [
+        simd.u64_add(state[0], a),
+        simd.u64_add(state[1], b),
+        simd.u64_add(state[2], c),
+        simd.u64_add(state[3], d),
+        simd.u64_add(state[4], e),
+        simd.u64_add(state[5], f),
+        simd.u64_add(state[6], g),
+        simd.u64_add(state[7], h),
+    ]
 }
 
 /// A one-lane schedule needs no broadcasts or transposition.

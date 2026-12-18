@@ -237,7 +237,8 @@ mod tests {
 
     /// A calibrated spinner with `cfg`.
     fn spinner() -> Spinner {
-        Spinner::new(&cfg(), || false)
+        static BASE: std::sync::OnceLock<Spinner> = std::sync::OnceLock::new();
+        BASE.get_or_init(|| Spinner::new(&cfg(), || false)).clone()
     }
 
     #[test]
@@ -376,11 +377,26 @@ mod tests {
         assert!(s.near_miss_floor < floor_after_wake);
     }
 
+    /// A quick wake whose sample would lift the near-miss floor above the
+    /// maximum budget clamps the floor to that maximum.
     #[test]
     fn test_near_miss_floor_clamped_to_max() {
-        let mut s = spinner();
-        s.on_wake(Duration::from_nanos(40_000));
-        assert!(s.near_miss_floor <= s.max_budget);
+        // The quick-wake threshold is ten times the maximum budget, so one
+        // weighted sample can exceed it.
+        let mut s = Spinner::new(
+            &Config {
+                budget_us: 10,
+                max_budget_us: 20,
+                quick_wake_us: 200,
+            },
+            || false,
+        );
+
+        s.on_wake(Duration::from_micros(200));
+
+        // The quarter-weighted sample of a 200 microsecond park alone exceeds
+        // the 20 microsecond maximum.
+        assert_eq!(s.near_miss_floor, s.max_budget);
     }
 
     #[test]

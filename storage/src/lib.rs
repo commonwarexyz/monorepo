@@ -17,12 +17,6 @@ commonware_macros::stability_scope!(ALPHA, cfg(feature = "std") {
     pub mod utils;
 });
 commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
-    /// A shared in-flight sync result. Detached observers of the same completion: dropping one
-    /// neither cancels the sync nor consumes its result.
-    pub(crate) type SyncCompletion = futures::future::Shared<
-        futures::future::BoxFuture<'static, Result<(), commonware_runtime::Error>>,
-    >;
-
     pub mod archive;
     mod bitmap;
     pub use crate::bitmap::{BitMap as AuthenticatedBitMap, MerkleizedBitMap, UnmerkleizedBitMap};
@@ -114,6 +108,10 @@ commonware_macros::stability_scope!(BETA, cfg(feature = "std") {
     ///
     /// This is a convenience alias for the trait bound `Storage + Clock + Metrics`
     /// that appears on nearly every type in this crate.
+    ///
+    /// A context and its descendants must share one logical storage namespace.
+    /// A storage primitive may scan a partition through the parent, open a blob
+    /// through one child, and remove it through another.
     pub trait Context:
         commonware_runtime::Storage
         + commonware_runtime::Clock

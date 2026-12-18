@@ -196,7 +196,7 @@ produces, and on whether a block verifies.
 - **R18 — Database-adapter matrix.** One database-adapter target MUST exercise the restart cluster
   of §7.2. Its structured input MUST select among `any`, `current`, immutable standard, immutable
   compact, keyless standard, and keyless compact. Each run MUST instantiate one real database of
-  the selected class behind `Shared` and drive it through Stateful's genesis, batch creation and
+  the selected class behind `Single` and drive it through Stateful's genesis, batch creation and
   forking, application mutation, merkleization, apply, finalize, and crash/restart recovery paths
   under the existing safety invariants. The Twins target MUST use the representative `any` adapter;
   adapter diversity is not crossed with the Twins adversary because restart recovery already
@@ -259,7 +259,7 @@ produces, and on whether a block verifies.
 - **R26 — Database-set state sync.** The database-set target MUST drive a `DatabaseSet` through
   `StateSyncSet::sync`, `prune`, `init` at the anchor, and re-execution with no consensus above
   it. A serving set of the selected shape applies a tape-driven history and serves the sync
-  through the `Source` implemented by its `Shared` databases; a divergent set applies a different
+  through the `Source` implemented by its published database snapshots; a divergent set applies a different
   workload over the same history. The set shapes MUST cover the single-database implementation
   for every adapter class and the tuple implementation over mixed adapter classes. The input MUST
   control the sync engine tuning, the heights served before, during, and after the sync, and the

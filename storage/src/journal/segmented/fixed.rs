@@ -21,17 +21,18 @@
 //! (and their corresponding blobs) independently.
 
 use super::manager::{
-    Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, section_from_name, stored_names,
+    Config as ManagerConfig, LiveFactory, Manager, RecoveryFactory, SectionSyncs,
+    section_from_name, stored_names,
 };
 use crate::journal::{Error, decode_sync};
 use commonware_codec::{CodecFixed, CodecFixedShared, Copying, DecodeExt as _, ReadExt as _};
 use commonware_runtime::{
-    Blob, Error as RError, Handle, Metrics, ReadOptions, Storage,
-    buffer::paged::{CacheRef, Replay as BlobReplay, Writer},
+    Blob, Error as RError, Handle, IoBufs, Metrics, ReadOptions, Storage,
+    buffer::paged::{CacheRef, Replay as BlobReplay, Sealed, Writer},
 };
 use commonware_utils::NZUsize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     marker::PhantomData,
     num::{NonZeroU16, NonZeroUsize},
 };
@@ -59,6 +60,43 @@ pub struct Config {
     /// The size of the buffer used to replay each blob when the journal opens, through the
     /// [Recovery] that [Journal::preflight_floors] returns or inside [Journal::init_at_most].
     pub replay_buffer: NonZeroUsize,
+}
+
+/// Returns the byte offset of the item at `position`.
+fn item_offset<A: CodecFixed>(position: u64) -> Result<u64, Error> {
+    position
+        .checked_mul(A::SIZE as u64)
+        .ok_or(Error::ItemOutOfRange(position))
+}
+
+/// Decodes the item at `position` from the outcome of reading its bytes. A read past the end
+/// of the section reports the position as out of range.
+fn decode_item<A: CodecFixedShared>(
+    position: u64,
+    read: Result<IoBufs, RError>,
+) -> Result<A, Error> {
+    let buf = read.map_err(|err| match err {
+        RError::BlobInsufficientLength | RError::OffsetOverflow => Error::ItemOutOfRange(position),
+        err => Error::Runtime(err),
+    })?;
+    A::decode(buf.coalesce()).map_err(Error::Codec)
+}
+
+/// An owned read-only view of one section with a fixed extent.
+///
+/// The view keeps the blob open across prune and journal drop. Later appends fall outside its
+/// bounds.
+pub(super) struct Reader<B: Blob, A> {
+    sealed: Sealed<B>,
+    _array: PhantomData<A>,
+}
+
+impl<B: Blob, A: CodecFixedShared> Reader<B, A> {
+    /// Read the item at `position`, or fail with [Error::ItemOutOfRange] past the view.
+    pub(super) async fn get(&self, position: u64) -> Result<A, Error> {
+        let offset = item_offset::<A>(position)?;
+        decode_item(position, self.sealed.read_at(offset, A::SIZE).await)
+    }
 }
 
 /// The journal's state, boxed so the public [Journal] handle stays pointer-sized.
@@ -280,20 +318,23 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
 
-        let offset = position
-            .checked_mul(Self::CHUNK_SIZE_U64)
-            .ok_or(Error::ItemOutOfRange(position))?;
-
         // The read validates bounds against the blob's logical size.
-        let buf = blob
-            .read_at(offset, Self::CHUNK_SIZE)
-            .await
-            .map_err(|err| match err {
-                commonware_runtime::Error::BlobInsufficientLength
-                | commonware_runtime::Error::OffsetOverflow => Error::ItemOutOfRange(position),
-                err => Error::Runtime(err),
-            })?;
-        A::decode(buf.coalesce()).map_err(Error::Codec)
+        let offset = item_offset::<A>(position)?;
+        decode_item(position, blob.read_at(offset, Self::CHUNK_SIZE).await)
+    }
+
+    /// See [Journal::capture].
+    fn capture(&self, section: u64) -> Result<Reader<E::Blob, A>, Error> {
+        let blob = self
+            .manager
+            .get(section)?
+            .ok_or(Error::SectionOutOfRange(section))?;
+        Ok(Reader {
+            sealed: blob
+                .try_snapshot()
+                .ok_or(Error::SectionNotFlushed(section))?,
+            _array: PhantomData,
+        })
     }
 
     /// See [Journal::get_many].
@@ -568,6 +609,12 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Inner::preflight_restore(context, cfg, section, size).await
     }
 
+    /// Open the index writer without appending a record.
+    pub(super) async fn open_section(&mut self, section: u64) -> Result<(), Error> {
+        self.0.manager.get_or_create(section).await?;
+        Ok(())
+    }
+
     /// Append a new item to the journal in the given section.
     ///
     /// Returns the position of the item within the section (0-indexed).
@@ -585,6 +632,14 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     /// - [Error::ItemOutOfRange] if the position is beyond the blob size.
     pub async fn get(&self, section: u64, position: u64) -> Result<A, Error> {
         self.0.get(section, position).await
+    }
+
+    /// Capture an owned reader of the items currently appended to `section` without I/O.
+    ///
+    /// The reader loads full pages from the blob. Returns [Error::SectionNotFlushed] if
+    /// any full page is still buffered. Starting a sync of `section` flushes those pages.
+    pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, A>, Error> {
+        self.0.capture(section)
     }
 
     /// Read multiple items from the same section into a caller buffer.
@@ -639,10 +694,35 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
         Ok((self, handle))
     }
 
+    /// Keep the section identities for pairing index and value receipts.
+    pub(super) async fn start_syncs(
+        mut self,
+        sections: &BTreeSet<u64>,
+    ) -> Result<(Self, SectionSyncs), Error> {
+        let writes;
+        (self.0.manager, writes) = self.0.manager.start_syncs(sections).await?;
+        Ok((self, writes))
+    }
+
     /// Sync all sections to storage.
     pub async fn sync_all(mut self) -> Result<Self, Error> {
         self.0 = self.0.sync_all().await?;
         Ok(self)
+    }
+
+    /// Add released sections to the archive's ordered removal batch.
+    pub(super) async fn release(
+        mut self,
+        min: u64,
+        batch: &mut Vec<(String, Vec<u8>)>,
+    ) -> Result<Self, Error> {
+        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        Ok(self)
+    }
+
+    /// Storage for the joint batch of index and value removals.
+    pub(super) fn storage(&self) -> &E {
+        &self.0.manager.context
     }
 
     /// Remove sections below `min` and reject access to them, even if none exist yet.

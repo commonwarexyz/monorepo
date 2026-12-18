@@ -547,7 +547,7 @@ impl<V: Variant> Certificate<V> {
 impl<V: Variant> From<Signature<V>> for Certificate<V> {
     fn from(signature: Signature<V>) -> Self {
         Self {
-            signature: Lazy::from(signature),
+            signature: Lazy::encoded(signature),
         }
     }
 }
@@ -991,7 +991,7 @@ impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
 
         Some(Attestation {
             signer: share.index,
-            signature: signature.into(),
+            signature: Lazy::encoded(signature),
         })
     }
 

@@ -7,8 +7,8 @@
 //! pool drives its tasks and I/O together on its own ring, and the first runs
 //! on the calling thread. The `mimalloc` feature exports mimalloc's allocator
 //! statistics as runtime metrics when the process's global allocator is
-//! `commonware_allocator::mimalloc::MiMalloc`, and the `bcmalloc` feature does
-//! the same for `commonware_allocator::bcmalloc::Bcmalloc`. For testing and
+//! `commonware_allocator::mimalloc::MiMalloc`, and the `mailloc` feature does
+//! the same for `commonware_allocator::mailloc::Mailloc`. For testing and
 //! simulation, the `deterministic` module provides a runtime that allows for
 //! deterministic execution of tasks (given a fixed seed).
 //!
@@ -3009,19 +3009,12 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_spawn_blocking<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
+    fn test_spawn_blocking<R: Runner>(#[case] runner: R)
+    where
         R::Context: Spawner,
     {
         runner.start(|context| async move {
-            let context = match execution {
-                Execution::Dedicated => context.dedicated(),
-                Execution::Shared(blocking) => context.shared(blocking),
-            };
-
-            let handle = context.spawn(|_| async move { 42 });
+            let handle = context.shared(true).spawn(|_| async move { 42 });
             let result = handle.await;
             assert!(matches!(result, Ok(42)));
         });

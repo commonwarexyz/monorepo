@@ -45,7 +45,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Sha256, certificate::ConstantProvider};
 use commonware_glue::stateful::{
     Application, Config as StatefulConfig, PruneConfig, Stateful as StatefulActor, SyncPlan,
-    db::{SyncEngineConfig, p2p as qmdb_resolver},
+    db::{Publisher, SyncEngineConfig, p2p as qmdb_resolver},
     probe::{Config as ProbeConfig, Probe},
 };
 use commonware_p2p::{
@@ -386,14 +386,14 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     observations.note_startup(startup);
 
     // Database sync resolver: fetches during state sync and serves peers once
-    // the stateful actor attaches the database.
+    // the stateful actor publishes database snapshots.
+    let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&context.child("snapshots"));
     let (database_resolver, database_sync) =
-        qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, B::Db>::new(
+        qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, _, _>::new(
             context.child("database_resolver"),
             qmdb_resolver::Config {
                 peer_provider: oracle.manager(),
                 blocker: oracle.control(identity.clone()),
-                database: None,
                 operation_codec_config: (),
                 mailbox_size: MAILBOX_SIZE,
                 me: Some(identity.clone()),
@@ -403,6 +403,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
                 priority_requests: false,
                 priority_responses: false,
             },
+            snapshot_subscriber,
         );
 
     // Every payload the resolver sends, a request or a response, must fit the
@@ -434,6 +435,7 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
             mailbox_size: MAILBOX_SIZE,
             plan,
             resolvers: database_sync,
+            snapshot_publisher,
             sync_config: sync,
             prune_config: prune,
             strategy: Sequential,
