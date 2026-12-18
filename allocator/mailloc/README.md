@@ -18,10 +18,10 @@ The fuzz targets are in [`allocator/fuzz`](../fuzz). The recipes in [`allocator/
 <!-- generated:overview -->
 | Compared with mimalloc             | system | mailloc | jemalloc | snmalloc |
 | ---------------------------------- | ------ | ------- | -------- | -------- |
-| development suite, Linux, speed    | 0.62   | 1.70    | 0.80     | 1.02     |
-| Rust programs, Linux, speed        | 0.73   | 1.17    | 1.07     | 1.07     |
-| mimalloc-bench, Linux, speed       | -      | 1.02    | 0.82     | 0.94     |
-| mimalloc-bench, Linux, peak memory | -      | 1.45    | 1.37     | 1.39     |
+| development suite, Linux, speed    | 0.58   | 1.81    | 0.80     | 1.00     |
+| Rust programs, Linux, speed        | 0.69   | 1.18    | 1.07     | 1.06     |
+| mimalloc-bench, Linux, speed       | -      | 1.04    | 0.80     | 0.95     |
+| mimalloc-bench, Linux, peak memory | -      | 1.41    | 1.31     | 1.35     |
 <!-- /generated:overview -->
 
 The development suite has 52 synthetic workloads and is the primary tuning suite. The Rust programs (built on serde_json, regex, syn, hyper, tokio, fjall and rayon) and the C and C++ programs of mimalloc-bench test whether those gains carry over to external workloads. Figures are relative to mimalloc, and above 1.00 is better, faster or less memory. [BENCHMARKS.md](BENCHMARKS.md) has the method, build flags, machines, every table, and the programs where mailloc is not the fastest.
