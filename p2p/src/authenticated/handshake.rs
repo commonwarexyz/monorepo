@@ -18,8 +18,7 @@ const SUBNET_MASK: SubnetMask = SubnetMask::new(24, 48);
 /// Interval at which to prune tracked IPs and Subnets.
 const CLEANUP_INTERVAL: u32 = 16_384;
 
-/// Limits the rate of inbound handshakes per IP and per subnet, and the number of concurrent
-/// handshakes.
+/// Enforces per-IP, per-subnet, and concurrency limits on inbound handshakes.
 pub(crate) struct Limiter<E: Clock> {
     ip_rate_limiter: KeyedRateLimiter<IpAddr, E>,
     subnet_rate_limiter: KeyedRateLimiter<Subnet, E>,
@@ -188,7 +187,7 @@ mod tests {
             let quota = Quota::per_hour(NZU32!(1));
             let mut limiter = Limiter::new(&context, NZU32!(1), quota, quota);
 
-            // An attempt from another subnet finds the only slot held
+            // Hold the only slot so the next attempt fails even from a different subnet
             let held = limiter.try_acquire(ipv4(10, 0, 1, 1)).unwrap();
             assert!(limiter.try_acquire(ipv4(10, 0, 2, 1)).is_none());
             assert_eq!(limiter.concurrent_rate_limited.get(), 1);
@@ -213,7 +212,7 @@ mod tests {
             let first = ipv4(10, 0, 1, 1);
             let second = ipv4(10, 0, 2, 1);
 
-            // The first IP and its subnet refill, and the second IP does not
+            // Give only the first IP and its subnet time to refill
             assert!(limiter.try_acquire(first).is_some());
             context.sleep(Duration::from_secs(2)).await;
             assert!(limiter.try_acquire(second).is_some());

@@ -197,7 +197,7 @@ where
                     continue;
                 }
 
-                // Check the handshake rate limits and the number of ongoing handshakes
+                // Only connections that pass the IP check count toward the handshake limits
                 let Some(reservation) = self.handshake_limiter.try_acquire(ip) else {
                     continue;
                 };
@@ -395,7 +395,6 @@ mod tests {
             let _ = stream.recv(1).await;
             drop((sink, stream));
 
-            // Connect again
             let (sink, mut stream) = context.dial(address).await.expect("dial");
             let _ = stream.recv(1).await;
             drop((sink, stream));
@@ -410,7 +409,7 @@ mod tests {
 
     #[test_traced("DEBUG")]
     fn blocks_private_ips() {
-        // The listener blocks a private IP before it charges a quota
+        // The listener blocks a private IP before charging any quota
         let metrics = dial_listener(
             false,
             Quota::per_hour(NZU32!(1)),
