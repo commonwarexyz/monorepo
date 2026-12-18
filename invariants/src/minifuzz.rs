@@ -318,6 +318,7 @@ pub struct Builder {
     seed: Option<u64>,
     reproduce: Option<Branch>,
     partition: Option<(u32, u32)>,
+    log_branches: bool,
 }
 
 impl Default for Builder {
@@ -328,11 +329,21 @@ impl Default for Builder {
             seed: None,
             reproduce: None,
             partition: None,
+            log_branches: false,
         }
     }
 }
 
 impl Builder {
+    /// Write each branch to stderr before running it. Use this for targets
+    /// that can abort before the harness can report the failing branch.
+    pub const fn with_branch_logging(self) -> Self {
+        Self {
+            log_branches: true,
+            ..self
+        }
+    }
+
     /// Sets the RNG seed for deterministic fuzzing.
     pub const fn with_seed(self, seed: u64) -> Self {
         Self {
@@ -438,6 +449,13 @@ impl Builder {
         // that sets a new record can still overshoot.
         let mut longest_case = Duration::ZERO;
         'search: loop {
+            if self.log_branches {
+                // Bypass libtest capture, which is lost on process abort.
+                use std::io::Write as _;
+                let thread = std::thread::current();
+                let name = thread.name().unwrap_or("minifuzz");
+                let _ = writeln!(std::io::stderr(), "{name} {ENV_VAR}={branch}");
+            }
             while let Some(sample) = sampler.next() {
                 let past_min = tries >= self.min_iterations;
                 let past_limit =
