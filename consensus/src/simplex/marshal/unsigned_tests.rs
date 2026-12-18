@@ -10,6 +10,7 @@ use crate::{
             Config, Start,
             ancestry::Ancestry,
             core::{Actor, Mailbox},
+            counted::Network as CountedNetwork,
             mocks::{
                 application::Application as MockDeliveryApp,
                 block::ready,
@@ -297,6 +298,7 @@ async fn spawn_e2e_validator(
         leader_timeout,
         certification_timeout,
         summary_interval,
+        false,
     )
     .await
 }
@@ -315,6 +317,7 @@ async fn spawn_e2e_validator_with_epoch_length(
     leader_timeout: Duration,
     certification_timeout: Duration,
     summary_interval: Duration,
+    counted: bool,
 ) -> E2eNode {
     let vctx = context.child("validator").with_attribute("public_key", &me);
     let control = oracle.control(me.clone());
@@ -373,7 +376,22 @@ async fn spawn_e2e_validator_with_epoch_length(
     let delivery = MockDeliveryApp::<B>::default();
     let (marshal_actor, marshal_mailbox, _) =
         Actor::init(vctx.child("marshal"), finalizations, blocks, marshal_cfg).await;
-    let marshal_handle = marshal_actor.start(delivery.clone(), buffer, resolver);
+    let marshal_handle = if counted {
+        let (sender, receiver) = control.register(3, TEST_QUOTA).await.unwrap();
+        marshal_actor.start_counted(
+            delivery.clone(),
+            buffer,
+            resolver,
+            CountedNetwork {
+                sender,
+                receiver,
+                blocker: control.clone(),
+                retry: NZDuration!(Duration::from_millis(300)),
+            },
+        )
+    } else {
+        marshal_actor.start(delivery.clone(), buffer, resolver)
+    };
 
     let inline = Inline::new(vctx.child("inline"), app, marshal_mailbox.clone(), epocher);
 
@@ -929,6 +947,7 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
                 Duration::from_secs(1),
                 Duration::from_secs(2),
                 Duration::from_millis(300),
+                false,
             )
             .await;
             nodes.push(node);
@@ -1025,4 +1044,139 @@ fn test_e2e_unsigned_epoch_boundary_catchup_from_summaries() {
         let blocked = oracle.blocked().await.unwrap();
         assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
     });
+}
+
+/// Runs the offline catch-up of validator 0 with counted pages: `n` validators run signature-free
+/// Simplex and Marshal, validator 0 goes offline for at least 100 heights and reconnects. The
+/// validators `1..=silent` run Marshal without the counted channel. Returns the time from the
+/// first block of the gap delivered to validator 0 to the delivery of the target.
+async fn counted_catch_up(context: &mut deterministic::Context, n: u32, silent: usize) -> Duration {
+    let epoch = Epoch::zero();
+    let initial_target = 3u64;
+    let fx = unsigned_fixture(context, n);
+    let max_msg = max_message_size([unsigned_max_payload_size::<Sha256Digest>(), 1024 * 1024]);
+    let mut oracle = setup_network_with_participants(
+        context.child("network"),
+        NZUsize!(1),
+        fx.participants.clone(),
+        max_msg,
+    )
+    .await;
+    let link = Link {
+        latency: Duration::from_millis(20),
+        jitter: Duration::from_millis(5),
+        success_rate: probability!(1.0),
+    };
+    setup_network_links(&mut oracle, &fx.participants, link.clone()).await;
+
+    let genesis = genesis_block();
+    let mut nodes = Vec::new();
+    for (idx, pk) in fx.participants.iter().enumerate() {
+        let node = spawn_e2e_validator_with_epoch_length(
+            context,
+            &mut oracle,
+            pk.clone(),
+            fx.schemes[idx].clone(),
+            epoch,
+            NZU64!(1_000_000),
+            genesis.clone(),
+            ChainApp,
+            &format!("e2e-counted-{n}-{idx}"),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_millis(300),
+            idx == 0 || idx > silent,
+        )
+        .await;
+        nodes.push(node);
+    }
+    let delivered = |node: &E2eNode| {
+        node.delivery
+            .blocks()
+            .keys()
+            .next_back()
+            .map_or(0, |h| h.get())
+    };
+    while nodes.iter().any(|node| delivered(node) < initial_target) {
+        context.sleep(Duration::from_millis(20)).await;
+    }
+
+    // Validator 0 goes offline while the others finalize at least 100 more heights.
+    let offline = fx.participants[0].clone();
+    for peer in &fx.participants[1..] {
+        oracle
+            .remove_link(offline.clone(), peer.clone())
+            .await
+            .unwrap();
+        oracle
+            .remove_link(peer.clone(), offline.clone())
+            .await
+            .unwrap();
+    }
+    let lagging = delivered(&nodes[0]);
+    while nodes[1..]
+        .iter()
+        .any(|node| delivered(node) < lagging + 100)
+    {
+        context.sleep(Duration::from_millis(20)).await;
+    }
+    let target = nodes[1..].iter().map(delivered).min().unwrap();
+    let lagging = delivered(&nodes[0]);
+
+    // Validator 0 reconnects and repairs the gap.
+    for peer in &fx.participants[1..] {
+        oracle
+            .add_link(offline.clone(), peer.clone(), link.clone())
+            .await
+            .unwrap();
+        oracle
+            .add_link(peer.clone(), offline.clone(), link.clone())
+            .await
+            .unwrap();
+    }
+    let mut first = None;
+    while delivered(&nodes[0]) < target {
+        if first.is_none() && delivered(&nodes[0]) > lagging {
+            first = Some(context.current());
+        }
+        context.sleep(Duration::from_millis(5)).await;
+    }
+    let done = context.current();
+
+    for h in 0..=target {
+        let height = Height::new(h);
+        let expected = nodes[1].delivery.blocks()[&height].digest();
+        assert_eq!(nodes[0].delivery.blocks()[&height].digest(), expected);
+    }
+    let blocked = oracle.blocked().await.unwrap();
+    assert!(blocked.is_empty(), "unexpected blocked peers: {blocked:?}");
+    done.duration_since(first.expect("a block of the gap was delivered"))
+        .unwrap()
+}
+
+/// With four or seven validators, a returning validator receives part of the missing chain before
+/// it reaches the target. No peer is blocked.
+#[test_traced("WARN")]
+fn test_e2e_unsigned_offline_catchup_by_counted_pages() {
+    for n in [4, 7] {
+        let runner = deterministic::Runner::timed(Duration::from_secs(600));
+        let spread =
+            runner.start(|mut context| async move { counted_catch_up(&mut context, n, 0).await });
+        assert!(
+            spread >= Duration::from_millis(100),
+            "n = {n}: first and last block at once ({spread:?})"
+        );
+    }
+}
+
+/// With seven members, pages still decide when two members stay silent on the counted channel.
+#[test_traced("WARN")]
+fn test_e2e_unsigned_counted_pages_with_f_silent_members() {
+    let runner = deterministic::Runner::timed(Duration::from_secs(600));
+    let spread =
+        runner.start(|mut context| async move { counted_catch_up(&mut context, 7, 2).await });
+    assert!(
+        spread >= Duration::from_millis(100),
+        "first and last block at once ({spread:?})"
+    );
 }

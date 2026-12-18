@@ -40,7 +40,8 @@
 //!
 //! The actor provides a backfill mechanism for missing blocks. If the actor notices a gap in its
 //! knowledge of finalized blocks, it will request the missing blocks from its peers. This lets
-//! the actor catch up to the rest of the network if it falls behind.
+//! the actor catch up to the rest of the network if it falls behind. With a non-transferable
+//! scheme, [Counted Pages](#counted-pages) repair a gap from its lowest height.
 //!
 //! ## Message Sizes
 //!
@@ -148,7 +149,8 @@
 //! block passed to [`core::Mailbox`].
 //!
 //! Every network that carries backfill or the buffer must admit [`max_payload_size`], or its
-//! [`prefixed`] size when marshal runs on a muxer subchannel. [`coding::shards::Engine`] also
+//! [`prefixed`] size when marshal runs on a muxer subchannel. The counted channel carries
+//! messages of at most [`counted::max_payload_size`]. [`coding::shards::Engine`] also
 //! relays the shards it receives, so its receiver must yield no payload larger than its sender's
 //! network admits.
 //!
@@ -333,7 +335,7 @@
 //! | Sibling certification gates | `certify` drops other gates of the same round | Sibling gates of the same round stay live until claimed or pruned |
 //! | `CommitmentFallback::FetchByRound` and `hint_notarized` | Fetches `Key::Notarized { round }` (served once notarized) | Fetches `Key::Block(commitment)` with the same round bound (served by any peer holding the block) |
 //! | `DigestFallback::FetchByRound` | Fetches `Key::Notarized { round }` | Issues no network fetch and waits for local availability only |
-//! | Gap repair | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Walks parent commitments with `Key::Block`. |
+//! | Gap repair | Parent walkback plus up to `max_repair` parallel `Key::Finalized { height }` | Marshal walks parent commitments with `Key::Block`. With [`core::Actor::start_counted`], it also schedules bodies for decided pages among the lowest `max_repair` missing heights. |
 //! | Serving `Key::Finalized` / `Key::Notarized` | Serves both to peers | Answers both as unavailable without faulting the requester |
 //! | Notarizations archive | Keeps at most one notarization per round, and `certified` waits for its sync and the block's | Keeps none (no partition, write or sync), and `certified` waits for the block's sync alone |
 //! | `hint_finalized` | Issues targeted `Key::Finalized { height }` | Does nothing |
@@ -345,9 +347,23 @@
 //! quorum bitmaps contain at least `Q` participants. Finalizations based on `Finalized` statements
 //! contain at least `f + 1`. Its module docs explain how a lagging node crosses an epoch boundary.
 //!
+//! ### Counted Pages
+//!
+//! With a non-transferable scheme, [`core::Actor::start_counted`] adds a counted channel that
+//! repairs gaps below the tip. When `f + 1` committee members send the same final commitments,
+//! Marshal can fetch those bodies. It delivers each contiguous prefix in order while the
+//! parent walk continues. A fetch for a height that another path stores in the
+//! meantime stays in the resolver until the resolver accepts a response or the processed height
+//! reaches that height.
+//! Counted pages can recover commitments only at or below the local finalized tip. A lagging node
+//! still needs local finality evidence or a configured floor to raise its tip across an epoch
+//! boundary.
+//! The [`counted`] module describes the channel, its wire format and the bounds an operator
+//! configures.
+//!
 //! ### Epoch Boundaries
 //!
-//! With a non-transferable scheme, marshal cannot learn the finality of a height from peers. A
+//! With a non-transferable scheme, marshal cannot raise its finalized tip by asking peers. A
 //! lagging node learns that the last block of an epoch is final only from the consensus engine of
 //! that epoch, so an orchestrator must keep a finished epoch's engine and Marshal wrapper running
 //! (without pruning the boundary block) while peers may still need to cross that boundary. A node
@@ -378,6 +394,7 @@ pub mod ancestry;
 pub(crate) mod application;
 pub mod coding;
 pub mod core;
+commonware_macros::stability_mod!(ALPHA, pub mod counted);
 pub mod resolver;
 pub mod standard;
 pub mod store;
@@ -387,6 +404,9 @@ mod conformance;
 
 #[cfg(test)]
 pub mod mocks;
+
+#[cfg(test)]
+mod counted_tests;
 
 #[cfg(test)]
 mod transfer_tests;
