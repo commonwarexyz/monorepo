@@ -152,8 +152,8 @@ where
             self.send_batch_size,
         );
 
-        // A burst of two admits two messages that a delay brings together. The quota refills at
-        // half the gossip interval, so the second cell comes back while the peer sends once per
+        // A burst of two admits two messages that a delay brings together. Refilling one cell per
+        // half of the gossip interval brings the second cell back while the peer sends once per
         // interval.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));

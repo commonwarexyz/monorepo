@@ -85,8 +85,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // A burst of two admits two pings that a delay brings together. The quota refills at half
-        // the ping interval, so the second cell comes back while the peer sends once per interval.
+        // A burst of two admits two pings that a delay brings together. Refilling one cell per half
+        // of the ping interval brings the second cell back while the peer sends once per interval.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
