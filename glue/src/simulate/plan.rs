@@ -440,6 +440,33 @@ impl<D: EngineDefinition> Plan<D> {
         Ok(())
     }
 
+    /// Only sync-failure watchers can change membership while the controller
+    /// awaits a state read. Retry a successful check if it counted a lost host.
+    async fn reached(
+        &self,
+        tracker: &ProgressTracker<D::Name>,
+        team: &Team<D>,
+        target_count: usize,
+    ) -> Result<bool, String> {
+        loop {
+            let before = team.sync_crashes();
+            let states = team.active_states();
+            let done = self
+                .exit_condition
+                .reached(tracker, &states, target_count)
+                .await
+                .map_err(|e| {
+                    format!(
+                        "exit condition evaluation failed ({}): {e}",
+                        self.exit_condition.name()
+                    )
+                })?;
+            if !done || team.sync_crashes() == before {
+                return Ok(done);
+            }
+        }
+    }
+
     /// Stop accepting reports and check the ones already queued.
     async fn drain(
         &self,
@@ -580,9 +607,9 @@ impl<D: EngineDefinition> Plan<D> {
             });
         }
 
-        // Spawn action schedule actors.
-        for schedule in self.schedules() {
-            let schedule = schedule.clone();
+        // A restart can wait for connectivity. Keep network repairs runnable
+        // even when a later fault change is waiting for that restart.
+        for schedule in self.schedules().flat_map(Schedule::independent_actions) {
             let update_faults = team.fault_updater(&ctx);
             let oracle_clone = oracle.clone();
             let participants = self.participants.clone();
@@ -681,17 +708,7 @@ impl<D: EngineDefinition> Plan<D> {
 
                 // Check termination.
                 let target_count = if delayed_started { total } else { active_count };
-                let states = team.active_states();
-                let done = self
-                    .exit_condition
-                    .reached(&tracker, &states, target_count)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "exit condition evaluation failed ({}): {e}",
-                            self.exit_condition.name()
-                        )
-                    })?;
+                let done = self.reached(&tracker, &team, target_count).await?;
                 if done {
                     self.drain(&mut tracker, &mut monitor_rx, &team).await?;
                     result = self
@@ -724,17 +741,7 @@ impl<D: EngineDefinition> Plan<D> {
                     continue;
                 }
                 let target_count = if delayed_started { total } else { active_count };
-                let states = team.active_states();
-                let done = self
-                    .exit_condition
-                    .reached(&tracker, &states, target_count)
-                    .await
-                    .map_err(|e| {
-                        format!(
-                            "exit condition evaluation failed ({}): {e}",
-                            self.exit_condition.name()
-                        )
-                    })?;
+                let done = self.reached(&tracker, &team, target_count).await?;
                 if !done {
                     continue;
                 }
@@ -1929,6 +1936,67 @@ mod tests {
             .timeout(Duration::from_secs(1))
             .run()
             .unwrap();
+    }
+
+    #[test]
+    fn sync_crash_invalidates_a_suspended_exit_check() {
+        #[derive(Clone)]
+        struct Check(Arc<deterministic::Context>, Arc<AtomicUsize>);
+
+        impl ExitCondition<ed25519::PublicKey, bool> for Check {
+            fn name(&self) -> &str {
+                "suspended_exit"
+            }
+
+            fn reached<'a>(
+                &'a self,
+                _: &'a ProgressTracker<ed25519::PublicKey>,
+                states: &'a [&'a bool],
+                _: usize,
+            ) -> Pin<Box<dyn Future<Output = Result<bool, String>> + Send + 'a>> {
+                Box::pin(async move {
+                    let first = self.1.fetch_add(1, Ordering::Relaxed) == 0;
+                    assert_eq!(states.len(), usize::from(first));
+                    self.0.sleep(Duration::from_millis(10)).await;
+                    Ok(true)
+                })
+            }
+        }
+        deterministic::Runner::timed(Duration::from_secs(1)).orchestrate(|world| async move {
+            let ctx = world.host(std::net::Ipv4Addr::LOCALHOST.into()).context();
+            let mut engine = FaultObservingEngine::new(1);
+            engine.first = Probe::SyncAfterReport;
+            let calls = Arc::new(AtomicUsize::new(0));
+            let result = PlanBuilder::new(engine)
+                .crash(Crash::OnSyncFailure)
+                .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(1.0)))
+                .exit_condition(Check(Arc::new(ctx.child("check")), calls.clone()))
+                .build()
+                .run_inner(ctx, Some(world))
+                .await
+                .unwrap();
+            assert_eq!(result.crashes, 1);
+            assert_eq!(calls.load(Ordering::Relaxed), 2);
+        });
+    }
+
+    #[test]
+    fn network_repair_can_run_while_a_fault_change_waits_for_restart() {
+        let engine = FaultObservingEngine::new(1);
+        let first = engine.participants[0].clone();
+        let link = PlanBuilder::new(engine).link;
+        let schedule = Schedule::new()
+            .at(Duration::ZERO, Action::Restart(first))
+            .at(Duration::ZERO, Action::SetStorageFault(Default::default()))
+            .at(Duration::from_secs(1), Action::Heal(link));
+        let mut actors = schedule.independent_actions();
+        let lifecycle = actors.next().unwrap();
+        let network = actors.next().unwrap();
+        assert!(matches!(
+            &lifecycle.events[..],
+            [(_, Action::Restart(_)), (_, Action::SetStorageFault(_))]
+        ));
+        assert!(matches!(&network.events[..], [(_, Action::Heal(_))]));
     }
 
     #[test]
