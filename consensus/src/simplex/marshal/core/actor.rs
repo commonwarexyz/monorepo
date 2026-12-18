@@ -4,7 +4,7 @@ use super::{
     cache,
     certified::Certified,
     delivery::PendingVerification,
-    durability::{self, DispatchGate},
+    durability::{self, DispatchGate, Interrupted, SyncPool, finish_syncs, observe},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
     reader::{self, Reader},
@@ -38,14 +38,16 @@ use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_resolver::{Delivery, Outcome, Resolution, Resolver, TargetedResolver};
 use commonware_runtime::{
-    Clock, ContextCell, Error as RuntimeError, Handle, Metrics, Spawner, Storage, poll_once,
-    spawn_cell,
+    Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::{
         metrics::{Gauge, GaugeExt, MetricsExt as _},
         traces::TracedExt as _,
     },
 };
-use commonware_storage::archive::{Identifier as ArchiveID, Lookup};
+use commonware_storage::{
+    archive::{Identifier as ArchiveID, Lookup},
+    metadata,
+};
 use commonware_utils::{
     Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
@@ -53,9 +55,8 @@ use commonware_utils::{
     futures::{AbortablePool, OptionFuture},
 };
 use futures::{
-    FutureExt as _, TryFutureExt as _,
-    future::{self, BoxFuture, join, join_all},
-    stream::{FuturesUnordered, StreamExt as _},
+    FutureExt as _, StreamExt as _, TryFutureExt as _,
+    future::{self, join, join_all},
     try_join,
 };
 use rand_core::CryptoRng;
@@ -76,56 +77,6 @@ struct ResolverDelivery<V: Variant> {
     delivery: Delivery<ResolverRequestFor<V>, Annotation>,
     value: Bytes,
     response: oneshot::Sender<Outcome>,
-}
-
-/// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
-type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
-
-/// A stopped worker ends the actor. Its companion can still report a storage failure.
-struct Interrupted(Option<BoxFuture<'static, bool>>);
-
-impl Interrupted {
-    /// Check every report after the stores drop. The stream can yield with ready entries still
-    /// queued, so poll each observer directly before waiting for any unfinished companion.
-    async fn finish(self, syncs: SyncPool) {
-        let mut companions = Vec::new();
-        companions.extend(self.0);
-        for observer in syncs {
-            if let Some(Err(stopped)) = poll_once(observer) {
-                companions.extend(stopped.0);
-            }
-        }
-
-        // A slow companion cannot hold up a failure from another pair.
-        join_all(companions).await;
-    }
-}
-
-/// Wait for one report or flush. Return on the first interruption so the actor can drop the
-/// stores and check other reports before waiting for the rest of this pair.
-async fn observe(
-    round: Option<Round>,
-    (first, name): (Handle<()>, &'static str),
-    second: Option<(Handle<()>, &'static str)>,
-) -> Result<(), Interrupted> {
-    // A pair succeeds only after both writes.
-    let mut first = durability::wait(first, round, name);
-    let last = if let Some((second, other_name)) = second {
-        let mut second = durability::wait(second, round, other_name);
-        let (durable, remaining) = select! {
-            done = &mut first => (done, second),
-            done = &mut second => (done, first),
-        };
-        if !durable {
-            return Err(Interrupted(Some(remaining.boxed())));
-        }
-        remaining
-    } else {
-        first
-    };
-
-    // A single write or the last write of a pair settles the report.
-    last.await.then_some(()).ok_or(Interrupted(None))
 }
 
 /// The [Actor] is responsible for receiving uncertified blocks from the broadcast mechanism,
@@ -535,9 +486,8 @@ where
             // Callers wait for their own verification and certification writes. Keep the
             // actor's remaining receipts here so a stopped worker cannot hide a write failure.
             let mut syncs = SyncPool::new();
-            if let Err(interrupted) = actor.run(application, buffer, resolver, &mut syncs).await {
-                interrupted.finish(syncs).await;
-            }
+            let result = actor.run(application, buffer, resolver, &mut syncs).await;
+            finish_syncs(result, syncs).await;
         })
     }
 
@@ -729,6 +679,18 @@ where
         Ok(())
     }
 
+    /// An interrupted write consumes the stream, so the actor cannot process another event.
+    async fn sync_stream(mut self: Box<Self>) -> Result<Box<Self>, Interrupted> {
+        self.stream = match self.stream.sync().await {
+            Ok(stream) => stream,
+            Err(metadata::Error::Runtime(err)) if err.is_closed_or_aborted() => {
+                return Err(Interrupted::default());
+            }
+            Err(e) => panic!("failed to sync stream metadata: {e}"),
+        };
+        Ok(self)
+    }
+
     /// Handles one ready application acknowledgement and drains any queued acks
     /// that are already complete.
     async fn handle_ack<Buf, R>(
@@ -758,7 +720,7 @@ where
                 }
                 Err(e) => {
                     debug!(?e, %height, "application acknowledgement dropped, stopping marshal");
-                    return Err(Interrupted(None));
+                    return Err(Interrupted::default());
                 }
             }
 
@@ -771,11 +733,7 @@ where
         }
 
         // Persist buffered progress updates once after draining all ready acks.
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync application progress");
+        self = self.sync_stream().await?;
 
         // Refill the application dispatch pipeline.
         Ok(self.try_dispatch_blocks(application).await)
@@ -909,10 +867,8 @@ where
                     let (notarization, block) = join(notarization_sync, block_sync).await;
 
                     // Report a failed write even if the other storage worker stopped.
-                    match notarization {
-                        Err(RuntimeError::Closed | RuntimeError::Aborted) => {
-                            block.and(notarization)
-                        }
+                    match &notarization {
+                        Err(err) if err.is_closed_or_aborted() => block.and(notarization),
                         _ => notarization.and(block),
                     }
                 });
@@ -1018,11 +974,7 @@ where
                     self = self
                         .witness_round(height, round, buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                     let stored;
                     (self, stored) = self
                         .store_finalization(height, &block, Some(finalization), application)
@@ -1556,12 +1508,15 @@ where
             "floor finalization must verify"
         );
 
+        // Keep the floor unchanged until its finalization is durable.
         let commitment = finalization.proposal.payload;
         let digest = V::commitment_to_inner(commitment);
-        self.cache = self
+        let sync;
+        (self.cache, sync) = self
             .cache
-            .put_finalization(round, digest, &finalization)
+            .start_finalization(round, digest, &finalization)
             .await;
+        observe(Some(round), (sync, "finalization"), None).await?;
 
         // Discard this request. The pending floor still routes height lookups to the actor.
         if let Some(pending) = self.floor.pending()
@@ -1711,11 +1666,7 @@ where
             self = self
                 .witness_round(height, finalization.round(), buffer, application, resolver)
                 .await?;
-            self.stream = self
-                .stream
-                .sync()
-                .await
-                .expect("round floor sync must succeed");
+            self = self.sync_stream().await?;
             let repaired;
             (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;
             if repaired {
@@ -1757,11 +1708,7 @@ where
             .await?
             .cover_closed_epoch(height, buffer, application, resolver)
             .await?;
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync floor metadata");
+        self = self.sync_stream().await?;
 
         // Drop all pending acknowledgement waiters so any in-flight application
         // acks for blocks below the new floor cannot rewrite the processed floor.
@@ -1860,11 +1807,7 @@ where
                     self = self
                         .witness_round(height, finalization.round(), buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                 }
                 if finalization.is_some()
                     || annotations
@@ -1883,10 +1826,14 @@ where
                 }) && height > self.floor.processed_height()
                     && let Some(bounds) = self.epocher.containing(height)
                 {
-                    self.cache = self
+                    let sync;
+                    (self.cache, sync) = self
                         .cache
                         .put_certified(bounds.epoch(), height, digest, &block)
                         .await;
+                    if let Some(sync) = sync {
+                        observe(None, (sync, "certified block"), None).await?;
+                    }
                 }
                 debug!(?digest, %height, "received block");
             }
@@ -2088,11 +2035,7 @@ where
                     self = self
                         .witness_round(height, round, buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                     (self, _) = self
                         .store_finalization(height, &block, Some(finalization), application)
                         .await?;
@@ -2165,11 +2108,7 @@ where
                                 resolver,
                             )
                             .await?;
-                        self.stream = self
-                            .stream
-                            .sync()
-                            .await
-                            .expect("round floor sync must succeed");
+                        self = self.sync_stream().await?;
 
                         // SAFETY: `digest` identifies a unique `commitment`, so this
                         // cached finalization payload must match `V::commitment(&block)`.
@@ -2334,7 +2273,7 @@ where
                         return Err(stopped);
                     }
                 },
-                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted(None)),
+                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted::default()),
             }
         }
     }
@@ -3227,33 +3166,5 @@ where
         )
         .unwrap_or_else(|e| panic!("failed to prune data below floor: {e}"));
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Handle, Interrupted, Round, RuntimeError, SyncPool, observe};
-    use commonware_runtime::mocks::with_last_budget_unit;
-    use futures::{FutureExt as _, TryFutureExt as _, future::try_join};
-
-    /// The index can spend the last unit before the failed value write is polled.
-    #[test]
-    #[should_panic(expected = "failed to sync notarization")]
-    fn interrupted_floor_observes_both_ready_writes() {
-        with_last_budget_unit(async {
-            // The archive receipt joins the index and value completions in that order.
-            let index = Handle::ready(Ok(()));
-            let values = Handle::<()>::ready(Err(RuntimeError::WriteFailed));
-            let receipt = Handle::from_future(try_join(index, values).map_ok(drop));
-            let syncs = SyncPool::new();
-            syncs.push(
-                observe(Some(Round::zero()), (receipt, "notarization"), None)
-                    .map_ok(|()| None)
-                    .boxed(),
-            );
-
-            // A floor interruption leaves this report for the actor's final check.
-            Interrupted(None).finish(syncs).await;
-        });
     }
 }
