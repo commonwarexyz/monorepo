@@ -1,4 +1,4 @@
-//! SHA3-256 with the FIPS 202 domain suffix.
+//! SHA3-256 and Keccak-256 share the same rate and use distinct domain suffixes.
 
 use crate::{
     Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
@@ -14,7 +14,7 @@ const RATE: usize = SHAKE256;
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
 const KECCAK_SUFFIX: u8 = 0x01;
 
-/// Incremental SHA3-256. The state is cleared on drop.
+/// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
 #[derive(Clone, Default)]
 pub struct Hasher(Shake<RATE>);
 
@@ -50,10 +50,21 @@ impl Hasher {
         self
     }
 
-    /// Returns a digest without consuming or changing the current state.
+    /// Returns the SHA3-256 digest without changing the current state.
     pub fn finalize(&self) -> [u8; 32] {
+        self.finish(SHA3_SUFFIX)
+    }
+
+    /// Returns the Keccak-256 digest with Ethereum's original padding, leaving the state open.
+    pub fn finalize_keccak256(&self) -> [u8; 32] {
+        self.finish(KECCAK_SUFFIX)
+    }
+
+    fn finish(&self, suffix: u8) -> [u8; 32] {
         let mut out = [0; 32];
-        self.0.clone().digest(&mut out, |a| dispatch(Permute(a)));
+        self.0
+            .clone()
+            .digest(suffix, &mut out, |a| dispatch(Permute(a)));
         out
     }
 }
@@ -335,6 +346,7 @@ mod tests {
         for len in [0, 1, 7, 8, 9, 135, 136, 137, 271, 272, 273, 409] {
             let bytes = &input[..len];
             let expected = reference(bytes);
+            let keccak: [u8; 32] = Keccak256::digest(bytes).into();
             assert_eq!(hash(bytes), expected);
 
             // A snapshot leaves the prefix open for both continuations.
@@ -345,6 +357,8 @@ mod tests {
                 let mut prefix = h.clone();
                 assert_eq!(h.finalize(), reference(left));
                 assert_eq!(h.update(&[]).update(right).finalize(), expected);
+                assert_eq!(h.finalize_keccak256(), keccak);
+                assert_eq!(h.finalize(), expected);
                 assert_eq!(prefix.update(right).finalize(), expected);
                 assert_eq!(h.reset().finalize(), reference(&[]));
             }

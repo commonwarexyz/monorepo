@@ -1,8 +1,8 @@
 //! BLAKE3 implementation of the [Hasher] trait.
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
-//! The final batch also hashes any trailing bytes. [Hasher::hash_strided] can hash independent
-//! messages up to one chunk wide with the standalone BLAKE3 kernel.
+//! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
+//! With ALPHA enabled, `crate::native::Blake3` uses Commonware for all operations.
 //!
 //! # Example
 //! ```rust
@@ -48,7 +48,7 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
-mod tree;
+pub(crate) mod tree;
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
@@ -60,6 +60,8 @@ const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 pub struct Blake3 {
     hasher: CoreBlake3,
 }
+
+tree::impl_backend!(Blake3, blake3);
 
 impl Hasher for Blake3 {
     type Digest = Digest;
@@ -73,7 +75,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        tree::hash_across(parts, strategy)
+        tree::hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(
@@ -99,27 +101,6 @@ impl Hasher for Blake3 {
         crate::hash_batches(messages, 1, strategy, |batch| {
             batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect()
         })
-    }
-
-    #[commonware_macros::stability(ALPHA)]
-    fn strided_layout(len: usize) -> Option<crate::StridedLayout> {
-        if len > commonware_cryptography_blake3::CHUNK_LEN {
-            return None;
-        }
-
-        // AVX-512 interleaves two groups of sixteen. Armv9 pairs two vectors with a scalar.
-        crate::strided::Width {
-            x86_v4c: 32,
-            arm_v9: 9,
-        }
-        .layout(len, 4)
-    }
-
-    #[commonware_macros::stability(ALPHA)]
-    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        crate::strided::hash_32::<Self, 32>(buffer, stride, len, out, |messages, hashes| {
-            commonware_cryptography_blake3::hash_many_equal(messages, len, hashes);
-        });
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
@@ -248,6 +229,7 @@ mod tests {
         rayon::{ThreadPoolBuilder, Yield},
     };
     use commonware_utils::{NZUsize, TestRng};
+    use core::marker::PhantomData;
     use rand::Rng as _;
     use std::sync::{
         Arc,
@@ -328,8 +310,10 @@ mod tests {
     }
 
     /// Part, chunk and subtree boundaries must not change the digest.
-    #[test]
-    fn test_hash_long_messages() {
+    #[rstest::rstest]
+    #[case::platform(PhantomData::<Blake3>)]
+    #[case::native(PhantomData::<crate::native::Blake3>)]
+    fn test_hash_long_messages<H: Hasher<Digest = Digest>>(#[case] _hasher: PhantomData<H>) {
         /// Size in bytes of a complete 16-chunk subtree.
         const GROUP: usize = 16 * CHUNK_LEN;
 
@@ -371,9 +355,9 @@ mod tests {
 
             // Compare every partition with a single hash of the contiguous message.
             for parts in &splits {
-                assert_eq!(Blake3::hash(parts), expected, "len={len}");
+                assert_eq!(H::hash(parts), expected, "len={len}");
                 assert_eq!(
-                    explore(|strategy| Blake3::hash_across(parts, strategy)),
+                    explore(|strategy| H::hash_across(parts, strategy)),
                     expected,
                     "len={len}"
                 );
@@ -394,8 +378,10 @@ mod tests {
 
     /// A forced parallel plan submits one job once there are two complete
     /// chunks. The final batch handles any partial chunk.
-    #[test]
-    fn test_hash_splits_long_messages() {
+    #[rstest::rstest]
+    #[case::platform(PhantomData::<Blake3>)]
+    #[case::native(PhantomData::<crate::native::Blake3>)]
+    fn test_hash_splits_long_messages<H: Hasher<Digest = Digest>>(#[case] _hasher: PhantomData<H>) {
         // One worker counts jobs while the strategy plans for four.
         let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
         let strategy =
@@ -430,7 +416,7 @@ mod tests {
 
             // Hash, then release the worker and compare its job count.
             let message = &data[..len];
-            let digest = Blake3::hash_across(&[message], &strategy);
+            let digest = H::hash_across(&[message], &strategy);
             done.store(true, Relaxed);
             assert_eq!(digest, blake3::hash(message).into(), "len={len}");
             assert_eq!(receiver.recv().unwrap(), jobs, "len={len}");

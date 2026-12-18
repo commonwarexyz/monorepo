@@ -18,6 +18,13 @@ pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
     for_each_group::<16, _>(inputs, out, |inputs, out| dispatch(Group { inputs, out }));
 }
 
+/// Smallest equal-length batch for which [hash_many] uses the AVX-512 kernel on x86-v4c.
+pub const fn x86_v4c_min_width(len: usize) -> usize {
+    // The transpose costs more than SHA-NI pairs for short runs. The crossover
+    // is later for one-block inputs and parents with a fixed second block.
+    if len <= 64 { 11 } else { 9 }
+}
+
 struct Group<'a> {
     inputs: &'a [&'a [u8]],
     out: &'a mut [[u8; 32]],
@@ -38,10 +45,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
     where
         S: X86V4C,
     {
-        // The transpose costs more than SHA-NI pairs for short runs. The crossover
-        // is later for one-block inputs and parents with a fixed second block.
-        let minimum = if self.inputs[0].len() <= 64 { 11 } else { 9 };
-        if self.inputs.len() >= minimum {
+        if self.inputs.len() >= x86_v4c_min_width(self.inputs[0].len()) {
             wide(simd, self.inputs, self.out);
         } else {
             narrow(simd, self.inputs, self.out);
