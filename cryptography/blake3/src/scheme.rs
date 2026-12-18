@@ -8,7 +8,36 @@ use commonware_cryptography::{
     strided,
 };
 use commonware_parallel::Strategy;
+use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
+
+// Two independent vectors share each round. Armv9 also runs one scalar compression.
+struct Layout(usize);
+
+impl<S: Simd> Operation<S> for Layout {
+    type Output = Option<StridedLayout>;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> Self::Output {
+        None
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, _: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        strided::layout(self.0, 2 * S::U32_LANES, 4)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        strided::layout(self.0, 2 * S::U32_LANES + 1, 4)
+    }
+}
 
 /// Commonware BLAKE3 with parallel subtrees and batched messages up to one chunk long.
 #[derive(Debug, Default)]
@@ -67,16 +96,12 @@ impl Hasher for Blake3 {
             return None;
         }
 
-        // AVX-512 interleaves two groups of sixteen. Armv9 pairs two vectors with a scalar.
-        strided::Width {
-            x86_v4c: 32,
-            arm_v9: 9,
-        }
-        .layout(len, 4)
+        dispatch(Layout(len))
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        strided::hash_bytes::<Self, 32, 32>(buffer, stride, len, out, |messages, hashes| {
+        const MAX_BATCH: usize = 2 * crate::simd::MAX_LANES;
+        strided::hash_bytes::<Self, MAX_BATCH, 32>(buffer, stride, len, out, |messages, hashes| {
             crate::hash_many_equal(messages, len, hashes);
         });
     }
@@ -99,13 +124,31 @@ mod tests {
     use crate::CHUNK_LEN;
     use commonware_cryptography::test;
     use commonware_parallel::mocks::explore;
+    use commonware_simd::emulated::{
+        EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C,
+    };
+
+    #[test]
+    fn strided_layouts() {
+        // Check every profile even on hosts without native vector instructions.
+        test::strided_layout(EmulatedX86V4C.execute(Layout(72)), 72, 32, 4);
+        test::strided_layout(EmulatedArmV9.execute(Layout(72)), 72, 9, 4);
+        assert_eq!(EmulatedNeon.execute(Layout(72)), None);
+        assert_eq!(EmulatedX86V3.execute(Layout(72)), None);
+        assert_eq!(EmulatedScalar.execute(Layout(72)), None);
+
+        // The batch kernel cannot cross a BLAKE3 chunk boundary.
+        assert_eq!(
+            Blake3::strided_pair_layout(CHUNK_LEN),
+            dispatch(Layout(CHUNK_LEN))
+        );
+        assert!(Blake3::strided_layout(CHUNK_LEN + 1).is_none());
+    }
 
     #[test]
     fn matches_reference() {
         test::same_digest::<Blake3, commonware_cryptography::Blake3>();
-        test::strided_layout::<Blake3>(72, 4);
         test::hash_strided::<Blake3>();
-        assert!(Blake3::strided_layout(CHUNK_LEN + 1).is_none());
     }
 
     #[test]
