@@ -100,7 +100,11 @@ impl Outbound for &mut Link {
                 }
                 return true;
             }
-            return peer == peers[3];
+            if peer != peers[3] {
+                commonware_runtime::utils::reschedule().await;
+                return false;
+            }
+            return true;
         }
         if let Some(proof) = &self.response {
             assert_eq!((epoch, height), (NEXT, Height::new(4)));
@@ -775,5 +779,72 @@ fn accepting_a_proof_releases_the_queued_turn_before_a_slow_execution_read() {
             .unwrap();
         assert_eq!(gap, Some(Height::new(4)));
         assert!(context.current().duration_since(start).unwrap() < Duration::from_millis(25));
+    });
+}
+
+#[test]
+fn a_refused_request_keeps_its_turn_for_the_next_peer() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let cap = budget(&context);
+        let (mut client, _) = link(&context, cap.clone(), None, 10);
+        // The first peer yields before refusing. The second accepts.
+        let mut peers = committee.participants.to_vec();
+        peers.swap(1, 3);
+        client.periodic = Some((peers, Arc::new(AtomicUsize::new(1))));
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(2),
+            NZUsize!(2),
+            &committee.verifier,
+        );
+        let mut rng = context.child("client");
+        let mut drive = Box::pin(
+            Exchange {
+                packets: stream::iter([Packet::Retry, Packet::Closed]),
+                outbound: &mut client,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut rng,
+                &mut history,
+                archive(&context, 0).await,
+                |_| ready(None),
+                stream::pending(),
+                |_| false,
+            ),
+        );
+        assert!(futures::poll!(&mut drive).is_pending());
+
+        // Queue another exchange while the first send is in flight.
+        let (mut waiter, _) = link(&context, cap, None, 15);
+        let mut waiting = History::new(
+            EPOCH,
+            Height::new(2)..=Height::new(2),
+            NZUsize!(1),
+            &committee.verifier,
+        );
+        let store = archive(&context, 1).await;
+        let mut other = std::pin::pin!(
+            Exchange {
+                packets: stream::iter([Packet::Retry]).chain(stream::pending()),
+                outbound: &mut waiter,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut context,
+                &mut waiting,
+                store,
+                |_| ready(None),
+                stream::pending(),
+                |_| false
+            )
+        );
+        assert!(futures::poll!(&mut other).is_pending());
+        assert!(matches!(
+            drive.await,
+            Err(commonware_consensus::aggregation::driver::Error::Closed)
+        ));
+        assert_eq!(client.requests, committee.participants[..2]);
     });
 }

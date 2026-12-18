@@ -159,6 +159,12 @@ pub(super) struct Permit {
     key: (SystemTime, u64),
 }
 
+impl Permit {
+    pub(super) fn expired(&self) -> bool {
+        (self.budget.now)() >= self.key.0 || !self.budget.state.lock().active.contains(&self.key)
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         if self.budget.state.lock().active.remove(&self.key) {
@@ -190,6 +196,7 @@ mod tests {
             let fourth = parked.acquire(true).unwrap();
             // Neither exchange polls while its request expires.
             context.sleep(timeout.get()).await;
+            assert!(third.expired());
             let fifth = live.acquire(true).unwrap();
             let sixth = live.acquire(true).unwrap();
             drop((third, fourth));

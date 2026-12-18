@@ -27,7 +27,7 @@
 
 use super::{
     History,
-    budget::{Budget, Lane},
+    budget::{Budget, Lane, Permit},
     scheme::Scheme,
     types::{Ack, Certificate, Item},
 };
@@ -607,25 +607,28 @@ where
                         .collect();
                     requests.clear();
                     let mut attempted = false;
+                    let mut permit = None;
                     for i in 0..missing.len() {
                         let index = turn.wrapping_add(i) % peers.len();
                         let (peer, offset) = &mut peers[index];
                         let height = missing[*offset % missing.len()];
-                        let permit = if let Some(lane) = &mut lane {
-                            let Some(permit) = lane.acquire(requests.is_empty()) else {
+                        // A refusal spends no credit. Keep the turn for the
+                        // next peer unless the send outlasted its lease.
+                        if let Some(lane) = &mut lane
+                            && permit.as_ref().is_none_or(Permit::expired)
+                        {
+                            permit = lane.acquire(requests.is_empty());
+                            if permit.is_none() {
                                 break;
-                            };
-                            Some(permit)
-                        } else {
-                            None
-                        };
+                            }
+                        }
                         attempted = true;
                         if self
                             .outbound
                             .request(peer.clone(), (window.epoch, height).encode())
                             .await
                         {
-                            if let Some(permit) = permit {
+                            if let Some(permit) = permit.take() {
                                 // Peers can share a cursor after a quota refusal.
                                 // Keep each send charged until this gap closes.
                                 requests.entry(height).or_insert_with(Vec::new).push(permit);
