@@ -90,8 +90,4 @@ commonware_macros::stability_scope!(ALPHA {
     pub use sponge::sha3_256 as hash_parts;
     pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
     pub use permutation::{WORDS, permute, permute_hybrid, permute_many, permute_three};
-
-    // AVX-512 runs eight states. Armv9 runs a vector pair alongside a scalar state.
-    const WIDTH: commonware_cryptography::strided::Width =
-        commonware_cryptography::strided::Width { x86_v4c: 8, arm_v9: 3 };
 });

@@ -3,13 +3,16 @@ use crate::{sha256, sha512};
 use alloc::vec::Vec;
 use commonware_cryptography::{Hasher, StridedLayout, hash::hash_many_bytes, strided};
 use commonware_parallel::Strategy;
-use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 
 /// The SIMD backend determines which equal-length batches can share the compression work.
-struct Sha256Layout(usize);
+enum Layout {
+    Sha256(usize),
+    Sha512(usize),
+}
 
-impl<S: Simd> Operation<S> for Sha256Layout {
+impl<S: Simd> Operation<S> for Layout {
     type Output = Option<StridedLayout>;
 
     #[inline(always)]
@@ -22,7 +25,10 @@ impl<S: Simd> Operation<S> for Sha256Layout {
     where
         S: X86V4C,
     {
-        strided::layout(self.0, 16, sha256::x86_v4c_min_width(self.0))
+        match self {
+            Self::Sha256(len) => strided::layout(len, S::U32_LANES, sha256::x86_v4c_min_width(len)),
+            Self::Sha512(len) => strided::layout(len, S::U64_LANES, 2),
+        }
     }
 
     #[inline(always)]
@@ -30,15 +36,27 @@ impl<S: Simd> Operation<S> for Sha256Layout {
     where
         S: Neon,
     {
-        strided::layout(self.0, 4, 4)
+        match self {
+            Self::Sha256(len) => strided::layout(len, 4, 4),
+            Self::Sha512(_) => None,
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        // SHA-256 uses the NEON quads. Only SHA-512 gains a pair kernel on Armv9.
+        match self {
+            Self::Sha256(_) => self.neon(simd),
+            Self::Sha512(len) => strided::layout(len, 2, 2),
+        }
     }
 }
 
 macro_rules! impl_hasher {
-    (
-        $name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal,
-        $len:ident => $layout:expr
-    ) => {
+    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
         #[derive(Debug, Default)]
         pub struct $name($module::Hasher);
@@ -74,8 +92,8 @@ macro_rules! impl_hasher {
                 )
             }
 
-            fn strided_layout($len: usize) -> Option<StridedLayout> {
-                $layout
+            fn strided_layout(len: usize) -> Option<StridedLayout> {
+                dispatch(Layout::$name(len))
             }
 
             fn hash_strided(buf: &mut [u8], stride: usize, len: usize, out: &mut [Self::Digest]) {
@@ -103,36 +121,60 @@ macro_rules! impl_hasher {
     };
 }
 
-impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, len => dispatch(Sha256Layout(len)));
-impl_hasher!(
-    Sha512, "SHA-512", sha512, 64, 8,
-    len => strided::Width { x86_v4c: 8, arm_v9: 2 }.layout(len, 2)
-);
+impl_hasher!(Sha256, "SHA-256", sha256, 32, 16);
+impl_hasher!(Sha512, "SHA-512", sha512, 64, 8);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use commonware_cryptography::test;
+    use commonware_simd::emulated::{
+        EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C,
+    };
+
+    #[test]
+    fn strided_layouts() {
+        // The threshold for replacing SHA-NI pairs changes at 64 bytes.
+        for (len, minimum) in [(64, 11), (65, 9)] {
+            test::strided_layout(
+                EmulatedX86V4C.execute(Layout::Sha256(len)),
+                len,
+                16,
+                minimum,
+            );
+        }
+        test::strided_layout(EmulatedX86V4C.execute(Layout::Sha512(136)), 136, 8, 2);
+
+        // NEON alone supports SHA-256 quads, while SHA-512 pairs require Armv9.
+        test::strided_layout(EmulatedNeon.execute(Layout::Sha256(72)), 72, 4, 4);
+        test::strided_layout(EmulatedArmV9.execute(Layout::Sha256(72)), 72, 4, 4);
+        assert_eq!(EmulatedNeon.execute(Layout::Sha512(136)), None);
+        test::strided_layout(EmulatedArmV9.execute(Layout::Sha512(136)), 136, 2, 2);
+
+        // Portable kernels do not advertise a batch layout.
+        for layout in [Layout::Sha256, Layout::Sha512] {
+            assert_eq!(EmulatedScalar.execute(layout(72)), None);
+            assert_eq!(EmulatedX86V3.execute(layout(72)), None);
+        }
+    }
 
     #[test]
     fn sha256_matches_reference() {
         test::same_digest::<Sha256, commonware_cryptography::Sha256>();
-        test::hash_strided::<Sha256>();
-
-        // NEON can interleave four streams even without Armv9.
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         assert_eq!(
-            Sha256::strided_layout(72).map(|layout| layout.width().get()),
-            commonware_simd::native::NativeNeon::new().map(|_| 4)
+            Sha256::strided_pair_layout(72),
+            dispatch(Layout::Sha256(72))
         );
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        test::strided_layout::<Sha256>(72, 9);
+        test::hash_strided::<Sha256>();
     }
 
     #[test]
     fn sha512_matches_reference() {
         test::same_digest::<Sha512, commonware_cryptography::Sha512>();
-        test::strided_layout::<Sha512>(136, 2);
+        assert_eq!(
+            Sha512::strided_pair_layout(136),
+            dispatch(Layout::Sha512(136))
+        );
         test::hash_strided::<Sha512>();
     }
 }

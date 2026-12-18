@@ -14,6 +14,7 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
+use crate::sha3_256::{LANES, strided_layout};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
@@ -55,16 +56,16 @@ impl Hasher for Sha3_256 {
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
-        crate::WIDTH.layout(len, 2)
+        strided_layout(len, 2)
     }
 
     fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
         // A pair can absorb its parts directly without packing them into slots.
-        crate::WIDTH.layout(len, 3)
+        strided_layout(len, 3)
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        strided::hash_bytes::<Self, 8, 32>(buffer, stride, len, out, crate::hash_many);
+        strided::hash_bytes::<Self, LANES, 32>(buffer, stride, len, out, crate::hash_many);
     }
 
     #[inline]
@@ -182,7 +183,8 @@ mod tests {
     #[test]
     fn streaming_and_strided() {
         test::hasher_multiple_runs::<Sha3_256>();
-        test::strided_layout::<Sha3_256>(72, 3);
+        assert_eq!(Sha3_256::strided_layout(72), strided_layout(72, 2));
+        assert_eq!(Sha3_256::strided_pair_layout(72), strided_layout(72, 3));
         test::hash_strided::<Sha3_256>();
     }
 
