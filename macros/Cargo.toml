@@ -16,6 +16,7 @@ workspace = true
 
 [dependencies]
 commonware-macros-impl.workspace = true
+libc = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["macros"], optional = true }
 
 [dev-dependencies]
@@ -28,7 +29,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [features]
 default = [ "std" ]
-std = [ "tokio" ]
+std = [ "dep:libc", "tokio" ]
 
 [package.metadata.cargo-udeps.ignore]
 # `futures-timer` is exercised only in doctests, so cargo-udeps flags it falsely.
