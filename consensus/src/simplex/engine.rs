@@ -13,7 +13,6 @@ use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell};
-use futures::future::join_all;
 use rand_core::CryptoRng;
 use tracing::debug;
 
@@ -213,9 +212,7 @@ impl<
 
     /// Start the `simplex` consensus engine.
     ///
-    /// The engine replays its journal at startup and releases it before the returned
-    /// handle resolves successfully. Aborting the handle signals cancellation without
-    /// waiting for the engine's children to release the journal.
+    /// This will also rebuild the state of the engine from provided `Journal`.
     ///
     /// # Network Channels
     ///
@@ -297,33 +294,21 @@ impl<
             certificate_sender,
         );
 
-        // Stop when the runtime or any actor exits.
+        // If any task completes, the engine should stop
         let mut shutdown = self.context.stopped();
-        let remaining = select! {
+        select! {
             _ = &mut shutdown => {
                 debug!("context shutdown, stopping engine");
-                vec![voter_task, batcher_task, resolver_task]
             },
             voter = &mut voter_task => {
                 debug!(?voter, "voter stopped, shutting down engine");
-                vec![batcher_task, resolver_task]
             },
             batcher = &mut batcher_task => {
                 debug!(?batcher, "batcher stopped, shutting down engine");
-                vec![voter_task, resolver_task]
             },
             resolver = &mut resolver_task => {
                 debug!(?resolver, "resolver stopped, shutting down engine");
-                vec![voter_task, batcher_task]
             },
-        };
-
-        // An in-flight resolver read can hold a journal section after the voter exits.
-        join_all(
-            remaining
-                .into_iter()
-                .map(|task| task.abort_on_drop().abort()),
-        )
-        .await;
+        }
     }
 }
