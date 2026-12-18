@@ -5,7 +5,10 @@ use commonware_runtime::{
     buffer::paged::{CacheRef, page_size},
     tokio::Context,
 };
-use commonware_storage::freezer::{Checkpoint, Config, Freezer};
+use commonware_storage::{
+    freezer::{Checkpoint, Config, Freezer},
+    journal::segmented::value_cache::ValueCache,
+};
 use commonware_utils::{NZU8, NZU32, NZUsize, TestRng, sequence::FixedBytes};
 use rand::Rng;
 use std::num::{NonZeroU8, NonZeroU16, NonZeroU32, NonZeroUsize};
@@ -43,6 +46,9 @@ const PAGE_SIZE: NonZeroU16 = page_size(BLOB_PAGE_SIZE);
 /// The number of pages to cache in the page cache.
 const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10_000);
 
+/// The number of values to cache.
+const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(65_536);
+
 /// Fixed-length key and value types.
 pub type Key = FixedBytes<64>;
 pub type Val = FixedBytes<128>;
@@ -53,6 +59,7 @@ pub type FreezerType = Freezer<Context, Key, Val>;
 /// Open (or create) a freezer store.
 pub async fn init(ctx: Context, checkpoint: Option<Checkpoint>) -> FreezerType {
     let cfg = Config {
+        value_cache: ValueCache::new(VALUE_CACHE_SIZE),
         key_partition: KEY_PARTITION.into(),
         key_write_buffer: NZUsize!(WRITE_BUFFER),
         key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),

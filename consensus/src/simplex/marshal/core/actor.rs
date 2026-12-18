@@ -26,9 +26,9 @@ use crate::{
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
 };
-use bytes::Bytes;
+use bytes::{Buf as _, Bytes};
 use commonware_actor::mailbox;
-use commonware_codec::{Decode, Encode, Read};
+use commonware_codec::{Copying, Decode, Encode, Read};
 use commonware_cryptography::{
     Digested, Digestible,
     certificate::{Provider, Roster, ScopeCfg, Scoped, Verifier},
@@ -45,10 +45,7 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::{
-    archive::{Identifier as ArchiveID, Lookup},
-    journal::segmented::value_cache::ValueCache,
-};
+use commonware_storage::archive::{Identifier as ArchiveID, Lookup};
 use commonware_utils::{
     Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
@@ -72,6 +69,32 @@ type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
 // The task that serves local height lookups and peer reads.
 type ReaderTask<E, V, FC, FB, T> =
     Reader<E, V, <FC as Certificates>::Reader, <FB as Blocks>::Reader, T>;
+
+// The configuration an actor of variant `V` takes.
+type ConfigFor<P, ES, T, V> = Config<
+    P,
+    ES,
+    T,
+    <V as Variant>::ApplicationBlock,
+    <V as Variant>::Block,
+    <V as Variant>::StoredBlock,
+    <V as Variant>::Commitment,
+>;
+
+/// Decode a certificate from the front of `value`, leaving the rest of `value` after it.
+///
+/// The certificate holds copies of the bytes it keeps rather than views of `value`, so caching
+/// it does not keep alive the block delivered with it.
+fn read_certificate<C: Read>(
+    value: &mut Bytes,
+    cfg: &C::Cfg,
+) -> Result<C, commonware_codec::Error> {
+    let mut certificate = Copying(value.as_ref());
+    let decoded = C::read_cfg(&mut certificate, cfg)?;
+    let consumed = value.len() - certificate.0.len();
+    value.advance(consumed);
+    Ok(decoded)
+}
 
 // A resolver delivery plus the peer-validity response channel. Local
 // annotations on the delivery decide how accepted data is used.
@@ -243,17 +266,6 @@ where
     A: Acknowledgement,
     N: Array,
 {
-    /// Keep blocks stored or read from now on, in the finalized-blocks store and in every epoch's
-    /// block archives, in `cache`, which then serves reads of them.
-    ///
-    /// A block stored in several of these archives takes an entry in each until its section is
-    /// pruned, so size `cache` in entries rather than blocks. Entries stored from one block
-    /// share it, while entries read back from different archives each hold a copy of their own.
-    pub fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
-        self.finalized_blocks.set_value_cache(cache);
-        self.cache.set_block_cache(cache);
-    }
-
     /// Create a new application actor.
     ///
     /// Sync both stores before passing them in. When the actor starts, it trusts what they hold.
@@ -271,7 +283,7 @@ where
         context: E,
         finalizations_by_height: FC,
         mut finalized_blocks: FB,
-        config: Config<P, ES, T, V::ApplicationBlock, V::Block, V::Commitment>,
+        config: ConfigFor<P, ES, T, V>,
     ) -> (Self, Mailbox<P::Verifier, V, N>, Floor) {
         // Initialize cache
         let prunable_config = cache::Config {
@@ -281,6 +293,9 @@ where
             key_write_buffer: config.key_write_buffer,
             value_write_buffer: config.value_write_buffer,
             key_page_cache: config.page_cache.clone(),
+            block_cache: config.block_cache.clone(),
+            notarization_cache: config.notarization_cache.clone(),
+            finalization_cache: config.finalization_cache.clone(),
         };
         let cache = cache::Manager::init(
             context.child("cache"),
@@ -1919,7 +1934,7 @@ where
                 let certificate_codec_config = scoped.certificate_codec_config();
 
                 let Ok(finalization) =
-                    Finalization::read_cfg(&mut value, &certificate_codec_config)
+                    read_certificate::<Finalization<_, _>>(&mut value, &certificate_codec_config)
                 else {
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
@@ -1979,7 +1994,7 @@ where
                 };
                 let certificate_codec_config = scoped.certificate_codec_config();
                 let Ok(notarization) =
-                    Notarization::read_cfg(&mut value, &certificate_codec_config)
+                    read_certificate::<Notarization<_, _>>(&mut value, &certificate_codec_config)
                 else {
                     response.send_lossy(Outcome::Invalid);
                     return Ok(self);
@@ -3246,9 +3261,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Handle, Interrupted, Round, RuntimeError, SyncPool, observe};
+    use super::*;
+    use commonware_codec::types::lazy::Lazy;
     use commonware_runtime::mocks::with_last_budget_unit;
-    use futures::{FutureExt as _, TryFutureExt as _, future::try_join};
+    use futures::future::try_join;
 
     /// The index can spend the last unit before the failed value write is polled.
     #[test]
@@ -3269,5 +3285,28 @@ mod tests {
             // A floor interruption leaves this report for the actor's final check.
             Interrupted(None).finish(syncs).await;
         });
+    }
+
+    #[test]
+    fn test_read_certificate_keeps_no_view_of_the_delivery() {
+        // A lazily decoded field, as certificates hold their signatures, followed by a block.
+        let mut encoded = 7u64.encode().to_vec();
+        encoded.extend_from_slice(&[0xAB; 1024]);
+        let delivery = Bytes::from(encoded);
+
+        // Decoding in place keeps a view of the whole delivery.
+        let mut value = delivery.clone();
+        let shared = Lazy::<u64>::read_cfg(&mut value, &()).unwrap();
+        drop(value);
+        assert!(!delivery.is_unique());
+        drop(shared);
+
+        // A certificate decoded by `read_certificate` keeps none of it, and the block follows.
+        let mut value = delivery.clone();
+        let certificate: Lazy<u64> = read_certificate(&mut value, &()).unwrap();
+        assert_eq!(certificate.get(), Some(&7));
+        assert_eq!(value.as_ref(), [0xAB; 1024]);
+        drop(value);
+        assert!(delivery.is_unique());
     }
 }

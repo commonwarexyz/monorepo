@@ -1,7 +1,9 @@
 //! Per-call cost of a prunable archive's start_sync as retained sections, section size, and the
 //! number of section views that readers still hold grow.
 
-use super::utils::{Key, PREFIX, Val, prunable_config, report_calls, typical_total};
+use super::utils::{
+    Key, PREFIX, VALUE_CACHE_SIZE, Val, prunable_config, report_calls, typical_total,
+};
 use commonware_bench::Inputs;
 use commonware_runtime::{
     Runner as _, Supervisor as _,
@@ -10,6 +12,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Archive as _, prunable},
+    journal::segmented::value_cache::ValueCache,
     translator::TwoCap,
 };
 use commonware_utils::{
@@ -168,9 +171,12 @@ impl Workload {
             inner: ctx,
             pending: gates.clone(),
         };
-        let mut archive = Archive::init(ctx, prunable_config(PREFIX, items, None))
-            .await
-            .unwrap();
+        let mut archive = Archive::init(
+            ctx,
+            prunable_config(PREFIX, items, None, ValueCache::new(VALUE_CACHE_SIZE)),
+        )
+        .await
+        .unwrap();
         for section in 0..sections {
             archive = archive
                 .put(section * items.get(), workload.key(), &workload.value)

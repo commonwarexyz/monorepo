@@ -115,6 +115,12 @@ pub const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(1024);
 /// Finalized blocks and certificates per archive section.
 pub const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(16);
 
+/// Entries in the cache of blocks that a marshal's archives share.
+pub const BLOCK_CACHE_SIZE: NonZeroUsize = NZUsize!(1_024);
+
+/// Entries in each cache of certificates.
+pub const CERTIFICATE_CACHE_SIZE: NonZeroUsize = NZUsize!(4_096);
+
 /// Clock drift a handshake tolerates.
 pub const SYNCHRONY_BOUND: Duration = Duration::from_secs(5);
 

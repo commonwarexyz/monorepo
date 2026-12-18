@@ -9,7 +9,9 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digestible, certificate::Roster, ed25519, sha256};
 use commonware_runtime::{Quota, buffer::paged::CacheRef};
-use commonware_storage::{archive::prunable, translator::TwoCap};
+use commonware_storage::{
+    archive::prunable, journal::segmented::value_cache::ValueCache, translator::TwoCap,
+};
 use commonware_utils::{NZDuration, NZU16, NZU32, NZU64, NZUsize};
 use std::{
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
@@ -67,13 +69,14 @@ pub(super) fn digest_to_u64(d: &sha256::Digest) -> u64 {
 /// Production marshals back finalized blocks and certificates with prunable
 /// archives; immutable archives never prune, so the glue e2e tests use prunable
 /// archives to exercise marshal pruning.
-pub(super) fn archive_config<C>(
+pub(super) fn archive_config<C, V: Clone>(
     prefix: &str,
     name: &str,
     page_cache: CacheRef,
     codec_config: C,
-) -> prunable::Config<TwoCap, C> {
+) -> prunable::Config<TwoCap, C, V> {
     prunable::Config {
+        value_cache: ValueCache::new(NZUsize!(64)),
         translator: TwoCap,
         metadata_partition: format!("{prefix}-{name}-metadata"),
         key_partition: format!("{prefix}-{name}-key"),

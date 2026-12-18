@@ -1,5 +1,6 @@
 //! Benchmark for reading values back shortly after they were written, through the archive and the
-//! reader it hands out, with and without a value cache.
+//! reader it hands out, with a value cache that holds all of them and with one that holds a single
+//! value.
 
 use super::utils::prunable_config;
 use commonware_bench::Inputs;
@@ -60,8 +61,16 @@ impl Source {
     }
 }
 
-async fn init(context: Context) -> prunable::Archive<TwoCap, Context, Key, Value> {
-    let cfg = prunable_config("archive-read-back", NZU64!(ITEMS_PER_SECTION), None);
+async fn init(
+    context: Context,
+    cache: &ValueCache<Value>,
+) -> prunable::Archive<TwoCap, Context, Key, Value> {
+    let cfg = prunable_config(
+        "archive-read-back",
+        NZU64!(ITEMS_PER_SECTION),
+        None,
+        cache.clone(),
+    );
     prunable::Archive::init(context, cfg).await.unwrap()
 }
 
@@ -103,17 +112,15 @@ fn bench_read_back(c: &mut Criterion) {
                 "{}/value={} cache={} source={}",
                 module_path!(),
                 size,
-                if cached { "on" } else { "off" },
+                if cached { "all" } else { "one" },
                 source.name(),
             );
             c.bench_function(&label, |b| {
                 b.to_async(&runner).iter_custom(move |iters| async move {
                     let ctx = context::get::<Context>();
-                    let mut archive = init(ctx.child("storage")).await;
-                    let cache = ValueCache::new(NZUsize!(CACHE_CAPACITY));
-                    if cached {
-                        archive.set_value_cache(&cache);
-                    }
+                    let capacity = if cached { CACHE_CAPACITY } else { 1 };
+                    let cache = ValueCache::new(NZUsize!(capacity));
+                    let mut archive = init(ctx.child("storage"), &cache).await;
 
                     // Write and sync the values, then time reading all of them back by index,
                     // `iters` times.

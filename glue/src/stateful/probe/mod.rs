@@ -218,7 +218,7 @@ mod test {
         Clock, Handle, Metrics, Quota, Runner as _, Supervisor, buffer::paged::CacheRef,
         deterministic, telemetry::traces::collector::TraceStorage,
     };
-    use commonware_storage::archive::immutable;
+    use commonware_storage::{archive::immutable, journal::segmented::value_cache::ValueCache};
     use commonware_utils::{
         Acknowledgement, NZDuration, NZU8, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, TestRng,
         channel::oneshot, non_empty, probability, sync::Mutex, test_rng,
@@ -576,6 +576,9 @@ mod test {
 
                 // Marshal actor (unbuffered: blocks arrive via `proposed`/resolver, not a buffer).
                 let marshal_config = marshal::Config {
+                    block_cache: ValueCache::new(NZUsize!(64)),
+                    notarization_cache: ValueCache::new(NZUsize!(64)),
+                    finalization_cache: ValueCache::new(NZUsize!(64)),
                     provider: ConstantProvider::new(scheme.clone()),
                     epocher: FixedEpocher::new(EPOCH_LENGTH),
                     start: Start::Genesis(digested(genesis.clone())),
@@ -760,8 +763,13 @@ mod test {
     }
 
     /// Storage configuration for one of marshal's immutable archives.
-    fn archive_config(prefix: &str, name: &str, page_cache: CacheRef) -> immutable::Config<()> {
+    fn archive_config<V: Clone>(
+        prefix: &str,
+        name: &str,
+        page_cache: CacheRef,
+    ) -> immutable::Config<(), V> {
         immutable::Config {
+            value_cache: ValueCache::new(NZUsize!(64)),
             metadata_partition: format!("{prefix}-{name}-metadata"),
             freezer_table_partition: format!("{prefix}-{name}-freezer-table"),
             freezer_table_initial_size: 64,

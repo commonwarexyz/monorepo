@@ -223,7 +223,8 @@ impl<B: Blob> BufferFactory<B> for LiveFactory {
     }
 }
 
-/// Factory for creating [`Write`] buffers without caching.
+/// Factory for creating [`Write`] buffers that use no page cache and ask the OS not to cache
+/// their I/O.
 #[derive(Clone)]
 pub struct WriteFactory {
     /// The capacity of the write buffer.
@@ -234,7 +235,9 @@ impl<B: Blob> BufferFactory<B> for WriteFactory {
     type Buffer = Write<Arc<B>>;
 
     async fn create(&self, blob: B, size: u64) -> Result<Self::Buffer, RError> {
-        Ok(Write::new(Arc::new(blob), size, self.capacity))
+        let mut writer = Write::new(Arc::new(blob), size, self.capacity);
+        writer.bypass_os_cache();
+        Ok(writer)
     }
 }
 
@@ -378,11 +381,6 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
     pub fn get(&self, section: u64) -> Result<Option<&F::Buffer>, Error> {
         self.prune_guard(section)?;
         Ok(self.blobs.get(&section))
-    }
-
-    /// Get mutable references to the open section buffers.
-    pub fn buffers_mut(&mut self) -> impl Iterator<Item = &mut F::Buffer> {
-        self.blobs.values_mut()
     }
 
     /// Get a mutable reference to a blob, creating it if it doesn't exist.

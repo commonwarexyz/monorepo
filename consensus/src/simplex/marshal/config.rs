@@ -1,6 +1,6 @@
 use crate::{
     Block,
-    simplex::types::Finalization,
+    simplex::types::{Finalization, Notarization},
     types::{Epoch, Epocher, ViewDelta},
 };
 use commonware_codec::Codec;
@@ -10,6 +10,7 @@ use commonware_cryptography::{
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::buffer::paged::CacheRef;
+use commonware_storage::journal::segmented::value_cache::ValueCache;
 use std::num::{NonZeroU64, NonZeroUsize};
 
 /// Startup anchor for marshal.
@@ -53,7 +54,7 @@ pub enum Start<S: Verifier, C: Digest, B> {
 /// height passes a prune target. The last processed height can be
 /// derived from an `Update::Block` at height `H` as
 /// `H - max_pending_acks` (the maximum backlog of blocks the application can buffer).
-pub struct Config<P, ES, T, AB, B, C = <AB as Digestible>::Digest>
+pub struct Config<P, ES, T, AB, B, SB, C = <AB as Digestible>::Digest>
 where
     AB: Block + Codec,
     C: Digest,
@@ -111,6 +112,20 @@ where
 
     /// The page cache to use for the freezer journal.
     pub page_cache: CacheRef,
+
+    /// Cache of the blocks in every epoch's block archives.
+    ///
+    /// A block stored in several of these archives takes an entry in each until its section is
+    /// pruned, so size the cache in entries rather than blocks. Share it with the
+    /// finalized-blocks store to hold both under one capacity.
+    pub block_cache: ValueCache<SB>,
+
+    /// Cache of every epoch's notarizations.
+    pub notarization_cache: ValueCache<Notarization<P::Verifier, C>>,
+
+    /// Cache of every epoch's finalizations. Share it with the finalizations store to hold both
+    /// under one capacity.
+    pub finalization_cache: ValueCache<Finalization<P::Verifier, C>>,
 
     /// The size of the replay buffer for storage archives.
     pub replay_buffer: NonZeroUsize,
@@ -170,6 +185,7 @@ mod tests {
 
         fn assert_well_formed<T>() {}
 
-        assert_well_formed::<Config<Provider, FixedEpocher, Sequential, AB, B, TestCommitment>>();
+        assert_well_formed::<Config<Provider, FixedEpocher, Sequential, AB, B, B, TestCommitment>>(
+        );
     }
 }

@@ -75,6 +75,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Identifier as ArchiveID, immutable, prunable},
+    journal::segmented::value_cache::ValueCache,
     metadata::{self, Metadata},
     translator::EightCap,
 };
@@ -187,6 +188,7 @@ impl BoundedBlock for CodingB {
 // Common test constants
 pub const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
 pub const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
+pub const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(64);
 pub const NAMESPACE: &[u8] = b"test";
 pub const NUM_VALIDATORS: u32 = 4;
 pub const QUORUM: u32 = 3;
@@ -2065,6 +2067,9 @@ impl TestHarness for StandardHarness {
         application: Application<Self::ApplicationBlock>,
     ) -> ValidatorSetup<Self, Pr::Verifier> {
         let config = Config {
+            block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(Self::genesis_block(NUM_VALIDATORS as u16)),
@@ -2114,6 +2119,7 @@ impl TestHarness for StandardHarness {
         let finalizations_by_height = immutable::Archive::init(
             context.child("finalizations_by_height"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!(
                     "{}-finalizations-by-height-metadata",
                     config.partition_prefix
@@ -2156,6 +2162,7 @@ impl TestHarness for StandardHarness {
         let finalized_blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!(
                     "{}-finalized_blocks-metadata",
                     config.partition_prefix
@@ -2285,6 +2292,9 @@ impl TestHarness for StandardHarness {
         let control = oracle.control(validator.clone());
         let provider = ConstantProvider::new(schemes[0].clone());
         let config = Config {
+            block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(Self::genesis_block(NUM_VALIDATORS as u16)),
@@ -2333,6 +2343,7 @@ impl TestHarness for StandardHarness {
         let finalizations_by_height = prunable::Archive::init(
             context.child("finalizations_by_height"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!(
                     "{}-finalizations-by-height-metadata",
@@ -2355,6 +2366,7 @@ impl TestHarness for StandardHarness {
         let finalized_blocks = prunable::Archive::init(
             context.child("finalized_blocks"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!("{}-finalized-blocks-metadata", partition_prefix),
                 key_partition: format!("{}-finalized-blocks-key", partition_prefix),
@@ -2815,6 +2827,9 @@ impl TestHarness for CodingHarness {
         application: Application<Self::ApplicationBlock>,
     ) -> ValidatorSetup<Self, Pr::Verifier> {
         let config = Config {
+            block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
             provider: provider.clone(),
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(Self::genesis_block(NUM_VALIDATORS as u16).into()),
@@ -2850,6 +2865,7 @@ impl TestHarness for CodingHarness {
         let finalizations_by_height = immutable::Archive::init(
             context.child("finalizations_by_height"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!(
                     "{}-finalizations-by-height-metadata",
                     config.partition_prefix
@@ -2892,6 +2908,7 @@ impl TestHarness for CodingHarness {
         let finalized_blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!(
                     "{}-finalized_blocks-metadata",
                     config.partition_prefix
@@ -3059,6 +3076,9 @@ impl TestHarness for CodingHarness {
         let control = oracle.control(validator.clone());
         let provider = ConstantProvider::new(schemes[0].clone());
         let config = Config {
+            block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
             provider: provider.clone(),
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
             start: Start::Genesis(Self::genesis_block(NUM_VALIDATORS as u16).into()),
@@ -3107,6 +3127,7 @@ impl TestHarness for CodingHarness {
         let finalizations_by_height = prunable::Archive::init(
             context.child("finalizations_by_height"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!(
                     "{}-finalizations-by-height-metadata",
@@ -3129,6 +3150,7 @@ impl TestHarness for CodingHarness {
         let finalized_blocks = prunable::Archive::init(
             context.child("finalized_blocks"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!("{}-finalized-blocks-metadata", partition_prefix),
                 key_partition: format!("{}-finalized-blocks-key", partition_prefix),
@@ -5814,6 +5836,7 @@ pub type ActorConfig<H> = Config<
     Sequential,
     <H as TestHarness>::ApplicationBlock,
     VariantBlock<H>,
+    StoredBlock<H>,
     <H as TestHarness>::Commitment,
 >;
 
@@ -5847,6 +5870,7 @@ impl<H: TestHarness, E: commonware_storage::Context> Stores<H, E> for Prunable {
         let certificates = prunable::Archive::init(
             context.child("finalizations_by_height"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!("{partition_prefix}-fbh-metadata"),
                 key_partition: format!("{partition_prefix}-fbh-key"),
@@ -5865,6 +5889,7 @@ impl<H: TestHarness, E: commonware_storage::Context> Stores<H, E> for Prunable {
         let blocks = prunable::Archive::init(
             context.child("finalized_blocks"),
             prunable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 translator: EightCap,
                 metadata_partition: format!("{partition_prefix}-fb-metadata"),
                 key_partition: format!("{partition_prefix}-fb-key"),
@@ -5901,6 +5926,7 @@ impl<H: TestHarness> Stores<H> for Immutable {
         let certificates = immutable::Archive::init(
             context.child("finalizations_by_height"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!("{partition_prefix}-finalizations-by-height-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalizations-by-height-freezer-table"
@@ -5931,6 +5957,7 @@ impl<H: TestHarness> Stores<H> for Immutable {
         let blocks = immutable::Archive::init(
             context.child("finalized_blocks"),
             immutable::Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: format!("{partition_prefix}-finalized_blocks-metadata"),
                 freezer_table_partition: format!(
                     "{partition_prefix}-finalized_blocks-freezer-table"
@@ -5967,6 +5994,9 @@ pub fn actor_config<H: TestHarness>(
     max_pending_acks: NonZeroUsize,
 ) -> ActorConfig<H> {
     Config {
+        block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+        notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+        finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
         provider,
         epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
         start: Start::Genesis(H::genesis_block(NUM_VALIDATORS as u16).into()),
@@ -6209,6 +6239,9 @@ pub(crate) async fn seed_cache<H: TestHarness>(
     cache::Manager::init(
         context.child("seed_cache"),
         cache::Config {
+            block_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            notarization_cache: ValueCache::new(VALUE_CACHE_SIZE),
+            finalization_cache: ValueCache::new(VALUE_CACHE_SIZE),
             partition_prefix: format!("{partition_prefix}-cache"),
             prunable_items_per_section: NZU64!(10),
             replay_buffer: NZUsize!(1024),

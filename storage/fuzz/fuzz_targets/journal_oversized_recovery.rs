@@ -21,7 +21,10 @@ use commonware_storage::{
     Context,
     journal::{
         Error as JournalError,
-        segmented::oversized::{Config, Oversized, Record},
+        segmented::{
+            oversized::{Config, Oversized, Record},
+            value_cache::ValueCache,
+        },
     },
     metadata::{Config as MetadataConfig, Metadata},
 };
@@ -133,8 +136,9 @@ struct FuzzInput {
     entropy: Entropy,
 }
 
-fn config() -> Config<()> {
+fn config() -> Config<(), TestValue> {
     Config {
+        value_cache: ValueCache::new(NZUsize!(1024)),
         index_partition: INDEX_PARTITION.into(),
         value_partition: VALUE_PARTITION.into(),
         index_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
@@ -155,7 +159,7 @@ fn config() -> Config<()> {
 /// fault shapes, and an error at any stage abandons the interrupted image to the next attempt.
 async fn init_tracked<E: Context>(
     context: E,
-    cfg: Config<()>,
+    cfg: Config<(), TestValue>,
 ) -> Result<Oversized<E, TestEntry, TestValue>, JournalError> {
     let mut replay = Oversized::<_, TestEntry, TestValue>::init_with_markers(
         context.child("oversized"),
