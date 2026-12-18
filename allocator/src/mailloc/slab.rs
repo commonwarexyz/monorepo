@@ -35,8 +35,6 @@
 //! come home.
 
 use crate::mailloc::{cache::CacheLine, size_class::Class};
-#[cfg(target_arch = "x86_64")]
-use commonware_simd::{Operation, Simd, X86V4C};
 use core::{cell::Cell, ptr};
 
 /// A free block seen as a link, which is how a single block travels to its owner's inbox. Blocks
@@ -45,6 +43,17 @@ use core::{cell::Cell, ptr};
 #[repr(C)]
 pub(crate) struct Block {
     pub(crate) next: *mut Self,
+}
+
+/// Outcome of attempting a contiguous slab return with [`Owned::push_contiguous`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Contiguous {
+    /// Returned this many leading blocks to the slab.
+    Taken(usize),
+    /// The O(1) endpoint probe did not predict a contiguous run.
+    ProbeMiss,
+    /// The endpoint probe matched, but the full range check found a hole.
+    Mismatch,
 }
 
 /// Checks a proposed run without reading the blocks themselves.
@@ -57,55 +66,66 @@ struct InRange<'a> {
 
 impl InRange<'_> {
     fn check(self) -> bool {
-        // A fork can leave the shared dispatcher's OnceLock waiting for a thread that
-        // only exists in the parent. Check CPU features without taking that lock.
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2", not(miri)))]
-        if let Some(simd) = commonware_simd::native::NativeX86V4C::new() {
-            return simd.execute(self);
+        // On x86-64, `is_x86_feature_detected!` uses CPUID/XGETBV and an atomic cache with
+        // no locks or heap allocation, keeping it safe inside the allocator and across `fork`.
+        // Do not copy this pattern blindly to other architectures where detection may do I/O.
+        #[cfg(all(target_arch = "x86_64", not(miri)))]
+        {
+            // Gate 512-bit vectors on Ice Lake / Zen 4+ (`avx512vbmi2`) to avoid Skylake-X
+            // and Cascade Lake ZMM frequency downclocking.
+            if std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx512vbmi2")
+            {
+                // SAFETY: AVX-512F support was checked above.
+                return unsafe { self.check_avx512f() };
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support was checked above.
+                return unsafe { self.check_avx2() };
+            }
         }
         self.scalar()
     }
 
+    #[inline(always)]
     fn scalar(self) -> bool {
         // Combining the comparisons without short-circuiting lets the compiler vectorize them.
         self.blocks.iter().fold(true, |ok, block| {
             ok & (block.addr().wrapping_sub(self.start) < self.bytes)
         })
     }
-}
 
-#[cfg(target_arch = "x86_64")]
-impl<S: Simd> Operation<S> for InRange<'_> {
-    type Output = bool;
-
-    #[inline(always)]
-    fn portable(self, _: S) -> bool {
+    /// Runs the range check with AVX-512F enabled so LLVM can use 512-bit unsigned comparisons.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX-512F.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx512f")]
+    unsafe fn check_avx512f(self) -> bool {
         self.scalar()
     }
 
-    #[inline(always)]
-    fn x86_v4c(self, simd: S) -> bool
-    where
-        S: X86V4C,
-    {
-        // Each vector covers eight pointers. Addresses below the start wrap past the limit.
-        let base = simd.u64_splat(self.start as u64);
-        let (groups, tail) = self.blocks.as_chunks::<8>();
-        for group in groups {
-            let mut offsets = group.map(|block| block.addr() as u64);
-            let delta = simd.u64_sub(simd.u64_load(&offsets), base);
-            simd.u64_store(delta, &mut offsets);
-            if offsets
-                .into_iter()
-                .any(|offset| offset >= self.bytes as u64)
-            {
-                return false;
-            }
+    /// Runs the range check with AVX2 enabled using sign-bit accumulation so LLVM can emit
+    /// 256-bit `vpsubq`/`vpor` without unsigned 64-bit comparisons.
+    ///
+    /// # Safety
+    ///
+    /// The CPU must support AVX2.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[target_feature(enable = "avx2")]
+    unsafe fn check_avx2(self) -> bool {
+        // For 1 <= bytes <= 2^63 and max = bytes - 1, `x < bytes` iff neither `x` nor
+        // `max.wrapping_sub(x)` has its sign bit set.
+        if self.bytes == 0 || self.bytes > isize::MAX as usize {
+            return self.scalar();
         }
-
-        // Check the remaining pointers without reading past the slice.
-        tail.iter()
-            .all(|block| block.addr().wrapping_sub(self.start) < self.bytes)
+        let max = self.bytes - 1;
+        let acc = self.blocks.iter().fold(0usize, |acc, block| {
+            let offset = block.addr().wrapping_sub(self.start);
+            acc | offset | max.wrapping_sub(offset)
+        });
+        (acc as isize) >= 0
     }
 }
 
@@ -348,21 +368,31 @@ impl<'a> Owned<'a> {
     ///
     /// # Safety
     ///
-    /// The first block must belong to this slab. All blocks must be distinct, in use and
-    /// of this slab's class. The caller gives up the returned prefix.
-    pub(crate) unsafe fn push_contiguous(self, blocks: &[*mut Block]) -> Option<usize> {
-        // Probe the ends of one bitmap word's worth of blocks to predict a run.
-        let probe = blocks.get(63)?.addr();
+    /// `span` must be the size of this slab in bytes, `class` must be this slab's class, and the
+    /// first block must belong to this slab. All blocks must be distinct, in use and of `class`.
+    /// The caller gives up the returned prefix.
+    #[inline(never)]
+    pub(crate) unsafe fn push_contiguous(
+        self,
+        class: Class,
+        span: usize,
+        blocks: &[*mut Block],
+    ) -> Contiguous {
+        // Probe the ends of one bitmap word's worth of blocks before touching the descriptor.
+        let Some(probe) = blocks.get(63).map(|block| block.addr()) else {
+            return Contiguous::ProbeMiss;
+        };
         let first = blocks[0].addr();
-        let class = self.class();
         let size = class.block_size();
         if first.abs_diff(probe) != 63 * size {
-            return None;
+            return Contiguous::ProbeMiss;
         }
 
-        // Clip the candidate to the slab in the direction the blocks appear to run.
+        // Slabs are aligned to their size, so any block gives the base.
         let slab = self.0;
-        let base = self.start().addr();
+        let base = first & !(span - 1);
+        debug_assert_eq!(class, self.class());
+        debug_assert_eq!(base, self.start().addr());
         let index = class.index_of(first - base);
         let (start, end) = if first > probe {
             ((index + 1).saturating_sub(blocks.len()), index + 1)
@@ -382,26 +412,37 @@ impl<'a> Owned<'a> {
             bytes: count * size,
         };
         if !range.check() {
-            return None;
+            return Contiguous::Mismatch;
         }
 
-        // Preserve bits outside the run, including when both ends fall in one word.
+        // Preserve bits outside the run in the boundary words; full middle words become all ones.
         //
         //     slots 62..130    word 0    word 1    word 2
         //     bits to set      62..64    0..64     0..2
-        let mut i = start / 64;
-        while i < end.div_ceil(64) {
-            let below = start.saturating_sub(i * 64);
-            let above = (i * 64 + 64).saturating_sub(end);
-            let mask = (u64::MAX << below) & (u64::MAX >> above);
-            let word = &slab.bits[i];
+        let first_word = start / 64;
+        let last_word = (end - 1) / 64;
+        let first_mask = u64::MAX << (start % 64);
+        let last_mask = u64::MAX >> (end.wrapping_neg() & 63);
+        if first_word == last_word {
+            let mask = first_mask & last_mask;
+            let word = &slab.bits[first_word];
             debug_assert_eq!(word.get() & mask, 0, "a block came back twice");
             word.set(word.get() | mask);
-            i += 1;
+        } else {
+            let word = &slab.bits[first_word];
+            debug_assert_eq!(word.get() & first_mask, 0, "a block came back twice");
+            word.set(word.get() | first_mask);
+            for word in &slab.bits[first_word + 1..last_word] {
+                debug_assert_eq!(word.get(), 0, "a block came back twice");
+                word.set(u64::MAX);
+            }
+            let word = &slab.bits[last_word];
+            debug_assert_eq!(word.get() & last_mask, 0, "a block came back twice");
+            word.set(word.get() | last_mask);
         }
         slab.free_len.set(slab.free_len.get() + count as u32);
-        slab.cursor.set(slab.cursor.get().min((start / 64) as u16));
-        Some(count)
+        slab.cursor.set(slab.cursor.get().min(first_word as u16));
+        Contiguous::Taken(count)
     }
 
     /// Takes back `first` and any following blocks in `rest` that belong to this slab, and
@@ -424,6 +465,7 @@ impl<'a> Owned<'a> {
 
         // Slabs are aligned to their size, so any block gives the base.
         let start = first.addr() & !(span - 1);
+        debug_assert_eq!(start, slab.start.get().addr());
         let recip = class.reciprocal();
         let first_idx = (((first.addr() - start) as u64 * recip) >> 32) as usize;
         let mut word = first_idx / 64;
@@ -679,6 +721,8 @@ mod tests {
     #[test]
     fn a_contiguous_return_sets_only_the_bits_it_covers() {
         // A 96-byte class leaves a partial word at the end of the slab.
+        let class = Class::for_size(96);
+        let span = class.slab_chunks() << crate::mailloc::chunks::CHUNK_SHIFT;
         let fixture = Fixture::new(96);
         let blocks = fixture.take(usize::MAX);
         let other = Fixture::new(96);
@@ -703,8 +747,8 @@ mod tests {
 
             // SAFETY: both slabs have distinct live blocks of the same class. Each iteration
             // takes the returned blocks back out before the next one.
-            let taken = unsafe { fixture.owned().push_contiguous(&batch) };
-            assert_eq!(taken, Some(expected.len()));
+            let taken = unsafe { fixture.owned().push_contiguous(class, span, &batch) };
+            assert_eq!(taken, Contiguous::Taken(expected.len()));
             assert_eq!(fixture.owned().check(), expected.len());
             assert_eq!(fixture.take(usize::MAX), expected);
         }
@@ -713,18 +757,34 @@ mod tests {
     #[test]
     fn a_hole_in_a_run_leaves_the_slab_unchanged() {
         // Leave room on each side for a block of this slab outside the proposed run.
+        let class = Class::for_size(96);
+        let span = class.slab_chunks() << crate::mailloc::chunks::CHUNK_SHIFT;
         let fixture = Fixture::new(96);
         let blocks = fixture.take(usize::MAX);
         let other = Fixture::new(96);
         let mut batch: Vec<*mut Block> = blocks[80..155].iter().map(|p| p.cast()).collect();
+
+        // A short batch or mismatched probe stops before scanning.
+        assert_eq!(
+            // SAFETY: these are distinct live blocks and the first belongs to this slab.
+            unsafe { fixture.owned().push_contiguous(class, span, &batch[..63]) },
+            Contiguous::ProbeMiss
+        );
+        let saved_probe = core::mem::replace(&mut batch[63], other.take(1)[0].cast());
+        assert_eq!(
+            // SAFETY: as above.
+            unsafe { fixture.owned().push_contiguous(class, span, &batch) },
+            Contiguous::ProbeMiss
+        );
+        batch[63] = saved_probe;
 
         // Keep the endpoints in place but leave a hole in a vector or the tail.
         for outside in [blocks[79], blocks[155], other.take(1)[0]] {
             for i in [1, 7, 8, 64, 73] {
                 let saved = core::mem::replace(&mut batch[i], outside.cast());
                 // SAFETY: these are distinct live blocks and the first belongs to this slab.
-                let taken = unsafe { fixture.owned().push_contiguous(&batch) };
-                assert_eq!(taken, None);
+                let taken = unsafe { fixture.owned().push_contiguous(class, span, &batch) };
+                assert_eq!(taken, Contiguous::Mismatch);
                 assert_eq!(fixture.owned().check(), 0);
                 batch[i] = saved;
             }
@@ -733,15 +793,16 @@ mod tests {
 
     #[test]
     fn the_range_check_compares_the_whole_address() {
-        // Two full vectors and one pointer exercise both paths.
+        // 37 pointers span more than 32 elements plus a partial tail in optimized builds.
         let start = 1usize << 20;
-        let mut blocks: [*mut Block; 17] =
+        let mut blocks: [*mut Block; 37] =
             core::array::from_fn(|i| ptr::without_provenance_mut(start + 96 * i));
         let len = 96 * blocks.len();
 
-        // A pointer 4 GiB away has the right low bits. None of these pointers is dereferenced.
+        // Check boundary offsets, 4 GiB wrap (same low 32 bits), sign-bit boundary, and underflow.
+        // None of these pointers is dereferenced.
         for i in 0..blocks.len() {
-            for offset in [0, len - 1, len, usize::MAX, 1 << 32] {
+            for offset in [0, len - 1, len, 1usize << 32, 1usize << 63, usize::MAX] {
                 blocks[i] = ptr::without_provenance_mut(start.wrapping_add(offset));
                 let range = InRange {
                     blocks: &blocks,
@@ -749,12 +810,44 @@ mod tests {
                     bytes: len,
                 };
                 assert_eq!(range.check(), offset < len);
-                #[cfg(target_arch = "x86_64")]
+                assert_eq!(range.scalar(), offset < len);
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
                 {
-                    assert_eq!(commonware_simd::test_dispatch(range), offset < len);
-                    commonware_simd::check_consistent(|| range);
+                    if std::arch::is_x86_feature_detected!("avx512f") {
+                        // SAFETY: AVX-512F support was checked above.
+                        assert_eq!(unsafe { range.check_avx512f() }, offset < len);
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: AVX2 support was checked above.
+                        assert_eq!(unsafe { range.check_avx2() }, offset < len);
+                    }
                 }
                 blocks[i] = ptr::without_provenance_mut(start + 96 * i);
+            }
+        }
+
+        // Exercise edge range widths, including zero and widths above `isize::MAX`.
+        for bytes in [0, 1, isize::MAX as usize, 1usize << 63, usize::MAX] {
+            for offset in [0, 1, usize::MAX] {
+                blocks[0] = ptr::without_provenance_mut(start.wrapping_add(offset));
+                let range = InRange {
+                    blocks: &blocks[..1],
+                    start,
+                    bytes,
+                };
+                assert_eq!(range.check(), offset < bytes);
+                assert_eq!(range.scalar(), offset < bytes);
+                #[cfg(all(target_arch = "x86_64", not(miri)))]
+                {
+                    if std::arch::is_x86_feature_detected!("avx512f") {
+                        // SAFETY: AVX-512F support was checked above.
+                        assert_eq!(unsafe { range.check_avx512f() }, offset < bytes);
+                    }
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        // SAFETY: AVX2 support was checked above.
+                        assert_eq!(unsafe { range.check_avx2() }, offset < bytes);
+                    }
+                }
             }
         }
     }

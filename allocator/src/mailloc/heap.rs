@@ -82,11 +82,16 @@ use crate::mailloc::{
     chunks::CHUNK_SHIFT,
     region::{Entry, HUGE_PAGE_CHUNKS, Region},
     size_class::{CLASSES, Class, MAX_SMALL, Request, STEP, TABLE_MAX, TABLE_STEPS, classify},
-    slab::{Block, List, Owned, Slab},
+    slab::{Block, Contiguous, List, Owned, Slab},
     sync::{AtomicPtr, AtomicU64, Ordering},
     sys::{KeepErrno, keeping_errno},
 };
 use core::{alloc::Layout, cell::Cell, fmt, marker::PhantomData, ptr, ptr::NonNull};
+
+#[cfg(all(test, not(feature = "loom")))]
+std::thread_local! {
+    static CONTIGUOUS_TAKEN: Cell<usize> = const { Cell::new(0) };
+}
 
 /// The tag on an inbox link that marks a node as a single block and not a message.
 const SINGLE: usize = 0b1;
@@ -964,6 +969,10 @@ impl HeapData {
     /// alignment a power of two no larger than 64 chunks.
     #[inline(never)]
     unsafe fn alloc_whole(&self, chunks: usize, align: usize) -> (*mut u8, bool) {
+        debug_assert!(
+            chunks > 0 && align.is_power_of_two() && align <= 64,
+            "invalid whole-chunk allocation request"
+        );
         // The heap has the base address, so a cache hit never needs the region.
         for kept in &self.private.kept {
             let block = kept.get();
@@ -1629,7 +1638,7 @@ impl HeapData {
         let span = class.slab_chunks() << CHUNK_SHIFT;
         let anywhere = self.bin(class).anywhere.get();
         let mut rest = blocks;
-        let mut check_runs = blocks.len() >= 64;
+        let mut probe_budget: u8 = 2;
 
         // Only a bin that accepts other heaps' blocks needs the chunk map to find the owner.
         while let Some((&block, more)) = rest.split_first() {
@@ -1641,6 +1650,12 @@ impl HeapData {
                     rest = &rest[given..];
                     continue;
                 }
+            } else {
+                debug_assert_eq!(
+                    self.entry_of(block.cast()).owner(),
+                    id,
+                    "a local-only class held a foreign block"
+                );
             }
 
             // SAFETY: a local-only class has no foreign blocks in its bin or spills.
@@ -1651,16 +1666,28 @@ impl HeapData {
                     .owned()
             };
 
-            // Stop probing at the first miss. Interleaved slabs then cost at most one
-            // extra scan of the batch.
-            // SAFETY: the first block belongs to the slab and the batch is distinct and in use.
-            let extra = if check_runs && let Some(count) = unsafe { slab.push_contiguous(rest) } {
-                count - 1
-            } else {
-                check_runs = false;
-                // SAFETY: the same preconditions hold on a miss.
+            // Allow one endpoint-probe miss so a short leading slab tail does not disable
+            // batched returns for following full slabs, but stop immediately if a full range
+            // scan finds a hole.
+            let mut taken = None;
+            if probe_budget > 0 && rest.len() >= 64 {
+                // SAFETY: `span` is the slab's size, `block` belongs to it, and `rest` holds
+                // distinct in-use blocks of `class`.
+                match unsafe { slab.push_contiguous(class, span, rest) } {
+                    Contiguous::Taken(count) => {
+                        #[cfg(all(test, not(feature = "loom")))]
+                        CONTIGUOUS_TAKEN.with(|n| n.set(n.get() + count));
+                        probe_budget = 2;
+                        taken = Some(count - 1);
+                    }
+                    Contiguous::ProbeMiss => probe_budget -= 1,
+                    Contiguous::Mismatch => probe_budget = 0,
+                }
+            }
+            let extra = taken.unwrap_or_else(|| {
+                // SAFETY: the first block belongs to the slab and the batch is distinct and in use.
                 unsafe { slab.push_run(class, span, block, more) }
-            };
+            });
             self.settle(region, slab);
             rest = &more[extra..];
         }
@@ -3453,6 +3480,65 @@ mod tests {
             assert_eq!(owner.alloc(layout), Some(block));
         }
         owner.validate();
+    }
+
+    #[test]
+    fn give_back_returns_a_contiguous_slab_after_a_short_leading_tail() {
+        // A 96-byte slab holds 682 blocks with a 64-byte tail, so crossing a slab boundary
+        // misses the endpoint probe even when both slabs occupy adjacent chunks.
+        let test = TestRegion::new(8, 1);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let class = Class::for_size(96);
+        let cap = class.blocks_per_slab();
+        let layout = layout(96, 8);
+        let blocks = alloc_many(&heap, layout, cap + 128);
+
+        // Build a batch with 10 trailing blocks of the first slab followed by 128 contiguous
+        // blocks of the second slab.
+        let batch: Vec<*mut Block> = blocks[cap - 10..]
+            .iter()
+            .map(|p| p.as_ptr().cast())
+            .collect();
+        CONTIGUOUS_TAKEN.with(|n| n.set(0));
+        // SAFETY: the heap holds the claim and these blocks are distinct live blocks of `class`.
+        unsafe { heap.data.give_back(&region, class, &batch, false) };
+        assert_eq!(CONTIGUOUS_TAKEN.with(Cell::get), 128);
+        heap.validate();
+
+        // Return the remaining blocks of the first slab and verify every chunk is released.
+        free_all(&heap, layout, blocks[..cap - 10].to_vec());
+        heap.flush();
+        assert_eq!(used(&region), 0);
+    }
+
+    #[test]
+    fn give_back_routes_an_interior_foreign_block_and_stops_probing() {
+        // 128 B is reusable anywhere on both x86-64 and aarch64.
+        let test = TestRegion::new(16, 2);
+        let region = test.region();
+        let (owner, other) = (region.heap().unwrap(), region.heap().unwrap());
+        let class = Class::for_size(128);
+        assert!(class.reusable_anywhere());
+        let layout = layout(128, 8);
+        let mine = alloc_many(&owner, layout, 128);
+        let foreign = other.alloc(layout).unwrap();
+
+        // Place a foreign block inside an otherwise contiguous run so the endpoint probe
+        // succeeds and the full range scan rejects with Mismatch.
+        let mut batch: Vec<*mut Block> = mine.iter().map(|p| p.as_ptr().cast()).collect();
+        let replaced = core::mem::replace(&mut batch[5], foreign.as_ptr().cast());
+        CONTIGUOUS_TAKEN.with(|n| n.set(0));
+        // SAFETY: `owner` holds its claim and every block is live and of `class`.
+        unsafe { owner.data.give_back(&region, class, &batch, true) };
+        assert_eq!(CONTIGUOUS_TAKEN.with(Cell::get), 0);
+        // SAFETY: `replaced` is a live block of `owner`.
+        unsafe { owner.dealloc(NonNull::new(replaced.cast()).unwrap(), layout) };
+        owner.validate();
+        other.validate();
+        owner.flush();
+        other.flush();
+        assert_eq!(used(&region), 0);
     }
 
     #[test]
