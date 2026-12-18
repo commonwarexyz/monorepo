@@ -62,6 +62,31 @@ impl<S> Scheme<S> {
         }
     }
 
+    fn apply_behavior<D: Digest>(
+        &self,
+        subject: <S as Verifier>::Subject<'_, D>,
+        attestation: Attestation<S>,
+    ) -> Attestation<Self>
+    where
+        S: CertificateScheme,
+    {
+        let signature = match self.behavior {
+            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
+            Behavior::CorruptSignature => {
+                let signature = attestation
+                    .signature
+                    .get()
+                    .expect("fresh signature should decode");
+                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
+            }
+        };
+
+        Attestation {
+            signer: attestation.signer,
+            signature,
+        }
+    }
+
     fn corrupt_signature<D>(
         inner: &S,
         subject: <S as Verifier>::Subject<'_, D>,
@@ -213,23 +238,44 @@ where
 {
     type Signature = S::Signature;
 
+    const RESERVES_SLOTS: bool = S::RESERVES_SLOTS;
+
+    fn prepare_signing<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        position: u64,
+    ) -> Option<certificate::Prepared<Self>> {
+        Some(
+            match self.inner.prepare_signing(subject.clone(), position)? {
+                certificate::Prepared::Signed(a) => {
+                    certificate::Prepared::Signed(self.apply_behavior(subject, a))
+                }
+                certificate::Prepared::Reserved(r) => certificate::Prepared::Reserved(r),
+            },
+        )
+    }
+
+    fn restore_reservation<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        reservation: certificate::Reservation,
+    ) -> bool {
+        self.inner.restore_reservation(subject, reservation)
+    }
+
+    fn sign_reserved<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        reservation: certificate::Reservation,
+    ) -> Option<Attestation<Self>> {
+        self.inner
+            .sign_reserved(subject.clone(), reservation)
+            .map(|a| self.apply_behavior(subject, a))
+    }
+
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         let attestation = self.inner.sign(subject.clone())?;
-        let signature = match self.behavior {
-            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
-            Behavior::CorruptSignature => {
-                let signature = attestation
-                    .signature
-                    .get()
-                    .expect("fresh signature should decode");
-                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
-            }
-        };
-
-        Some(Attestation {
-            signer: attestation.signer,
-            signature,
-        })
+        Some(self.apply_behavior(subject, attestation))
     }
 
     fn verify_attestation<R, D>(

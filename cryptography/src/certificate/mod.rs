@@ -91,8 +91,8 @@ pub use crate::secp256r1::certificate as secp256r1;
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read,
+    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -135,6 +135,21 @@ impl Membership {
     }
 }
 
+/// Decodes one bounded signature without consuming the next field.
+///
+/// Fixed-size signatures can defer decoding the entire field. Variable-size
+/// signatures must first determine their boundary from the encoding.
+pub trait AttestationSignature: Codec<Cfg = ()> + MaxEncodeSize {
+    /// Reads exactly one signature, optionally deferring its decoding.
+    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError>;
+}
+
+impl<T: CodecFixed<Cfg = ()>> AttestationSignature for T {
+    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+        Lazy::read(buf)
+    }
+}
+
 /// A participant's attestation for a certificate.
 #[derive(Clone, Debug)]
 pub struct Attestation<S: Scheme> {
@@ -173,7 +188,7 @@ impl<S: Scheme> EncodeSize for Attestation<S> {
 }
 
 impl<S: Scheme> MaxEncodeSize for Attestation<S> {
-    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::SIZE;
+    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::MAX_ENCODE_SIZE;
 }
 
 impl<S: Scheme> Read for Attestation<S> {
@@ -181,7 +196,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = ReadExt::read(reader)?;
+        let signature = S::Signature::read_lazy(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -391,6 +406,28 @@ pub trait Roster: Verifier {
     fn participants(&self) -> &Set<Self::Name>;
 }
 
+/// The record that must be durable before publishing an attestation.
+///
+/// ```text
+/// Signed     sign    -> persist attestation -> publish
+/// Reserved   reserve -> persist decision    -> sign -> publish
+/// ```
+pub enum Prepared<S: Scheme> {
+    /// Persist the completed attestation.
+    Signed(Attestation<S>),
+    /// Persist the exact subject and this reservation before deriving the signature.
+    Reserved(Reservation),
+}
+
+/// Binds an unsigned decision to the signing context that reserved it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reservation {
+    /// Retain the highest counter across restarts. Assigned slots need no counter.
+    pub counter: Option<u32>,
+    /// Commits to the precise signing input, key and slot.
+    pub commitment: [u8; 32],
+}
+
 /// Cryptographic surface for multi-party certificate schemes.
 ///
 /// A `Scheme` extends [`Roster`] with the signing surface: it produces attestations, validates
@@ -398,10 +435,46 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
 
-    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
-    /// stateful signer that has exhausted its slots.
+    /// Whether all one-time keys are reserved before signing. For these
+    /// schemes only [Prepared::Reserved] records carry signing state. A
+    /// [Prepared::Signed] record can be replayed without advancing a counter.
+    /// Wrappers must forward this constant along with the reservation methods.
+    const RESERVES_SLOTS: bool = false;
+
+    /// Prepares a decision for the journal. The local position may lag an
+    /// optimistic subject. It can guide key allocation but never verification.
+    fn prepare_signing<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        _position: u64,
+    ) -> Option<Prepared<Self>> {
+        self.sign(subject).map(Prepared::Signed)
+    }
+
+    /// Restores an exact reservation in any replay order without signing.
+    /// Reject a record that belongs to a different signing context.
+    fn restore_reservation<D: Digest>(
+        &self,
+        _subject: Self::Subject<'_, D>,
+        _reservation: Reservation,
+    ) -> bool {
+        false
+    }
+
+    /// Reproduces the signature of a durable decision, including after replay.
+    fn sign_reserved<D: Digest>(
+        &self,
+        _subject: Self::Subject<'_, D>,
+        _reservation: Reservation,
+    ) -> Option<Attestation<Self>> {
+        None
+    }
+
+    /// Signs a subject directly. Returns `None` when no signing key is available.
+    /// For [Self::RESERVES_SLOTS] schemes, use [Self::prepare_signing] and
+    /// [Self::sign_reserved] to make the decision durable across restarts.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
@@ -499,8 +572,9 @@ pub trait Scheme: Roster {
     }
 
     /// Returns the slot of a local signature and advances the signer past it. Repeated or
-    /// out-of-order signatures must never move the signer backwards. Stateless instances return
-    /// `None`.
+    /// out-of-order signatures must never move the signer backwards. Instances without
+    /// a signed counter return `None`. Restore [Reservation] records with
+    /// [Self::restore_reservation] instead.
     fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
         None
     }
@@ -1081,7 +1155,7 @@ mod tests {
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, RangeCfg, varint::MAX_U32_VARINT_SIZE};
+    use commonware_codec::{Decode, Encode, FixedSize, RangeCfg, varint::MAX_U32_VARINT_SIZE};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -2026,6 +2100,37 @@ mod tests {
     #[cfg(feature = "bls12381")]
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
+
+        const RESERVES_SLOTS: bool = S::RESERVES_SLOTS;
+
+        fn prepare_signing<D: Digest>(
+            &self,
+            subject: Self::Subject<'_, D>,
+            position: u64,
+        ) -> Option<Prepared<Self>> {
+            Some(match self.inner.prepare_signing(subject, position)? {
+                Prepared::Signed(a) => Prepared::Signed(Self::outer(a)),
+                Prepared::Reserved(r) => Prepared::Reserved(r),
+            })
+        }
+
+        fn restore_reservation<D: Digest>(
+            &self,
+            subject: Self::Subject<'_, D>,
+            reservation: Reservation,
+        ) -> bool {
+            self.inner.restore_reservation(subject, reservation)
+        }
+
+        fn sign_reserved<D: Digest>(
+            &self,
+            subject: Self::Subject<'_, D>,
+            reservation: Reservation,
+        ) -> Option<Attestation<Self>> {
+            self.inner
+                .sign_reserved(subject, reservation)
+                .map(Self::outer)
+        }
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             self.inner.sign(subject).map(Self::outer)

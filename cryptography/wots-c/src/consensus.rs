@@ -15,12 +15,15 @@
 //! ```
 //!
 //! Each new vote signs the subject digest under `K(slot)` and carries the `E::SUBTREE_HEIGHT`
-//! siblings on the path to `R_{slot / B}`. Slots follow signing order. Skipped views consume no
-//! keys.
+//! siblings on the path to `R_{slot / B}`. [Generic] spends slots in signing order.
+//! [SlotSigner] lets a protocol assign slots to subjects before signing.
 //!
 //! # Recovery
 //!
-//! Use one durable partition per signing tree. Persist each vote before releasing it and retain the
+//! Use one durable partition per signing tree. With [SlotSigner], persist the exact
+//! subject and its commitment before signing. Never reuse a tree across modes.
+//!
+//! With [Generic], persist each vote before releasing it and retain the
 //! vote with the highest slot, even if a later view has finalized. After a restart, recover that
 //! slot before signing. Retransmit the original vote on retry. Signing the subject again spends
 //! another key.
@@ -72,6 +75,7 @@
 //! ```
 
 use crate::{
+    TreeLayout,
     scheme::{
         HashFamily, Label, PreparedKey, PublicKey, SEED_LEN, Signature, Variant,
         private::HashSuite, recover_public_keys_batch_digests,
@@ -79,7 +83,12 @@ use crate::{
     simd::MAX_N,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
@@ -105,7 +114,12 @@ use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroUsize, ops::Range};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 
 /// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
@@ -115,6 +129,9 @@ const DOMAIN_REGISTRATION: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_R
 
 /// Binds a subject to the signing identity and the epoch tree dimensions.
 const DOMAIN_VOTE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VOTE";
+
+/// Binds a durable signing choice to its tree and slot.
+const DOMAIN_CHOICE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_CHOICE";
 
 /// Marks a subtree with no signing keys in a partial tree.
 const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_ROOT";
@@ -138,7 +155,7 @@ const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
 /// Encodes the hash family, chain parameters and tree dimensions in a fixed order.
-const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
+pub const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
@@ -238,72 +255,21 @@ mod sealed {
     pub trait SealedEpoch {}
 }
 
-macro_rules! impl_epoch_config {
-    ($ty:ident, $slots:expr, $roots:expr, $height:literal) => {
-        impl sealed::SealedEpoch for $ty {}
-        impl EpochConfig for $ty {
-            const SLOTS: usize = $slots;
-            const NUM_ROOTS: usize = $roots;
-            const SUBTREE_HEIGHT: usize = $height;
-            type Path<T: Clone + Debug + Eq + Hash + Send + Sync + 'static> = [T; $height];
+impl<const ROOTS: usize, const HEIGHT: usize> sealed::SealedEpoch for TreeLayout<ROOTS, HEIGHT> {}
 
-            #[inline]
-            fn build_path<T>(f: impl FnMut(usize) -> T) -> Self::Path<T>
-            where
-                T: Clone + Debug + Eq + Hash + Send + Sync + 'static,
-            {
-                core::array::from_fn(f)
-            }
-        }
-    };
+impl<const ROOTS: usize, const HEIGHT: usize> EpochConfig for TreeLayout<ROOTS, HEIGHT> {
+    const SLOTS: usize = Self::SLOTS;
+    const NUM_ROOTS: usize = Self::SLOTS >> HEIGHT;
+    const SUBTREE_HEIGHT: usize = HEIGHT;
+    type Path<T: Clone + Debug + Eq + Hash + Send + Sync + 'static> = [T; HEIGHT];
+
+    fn build_path<T>(f: impl FnMut(usize) -> T) -> Self::Path<T>
+    where
+        T: Clone + Debug + Eq + Hash + Send + Sync + 'static,
+    {
+        core::array::from_fn(f)
+    }
 }
-
-/// 8,388,608 slots across 16,384 roots. With 16-byte nodes the roots occupy 256 KiB, excluding the
-/// label. A W512 vote carries a 144-byte path and occupies 388 bytes.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p23Roots16384;
-impl_epoch_config!(Epoch2p23Roots16384, 1 << 23, 16_384, 9);
-
-/// 8,388,608 slots across 4,096 roots. With 16-byte nodes the roots occupy 64 KiB, excluding the
-/// label. A W512 vote carries a 176-byte path and occupies 420 bytes.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p23Roots4096;
-impl_epoch_config!(Epoch2p23Roots4096, 1 << 23, 4_096, 11);
-
-/// 65,536 slots across 64 roots with 10 hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p16Roots64;
-impl_epoch_config!(Epoch2p16Roots64, 65_536, 64, 10);
-
-/// 65,536 slots under one root with 16 hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p16Root1;
-impl_epoch_config!(Epoch2p16Root1, 65_536, 1, 16);
-
-/// 16,384 slots under one root with 14 hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p14Root1;
-impl_epoch_config!(Epoch2p14Root1, 16_384, 1, 14);
-
-/// 1,024 slots across four roots with eight hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p10Roots4;
-impl_epoch_config!(Epoch2p10Roots4, 1_024, 4, 8);
-
-/// 256 slots under one root with eight hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p8Root1;
-impl_epoch_config!(Epoch2p8Root1, 256, 1, 8);
-
-/// 64 slots across four roots with four hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p6Roots4;
-impl_epoch_config!(Epoch2p6Roots4, 64, 4, 4);
-
-/// 16 slots across two roots with three hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p4Roots2;
-impl_epoch_config!(Epoch2p4Roots2, 16, 2, 3);
 
 #[inline(always)]
 const fn slots_per_root<E: EpochConfig>() -> usize {
@@ -842,10 +808,10 @@ impl<V: Variant, E: EpochConfig> EpochTree<V, E> {
 }
 
 /// A vote signature encodes as `slot || signature || path` without padding. For W512 and
-/// `Epoch2p23Roots16384` the fields occupy 4, 240 and 144 bytes respectively.
+/// `TreeLayout<16384, 9>` the fields occupy 4, 240 and 144 bytes respectively.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct VoteSignature<V: Variant, E: EpochConfig> {
-    /// Monotonic one-time key slot in `0..E::SLOTS`.
+    /// One-time key slot in `0..E::SLOTS`.
     pub slot: u32,
     /// One-time WOTS+C signature under `K(slot)`.
     pub signature: Signature<V>,
@@ -1187,83 +1153,67 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     }
 
     fn sign_digest(&self, msg_digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+        self.sign_at(None, msg_digest)
+    }
+
+    // Only SlotSigner supplies an explicit slot. A counter signer reserves its
+    // next slot here, under the same lock that protects the subtree cache.
+    fn sign_at(&self, requested: Option<u32>, digest: &[u8; 32]) -> Option<VoteSignature<V, E>> {
+        let per_root = slots_per_root::<E>();
         #[cfg(feature = "std")]
-        {
-            // Reserve the slot and copy its authentication path under the lock. Signing can then
-            // proceed independently of later reservations.
-            let (slot, path) = {
-                let mut guard = self.sliding.lock();
-                if guard.next_slot >= u64::from(self.max_slots) {
-                    return None;
-                }
-                let slot = guard.next_slot as u32;
-                let per_root = slots_per_root::<E>();
-                let root_idx = (slot as usize) / per_root;
-                let leaf_idx = (slot as usize) % per_root;
+        let (slot, path) = {
+            let mut guard = self.sliding.lock();
+            if guard.next_slot >= u64::from(self.max_slots) {
+                return None;
+            }
+            let slot = requested.unwrap_or(guard.next_slot as u32);
+            let root_idx = slot as usize / per_root;
+            let leaf_idx = slot as usize % per_root;
 
-                // A failed root check disables further signing with this tree.
-                let ok = self.seed.expose(|s| {
-                    guard.ensure_subtree(s, self.label, &self.roots, self.active_roots, root_idx)
-                });
-                if !ok {
-                    guard.next_slot = u64::from(self.max_slots);
-                    return None;
-                }
-                guard.next_slot += 1;
-                let path = guard.current.merkle_path(leaf_idx);
-
-                // If preparation has fallen behind the current leaf, build a batch so later votes
-                // can skip this work.
-                if guard.next_built <= leaf_idx {
-                    self.seed.expose(|s| {
-                        guard.step_next_subtree_batch(
-                            s,
-                            self.label,
-                            self.active_roots,
-                            NEXT_SUBTREE_STEP_BATCH,
-                        );
-                    });
-                }
-                (slot, path)
-            };
-
-            // The reserved slot and its path are private to this signing attempt.
-            let signature = self.seed.expose(|s| {
-                PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), msg_digest)
+            // A failed root check disables further signing with this tree.
+            let ok = self.seed.expose(|s| {
+                guard.ensure_subtree(s, self.label, &self.roots, self.active_roots, root_idx)
             });
-            Some(VoteSignature {
-                slot,
-                signature,
-                path,
-                _epoch: PhantomData,
-            })
-        }
+            if !ok {
+                guard.next_slot = u64::from(self.max_slots);
+                return None;
+            }
+            if requested.is_none() {
+                guard.next_slot += 1;
+            }
+            let path = guard.current.merkle_path(leaf_idx);
+
+            // Prepare the next subtree in batches as signing advances.
+            if guard.next_built <= leaf_idx {
+                self.seed.expose(|s| {
+                    guard.step_next_subtree_batch(
+                        s,
+                        self.label,
+                        self.active_roots,
+                        NEXT_SUBTREE_STEP_BATCH,
+                    );
+                });
+            }
+            (slot, path)
+        };
+
         #[cfg(not(feature = "std"))]
-        {
-            // Without a cache, only the slot reservation has to be shared between clones.
-            let slot = loop {
-                let cur = self.next_slot.load(AtomicOrdering::SeqCst);
-                if cur >= self.max_slots {
-                    return None;
-                }
-                if self
+        let (slot, path) = {
+            // Without a cache, only counter reservations need an atomic update.
+            let slot = match requested {
+                Some(slot) if self.next_slot() < u64::from(self.max_slots) => slot,
+                Some(_) => return None,
+                None => self
                     .next_slot
-                    .compare_exchange_weak(
-                        cur,
-                        cur + 1,
-                        AtomicOrdering::SeqCst,
-                        AtomicOrdering::SeqCst,
-                    )
-                    .is_ok()
-                {
-                    break cur;
-                }
+                    .try_update(AtomicOrdering::SeqCst, AtomicOrdering::SeqCst, |cur| {
+                        (cur < self.max_slots).then(|| cur + 1)
+                    })
+                    .ok()?,
             };
 
             // Rebuild and check the reserved slot's subtree before signing.
-            let per_root = slots_per_root::<E>();
-            let root_idx = (slot as usize) / per_root;
-            let leaf_idx = (slot as usize) % per_root;
+            let root_idx = slot as usize / per_root;
+            let leaf_idx = slot as usize % per_root;
             let subtree = self
                 .seed
                 .expose(|s| FlatSubtree::<V, E>::build(s, self.label, root_idx));
@@ -1271,17 +1221,19 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
                 self.next_slot.store(self.max_slots, AtomicOrdering::SeqCst);
                 return None;
             }
-            let signature = self.seed.expose(|s| {
-                PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), msg_digest)
-            });
-            let path = subtree.merkle_path(leaf_idx);
-            Some(VoteSignature {
-                slot,
-                signature,
-                path,
-                _epoch: PhantomData,
-            })
-        }
+            (slot, subtree.merkle_path(leaf_idx))
+        };
+
+        // The slot and its path are private to this attempt.
+        let signature = self.seed.expose(|s| {
+            PreparedKey::<V>::sign_stateless_digest(s, self.label, u64::from(slot), digest)
+        });
+        Some(VoteSignature {
+            slot,
+            signature,
+            path,
+            _epoch: PhantomData,
+        })
     }
 
     fn recover_slot(&self, slot: u64) {
@@ -1310,6 +1262,111 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
         {
             u64::from(self.next_slot.load(AtomicOrdering::SeqCst))
         }
+    }
+}
+
+/// Signs at protocol-assigned slots, including out of order. A slot can
+/// reproduce its deterministic signature only for the identical signing input.
+///
+/// Use one signer per tree. Persist the subject and the result of [Self::reserve] before
+/// signing. Restore outstanding choices before servicing new signing requests.
+#[derive(Debug)]
+pub struct SlotSigner<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
+    identity: P,
+    signer: SignerState<V, E>,
+    namespace: N,
+    choices: BTreeMap<u32, [u8; 32]>,
+}
+
+impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<P, V, E, N> {
+    /// Opens a full tree at its registered participant index.
+    pub fn new(
+        namespace: &[u8],
+        participants: &BiMap<P, EpochRoots<V, E>>,
+        tree: EpochTree<V, E>,
+    ) -> Option<Self> {
+        if tree.max_slots() != E::SLOTS {
+            return None;
+        }
+        let identity = participants.get_key(&tree.roots())?.clone();
+        let index = participants.position(&identity)?;
+        Some(Self {
+            identity,
+            signer: SignerState::new(Participant::from_usize(index), tree),
+            namespace: N::derive(namespace),
+            choices: BTreeMap::new(),
+        })
+    }
+
+    /// Index of the registered signing tree.
+    pub const fn index(&self) -> Participant {
+        self.signer.index
+    }
+
+    /// The first slot above every reservation, including choices restored out of order.
+    pub fn next_slot(&self) -> u32 {
+        self.choices
+            .last_key_value()
+            .map_or(0, |(&slot, _)| slot + 1)
+    }
+
+    fn input(
+        &self,
+        slot: u32,
+        subject: impl Subject<Namespace = N>,
+    ) -> Option<([u8; 32], [u8; 32])> {
+        if slot >= self.signer.max_slots {
+            return None;
+        }
+        let digest = vote_message_digest::<P, V, E>(
+            subject.namespace(&self.namespace),
+            &subject.message(),
+            &self.identity,
+        );
+
+        // The message alone does not identify which one-time key may sign it.
+        let root = &self.signer.roots[slot as usize / slots_per_root::<E>()];
+        let commitment = V::Suite::hash_32(&[
+            DOMAIN_CHOICE,
+            &self.index().get().to_le_bytes(),
+            &self.signer.label,
+            root.as_ref(),
+            &slot.to_le_bytes(),
+            &digest,
+        ]);
+        Some((digest, commitment))
+    }
+
+    /// Binds a slot to one exact subject. On replay, supply the durable commitment.
+    /// A mismatched record cannot consume a slot or advance the counter.
+    pub fn reserve(
+        &mut self,
+        slot: u32,
+        subject: impl Subject<Namespace = N>,
+        expected: Option<[u8; 32]>,
+    ) -> Option<[u8; 32]> {
+        let (_, commitment) = self.input(slot, subject)?;
+        if expected.is_some_and(|old| old != commitment) {
+            return None;
+        }
+        (*self.choices.entry(slot).or_insert(commitment) == commitment).then_some(commitment)
+    }
+
+    /// Signs only a previously reserved subject under its exact durable commitment.
+    pub fn sign(
+        &self,
+        slot: u32,
+        subject: impl Subject<Namespace = N>,
+        commitment: [u8; 32],
+    ) -> Option<VoteSignature<V, E>> {
+        if self.choices.get(&slot) != Some(&commitment) {
+            return None;
+        }
+        let (digest, actual) = self.input(slot, subject)?;
+        if actual != commitment {
+            return None;
+        }
+        self.signer.sign_at(Some(slot), &digest)
     }
 }
 
@@ -3207,7 +3264,7 @@ mod tests {
         let mut rng = TestRng::new(7);
         let TestSetup {
             schemes, verifier, ..
-        } = setup::<V, Epoch2p6Roots4>(4);
+        } = setup::<V, TreeLayout<4, 4>>(4);
         let payload = Sha256Digest::from([0xAAu8; 32]);
         let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
 
@@ -3245,9 +3302,9 @@ mod tests {
             let encoded = cert.encode();
             assert!(
                 encoded.len()
-                    <= Scheme::<ed25519::PublicKey, V, Epoch2p6Roots4>::max_certificate_size(4)
+                    <= Scheme::<ed25519::PublicKey, V, TreeLayout<4, 4>>::max_certificate_size(4)
             );
-            let decoded = Certificate::<V, Epoch2p6Roots4>::decode_cfg(
+            let decoded = Certificate::<V, TreeLayout<4, 4>>::decode_cfg(
                 encoded,
                 &verifier.certificate_codec_config(),
             )
@@ -3311,7 +3368,7 @@ mod tests {
             verifier,
             seeds_roots,
             participants,
-        } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
+        } = setup::<WotsCBlake3W512, TreeLayout<4, 4>>(4);
 
         // Preparing the next subtree must leave slot 0 available for the first signature.
         schemes[0].prepare_next_subtree(16);
@@ -3334,7 +3391,7 @@ mod tests {
         // Restore the tree from its seed and roots, then recover the last spent slot.
         let (seed0, roots0) = &seeds_roots[0];
         let tree_restarted =
-            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(*seed0, roots0.clone())
+            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(*seed0, roots0.clone())
                 .expect("the seed must match the registered first root");
         let restarted = Scheme::signer(ns, participants, tree_restarted).unwrap();
         restarted.recover_signature(att20.signature.get().unwrap());
@@ -3363,8 +3420,12 @@ mod tests {
         rng.fill_bytes(&mut label);
 
         // Two active roots provide 32 of the 64 slots in the full tree.
-        let tree =
-            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::build_prefix(seed, label, 2, &Sequential);
+        let tree = EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::build_prefix(
+            seed,
+            label,
+            2,
+            &Sequential,
+        );
         let roots = tree.roots();
         assert_eq!(roots.roots.len(), 4);
         assert_eq!(tree.max_slots(), 32);
@@ -3373,7 +3434,7 @@ mod tests {
         let mut bad_seed = seed;
         bad_seed[0] ^= 1;
         assert!(
-            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots(bad_seed, roots.clone())
+            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots(bad_seed, roots.clone())
                 .is_none()
         );
 
@@ -3381,7 +3442,7 @@ mod tests {
         let sk = ed25519::PrivateKey::random(&mut rng);
         let participants = BiMap::try_from(vec![(sk.public_key(), roots.clone())]).unwrap();
         let rebuilt =
-            EpochTree::<WotsCBlake3W512, Epoch2p6Roots4>::from_roots_prefix(seed, roots, 2)
+            EpochTree::<WotsCBlake3W512, TreeLayout<4, 4>>::from_roots_prefix(seed, roots, 2)
                 .unwrap();
         let scheme = Scheme::signer(b"prefix-test", participants, rebuilt).unwrap();
         for v in 0..32u64 {
@@ -3403,20 +3464,36 @@ mod tests {
     }
 
     #[test]
+    fn layout_controls_path_length_independently_of_profile() {
+        type Keys = TreeLayout<4096, 5>;
+        assert_eq!(Keys::SLOTS, 131_072);
+        assert_eq!(
+            EpochRoots::<WotsCBlake3W512, Keys>::SIZE,
+            LABEL_LEN + 65_536
+        );
+        assert_eq!(VoteSignature::<WotsCBlake3W512, Keys>::SIZE, 324);
+        assert_eq!(VoteSignature::<WotsCBlake3W256, Keys>::SIZE, 356);
+        assert_eq!(
+            VoteSignature::<WotsCBlake3W512, TreeLayout<256, 9>>::SIZE,
+            388
+        );
+    }
+
+    #[test]
     fn wire_sizes_match_w512_256kib_spec() {
         // The label is separate from the 256 KiB of published roots.
         assert_eq!(
-            EpochRoots::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            EpochRoots::<WotsCBlake3W512, TreeLayout<16384, 9>>::SIZE,
             16 + 16_384 * 16
         );
 
         // A slot number and nine siblings accompany each W512 signature.
         assert_eq!(
-            VoteSignature::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            VoteSignature::<WotsCBlake3W512, TreeLayout<16384, 9>>::SIZE,
             4 + 240 + 9 * 16
         );
         assert_eq!(
-            VoteSignature::<WotsCBlake3W512, Epoch2p23Roots16384>::SIZE,
+            VoteSignature::<WotsCBlake3W512, TreeLayout<16384, 9>>::SIZE,
             388
         );
     }
@@ -3427,8 +3504,8 @@ mod tests {
         let mut rng = TestRng::new(55);
         let id_sk = SlhKey::<SlhDsaBlake3_128f>::random(&mut rng);
         let id_pk = id_sk.public_key();
-        let tree = EpochTree::<WotsCBlake3W512, Epoch2p4Roots2>::build([3u8; 32], [4u8; 16]);
-        let reg = EpochRegistration::<_, WotsCBlake3W512, Epoch2p4Roots2>::sign(
+        let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build([3u8; 32], [4u8; 16]);
+        let reg = EpochRegistration::<_, WotsCBlake3W512, TreeLayout<2, 3>>::sign(
             &id_sk,
             b"reg-ns",
             7,
@@ -3442,13 +3519,13 @@ mod tests {
             EpochRegistration::<
                 SlhPublicKey<SlhDsaBlake3_128f>,
                 WotsCBlake3W512,
-                Epoch2p4Roots2,
+                TreeLayout<2, 3>,
             >::SIZE
         );
         let decoded = EpochRegistration::<
             SlhPublicKey<SlhDsaBlake3_128f>,
             WotsCBlake3W512,
-            Epoch2p4Roots2,
+            TreeLayout<2, 3>,
         >::decode(encoded)
         .unwrap();
         assert_eq!(decoded.epoch_id, 7);
@@ -3466,7 +3543,7 @@ mod tests {
     #[should_panic(expected = "attempt to add with overflow")]
     fn light_certificate_size_rejects_an_unrepresentable_sum() {
         // Both components fit in 32 bits, but their sum exceeds the address space.
-        type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W512, Epoch2p4Roots2>;
+        type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W512, TreeLayout<2, 3>>;
         let _ = Light::max_certificate_size(12_000_000);
     }
 
@@ -3476,7 +3553,7 @@ mod tests {
         let mut rng = TestRng::new(77);
         let TestSetup {
             schemes, verifier, ..
-        } = setup::<WotsCBlake3W512, Epoch2p6Roots4>(4);
+        } = setup::<WotsCBlake3W512, TreeLayout<4, 4>>(4);
         let payload = Sha256Digest::from([0x55u8; 32]);
 
         // Keep the payload fixed and distinguish certificates by view.
@@ -3513,7 +3590,7 @@ mod tests {
 
         // Use the committee commitment and size as the light verifier's checkpoint.
         let tree = verifier.epoch_super_tree(&Sequential).unwrap();
-        let light = LightVerifier::<ed25519::PublicKey, WotsCBlake3W512, Epoch2p6Roots4>::new(
+        let light = LightVerifier::<ed25519::PublicKey, WotsCBlake3W512, TreeLayout<4, 4>>::new(
             b"test-wots-c-consensus",
             tree.root(),
             4,
@@ -3526,7 +3603,7 @@ mod tests {
 
         // An out-of-range final slot must discard the two votes already collected for this
         // certificate.
-        certs[1].1.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
+        certs[1].1.signatures[2].slot = TreeLayout::<4, 4>::SLOTS as u32;
         certs[2].1.signatures[0].path[0] = PublicKey::zero();
         let full_items: Vec<_> = certs
             .iter()
@@ -3546,7 +3623,7 @@ mod tests {
         );
 
         // Isolate failures in collection, key recovery and proof verification.
-        proofs[1].certificate.signatures[2].slot = Epoch2p6Roots4::SLOTS as u32;
+        proofs[1].certificate.signatures[2].slot = TreeLayout::<4, 4>::SLOTS as u32;
         proofs[3].proof.validator_proof.push([0; 32]);
         let light_items: Vec<_> = proofs
             .iter()
@@ -3597,13 +3674,13 @@ mod tests {
             let mut label = [0u8; LABEL_LEN];
             rng.fill_bytes(&mut seed);
             rng.fill_bytes(&mut label);
-            let tree = EpochTree::<WotsCBlake3W512, Epoch2p4Roots2>::build(seed, label);
+            let tree = EpochTree::<WotsCBlake3W512, TreeLayout<2, 3>>::build(seed, label);
             roots_list.push(tree.roots());
             trees.push(tree);
         }
 
         // Validator 1 copies validator 0's label and first root but retains a distinct second root.
-        let rogue_roots = EpochRoots::<WotsCBlake3W512, Epoch2p4Roots2>::new(
+        let rogue_roots = EpochRoots::<WotsCBlake3W512, TreeLayout<2, 3>>::new(
             roots_list[0].label,
             vec![
                 roots_list[0].roots[0].clone(),
@@ -3665,7 +3742,7 @@ mod tests {
         // signatures.
         let signers = Signers::new(65_536, (0..65_536).map(Participant::new)).unwrap();
         let encoded = signers.encode();
-        let res = Certificate::<WotsCBlake3W512, Epoch2p6Roots4>::decode_cfg(encoded, &65_536);
+        let res = Certificate::<WotsCBlake3W512, TreeLayout<4, 4>>::decode_cfg(encoded, &65_536);
         assert!(matches!(res, Err(CodecError::EndOfBuffer)));
     }
 
@@ -3675,14 +3752,14 @@ mod tests {
         // signer proofs.
         let encoded = UInt(65_536u32).encode();
         let res =
-            CertificateProof::<ed25519::PublicKey, Epoch2p6Roots4>::decode_cfg(encoded, &65_536);
+            CertificateProof::<ed25519::PublicKey, TreeLayout<4, 4>>::decode_cfg(encoded, &65_536);
         assert!(matches!(res, Err(CodecError::EndOfBuffer)));
     }
 
     #[test]
     fn light_client_verifies_64_validator_certificate_from_epoch_super_root() {
         type V = WotsCBlake3W16;
-        type E = Epoch2p6Roots4;
+        type E = TreeLayout<4, 4>;
 
         /// Committee size for the multiproof and bitmap checks.
         const N_VALIDATORS: usize = 64;
@@ -3893,10 +3970,10 @@ mod tests {
 
         // A checkpoint must name at least one participant.
         let empty =
-            BiMap::<ed25519::PublicKey, EpochRoots<WotsCBlake3W16, Epoch2p8Root1>>::default();
+            BiMap::<ed25519::PublicKey, EpochRoots<WotsCBlake3W16, TreeLayout<1, 8>>>::default();
         assert!(EpochSuperTree::build(&empty, &Sequential).is_none());
         assert!(
-            LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, Epoch2p8Root1>::new(
+            LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
                 ns,
                 EpochSuperRoot::default(),
                 0,
@@ -3911,10 +3988,10 @@ mod tests {
                 schemes,
                 verifier: full_verifier,
                 ..
-            } = setup::<WotsCBlake3W16, Epoch2p8Root1>(n);
+            } = setup::<WotsCBlake3W16, TreeLayout<1, 8>>(n);
             let super_tree = full_verifier.epoch_super_tree(&Sequential).unwrap();
             let quorum = N3f1::quorum(n as u32) as usize;
-            let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, Epoch2p8Root1>::new(
+            let lc = LightVerifier::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::new(
                 ns,
                 super_tree.root(),
                 n as u32,
@@ -3945,7 +4022,7 @@ mod tests {
                 .unwrap();
             let all_light = super_tree.prove_certificate(all_cert).unwrap();
             let roundtrip =
-                LightCertificate::<ed25519::PublicKey, WotsCBlake3W16, Epoch2p8Root1>::decode_cfg(
+                LightCertificate::<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<1, 8>>::decode_cfg(
                     all_light.encode(),
                     &lc.certificate_codec_config(),
                 )
@@ -3963,20 +4040,24 @@ mod tests {
 
         // An empty commitment can occupy an inactive position. Restoring the full tree would enable
         // that slot range and must fail.
-        let prefix_tree =
-            EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::build_prefix(seed, label, 1, &Sequential);
+        let prefix_tree = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build_prefix(
+            seed,
+            label,
+            1,
+            &Sequential,
+        );
         let prefix_roots = prefix_tree.roots();
         assert!(
-            EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots(seed, prefix_roots.clone())
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(seed, prefix_roots.clone())
                 .is_none()
         );
         assert!(
-            EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots_prefix(seed, prefix_roots, 1)
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots_prefix(seed, prefix_roots, 1)
                 .is_some()
         );
 
         // Change the second root without changing the first.
-        let full = EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::build(seed, label);
+        let full = EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::build(seed, label);
         let mut corrupted_roots = full.roots();
         let mut bad_root_bytes = corrupted_roots.roots[1].as_ref().to_vec();
         bad_root_bytes[0] ^= 0xFF;
@@ -3985,7 +4066,7 @@ mod tests {
 
         // Restoring the first subtree must succeed before the second root is checked.
         let corrupted_tree =
-            EpochTree::<WotsCBlake3W16, Epoch2p4Roots2>::from_roots(seed, corrupted_roots)
+            EpochTree::<WotsCBlake3W16, TreeLayout<2, 3>>::from_roots(seed, corrupted_roots)
                 .expect("the first subtree must still match");
         let signer = SignerState::new(Participant::new(0), corrupted_tree);
         let digest = [0x11u8; 32];
@@ -4009,6 +4090,8 @@ mod tests {
     mod conformance {
         use super::*;
         use commonware_codec::conformance::CodecConformance;
+
+        type Epoch2p4Roots2 = TreeLayout<2, 3>;
 
         commonware_conformance::conformance_tests! {
             CodecConformance<EpochRoots<WotsCBlake3W512, Epoch2p4Roots2>> => 64,
