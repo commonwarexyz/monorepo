@@ -1165,13 +1165,14 @@ mod tests {
         });
     }
 
+    /// Verification gathers the child and defers parent recovery independently of child storage.
     #[rstest]
     #[case::child_first(true)]
     #[case::missing_child(false)]
     #[test_traced("WARN")]
     fn test_coding_parent_recovery_during_gather(#[case] child_first: bool) {
         deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
-            // Hold the shard engine so verification cannot yet rule out a local parent.
+            // Hold the shard mailbox to control when parent recovery can proceed.
             let Fixture {
                 participants,
                 schemes,
@@ -1189,14 +1190,13 @@ mod tests {
             let mut chain = coding_chain(participants[1].clone(), 2).into_iter();
             let (parent_round, parent) = chain.next().unwrap();
             let (round, child) = chain.next().unwrap();
-            let (shards, start) =
-                shard_mailbox(context.child("shards"), participants, provider.clone()).await;
+            let (sender, mut requests) = mailbox::new(context.child("shards"), NZUsize!(10));
             let mut marshaled = Marshaled::new(
                 context.child("marshaled"),
                 MarshaledConfig {
                     application: MockVerifyingApp::<CodingB, S>::new(),
                     marshal: marshal.clone(),
-                    shards,
+                    shards: shards::Mailbox::new(sender),
                     verifier_provider: provider,
                     epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
                     strategy: Sequential,
@@ -1209,6 +1209,21 @@ mod tests {
             }
             let commitment = child.commitment();
             let _verify = marshaled.verify(child.context(), commitment).await;
+
+            // Gather the child's shards and check for a decode of its parent.
+            let Ok(shards::Message::Gather {
+                commitment: gathered,
+                round: observed,
+                recovery: Some((target, recovery)),
+            }) = requests.try_recv()
+            else {
+                panic!("verification must queue a gather with a recovery target");
+            };
+            assert_eq!(gathered, commitment);
+            assert_eq!(observed, round);
+            assert_eq!(target, parent.commitment());
+
+            // Release recovery with the parent available locally or still missing.
             if child_first {
                 while marshal.get_verified(round).await.is_none() {
                     reschedule().await;
@@ -1218,7 +1233,7 @@ mod tests {
                     "fetched the parent during gather"
                 );
                 buffer.insert_transient(parent);
-                start();
+                drop(recovery);
             } else {
                 // A different block at the parent's round cannot satisfy this child.
                 let different =
@@ -1226,7 +1241,7 @@ mod tests {
                 let other: TestCodedBlock = encode_block(different, parent.config());
                 assert_ne!(other.commitment(), parent.commitment());
                 assert!(marshal.verified(parent_round, other).await);
-                start();
+                drop(recovery);
 
                 // Recovery must start even if the child never arrives.
                 while resolver.fetches().is_empty() {
@@ -1776,9 +1791,8 @@ mod tests {
             let _verify_rx = marshaled.verify(candidate_ctx, commitment).await;
             let certify_rx = marshaled.certify(round, commitment).await;
 
-            // This request is ordered after the verification wait and the certification hint
-            // in the marshal mailbox. Once it returns, the one-shot buffer hit and eviction have
-            // both occurred.
+            // This request follows the verifier's subscription in the marshal mailbox.
+            // By the time it returns, the lookup has consumed the transient entry.
             marshal.get_processed().await;
             assert!(
                 !buffer.contains(commitment),

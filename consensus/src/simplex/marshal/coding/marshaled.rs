@@ -34,10 +34,12 @@
 //! that the block's embedded context matches the consensus context before allowing the block to be
 //! certified. If certification fails, the voter can still emit a nullify vote to advance the view.
 //!
-//! A certificate can form for a block this participant was never asked to verify. Certification
-//! then recovers the block and verifies it under its embedded context, so the application can be
-//! asked to verify more than one block of a round. Certifying a block stops the verification of
-//! any conflicting block of its round, since at most one block of a round is notarized.
+//! With a pending verifier, certification can wait for one decode already in progress for
+//! the same commitment before fetching the block. Without a verification task, certification
+//! can fetch a missing block by round immediately and verify it under its embedded context.
+//! The node may have restarted or verified a different proposal in the same round.
+//! The application may therefore verify more than one block in a round. Certifying a block
+//! stops verification of any conflicting block in that round.
 //!
 //! # Usage
 //!
