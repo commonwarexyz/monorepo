@@ -79,8 +79,8 @@ impl<E: Clock + Metrics> Limiter<E> {
         }
         self.attempts += 1;
 
-        // Check whether the IP exceeds its rate limit. An attempt over this limit does not
-        // charge the subnet, so an IP spends no more of the subnet quota than its own quota.
+        // Reject over-quota IPs before charging the subnet, so one IP can spend at most its own
+        // allowance from the subnet quota
         if self.ip_rate_limiter.check_key(&ip).is_err() {
             self.ip_rate_limited.inc();
             debug!(?ip, "ip exceeded handshake rate limit");
@@ -195,13 +195,13 @@ mod tests {
             let quota = Quota::per_hour(NZU32!(1));
             let mut limiter = Limiter::new(&context, NZU32!(8), quota, quota);
 
-            // A neighbor is rejected because the subnet quota is already spent
+            // The first IP uses the subnet's only cell, so the limiter rejects its neighbor
             assert!(limiter.try_acquire(ipv4(10, 0, 0, 1)).is_some());
             let neighbor = ipv4(10, 0, 0, 2);
             assert!(limiter.try_acquire(neighbor).is_none());
             assert_eq!(limiter.subnet_rate_limited.get(), 1);
 
-            // The rejected attempt spent the cell of its IP
+            // The rejected attempt used the neighbor's only IP cell
             assert!(limiter.try_acquire(neighbor).is_none());
             assert_eq!(limiter.ip_rate_limited.get(), 1);
             assert_eq!(limiter.subnet_rate_limited.get(), 1);
