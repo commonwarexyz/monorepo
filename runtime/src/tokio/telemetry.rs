@@ -15,7 +15,7 @@ use axum::{
 use cfg_if::cfg_if;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
-use tracing::Level;
+use tracing::{Level, Subscriber};
 use tracing_subscriber::{
     Layer, Registry, filter::filter_fn, fmt::MakeWriter, layer::SubscriberExt,
 };
@@ -33,26 +33,12 @@ pub struct Logs {
     pub json: bool,
 }
 
-/// Initialize telemetry with the given configuration.
-///
-/// If `metrics` is provided, starts serving metrics at the given address at `/metrics`.
-/// If `traces` is provided, enables OpenTelemetry trace export. When `None`, span
-/// callsites in the runtime-provided subscriber are disabled and only log events
-/// are emitted (per [`Logs::level`]).
-pub fn init(context: Context, logs: Logs, metrics: Option<SocketAddr>, traces: Option<Config>) {
-    init_with_writer(context, logs, metrics, traces, std::io::stdout);
-}
-
-/// Initialize telemetry as [init] does, with logs written to `writer`.
-fn init_with_writer<W>(
-    context: Context,
-    logs: Logs,
-    metrics: Option<SocketAddr>,
-    traces: Option<Config>,
-    writer: W,
-) where
+/// Create the subscriber that [init] sets, with logs written to `writer`.
+fn subscriber<W>(logs: &Logs, traces: Option<Config>, writer: W) -> impl Subscriber + Send + Sync
+where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
+    let level = logs.level;
     // Create fmt layer for logging
     let log_layer = tracing_subscriber::fmt::layer()
         .with_line_number(true)
@@ -69,7 +55,7 @@ fn init_with_writer<W>(
     let log_layer = match &traces {
         None => log_layer
             .with_filter(filter_fn(move |metadata| {
-                !metadata.is_span() && *metadata.level() <= logs.level
+                !metadata.is_span() && *metadata.level() <= level
             }))
             .boxed(),
         Some(_) => log_layer
@@ -105,13 +91,24 @@ fn init_with_writer<W>(
             // rejects a callsite. Thus it rejects all callsites above the log level.
             // The log filter above accepts `enabled!` checks, which are not spans.
             let registry = Registry::default()
-                .with(tracing_subscriber::filter::LevelFilter::from_level(logs.level))
+                .with(tracing_subscriber::filter::LevelFilter::from_level(level))
                 .with(log_layer)
                 .with(trace_layer);
         }
     }
 
+    registry
+}
+
+/// Initialize telemetry with the given configuration.
+///
+/// If `metrics` is provided, starts serving metrics at the given address at `/metrics`.
+/// If `traces` is provided, enables OpenTelemetry trace export. When `None`, span
+/// callsites in the runtime-provided subscriber are disabled and only log events
+/// are emitted (per [`Logs::level`]).
+pub fn init(context: Context, logs: Logs, metrics: Option<SocketAddr>, traces: Option<Config>) {
     // Set the global subscriber
+    let registry = subscriber(&logs, traces, std::io::stdout);
     tracing::subscriber::set_global_default(registry).expect("Failed to set subscriber");
 
     // Expose metrics over HTTP
@@ -155,7 +152,6 @@ fn init_with_writer<W>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Runner as _, tokio::Runner};
     use std::{
         io,
         sync::atomic::{AtomicUsize, Ordering},
@@ -177,12 +173,11 @@ mod tests {
                 io::sink()
             }
         };
-        Runner::default().start(|context| async move {
-            let logs = Logs {
-                level: Level::INFO,
-                json: false,
-            };
-            init_with_writer(context, logs, None, None, writer);
+        let logs = Logs {
+            level: Level::INFO,
+            json: false,
+        };
+        tracing::subscriber::with_default(subscriber(&logs, None, writer), || {
             for i in 0..3 {
                 assert!(!tracing::enabled!(Level::DEBUG));
                 tracing::info!(i, "after debug check");
