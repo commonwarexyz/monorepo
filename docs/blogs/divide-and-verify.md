@@ -1,6 +1,6 @@
 ---
 title: "Divide and Verify"
-description: "Can we use the fault tolerance of consensus to distribute signature verification across validators? For SLH-DSA-128s, we cut the average download per validator from 7,856 to 3,282 bytes without changing how users sign."
+description: "We leverage the fault tolerance of consensus to distribute signature verification across validators. For SLH-DSA-128s, we cut the average download and verification time by up to 2.5× without changing how users sign."
 date: "TBD"
 published-time: "2026-12-31T00:00:00Z"
 modified-time: "2026-12-31T00:00:00Z"
