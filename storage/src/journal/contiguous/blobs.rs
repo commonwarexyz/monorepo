@@ -520,15 +520,13 @@ impl<B: RBlob> Warm<B> {
     }
 
     /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Sealed::warm]), recording each read.
+    /// read per blob (see [Sealed::warm]), recording each read as it finishes.
     pub(super) async fn run(self) {
-        let reads = self
-            .groups
-            .into_iter()
-            .map(|(blob, ranges)| async move { blob.warm(&ranges).await });
-        for result in future::join_all(reads).await {
-            self.metrics.record(result);
-        }
+        let metrics = &self.metrics;
+        let reads = self.groups.into_iter().map(|(blob, ranges)| async move {
+            metrics.record(blob.warm(&ranges).await);
+        });
+        future::join_all(reads).await;
     }
 }
 
