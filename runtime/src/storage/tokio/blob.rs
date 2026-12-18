@@ -1,3 +1,5 @@
+#[cfg(target_os = "linux")]
+use crate::storage::{preadv2, pwritev2};
 use crate::{
     Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     storage::{
@@ -397,27 +399,16 @@ impl Blob {
             let Ok(position) = libc::off_t::try_from(offset) else {
                 return Self::read_exact_cached(file, buf, offset);
             };
-            let iovec = libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            };
-            // SAFETY: `file` owns a valid fd for this call. `iovec` describes the exclusive
-            // writable destination borrowed for the duration of the syscall.
-            let ret = unsafe {
-                libc::preadv2(file.as_raw_fd(), &iovec, 1, position, libc::RWF_DONTCACHE)
-            };
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            let bytes_read = match preadv2(file, buf, position, libc::RWF_DONTCACHE) {
+                Ok(bytes_read) => bytes_read,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    if cache.retry_cached(&file.dont_cache_supported, &err, true) {
+                        return Self::read_exact_cached(file, buf, offset);
+                    }
+                    return Err(err.into());
                 }
-                if cache.retry_cached(&file.dont_cache_supported, &err, true) {
-                    return Self::read_exact_cached(file, buf, offset);
-                }
-                return Err(err.into());
-            }
-
-            let bytes_read = ret as usize;
+            };
             if bytes_read == 0 {
                 return Err(Error::BlobInsufficientLength);
             }
@@ -541,18 +532,13 @@ impl Blob {
             cfg_if! {
                 if #[cfg(target_os = "linux")] {
                     let attempted_dont_cache = cache.is_disabled(&file.dont_cache_supported);
-                    // SAFETY: `IoSlice` is ABI-compatible with `libc::iovec` on Unix.
-                    // `io_slices` points to valid readable buffers held alive for this syscall.
-                    let ret = unsafe {
-                        libc::pwritev2(
-                            file.as_raw_fd(),
-                            io_slices.as_ptr().cast::<libc::iovec>(),
-                            io_slices_len as i32,
-                            position,
-                            flags.unwrap_or(0)
-                                | if attempted_dont_cache { libc::RWF_DONTCACHE } else { 0 },
-                        )
-                    };
+                    let result = pwritev2(
+                        file,
+                        &io_slices[..io_slices_len],
+                        position,
+                        flags.unwrap_or(0)
+                            | if attempted_dont_cache { libc::RWF_DONTCACHE } else { 0 },
+                    );
                 } else {
                     let _ = &cache;
                     let attempted_dont_cache = false;
@@ -568,23 +554,21 @@ impl Blob {
                             position,
                         )
                     };
+                    let result = usize::try_from(ret).map_err(|_| std::io::Error::last_os_error());
                 }
             }
 
-            if ret < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            let bytes_written = match result {
+                Ok(bytes_written) => bytes_written,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    // Retry normally and stop requesting an unsupported cache-bypass hint.
+                    if cache.retry_cached(&file.dont_cache_supported, &err, attempted_dont_cache) {
+                        continue;
+                    }
+                    return Err(err.into());
                 }
-
-                // Retry normally and stop requesting an unsupported cache-bypass hint.
-                if cache.retry_cached(&file.dont_cache_supported, &err, attempted_dont_cache) {
-                    continue;
-                }
-                return Err(err.into());
-            }
-
-            let bytes_written = ret as usize;
+            };
             if bytes_written == 0 {
                 return Err(Error::WriteFailed);
             }
