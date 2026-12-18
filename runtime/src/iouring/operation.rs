@@ -50,13 +50,48 @@ enum State {
         /// Permanent observation path once forwarding is requested.
         receiver: Option<oneshot::Receiver<Result<RequestOutput, Error>>>,
     },
-    /// Request handed to the blocking I/O worker.
+    /// Request handed to its owning worker through the mailbox.
     Proxied(Proxied),
     /// Request rejected by a closing worker, or by a blocking I/O worker that
     /// has failed, with closure not yet observed.
     Closed,
     /// Observation completed or released, with no cancellation identity retained.
     Done,
+}
+
+/// Identifies the driver that should admit a request across polls.
+/// The weak mailbox lets the worker shut down before registration.
+pub(crate) struct Origin(Weak<Mailbox>);
+
+impl Origin {
+    /// Capture the current worker's mailbox if it owns a driver.
+    /// Return `None` on a ringless worker or outside the runtime.
+    pub(crate) fn capture() -> Option<Self> {
+        Local::with_current(|local| {
+            local
+                .filter(|local| local.has_driver())
+                .map(|local| Self(Arc::downgrade(local.mailbox())))
+        })
+    }
+
+    /// Register on the captured worker, or on the current worker if no
+    /// origin was captured.
+    ///
+    /// On a different thread, send the request through the origin's mailbox.
+    /// If that worker has exited, the operation reports [Error::Closed].
+    /// Local registration follows [Operation::register] and requires a worker.
+    #[inline]
+    pub(crate) fn register(origin: Option<&Self>, request: Request) -> Operation {
+        if let Some(Self(mailbox)) = origin
+            && Local::owner(mailbox).is_none()
+        {
+            let state =
+                Proxied::register_on(request, mailbox).map_or(State::Closed, State::Proxied);
+            return Operation { state };
+        }
+
+        Operation::register(request)
+    }
 }
 
 /// Handle to an I/O request registered on a worker.

@@ -57,7 +57,7 @@ pub enum Message {
     /// Stop observing an admitted operation or retained result, for an
     /// operation dropped on another thread.
     Cancel(WaiterId),
-    /// A message of the blocking I/O handoff (see [`proxy`]).
+    /// A request or release handed over by another thread (see [`proxy`]).
     Proxy(proxy::Message),
 }
 

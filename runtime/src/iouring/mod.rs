@@ -35,8 +35,8 @@
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
 //! worker with its pool, a thread with a ring of its own outside the blocking
 //! thread limit, which performs the ring-backed I/O of every blocking task
-//! until the runner shuts down. Storage namespace operations (open, scan, and
-//! removal), binds, and accepts that find a connection waiting run
+//! until the runner shuts down. Uncontended directory operations, binds,
+//! and accepts that find a connection waiting run
 //! synchronously on the blocking thread itself. Like a pool worker's failure, a
 //! failure of the blocking I/O worker fails the runner, and so does a panic in
 //! a waker or buffer destructor that it runs for a blocking task's I/O.
@@ -68,6 +68,14 @@
 //! handles, supervision, and metrics are also synchronized across threads.
 //!
 //! # Storage
+//!
+//! Pool workers submit namespace operations, predecessor flushes, direct
+//! opens and descriptor closes to the blocking thread pool. Blocking and
+//! dedicated tasks can run uncontended calls inline. Waiting for a turn
+//! continues independently of the caller. When all blocking tasks are
+//! occupied, the pool can use one more ringless thread for storage (see
+//! [Config::with_max_blocking_threads]). Shutdown drains submitted work,
+//! including closes triggered by retiring the last I/O requests.
 //!
 //! Failures while synchronizing blob contents, including during
 //! [SYNC](crate::WriteOptions::SYNC) writes, are retained across opens of the
@@ -119,10 +127,10 @@
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
 //! Dedicated and blocking tasks still running can register I/O until they end.
-//! The first poll registers an I/O request with its worker. Registered storage
-//! writes, syncs, and resizes run to completion even if their futures are
-//! dropped while still queued. For pending reads and network operations,
-//! dropping the future or closing the worker requests cancellation.
+//! A first uncached read can await a direct descriptor before registering
+//! its reads. Registered storage writes, syncs, and resizes run to completion
+//! even if dropped while queued. Dropping a pending read or network operation
+//! or closing its worker requests cancellation.
 //!
 //! Shutdown waits for all workers to finish runtime cleanup and failure
 //! publication, including the blocking I/O worker, with no timeout. The runner
@@ -156,4 +164,8 @@ mod spinner;
 mod wheel;
 
 pub use runtime::{Config, Context, Runner};
+pub(crate) use runtime::{
+    Shared as Runtime,
+    blocking::{offload, storage_pool},
+};
 pub use spinner::Config as SpinnerConfig;

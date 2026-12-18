@@ -2,7 +2,7 @@
 //!
 //! The open's handle and every request issued through it hold the same [`Shared`], so the file, the
 //! directory hold and the open's durability accounting live until the handle is dropped and the
-//! kernel has finished with the file. Dropping the last reference performs no I/O. It records what
+//! kernel has finished with the file. Dropping the last reference never flushes. It records what
 //! the open left unflushed, and the failure it retains if any, and the next open of the blob
 //! settles that before it returns ([`Shared::settle_predecessor`]).
 //!
@@ -19,9 +19,6 @@
 //! the cache bypass hint is still worth submitting. The adapter opens the descriptor
 //! ([`Shared::open_direct`]), and a direct read takes it from the open that it retains
 //! ([`Shared::direct_file`]), so the descriptor outlives the read.
-//!
-//! This module imports nothing from `crate::iouring`, so the engine's requests use it without the
-//! engine and the storage adapter importing each other.
 
 use crate::{
     Error,
@@ -32,7 +29,11 @@ use crate::{
     },
 };
 use commonware_formatting::hex;
-use commonware_utils::sync::AsyncMutex;
+use commonware_utils::{
+    channel::oneshot,
+    futures::Shared as SharedFuture,
+    sync::{AsyncMutex, Mutex},
+};
 use once_cell::sync::OnceCell;
 use std::{
     fs::File,
@@ -47,14 +48,17 @@ use std::{
 ///
 /// Every request issued through the open retains it, so it carries the directory hold into the
 /// ring and keeps the open's settlement pending until the kernel has finished with the file.
-/// Dropping the last reference performs no I/O: it records what the open left unflushed for the
+/// Dropping the last reference never flushes. It records what the open left unflushed for the
 /// next open of the blob to establish before that open returns.
 pub(crate) struct Shared {
     /// The `O_DIRECT` descriptor on `file`'s inode, memoized by [open_direct]. Empty until an open
     /// succeeds or is rejected, and `None` once the filesystem rejected direct I/O for this open.
     /// Declared before `file` so both descriptors close before the hold is released.
     direct: OnceCell<Option<File>>,
-    file: Held,
+    /// One descriptor job for all concurrent first reads. The job clears
+    /// this before delivery so a temporary failure can be retried.
+    opening: Mutex<Option<SharedFuture<oneshot::Receiver<bool>>>>,
+    file: Option<Held>,
     tracker: Tracker,
     /// Serializes kernel durability operations through terminal accounting.
     /// Only driver-owned futures may wait on this mutex. Permits are released while
@@ -71,15 +75,24 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        let Some(sender) = self.promise.take() else {
-            return;
-        };
-        self.pending.settle(
-            &self.key,
-            sender,
-            self.tracker.is_dirty(),
-            self.tracker.failure(),
-        );
+        // The last request has finished. Publish its durability state now
+        // so a successor can proceed independently of descriptor cleanup.
+        if let Some(sender) = self.promise.take() {
+            self.pending.settle(
+                &self.key,
+                sender,
+                self.tracker.is_dirty(),
+                self.tracker.failure(),
+            );
+        }
+
+        if let Some(pool) = crate::iouring::storage_pool() {
+            // Preserve field drop order in the job. Held drops the buffered
+            // file and then the directory hold, so the direct file goes first.
+            let direct = self.direct.take();
+            let held = self.file.take();
+            pool.retire(move || drop((direct, held)));
+        }
     }
 }
 
@@ -88,7 +101,8 @@ impl Shared {
     pub(super) fn new(file: File, hold: Arc<Hold>, generation: &Generation) -> Arc<Self> {
         Arc::new(Self {
             direct: OnceCell::new(),
-            file: Held::new(file, hold),
+            opening: Mutex::default(),
+            file: Some(Held::new(file, hold)),
             tracker: Tracker::default(),
             durability: Arc::new(AsyncMutex::new(())),
             pending: generation.pending.clone(),
@@ -208,6 +222,7 @@ impl Shared {
             return Err(error);
         }
         let dirty = self.tracker.is_dirty();
+
         #[cfg(test)]
         if !dirty {
             self.tracker.skip_sync();
@@ -215,6 +230,7 @@ impl Shared {
             self.tracker.poison(&error);
             return Err(error);
         }
+
         Ok(dirty)
     }
 
@@ -242,16 +258,16 @@ impl Shared {
 
     /// Establish a settled predecessor's debt through this open's file.
     ///
-    /// This runs on the calling worker: the predecessor already finished, so no ring request
-    /// can be lost to a dropped open or rejected by a closing worker.
+    /// Once dispatched, the flush publishes its outcome even if the caller goes away.
     fn complete(&self) -> Result<(), Error> {
         #[cfg(test)]
         self.pending.before_complete();
+
         let (partition, name) = &self.key;
         let result = self
-            .file
             .sync_data()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()));
+
         #[cfg(test)]
         let result = self.pending.take_flush_failure().map_or(result, Err);
 
@@ -259,16 +275,65 @@ impl Shared {
         if let Err(error) = &result {
             self.tracker.poison(error);
         }
+
         #[cfg(test)]
         if result.is_ok() {
             self.pending.completed();
         }
+
         result
     }
 
     /// Return the direct descriptor, opening it with [open_direct] on first use.
     pub(super) fn open_direct(&self) -> Option<&File> {
-        open_direct(&self.direct, &self.file)
+        open_direct(&self.direct, self)
+    }
+
+    /// Have concurrent cold reads observe one job. The job owns the open
+    /// until completion, independent of which readers keep polling.
+    pub(super) async fn prepare_direct(self: &Arc<Self>) -> bool {
+        let Some(pool) = crate::iouring::storage_pool() else {
+            return self.open_direct().is_some();
+        };
+
+        // Build the channel outside the lock since tracing can reenter.
+        let (send, receive) = oneshot::channel();
+        let (wait, submit) = {
+            let mut opening = self.opening.lock();
+            if let Some(ready) = self.direct_status() {
+                return ready;
+            }
+            // Only the reader that installs the receiver submits a job.
+            // Later readers can join it before the job even starts.
+            let submit = opening.is_none();
+            let wait = opening.get_or_insert_with(|| SharedFuture::new(receive));
+            (wait.clone(), submit)
+        };
+
+        if submit {
+            let shared = self.clone();
+            pool.submit_job(move |admitted| {
+                let ready = admitted.is_ok() && shared.open_direct().is_some();
+
+                // A transient error leaves the descriptor undecided. Allow
+                // the next reader to retry, dropping the waiter outside the lock.
+                let wait = shared.opening.lock().take();
+                drop(wait);
+
+                // Release the job's file reference before waking any reader.
+                drop(shared);
+                let _ = send.send(ready);
+            });
+        }
+
+        // A reader can move to an executor with a depleted cooperative
+        // budget. It must not postpone an already delivered result.
+        tokio::task::unconstrained(wait).await.unwrap_or(false)
+    }
+
+    /// A cached direct descriptor decision, including a permanent rejection.
+    pub(super) fn direct_status(&self) -> Option<bool> {
+        self.direct.get().map(Option::is_some)
     }
 
     /// Return the direct descriptor if it is already open.
@@ -281,7 +346,7 @@ impl Deref for Shared {
     type Target = File;
 
     fn deref(&self) -> &File {
-        &self.file
+        self.file.as_ref().expect("the file is taken only at drop")
     }
 }
 
@@ -294,7 +359,8 @@ mod tests {
         pub(crate) fn detached(file: File, hold: Arc<Hold>) -> Arc<Self> {
             Arc::new(Self {
                 direct: OnceCell::new(),
-                file: Held::new(file, hold),
+                opening: Mutex::default(),
+                file: Some(Held::new(file, hold)),
                 tracker: Tracker::default(),
                 durability: Arc::new(AsyncMutex::new(())),
                 pending: Arc::new(Pending::default()),

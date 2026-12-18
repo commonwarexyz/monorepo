@@ -44,6 +44,8 @@ pub(crate) struct Pending {
 #[cfg(test)]
 #[derive(Default)]
 pub(super) struct Hooks {
+    /// Pause at one step of an open or removal, independently of the close hook.
+    checkpoint: Mutex<Option<Checkpoint>>,
     /// Number of flushes an open performed to establish a settled predecessor's debt.
     pub(super) completions: AtomicU64,
     /// Report that the next completion is about to flush the file, then pause it.
@@ -68,6 +70,14 @@ pub(super) struct Hooks {
     /// Pause the next removal that kept a blob open across its unlink once it has released the
     /// namespace, before it closes the blob.
     pub(super) before_close: Mutex<Option<(OneshotSender<()>, MpscReceiver<()>)>>,
+}
+
+/// Pause a namespace sequence at a specific syscall boundary.
+#[cfg(test)]
+struct Checkpoint {
+    step: &'static str,
+    entered: OneshotSender<()>,
+    resume: MpscReceiver<()>,
 }
 
 /// Tracks one name's latest open, outstanding settlement, and retained durability state.
@@ -143,17 +153,21 @@ impl Pending {
         if !existing {
             self.forget(partition, Some(name));
         }
+
         #[cfg(test)]
         if let Some((entered, released)) = self.test.before_admit.lock().take() {
             let _ = entered.send(());
             let _ = released.recv();
         }
+
         let key = (partition.to_owned(), name.to_vec());
         let mut entries = self.entries.lock();
         let entry = entries.entry(key.clone()).or_default();
         let live = entry.identity.strong_count() != 0;
+
         #[cfg(test)]
         self.observe_identity(&entry.identity);
+
         if live {
             return Err(Error::BlobAlreadyOpen(partition.to_owned(), hex(name)));
         }
@@ -313,6 +327,38 @@ impl Pending {
 
 #[cfg(test)]
 impl Pending {
+    /// Arm a one-shot pause for the io_uring cancellation tests. The receiver
+    /// reports arrival and sending or dropping the sender resumes the job.
+    #[cfg(target_os = "linux")]
+    pub(super) fn pause_at(&self, step: &'static str) -> (oneshot::Receiver<()>, MpscSender<()>) {
+        let (entered, entering) = oneshot::channel();
+        let (release, resume) = mpsc::channel();
+        *self.test.checkpoint.lock() = Some(Checkpoint {
+            step,
+            entered,
+            resume,
+        });
+        (entering, release)
+    }
+
+    /// Take the matching hook before waiting so other operations can proceed.
+    pub(super) fn checkpoint(&self, step: &'static str) {
+        let hook = self
+            .test
+            .checkpoint
+            .lock()
+            .take_if(|hook| hook.step == step);
+        if let Some(hook) = hook {
+            let _ = hook.entered.send(());
+
+            if let Err(mpsc::RecvTimeoutError::Timeout) =
+                hook.resume.recv_timeout(std::time::Duration::from_secs(10))
+            {
+                panic!("storage checkpoint timed out at {step}");
+            }
+        }
+    }
+
     /// Report the next observed generation's strong count, then wait for release.
     fn observe_identity(&self, identity: &Weak<Generation>) {
         let hook = self.test.after_identity_observation.lock().take();
