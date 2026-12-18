@@ -631,11 +631,22 @@
 //!
 //! ## Persistence
 //!
-//! The `Voter` caches all data required to participate in consensus to avoid any disk reads on
-//! the critical path. To enable recovery, it records its own votes, verified certificates, and
-//! application certification results in a write-ahead log (WAL) implemented by [commonware_storage::journal::segmented::variable::Journal].
-//! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
-//! unverified [`types::Activity`].
+//! The voter journals its votes, verified certificates and application certification results in
+//! [commonware_storage::journal::segmented::variable::Journal]. Peer votes are never journaled.
+//! Rounds share one committee roster and retain the proposals and voting decisions they need.
+//! The resolver reads historical certificates from the records the voter publishes.
+//!
+//! ```text
+//! 1,024 views per section
+//!
+//! voter         append -> sync -> publish section -> send location
+//!                                        |                 |
+//! journal                          [section 0]             |
+//!                                        ^                 v
+//! resolver      ask for view 42 -> read(0, offset) <- index[42]
+//! ```
+//!
+//! The resolver keeps the highest finalization ready to serve.
 //!
 //! The voter writes each view to section `view / views_per_section` in the configured
 //! [partition](config::Config::partition). It syncs each iteration's appends together before
@@ -660,9 +671,9 @@
 //! listener        drop    drop    keep    keep
 //! ```
 //!
-//! The voter can relay a proposal payload ([`Plan::Propose`]), stage a handoff candidate
-//! ([`Plan::Prepare`]) or give the resolver a certificate to serve before the sync. None of these
-//! actions commits the voter to a decision it could contradict after a restart.
+//! The voter can relay a proposal payload ([`Plan::Propose`]) or stage a handoff candidate
+//! ([`Plan::Prepare`]) before sync. Neither commits the voter to a decision it could contradict
+//! after a restart.
 //!
 //! ## Pending or Final Feedback
 //!
