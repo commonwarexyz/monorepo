@@ -485,6 +485,34 @@ mod tests {
         batch_verify_rejects_identity_entry::<MinSig>();
     }
 
+    fn batch_verify_rejects_identity_public_key<V: Variant>() {
+        let (private, public) = ops::keypair::<_, V>(&mut test_rng());
+        let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
+        let signature = ops::sign_message::<V>(&private, b"test", b"message");
+
+        // The aggregate signature occupies the first of blst's eight pairing slots.
+        // Replacing the last key removes a pairing, but its signature still contributes.
+        for len in [7, 8, 9] {
+            let mut publics = vec![public; len];
+            let hashes = vec![hm; len];
+            let signatures = vec![signature; len];
+            let verify = |keys: &[V::Public]| {
+                explore(|strategy| {
+                    V::batch_verify(&mut test_rng(), keys, &hashes, &signatures, strategy).is_ok()
+                })
+            };
+            assert!(verify(&publics));
+            publics[len - 1] = V::Public::zero();
+            assert!(!verify(&publics));
+        }
+    }
+
+    #[test]
+    fn test_batch_verify_rejects_identity_public_key() {
+        batch_verify_rejects_identity_public_key::<MinPk>();
+        batch_verify_rejects_identity_public_key::<MinSig>();
+    }
+
     fn pairing_product_ignores_neutral_pairs<V: Variant>() {
         let mut rng = test_rng();
         let (private, public) = ops::keypair::<_, V>(&mut rng);
