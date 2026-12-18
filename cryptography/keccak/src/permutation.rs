@@ -403,7 +403,10 @@ pub fn permute_three<const FIRST: usize, S: ArmV9, const N: usize>(
     const { assert!(S::U64_LANES == 2 && N >= 3 && FIRST <= N - 3) };
 
     // Keep the vector pair and the third state together throughout the rounds.
-    let mut a = core::array::from_fn(|i| (simd.u64_load(&rows[i][FIRST..]), rows[i][FIRST + 2]));
+    let mut a = [(simd.u64_splat(0), 0u64); WORDS];
+    for (slot, row) in a.iter_mut().zip(rows.iter()) {
+        *slot = (simd.u64_load(&row[FIRST..]), row[FIRST + 2]);
+    }
     rounds(Hybrid(Xar(simd)), &mut a);
 
     // Leave any other streams untouched.
@@ -424,7 +427,10 @@ pub fn permute_hybrid<S: ArmV9>(
     registers: &mut [u64; WORDS],
 ) {
     // Pair corresponding words so each round can overlap the two pipelines.
-    let mut a = core::array::from_fn(|i| (vectors[i], registers[i]));
+    let mut a = [(simd.u64_splat(0), 0u64); WORDS];
+    for ((slot, &vector), &register) in a.iter_mut().zip(vectors.iter()).zip(registers.iter()) {
+        *slot = (vector, register);
+    }
     rounds(Hybrid(Xar(simd)), &mut a);
 
     // Restore the caller's two state layouts.

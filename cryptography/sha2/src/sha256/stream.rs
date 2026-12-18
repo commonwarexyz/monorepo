@@ -1,8 +1,8 @@
 use super::{
     IV, check_length,
-    message::{Job, Kernel, Run, init, load},
+    message::{compress_blocks, init, leave, load},
 };
-use commonware_simd::{Simd, dispatch};
+use commonware_simd::{Operation, Simd, dispatch};
 use core::fmt;
 use zeroize::Zeroize;
 
@@ -28,17 +28,17 @@ impl fmt::Debug for Hasher {
 
 struct Blocks<'a>(&'a mut [u32; 8], &'a [[u8; 64]]);
 
-impl Job for Blocks<'_> {
+impl<S: Simd> Operation<S> for Blocks<'_> {
     type Output = ();
 
     #[inline(always)]
-    fn run<S: Simd, K: Kernel<S>>(self, simd: S) {
+    fn portable(self, simd: S) {
         // Keep the state in registers across full blocks.
-        let mut state = [init::<_, K>(simd, self.0)];
+        let mut state = [init(simd, self.0)];
         for block in self.1 {
-            state = K::compress::<1, false>(simd, &state, [load(simd, block)]);
+            state = compress_blocks::<_, 1, false>(simd, &state, [load(simd, block)]);
         }
-        let [lo, hi] = K::leave(simd, state[0]);
+        let [lo, hi] = leave(simd, state[0]);
         simd.u32x4_store(lo, self.0);
         simd.u32x4_store(hi, &mut self.0[4..]);
     }
@@ -81,17 +81,14 @@ impl Hasher {
             if used + n < 64 {
                 return self;
             }
-            dispatch(Run(Blocks(
-                &mut self.state,
-                core::slice::from_ref(&self.block),
-            )));
+            dispatch(Blocks(&mut self.state, core::slice::from_ref(&self.block)));
             input = &input[n..];
         }
 
         // Retain only the tail. Its length is the low six bits of the byte count.
         let (blocks, tail) = input.as_chunks::<64>();
         if !blocks.is_empty() {
-            dispatch(Run(Blocks(&mut self.state, blocks)));
+            dispatch(Blocks(&mut self.state, blocks));
         }
         self.block[..tail.len()].copy_from_slice(tail);
         self
@@ -136,7 +133,7 @@ fn finish(mut state: [u32; 8], tail: &mut [[u8; 64]; 2], used: usize, bytes: u64
     tail[last][56..].copy_from_slice(&(bytes << 3).to_be_bytes());
 
     // Emit the chaining words in digest order.
-    dispatch(Run(Blocks(&mut state, &tail[..=last])));
+    dispatch(Blocks(&mut state, &tail[..=last]));
     let mut out = [0u8; 32];
     for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(state) {
         *dst = word.to_be_bytes();

@@ -1,48 +1,58 @@
-//! Durability helpers for marshal's deferred syncs: the fatal policy for
-//! awaiting durable syncs, and the gate that defers application dispatch
-//! until finalized-archive writes are durable.
+//! Marshal defers block delivery until both finalized stores report durability.
 //!
-//! A marshal write starts its fsync eagerly: the archive spawns the sync and returns a
-//! [`Handle`] that only observes completion. The storage layer already makes those handles
-//! safe to share and drop: every observer of a sync sees the same result, later operations
-//! on the same store wait for (and re-surface the failure of) an in-flight sync, and a
-//! duplicate put returns a handle that still covers the original write. What remains for
-//! marshal is the failure policy: a sync failure is fatal to local storage state and must
-//! never become a recoverable verdict.
+//! Each sync covers earlier writes, even if the caller dropped their handles. A [`Handle`] observes
+//! the result of work already submitted. An interrupted sync leaves delivery blocked. A storage
+//! failure is fatal because consensus cannot treat lost local state as a rejection.
 
 use crate::types::{Height, Round};
 use commonware_runtime::{Error, Handle};
+use futures::FutureExt as _;
 use std::{collections::BTreeMap, future::Future};
-use tracing::debug;
+use tracing::{Instrument as _, debug, info_span};
 
 /// Applies marshal's fatal policy when awaiting a durable-sync [`Handle`].
 pub(crate) trait Durable {
-    /// Resolves `true` once the sync is durable. A real sync failure panics (annotated
-    /// with `name` and `round`) rather than resolving: converting it into a `false`
-    /// verdict would let consensus treat lost local state as a live rejection. Resolves
-    /// `false` only when the runtime is shutting down (the handle was closed or aborted
-    /// before the sync resolved), so the caller reports "not durable" and abandons the
-    /// work.
-    fn durable(self, round: Round, name: &'static str) -> impl Future<Output = bool> + Send;
+    /// Reports durability or shutdown. A storage failure panics because consensus
+    /// must never treat lost local state as a live rejection.
+    fn durable(self, round: Round, name: &'static str)
+    -> impl Future<Output = bool> + Send + Unpin;
 }
 
 impl Durable for Handle<()> {
-    #[tracing::instrument(
-        name = "marshal.durable",
-        level = "info",
-        skip_all,
-        fields(round = %round, name = name)
-    )]
-    async fn durable(self, round: Round, name: &'static str) -> bool {
-        match self.await {
+    fn durable(
+        self,
+        round: Round,
+        name: &'static str,
+    ) -> impl Future<Output = bool> + Send + Unpin {
+        wait(self, Some(round), name)
+    }
+}
+
+/// A floor or repair can flush several rounds together. Only a sync triggered
+/// by a particular round carries it in the diagnostic.
+pub(super) fn wait(
+    handle: Handle<()>,
+    round: Option<Round>,
+    name: &'static str,
+) -> impl Future<Output = bool> + Send + Unpin {
+    let span = info_span!(
+        "marshal.durable",
+        round = round.map(tracing::field::display),
+        name
+    );
+    handle
+        .map(move |result| match result {
             Ok(()) => true,
             Err(Error::Closed | Error::Aborted) => {
                 debug!(name, "runtime shutdown before sync completed");
                 false
             }
-            Err(e) => panic!("failed to sync {name} at {round}: {e}"),
-        }
-    }
+            Err(e) => round.map_or_else(
+                || panic!("{name} sync must succeed: {e}"),
+                |round| panic!("failed to sync {name} at {round}: {e}"),
+            ),
+        })
+        .instrument(span)
 }
 
 /// Defers application dispatch of finalized-archive writes until a sync

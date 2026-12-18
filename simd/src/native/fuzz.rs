@@ -468,6 +468,10 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
     let b: [u64; 2] = u.arbitrary()?;
     clmul(n, e, &a, &b);
     assert_eq!(
+        longs(n, n.u64_eq(n.u64_load(&a), n.u64_load(&b))),
+        longs(e, e.u64_eq(e.u64_load(&a), e.u64_load(&b)))
+    );
+    assert_eq!(
         longs(n, n.u64_ext(n.u64_load(&a), n.u64_load(&b))),
         longs(e, e.u64_ext(e.u64_load(&a), e.u64_load(&b))),
     );
@@ -514,6 +518,10 @@ pub fn neon<N: Neon, E: Neon>(n: N, e: E, u: &mut Unstructured<'_>) -> arbitrary
         a[0] = 1 << 31;
         b[0] = 1 << 31;
     }
+    assert_eq!(
+        words(n, n.u32_eq(n.u32_load(&a), n.u32_load(&b))),
+        words(e, e.u32_eq(e.u32_load(&a), e.u32_load(&b)))
+    );
     assert_eq!(
         words(n, n.u32_doubling_mul_high(n.u32_load(&a), n.u32_load(&b))),
         words(e, e.u32_doubling_mul_high(e.u32_load(&a), e.u32_load(&b)))
@@ -651,6 +659,7 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
     let nb = n.u32_load(&b);
     let ea = e.u32_load(&a);
     let eb = e.u32_load(&b);
+    assert_eq!(n.u32_eq_mask(na, nb), e.u32_eq_mask(ea, eb));
     assert_eq!(
         words(n, n.u32_shuffle128::<0>(na)),
         words(e, e.u32_shuffle128::<0>(ea))
@@ -737,6 +746,7 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         let c: [u64; 8] = u.arbitrary()?;
         let (na, nb, nc) = (n.u64_load(&a), n.u64_load(&b), n.u64_load(&c));
         let (ea, eb, ec) = (e.u64_load(&a), e.u64_load(&b), e.u64_load(&c));
+        assert_eq!(n.u64_eq_mask(na, nb), e.u64_eq_mask(ea, eb));
         macro_rules! ternary64 { ($($m:literal),*) => { $(
             assert_eq!(longs(n, n.u64_ternary::<$m>(na, nb, nc)), longs(e, e.u64_ternary::<$m>(ea, eb, ec)));
         )* }; }

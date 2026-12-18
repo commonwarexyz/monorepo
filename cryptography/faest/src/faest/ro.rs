@@ -23,40 +23,59 @@ const fn shake_rate(lambda: usize) -> usize {
     if lambda == 128 { SHAKE128 } else { SHAKE256 }
 }
 
-trait KeccakBackend: Copy {
-    type Simd: Simd;
+/// Number of states in one batch of independent hashes.
+struct BatchStreams;
 
-    /// Number of states in one batch of independent hashes.
-    const BATCH_STREAMS: usize;
-
-    /// Number of pairs of H5 inputs to process together for the prover.
-    const H5_PROVER_PAIRS: usize;
-
-    fn simd(self) -> Self::Simd;
-
-    fn permute_streams(self, states: &mut [[u64; STREAMS]; KECCAK_WORDS], count: usize);
-}
-
-#[derive(Clone, Copy)]
-struct PortableKeccak<S: Simd>(S);
-
-impl<S: Simd> KeccakBackend for PortableKeccak<S> {
-    type Simd = S;
-    const BATCH_STREAMS: usize = S::U64_LANES;
-    const H5_PROVER_PAIRS: usize = if S::U64_LANES >= 2 {
-        S::U64_LANES / 2
-    } else {
-        1
-    };
+impl<S: Simd> Operation<S> for BatchStreams {
+    type Output = usize;
 
     #[inline(always)]
-    fn simd(self) -> S {
-        self.0
+    fn portable(self, _: S) -> usize {
+        S::U64_LANES
     }
 
     #[inline(always)]
-    fn permute_streams(self, states: &mut [[u64; STREAMS]; KECCAK_WORDS], count: usize) {
-        let simd = self.0;
+    fn arm_v9(self, _: S) -> usize
+    where
+        S: ArmV9,
+    {
+        3
+    }
+}
+
+/// Number of pairs of H5 inputs to process together for the prover.
+struct H5ProverPairs;
+
+impl<S: Simd> Operation<S> for H5ProverPairs {
+    type Output = usize;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> usize {
+        if S::U64_LANES >= 2 {
+            S::U64_LANES / 2
+        } else {
+            1
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> usize
+    where
+        S: ArmV9,
+    {
+        3
+    }
+}
+
+/// Permutes the first `count` independent Keccak states in `states`.
+struct PermuteStreams<'a>(&'a mut [[u64; STREAMS]; KECCAK_WORDS], usize);
+
+impl<S: Simd> Operation<S> for PermuteStreams<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let Self(states, count) = self;
         const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
         for first in (0..count).step_by(S::U64_LANES) {
             let mut a = [simd.u64_splat(0); KECCAK_WORDS];
@@ -69,24 +88,13 @@ impl<S: Simd> KeccakBackend for PortableKeccak<S> {
             }
         }
     }
-}
-
-#[derive(Clone, Copy)]
-struct ArmV9Keccak<S: ArmV9>(S);
-
-impl<S: ArmV9> KeccakBackend for ArmV9Keccak<S> {
-    type Simd = S;
-    const BATCH_STREAMS: usize = 3;
-    const H5_PROVER_PAIRS: usize = 3;
 
     #[inline(always)]
-    fn simd(self) -> S {
-        self.0
-    }
-
-    #[inline(always)]
-    fn permute_streams(self, states: &mut [[u64; STREAMS]; KECCAK_WORDS], count: usize) {
-        let simd = self.0;
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        let Self(states, count) = self;
 
         // Process triples as a vector pair and one independent scalar state.
         let mut first = 0usize;
@@ -242,8 +250,7 @@ pub(crate) fn h4(iv_pre: &[u8; IV_SIZE], mu: &[u8], lambda: usize) -> [u8; IV_SI
 
 mod h1 {
     use super::{
-        ArmV9Keccak, DOMAIN_H1, KECCAK_WORDS, KeccakBackend, MAX_LAMBDA_BYTES, PortableKeccak,
-        SHAKE_PAD, SHAKE128, STREAMS, keccak, shake_rate,
+        DOMAIN_H1, KECCAK_WORDS, MAX_LAMBDA_BYTES, SHAKE_PAD, SHAKE128, STREAMS, keccak, shake_rate,
     };
     use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 
@@ -266,15 +273,16 @@ mod h1 {
         out: &'a mut [[u8; MAX_LAMBDA_BYTES * 2]],
     }
 
-    impl H1BatchOp<'_> {
+    impl<S: Simd> Operation<S> for H1BatchOp<'_> {
+        type Output = ();
+
         #[inline(always)]
-        fn run<B: KeccakBackend>(self, backend: B) {
+        fn portable(self, simd: S) {
             if self.inputs.is_empty() {
                 return;
             }
-            let simd = backend.simd();
-            let lanes = B::Simd::U64_LANES;
-            const { assert!(STREAMS.is_multiple_of(B::Simd::U64_LANES)) };
+            let lanes = S::U64_LANES;
+            const { assert!(STREAMS.is_multiple_of(S::U64_LANES)) };
             let rate = shake_rate(self.lambda);
             let rate_words = rate / 8;
             let out_len = 2 * (self.lambda / 8);
@@ -397,15 +405,6 @@ mod h1 {
                 base += count;
             }
         }
-    }
-
-    impl<S: Simd> Operation<S> for H1BatchOp<'_> {
-        type Output = ();
-
-        #[inline(always)]
-        fn portable(self, simd: S) {
-            self.run(PortableKeccak(simd));
-        }
 
         #[inline(always)]
         fn arm_v9(self, simd: S)
@@ -511,7 +510,7 @@ mod h1 {
                     lambda: self.lambda,
                     out: &mut self.out[base..],
                 }
-                .run(ArmV9Keccak(simd));
+                .portable(simd);
             }
         }
     }
@@ -636,14 +635,16 @@ pub(crate) fn h5_batch_prover(
         lambda: usize,
     }
 
-    impl H5ProverOp<'_> {
+    impl<S: Simd> Operation<S> for H5ProverOp<'_> {
+        type Output = ();
+
         #[inline(always)]
-        fn run<B: KeccakBackend>(self, backend: B) {
+        fn portable(self, simd: S) {
             let lb = self.lambda / 8;
             let rate = shake_rate(self.lambda);
             let iv0 = u64::from_le_bytes(self.iv[0..8].try_into().unwrap());
             let iv1 = u64::from_le_bytes(self.iv[8..16].try_into().unwrap());
-            let max_pairs = B::H5_PROVER_PAIRS;
+            let max_pairs = simd.execute(H5ProverPairs);
             let mut states = [[0u64; STREAMS]; KECCAK_WORDS];
             let mut l1 = [0u8; MAX_LAMBDA_BYTES];
             let mut vt = [0u8; N_MASK_BYTES];
@@ -681,7 +682,7 @@ pub(crate) fn h5_batch_prover(
                 }
 
                 // The first result supplies the mask. The XOR of the pair supplies its correction.
-                backend.permute_streams(&mut states, 2 * pairs);
+                simd.execute(PermuteStreams(&mut states, 2 * pairs));
                 for p in 0..pairs {
                     let idx = e + p;
                     extract_lane_bytes(&states, 2 * p, &mut vt);
@@ -702,23 +703,6 @@ pub(crate) fn h5_batch_prover(
             l1.zeroize();
             vt.zeroize();
             h1.zeroize();
-        }
-    }
-
-    impl<S: Simd> Operation<S> for H5ProverOp<'_> {
-        type Output = ();
-
-        #[inline(always)]
-        fn portable(self, simd: S) {
-            self.run(PortableKeccak(simd));
-        }
-
-        #[inline(always)]
-        fn arm_v9(self, simd: S)
-        where
-            S: ArmV9,
-        {
-            self.run(ArmV9Keccak(simd));
         }
     }
 
@@ -750,14 +734,16 @@ pub(crate) fn h5_batch_verifier(
         lambda: usize,
     }
 
-    impl H5VerifierOp<'_> {
+    impl<S: Simd> Operation<S> for H5VerifierOp<'_> {
+        type Output = ();
+
         #[inline(always)]
-        fn run<B: KeccakBackend>(self, backend: B) {
+        fn portable(self, simd: S) {
             let lb = self.lambda / 8;
             let rate = shake_rate(self.lambda);
             let iv0 = u64::from_le_bytes(self.iv[0..8].try_into().unwrap());
             let iv1 = u64::from_le_bytes(self.iv[8..16].try_into().unwrap());
-            let batch = B::BATCH_STREAMS;
+            let batch = simd.execute(BatchStreams);
             let mut states = [[0u64; STREAMS]; KECCAK_WORDS];
             let mut h_e = [0u8; N_MASK_BYTES];
 
@@ -779,7 +765,7 @@ pub(crate) fn h5_batch_verifier(
                 }
 
                 // Apply the correction for each gate under its challenge mask.
-                backend.permute_streams(&mut states, count);
+                simd.execute(PermuteStreams(&mut states, count));
                 for lane in 0..count {
                     let idx = e + lane;
                     extract_lane_bytes(&states, lane, &mut h_e);
@@ -792,23 +778,6 @@ pub(crate) fn h5_batch_verifier(
                 }
                 e += count;
             }
-        }
-    }
-
-    impl<S: Simd> Operation<S> for H5VerifierOp<'_> {
-        type Output = ();
-
-        #[inline(always)]
-        fn portable(self, simd: S) {
-            self.run(PortableKeccak(simd));
-        }
-
-        #[inline(always)]
-        fn arm_v9(self, simd: S)
-        where
-            S: ArmV9,
-        {
-            self.run(ArmV9Keccak(simd));
         }
     }
 
@@ -882,22 +851,28 @@ impl GrindCtx {
             open: F,
         }
 
-        impl<F: FnMut(&[u8]) -> bool> GrindSearchOp<'_, F> {
+        impl<S: Simd, F: FnMut(&[u8]) -> bool> Operation<S> for GrindSearchOp<'_, F> {
+            type Output = (u32, [u8; MAX_LAMBDA_BYTES]);
+
             #[inline(always)]
-            fn run<B: KeccakBackend>(mut self, backend: B) -> (u32, [u8; MAX_LAMBDA_BYTES]) {
+            fn portable(mut self, simd: S) -> Self::Output {
                 let lb = self.ctx.lambda / 8;
+                let batch = simd.execute(BatchStreams);
                 find_counter(
                     0..=u32::MAX,
-                    B::BATCH_STREAMS,
+                    batch,
                     #[inline(always)]
                     |first, count| {
                         // All states share the padded prefix up to the counter.
-                        let mut states = self.ctx.base_padded.map(|w| [w; STREAMS]);
+                        let mut states = [[0u64; STREAMS]; keccak::WORDS];
+                        for (row, &word) in states.iter_mut().zip(&self.ctx.base_padded) {
+                            *row = [word; STREAMS];
+                        }
                         let counters = &mut states[self.ctx.ctr_word][..count];
                         for (lane, slot) in counters.iter_mut().enumerate() {
                             *slot ^= u64::from(first + lane as u32);
                         }
-                        backend.permute_streams(&mut states, count);
+                        simd.execute(PermuteStreams(&mut states, count));
                         Some(states)
                     },
                     #[inline(always)]
@@ -911,23 +886,6 @@ impl GrindCtx {
                     },
                 )
                 .expect("FAEST grinding counter must not overflow")
-            }
-        }
-
-        impl<S: Simd, F: FnMut(&[u8]) -> bool> Operation<S> for GrindSearchOp<'_, F> {
-            type Output = (u32, [u8; MAX_LAMBDA_BYTES]);
-
-            #[inline(always)]
-            fn portable(self, simd: S) -> Self::Output {
-                self.run(PortableKeccak(simd))
-            }
-
-            #[inline(always)]
-            fn arm_v9(self, simd: S) -> Self::Output
-            where
-                S: ArmV9,
-            {
-                self.run(ArmV9Keccak(simd))
             }
         }
 
@@ -977,24 +935,23 @@ mod tests {
             })
         });
 
-        // Compare the entire state after permutation, including the final group of streams.
-        check_consistent(|| {
-            struct Wrap([[u64; STREAMS]; KECCAK_WORDS]);
-            impl<S: Simd> Operation<S> for Wrap {
-                type Output = [[u64; STREAMS]; KECCAK_WORDS];
-                fn portable(mut self, simd: S) -> Self::Output {
-                    PortableKeccak(simd).permute_streams(&mut self.0, STREAMS);
-                    self.0
+        // Compare active lanes across counts that exercise full groups, partial vectors, and the
+        // Armv9 3 + 1 scalar tail.
+        for count in [1, 2, 3, 4, STREAMS] {
+            check_consistent(|| {
+                struct Wrap([[u64; STREAMS]; KECCAK_WORDS], usize);
+                impl<S: Simd> Operation<S> for Wrap {
+                    type Output = [[u64; STREAMS]; KECCAK_WORDS];
+                    fn portable(mut self, simd: S) -> Self::Output {
+                        simd.execute(PermuteStreams(&mut self.0, self.1));
+                        for row in &mut self.0 {
+                            row[self.1..].fill(0);
+                        }
+                        self.0
+                    }
                 }
-                fn arm_v9(mut self, simd: S) -> Self::Output
-                where
-                    S: ArmV9,
-                {
-                    ArmV9Keccak(simd).permute_streams(&mut self.0, STREAMS);
-                    self.0
-                }
-            }
-            Wrap(init)
-        });
+                Wrap(init, count)
+            });
+        }
     }
 }

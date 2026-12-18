@@ -17,7 +17,7 @@ use crate::fn_dsa::kgen::{
         zint_norm_zero,
     },
 };
-use commonware_simd::{Operation, Simd, dispatch};
+use commonware_simd::{Operation, Simd};
 
 /// Mask for the 31 data bits of each word.
 const W31: u32 = 0x7FFF_FFFF;
@@ -257,9 +257,10 @@ impl<S: Simd> Operation<S> for ModSmallSignedOp<'_> {
     }
 }
 
-/// Dispatched [`mod_small_signed_many`].
+/// Executes [`mod_small_signed_many`] on the selected backend `simd`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn zint_mod_small_signed_many(
+pub(crate) fn zint_mod_small_signed_many<S: Simd>(
+    simd: S,
     src: &[u32],
     dlen: usize,
     n: usize,
@@ -269,7 +270,7 @@ pub(crate) fn zint_mod_small_signed_many(
     rx: u32,
     out: &mut [u32],
 ) {
-    dispatch(ModSmallSignedOp {
+    simd.execute(ModSmallSignedOp {
         src,
         dlen,
         n,
@@ -539,8 +540,10 @@ impl<S: Simd> Operation<S> for PolySubScaledOp<'_> {
     }
 }
 
-/// Dispatched [`poly_sub_scaled`].
-pub(crate) fn dispatch_poly_sub_scaled(
+/// Executes [`poly_sub_scaled`] on the selected backend `simd`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn zint_poly_sub_scaled<S: Simd>(
+    simd: S,
     logn: u32,
     big_f: &mut [u32],
     flen_big: usize,
@@ -549,7 +552,7 @@ pub(crate) fn dispatch_poly_sub_scaled(
     k: &[u32],
     sc: u32,
 ) {
-    dispatch(PolySubScaledOp {
+    simd.execute(PolySubScaledOp {
         logn,
         big_f,
         flen_big,
@@ -813,8 +816,9 @@ impl<S: Simd> Operation<S> for RebuildCrtOp<'_> {
     }
 }
 
-/// Dispatched [`rebuild_crt`]. `tmp` must hold at least `xlen` words.
-pub(crate) fn zint_rebuild_crt(
+/// Executes [`rebuild_crt`] on the selected backend `simd`. `tmp` must hold at least `xlen` words.
+pub(crate) fn zint_rebuild_crt<S: Simd>(
+    simd: S,
     xx: &mut [u32],
     xlen: usize,
     n: usize,
@@ -822,7 +826,7 @@ pub(crate) fn zint_rebuild_crt(
     normalize_signed: bool,
     tmp: &mut [u32],
 ) {
-    dispatch(RebuildCrtOp {
+    simd.execute(RebuildCrtOp {
         xx,
         xlen,
         n,
@@ -836,7 +840,7 @@ pub(crate) fn zint_rebuild_crt(
 mod tests {
     use super::*;
     use crate::fn_dsa::kgen::{mp31::mp_Rx31, zint31::zint_rebuild_CRT};
-    use commonware_simd::check_consistent;
+    use commonware_simd::{check_consistent, dispatch};
 
     /// Capacity in words of the fixed test buffers.
     const CAP: usize = 4096;

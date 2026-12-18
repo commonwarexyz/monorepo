@@ -4,7 +4,7 @@
 //! under the `allocator` family. [`super::metered::Metrics`] refreshes the
 //! enabled ones, and only the one that is the global allocator registers.
 
-#[cfg(feature = "bcmalloc")]
-commonware_macros::stability_mod!(WIP, pub mod bcmalloc);
+#[cfg(feature = "mailloc")]
+commonware_macros::stability_mod!(WIP, pub mod mailloc);
 #[cfg(feature = "mimalloc")]
 pub mod mimalloc;

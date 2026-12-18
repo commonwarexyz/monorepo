@@ -55,6 +55,9 @@
 /// ```
 pub trait Simd: Copy + Send + Sync + 'static {
     /// Returns the full carry-less product `P(a) * P(b)` in 128 bits.
+    ///
+    /// Runs without secret-dependent branches or table lookups on both hardware and emulated
+    /// backends.
     fn clmul_u64(self, a: u64, b: u64) -> u128;
 
     /// Returns the full carry-less product `P(a) * P(b)` in 64 bits.
@@ -771,6 +774,12 @@ pub trait X86V4C: ClMul {
     /// where `sigma1(x) = rotr_32(x, 17) ^ rotr_32(x, 19) ^ (x >> 10)` (SHA256MSG2).
     fn sha256_msg2(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 16`.
+    fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16;
+
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 8`.
+    fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8;
+
     /// `bit(r[i], j) = bit(MASK, 4*bit(a[i], j) + 2*bit(b[i], j) + bit(c[i], j))`
     /// for `0 <= j < 32` (VPTERNLOGD).
     ///
@@ -985,6 +994,12 @@ pub trait Neon: ClMul {
     /// For `a[i], b[i] < 2^15`, `r[i] = floor(a[i] * b[i] / 2^15)`.
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
 
+    /// `r[i] = 2^32 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = 2^64 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64;
+
     /// Vector of two unsigned 32-bit lanes, matching this profile's two
     /// [`Simd::U64`] lanes in order. This is half the width of the common
     /// [`Simd::U32`] vector.
@@ -1046,11 +1061,12 @@ pub trait Neon: ClMul {
 /// implement `FnOnce` are excluded. Use `simd.execute(#[inline(always)] |simd: S| ...)`
 /// to enter a whole kernel: a substantial SIMD computation that keeps intermediates in
 /// registers. Ordinary generic functions can compose leaves and return results directly.
-/// The closure body and hot shared SIMD helpers must inline
-/// into the kernel's target-feature scope, so annotate both with `#[inline(always)]`.
-/// Inlining the closure adapter alone does not force the body to inline. Passing a token to an
-/// ordinary function alone does not establish that scope. Scalar helpers and other
-/// independently scoped kernels may remain calls.
+/// Hot shared SIMD helpers, child `Operation` methods, and closures passed to
+/// `core::array::from_fn`, `[T; N]::map`, or iterators inside a kernel must inline
+/// into the kernel's target-feature scope, so use explicit loops or annotate them with
+/// `#[inline(always)]`. Inlining the closure adapter alone does not force the body to
+/// inline. Passing a token to an ordinary function alone does not establish that scope.
+/// Scalar helpers and other independently scoped kernels may remain calls.
 ///
 /// # Examples
 ///
@@ -1065,10 +1081,12 @@ pub trait Neon: ClMul {
 ///     impl<S: Simd> Operation<S> for Foo<S> {
 ///         type Output = S::U32;
 ///
+///         #[inline(always)]
 ///         fn portable(self, simd: S) -> S::U32 {
 ///             simd.u32_xor(self.0, simd.u32_splat(1))
 ///         }
 ///
+///         #[inline(always)]
 ///         fn x86_v4c(self, simd: S) -> S::U32
 ///         where
 ///             S: X86V4C,

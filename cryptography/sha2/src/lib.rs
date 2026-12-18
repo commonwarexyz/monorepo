@@ -2,6 +2,8 @@
 //!
 //! Both modules hash contiguous messages, borrowed parts and batches without allocating.
 //! Choose the module by digest size. An incremental hasher can be finalized repeatedly.
+//! [Sha256] and [Sha512] implement [commonware_cryptography::Hasher] with the same digest
+//! types as the corresponding hashers in `commonware-cryptography`.
 //!
 //! ```
 //! use commonware_cryptography_sha2::{sha256, sha512};
@@ -18,7 +20,12 @@
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     mod batch;
+    mod scheme;
+    pub use scheme::{Sha256, Sha512};
     pub mod sha256;
     pub mod sha512;
 });

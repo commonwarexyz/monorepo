@@ -129,22 +129,48 @@ impl<S: Simd> Operation<S> for Group<'_> {
         let mut inputs = [self.messages[0]; 8];
         inputs[..self.messages.len()].copy_from_slice(self.messages);
         let len = inputs[0].len();
-        let mut state = self.state.map(|word| simd.u64_splat(word));
+        let mut state = [simd.u64_splat(0); 8];
+        for (dst, &word) in state.iter_mut().zip(&self.state) {
+            *dst = simd.u64_splat(word);
+        }
         let reverse = simd.u8_load([REVERSE; 4].as_flattened());
 
-        // Keep the loads in the same target-feature scope as their transposes.
+        // Expand each row inline to keep every load in the AVX-512 target-feature scope.
         macro_rules! rows {
-            ($load:expr) => {{
-                let load = $load;
+            ($m:ident => $body:expr) => {{
                 [
-                    load(inputs[0]),
-                    load(inputs[1]),
-                    load(inputs[2]),
-                    load(inputs[3]),
-                    load(inputs[4]),
-                    load(inputs[5]),
-                    load(inputs[6]),
-                    load(inputs[7]),
+                    {
+                        let $m = inputs[0];
+                        $body
+                    },
+                    {
+                        let $m = inputs[1];
+                        $body
+                    },
+                    {
+                        let $m = inputs[2];
+                        $body
+                    },
+                    {
+                        let $m = inputs[3];
+                        $body
+                    },
+                    {
+                        let $m = inputs[4];
+                        $body
+                    },
+                    {
+                        let $m = inputs[5];
+                        $body
+                    },
+                    {
+                        let $m = inputs[6];
+                        $body
+                    },
+                    {
+                        let $m = inputs[7];
+                        $body
+                    },
                 ]
             }};
         }
@@ -156,7 +182,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
             for (i, half) in block.as_chunks_mut::<8>().0.iter_mut().enumerate() {
                 *half = transpose_8x8(
                     simd,
-                    rows!(|m: &[u8]| {
+                    rows!(m => {
                         simd.u8_as_u64(
                             simd.u8_shuffle128(simd.u8_load(&m[start + i * 64..]), reverse),
                         )
@@ -170,9 +196,8 @@ impl<S: Simd> Operation<S> for Group<'_> {
         let rem = len - full;
         let mut block = [simd.u64_splat(0); 16];
         if rem >= 64 {
-            let first =
-                rows!(|m: &[u8]| simd
-                    .u8_as_u64(simd.u8_shuffle128(simd.u8_load(&m[full..]), reverse)));
+            let first = rows!(m => simd
+                .u8_as_u64(simd.u8_shuffle128(simd.u8_load(&m[full..]), reverse)));
             block[..8].copy_from_slice(&transpose_8x8(simd, first));
         }
         let start = full + rem / 64 * 64;
@@ -183,7 +208,7 @@ impl<S: Simd> Operation<S> for Group<'_> {
             let mut delimiter = [0; 64];
             delimiter[rem % 64] = 0x80;
             let pad = simd.u8_load(&delimiter);
-            let rows = rows!(|m: &[u8]| {
+            let rows = rows!(m => {
                 simd.u8_as_u64(
                     simd.u8_shuffle128(simd.u8_or(simd.u8_load_partial(&m[start..]), pad), reverse),
                 )

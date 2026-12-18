@@ -102,7 +102,9 @@ library LibMerkle {
         if (leaves > (uint256(1) << 62) + (mmb ? 30 : 0)) return (0, false);
         uint256 count = elements.length;
         // forge-lint: disable-next-line(boolean-cst)
-        if (start > leaves || count > leaves - start) return (0, false);
+        if (start > leaves) return (0, false);
+        // forge-lint: disable-next-line(boolean-cst)
+        if (count > leaves - start) return (0, false);
         if (count == 0) {
             if (leaves != 0 || start != 0 || proof.length != 0 || inactive != 0 || graft.width != 0) {
                 // forge-lint: disable-next-line(boolean-cst)
@@ -126,8 +128,9 @@ library LibMerkle {
         Proof memory p = Proof(data, start, start + count, proofData, proof.length);
         uint256 scratch;
         assembly ("memory-safe") { scratch := mload(0x40) }
-        (root, valid) = _backwardRoot(leaves, p, scratch, inactive, false, true, mmb, 0, true, graftData, hasher);
-        _clear(free, scratch + _levels(leaves, mmb) * 32);
+        uint256 peaks = _peakCount(leaves, mmb);
+        (root, valid) = _backwardRoot(leaves, p, scratch, peaks, inactive, false, true, mmb, 0, true, graftData, hasher);
+        _clear(free, scratch + peaks * 32);
         assembly ("memory-safe") { mstore(0x40, free) }
     }
 
@@ -161,8 +164,9 @@ library LibMerkle {
         Proof memory p = Proof(uint256(leaf), index, index + 1, proofData, proof.length);
         uint256 scratch;
         assembly ("memory-safe") { scratch := mload(0x40) }
-        (root, valid) = _backwardRoot(leaves, p, scratch, inactive, true, true, mmb, graftData, false, 0, hasher);
-        _clear(free, scratch + _levels(leaves, mmb) * 32);
+        uint256 peaks = _peakCount(leaves, mmb);
+        (root, valid) = _backwardRoot(leaves, p, scratch, peaks, inactive, true, true, mmb, graftData, false, 0, hasher);
+        _clear(free, scratch + peaks * 32);
         assembly ("memory-safe") { mstore(0x40, free) }
     }
 
@@ -188,7 +192,8 @@ library LibMerkle {
     ) internal view returns (bool valid) {
         bool mmb = family == Family.MMB;
         if (leaves > (uint256(1) << 62) + (mmb ? 30 : 0)) return false;
-        if (start > leaves || count > leaves - start) return false;
+        if (start > leaves) return false;
+        if (count > leaves - start) return false;
         if (count == 0) {
             return leaves == 0 && start == 0 && proofCount == 0 && inactivePeaks == 0
                 && root == _emptyRoot(family, bagging, hasher);
@@ -209,11 +214,12 @@ library LibMerkle {
         Proof memory p = Proof(data, start, start + count, proof, proofCount);
         uint256 scratch;
         assembly ("memory-safe") { scratch := mload(0x40) }
+        uint256 peaks = _peakCount(leaves, mmb);
         bytes32 reconstructed;
         (reconstructed, valid) =
-            _backwardRoot(leaves, p, scratch, inactivePeaks, single, fromCalldata, mmb, 0, false, 0, hasher);
+            _backwardRoot(leaves, p, scratch, peaks, inactivePeaks, single, fromCalldata, mmb, 0, false, 0, hasher);
         valid = valid && reconstructed == root;
-        _clear(free, scratch + _levels(leaves, mmb) * 32);
+        _clear(free, scratch + peaks * 32);
         assembly ("memory-safe") { mstore(0x40, free) }
     }
 
@@ -349,97 +355,117 @@ library LibMerkle {
         address hasher
     ) private view returns (bool) {
         unchecked {
+            // Only the full range can omit every witness. This path has at least two peaks.
+            if (proofCount == 0 && count != n) return false;
             uint256 end = start + count;
-            (uint256 prefix, uint256 after_, uint256 levels, uint256 peaks) = _forwardOffsets(n, start, end, belt);
-            if (inactive > peaks) return false;
-            if (prefix + after_ > proofCount) return false;
-            uint256 suffix = proof + prefix * 32;
-            uint256 q = suffix + after_ * 32;
+            if (inactive > 2) {
+                // An MMB has floor(log2(n + 1)) peaks.
+                if (belt ? (n + 1) >> inactive == 0 : inactive > _popcount(n)) return false;
+            }
+
+            // [folded prefix? | following peaks | subtree siblings]
+            //                   ^ suffix          ^ siblings
+            (uint256 level, uint256 cursor, uint256 after_) = _forwardPeaks(n, start, end, belt);
+            bool have = cursor != 0;
+            uint256 suffix = have ? proof + 32 : proof;
+            uint256 siblings = suffix + after_ * 32;
+            uint256 q = siblings;
             uint256 qEnd = proof + proofCount * 32;
+            if (q > qEnd) return false;
+
+            // Start at the first overlapping peak. Missing MMR levels have width zero.
             bytes32 acc;
-            bool have = prefix != 0;
             if (have) acc = bytes32(_load(proof, cd));
             uint256 base;
             assembly ("memory-safe") { base := mload(0x40) }
-            uint256 cursor = 0;
-            for (uint256 level = levels; level != 0;) {
-                --level;
-                uint256 w = belt ? uint256(1) << (level + (((n + 1) >> level) & 1)) : n & (uint256(1) << level);
+            ++level;
+            while (cursor < end) {
+                uint256 w = _width(n, --level, belt);
                 if (w == 0) continue;
-                uint256 next = cursor + w;
-                if (next > start) {
-                    bytes32 d;
-                    if (cursor >= end) {
-                        d = bytes32(_load(suffix, cd));
-                        suffix += 32;
-                    } else {
-                        bool ok;
-                        uint256 nodePosition;
-                        if (belt) {
-                            nodePosition = cursor + w - 1 + (w > 1 ? (w >> 1) - 1 : 0);
-                        } else {
-                            uint256 ones = 0;
-                            for (uint256 x = cursor; x != 0; x &= x - 1) {
-                                ++ones;
-                            }
-                            nodePosition = 2 * cursor - ones + 2 * w - 2;
-                        }
-                        if (single) {
-                            (d, q, ok) =
-                                _singleton(data, start - cursor, nodePosition, w, q, qEnd, cd, belt, 0, 0, hasher);
-                        } else {
-                            (d, q, ok) = _subtree(
-                                data, start, end, nodePosition, w, cursor, q, qEnd, base, cd, belt, false, 0, hasher
-                            );
-                        }
-                        if (!ok) return false;
-                    }
-                    // `have` is true only after `acc` has been assigned a peak digest.
-                    // forge-lint: disable-next-line(uninitialized-local)
-                    acc = have ? _fold(acc, d, hasher) : d;
-                    have = true;
+                bytes32 d;
+                bool ok;
+                uint256 nodePosition = peak(cursor, w, belt);
+                if (single) {
+                    (d, q, ok) = _singleton(data, start - cursor, nodePosition, w, q, qEnd, cd, belt, 0, 0, hasher);
+                } else {
+                    (d, q, ok) = _subtree(
+                        data, start, end, nodePosition, w, cursor, q, qEnd, base, cd, belt, false, 0, hasher
+                    );
                 }
-                cursor = next;
+                if (!ok) return false;
+                // `have` is true only after `acc` has been assigned a peak digest.
+                // forge-lint: disable-next-line(uninitialized-local)
+                acc = have ? _fold(acc, d, hasher) : d;
+                have = true;
+                cursor += w;
+            }
+
+            // Following peaks are already in fold order.
+            for (; suffix < siblings; suffix += 32) {
+                acc = _fold(acc, bytes32(_load(suffix, cd)), hasher);
             }
             return q == qEnd && _root(n, inactive, acc, _family(belt), Bagging.ForwardFold, hasher) == root;
         }
     }
 
-    /// @dev Locate the sibling section and count peaks before reading any proof digest.
-    function _forwardOffsets(uint256 n, uint256 start, uint256 end, bool belt)
+    /// @dev Find the peak containing `index < n`. Its level is the MMR height or
+    /// the number of MMB peaks to its right.
+    function _peakLevel(uint256 n, uint256 index, bool belt) private pure returns (uint256 level) {
+        unchecked {
+            // The highest bit where n and index differ identifies the containing MMR peak.
+            if (!belt) return log2(n ^ index);
+
+            // For k = floor(log2(n - index)), either k or k - 1 peaks fit after index.
+            // The last k peaks span (2^k - 1) + ((n + 1) & (2^k - 1)) leaves.
+            level = log2(n - index);
+            uint256 mask = (uint256(1) << level) - 1;
+            if (mask + ((n + 1) & mask) >= n - index) --level;
+        }
+    }
+
+    /// @dev MMB levels count from the right. In an MMR each lower set bit is a later peak.
+    function _peaksAfter(uint256 n, uint256 level, bool belt) private pure returns (uint256) {
+        unchecked {
+            return belt ? level : _popcount(n & ((uint256(1) << level) - 1));
+        }
+    }
+
+    /// @dev Locate the first overlapping peak and count the witnesses after a forward range.
+    function _forwardPeaks(uint256 n, uint256 start, uint256 end, bool belt)
         private
         pure
-        returns (uint256 prefix, uint256 after_, uint256 levels, uint256 peaks)
+        returns (uint256 level, uint256 cursor, uint256 after_)
     {
         unchecked {
-            levels = _levels(n, belt);
-            if (belt) {
-                peaks = levels;
-                uint256 first = uint256(1) << (levels - 1 + (((n + 1) >> (levels - 1)) & 1));
-                prefix = start >= first ? 1 : 0;
-                // The last k peaks span `(2^k - 1) + ((n + 1) & (2^k - 1))` leaves.
-                // For `k = log2(remaining + 1)`, the suffix count is either `k` or `k - 1`.
-                uint256 remaining = n - end;
-                after_ = LibMerkle.log2(remaining + 1);
-                uint256 mask = (uint256(1) << after_) - 1;
-                if (mask + ((n + 1) & mask) > remaining) --after_;
-                return (prefix, after_, levels, peaks);
-            }
-            uint256 cursor = 0;
-            for (uint256 i = levels; i != 0;) {
-                --i;
-                uint256 w = n & (uint256(1) << i);
-                if (w == 0) continue;
-                if (cursor + w <= start) prefix = 1;
-                if (cursor >= end) ++after_;
-                cursor += w;
-                ++peaks;
+            // Peak widths are nonincreasing powers of two, so each peak starts on its own boundary.
+            level = _peakLevel(n, start, belt);
+            uint256 width = _width(n, level, belt);
+            cursor = start & ~(width - 1);
+
+            // The last MMB peak starts at the last even leaf index. Clearing the
+            // lowest set bit of n removes the last MMR peak. A range reaching
+            // the last peak has no suffix.
+            uint256 lastStart = belt ? (n - 1) & ~uint256(1) : n & (n - 1);
+            if (end <= lastStart) {
+                uint256 last = end <= cursor + width ? level : _peakLevel(n, end - 1, belt);
+                after_ = _peaksAfter(n, last, belt);
             }
         }
     }
 
-    /// @dev Range layout is folded prefix, active prefix peaks, individual after-peaks,
-    /// optional backward suffix and finally left-first DFS siblings.
+    /// @dev Count the peaks omitted when one witness represents a nonempty run.
+    function _foldedAway(uint256 outside, uint256 foldable) private pure returns (uint256) {
+        unchecked {
+            uint256 count = outside < foldable ? outside : foldable;
+            return count == 0 ? 0 : count - 1;
+        }
+    }
+
+    /// @dev Backward proofs fold the inactive prefix and the active suffix outside the range.
+    /// ```text
+    /// proof    [before | after | subtree siblings]
+    /// scratch  [before | reconstructed peaks | after | unused] [DFS frames]
+    /// ```
     /// Peak digests occupy temporary memory above the free memory pointer.
     /// All called helpers must remain allocation-free while those digests are live.
     /// Separate subtree call sites keep leaf and graft modes constant inside traversal loops.
@@ -447,6 +473,7 @@ library LibMerkle {
         uint256 n,
         Proof memory p,
         uint256 scratch,
+        uint256 peaks,
         uint256 inactive,
         bool single,
         bool cd,
@@ -457,161 +484,85 @@ library LibMerkle {
         address hasher
     ) private view returns (bytes32 root, bool valid) {
         unchecked {
-            uint256 offsets = _backwardOffsets(n, p.start, p.end, inactive, belt);
+            // Reserve one slot per tree peak so the DFS base is independent of folding.
             // forge-lint: disable-next-line(boolean-cst)
-            if (offsets == type(uint256).max) return (0, false);
-            uint256 prefix = offsets & 0xff;
-            uint256 before = (offsets >> 8) & 0xff;
-            uint256 after_ = (offsets >> 16) & 0xff;
-            uint256 suffixCount = (offsets >> 24) & 0xff;
-            // forge-lint: disable-next-line(boolean-cst)
-            if (prefix + before + after_ + suffixCount > p.digestCount) return (0, false);
-            uint256 front = p.digests + prefix * 32;
-            uint256 suffix = front + before * 32;
-            uint256 q = suffix + (after_ + suffixCount) * 32;
-            bytes32 acc;
-            bool have = prefix != 0;
-            if (have) acc = bytes32(_load(p.digests, cd));
-            uint256 top = scratch;
-            uint256 levels = _levels(n, belt);
-            uint256 base = scratch + levels * 32;
-            uint256 cursor = 0;
-            uint256 peakIndex = 0;
-            bool suffixTaken = false;
-            for (uint256 level = levels; level != 0;) {
-                --level;
-                uint256 w = belt ? uint256(1) << (level + (((n + 1) >> level) & 1)) : n & (uint256(1) << level);
-                if (w == 0) continue;
-                uint256 next = cursor + w;
-                if ((next > p.start || (peakIndex >= inactive)) && !suffixTaken) {
-                    bytes32 d;
-                    if (next <= p.start) {
-                        d = bytes32(_load(front, cd));
-                        front += 32;
-                    } else if (cursor >= p.end) {
-                        d = bytes32(_load(suffix, cd));
-                        suffix += 32;
-                        suffixTaken = peakIndex >= inactive;
-                    } else {
-                        bool ok;
-                        uint256 nodePosition;
-                        if (belt) {
-                            nodePosition = cursor + w - 1 + (w > 1 ? (w >> 1) - 1 : 0);
-                        } else {
-                            uint256 ones = 0;
-                            for (uint256 x = cursor; x != 0; x &= x - 1) {
-                                ++ones;
-                            }
-                            nodePosition = 2 * cursor - ones + 2 * w - 2;
-                        }
-                        if (single) {
-                            (d, q, ok) = _singleton(
-                                p.data,
-                                p.start - cursor,
-                                nodePosition,
-                                w,
-                                q,
-                                p.digests + p.digestCount * 32,
-                                cd,
-                                belt,
-                                graft,
-                                base,
-                                hasher
-                            );
-                        } else if (prehashed) {
-                            (d, q, ok) = _subtree(
-                                p.data,
-                                p.start,
-                                p.end,
-                                nodePosition,
-                                w,
-                                cursor,
-                                q,
-                                p.digests + p.digestCount * 32,
-                                base,
-                                cd,
-                                belt,
-                                true,
-                                rangeGraft,
-                                hasher
-                            );
-                        } else {
-                            (d, q, ok) = _subtree(
-                                p.data,
-                                p.start,
-                                p.end,
-                                nodePosition,
-                                w,
-                                cursor,
-                                q,
-                                p.digests + p.digestCount * 32,
-                                base,
-                                cd,
-                                belt,
-                                false,
-                                0,
-                                hasher
-                            );
-                        }
-                        // forge-lint: disable-next-line(boolean-cst)
-                        if (!ok) return (0, false);
-                    }
-                    if (peakIndex >= inactive) {
-                        if (have) {
-                            // `have` is true only after `acc` has been assigned a peak digest.
-                            // forge-lint: disable-next-line(uninitialized-local)
-                            assembly ("memory-safe") { mstore(top, acc) }
-                            top += 32;
-                            have = false;
-                        }
-                        assembly ("memory-safe") { mstore(top, d) }
-                        top += 32;
-                    } else {
-                        acc = have ? _fold(acc, d, hasher) : d;
-                        have = true;
-                    }
-                }
-                cursor = next;
-                ++peakIndex;
+            if (inactive > peaks) return (0, false);
+            uint256 base = scratch + peaks * 32;
+
+            // A single leaf overlaps exactly one peak. A range can end in a later peak.
+            uint256 level = _peakLevel(n, p.start, belt);
+            uint256 cursor = p.start & ~(_width(n, level, belt) - 1);
+            uint256 before = belt ? peaks - 1 - level : _popcount(cursor);
+            uint256 after_ = peaks - before - 1;
+            if (!single) {
+                after_ = _peaksAfter(n, _peakLevel(n, p.end - 1, belt), belt);
             }
+
+            // Each folded run occupies one slot in the proof and in scratch.
+            uint256 skippedBefore = _foldedAway(before, inactive);
+            uint256 skippedAfter = _foldedAway(after_, peaks - inactive);
+            before -= skippedBefore;
+            after_ -= skippedAfter;
+            peaks -= skippedBefore + skippedAfter;
             // forge-lint: disable-next-line(boolean-cst)
-            if (q != p.digests + p.digestCount * 32) return (0, false);
-            if (top != scratch) acc = _bag(scratch, (top - scratch) / 32, 0, true, hasher);
+            if (before + after_ > p.digestCount) return (0, false);
+
+            // Read outside peaks in proof order and reconstruct only the peaks between them.
+            uint256 witness = p.digests;
+            uint256 q = witness + (before + after_) * 32;
+            uint256 qEnd = witness + p.digestCount * 32;
+            ++level;
+            for (uint256 i; i < peaks; ++i) {
+                bytes32 d;
+                if (i < before || i >= peaks - after_) {
+                    d = bytes32(_load(witness, cd));
+                    witness += 32;
+                } else {
+                    uint256 w;
+                    do {
+                        w = _width(n, --level, belt);
+                    } while (w == 0);
+                    uint256 nodePosition = peak(cursor, w, belt);
+                    bool ok;
+                    if (single) {
+                        (d, q, ok) = _singleton(
+                            p.data, p.start - cursor, nodePosition, w, q, qEnd, cd, belt, graft, base, hasher
+                        );
+                    } else if (prehashed) {
+                        (d, q, ok) = _subtree(
+                            p.data,
+                            p.start,
+                            p.end,
+                            nodePosition,
+                            w,
+                            cursor,
+                            q,
+                            qEnd,
+                            base,
+                            cd,
+                            belt,
+                            true,
+                            rangeGraft,
+                            hasher
+                        );
+                    } else {
+                        (d, q, ok) = _subtree(
+                            p.data, p.start, p.end, nodePosition, w, cursor, q, qEnd, base, cd, belt, false, 0, hasher
+                        );
+                    }
+                    // forge-lint: disable-next-line(boolean-cst)
+                    if (!ok) return (0, false);
+                    cursor += w;
+                }
+                assembly ("memory-safe") { mstore(add(scratch, shl(5, i)), d) }
+            }
+
+            // Folding the prefix moves the boundary in scratch. The root commits the original count.
+            // forge-lint: disable-next-line(boolean-cst)
+            if (q != qEnd) return (0, false);
+            bytes32 acc = _bag(scratch, peaks, inactive - skippedBefore, true, hasher);
             // forge-lint: disable-next-line(boolean-cst)
             return (_root(n, inactive, acc, _family(belt), Bagging.BackwardFold, hasher), true);
-        }
-    }
-
-    /// @dev Counts fit in bytes because the tree has at most 62 peaks.
-    function _backwardOffsets(uint256 n, uint256 start, uint256 end, uint256 inactive, bool belt)
-        private
-        pure
-        returns (uint256 offsets)
-    {
-        unchecked {
-            uint256 cursor = 0;
-            uint256 index = 0;
-            uint256 prefix = 0;
-            uint256 before = 0;
-            uint256 after_ = 0;
-            uint256 suffix = 0;
-            for (uint256 level = _levels(n, belt); level != 0;) {
-                --level;
-                uint256 w = belt ? uint256(1) << (level + (((n + 1) >> level) & 1)) : n & (uint256(1) << level);
-                if (w == 0) continue;
-                if (cursor + w <= start) {
-                    if (index < inactive) prefix = 1;
-                    else ++before;
-                }
-                if (cursor >= end) {
-                    if (index >= inactive) suffix = 1;
-                    else ++after_;
-                }
-                cursor += w;
-                ++index;
-            }
-            if (inactive > index) return type(uint256).max;
-            return prefix | (before << 8) | (after_ << 16) | (suffix << 24);
         }
     }
 
@@ -624,9 +575,10 @@ library LibMerkle {
         }
     }
 
-    /// @dev Clear temporary words before their memory is reused.
+    /// @dev The caller must ensure `base <= end` so the copy length cannot underflow.
+    /// Copying from the end of calldata fills `[base, end)` with zeros.
     function _clear(uint256 base, uint256 end) private pure {
-        assembly ("memory-safe") { for { } lt(base, end) { base := add(base, 0x20) } { mstore(base, 0) } }
+        assembly ("memory-safe") { calldatacopy(base, calldatasize(), sub(end, base)) }
     }
 
     /// @dev Reconstruct a singleton using the selected input and tree family siblings without DFS frames.
@@ -686,9 +638,7 @@ library LibMerkle {
                         case 0 { result := keccak256(scratch_, add(length, 32)) }
                         default { result := externalHash(scratch_, add(length, 32), target) }
                     }
-                    for { let i := 0 } lt(i, add(length, 32)) { i := add(i, 32) } {
-                        mstore(add(scratch_, i), 0)
-                    }
+                    calldatacopy(scratch_, calldatasize(), add(length, 32))
                 }
             }
             /// @dev Return the highest set bit of a positive `uint64` using `LibMerkle.log2`'s lookup.
@@ -860,7 +810,7 @@ library LibMerkle {
                 }
                 if eq(top, base) { break }
             }
-            for { } lt(base, top) { base := add(base, 0x20) } { mstore(base, 0) }
+            calldatacopy(base, calldatasize(), sub(top, base))
             mstore(0x40, free)
             nextQ := q
         }
@@ -931,9 +881,7 @@ library LibMerkle {
                         case 0 { result := keccak256(scratch_, add(length, 32)) }
                         default { result := externalHash(scratch_, add(length, 32), target) }
                     }
-                    for { let i := 0 } lt(i, add(length, 32)) { i := add(i, 32) } {
-                        mstore(add(scratch_, i), 0)
-                    }
+                    calldatacopy(scratch_, calldatasize(), add(length, 32))
                 }
             }
             /// @dev Return the highest set bit of a positive `uint64` using `LibMerkle.log2`'s lookup.
@@ -1039,7 +987,7 @@ library LibMerkle {
                 }
                 if eq(top, base) { break }
             }
-            for { } lt(base, top) { base := add(base, 0x20) } { mstore(base, 0) }
+            calldatacopy(base, calldatasize(), sub(top, base))
             mstore(0x40, free)
             nextQ := q
         }
@@ -1082,10 +1030,8 @@ library LibMerkle {
             p.end = peaks;
             valid = _reconstructMulti(p, root, leaves, count, peaks, backward, inactive);
         }
-        assembly ("memory-safe") {
-            for { let q := free } lt(q, end) { q := add(q, 0x20) } { mstore(q, 0) }
-            mstore(0x40, free)
-        }
+        _clear(free, end);
+        assembly ("memory-safe") { mstore(0x40, free) }
     }
 
     /// @dev Hash selected leaves into `(index, digest)` pairs at `pairs`.
@@ -1101,10 +1047,14 @@ library LibMerkle {
         bool prehashed
     ) private view returns (bool) {
         unchecked {
-            if (p.belt) {
+            // MMB lookups rely on strict order. MMR traversal checks each position in order.
+            if (p.belt && p.length > 1) {
+                uint256 previous = _load(p.keys, p.cd);
                 for (uint256 i = 1; i < p.length; ++i) {
+                    uint256 key = _load(p.keys + i * 32, p.cd);
                     // forge-lint: disable-next-line(boolean-cst)
-                    if (_load(p.keys + (i - 1) * 32, p.cd) >= _load(p.keys + i * 32, p.cd)) return false;
+                    if (previous >= key) return false;
+                    previous = key;
                 }
             }
 
@@ -1148,7 +1098,7 @@ library LibMerkle {
                 uint256 w = _width(n, --level, p.belt);
                 if (w == 0) continue;
                 uint256 from = p.cursor;
-                uint256 pos = LibMerkle.peak(cursor, w, p.belt);
+                uint256 pos = p.belt ? peak(cursor, w, true) : _mmrPeak(cursor, w, peakCount);
                 (bytes32 digest, bool ok) = _multiSubtree(p, pos, w, cursor);
                 if (!ok) return false;
                 uint256 selected = p.cursor - from;
@@ -1240,24 +1190,47 @@ library LibMerkle {
     }
 
     /// @dev Traversal visits each required node once, so a successful lookup counts one distinct witness.
-    /// MMR postorder matches the proof order. MMB delayed parents require a position lookup.
+    /// MMR postorder matches proof order. In an MMB a delayed parent can be out of order,
+    /// so `used` is only a guess at the next witness index.
     function _multiWitness(MultiProof memory p, uint256 nodePosition) private pure returns (bytes32 digest, bool ok) {
         unchecked {
+            // An exact match needs no search.
             uint256 lo = p.used;
-            if (p.belt) {
-                lo = 0;
+            // forge-lint: disable-next-line(boolean-cst)
+            if (lo == p.length) return (0, false);
+            uint256 key = _load(p.keys + lo * 32, p.cd);
+
+            // Only MMB permits out-of-order lookups. The first comparison rules out one side.
+            if (key != nodePosition) {
+                // forge-lint: disable-next-line(boolean-cst)
+                if (!p.belt) return (0, false);
                 uint256 hi = p.length;
+                if (key < nodePosition) {
+                    ++lo;
+                } else {
+                    hi = lo;
+                    lo = 0;
+                }
                 while (lo < hi) {
                     uint256 mid = (lo + hi) >> 1;
                     if (_load(p.keys + mid * 32, p.cd) < nodePosition) lo = mid + 1;
                     else hi = mid;
                 }
+                // forge-lint: disable-next-line(boolean-cst)
+                if (lo == p.length || _load(p.keys + lo * 32, p.cd) != nodePosition) return (0, false);
             }
-            // forge-lint: disable-next-line(boolean-cst)
-            if (lo == p.length || _load(p.keys + lo * 32, p.cd) != nodePosition) return (0, false);
+
+            // Count each required witness once, regardless of its physical order.
             ++p.used;
             // forge-lint: disable-next-line(boolean-cst)
             return (bytes32(_load(p.digests + lo * 32, p.cd)), true);
+        }
+    }
+
+    /// @dev An MMR has one peak per set bit of `n`. An MMB has `floor(log2(n + 1))` peaks.
+    function _peakCount(uint256 n, bool belt) private pure returns (uint256) {
+        unchecked {
+            return belt ? log2(n + 1) : _popcount(n);
         }
     }
 
@@ -1273,15 +1246,31 @@ library LibMerkle {
         }
     }
 
-    /// @dev MMB traversal uses birth leaves. MMR traversal uses postorder positions.
+    /// @dev MMB traversal uses birth leaves. The merge delay is floor((w - 1) / 2).
+    /// MMR traversal uses postorder positions.
     function peak(uint256 cursor, uint256 w, bool belt) internal pure returns (uint256) {
         unchecked {
-            if (belt) return cursor + w - 1 + (w > 1 ? (w >> 1) - 1 : 0);
-            uint256 ones = 0;
-            for (uint256 x = cursor; x != 0; x &= x - 1) {
-                ++ones;
-            }
-            return 2 * cursor - ones + 2 * w - 2;
+            if (belt) return cursor + w - 1 + ((w - 1) >> 1);
+            return _mmrPeak(cursor, w, _popcount(cursor));
+        }
+    }
+
+    /// @dev Each preceding peak has one fewer node than twice its leaf count.
+    function _mmrPeak(uint256 cursor, uint256 w, uint256 prior) private pure returns (uint256) {
+        unchecked {
+            return 2 * (cursor + w) - prior - 2;
+        }
+    }
+
+    /// @dev Count set bits in a 64-bit leaf count or position. Sum adjacent bits into
+    /// pairs, nibbles and bytes. Since 256 mod 255 is one, the remainder sums the
+    /// byte counts exactly (at most 64).
+    function _popcount(uint256 x) private pure returns (uint256) {
+        unchecked {
+            x -= (x >> 1) & 0x5555555555555555;
+            x = (x & 0x3333333333333333) + ((x >> 2) & 0x3333333333333333);
+            x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0f;
+            return x % 255;
         }
     }
 

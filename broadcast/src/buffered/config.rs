@@ -37,7 +37,7 @@ where
     /// Blocks peers whose messages fail to decode.
     pub blocker: B,
 
-    /// Strategy for decoding inbound messages and computing their digests. Messages are cached in
-    /// the order they finish decoding, which may differ from arrival order.
+    /// Strategy for decoding inbound messages and computing their digests. The engine caches
+    /// messages in the order it receives completed jobs, which can differ from arrival order.
     pub strategy: T,
 }

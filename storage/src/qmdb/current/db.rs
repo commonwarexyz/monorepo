@@ -339,14 +339,15 @@ where
         self.any.prefetch(keys)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache. See
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active into the page cache. See
     /// [`any::Db::prefetch_floor`](crate::qmdb::any::Db::prefetch_floor).
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
-        self.any.prefetch_floor(candidates)
+        self.any.prefetch_floor(floor, candidates)
     }
 
     /// Return the readable operation range `[start, end)`.
@@ -801,7 +802,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, N, S>
 where
     F: merkle::Graftable,
@@ -1309,7 +1309,8 @@ mod tests {
         translator::{OneCap, TwoCap},
     };
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::{Crc32, Sha256, crc32, sha256};
+    use commonware_cryptography::{Sha256, sha256};
+    use commonware_cryptography_crc::{self as crc32, Crc32};
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
     use commonware_runtime::{

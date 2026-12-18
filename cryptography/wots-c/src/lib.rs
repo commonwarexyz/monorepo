@@ -83,9 +83,6 @@
 #[cfg(not(feature = "std"))]
 extern crate alloc;
 
-#[cfg(test)]
-mod backends;
-
 // Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,

@@ -39,7 +39,7 @@ use commonware_storage::{
         keyless::variable::{Config as KeylessConfig, Db as Keyless},
         store::{Config as StoreConfig, partitioned::Db as StorePart, unpartitioned::Db as Store},
     },
-    translator::EightCap,
+    translator::{EightCap, FourCap, Translator},
 };
 use commonware_utils::{NZU64, NZUsize, TestRng};
 use rand::{Rng, distr::Distribution};
@@ -60,17 +60,17 @@ pub const DELETE_FREQUENCY: u32 = 10;
 pub const VARIABLE_VALUE_MAX_LEN: usize = 256;
 pub const WRITE_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
 pub const REPLAY_BUFFER_SIZE: NonZeroUsize = NZUsize!(2 * 1024 * 1024);
-pub const INIT_CACHE_SIZE: Option<NonZeroUsize> = Some(NZUsize!(1 << 18));
 
 pub type AnyUFixDb<F> = UFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 pub type AnyOFixDb<F> = OFixed<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
 /// Ordered "any" DB with a partitioned key index (256 partitions, P=1). Exercises the
 /// partitioned ordered index's cursor (get_mut/find/update) on apply.
 pub type AnyOFixP256Db<F> = OFixP256<F, Context, Digest, Digest, Sha256, EightCap, Rayon>;
-/// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3). The inline-SoA config
-/// for very large key sets (P=2 spills past ~33M entries), used by the `init_scale` bench.
+/// Ordered "any" DB with a partitioned key index (~16.8M partitions, P=3) and [FourCap]
+/// (3 + 4 = 7 prefix bytes, saving 4 bytes per entry over [EightCap]). Used by the
+/// `scale` bench for very large key sets.
 #[allow(dead_code)]
-pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, EightCap, 3, Rayon>;
+pub type AnyOFixP3Db<F> = OFixPart<F, Context, Digest, Digest, Sha256, FourCap, 3, Rayon>;
 /// Unordered "any" DB with a partitioned key index (65,536 partitions, P=2), used by the
 /// `init_scale` bench to exercise the unordered index's parallel index build.
 #[allow(dead_code)]
@@ -172,18 +172,17 @@ pub fn any_fix_cfg_with(
 }
 
 /// Shared fixed-value config construction.
-pub fn any_fix_cfg_full(
+pub fn any_fix_cfg_full<T: Translator + Default>(
     ctx: &impl Strategizer,
     items_per_blob: NonZeroU64,
     page_cache_size: NonZeroUsize,
     init_concurrency: NonZeroUsize,
-) -> AnyConfig<EightCap, FConfig, Rayon> {
+) -> AnyConfig<T, FConfig, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, page_cache_size);
     AnyConfig {
         merkle: merkle_cfg(PARTITION_FIX, ctx),
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
-        translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
+        translator: T::default(),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
     }
@@ -217,7 +216,6 @@ pub fn cur_fix_cfg_with(
         log: fix_log_cfg(PARTITION_FIX, page_cache, items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_FIX}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -236,7 +234,6 @@ pub fn any_var_digest_cfg_with(
         merkle: merkle_cfg(PARTITION_VAR, ctx),
         log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -258,7 +255,6 @@ pub fn cur_var_digest_cfg_with(
         log: var_log_cfg(PARTITION_VAR, page_cache, ((), ()), items_per_blob),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -285,7 +281,6 @@ pub fn any_var_vec_cfg_with(
             items_per_blob,
         ),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -312,7 +307,6 @@ pub fn cur_var_vec_cfg_with(
         ),
         grafted_metadata_partition: format!("grafted-metadata-{PARTITION_VAR}"),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: THREADS,
     }
@@ -341,8 +335,8 @@ pub fn keyless_cfg_with(
     }
 }
 
-/// Unauthenticated store config for variable-size values, using the shared page cache, journal
-/// layout, and init cache.
+/// Unauthenticated store config for variable-size values, using the shared page cache and
+/// journal layout.
 pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Rayon> {
     let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
     StoreConfig {
@@ -353,7 +347,6 @@ pub fn store_cfg(ctx: &impl Strategizer) -> StoreConfig<EightCap, VarVecCfg, Ray
             ITEMS_PER_BLOB,
         ),
         translator: EightCap,
-        init_cache: INIT_CACHE_SIZE,
         init_buffer: NZUsize!(1 << 21),
         strategy: ctx.strategy(THREADS),
         init_concurrency: NZUsize!(1),
@@ -410,13 +403,12 @@ macro_rules! define_db_variants {
 
         #[allow(unused_macros)]
         macro_rules! $timed_dispatch_name {
-            ($ctx_expr:expr, $variant_expr:expr, $iters:expr, $cache_size:expr) => {
+            ($ctx_expr:expr, $variant_expr:expr, $iters:expr) => {
                 match $variant_expr {
                     $(
                         $enum_name::$entry => {
                             let ctx = $ctx_expr;
-                            let mut cfg = $cfg(&ctx);
-                            cfg.init_cache = $cache_size;
+                            let cfg = $cfg(&ctx);
                             let start = std::time::Instant::now();
                             for _ in 0..$iters {
                                 <$db>::init(ctx.child("storage"), cfg.clone(), None).await.unwrap();

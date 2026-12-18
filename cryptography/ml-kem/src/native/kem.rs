@@ -488,9 +488,9 @@ pub mod fuzz {
     //! keys, ciphertexts, and secrets with the ACVP vectors of NIST and with known answers.
 
     use super::*;
-    use crate::native::{MlKem512, MlKem768, backends};
+    use crate::native::{MlKem512, MlKem768};
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
     use core::marker::PhantomData;
     use sha3::{
         Shake256,
@@ -555,7 +555,7 @@ pub mod fuzz {
         /// Checks that every backend agrees, that the receiver gets the secret of the sender, and
         /// that decapsulation rejects the ciphertext with the flipped bit.
         fn check(self) {
-            let outcome = backends::run!(&self);
+            let outcome = check_dispatch(&self);
             assert_eq!(outcome.received, outcome.sent);
             assert_eq!(
                 outcome.rejected,

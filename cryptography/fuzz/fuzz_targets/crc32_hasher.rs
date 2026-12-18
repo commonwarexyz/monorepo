@@ -2,11 +2,8 @@
 
 use arbitrary::Arbitrary;
 use commonware_codec::{DecodeExt, Encode};
-use commonware_cryptography::{
-    Hasher,
-    crc32::{Crc32 as OurCrc32, Digest},
-    fuzz::{Plan, crc32c},
-};
+use commonware_cryptography::{Hasher, fuzz::Plan};
+use commonware_cryptography_crc::{Crc32 as OurCrc32, Digest, fuzz::crc32c};
 use libfuzzer_sys::fuzz_target;
 
 #[derive(Debug, Arbitrary)]

@@ -53,7 +53,9 @@ unsafe fn vpshufb_256_mem(value: __m256i, mask: *const u8) -> __m256i {
     out
 }
 
-/// Rotates each 32-bit lane using one scratch register.
+/// Rotates each 32-bit lane right by `K` bits using one scratch register.
+///
+/// Compile-time assertion requires `0 < K < 32` and `REV == 32 - K`.
 ///
 /// # Safety
 ///
@@ -61,8 +63,10 @@ unsafe fn vpshufb_256_mem(value: __m256i, mask: *const u8) -> __m256i {
 #[inline]
 #[target_feature(enable = "avx2")]
 unsafe fn rotr_256_shift<const K: i32, const REV: i32>(mut value: __m256i) -> __m256i {
+    const { assert!(K > 0 && K < 32 && REV == 32 - K) };
     // Keep the complementary shifts together so only one temporary is live per rotation.
-    // SAFETY: Caller established AVX2 support and 0 < K < 32, REV = 32 - K.
+    // SAFETY: Caller established AVX2 support, and the const assert guarantees 0 < K < 32 and
+    // REV == 32 - K.
     unsafe {
         asm!(
             "vpsrld {tmp}, {v}, {k}",
