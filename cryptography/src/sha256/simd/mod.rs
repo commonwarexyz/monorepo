@@ -264,10 +264,10 @@ pub(super) fn strided_pair_layout_for(
     if splits_512 {
         return None;
     }
-    let min_width = (2 * layout.min_width.get()).min(layout.width.get());
+    let min_width = (2 * layout.min_width().get()).min(layout.width().get());
     Some(StridedLayout::new(
-        layout.stride,
-        layout.width,
+        layout.stride(),
+        layout.width(),
         NonZeroUsize::new(min_width).expect("minimum batch length is nonzero"),
     ))
 }

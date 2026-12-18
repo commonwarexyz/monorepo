@@ -35,7 +35,12 @@ impl fmt::Display for Padded {
 
 impl AsRef<[u8]> for Padded {
     fn as_ref(&self) -> &[u8] {
-        &self.0
+        // One reserved value has a shorter byte view with the same fixed codec.
+        if self.0 == sha256::Digest::from([u8::MAX; 32]) {
+            &self.0[..31]
+        } else {
+            &self.0
+        }
     }
 }
 
@@ -103,6 +108,28 @@ fn batched_nodes_hash_digest_bytes() {
     let b = PaddedHasher::hash(&[b"b"]);
     let nodes = [(mmr::Position::new(2), a, b), (mmr::Position::new(5), b, a)];
     let mut out = [Padded::EMPTY; 2];
+    h.node_digest_many(&nodes, &mut out);
+    assert_eq!(out, nodes.map(|(p, a, b)| h.node_digest(p, &a, &b)));
+}
+
+#[test]
+fn batched_nodes_with_different_child_widths() {
+    let h = Standard::<PaddedHasher>::new(Bagging::ForwardFold);
+    let a = PaddedHasher::hash(&[b"a"]);
+    let b = PaddedHasher::hash(&[b"b"]);
+    let short = Padded(sha256::Digest::from([u8::MAX; 32]));
+
+    // A short right child and a short left child each affect one group.
+    // The final group must still produce both digests.
+    let nodes = [
+        (mmr::Position::new(2), a, b),
+        (mmr::Position::new(5), a, short),
+        (mmr::Position::new(9), short, b),
+        (mmr::Position::new(12), b, a),
+        (mmr::Position::new(17), a, b),
+        (mmr::Position::new(20), b, a),
+    ];
+    let mut out = [Padded::EMPTY; 6];
     h.node_digest_many(&nodes, &mut out);
     assert_eq!(out, nodes.map(|(p, a, b)| h.node_digest(p, &a, &b)));
 }
