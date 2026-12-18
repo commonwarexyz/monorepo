@@ -15,7 +15,7 @@
 use super::{
     CHECKSUM_SIZE, CacheRef, Replay, WarmError,
     cache::PageLease,
-    read::PageReader,
+    read::{Malformed, PageReader},
     view::{Tail, View},
 };
 use crate::{Blob, Error, IoBuf, IoBufMut, IoBufs, ReadOptions};
@@ -281,6 +281,7 @@ impl<B: Blob> Sealed<B> {
             buffer_pages,
             page_size_nz,
             read_options,
+            Malformed::Fail,
         );
         Ok(Replay::new(reader))
     }
