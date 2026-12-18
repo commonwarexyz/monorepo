@@ -356,3 +356,17 @@ path = "fuzz_targets/wots_c_consensus.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "secp256r1_operations"
+path = "fuzz_targets/secp256r1_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12381_scheme_operations"
+path = "fuzz_targets/bls12381_scheme_operations.rs"
+test = false
+doc = false
+bench = false
