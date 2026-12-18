@@ -8,6 +8,7 @@ mod driver;
 mod notices;
 mod quota;
 mod readers;
+mod retirement;
 mod rotation;
 mod streaming;
 
@@ -56,8 +57,12 @@ fn digest(height: u64) -> Digest {
 }
 
 fn proof(committee: &Fixture<Scheme>, height: u64) -> Proof {
+    proof_at(committee, EPOCH, height)
+}
+
+fn proof_at(committee: &Fixture<Scheme>, epoch: Epoch, height: u64) -> Proof {
     let item = Item {
-        epoch: EPOCH,
+        epoch,
         height: Height::new(height),
         digest: digest(height),
     };
