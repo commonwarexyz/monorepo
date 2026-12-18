@@ -53,8 +53,8 @@ use commonware_consensus_fuzz_core::{
     spawn_network_fault_scheduler_over, start_disrupter_with_epoch_and_relay, state_bounds,
     twins_prefix_views, types,
     utils::{
-        Action, BaselineTopology, Partition, SetPartition, apply_partition_over_topology,
-        link_peers, longest_latency,
+        Action, BaselineTopology, Partition, apply_partition_over_topology, link_peers,
+        longest_latency,
     },
 };
 #[cfg(any(feature = "mocks", test))]
@@ -1497,15 +1497,6 @@ where
     )
     .await;
     (liveness.then_some(heal.target), Some(heal))
-}
-
-/// Look up the partition scheduled for view 1, the initial executing view.
-/// The caller applies this synchronously before validators run so early view-1
-/// traffic observes the scheduled topology.
-fn initial_network_partition(partition: &Partition) -> Option<SetPartition> {
-    partition
-        .schedule()
-        .and_then(|schedule| scheduled_partition(schedule, 1))
 }
 
 /// The trace-collection stack: a shared registry with a filtered
@@ -4549,6 +4540,7 @@ mod tests {
         DEFAULT_MAILBOX_SIZE, FUZZ_RUNTIME_TIMEOUT_FLOOR, HANDOFF_DECISIONS, HarshFuzzInput,
         MAX_REQUIRED_CONTAINERS, MAX_TERM_LENGTH, MIN_REQUIRED_CONTAINERS, NAMESPACE,
         QUIET_PAIR_MIN_CONTAINERS, fuzz_runtime_timeout, strategy::StrategyChoice,
+        utils::SetPartition,
     };
     use commonware_invariants::minifuzz;
     use commonware_macros::{test_group, test_traced};
@@ -4983,6 +4975,45 @@ mod tests {
             knobs::input::SCENARIO_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
+    }
+
+    /// Every tag mixed into a stream of the input's bytes is pairwise distinct:
+    /// the lead-in and GST tags, each wrapper's and target's own tag, each
+    /// fault-envelope axis as its plan's decoder reads it (the axis tag XOR the
+    /// plan's tag), and no tag (the inner decoder and the runtime tape).
+    #[test]
+    fn stream_tags_are_pairwise_distinct() {
+        use commonware_consensus_fuzz_core::fault_envelope::{
+            AXES_TAG, CLOG_TAG, CRASH_TAG, CUT_TAG, SLOW_TAG,
+        };
+        // The tag of the marshal crash plan, which this crate cannot name.
+        const CRASH_PLAN_TAG: u8 = 0xc5;
+        let tags = [
+            0x00,
+            LEAD_IN_TAG,
+            GST_TAG,
+            CLOG_TAG,
+            SLOW_TAG,
+            CUT_TAG,
+            CRASH_TAG,
+            AXES_TAG,
+            clog::PLAN_TAG,
+            slow::PLAN_TAG,
+            CRASH_PLAN_TAG,
+            CLOG_TAG ^ clog::PLAN_TAG,
+            SLOW_TAG ^ slow::PLAN_TAG,
+            CRASH_TAG ^ CRASH_PLAN_TAG,
+            gray_failure::GRAY_TAG,
+            commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
+            knobs::input::PLAN_TAG,
+            knobs::input::SCENARIO_TAG,
+        ];
+        let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            tags.len(),
+            "duplicate stream tag in {tags:#04x?}"
+        );
     }
 
     /// A run has a fault schedule exactly when it is not a trusted continuation
