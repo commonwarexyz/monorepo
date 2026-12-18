@@ -304,9 +304,13 @@ impl<'a> Frontier<'a> {
     }
 
     /// The part that bitmap word `w` lies in.
+    #[inline(always)]
     pub(crate) const fn part_of(&self, w: usize) -> usize {
         if self.parts == 1 {
             return 0;
+        }
+        if self.parts == 2 {
+            return (w >= self.words / 2) as usize;
         }
         // The part whose words `p * words / parts..(p + 1) * words / parts` hold `w`.
         ((w + 1) * self.parts).div_ceil(self.words) - 1
@@ -363,6 +367,16 @@ impl<'a> Frontier<'a> {
     /// them are committed now. Where either end of a part could grow to cover a word, the one that
     /// needs fewer new words does, and `prefer` breaks a tie.
     pub(crate) fn ensure(&self, words: Range<usize>, prefer: End) -> bool {
+        self.ensure_with(words, prefer, true)
+    }
+
+    /// Like [`ensure`](Self::ensure), but asks for only the minimum range needed to cover `words`
+    /// without speculative multi-word growth. Used when a larger commit was already refused.
+    pub(crate) fn ensure_least(&self, words: Range<usize>, prefer: End) -> bool {
+        self.ensure_with(words, prefer, false)
+    }
+
+    fn ensure_with(&self, words: Range<usize>, prefer: End, speculate: bool) -> bool {
         if !self.is_stepped() {
             return true;
         }
@@ -372,7 +386,7 @@ impl<'a> Frontier<'a> {
             let end = self.bounds(part).end;
             let piece = next..words.end.min(end);
             let committed = || self.extent(part).gap(&piece).is_empty();
-            if !self.alone(committed, || self.step(part, &piece, prefer)) {
+            if !self.alone(committed, || self.step(part, &piece, prefer, speculate)) {
                 return false;
             }
             next = end;
@@ -420,7 +434,7 @@ impl<'a> Frontier<'a> {
     }
 
     /// Commits the words of `piece`, which lie in part `part`, that are not committed yet.
-    fn step(&self, part: usize, piece: &Range<usize>, prefer: End) -> bool {
+    fn step(&self, part: usize, piece: &Range<usize>, prefer: End, speculate: bool) -> bool {
         let extent = self.extent(part);
         let Extent {
             start,
@@ -434,7 +448,7 @@ impl<'a> Frontier<'a> {
         }
         let (up, down) = (gap.end - low, high - gap.start);
         let grow_low = up < down || (up == down && prefer == End::Low);
-        let step = if self.backing.is_eager() {
+        let step = if !speculate || self.backing.is_eager() {
             0
         } else {
             // The first step of an end brings no more than an eighth of the part with it, which
