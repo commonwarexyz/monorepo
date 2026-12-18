@@ -448,7 +448,7 @@ where
                 continue;
             };
             self.blocked.inc();
-            commonware_p2p::block!(self.blocker, peer, "authenticated equivocation");
+            commonware_p2p::block!(self.blocker, peer, "conflicting verified claims");
         }
     }
 

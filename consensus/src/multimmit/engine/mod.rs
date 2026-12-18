@@ -108,7 +108,7 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
     /// Size it with [`critical_threads`] so a view's own cryptography never queues behind bulk
     /// work.
     pub critical_strategy: C,
-    /// Peer blocker for objectively attributed protocol faults.
+    /// Peer blocker for participants identified by conflicting verified claims.
     pub blocker: B,
     /// Storage partition prefix owned exclusively by this engine: ASCII alphanumerics and
     /// underscores.

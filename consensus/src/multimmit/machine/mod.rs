@@ -19,7 +19,7 @@
 //! [`Capability`] is grouped by the runtime piece that executes it:
 //!
 //! - verification: [`Capability::Verify`] batches of decoded peer artifacts and
-//!   [`Capability::Quarantine`] participants proven to equivocate.
+//!   [`Capability::Quarantine`] participants identified by conflicting verified claims.
 //! - journal: [`Capability::Journal`] event batches, then [`Capability::Acknowledged`],
 //!   [`Capability::Released`], [`Capability::Retain`], and [`Capability::Retire`] for the
 //!   signatures, publications, and resolver custody each acknowledgement covers.

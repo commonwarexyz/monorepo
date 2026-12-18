@@ -72,7 +72,7 @@ pub(crate) trait VoterTypes: 'static {
     type Strategy: Strategy;
     /// Execution strategy for view-critical CPU-heavy cryptography.
     type CriticalStrategy: Strategy;
-    /// Peer blocker for participants the machine proves equivocated.
+    /// Peer blocker for participants the machine identifies as faulty.
     type Blocker: Blocker<Name = Self::Name>;
     /// Observes the voter's typed boundaries.
     type Hooks: Hooks<Self::Scheme, DigestOf<Self>>;

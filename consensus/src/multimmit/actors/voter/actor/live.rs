@@ -103,9 +103,9 @@ pub(crate) struct Live<T: VoterTypes, S> {
     pub(crate) ingress: ingress::Mailbox,
     pub(crate) verifier: verifier::Mailbox<T::Scheme, DigestOf<T>>,
     pub(crate) resolver: resolver::Mailbox<T::Scheme, DigestOf<T>>,
-    /// Blocks participants the machine proves equivocated.
+    /// Blocks participants the machine identifies as faulty.
     pub(crate) blocker: T::Blocker,
-    /// Peers blocked for authenticated equivocation.
+    /// Peers blocked for conflicting verified claims.
     pub(crate) blocked: Counter,
     pub(crate) reporter: T::Reporter,
 

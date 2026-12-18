@@ -24,13 +24,13 @@ use std::{
     time::Duration,
 };
 
-/// Registers the counter of peers blocked for authenticated equivocation under `context`.
+/// Registers the counter of peers blocked for conflicting verified claims under `context`.
 ///
 /// The counter is labelled with the batcher context so the dashboard metric name stays stable.
 pub(crate) fn blocked_counter(context: &impl Metrics) -> Counter {
     context
         .child("batcher")
-        .counter("blocked", "peers blocked for authenticated equivocation")
+        .counter("blocked", "peers blocked for conflicting verified claims")
 }
 
 /// Configuration for the voter.
@@ -65,9 +65,9 @@ where
     pub(crate) relay: R,
     /// Best-effort sink for machine-authorized activity.
     pub(crate) reporter: F,
-    /// Peer blocker for participants the machine proves equivocated.
+    /// Peer blocker for participants the machine identifies as faulty.
     pub(crate) blocker: B,
-    /// Peers blocked for authenticated equivocation, registered by [`blocked_counter`].
+    /// Peers blocked for conflicting verified claims, registered by [`blocked_counter`].
     pub(crate) blocked: Counter,
     /// The machine and stores to drive, fresh or recovered.
     pub(crate) recovered: Recovered<E, H, S>,
