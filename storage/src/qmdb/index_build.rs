@@ -242,12 +242,7 @@ struct Record {
 
 impl Record {
     /// Bits of a record's address that hold its offset in its block. The rest hold the block.
-    #[cfg(not(test))]
     const OFFSET_BITS: u32 = 40;
-
-    // Exercise the offset limit with a key that fits in a small test log.
-    #[cfg(test)]
-    const OFFSET_BITS: u32 = u16::BITS;
 
     /// The address of the record at `offset` in the bucket's `block`th block.
     fn at(block: usize, offset: usize) -> u64 {
@@ -619,9 +614,10 @@ impl<R> Buckets<R> {
         self.spare.lock().push(staged);
     }
 
-    /// Move whole records from `stage` into `bucket`, filling the last block first.
+    /// Move the records in `stage`, whole records, into `bucket`, leaving `stage` empty. As many
+    /// leading records as fit whole fill the room left in the bucket's last block, and the rest
+    /// start a new block.
     fn append(&self, bucket: usize, stage: &mut Stage) {
-        // Fill the last block without splitting a record.
         let (min, max) = core::mem::replace(&mut stage.prefixes, (u64::MAX, 0));
         let mut bucket = self.buckets[bucket].lock();
         let records = &mut bucket.records;
@@ -633,20 +629,10 @@ impl<R> Buckets<R> {
             block.extend_from_slice(fits);
             rest = more;
         }
-
-        // Distribution can reorder records. Every start offset must still fit, so a
-        // record larger than the offset range needs its own block at offset zero.
-        let limit = 1usize.checked_shl(Record::OFFSET_BITS).unwrap_or(usize::MAX);
-        while !rest.is_empty() {
-            let len = match self.layout.fitting(rest, limit) {
-                0 => self.layout.key_span(rest, 0).end,
-                len => len,
-            };
-            let (fits, more) = rest.split_at(len);
-            let mut block = Vec::with_capacity(BLOCK_BYTES.max(len));
-            block.extend_from_slice(fits);
+        if !rest.is_empty() {
+            let mut block = Vec::with_capacity(BLOCK_BYTES.max(rest.len()));
+            block.extend_from_slice(rest);
             records.blocks.push(block);
-            rest = more;
         }
         stage.records.clear();
     }
@@ -957,11 +943,9 @@ where
     routed
 }
 
-/// Capacity (in bytes) of a bucket's first block: its share of `bytes` across `count` of
-/// `partitions` partitions plus a sixteenth for uneven shares, capped at [BUCKET_BYTES] plus the
-/// same sixteenth. Larger buckets grow in [BLOCK_BYTES] blocks, which bounds speculative
-/// reservations on commit-heavy or single-bucket builds and keeps block offsets within
-/// [Record::OFFSET_BITS].
+/// The first block's capacity is the bucket's share of `bytes`, capped at [BUCKET_BYTES],
+/// plus a sixteenth for uneven shares. This bounds speculative reservations on commit-heavy
+/// or single-bucket builds. Later blocks can exceed [BLOCK_BYTES] to fit whole records.
 fn first_block_bytes(bytes: u64, count: usize, partitions: usize) -> usize {
     let share = u128::from(bytes) * count as u128 / partitions as u128;
     let cap = u128::from(BUCKET_BYTES) + u128::from(BUCKET_BYTES) / 16;
@@ -1158,6 +1142,10 @@ where
 }
 
 /// Configures index rebuilding during QMDB initialization.
+///
+/// Each replay record must start within the first 1 TiB of its temporary block.
+/// Sorting panics if a single key's `as_ref()` bytes push another record's start
+/// beyond that 40-bit offset range.
 ///
 /// In addition to the retained key records, a partitioned build allocates a
 /// second set of partition headers, even with one task. An ordered index with
@@ -1752,19 +1740,6 @@ mod tests {
         Layout::encode_key_len(&mut header, len);
         assert_eq!(header.len(), bytes);
         assert_eq!(Layout::key_len(&header, 0), (len, bytes));
-    }
-
-    #[test]
-    fn test_build_oversized_record_after_short_key() {
-        // The first key and its two-byte header leave one byte free. The next two records
-        // flush together. Within one block, distribution would move the long record ahead
-        // of the short one and push the short record past the offset limit.
-        check_builds(vec![
-            TestOp::Update(vec![2; BLOCK_BYTES - 3]),
-            TestOp::Update(vec![0; 32]),
-            TestOp::Update(vec![1; 1 << Record::OFFSET_BITS]),
-            TestOp::Commit,
-        ]);
     }
 
     #[test]
