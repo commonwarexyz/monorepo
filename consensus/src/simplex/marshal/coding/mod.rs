@@ -1164,6 +1164,96 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::child_first(true)]
+    #[case::missing_child(false)]
+    #[test_traced("WARN")]
+    fn test_coding_parent_recovery_during_gather(#[case] child_first: bool) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Hold the shard engine so verification cannot yet rule out a local parent.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let provider = ConstantProvider::new(schemes[0].clone());
+            let buffer = RecordingCodingBuffer::default();
+            let (marshal, resolver, _actor_handle) = start_coding_actor_with_recording(
+                context.child("validator"),
+                "coded-parent-recovery",
+                provider.clone(),
+                buffer.clone(),
+            )
+            .await;
+            let mut chain = coding_chain(participants[1].clone(), 2).into_iter();
+            let (parent_round, parent) = chain.next().unwrap();
+            let (round, child) = chain.next().unwrap();
+            let (shards, start) =
+                shard_mailbox(context.child("shards"), participants, provider.clone()).await;
+            let mut marshaled = Marshaled::new(
+                context.child("marshaled"),
+                MarshaledConfig {
+                    application: MockVerifyingApp::<CodingB, S>::new(),
+                    marshal: marshal.clone(),
+                    shards,
+                    verifier_provider: provider,
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: Sequential,
+                },
+            );
+
+            // The child can reach storage before its parent finishes decoding.
+            if child_first {
+                buffer.insert_transient(child.clone());
+            }
+            let commitment = child.commitment();
+            let _verify = marshaled.verify(child.context(), commitment).await;
+            if child_first {
+                while marshal.get_verified(round).await.is_none() {
+                    reschedule().await;
+                }
+                assert!(
+                    resolver.fetches().is_empty(),
+                    "fetched the parent during gather"
+                );
+                buffer.insert_transient(parent);
+                start();
+            } else {
+                // A different block at the parent's round cannot satisfy this child.
+                let different =
+                    make_coding_block(parent.context(), parent.parent(), parent.height(), 101);
+                let other: TestCodedBlock = encode_block(different, parent.config());
+                assert_ne!(other.commitment(), parent.commitment());
+                assert!(marshal.verified(parent_round, other).await);
+                start();
+
+                // Recovery must start even if the child never arrives.
+                while resolver.fetches().is_empty() {
+                    reschedule().await;
+                }
+                let fetch = resolver.fetches().pop().unwrap();
+                assert_eq!(
+                    fetch.key,
+                    handler::Key::Notarized {
+                        round: parent_round
+                    }
+                );
+                let proof = CodingHarness::make_notarization(
+                    Proposal::new(parent_round, View::zero(), parent.commitment()),
+                    &schemes,
+                    QUORUM,
+                );
+                assert!(resolver.deliver(fetch, (proof, parent).encode()).await);
+                assert!(marshal.verified(round, child).await);
+            }
+
+            // Both orders must resolve the original verification gate.
+            assert!(marshaled.certify(round, commitment).await.await.unwrap());
+            marshal.get_processed().await;
+            assert_eq!(resolver.fetches().len(), usize::from(!child_first));
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_coding_verify_missing_candidate_waits_without_fetching() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));

@@ -34,8 +34,8 @@ where
         commitment: Commitment<B, C, H>,
         /// The round in which the commitment was observed.
         round: Round,
-        /// Drop after the current reconstruction attempt, or immediately if there is none.
-        recovery: Option<oneshot::Sender<()>>,
+        /// Release recovery of the named block when its current reconstruction ends.
+        recovery: Option<(Commitment<B, C, H>, oneshot::Sender<()>)>,
     },
     /// A request to get a reconstructed block, if available.
     GetByCommitment {
@@ -237,18 +237,19 @@ where
         });
     }
 
-    /// Gather as in [`Self::gather`]. The channel closes when certification can check
-    /// for the block locally. It never waits for another shard to arrive.
-    pub(crate) fn gather_for_certification(
+    /// Gather `commitment` and delay recovery of `target` only for its current job.
+    /// Observing a parent here neither starts a job nor extends its cache lifetime.
+    pub(crate) fn gather_for_recovery(
         &self,
         commitment: Commitment<B, C, H>,
         round: Round,
+        target: Commitment<B, C, H>,
     ) -> oneshot::Receiver<()> {
         let (recovery, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::Gather {
             commitment,
             round,
-            recovery: Some(recovery),
+            recovery: Some((target, recovery)),
         });
         receiver
     }

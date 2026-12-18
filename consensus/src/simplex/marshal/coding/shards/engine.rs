@@ -798,8 +798,8 @@ where
                         recovery,
                     } => {
                         self.handle_gather(&mut sender, commitment, round);
-                        if let Some(recovery) = recovery {
-                            self.defer_recovery(commitment, round, recovery);
+                        if let Some((target, recovery)) = recovery {
+                            self.defer_recovery(target, round, recovery);
                         }
                     }
                     Message::GetByCommitment {
@@ -953,7 +953,7 @@ where
         });
         state.job = Some(ReconstructionJob {
             _aborter: self.jobs.push(job),
-            recovery: None,
+            recovery_waiters: Vec::new(),
         });
     }
 
@@ -970,7 +970,7 @@ where
             && let Some(ReconstructionState::AwaitingQuorum(state)) = record.reconstruction_mut()
             && let Some(job) = &mut state.job
         {
-            job.recovery = Some(recovery);
+            job.recovery_waiters.push(recovery);
         }
     }
 
@@ -1526,9 +1526,9 @@ where
 struct ReconstructionJob {
     /// Evicting the record or caching a proposal discards the job's result.
     _aborter: Aborter,
-    /// Dropping the job or replacing this sender lets the waiting certifier
-    /// check whether the block still needs to be fetched.
-    recovery: Option<oneshot::Sender<()>>,
+    /// Certification and children can all wait on the same decode. Dropping the
+    /// job releases every caller to recheck local availability independently.
+    recovery_waiters: Vec<oneshot::Sender<()>>,
 }
 
 /// Phase data for `ReconstructionState::Ready`.
@@ -6265,11 +6265,25 @@ mod tests {
             }
 
             // Only A has a decode in progress. B needs recovery without waiting for shards.
-            let mut decoding = mailbox.gather_for_certification(a.commitment(), round(1));
+            let mut decoding =
+                mailbox.gather_for_recovery(a.commitment(), round(1), a.commitment());
             let b = make_block(2);
-            let missing = mailbox.gather_for_certification(b.commitment(), round(2));
+            let mut parent = mailbox.gather_for_recovery(b.commitment(), round(2), a.commitment());
+            let missing = mailbox.gather_for_recovery(b.commitment(), round(2), b.commitment());
             assert!(missing.await.is_err());
+
+            // A competing parent with the same digest has no job of its own.
+            let other = Commitment::from((
+                a.digest(),
+                b.commitment().root(),
+                a.commitment().context(),
+                coding_config,
+            ));
+            assert_ne!(other, a.commitment());
+            let conflict = mailbox.gather_for_recovery(b.commitment(), round(2), other);
+            assert!(conflict.await.is_err());
             assert!(matches!(decoding.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Empty)));
 
             // The engine verifies the receiver's shard of B while A's decode holds.
             let mut verified = mailbox.subscribe_assigned_shard_verified(b.commitment());
@@ -6286,6 +6300,7 @@ mod tests {
                 reschedule().await;
             }
             assert!(mailbox.get(a.commitment()).await.is_some());
+            assert!(matches!(parent.try_recv(), Err(TryRecvError::Closed)));
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
     }

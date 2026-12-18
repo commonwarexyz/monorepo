@@ -349,6 +349,16 @@ where
         let verify_duration = self.verify_duration.clone();
         let ancestor_fetch_duration = self.ancestor_fetch_duration.clone();
 
+        // A validated proposal starts gathering its own shards. Its parent may already
+        // be decoding. Certification with a prefetched block has already gathered it.
+        let parent_job = prefetched_block.is_none().then(|| {
+            self.shards.gather_for_recovery(
+                commitment,
+                consensus_context.round,
+                consensus_context.parent.1,
+            )
+        });
+
         // Verification needs the full block but waits only for local delivery. Certification starts
         // recovery only when the block is not available locally. If the shard engine evicts a
         // cached block before verification registers its wait, verification is left with neither
@@ -378,24 +388,31 @@ where
                 let round = consensus_context.round;
                 let (parent_view, parent_commitment) = consensus_context.parent;
 
-                // Start the parent fetch immediately so it can proceed in parallel
-                // with candidate reconstruction. The parent round comes from the
-                // caller's context (the certified consensus context in verify, the
-                // quorum-defended embedded context in certify), never from the
-                // unverified child block.
-                let parent_request = marshal.subscribe_by_commitment(
-                    parent_commitment,
-                    core::CommitmentFallback::FetchByRound {
-                        round: Round::new(consensus_context.epoch(), parent_view),
-                    },
-                );
+                // The consensus context or the notarized block's embedded context binds the
+                // parent round. A missing parent can be fetched before the child arrives.
+                let mut parent_request = pin!(async {
+                    if let Some(job) = parent_job {
+                        let _ = job.await;
+                    }
+                    marshal
+                        .subscribe_by_commitment(
+                            parent_commitment,
+                            core::CommitmentFallback::FetchByRound {
+                                round: Round::new(consensus_context.epoch(), parent_view),
+                            },
+                        )
+                        .await
+                });
+                let mut early_parent = None;
 
-                // Get the candidate block either from the caller or by waiting for
-                // local reconstruction. Candidate data remains local-only: a
-                // notarization is not sufficient reason to request it from peers.
+                // Drive the parent lookup while waiting locally for the candidate.
+                // Whichever arrives first can make progress without the other.
+                //
+                //   parent first -> keep it while waiting for the candidate
+                //   child first  -> start its store while the parent lookup continues
                 let block = match candidate {
                     Either::Left(block) => block,
-                    Either::Right(block_request) => select! {
+                    Either::Right(mut block_request) => select! {
                         _ = tx.closed() => {
                             debug!(
                                 reason = "consensus dropped receiver",
@@ -403,7 +420,13 @@ where
                             );
                             return;
                         },
-                        result = block_request => match result {
+                        result = async {
+                            select! {
+                                result = &mut block_request => return result,
+                                result = parent_request.as_mut() => early_parent = Some(result),
+                            }
+                            block_request.await
+                        } => match result {
                             Ok(block) => block,
                             Err(_) => {
                                 debug!(reason = "block unavailable", "skipping verification");
@@ -421,7 +444,7 @@ where
                 // app verification succeeds and the store is durable.
                 let store = stage.store(&marshal, round, Arc::clone(&block));
                 let verify = async {
-                    // Await the parent fetch we started above.
+                    // An early parent stays available even if the shard cache evicts it.
                     let parent = select! {
                         _ = tx.closed() => {
                             debug!(
@@ -430,7 +453,12 @@ where
                             );
                             return None;
                         },
-                        result = parent_request => match result {
+                        result = async {
+                            match early_parent {
+                                Some(result) => result,
+                                None => parent_request.await,
+                            }
+                        } => match result {
                             Ok(parent) => parent,
                             Err(_) => {
                                 debug!(reason = "failed to fetch parent", "skipping verification");
@@ -1006,10 +1034,6 @@ where
             return rx;
         }
 
-        // Inform the shard engine of an externally proposed commitment. The context
-        // digest validated above binds this round to the commitment.
-        self.shards.gather(payload, consensus_context.round);
-
         // Kick off deferred verification early to hide verification latency behind
         // shard validity checks and network latency for collecting votes.
         //
@@ -1129,7 +1153,7 @@ where
         // of a re-proposal still awaits its block. This can then be the first call
         // that asks the shard engine to gather the commitment, and such a call
         // starts reconstruction from the shards already buffered for it.
-        let reconstruction = self.shards.gather_for_certification(payload, round);
+        let reconstruction = self.shards.gather_for_recovery(payload, round, payload);
 
         // Check for an in-progress certification gate task.
         let task = self.gates.claim(round, payload, |block, ack| {
