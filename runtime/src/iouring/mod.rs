@@ -69,9 +69,11 @@
 //!
 //! # Storage
 //!
-//! Pool workers submit namespace operations, predecessor flushes, direct
-//! opens and descriptor closes to the blocking thread pool. Blocking and
-//! dedicated tasks can run uncontended calls inline. Waiting for a turn
+//! Workers with a ring, including dedicated workers, submit namespace
+//! operations, predecessor flushes, direct opens and descriptor closes to
+//! the blocking pool. Blocking tasks can run uncontended calls inline.
+//! Removal can return after the directory sync, before reclamation.
+//! Waiting for a turn
 //! continues independently of the caller. When all blocking tasks are
 //! occupied, the pool can use one more ringless thread for storage (see
 //! [Config::with_max_blocking_threads]). Shutdown drains submitted work,
@@ -126,9 +128,14 @@
 //! On shutdown, the runner refuses new tasks, including dedicated and blocking
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
-//! Dedicated and blocking tasks still running can register I/O until they end.
-//! A first uncached read can await a direct descriptor before registering
-//! its reads. Registered storage writes, syncs, and resizes run to completion
+//! Running dedicated and blocking tasks can still register ring I/O until
+//! they end. Once the blocking pool closes, a dedicated task gets
+//! [`crate::Error::Closed`] for new opens, scans, removals and reopen flushes.
+//! A first uncached read on that task falls back to buffered I/O if it cannot
+//! submit the direct open. Blocking tasks can still run uncontended foreground
+//! storage operations inline.
+//!
+//! Registered storage writes, syncs, and resizes run to completion
 //! even if dropped while queued. Dropping a pending read or network operation
 //! or closing its worker requests cancellation.
 //!

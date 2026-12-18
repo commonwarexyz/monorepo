@@ -143,7 +143,7 @@ pub(super) fn launch(launch: Launch<Reservation>) -> Result<(), Launch<Reservati
 mod tests {
     use super::{Gate, State};
     use crate::{
-        Blob as _, Runner as _, Storage as _, WriteOptions,
+        Blob as _, ReadOptions, Runner as _, Storage as _, WriteOptions,
         iouring::runtime::{tests::*, *},
         utils::extract_panic_message,
     };
@@ -465,6 +465,48 @@ mod tests {
         runner.join().unwrap();
 
         assert_eq!(gate.state().live, 0);
+    }
+
+    /// Close job admission separately from task cancellation so the
+    /// dedicated worker can drive its own ring through both reads.
+    #[test]
+    fn test_dedicated_storage_after_pool_close() {
+        let cfg = config();
+        let directory = cfg.storage_directory().clone();
+        Runner::new(cfg).start(|context| async move {
+            let (blob, _) = context.open("partition", b"blob").await.unwrap();
+            context
+                .child("reader")
+                .dedicated()
+                .spawn(move |context| async move {
+                    context.shared.blocking.close();
+                    assert!(matches!(
+                        context.open("partition", b"late").await,
+                        Err(Error::Closed)
+                    ));
+                    assert!(matches!(
+                        context.scan("partition").await,
+                        Err(Error::Closed)
+                    ));
+                    assert!(matches!(
+                        context.remove("partition", Some(b"blob")).await,
+                        Err(Error::Closed)
+                    ));
+
+                    blob.write_at(0, b"ring", WriteOptions::default())
+                        .await
+                        .unwrap();
+                    blob.sync().await.unwrap();
+                    for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+                        let read = blob.read_at(0, 4, options).await.unwrap();
+                        assert_eq!(read.coalesce().as_ref(), b"ring");
+                    }
+                })
+                .await
+                .unwrap();
+        });
+
+        fs::remove_dir_all(directory).unwrap();
     }
 
     /// A dedicated worker releases its storage lock, finishes its durable

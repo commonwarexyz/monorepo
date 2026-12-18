@@ -10,9 +10,9 @@
 //! blob handles retain no ring identity and can move between workers. Moving a future does not keep
 //! its original worker alive. Empty reads and writes return without touching the ring.
 //!
-//! Pool workers dispatch namespace operations, direct opens, predecessor flushes and closes
-//! to the blocking pool. Dedicated, blocking and foreign callers can run uncontended calls
-//! inline. A submitted job runs to completion even if its caller stops waiting.
+//! Ring workers dispatch namespace operations, direct opens, predecessor flushes and closes
+//! to the blocking pool. Blocking and foreign callers can run uncontended calls inline.
+//! A submitted job runs to completion even if its caller stops waiting.
 //!
 //! The kernel runs every resize on an io-wq thread. A later operation on the same open can
 //! complete before a pending resize. On XFS, for example, a write issued while a truncation
@@ -137,10 +137,9 @@ pub struct Config {
 /// Namespace operations are serialized. [crate::Storage::start_remove_many] awaits each
 /// durable removal in order before it returns. Dropping the call can leave a removed prefix.
 ///
-/// A blob removal holds the blob open across its unlink and closes that descriptor after
-/// releasing the namespace lock, so namespace operations on other workers do not wait for the
-/// close. The call returns after the close. Another handle or link to the file keeps its space in
-/// use after the call returns.
+/// A blob removal completes once the name is durably gone. The worker then releases the
+/// namespace and closes the file it held across the unlink. The directory hold lasts through
+/// that close. Other handles or links keep the file's space allocated.
 ///
 /// Errors from a durability barrier during content sync, or from the filesystem write of a
 /// [crate::WriteOptions::SYNC] request, remain errors on later opens through this instance until
@@ -200,8 +199,10 @@ impl Storage {
     ///
     /// The caller waits only for the result. The scheduler owns a queued wait
     /// and the job owns the acquired turn, so neither depends on the caller
-    /// being polled again. A job that unlinks a file can leave it in the
-    /// second argument to close after releasing the turn.
+    /// being polled again.
+    ///
+    /// Deliver the result before releasing the turn. Close any file left in
+    /// the second argument afterwards, while still holding the directory.
     async fn dispatch<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Self, &mut Option<File>) -> Result<T, Error> + Send + 'static,
@@ -221,21 +222,19 @@ impl Storage {
                     job(&storage, &mut unlinked)
                 }));
 
-                if let Some(file) = unlinked {
-                    // The directory sync has finished. Reclaiming the file's
-                    // blocks can be slow and needs no namespace protection.
-                    drop(turn);
+                // A failed send drops the undelivered blob here. Release
+                // its claim on the name before another open can see it.
+                let _ = send.send(result);
+                drop(turn);
 
+                // Reclaiming the file's blocks can be slow. The durable
+                // removal and the next operation need not wait for it.
+                if let Some(file) = unlinked {
                     #[cfg(test)]
                     storage.pending.before_close();
 
                     drop(file);
-                    let _ = send.send(result);
-                } else {
-                    // A failed send drops the undelivered blob here. Release
-                    // its claim on the name before another open can see it.
-                    let _ = send.send(result);
-                    drop(turn);
+                    drop(storage.hold);
                 }
             };
 
@@ -312,6 +311,8 @@ impl Storage {
             _ => Error::Io(error.into()),
         })?;
 
+        #[cfg(test)]
+        self.pending.checkpoint("before_forget");
         // Retire the removed names before the directory sync makes the removal durable.
         self.pending.forget(partition, None);
 
@@ -3244,24 +3245,102 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// A cancelled removal does not keep the namespace locked during close.
+    /// A cancelled open must give its descriptor back on the worker
+    /// before another job can use the last available descriptor.
     #[test]
-    fn test_cancelled_close_releases_namespace() {
+    fn test_cancelled_open_returns_descriptor_before_next_job() {
         let (storage, dir) = create_test_storage();
-        iouring::Runner::default().start(|_| async {
-            drop(storage.open("partition", b"blob").await.unwrap());
-            let (entered, release) = storage.pending.pause_close();
-            let mut remove = Box::pin(storage.remove("partition", Some(b"blob")));
+        let cfg = iouring::Config::default().with_max_blocking_threads(NZU32!(1));
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            let (entered, release) = storage.pending.pause_at("final_stat");
+            let mut open = Box::pin(storage.open("partition", b"blob"));
             commonware_macros::select! {
                 result = entered => result.unwrap(),
-                _ = &mut remove => panic!("close did not pause"),
+                _ = &mut open => panic!("open missed its checkpoint"),
+            }
+            drop(open);
+            let hold = Arc::downgrade(&storage.hold);
+            let next = ctx
+                .child("next")
+                .shared(true)
+                .spawn(move |_| async move { hold.strong_count() });
+            release.send(()).unwrap();
+            assert_eq!(next.await.unwrap(), 1);
+            drop(storage.open("partition", b"blob").await.unwrap());
+        });
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The worker has synced the directory and delivered the result, but still
+    /// owns the removed inode and the directory hold.
+    #[test]
+    fn test_remove_reports_durability_before_close() {
+        let (storage, dir) = create_test_storage();
+        let path = dir.join("partition").join(hex(b"blob"));
+        let contender = File::options().write(true).open(dir.join(".hold")).unwrap();
+        let cfg = iouring::Config::default().with_worker_threads(NZUsize!(1));
+        iouring::Runner::new(cfg).start(|_| async {
+            drop(storage.open("partition", b"blob").await.unwrap());
+            let (mut entered, release) = storage.pending.pause_close();
+            let mut remove = Box::pin(storage.remove("partition", Some(b"blob")));
+            commonware_macros::select! {
+                result = &mut entered => {
+                    result.unwrap();
+                    assert!(matches!(futures::poll!(&mut remove), Poll::Ready(Ok(()))));
+                },
+                result = &mut remove => {
+                    result.unwrap();
+                    entered.await.unwrap();
+                },
             }
             drop(remove);
 
             // A directory walk can take the lock even while close is paused.
+            assert!(!path.exists());
             assert!(storage.scan("partition").await.unwrap().is_empty());
+            drop(storage);
+            assert!(removed_descriptors(&path) >= 1);
+            assert!(matches!(
+                contender.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
             release.send(()).unwrap();
         });
+        assert_eq!(removed_descriptors(&path), 0);
+        contender.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Removing a partition can unlink a file before its name is forgotten.
+    /// Even then, the driver must hand off every last close in a burst.
+    #[test]
+    fn test_last_drop_during_partition_removal() {
+        let (storage, dir) = create_test_storage();
+        let cfg = iouring::Config::default().with_max_blocking_threads(NZU32!(1));
+        iouring::Runner::new(cfg).start(|_| async {
+            let mut blobs = Vec::new();
+            for name in 0..32u8 {
+                blobs.push(storage.open("partition", &[name]).await.unwrap().0);
+            }
+            let (entered, release) = storage.pending.pause_at("before_forget");
+            let mut remove = Box::pin(storage.remove("partition", None));
+            commonware_macros::select! {
+                result = entered => result.unwrap(),
+                _ = &mut remove => panic!("partition removal missed its checkpoint"),
+            }
+            assert!(!dir.join("partition").exists());
+            drop(blobs);
+            for name in 0..32u8 {
+                assert_eq!(
+                    removed_descriptors(&dir.join("partition").join(hex(&[name]))),
+                    1
+                );
+            }
+            release.send(()).unwrap();
+            remove.await.unwrap();
+        });
+        assert_eq!(Arc::strong_count(&storage.hold), 1);
         drop(storage);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3329,6 +3408,40 @@ mod tests {
         // The runner has drained the queued close.
         assert_eq!(removed_descriptors(&path), 0);
         contender.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A dedicated worker cannot keep opening files ahead of its queued
+    /// closes, even if the only blocking task never yields.
+    #[test]
+    fn test_dedicated_opens_drain_previous_closes() {
+        let (storage, dir) = create_test_storage();
+        let cfg = iouring::Config::default()
+            .with_worker_threads(NZUsize!(1))
+            .with_max_blocking_threads(NZU32!(1));
+        iouring::Runner::new(cfg).start(|ctx| async move {
+            let (entered, entering) = oneshot::channel();
+            let (release, gate) = std::sync::mpsc::channel();
+            let busy = ctx.child("busy").shared(true).spawn(move |_| async move {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            });
+            entering.await.unwrap();
+            let producer = ctx
+                .child("producer")
+                .dedicated()
+                .spawn(move |_| async move {
+                    for _ in 0..64 {
+                        let (blob, _) = storage.open("p", b"blob").await.unwrap();
+                        // Storage, the current file and possibly its finishing job.
+                        assert!(Arc::strong_count(&storage.hold) <= 3);
+                        drop(blob);
+                    }
+                });
+            producer.await.unwrap();
+            release.send(()).unwrap();
+            busy.await.unwrap();
+        });
         fs::remove_dir_all(dir).unwrap();
     }
 

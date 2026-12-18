@@ -103,7 +103,7 @@ thread_local! {
     static POOL: RefCell<Weak<Shared>> = const { RefCell::new(Weak::new()) };
 }
 
-/// Installed on pool workers and the blocking I/O worker through cleanup.
+/// Installed on every worker with a ring through driver cleanup.
 pub(super) struct StorageScope;
 
 impl StorageScope {
@@ -119,8 +119,8 @@ impl Drop for StorageScope {
     }
 }
 
-/// The current worker's pool. Dedicated tasks, blocking tasks and foreign
-/// threads can do synchronous work themselves.
+/// The current ring worker's pool. Blocking tasks and foreign threads can
+/// perform synchronous work themselves.
 pub(crate) fn storage_pool() -> Option<Arc<Shared>> {
     POOL.try_with(|pool| pool.borrow().upgrade()).ok().flatten()
 }
