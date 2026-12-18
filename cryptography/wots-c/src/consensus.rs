@@ -3095,6 +3095,7 @@ mod tests {
     use commonware_cryptography_slh_dsa::{
         PrivateKey as SlhKey, PublicKey as SlhPublicKey, SlhDsaBlake3_128f,
     };
+    use commonware_macros::test_group;
     use commonware_math::algebra::Random as _;
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::{N3f1, TestRng, non_empty};
@@ -3195,14 +3196,8 @@ mod tests {
         }
     }
 
-    #[rstest]
-    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
-    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
-    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
-    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
-    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
-    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
-    fn full_lifecycle_sliding_and_certificates<V: Variant>(#[case] _v: PhantomData<V>) {
+    /// Exercises 64-slot sliding, subtree boundary transitions, quorum certificates, and exhaustion.
+    fn run_full_lifecycle<V: Variant>() {
         // Give each validator 64 slots and keep a second payload for negative checks.
         let mut rng = TestRng::new(7);
         let TestSetup {
@@ -3210,20 +3205,56 @@ mod tests {
         } = setup::<V, Epoch2p6Roots4>(4);
         let payload = Sha256Digest::from([0xAAu8; 32]);
         let wrong_payload = Sha256Digest::from([0xBBu8; 32]);
+        let per_root = slots_per_root::<Epoch2p6Roots4>() as u64;
 
-        // Three vote types across 21 widely spaced views spend 63 slots per signer. Skipped views
-        // must not consume the remaining slot.
+        // Signer 0 spends and verifies all 63 slots across 21 widely spaced views so skipped views
+        // cannot exhaust the epoch early and every leaf Merkle path is checked. At the start, end,
+        // and every subtree boundary, signers 1 and 2 advance to the same slot via recover_slot so
+        // full three-signer quorum certificates cover all four subtrees and cross-subtree transitions.
         for step in 0..21u64 {
             let view = step * 1_000_000 + 7;
+            let first_slot = step * 3;
+            let last_slot = first_slot + 2;
+            let check_quorum = step == 0
+                || step == 20
+                || (first_slot / per_root) != (last_slot / per_root)
+                || first_slot.is_multiple_of(per_root)
+                || (last_slot + 1).is_multiple_of(per_root);
+
             let not_sub = TestSubject::Notarize {
                 view,
                 payload: &payload,
             };
+            let nul_sub = TestSubject::<Sha256Digest>::Nullify { view };
+            let fin_sub = TestSubject::Finalize {
+                view,
+                payload: &payload,
+            };
+
+            if !check_quorum {
+                for (offset, sub) in [(0, not_sub), (1, nul_sub), (2, fin_sub)] {
+                    let att = schemes[0].sign(sub).unwrap();
+                    assert_eq!(
+                        att.signature.get().unwrap().slot as u64,
+                        first_slot + offset
+                    );
+                    assert!(verifier.verify_attestation(&mut rng, sub, &att, &Sequential));
+                }
+                continue;
+            }
+
+            if first_slot > 0 {
+                for s in &schemes[1..3] {
+                    s.recover_slot(first_slot - 1);
+                }
+            }
+
             let not_atts: Vec<_> = schemes[..3]
                 .iter()
                 .map(|s| s.sign(not_sub).unwrap())
                 .collect();
             for att in &not_atts {
+                assert_eq!(att.signature.get().unwrap().slot as u64, first_slot);
                 assert!(verifier.verify_attestation(&mut rng, not_sub, att, &Sequential));
                 assert!(!verifier.verify_attestation(
                     &mut rng,
@@ -3264,7 +3295,6 @@ mod tests {
             ));
 
             // Nullify and finalize each spend another slot, even with the same view number.
-            let nul_sub = TestSubject::<Sha256Digest>::Nullify { view };
             let nul_atts: Vec<_> = schemes[..3]
                 .iter()
                 .map(|s| s.sign(nul_sub).unwrap())
@@ -3275,10 +3305,6 @@ mod tests {
                 .unwrap();
             assert!(verifier.verify_certificate(&mut rng, nul_sub, &nul_cert, &Sequential));
 
-            let fin_sub = TestSubject::Finalize {
-                view,
-                payload: &payload,
-            };
             let fin_atts: Vec<_> = schemes[..3]
                 .iter()
                 .map(|s| s.sign(fin_sub).unwrap())
@@ -3299,6 +3325,23 @@ mod tests {
                 .sign(TestSubject::<Sha256Digest>::Nullify { view: 100_000_000 })
                 .is_none()
         );
+    }
+
+    #[rstest]
+    #[case::blake3_w256(PhantomData::<WotsCBlake3W256>)]
+    #[case::blake3_w16(PhantomData::<WotsCBlake3W16>)]
+    #[case::sha256_w256(PhantomData::<WotsCSha256W256>)]
+    #[case::sha3_w16(PhantomData::<WotsCSha3W16>)]
+    fn full_lifecycle_sliding_and_certificates<V: Variant>(#[case] _v: PhantomData<V>) {
+        run_full_lifecycle::<V>();
+    }
+
+    #[test_group("slow")]
+    #[rstest]
+    #[case::blake3_w512(PhantomData::<WotsCBlake3W512>)]
+    #[case::sha256_w512(PhantomData::<WotsCSha256W512>)]
+    fn full_lifecycle_sliding_and_certificates_w512<V: Variant>(#[case] _v: PhantomData<V>) {
+        run_full_lifecycle::<V>();
     }
 
     #[test]
