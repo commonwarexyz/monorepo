@@ -47,6 +47,11 @@ pub enum Crash<N: Array> {
         downtime: Duration,
     },
 
+    /// Give each validator a separate host. After initialization an injected
+    /// sync failure parks the operation and the controller crashes that host.
+    /// Schedule restarts explicitly. Other storage errors reach their callers.
+    OnSyncFailure,
+
     /// Time-indexed action schedule for precise control.
     Schedule(Schedule<N>),
 }
@@ -62,6 +67,22 @@ impl<N: Array> Schedule<N> {
     /// Create an empty schedule.
     pub const fn new() -> Self {
         Self { events: vec![] }
+    }
+
+    /// Run network events independently of ordered validator and storage
+    /// changes. A validator may need a scheduled repair to finish restarting.
+    pub(super) fn independent_actions(&self) -> impl Iterator<Item = Self> {
+        let (local, network) = self
+            .events
+            .iter()
+            .cloned()
+            .partition::<Vec<_>, _>(|(_, event)| {
+                !matches!(event, Action::UpdateLink { .. } | Action::Heal(_))
+            });
+        [local, network]
+            .into_iter()
+            .filter(|events| !events.is_empty())
+            .map(|events| Self { events })
     }
 
     /// Add an action at the given simulation time.

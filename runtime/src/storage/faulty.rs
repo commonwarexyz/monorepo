@@ -8,7 +8,9 @@ use crate::{
 };
 use bytes::Buf;
 use commonware_utils::{
-    Probability, probability,
+    Probability,
+    channel::oneshot,
+    probability,
     sync::{AsyncMutex, AsyncMutexGuard, Mutex, RwLock},
 };
 use futures::{FutureExt as _, future::BoxFuture};
@@ -127,8 +129,9 @@ const DEFAULT_REOPEN_FLUSH_RATE: Probability = probability!(0.5);
 /// Configuration for deterministic storage fault injection and for the order in which storage
 /// mutations take effect.
 ///
-/// Injected failures return [Error::Io] for every operation, including `sync`, `start_sync`, and
-/// `resize`. [Config::default] injects no faults, reorders pending mutations, and makes a dropped
+/// Injected failures return [Error::Io] unless a deterministic controller has armed
+/// `park_on_sync_failure` to park the affected operations instead of returning a sync error.
+/// [Config::default] injects no faults, reorders pending mutations, and makes a dropped
 /// open's unsynced mutations durable on the next open half of the time, as the io_uring and Tokio
 /// backends may. Neither is a fault, so replacing the configuration with [Config::default] to
 /// clear faults keeps them.
@@ -149,7 +152,7 @@ pub struct Config {
     /// Failure and byte-retention configuration for `write_at` operations.
     pub write_rate: Option<WriteConfig>,
 
-    /// Failure rate for `sync` and `start_sync` operations. Injected failures return [Error::Io].
+    /// Failure rate for `sync`, `start_sync` and the sync phase of a durable write.
     pub sync_rate: Option<Probability>,
 
     /// Failure and partial-failure configuration for `resize` operations. Injected failures return
@@ -167,7 +170,8 @@ pub struct Config {
     ///
     /// A nonzero rate models the [crate::Blob] contract as the io_uring and Tokio backends
     /// exercise it on in-memory storage. Non-memory backends apply mutations in call order, and
-    /// reads, syncs, opens, removes, and scans never pend. A deferred mutation is accepted on its
+    /// the reordering policy never defers reads, syncs, opens, removes, or scans.
+    /// A deferred mutation is accepted on its
     /// first poll with the fault policy active at that call and takes effect at a later point
     /// chosen from the shared RNG: a poll of its own future, or a later storage call that drives
     /// pending mutations. Concurrent pending mutations therefore take effect in any order, and
@@ -314,9 +318,51 @@ impl Config {
     }
 }
 
+/// Distinguish an injected sync failure from an ordinary I/O or write error.
+#[derive(Debug, thiserror::Error)]
+#[error("injected storage fault")]
+struct SyncFailure;
+
+/// A controller can park the failed operation until it crashes the host.
+#[derive(Default)]
+pub(crate) struct SyncGate(OnceLock<Mutex<Option<oneshot::Sender<()>>>>);
+
+impl SyncGate {
+    pub(crate) fn arm(&self) -> oneshot::Receiver<()> {
+        let (tx, rx) = oneshot::channel();
+        assert!(
+            self.0.set(Mutex::new(Some(tx))).is_ok(),
+            "sync gate already armed"
+        );
+        rx
+    }
+
+    fn parks(&self, result: &Result<(), Error>) -> bool {
+        self.0.get().is_some()
+            && matches!(result, Err(Error::Io(error)) if error.get_ref().is_some_and(|cause| cause.is::<SyncFailure>()))
+    }
+
+    fn take(&self) -> Option<oneshot::Sender<()>> {
+        self.0.get()?.lock().take()
+    }
+
+    // Notify only after releasing the mutation queue and the gate. A controller
+    // can synchronously reenter storage when its waker runs.
+    async fn observe(&self, result: Result<(), Error>) -> Result<(), Error> {
+        if self.parks(&result) {
+            if let Some(sender) = self.take() {
+                let _ = sender.send(());
+            }
+            return std::future::pending().await;
+        }
+        result
+    }
+}
+
 /// Shared fault injection context.
 #[derive(Clone)]
 struct Injector {
+    gate: Arc<SyncGate>,
     rng: Arc<Mutex<BoxDynRng>>,
     config: Arc<RwLock<Config>>,
     /// The logical open registry and mutation queue share the host's revocation flag.
@@ -393,14 +439,14 @@ pub(crate) struct CrashBuffers {
 /// before dropping it.
 pub(crate) struct Retired<B> {
     mutations: Vec<PendingMutation<B>>,
-    accepted: Vec<Accepted>,
+    accepted: Settled,
 }
 
 impl<B> Default for Retired<B> {
     fn default() -> Self {
         Self {
             mutations: Vec::new(),
-            accepted: Vec::new(),
+            accepted: Settled::default(),
         }
     }
 }
@@ -438,6 +484,23 @@ struct Accepted {
     retired: Vec<IoBufs>,
 }
 
+/// Completed mutations leave the queue together. Release every retired buffer
+/// before notifying a controller that can synchronously crash the host.
+#[derive(Default)]
+struct Settled {
+    completed: Vec<Accepted>,
+    failure: Option<oneshot::Sender<()>>,
+}
+
+impl Drop for Settled {
+    fn drop(&mut self) {
+        if let Some(sender) = self.failure.take() {
+            self.completed.clear();
+            let _ = sender.send(());
+        }
+    }
+}
+
 /// One queue serializes fault selection and application for a host's memory blobs.
 /// A crash drains it after revoking the host and waiting for namespace transactions.
 type AcceptedMutations = Arc<Mutex<Vec<Accepted>>>;
@@ -452,9 +515,9 @@ fn settle(
     pending: &mut Vec<Accepted>,
     ctx: &Injector,
     only: Option<&Arc<FileGeneration>>,
-) -> Vec<Accepted> {
+) -> Settled {
     if pending.is_empty() {
-        return Vec::new();
+        return Settled::default();
     }
 
     // Mutations left pending after reordering is disabled take effect at once.
@@ -481,6 +544,7 @@ fn settle(
     }
 
     // Only memory blobs can defer. A reopen must settle this entire generation.
+    let mut failure = None;
     for mutation in due {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             mutation
@@ -490,6 +554,9 @@ fn settle(
         match outcome {
             Ok(Poll::Ready((result, retired))) => {
                 mutation.retired.extend(retired);
+                if failure.is_none() && ctx.gate.parks(&result) {
+                    failure = ctx.gate.take();
+                }
                 mutation
                     .result
                     .set(result)
@@ -509,9 +576,10 @@ fn settle(
     }
 
     // Move completed work out before releasing its buffer owners.
-    pending
+    let completed = pending
         .extract_if(.., |entry| entry.result.get().is_some())
-        .collect()
+        .collect();
+    Settled { completed, failure }
 }
 
 fn clear_pending<B>(
@@ -528,7 +596,7 @@ fn clear_pending<B>(
         .collect();
     Retired {
         mutations: retired,
-        accepted: Vec::new(),
+        accepted: Settled::default(),
     }
 }
 
@@ -578,7 +646,11 @@ impl Injector {
         // Sample the fault only after admission and settlement.
         let checked_work = || {
             if op.is_some_and(|op| self.should_fail(op)) {
-                return Err(injected_io_error());
+                return Err(if op == Some(Op::Sync) {
+                    IoError::other(SyncFailure)
+                } else {
+                    injected_io_error()
+                });
             }
             Ok(work)
         };
@@ -710,6 +782,7 @@ impl<S: crate::Storage> Storage<S> {
         Self {
             inner,
             ctx: Injector {
+                gate: Arc::default(),
                 rng,
                 config,
                 revoked: None,
@@ -723,6 +796,10 @@ impl<S: crate::Storage> Storage<S> {
     /// Get a reference to the inner storage.
     pub const fn inner(&self) -> &S {
         &self.inner
+    }
+
+    pub(crate) const fn sync_gate(&self) -> &Arc<SyncGate> {
+        &self.ctx.gate
     }
 
     pub(crate) const fn config(&self) -> &Arc<RwLock<Config>> {
@@ -1363,7 +1440,7 @@ impl<B: crate::Blob> Blob<B> {
             if let Some((bufs, retention)) = pending {
                 self.record_pending(offset, bufs, retention);
             }
-            return Err(injected_io_error().into());
+            return Err(IoError::other(SyncFailure).into());
         }
 
         let pending = match (sync, write_retention) {
@@ -1456,7 +1533,9 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
         let mut owners = vec![bufs.clone()];
         if !self.should_defer() {
             let write = self.write_now(offset, bufs, options, write_policy, sync_rate, &mut owners);
-            return self.ctx.apply(&self.accepted, None, write).await;
+            let result = self.ctx.apply(&self.accepted, None, write).await;
+            drop(owners);
+            return self.ctx.gate.observe(result).await;
         }
 
         // The queued mutation can outlive its caller.
@@ -1468,7 +1547,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
                 .await;
             (result, retired)
         };
-        self.defer(write.boxed(), owners).await
+        let result = self.defer(write.boxed(), owners).await;
+        self.ctx.gate.observe(result).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -1491,7 +1571,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
     }
 
     async fn sync(&self) -> Result<(), Error> {
-        self.ctx
+        let result = self
+            .ctx
             .apply(&self.accepted, Some(Op::Sync), async {
                 let _mutation = self.lock_mutation().await;
                 self.inner.sync().await?;
@@ -1501,7 +1582,8 @@ impl<B: crate::Blob> crate::Blob for Blob<B> {
                 ))
             })
             .await
-            .map(drop)
+            .map(drop);
+        self.ctx.gate.observe(result).await
     }
 
     async fn start_sync(&self) -> Handle<()> {
