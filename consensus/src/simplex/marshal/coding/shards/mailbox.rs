@@ -34,6 +34,8 @@ where
         commitment: Commitment<B, C, H>,
         /// The round in which the commitment was observed.
         round: Round,
+        /// Drop after the current reconstruction attempt, or immediately if there is none.
+        recovery: Option<oneshot::Sender<()>>,
     },
     /// A request to get a reconstructed block, if available.
     GetByCommitment {
@@ -228,7 +230,27 @@ where
     /// implies. The engine checks and decodes with the config the commitment
     /// claims.
     pub fn gather(&self, commitment: Commitment<B, C, H>, round: Round) {
-        let _ = self.sender.enqueue(Message::Gather { commitment, round });
+        let _ = self.sender.enqueue(Message::Gather {
+            commitment,
+            round,
+            recovery: None,
+        });
+    }
+
+    /// Gather as in [`Self::gather`]. The channel closes when certification can check
+    /// for the block locally. It never waits for another shard to arrive.
+    pub(crate) fn gather_for_certification(
+        &self,
+        commitment: Commitment<B, C, H>,
+        round: Round,
+    ) -> oneshot::Receiver<()> {
+        let (recovery, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::Gather {
+            commitment,
+            round,
+            recovery: Some(recovery),
+        });
+        receiver
     }
 
     /// Request a reconstructed block by its [`Commitment`].
@@ -332,7 +354,14 @@ mod tests {
         let round = Round::new(Epoch::zero(), View::new(1));
 
         let mut overflow = Pending::default();
-        <TestMessage as Policy>::handle(&mut overflow, Message::Gather { commitment, round });
+        <TestMessage as Policy>::handle(
+            &mut overflow,
+            Message::Gather {
+                commitment,
+                round,
+                recovery: None,
+            },
+        );
         let (response, _get_rx) = oneshot::channel();
         <TestMessage as Policy>::handle(
             &mut overflow,

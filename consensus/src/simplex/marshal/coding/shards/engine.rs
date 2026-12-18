@@ -792,8 +792,15 @@ where
                     Message::Disperse { block, round } => {
                         self.disperse_shards(&mut sender, round, block);
                     }
-                    Message::Gather { commitment, round } => {
+                    Message::Gather {
+                        commitment,
+                        round,
+                        recovery,
+                    } => {
                         self.handle_gather(&mut sender, commitment, round);
+                        if let Some(recovery) = recovery {
+                            self.defer_recovery(commitment, round, recovery);
+                        }
                     }
                     Message::GetByCommitment {
                         commitment,
@@ -944,7 +951,27 @@ where
         let job = self.strategy.spawn(len, move |strategy| {
             reconstruct(commitment, start, checked, pending, &cfg, &strategy)
         });
-        state.job = Some(self.jobs.push(job));
+        state.job = Some(ReconstructionJob {
+            _aborter: self.jobs.push(job),
+            recovery: None,
+        });
+    }
+
+    /// Hold the recovery check only for the job that owns these shards.
+    /// An insufficient batch releases the check before the next job starts.
+    fn defer_recovery(
+        &mut self,
+        commitment: Commitment<B, C, H>,
+        round: Round,
+        recovery: oneshot::Sender<()>,
+    ) {
+        if let Some(record) = self.records.get_mut(&commitment)
+            && record.validate_epoch(round).is_ok()
+            && let Some(ReconstructionState::AwaitingQuorum(state)) = record.reconstruction_mut()
+            && let Some(job) = &mut state.job
+        {
+            job.recovery = Some(recovery);
+        }
     }
 
     /// Applies a finished reconstruction job to the record that started it.
@@ -1493,7 +1520,15 @@ where
     /// Shards pending batch validation, keyed by sender.
     pending_shards: BTreeMap<N, IndexedShard<C>>,
     /// The in-flight reconstruction job. Dropping it discards the job's result.
-    job: Option<Aborter>,
+    job: Option<ReconstructionJob>,
+}
+
+struct ReconstructionJob {
+    /// Evicting the record or caching a proposal discards the job's result.
+    _aborter: Aborter,
+    /// Dropping the job or replacing this sender lets the waiting certifier
+    /// check whether the block still needs to be fetched.
+    recovery: Option<oneshot::Sender<()>>,
 }
 
 /// Phase data for `ReconstructionState::Ready`.
@@ -6220,17 +6255,23 @@ mod tests {
                 release: release_rx,
                 engine: thread::current().id(),
             });
+            let round = |view| Round::new(Epoch::zero(), View::new(view));
             let a = make_block(1);
-            mailbox.gather(a.commitment(), Round::new(Epoch::zero(), View::new(1)));
+            mailbox.gather(a.commitment(), round(1));
             send(&mut senders, &a, 0, 2);
             send(&mut senders, &a, 1, 1);
             while started.try_recv().is_err() {
                 reschedule().await;
             }
 
-            // The engine verifies the receiver's shard of B while A's decode holds.
+            // Only A has a decode in progress. B needs recovery without waiting for shards.
+            let mut decoding = mailbox.gather_for_certification(a.commitment(), round(1));
             let b = make_block(2);
-            mailbox.gather(b.commitment(), Round::new(Epoch::zero(), View::new(2)));
+            let missing = mailbox.gather_for_certification(b.commitment(), round(2));
+            assert!(missing.await.is_err());
+            assert!(matches!(decoding.try_recv(), Err(TryRecvError::Empty)));
+
+            // The engine verifies the receiver's shard of B while A's decode holds.
             let mut verified = mailbox.subscribe_assigned_shard_verified(b.commitment());
             send(&mut senders, &b, 0, 2);
             while verified.try_recv().is_err() {
@@ -6238,11 +6279,13 @@ mod tests {
             }
             assert!(mailbox.get(a.commitment()).await.is_none());
 
-            // Releasing the decode reconstructs A.
+            // Keep the deterministic runner moving while the Rayon worker finishes.
+            // The first lookup after the recovery check wakes must find A.
             release.send(()).unwrap();
-            while mailbox.get(a.commitment()).await.is_none() {
+            while matches!(decoding.try_recv(), Err(TryRecvError::Empty)) {
                 reschedule().await;
             }
+            assert!(mailbox.get(a.commitment()).await.is_some());
             assert!(oracle.blocked().await.unwrap().is_empty());
         });
     }
@@ -6309,6 +6352,11 @@ mod tests {
                 engine.try_reconstruct(commitment);
                 assert_eq!(engine.jobs.len(), 1, "{action}");
 
+                // Certification waits only while the record owns this job.
+                let (recovery, mut check) = oneshot::channel();
+                engine.defer_recovery(commitment, round, recovery);
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
                 // The record is evicted or cached before the job's result is applied.
                 match action {
                     "evicted" => engine.evict(commitment),
@@ -6320,7 +6368,8 @@ mod tests {
                     _ => unreachable!(),
                 }
 
-                // The job yields nothing, and the record keeps the state the action left.
+                // The discarded job releases recovery without changing the record.
+                assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
                 assert!(
                     matches!(engine.jobs.next_completed().now_or_never(), Some(Err(_))),
                     "{action}"
@@ -6407,12 +6456,19 @@ mod tests {
             assert!(state.pending_shards.is_empty());
             assert!(state.job.is_some());
 
+            // A second attempt must not inherit the first attempt's wait.
+            let (recovery, mut check) = oneshot::channel();
+            let round = Round::new(Epoch::zero(), View::new(1));
+            engine.defer_recovery(commitment, round, recovery);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Empty)));
+
             // The job finds peer 2's shard invalid and returns peer 3's checked shard, which joins
             // the assigned shard. The two reach the minimum and start a job that rebuilds the
             // block.
             let reconstructed = finished(&mut engine).await;
             assert!(matches!(reconstructed.outcome, Outcome::Insufficient(_)));
             engine.complete(reconstructed);
+            assert!(matches!(check.try_recv(), Err(TryRecvError::Closed)));
             assert_blocked(&oracle, &peer_keys[0], &peer_keys[2]).await;
             assert_eq!(engine.jobs.len(), 1);
             let reconstructed = finished(&mut engine).await;

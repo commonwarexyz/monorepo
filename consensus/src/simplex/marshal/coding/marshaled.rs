@@ -137,7 +137,7 @@ use commonware_runtime::{
 };
 use commonware_utils::channel::{fallible::OneshotExt, oneshot};
 use futures::future::Either;
-use std::{future::Future, sync::Arc};
+use std::{future::Future, pin::pin, sync::Arc};
 use tracing::{Instrument as _, debug, info_span, warn};
 
 /// The outcome of the coding proposal checks. A build carries the coding configuration of the
@@ -619,16 +619,12 @@ where
         round: Round,
         payload: Commitment<B, C, H>,
         task: oneshot::Receiver<GateOutcome>,
+        reconstruction: oneshot::Receiver<()>,
     ) -> oneshot::Receiver<bool> {
-        // `verify()` intentionally waits only for local candidate data. Once
-        // certification starts, a notarization exists and the same pending
-        // verifier must be unblocked by round-bound recovery if local
-        // reconstruction never completes.
-        self.marshal.hint_notarized(round, payload);
-
         // A completed gate either carries an applicable local verdict or requests
         // recovery. After an unclean restart the in-memory task is gone, which also
         // recovers via the embedded-context fetch path.
+        let marshal = self.marshal.clone();
         let marshaled = self.clone();
         let (tx, rx) = oneshot::channel();
         let context = self
@@ -636,9 +632,21 @@ where
             .child("certify_existing")
             .with_attribute("round", round);
         context.spawn(move |_| {
-            gates::drive(tx, task, round, payload, move || {
-                marshaled.certify_from_embedded_context(round, payload)
-            })
+            async move {
+                // A ready verdict or cancellation can finish while shards are decoding.
+                let mut drive = pin!(gates::drive(tx, task, round, payload, move || {
+                    marshaled.certify_from_embedded_context(round, payload)
+                }));
+                select! {
+                    _ = drive.as_mut() => return,
+                    _ = reconstruction => {},
+                }
+
+                // Verification waits locally. Recheck the exact commitment before asking
+                // peers for the notarized block, including after a failed or evicted job.
+                marshal.hint_notarized(round, payload);
+                drive.await;
+            }
             .instrument(info_span!(
                 "marshal.coding.certify.existing",
                 round = %round,
@@ -1121,14 +1129,14 @@ where
         // of a re-proposal still awaits its block. This can then be the first call
         // that asks the shard engine to gather the commitment, and such a call
         // starts reconstruction from the shards already buffered for it.
-        self.shards.gather(payload, round);
+        let reconstruction = self.shards.gather_for_certification(payload, round);
 
         // Check for an in-progress certification gate task.
         let task = self.gates.claim(round, payload, |block, ack| {
             self.marshal.verified_deferred(round, block, ack)
         });
         if let Some(task) = task {
-            return self.certify_from_existing_task(round, payload, task);
+            return self.certify_from_existing_task(round, payload, task, reconstruction);
         }
 
         self.certify_from_embedded_context(round, payload)

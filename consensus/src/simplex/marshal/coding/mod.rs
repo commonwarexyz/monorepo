@@ -561,6 +561,19 @@ mod tests {
         participants: Vec<K>,
         provider: ConstantProvider<S, Epoch>,
     ) -> shards::Mailbox<CodingB, ReedSolomon<Sha256>, Sha256> {
+        let (mailbox, start) = shard_mailbox(context, participants, provider).await;
+        start();
+        mailbox
+    }
+
+    async fn shard_mailbox(
+        context: deterministic::Context,
+        participants: Vec<K>,
+        provider: ConstantProvider<S, Epoch>,
+    ) -> (
+        shards::Mailbox<CodingB, ReedSolomon<Sha256>, Sha256>,
+        impl FnOnce(),
+    ) {
         let me = participants[0].clone();
         let oracle = setup_network_with_participants(
             context.child("network"),
@@ -583,8 +596,9 @@ mod tests {
         let (shard_engine, shard_mailbox) =
             shards::Engine::new(context.child("shards"), shard_config);
         let network = control.register(0, TEST_QUOTA).await.unwrap();
-        shard_engine.start(network);
-        shard_mailbox
+        (shard_mailbox, move || {
+            shard_engine.start(network);
+        })
     }
 
     fn genesis_block() -> CodingB {
@@ -1343,10 +1357,14 @@ mod tests {
         });
     }
 
+    #[rstest]
+    #[case::missing(false)]
+    #[case::local(true)]
     #[test_traced("WARN")]
-    fn test_coding_certify_pending_verify_fetches_by_round() {
+    fn test_coding_certify_pending_verify_fetches_by_round(#[case] local: bool) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
+            // Hold the shard engine while verification registers its local wait.
             let Fixture {
                 participants,
                 schemes,
@@ -1362,13 +1380,12 @@ mod tests {
                 buffer,
             )
             .await;
-            let shards =
-                start_shard_mailbox(context.child("shard_stack"), participants, provider.clone())
-                    .await;
+            let (shards, start) =
+                shard_mailbox(context.child("shard_stack"), participants, provider.clone()).await;
 
             let cfg = MarshaledConfig {
                 application: MockVerifyingApp::<CodingB, S>::new(),
-                marshal,
+                marshal: marshal.clone(),
                 shards,
                 verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -1376,21 +1393,39 @@ mod tests {
             };
             let mut marshaled = Marshaled::new(context.child("marshaled"), cfg);
 
+            // Drain Marshal while the shard engine still holds the gather request.
             let (candidate_ctx, candidate) = missing_candidate(me);
             let commitment = candidate.commitment();
             let round = candidate_ctx.round;
             let _verify_rx = marshaled.verify(candidate_ctx, commitment).await;
-
-            let proposal = Proposal::new(round, View::zero(), commitment);
-            let notarization = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
-            resolver.respond_to_next_fetch((notarization, candidate).encode());
             let certify_rx = marshaled.certify(round, commitment).await;
+            context.sleep(Duration::from_millis(1)).await;
+            marshal.get_processed().await;
+            assert!(
+                resolver.fetches().is_empty(),
+                "certification requested a block before the shard engine handled it"
+            );
 
+            // Only an unavailable block needs a round-bound request.
+            if local {
+                assert!(marshal.verified(round, candidate).await);
+            } else {
+                let proposal = Proposal::new(round, View::zero(), commitment);
+                let proof = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
+                resolver.respond_to_next_fetch((proof, candidate).encode());
+            }
+            start();
+
+            // Both paths must complete verification of the same commitment.
             let result = certify_rx.await.expect("certify result missing");
             assert!(
                 result,
                 "pending verify should complete after certification recovery"
             );
+            if local {
+                assert!(resolver.fetches().is_empty());
+                return;
+            }
             assert!(
                 resolver.wait_for_delivery_response().await,
                 "notarized delivery should validate"
