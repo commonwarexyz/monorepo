@@ -44,7 +44,10 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::archive::{Identifier as ArchiveID, Lookup};
+use commonware_storage::{
+    archive::{Identifier as ArchiveID, Lookup},
+    metadata,
+};
 use commonware_utils::{
     Acknowledgement, Array, BoxedError,
     acknowledgement::Exact,
@@ -676,6 +679,18 @@ where
         Ok(())
     }
 
+    /// An interrupted write consumes the stream, so the actor cannot process another event.
+    async fn sync_stream(mut self: Box<Self>) -> Result<Box<Self>, Interrupted> {
+        self.stream = match self.stream.sync().await {
+            Ok(stream) => stream,
+            Err(metadata::Error::Runtime(RuntimeError::Closed | RuntimeError::Aborted)) => {
+                return Err(Interrupted::default());
+            }
+            Err(e) => panic!("failed to sync stream metadata: {e}"),
+        };
+        Ok(self)
+    }
+
     /// Handles one ready application acknowledgement and drains any queued acks
     /// that are already complete.
     async fn handle_ack<Buf, R>(
@@ -718,11 +733,7 @@ where
         }
 
         // Persist buffered progress updates once after draining all ready acks.
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync application progress");
+        self = self.sync_stream().await?;
 
         // Refill the application dispatch pipeline.
         Ok(self.try_dispatch_blocks(application).await)
@@ -965,11 +976,7 @@ where
                     self = self
                         .witness_round(height, round, buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                     let stored;
                     (self, stored) = self
                         .store_finalization(height, &block, Some(finalization), application)
@@ -1661,11 +1668,7 @@ where
             self = self
                 .witness_round(height, finalization.round(), buffer, application, resolver)
                 .await?;
-            self.stream = self
-                .stream
-                .sync()
-                .await
-                .expect("round floor sync must succeed");
+            self = self.sync_stream().await?;
             let repaired;
             (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;
             if repaired {
@@ -1707,11 +1710,7 @@ where
             .await?
             .cover_closed_epoch(height, buffer, application, resolver)
             .await?;
-        self.stream = self
-            .stream
-            .sync()
-            .await
-            .expect("failed to sync floor metadata");
+        self = self.sync_stream().await?;
 
         // Drop all pending acknowledgement waiters so any in-flight application
         // acks for blocks below the new floor cannot rewrite the processed floor.
@@ -1810,11 +1809,7 @@ where
                     self = self
                         .witness_round(height, finalization.round(), buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                 }
                 if finalization.is_some()
                     || annotations
@@ -1833,10 +1828,14 @@ where
                 }) && height > self.floor.processed_height()
                     && let Some(bounds) = self.epocher.containing(height)
                 {
-                    self.cache = self
+                    let sync;
+                    (self.cache, sync) = self
                         .cache
                         .put_certified(bounds.epoch(), height, digest, &block)
                         .await;
+                    if let Some(sync) = sync {
+                        observe(None, (sync, "certified block"), None).await?;
+                    }
                 }
                 debug!(?digest, %height, "received block");
             }
@@ -2038,11 +2037,7 @@ where
                     self = self
                         .witness_round(height, round, buffer, application, resolver)
                         .await?;
-                    self.stream = self
-                        .stream
-                        .sync()
-                        .await
-                        .expect("round floor sync must succeed");
+                    self = self.sync_stream().await?;
                     (self, _) = self
                         .store_finalization(height, &block, Some(finalization), application)
                         .await?;
@@ -2115,11 +2110,7 @@ where
                                 resolver,
                             )
                             .await?;
-                        self.stream = self
-                            .stream
-                            .sync()
-                            .await
-                            .expect("round floor sync must succeed");
+                        self = self.sync_stream().await?;
 
                         // SAFETY: `digest` identifies a unique `commitment`, so this
                         // cached finalization payload must match `V::commitment(&block)`.

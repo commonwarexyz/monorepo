@@ -30,7 +30,8 @@ use commonware_cryptography::Digest;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
-    Clock, ContextCell, Handle, IoBufs, Metrics, ReadOptions, Spawner, Storage,
+    Clock, ContextCell, Error as RuntimeError, Handle, IoBufs, Metrics, ReadOptions, Spawner,
+    Storage,
     buffer::paged::CacheRef,
     iobuf::EncodeExt as _,
     spawn_cell,
@@ -39,7 +40,10 @@ use commonware_runtime::{
         traces::TracedExt as _,
     },
 };
-use commonware_storage::journal::segmented::variable::{Config as JConfig, Journal};
+use commonware_storage::journal::{
+    self,
+    segmented::variable::{Config as JConfig, Journal},
+};
 use commonware_utils::{
     channel::oneshot,
     futures::{AbortablePool, rebind},
@@ -398,9 +402,9 @@ impl<
     /// this sync, but the voter consumes their responses and dispatches child
     /// certification only in the next iteration, so a durable child certification
     /// implies its parent anchor is durable. A single sync coalesces all appends.
-    async fn sync_journal(mut self) -> Self {
+    async fn sync_journal(mut self) -> Result<Self, journal::Error> {
         let Some(view) = self.dirty_view else {
-            return self;
+            return Ok(self);
         };
         let span = info_span!(
             "simplex.voter.journal.sync",
@@ -411,10 +415,9 @@ impl<
         rebind(&mut self.journal, |journal| {
             journal.sync(section).instrument(span)
         })
-        .await
-        .expect("unable to sync journal");
+        .await?;
         self.dirty_view = None;
-        self
+        Ok(self)
     }
 
     /// Publishes a durable local vote to the batcher and every peer.
@@ -1149,10 +1152,18 @@ impl<
         vote_sender: impl Sender<Name = S::Name>,
         certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
-        spawn_cell!(
-            self.context,
-            self.run(batcher, resolver, vote_sender, certificate_sender)
-        )
+        spawn_cell!(self.context, async move {
+            match self
+                .run(batcher, resolver, vote_sender, certificate_sender)
+                .await
+            {
+                Ok(()) => {}
+                Err(journal::Error::Runtime(RuntimeError::Closed | RuntimeError::Aborted)) => {
+                    debug!("journal sync interrupted, stopping voter");
+                }
+                Err(e) => panic!("unable to sync journal: {e}"),
+            }
+        })
     }
 
     /// Core event loop that drives proposal, voting, networking, and recovery.
@@ -1162,7 +1173,7 @@ impl<
         mut resolver: resolver::Inbox<E, S, D>,
         vote_sender: impl Sender<Name = S::Name>,
         mut certificate_sender: impl Sender<Name = S::Name>,
-    ) {
+    ) -> Result<(), journal::Error> {
         let mut vote_sender = WrappedSender::new(vote_sender);
 
         // Replay is a sequential scan. Later point reads use the journal's page cache.
@@ -1285,7 +1296,7 @@ impl<
                 actor.sync_journal().await
             }
             .instrument(start_span)
-            .await;
+            .await?;
         }
 
         // Log current view after recovery
@@ -1538,7 +1549,7 @@ impl<
                     // This runs even if there is nothing to broadcast (e.g. a
                     // certification result was recorded) so every artifact is
                     // durable by the end of the iteration that appended it.
-                    self = self.sync_journal().await;
+                    self = self.sync_journal().await?;
 
                     // Broadcast everything we built (and report it to the application).
                     self.notify(
@@ -1548,10 +1559,10 @@ impl<
                         &mut certificate_sender,
                         staged,
                     );
-                    self
+                    Ok::<_, journal::Error>(self)
                 }
                 .instrument(span)
-                .await;
+                .await?;
 
                 // Close the root span of any view the chain has now decided.
                 // This runs after notify so the finalization broadcast and the
@@ -1591,6 +1602,6 @@ impl<
             .expect("journal missing on voter exit")
             .sync_all()
             .await
-            .expect("unable to sync journal");
+            .map(drop)
     }
 }

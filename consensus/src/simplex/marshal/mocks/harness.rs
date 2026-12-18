@@ -8087,6 +8087,107 @@ pub fn shutdown_during_floor_cache_sync<H: TestHarness>() {
     });
 }
 
+/// A write Marshal waits for before handling the next message.
+#[derive(Clone, Copy, Debug)]
+pub enum SyncPoint {
+    Progress,
+    FloorMetadata,
+    PeerBlock,
+}
+
+/// A worker interruption must stop the actor without hiding a real write failure.
+pub fn shutdown_during_blocking_sync<H: TestHarness>(
+    point: SyncPoint,
+    error: commonware_runtime::Error,
+) {
+    let runner = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_catch_panics(true)
+            .with_timeout(Some(Duration::from_secs(15))),
+    );
+    runner.start(|mut context| async move {
+        // Wait for genesis to be durable before arming any write.
+        let (mut run, [(one, proof), (two, second)]) =
+            HeldSyncRun::<H>::start::<2>(&mut context, "blocking-sync").await;
+        let mailbox = &mut run.marshal.mailbox;
+        assert_eq!(
+            mailbox.get_processed().await,
+            Some(Processed::Block(Height::zero()))
+        );
+
+        // Hold the write that completes the selected operation.
+        let sync = match point {
+            SyncPoint::Progress => {
+                // Only the application acknowledgement can advance the processed height.
+                assert!(mailbox.verified(proof.round(), one.into()).await);
+                H::report_finalization(mailbox, proof).await;
+                wait_until(&context, Duration::from_secs(5), "block delivered", || {
+                    !run.application.pending_ack_heights().is_empty()
+                })
+                .await;
+                run.cache.arm();
+                let sync = next_pending_sync(&run.cache);
+                assert_eq!(run.application.acknowledge_next(), Some(Height::new(1)));
+                sync
+            }
+            SyncPoint::FloorMetadata => {
+                // The floor proof is already cached when the anchor reaches the archives.
+                assert!(mailbox.verified(second.round(), two.into()).await);
+                run.archives.arm();
+                let anchor = next_pending_sync(&run.archives);
+                mailbox.set_floor(second);
+                anchor.blocked.await.unwrap();
+                run.cache.arm();
+                let sync = next_pending_sync(&run.cache);
+                anchor.release.send(Ok(())).unwrap();
+                sync
+            }
+            SyncPoint::PeerBlock => {
+                // A fetched ancestor without a finalization goes into the height cache.
+                let commitment = H::commitment(&one);
+                let subscription = mailbox.subscribe_by_commitment(
+                    commitment,
+                    CommitmentFallback::FetchByCommitment {
+                        height: H::height(&one),
+                        round: Some(proof.round()),
+                    },
+                );
+                let _ = mailbox.get_processed().await;
+                let fetch = run
+                    .marshal
+                    .resolver
+                    .fetches()
+                    .into_iter()
+                    .find(|fetch| fetch.key == handler::Key::Block(commitment))
+                    .expect("missing ancestor fetch");
+                run.cache.arm();
+                let sync = next_pending_sync(&run.cache);
+                let block: VariantBlock<H> = one.into();
+                assert_eq!(
+                    deliver(&run.marshal, fetch.key, fetch.subscriber, block.encode()).await,
+                    Outcome::Resolved(Resolution::Complete)
+                );
+                assert_eq!(subscription.await.unwrap().digest(), block.digest());
+                sync
+            }
+        };
+
+        // Keep ingress open so only the interrupted write can stop the actor.
+        sync.blocked.await.unwrap();
+        let failed = matches!(error, commonware_runtime::Error::WriteFailed);
+        sync.release.send(Err(error)).unwrap();
+        if failed {
+            assert!(matches!(
+                run.marshal.handle.await,
+                Err(commonware_runtime::Error::Exited)
+            ));
+        } else {
+            run.marshal.handle.await.unwrap();
+        }
+        assert!(run.application.pending_ack_heights().is_empty());
+    });
+}
+
 /// A cooperative stop checks ready failures without waiting for unfinished writes.
 pub fn shutdown_observes_archive_failure<H: TestHarness>(failed: bool) {
     let runner = deterministic::Runner::new(

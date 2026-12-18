@@ -465,26 +465,27 @@ where
         (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
     }
 
-    /// Add a block to the height-indexed certified archive, whether or not the block is certified.
+    /// Start a write to the height-indexed cache for a fetched block, certified or otherwise.
+    /// Only a new entry needs a sync receipt.
     ///
     /// A block whose epoch lies below the epoch floor is not stored, because that epoch has been
     /// pruned. A block whose epoch lies above the epoch ceiling is not stored, because storing the
     /// block would raise the ceiling to an epoch derived from the block's own height, and that
     /// height can be an unchecked claim.
     pub(crate) async fn put_certified(
-        mut self,
+        self,
         epoch: Epoch,
         height: Height,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> Self {
+    ) -> (Self, Option<Handle<()>>) {
         // Startup checks each epoch from the floor to the ceiling for persisted archives, so an
         // epoch derived from a possibly unchecked height must not raise the ceiling.
         let (_, ceiling) = self.get_metadata();
         if epoch > ceiling {
-            return self;
+            return (self, None);
         }
-        (self, _) = self
+        let (cache, sync) = self
             .with_epoch(epoch, |mut cache| async move {
                 // A digest determines its height, so scoping the dedup to this height
                 // is exact and avoids fetching values.
@@ -492,19 +493,23 @@ where
                     Ok(exists) => exists,
                     Err(e) => panic!("failed to check certified block: {e}"),
                 };
-                if !exists {
-                    let stored: V::StoredBlock = block.clone().into();
-                    cache.certified_blocks = cache
-                        .certified_blocks
-                        .put_multi_sync(height.get(), digest, &stored)
-                        .await
-                        .unwrap_or_else(|e| panic!("failed to insert certified block: {e}"));
-                    debug!(%height, "cached certified block");
+                if exists {
+                    return (cache, None);
                 }
-                (cache, ())
+
+                // The actor waits for this write before processing another delivery.
+                let stored: V::StoredBlock = block.clone().into();
+                let sync;
+                (cache.certified_blocks, sync) = cache
+                    .certified_blocks
+                    .put_multi_start_sync(height.get(), digest, &stored)
+                    .await
+                    .unwrap_or_else(|e| panic!("failed to insert certified block: {e}"));
+                debug!(%height, "started certified block sync");
+                (cache, Some(sync))
             })
             .await;
-        self
+        (cache, sync.flatten())
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.

@@ -1783,6 +1783,25 @@ mod tests {
 
     #[rstest]
     #[test_traced("WARN")]
+    fn test_coding_shutdown_during_blocking_sync(
+        #[values(
+            harness::SyncPoint::Progress,
+            harness::SyncPoint::FloorMetadata,
+            harness::SyncPoint::PeerBlock
+        )]
+        point: harness::SyncPoint,
+        #[values(
+            commonware_runtime::Error::Closed,
+            commonware_runtime::Error::Aborted,
+            commonware_runtime::Error::WriteFailed
+        )]
+        error: commonware_runtime::Error,
+    ) {
+        harness::shutdown_during_blocking_sync::<CodingHarness>(point, error);
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
     fn test_coding_shutdown_observes_archive_failure(#[values(false, true)] failed: bool) {
         harness::shutdown_observes_archive_failure::<CodingHarness>(failed);
     }
