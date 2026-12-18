@@ -544,9 +544,11 @@ impl<F: Family, U: update::Update> Walked<F, U> {
     /// floor_diff index                       0
     /// ```
     fn record_move(&mut self, key: &U::Key, from: Location<F>, to: Option<Location<F>>) {
-        let entry = |parent_loc| match to {
-            Some(loc) => DiffEntry::Active { loc, parent_loc },
-            None => DiffEntry::Deleted { parent_loc },
+        let entry = |parent_loc| {
+            to.map_or(DiffEntry::Deleted { parent_loc }, |loc| DiffEntry::Active {
+                loc,
+                parent_loc,
+            })
         };
         if from < self.base {
             self.floor_diff.push((key.clone(), entry(Some(from))));
