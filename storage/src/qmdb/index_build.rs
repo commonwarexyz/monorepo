@@ -231,7 +231,7 @@ fn key_prefix(key: &[u8]) -> u64 {
 /// A record of a bucket being sorted in memory.
 #[derive(Clone, Copy)]
 struct Record {
-    /// The key's first eight bytes, which decide most comparisons.
+    /// The first eight key bytes, temporarily replaced by a suffix word in [sort_tied].
     prefix: u64,
     /// The operation's tagged location, which orders a key's operations oldest first.
     tagged: Tagged,
@@ -306,18 +306,76 @@ fn sort_group(
         }
     }
 
-    // Operations of one key end up adjacent, oldest first. Keys are compared in full, so keys
-    // that share a translated key stay apart.
+    // Compare cached words first. Only equal prefixes need the full keys.
+    records.sort_unstable_by_key(|record| record.prefix);
     let key = |record: &Record| {
         let (block, offset) = record.at.resolve(pieces);
         layout.key(&blocks[block], offset)
     };
+
+    // Keep each run's survivors before the unread records.
+    //
+    // [ kept ][ discarded ][ equal prefixes ][ unread ]
+    //         ^ kept       ^ start          ^ end
+    let mut kept = 0;
+    let mut start = 0;
+    while start < records.len() {
+        let mut end = start + 1;
+        while end < records.len() && records[end].prefix == records[start].prefix {
+            end += 1;
+        }
+        if end == start + 1 {
+            records[kept] = records[start];
+            kept += 1;
+        } else {
+            let count = sort_tied(&mut records[start..end], key);
+            if kept < start {
+                records.copy_within(start..start + count, kept);
+            }
+            kept += count;
+        }
+        start = end;
+    }
+    records.truncate(kept);
+}
+
+/// Sort records with the same padded prefix and keep the newest operation of each key.
+/// Return the number of records kept at the front of the slice.
+fn sort_tied<'a>(records: &mut [Record], key: impl Fn(&Record) -> &'a [u8]) -> usize {
+    // Repeated writes to one key need only the newest operation, even if it deletes the key.
+    let first = key(&records[0]);
+    if records[1..].iter().all(|record| key(record) == first) {
+        records[0] = *records.iter().max_by_key(|record| record.tagged).unwrap();
+        return 1;
+    }
+
+    // Skip bytes shared by the whole run so comparisons usually need only the cached word.
+    // A short key can tie a longer one through zero padding. Its suffix is empty.
+    //
+    // [ original prefix ][ shared bytes ][ next eight bytes ][ rest ]
+    //   partition lookup                  temporary sort key
+    let prefix = records[0].prefix;
+    let suffix = |bytes: &'a [u8]| bytes.get(8..).unwrap_or_default();
+    let mut common = suffix(first);
+    for record in &records[1..] {
+        if common.is_empty() {
+            break;
+        }
+        common = shared_prefix(common, suffix(key(record)));
+    }
+    for record in records.iter_mut() {
+        record.prefix = key_prefix(&suffix(key(record))[common.len()..]);
+    }
+
+    // Compare full keys on a tie, then order each key's operations oldest first.
     records.sort_unstable_by(|a, b| {
         a.prefix
             .cmp(&b.prefix)
             .then_with(|| key(a).cmp(key(b)))
             .then_with(|| a.tagged.cmp(&b.tagged))
     });
+
+    // Restore the original prefix for partition selection.
     let mut kept = 0;
     for i in 0..records.len() {
         let record = records[i];
@@ -325,11 +383,31 @@ fn sort_group(
             .get(i + 1)
             .is_none_or(|next| next.prefix != record.prefix || key(next) != key(&record));
         if newest {
-            records[kept] = record;
+            records[kept] = Record { prefix, ..record };
             kept += 1;
         }
     }
-    records.truncate(kept);
+    kept
+}
+
+/// Skip equal words, then find the first differing byte or the end of the shorter slice.
+fn shared_prefix<'a>(a: &'a [u8], b: &[u8]) -> &'a [u8] {
+    let (a_words, _) = a.as_chunks::<8>();
+    let (b_words, _) = b.as_chunks::<8>();
+    let words = a_words
+        .iter()
+        .zip(b_words)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    // The first unequal word or the final partial word contains the remaining shared bytes.
+    let start = words * 8;
+    let bytes = a[start..]
+        .iter()
+        .zip(&b[start..])
+        .take_while(|(a, b)| a == b)
+        .count();
+    &a[..start + bytes]
 }
 
 /// How a bucket's records are split into groups by key. A key belongs to the group at its prefix
@@ -2276,6 +2354,28 @@ mod tests {
     }
 
     #[test]
+    fn test_sorter_breaks_padded_ties() {
+        // These keys tie on both cached words. Only the full keys distinguish their lengths.
+        let mut ops = vec![
+            (vec![0; 17], 10),
+            (vec![0; 8], 9),
+            (vec![], 2),
+            (vec![0; 16], 4),
+            (vec![0; 8], 6),
+            (vec![0; 17], 1),
+        ];
+
+        // After several shared words, two keys still tie on the next eight bytes.
+        for (last, tagged) in [(2, 12), (0, 14), (1, 16), (2, 19)] {
+            let mut key = vec![1; 259];
+            key[250] = u8::from(last != 0);
+            key[258] = last;
+            ops.push((key, tagged));
+        }
+        check_sorter(&mut Sorter::default(), &ops, prefixes_of(&ops), 3);
+    }
+
+    #[test]
     fn test_sorter_orders_keys_outside_its_span() {
         let mut rng = test_rng();
         let mut ops = Vec::new();
@@ -2378,6 +2478,15 @@ mod tests {
         for offset in 0..3000u64 {
             let key = vec![rng.random_range(0u8..4), rng.random()];
             let tagged = Tagged::new(offset, rng.random_range(0..4) == 0);
+            newest.insert(key.clone(), tagged);
+            ops.push((key, tagged.0));
+        }
+
+        // The suffix words would route these keys outside their shared partition.
+        for (offset, byte) in [(3000, 0x80), (3001, 0xff)] {
+            let mut key = vec![3; 8];
+            key.push(byte);
+            let tagged = Tagged::new(offset, false);
             newest.insert(key.clone(), tagged);
             ops.push((key, tagged.0));
         }
