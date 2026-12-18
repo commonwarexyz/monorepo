@@ -66,10 +66,9 @@
 //!
 //! # Aggregating Different Subjects
 //!
-//! Schemes implementing [`Aggregator`] also combine attestations by distinct signers over different
-//! subjects into one aggregate, and batch-verify attestations and aggregates over many subjects
-//! together. Attestations the caller already verified can be discharged from an aggregate instead
-//! of verified again.
+//! The ALPHA `Aggregator` trait combines attestations from distinct signers over different
+//! subjects. It verifies individual attestations and aggregates in the same batch. Callers
+//! can supply attestations they have already verified to avoid repeating that work.
 //!
 //! # Names vs Signing Keys
 //!
@@ -97,11 +96,9 @@ use crate::{Digest, bisect_ranges};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
-#[commonware_macros::stability(ALPHA)]
-use commonware_codec::varint::UInt;
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -342,7 +339,7 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// a call of `all_valid`.
 pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
     let mut valid = vec![true; items.len()];
-    for index in bisect_ranges(items.len(), false, |_, range| all_valid(&items[range])) {
+    for index in bisect_ranges(items.len(), |range| all_valid(&items[range])) {
         valid[index] = false;
     }
     valid
@@ -673,31 +670,22 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///
 /// # Signer Attribution
 ///
-/// An additive aggregate authenticates the combined equation. For example, two BLS keys
-/// can sum to zero even if both have valid proofs of possession. When listed on the same
-/// subject, the pair contributes nothing to the aggregate. Anyone can add or remove
-/// that pair or change its shared subject without changing the signature.
-///
 /// Under the scheme's key registration assumptions, an aggregate binds each honest
-/// signer to its subject. Callers that need evidence of an individual signer's
-/// participation must retain and verify that signer's attestation.
+/// signer to its subject. Schemes that list signatures authenticate each listed
+/// signature individually. Other schemes may authenticate only the combined
+/// aggregate. Callers that need evidence of individual participation must retain
+/// and verify the corresponding attestation.
 ///
 /// # Known Attestations
 ///
 /// A [`Term`] may carry an attestation the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), signer, and subject.
-/// Schemes with unique, additive signatures subtract it from the aggregate, and an aggregate
-/// whose terms are all known must reduce to the identity. Schemes that list signatures skip
-/// verifying a listed signature equal to the known one and verify any other. A claim whose
-/// known attestation names another signer or carries a malformed signature is invalid.
+/// Schemes that list signatures skip verification of a listed signature equal to the
+/// known one and verify any other. A claim whose known attestation names another
+/// signer or carries a malformed signature is invalid.
 ///
-/// Errors in the individual inputs to [`aggregate`](Self::aggregate) can cancel, so verify
-/// each input independently before reusing it as [`Term::known`]. The verdict must be the
-/// same for every subset of verified inputs.
-///
-/// A scheme may exclude the identity from its aggregate encoding even when valid
-/// signatures cancel. This restriction applies to the original aggregate. Subtracting
-/// known attestations can legitimately leave an identity remainder.
+/// Verify each input independently before reusing it as [`Term::known`]. The verdict
+/// must be the same for every subset of verified inputs.
 ///
 /// # Example
 ///
@@ -904,12 +892,10 @@ where
 
 /// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
 /// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
-#[commonware_macros::stability(ALPHA)]
 pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
     Widen::widen(terms)
-        .checked_mul(signature_size)
-        .and_then(|bytes| bytes.checked_add(UInt::<u32>::MAX_ENCODE_SIZE))
-        .unwrap_or(usize::MAX)
+        .saturating_mul(signature_size)
+        .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
 }
 
 /// Returns the configuration that decodes a list of at most `terms` signatures.
@@ -1130,9 +1116,10 @@ impl Signers {
 
 /// Returns an upper bound on the encoded size of a certificate with a signer bitmap over at most
 /// `participants` participants and one `signature_size`-byte signature per signer.
+/// Saturates at [`usize::MAX`] if the bound is unrepresentable.
 pub(crate) fn max_individual_certificate_size(participants: u32, signature_size: usize) -> usize {
     Signers::max_encode_size(participants)
-        + max_items_size(Widen::widen(participants), signature_size)
+        .saturating_add(max_listed_size(participants, signature_size))
 }
 
 /// Builds [`Signers`] using the participant set as the valid signer-index range.
@@ -1445,8 +1432,19 @@ mod tests {
         let n: usize = Widen::widen(u32::MAX);
         assert_eq!(
             max_individual_certificate_size(u32::MAX, Signature::SIZE),
-            u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE + n * Signature::SIZE,
+            (u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE)
+                .saturating_add(n.saturating_mul(Signature::SIZE)),
         );
+    }
+
+    #[test]
+    fn individual_certificate_bound_saturates_on_overflow() {
+        assert_eq!(
+            max_individual_certificate_size(2, usize::MAX / 2 + 1),
+            usize::MAX
+        );
+        let signatures = usize::MAX - MAX_U32_VARINT_SIZE;
+        assert_eq!(max_individual_certificate_size(1, signatures), usize::MAX);
     }
 
     #[test]
@@ -2848,6 +2846,7 @@ mod tests {
         );
     }
 
+    #[commonware_macros::stability(ALPHA)]
     #[test]
     fn test_max_listed_size() {
         let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
@@ -2866,6 +2865,7 @@ mod tests {
     }
 
     /// Regression test: exported certificate macros must expand without `Vec` in scope.
+    #[commonware_macros::stability(ALPHA)]
     #[no_implicit_prelude]
     #[allow(dead_code)]
     mod no_vec_in_scope {
@@ -2910,21 +2910,6 @@ mod tests {
             crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
         }
 
-        #[cfg(feature = "bls12381")]
-        mod bls12381_multisig {
-            use super::{
-                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
-                commonware_utils, rand_core,
-            };
-            use ::core::prelude::rust_2021::*;
-
-            crate::impl_certificate_bls12381_multisig!(
-                EmptySubject,
-                EmptyNamespace,
-                commonware_utils::N3f1
-            );
-        }
-
         mod secp256r1 {
             use super::{
                 EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
@@ -2939,7 +2924,6 @@ mod tests {
             );
         }
 
-        #[cfg(feature = "mocks")]
         mod mock {
             use super::{
                 EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,

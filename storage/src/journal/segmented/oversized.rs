@@ -135,7 +135,10 @@ pub(crate) struct Submission {
 /// A data failure is already fatal. Success and shutdown both need to rule out a
 /// completed marker failure before the caller can proceed or stop cleanly.
 const fn check_marker_after(data: &Result<(), RError>) -> bool {
-    matches!(data, Ok(()) | Err(RError::Closed | RError::Aborted))
+    match data {
+        Ok(()) => true,
+        Err(err) => err.is_closed_or_aborted(),
+    }
 }
 
 /// Durable recovery state for a journal that validates every uncommitted value during replay.
@@ -821,8 +824,8 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             .as_mut()
             .expect("journal must retain its tracking state");
         match tracking.observe_marker_sync() {
-            Ok(_)
-            | Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+            Ok(_) => Ok(()),
+            Err(Error::Metadata(MetadataError::Runtime(err))) if err.is_closed_or_aborted() => {
                 Ok(())
             }
             Err(err) => Err(err),
@@ -846,10 +849,10 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
         // A stopped marker rules out new work. Surface ready failures from the selected
         // writers without waiting for any pending data.
         let marker_pending = match tracking.observe_marker_sync() {
-            Err(Error::Metadata(MetadataError::Runtime(RError::Closed | RError::Aborted))) => {
+            Err(Error::Metadata(MetadataError::Runtime(err))) if err.is_closed_or_aborted() => {
                 for write in tracking.writes(sections) {
                     if let Some(Err(err)) = write.peek()
-                        && !matches!(err, RError::Closed | RError::Aborted)
+                        && !err.is_closed_or_aborted()
                     {
                         return Err(Error::Runtime(err));
                     }
@@ -879,7 +882,7 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
             let writes = tracking.writes(sections).collect();
             self.tracking = Some(tracking);
             self.check_marker_on_data_error()?;
-            if !matches!(err, RError::Closed | RError::Aborted) {
+            if !err.is_closed_or_aborted() {
                 return Err(Error::Runtime(err));
             }
             return Ok((

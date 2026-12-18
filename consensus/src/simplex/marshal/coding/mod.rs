@@ -1777,6 +1777,36 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_shutdown_during_floor_cache_sync() {
+        harness::shutdown_during_floor_cache_sync::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_during_blocking_sync(
+        #[values(
+            harness::SyncPoint::Progress,
+            harness::SyncPoint::FloorMetadata,
+            harness::SyncPoint::PeerBlock
+        )]
+        point: harness::SyncPoint,
+        #[values(
+            commonware_runtime::Error::Closed,
+            commonware_runtime::Error::Aborted,
+            commonware_runtime::Error::WriteFailed
+        )]
+        error: commonware_runtime::Error,
+    ) {
+        harness::shutdown_during_blocking_sync::<CodingHarness>(point, error);
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_observes_archive_failure(#[values(false, true)] failed: bool) {
+        harness::shutdown_observes_archive_failure::<CodingHarness>(failed);
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_late_notarized_reply_reuses_verified_block() {
         harness::late_notarized_reply_reuses_verified_block::<CodingHarness>();
     }

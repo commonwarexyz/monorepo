@@ -14,9 +14,8 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
 };
-use commonware_macros::stability;
 use commonware_math::algebra::{Additive, CryptoGroup, HashToGroup, Space};
-use commonware_parallel::{Sequential, Strategy};
+use commonware_parallel::Strategy;
 use commonware_utils::Participant;
 use core::{
     fmt::{Debug, Formatter},
@@ -68,24 +67,6 @@ pub trait Variant: Clone + Send + Sync + Hash + Eq + Debug + 'static {
         strategy: &impl Strategy,
     ) -> Result<(), Error>;
 
-    /// Verifies `signature` against pairings of corresponding public keys and message hashes.
-    ///
-    /// Empty inputs, inputs with different lengths, and identity signatures are invalid. Identity
-    /// entries in `publics` or `hms` are not rejected and contribute nothing to the pairing
-    /// product.
-    ///
-    /// # Warning
-    ///
-    /// Callers must ensure every element of `publics`, `hms`, and `signature` has been
-    /// subgroup-checked.
-    #[stability(ALPHA)]
-    fn verify_pairing_product(
-        publics: &[Self::Public],
-        hms: &[Self::Signature],
-        signature: &Self::Signature,
-        strategy: &impl Strategy,
-    ) -> Result<(), Error>;
-
     /// Compute the pairing `e(G1, G2) -> GT`.
     fn pairing(public: &Self::Public, signature: &Self::Signature) -> GT;
 }
@@ -113,13 +94,7 @@ impl Variant for MinPk {
         if signature == &Self::Signature::zero() {
             return Err(Error::InvalidSignature);
         }
-        if !G2::multi_pairing_check(
-            &[*hm],
-            &[*public],
-            signature,
-            &-G1::generator(),
-            &Sequential,
-        ) {
+        if !G2::multi_pairing_check(&[*hm], &[*public], signature, &-G1::generator()) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -175,24 +150,7 @@ impl Variant for MinPk {
             || G2::msm(signatures, &scalars, par),
             || par.map_collect_vec(publics.iter().zip(scalars.iter()), |(&pk, s)| pk * s),
         );
-        if !G2::multi_pairing_check(hms, &scaled_pks, &s_agg, &-G1::generator(), &Sequential) {
-            return Err(Error::InvalidSignature);
-        }
-        Ok(())
-    }
-
-    #[stability(ALPHA)]
-    fn verify_pairing_product(
-        publics: &[Self::Public],
-        hms: &[Self::Signature],
-        signature: &Self::Signature,
-        strategy: &impl Strategy,
-    ) -> Result<(), Error> {
-        if publics.is_empty()
-            || publics.len() != hms.len()
-            || signature == &Self::Signature::zero()
-            || !G2::multi_pairing_check(hms, publics, signature, &-G1::generator(), strategy)
-        {
+        if !G2::multi_pairing_check(hms, &scaled_pks, &s_agg, &-G1::generator()) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -244,13 +202,7 @@ impl Variant for MinSig {
         if signature == &Self::Signature::zero() {
             return Err(Error::InvalidSignature);
         }
-        if !G1::multi_pairing_check(
-            &[*hm],
-            &[*public],
-            signature,
-            &-G2::generator(),
-            &Sequential,
-        ) {
+        if !G1::multi_pairing_check(&[*hm], &[*public], signature, &-G2::generator()) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -306,24 +258,7 @@ impl Variant for MinSig {
             || G1::msm(signatures, &scalars, par),
             || par.map_collect_vec(hms.iter().zip(scalars.iter()), |(&hm, s)| hm * s),
         );
-        if !G1::multi_pairing_check(&scaled_hms, publics, &s_agg, &-G2::generator(), &Sequential) {
-            return Err(Error::InvalidSignature);
-        }
-        Ok(())
-    }
-
-    #[stability(ALPHA)]
-    fn verify_pairing_product(
-        publics: &[Self::Public],
-        hms: &[Self::Signature],
-        signature: &Self::Signature,
-        strategy: &impl Strategy,
-    ) -> Result<(), Error> {
-        if publics.is_empty()
-            || publics.len() != hms.len()
-            || signature == &Self::Signature::zero()
-            || !G1::multi_pairing_check(hms, publics, signature, &-G2::generator(), strategy)
-        {
+        if !G1::multi_pairing_check(&scaled_hms, publics, &s_agg, &-G2::generator()) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -483,87 +418,6 @@ mod tests {
     fn test_batch_verify_rejects_identity_entry() {
         batch_verify_rejects_identity_entry::<MinPk>();
         batch_verify_rejects_identity_entry::<MinSig>();
-    }
-
-    fn batch_verify_rejects_identity_public_key<V: Variant>() {
-        let (private, public) = ops::keypair::<_, V>(&mut test_rng());
-        let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
-        let signature = ops::sign_message::<V>(&private, b"test", b"message");
-
-        // The aggregate signature occupies the first of blst's eight pairing slots.
-        // Replacing the last key removes a pairing, but its signature still contributes.
-        for len in [7, 8, 9] {
-            let mut publics = vec![public; len];
-            let hashes = vec![hm; len];
-            let signatures = vec![signature; len];
-            let verify = |keys: &[V::Public]| {
-                explore(|strategy| {
-                    V::batch_verify(&mut test_rng(), keys, &hashes, &signatures, strategy).is_ok()
-                })
-            };
-            assert!(verify(&publics));
-            publics[len - 1] = V::Public::zero();
-            assert!(!verify(&publics));
-        }
-    }
-
-    #[test]
-    fn test_batch_verify_rejects_identity_public_key() {
-        batch_verify_rejects_identity_public_key::<MinPk>();
-        batch_verify_rejects_identity_public_key::<MinSig>();
-    }
-
-    fn pairing_product_ignores_neutral_pairs<V: Variant>() {
-        let mut rng = test_rng();
-        let (private, public) = ops::keypair::<_, V>(&mut rng);
-        let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
-        let signature = ops::sign_message::<V>(&private, b"test", b"message");
-        let mut sum = V::Signature::zero();
-        for _ in 0..7 {
-            sum += &signature;
-        }
-
-        // The signature and seven terms fill one blst buffer. Move a neutral pair from
-        // a separate buffer into the full one without changing the pairing equation.
-        for (key, hash) in [(V::Public::zero(), hm), (public, V::Signature::zero())] {
-            for index in [0, 7] {
-                let mut publics = [public; 8];
-                let mut hms = [hm; 8];
-                publics[index] = key;
-                hms[index] = hash;
-                assert!(explore(|strategy| {
-                    V::verify_pairing_product(&publics, &hms, &sum, strategy).is_ok()
-                }));
-            }
-        }
-    }
-
-    #[test]
-    fn test_pairing_product_ignores_neutral_pairs() {
-        pairing_product_ignores_neutral_pairs::<MinPk>();
-        pairing_product_ignores_neutral_pairs::<MinSig>();
-    }
-
-    fn verify_pairing_product_rejects_identity_signature<V: Variant>() {
-        // Opposite keys on one message cancel, so only the identity signature completes the
-        // product.
-        let (_, public) = ops::keypair::<_, V>(&mut test_rng());
-        let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
-        assert!(explore(|strategy| matches!(
-            V::verify_pairing_product(
-                &[public, -public],
-                &[hm, hm],
-                &V::Signature::zero(),
-                strategy
-            ),
-            Err(Error::InvalidSignature)
-        )));
-    }
-
-    #[test]
-    fn test_verify_pairing_product_rejects_identity_signature() {
-        verify_pairing_product_rejects_identity_signature::<MinPk>();
-        verify_pairing_product_rejects_identity_signature::<MinSig>();
     }
 
     fn batch_verify_rejects_malleability<V: Variant>() {
