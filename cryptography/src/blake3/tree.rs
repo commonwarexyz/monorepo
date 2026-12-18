@@ -8,41 +8,17 @@ use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
 
-/// Keep the same backend from the first chunk counter to the final root flag.
-pub(crate) trait Backend: Hasher<Digest = Digest> {
+/// BLAKE3 subtree operations for [hash_across]. Each subtree starts at a whole chunk.
+pub trait Backend: Hasher<Digest = Digest> {
+    /// Start at the absolute byte offset of the first chunk in the message.
     fn start(offset: u64) -> Self;
+
+    /// Return the chaining value of a non-root subtree.
     fn finish(self) -> ChainingValue;
+
+    /// Combine two child chaining values. Set the BLAKE3 root flag only for the final digest.
     fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue;
 }
-
-// Both BLAKE3 crates expose the same subtree operations through their hazmat modules.
-macro_rules! impl_backend {
-    ($name:ty, $lib:ident) => {
-        use $lib::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root};
-
-        impl $crate::blake3::tree::Backend for $name {
-            fn start(offset: u64) -> Self {
-                let mut state = Self::default();
-                state.hasher.set_input_offset(offset);
-                state
-            }
-
-            fn finish(self) -> [u8; 32] {
-                self.hasher.finalize_non_root()
-            }
-
-            fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
-                if root {
-                    *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
-                } else {
-                    merge_subtrees_non_root(left, right, Mode::Hash)
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use impl_backend;
 
 /// The remaining parts and the byte offset of the first one in the message.
 #[derive(Clone, Copy)]
@@ -130,7 +106,9 @@ fn reduce<H: Backend>(
     H::merge(&l, &r, root)
 }
 
-pub(crate) fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
+/// Hash the concatenated parts with `H`, splitting at chunk boundaries chosen by the
+/// strategy. Whole-message plans use [Hasher::hash] directly.
+pub fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
     // Aliased parts can have a total length that only the streaming hasher can count.
     let Some(len) = parts
         .iter()

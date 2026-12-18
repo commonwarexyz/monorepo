@@ -2,9 +2,10 @@
 //!
 //! # Choosing a hasher
 //!
-//! Import `commonware_cryptography::native::Blake3` for Commonware's BLAKE3 or
-//! `commonware_cryptography::Blake3` for the `blake3` crate. Both implement [Hasher]
-//! with the same [blake3::Digest]. The `native` module is available at ALPHA.
+//! Import [Hasher] here and choose an implementation by crate. For example,
+//! `commonware_cryptography_blake3::Blake3` uses Commonware's BLAKE3 and [Blake3] uses
+//! the `blake3` crate. Both return [blake3::Digest]. The SHA-2, Keccak and CRC crates
+//! also implement [Hasher] directly.
 //!
 //! # Randomness
 //!
@@ -77,15 +78,13 @@ commonware_macros::stability_scope!(ALPHA {
     pub mod lthash;
     pub use crate::lthash::LtHash;
 
-    pub mod native;
-
-    pub mod sha3_256;
-    pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
-
     pub mod sha512;
     pub use crate::sha512::{CoreSha512, Sha512};
 
-    mod strided;
+    pub mod strided;
+
+    #[cfg(any(test, feature = "mocks"))]
+    pub mod test;
 
     pub mod zk;
 });
@@ -111,10 +110,6 @@ commonware_macros::stability_scope!(BETA {
     pub use crate::sha256::{CoreSha256, Sha256};
     pub mod blake3;
     pub use crate::blake3::{Blake3, CoreBlake3};
-    #[cfg(feature = "std")]
-    pub mod crc32;
-    #[cfg(feature = "std")]
-    pub use crate::crc32::Crc32;
 
     #[cfg(feature = "std")]
     pub mod chacha20_poly1305;
@@ -1085,148 +1080,29 @@ mod tests {
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
     }
 
-    fn test_hasher_multiple_runs<H: Hasher>() {
-        // Generate initial hash
-        let mut hasher = H::default();
-        hasher.update(b"hello world");
-        let (hasher, digest) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest.as_ref())).is_ok());
-        assert_eq!(digest.as_ref().len(), H::Digest::SIZE);
-
-        // Reuse the reset hasher returned by finalize
-        let mut hasher = hasher;
-        hasher.update(b"hello world");
-        let (hasher, digest_again) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_again.as_ref())).is_ok());
-        assert_eq!(digest, digest_again);
-
-        // Hash via the one-shot API
-        let digest_oneshot = H::hash(&[b"hello world"]);
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_oneshot.as_ref())).is_ok());
-        assert_eq!(digest, digest_oneshot);
-
-        // Hash different data
-        let mut hasher = hasher;
-        hasher.update(b"hello mars");
-        let (_, digest_mars) = hasher.finalize();
-        assert!(H::Digest::decode(commonware_codec::Copying(digest_mars.as_ref())).is_ok());
-        assert_ne!(digest, digest_mars);
-    }
-
     #[test]
     fn test_keccak256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Keccak256>();
+        test::hasher_multiple_runs::<Keccak256>();
     }
 
     #[test]
     fn test_sha256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha256>();
-    }
-
-    #[test]
-    fn test_sha3_256_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha3_256>();
+        test::hasher_multiple_runs::<Sha256>();
     }
 
     #[test]
     fn test_sha512_hasher_multiple_runs() {
-        test_hasher_multiple_runs::<Sha512>();
-    }
-
-    /// Compare packed and padded slots across kernel widths, padding boundaries and the
-    /// BLAKE3 chunk limit. Distinct messages expose lane swaps and stale output slots.
-    fn check_hash_strided<H: Hasher>() {
-        assert!(H::strided_layout(usize::MAX).is_none());
-        for len in [
-            0, 1, 8, 32, 40, 63, 64, 65, 72, 105, 111, 112, 127, 128, 135, 136, 137, 272, 1024,
-            1025,
-        ] {
-            for stride in [len, len + 9] {
-                for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33] {
-                    let mut buffer: Vec<u8> =
-                        (0..count * stride).map(|i| (i % 251) as u8).collect();
-                    let original = buffer.clone();
-                    let mut out = vec![H::Digest::EMPTY; count];
-                    H::hash_strided(&mut buffer, stride, len, &mut out);
-                    for (i, digest) in out.iter().enumerate() {
-                        let slot = i * stride..i * stride + len;
-                        assert_eq!(buffer[slot.clone()], original[slot.clone()]);
-                        assert_eq!(
-                            *digest,
-                            H::hash(&[&original[slot]]),
-                            "slot={i} count={count} stride={stride} len={len}"
-                        );
-                    }
-                }
-            }
-        }
+        test::hasher_multiple_runs::<Sha512>();
     }
 
     #[test]
     fn test_hash_strided() {
-        check_hash_strided::<Blake3>();
-        check_hash_strided::<Keccak256>();
-        check_hash_strided::<Sha3_256>();
-        check_hash_strided::<Sha512>();
-        check_hash_strided::<native::Blake3>();
-        check_hash_strided::<native::Keccak256>();
-        check_hash_strided::<native::Sha256>();
-        check_hash_strided::<native::Sha512>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn test_hash_strided_default() {
-        assert!(Crc32::strided_layout(64).is_none());
-        check_hash_strided::<Crc32>();
-    }
-
-    #[test]
-    fn test_strided_native_layouts() {
-        // Check the actual Merkle message sizes on each backend.
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        let wide = commonware_simd::native::NativeX86V4C::new().is_some();
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let wide = commonware_simd::native::NativeArmV9::new().is_some();
-        #[cfg(not(any(
-            all(target_arch = "x86_64", target_feature = "sse2"),
-            all(target_arch = "aarch64", target_feature = "neon"),
-        )))]
-        let wide = false;
-
-        // SHA-256 also has a four-message kernel on NEON without Armv9.
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let sha256 = commonware_simd::native::NativeNeon::new().is_some();
-        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
-        let sha256 = wide;
-
-        // The crate-root BLAKE3 and Keccak-256 stay on their respective external backends.
+        // The external BLAKE3 and Keccak-256 backends use the default single-message loop.
         assert!(Blake3::strided_layout(72).is_none());
         assert!(Keccak256::strided_layout(72).is_none());
-
-        // Only the BLAKE3 kernel is limited to a single chunk.
-        assert_eq!(native::Blake3::strided_layout(72).is_some(), wide);
-        assert!(native::Blake3::strided_layout(1025).is_none());
-        assert_eq!(native::Sha256::strided_layout(72).is_some(), sha256);
-        assert_eq!(native::Sha512::strided_layout(136).is_some(), wide);
-        assert_eq!(native::Sha3_256::strided_layout(72).is_some(), wide);
-        assert_eq!(native::Keccak256::strided_layout(72).is_some(), wide);
-        if wide {
-            assert_eq!(
-                native::Sha3_256::strided_pair_layout(72)
-                    .unwrap()
-                    .min_width()
-                    .get(),
-                3
-            );
-            assert_eq!(
-                native::Keccak256::strided_pair_layout(72)
-                    .unwrap()
-                    .min_width()
-                    .get(),
-                2
-            );
-        }
+        test::hash_strided::<Blake3>();
+        test::hash_strided::<Keccak256>();
+        test::hash_strided::<Sha512>();
     }
 
     #[test]

@@ -2013,6 +2013,7 @@ dependencies = [
  "commonware-conformance",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-ml-dsa",
@@ -2072,10 +2073,6 @@ dependencies = [
  "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
- "commonware-cryptography-blake3",
- "commonware-cryptography-crc",
- "commonware-cryptography-keccak",
- "commonware-cryptography-sha2",
  "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
@@ -2123,8 +2120,10 @@ version = "2026.11.0"
 dependencies = [
  "blake3",
  "commonware-allocator",
+ "commonware-cryptography",
  "commonware-invariants",
  "commonware-macros",
+ "commonware-parallel",
  "commonware-simd",
  "commonware-utils",
  "criterion",
@@ -2137,12 +2136,22 @@ dependencies = [
 name = "commonware-cryptography-crc"
 version = "2026.11.0"
 dependencies = [
+ "arbitrary",
+ "bytes",
  "commonware-allocator",
  "commonware-bench",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
  "commonware-invariants",
  "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
  "commonware-simd",
+ "commonware-utils",
  "criterion",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -2235,6 +2244,7 @@ dependencies = [
  "blst",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-math",
  "commonware-parallel",
  "commonware-utils",
@@ -2252,8 +2262,18 @@ dependencies = [
 name = "commonware-cryptography-keccak"
 version = "2026.11.0"
 dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-codec",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-formatting",
  "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
  "commonware-simd",
+ "commonware-utils",
+ "rand_core 0.10.1",
  "sha3",
  "zeroize",
 ]
@@ -2332,8 +2352,10 @@ dependencies = [
 name = "commonware-cryptography-sha2"
 version = "2026.11.0"
 dependencies = [
+ "commonware-cryptography",
  "commonware-formatting",
  "commonware-macros",
+ "commonware-parallel",
  "commonware-simd",
  "zeroize",
 ]
@@ -2674,6 +2696,7 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-formatting",
  "commonware-macros",
  "commonware-parallel",
@@ -2713,7 +2736,7 @@ name = "commonware-runtime-fuzz"
 version = "2026.11.0"
 dependencies = [
  "arbitrary",
- "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-runtime",
  "commonware-utils",
  "libfuzzer-sys",
@@ -2781,6 +2804,10 @@ dependencies = [
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
+ "commonware-cryptography-blake3",
+ "commonware-cryptography-crc",
+ "commonware-cryptography-keccak",
+ "commonware-cryptography-sha2",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -2810,6 +2837,7 @@ dependencies = [
  "arbitrary",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-parallel",
  "commonware-runtime",
  "commonware-storage",

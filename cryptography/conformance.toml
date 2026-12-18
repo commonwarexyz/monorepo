@@ -134,10 +134,6 @@ hash = "41ef7a306dd2032d7d1b73fe2799cff6f2e8fb1edcd02a0b9798f18f900a19fa"
 n_cases = 4096
 hash = "71757a47b2a770101ab8c2ad2c5537f70fc033a38543e5598baf7c4219f1d3ae"
 
-["commonware_cryptography::crc32::tests::conformance::CodecConformance<Digest>"]
-n_cases = 65536
-hash = "d0101a0688d45c8f7428b3861ed6e7e77c2ed25033cb7d6b47b3fa58148a3f18"
-
 ["commonware_cryptography::ed25519::certificate::tests::conformance::CodecConformance<Certificate>"]
 n_cases = 65536
 hash = "eab4ff22bb7ed99fd73107c8b067e39bd25813b65614df95b4b5c46a312557ad"
@@ -209,10 +205,6 @@ hash = "b77c35491bd5115cfa2f9a9e0d4f4e4f9f23b1675ead3c9a73160ef45b60cbfc"
 ["commonware_cryptography::sha256::tests::conformance::CodecConformance<Digest>"]
 n_cases = 65536
 hash = "d65ced18cacd65769e8f9732131a06216e6600d5a115c4ed7483a8530813ddcd"
-
-["commonware_cryptography::sha3_256::tests::conformance::CodecConformance<Digest>"]
-n_cases = 65536
-hash = "8f0512de4ab202736b14de86bdf26b615f2d93666b81d81db56694466f73fc8e"
 
 ["commonware_cryptography::sha512::tests::conformance::CodecConformance<Digest>"]
 n_cases = 65536

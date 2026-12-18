@@ -19,7 +19,7 @@ pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
 }
 
 /// Smallest equal-length batch for which [hash_many] uses the AVX-512 kernel on x86-v4c.
-pub const fn x86_v4c_min_width(len: usize) -> usize {
+pub(crate) const fn x86_v4c_min_width(len: usize) -> usize {
     // The transpose costs more than SHA-NI pairs for short runs. The crossover
     // is later for one-block inputs and parents with a fixed second block.
     if len <= 64 { 11 } else { 9 }

@@ -1,10 +1,11 @@
-//! SHA3-256 (FIPS 202) backed by [commonware_cryptography_keccak].
+//! SHA3-256 (FIPS 202) with a fixed-size digest.
 //!
 //! SHA3-256 and [Keccak256](crate::Keccak256) use different domain suffixes.
 //! Their digests have the same length and distinct types.
 //!
 //! ```
-//! use commonware_cryptography::{Hasher, Sha3_256};
+//! use commonware_cryptography::Hasher;
+//! use commonware_cryptography_keccak::Sha3_256;
 //!
 //! let mut state = Sha3_256::default();
 //! state.update(b"a").update(b"bc");
@@ -13,12 +14,11 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::{Hasher, StridedLayout, strided};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_keccak as keccak;
+use commonware_cryptography::{Hasher, StridedLayout, hash::hash_many_bytes, strided};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -26,47 +26,45 @@ use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
     cmp::Ordering,
     fmt::{Debug, Display},
+    num::NonZeroUsize,
     ops::Deref,
 };
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
-/// The underlying incremental SHA3-256 implementation.
-pub type CoreSha3_256 = keccak::Hasher;
-
 /// SHA3-256 with a 32-byte digest.
 #[derive(Debug, Default)]
-pub struct Sha3_256(CoreSha3_256);
+pub struct Sha3_256(crate::Hasher);
 
 impl Hasher for Sha3_256 {
     type Digest = Digest;
 
     #[inline]
     fn hash(parts: &[&[u8]]) -> Digest {
-        Digest(keccak::hash_parts(parts))
+        Digest(crate::hash_parts(parts))
     }
 
     #[inline]
     fn hash_pair(left: &[&[u8]], right: &[&[u8]], _: &impl Strategy) -> (Digest, Digest) {
-        let (a, b) = keccak::hash_pair_parts(left, right);
+        let (a, b) = crate::hash_pair_parts(left, right);
         (Digest(a), Digest(b))
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        crate::native::hash_many_bytes(messages, 1, strategy, keccak::hash_many)
+        hash_many_bytes(messages, NonZeroUsize::MIN, strategy, crate::hash_many)
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
-        strided::KECCAK.layout(len, 2)
+        crate::WIDTH.layout(len, 2)
     }
 
     fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
         // A pair can absorb its parts directly without packing them into slots.
-        strided::KECCAK.layout(len, 3)
+        crate::WIDTH.layout(len, 3)
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        strided::hash_bytes::<Self, 8, 32>(buffer, stride, len, out, keccak::hash_many);
+        strided::hash_bytes::<Self, 8, 32>(buffer, stride, len, out, crate::hash_many);
     }
 
     #[inline]
@@ -158,7 +156,7 @@ impl Display for Digest {
     }
 }
 
-impl crate::Digest for Digest {
+impl commonware_cryptography::Digest for Digest {
     const EMPTY: Self = Self([0u8; 32]);
 }
 
@@ -173,12 +171,20 @@ impl Random for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Digest as _, Keccak256};
+    use crate::Keccak256;
     use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_cryptography::{Digest as _, test};
     use commonware_formatting::hex;
     use commonware_parallel::mocks::explore;
     use core::array;
     use sha3::Digest as _;
+
+    #[test]
+    fn streaming_and_strided() {
+        test::hasher_multiple_runs::<Sha3_256>();
+        test::strided_layout::<Sha3_256>(72, 3);
+        test::hash_strided::<Sha3_256>();
+    }
 
     #[test]
     fn sha3_padding_and_digest_encoding() {

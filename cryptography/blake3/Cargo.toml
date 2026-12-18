@@ -15,7 +15,9 @@ documentation = "https://docs.rs/commonware-cryptography-blake3"
 workspace = true
 
 [dependencies]
+commonware-cryptography.workspace = true
 commonware-macros.workspace = true
+commonware-parallel.workspace = true
 commonware-simd.workspace = true
 subtle.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
@@ -23,7 +25,9 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [dev-dependencies]
 blake3 = { workspace = true, features = ["std"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-cryptography = { workspace = true, features = ["mocks"] }
 commonware-invariants.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 rand.workspace = true
@@ -39,7 +43,9 @@ path = "src/benches/bench.rs"
 [features]
 default = [ "std" ]
 std = [
+	"commonware-cryptography/std",
 	"commonware-macros/std",
+	"commonware-parallel/std",
 	"commonware-simd/std",
 	"subtle/std",
 	"zeroize/std",

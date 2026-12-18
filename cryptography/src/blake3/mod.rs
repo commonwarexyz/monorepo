@@ -2,7 +2,7 @@
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
 //! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
-//! With ALPHA enabled, `crate::native::Blake3` uses Commonware for all operations.
+//! For Commonware's implementation, import `commonware_cryptography_blake3::Blake3`.
 //!
 //! # Example
 //! ```rust
@@ -33,7 +33,10 @@
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blake3::Hash;
+use blake3::{
+    Hash,
+    hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
+};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -48,7 +51,10 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
-pub(crate) mod tree;
+mod tree;
+
+#[commonware_macros::stability(ALPHA)]
+pub use tree::{Backend, hash_across};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
@@ -61,7 +67,25 @@ pub struct Blake3 {
     hasher: CoreBlake3,
 }
 
-tree::impl_backend!(Blake3, blake3);
+impl tree::Backend for Blake3 {
+    fn start(offset: u64) -> Self {
+        let mut state = Self::default();
+        state.hasher.set_input_offset(offset);
+        state
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize_non_root()
+    }
+
+    fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
+}
 
 impl Hasher for Blake3 {
     type Digest = Digest;
@@ -229,7 +253,6 @@ mod tests {
         rayon::{ThreadPoolBuilder, Yield},
     };
     use commonware_utils::{NZUsize, TestRng};
-    use core::marker::PhantomData;
     use rand::Rng as _;
     use std::sync::{
         Arc,
@@ -310,10 +333,8 @@ mod tests {
     }
 
     /// Part, chunk and subtree boundaries must not change the digest.
-    #[rstest::rstest]
-    #[case::platform(PhantomData::<Blake3>)]
-    #[case::native(PhantomData::<crate::native::Blake3>)]
-    fn test_hash_long_messages<H: Hasher<Digest = Digest>>(#[case] _hasher: PhantomData<H>) {
+    #[test]
+    fn test_hash_long_messages() {
         /// Size in bytes of a complete 16-chunk subtree.
         const GROUP: usize = 16 * CHUNK_LEN;
 
@@ -355,9 +376,9 @@ mod tests {
 
             // Compare every partition with a single hash of the contiguous message.
             for parts in &splits {
-                assert_eq!(H::hash(parts), expected, "len={len}");
+                assert_eq!(Blake3::hash(parts), expected, "len={len}");
                 assert_eq!(
-                    explore(|strategy| H::hash_across(parts, strategy)),
+                    explore(|strategy| Blake3::hash_across(parts, strategy)),
                     expected,
                     "len={len}"
                 );
@@ -378,10 +399,8 @@ mod tests {
 
     /// A forced parallel plan submits one job once there are two complete
     /// chunks. The final batch handles any partial chunk.
-    #[rstest::rstest]
-    #[case::platform(PhantomData::<Blake3>)]
-    #[case::native(PhantomData::<crate::native::Blake3>)]
-    fn test_hash_splits_long_messages<H: Hasher<Digest = Digest>>(#[case] _hasher: PhantomData<H>) {
+    #[test]
+    fn test_hash_splits_long_messages() {
         // One worker counts jobs while the strategy plans for four.
         let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
         let strategy =
@@ -416,7 +435,7 @@ mod tests {
 
             // Hash, then release the worker and compare its job count.
             let message = &data[..len];
-            let digest = H::hash_across(&[message], &strategy);
+            let digest = Blake3::hash_across(&[message], &strategy);
             done.store(true, Relaxed);
             assert_eq!(digest, blake3::hash(message).into(), "len={len}");
             assert_eq!(receiver.recv().unwrap(), jobs, "len={len}");
