@@ -958,7 +958,12 @@ fn with_known<'a, S: Scheme>(
 /// Returns an attestation signature that fails to decode.
 #[commonware_macros::stability(ALPHA)]
 pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
-    Lazy::deferred(&mut Bytes::from_static(&[0u8]), ())
+    let mut bytes = if S::Signature::SIZE == 0 {
+        Bytes::from_static(&[0])
+    } else {
+        Bytes::new()
+    };
+    Lazy::deferred(&mut bytes, ())
 }
 
 /// Signing schemes, a verifier, and distinct subjects for one [`Aggregator`].
@@ -1239,57 +1244,23 @@ where
         );
     }
 
-    /// Aggregates where two signers sign the same subject and a third signs another behave
-    /// consistently across no-known, partial-known, and forged-term cases.
+    /// Sharing a subject preserves the verdict for every subset of known attestations.
     fn shared_subject(&self) {
-        let attestations = [self.sign(0, 0), self.sign(1, 0), self.sign(2, 1)];
-        let terms = [
-            Term {
-                signer: attestations[0].signer,
-                subject: (self.subject)(0),
-                known: None,
-            },
-            Term {
-                signer: attestations[1].signer,
-                subject: (self.subject)(0),
-                known: None,
-            },
-            Term {
-                signer: attestations[2].signer,
-                subject: (self.subject)(1),
-                known: None,
-            },
-        ];
+        let subjects = [0, 0, 1];
+        let attestations = [0, 1, 2].map(|i| self.sign(i, subjects[i]));
         let aggregate = self.aggregate(&attestations);
-
-        // No-known, partial-known, and all-known all pass.
-        assert!(self.verify_one(&terms, &aggregate));
-        assert!(self.verify_one(&with_known(&terms, &[(0, &attestations[0])]), &aggregate));
-        assert!(self.verify_one(&with_known(&terms, &[(1, &attestations[1])]), &aggregate));
-        assert!(self.verify_one(&with_known(&terms, &[(2, &attestations[2])]), &aggregate));
-        assert!(self.verify_one(
-            &with_known(&terms, &[(0, &attestations[0]), (1, &attestations[1])]),
-            &aggregate,
-        ));
-        assert!(self.verify_one(
-            &with_known(
-                &terms,
-                &[
-                    (0, &attestations[0]),
-                    (1, &attestations[1]),
-                    (2, &attestations[2]),
-                ],
-            ),
-            &aggregate,
-        ));
-
-        // A forged signature on one of the shared-subject terms fails for no-known and partial-known.
         let wrong = self.sign(1, 2);
         let forged = self.aggregate([&attestations[0], &wrong, &attestations[2]]);
-        assert!(!self.verify_one(&terms, &forged));
-        assert!(!self.verify_one(&with_known(&terms, &[(0, &attestations[0])]), &forged));
-        assert!(!self.verify_one(&with_known(&terms, &[(1, &attestations[1])]), &forged));
-        assert!(!self.verify_one(&with_known(&terms, &[(2, &attestations[2])]), &forged));
+
+        for mask in 0..8 {
+            let terms = [0, 1, 2].map(|i| Term {
+                signer: attestations[i].signer,
+                subject: (self.subject)(subjects[i]),
+                known: (mask & (1 << i) != 0).then_some(&attestations[i]),
+            });
+            assert!(self.verify_one(&terms, &aggregate), "known mask {mask:03b}");
+            assert!(!self.verify_one(&terms, &forged), "known mask {mask:03b}");
+        }
     }
 
     /// Aggregates round trip through their codec within the advertised bounds.
