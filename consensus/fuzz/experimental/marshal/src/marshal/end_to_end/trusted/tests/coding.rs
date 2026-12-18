@@ -394,9 +394,10 @@ fn first_votes(
         let mut oracle =
             setup_network::<Mock>(context.child("network"), participants.clone()).await;
         setup_network_links::<Mock>(&mut oracle, &participants).await;
-        let channels = register_engine_networks::<Mock>(&oracle, participants[0].clone()).await;
+        let channels =
+            register_engine_networks::<Mock>(&context, &oracle, participants[0].clone()).await;
         let ((_, mut votes), _, _) =
-            register_engine_networks::<Mock>(&oracle, participants[1].clone()).await;
+            register_engine_networks::<Mock>(&context, &oracle, participants[1].clone()).await;
         let registry = ActorRegistry::default();
         let (vote, certificate, resolver) = channels;
         let handle = coding_disrupter::start::<Mock>(

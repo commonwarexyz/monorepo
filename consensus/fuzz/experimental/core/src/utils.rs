@@ -1,7 +1,7 @@
 use crate::{clog, slow};
 use commonware_consensus::types::View;
 use commonware_p2p::simulated::{Error, Link, Oracle, Receiver, Sender};
-use commonware_runtime::{Clock, Quota};
+use commonware_runtime::{Clock, Quota, deterministic};
 use commonware_utils::{Array, NZU32};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -284,8 +284,10 @@ pub async fn apply_partition_over_topology<P: Array, E: Clock>(
 }
 
 /// Registers channels 0, 1 and 2 of each validator. Each receiver goes through
-/// [`clog::wrap`], so it joins the hold of a clogged run.
+/// [`clog::wrap`], so it joins the hold of a clogged run, paced by the clock of
+/// `context`.
 pub async fn register<P: Array, E: Clock>(
+    context: &deterministic::Context,
     oracle: &mut Oracle<P, E>,
     validators: &[P],
 ) -> HashMap<
@@ -296,12 +298,16 @@ pub async fn register<P: Array, E: Clock>(
         (Sender<P, E>, clog::Receiver<P>),
     ),
 > {
-    register_with(oracle, validators, clog::wrap).await
+    register_with(oracle, validators, |key, receiver| {
+        clog::wrap(context, key, receiver)
+    })
+    .await
 }
 
 /// Registers channels 0, 1 and 2 of each validator, as [`register`] does, with
 /// plain receivers that no clog holds.
 pub async fn register_plain<P: Array, E: Clock>(
+    context: &deterministic::Context,
     oracle: &mut Oracle<P, E>,
     validators: &[P],
 ) -> HashMap<
@@ -313,7 +319,7 @@ pub async fn register_plain<P: Array, E: Clock>(
     ),
 > {
     register_with(oracle, validators, |_, receiver| {
-        clog::Receiver::plain(receiver)
+        clog::Receiver::plain(context, receiver)
     })
     .await
 }

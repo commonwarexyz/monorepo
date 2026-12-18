@@ -1288,9 +1288,12 @@ async fn restart_amnesiac<P: Simplex>(
 ) {
     abort_tasks(mv).await;
     let validator = mv.validator().clone();
-    let mut fresh =
-        commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
-            .await;
+    let mut fresh = commonware_consensus_fuzz_core::utils::register(
+        &context,
+        oracle,
+        std::slice::from_ref(&validator),
+    )
+    .await;
     let (pending, recovered, resolver) = fresh
         .remove(&validator)
         .expect("blackout harness: re-registration returned no channels");

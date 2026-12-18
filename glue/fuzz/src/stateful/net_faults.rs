@@ -137,7 +137,8 @@ impl<I> NetFaults<I> {
     /// simulated network's quota, far below the mailbox's capacity; the clogs
     /// release what they hold paced, one message per poll; and a slow link or a
     /// spell changes only the simulated network's links, so what a spell
-    /// bunches stays far below the mailbox's capacity.
+    /// bunches stays far below the mailbox's capacity, and the receivers pace
+    /// each origin to a quota burst and then the quota's rate in any case.
     pub fn run(self, f: impl FnOnce(I) -> RunReport) -> NetFaultsReport {
         let Self { inner, clogs, slow } = self;
         ingress::checked(|| {
@@ -285,10 +286,11 @@ pub(super) fn spells(
 /// A receiver of `identity` behind the clogs of this run; a plain forwarder
 /// outside a clogged run.
 pub(super) fn wrap(
+    context: &deterministic::Context,
     identity: &PublicKey,
     receiver: Receiver<PublicKey>,
 ) -> clog::Receiver<PublicKey> {
-    clog::wrap(identity, receiver)
+    clog::wrap(context, identity, receiver)
 }
 
 #[cfg(test)]

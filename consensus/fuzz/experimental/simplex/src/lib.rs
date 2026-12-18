@@ -5310,7 +5310,7 @@ mod tests {
                             .register(0, commonware_runtime::Quota::per_second(NZU32!(1_024)))
                             .await
                             .unwrap();
-                        let mut receiver = clog::wrap(key, receiver);
+                        let mut receiver = clog::wrap(&context, key, receiver);
                         context
                             .child("node")
                             .spawn(move |_| async move { while receiver.recv().await.is_ok() {} });
@@ -5458,7 +5458,7 @@ mod tests {
                     }
                     let reporter = FakeReporter::default();
                     let node = reporter.clone();
-                    let mut receiver = clog::wrap(key, receiver);
+                    let mut receiver = clog::wrap(&context, key, receiver);
                     let deaf = (before == BeforeGst::Unread && index == 0).then(|| deafen.clone());
                     context.child("node").spawn(move |context| async move {
                         while let Ok((_, message)) = receiver.recv().await {

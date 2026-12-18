@@ -857,7 +857,7 @@ pub async fn setup_network_with_keys<P: simplex::Simplex>(
     rollback::attach::<PublicKeyOf<P>>();
     slow::attach(&slow::SIMPLEX_CLASSES);
 
-    let registrations = register(&mut oracle, &participants).await;
+    let registrations = register(&*context, &mut oracle, &participants).await;
 
     let link = default_link();
     link_peers(
@@ -904,7 +904,7 @@ pub async fn setup_baseline_network<P: simplex::Simplex>(
     rollback::attach::<PublicKeyOf<P>>();
     slow::prepare(&slow::SIMPLEX_CLASSES);
 
-    let registrations = register(&mut oracle, &participants).await;
+    let registrations = register(&*context, &mut oracle, &participants).await;
     for (i1, v1) in participants.iter().enumerate() {
         for (i2, v2) in participants.iter().enumerate() {
             if let Some(link) = baseline.link(i1, i2) {

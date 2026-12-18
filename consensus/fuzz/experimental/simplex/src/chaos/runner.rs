@@ -329,9 +329,12 @@ pub(crate) async fn restart_durable<P: Simplex>(
     }
 
     let validator = mv.validator().clone();
-    let mut fresh =
-        commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
-            .await;
+    let mut fresh = commonware_consensus_fuzz_core::utils::register(
+        &context,
+        oracle,
+        std::slice::from_ref(&validator),
+    )
+    .await;
     let (pending, recovered, resolver) = fresh
         .remove(&validator)
         .expect("chaos harness: re-registration returned no channels");

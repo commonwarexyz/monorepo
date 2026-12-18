@@ -24,6 +24,13 @@
 //! the pair's link to the slower one and back in place with the simulator's
 //! `update_link`. Messages already sent keep their arrival times, no in-flight
 //! message is dropped, and the pair keeps its order on every channel.
+//! Because of that order, every message the sender sends while the delayed
+//! one is in flight becomes ready with it: many quota bursts of one sender at
+//! once. The receivers of [`crate::clog::wrap`] and
+//! [`crate::clog::Receiver::plain`] pace that backlog as one quota-bound
+//! connection would, a burst and then the quota's rate by the runtime's
+//! clock, so it reaches the consumer later than without the spell and never
+//! more than a burst per origin at once.
 //! [`SlowPlan::loss_only`] makes the same updates with the class link (without
 //! the extra latency) as a control. [`gst`] stops the task before the heal: no
 //! spell starts after GST.
@@ -1031,14 +1038,20 @@ pub fn check_log_healed(
 mod tests {
     use super::*;
     use crate::{
-        FuzzInput, N4F1C3, default_link, degraded_link, setup_baseline_network, setup_network,
+        FuzzInput, N4F1C3, PublicKeyOf, clog, default_link, degraded_link, ingress,
+        setup_baseline_network, setup_network,
         simplex::SimplexCertificateMock,
         utils::{Partition, apply_partition, apply_partition_over_topology},
     };
-    use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+    use commonware_codec::Encode as _;
+    use commonware_p2p::{
+        Receiver as _, Recipients, Sender as _,
+        utils::{codec::WrappedBackgroundReceiver, mocks::NoopBlocker},
+    };
+    use commonware_parallel::Sequential;
     use commonware_runtime::Runner as _;
-    use commonware_utils::probability;
-    use std::collections::BTreeSet;
+    use commonware_utils::{probability, sync::Mutex};
+    use std::{collections::BTreeSet, sync::Arc};
 
     /// The leader timeout of every target that uses slow links.
     const LEADER_TIMEOUT: Duration = Duration::from_secs(1);
@@ -1740,6 +1753,155 @@ mod tests {
         let (start, end) = (swaps[0][0], swaps[0][1]);
         assert!(start >= ms(1_000) && start < ms(1_020), "{swaps:?}");
         assert!(end >= ms(1_050) && end < ms(1_100), "{swaps:?}");
+    }
+
+    /// A spell's release under sustained load. Nodes 0, 2 and 3 each send
+    /// [`BATCH`] messages to node 1 every [`TICK`], within the quota, until
+    /// [`STOP`]. A spell on each of their pairs delays the first batch by
+    /// [`EXTRA`], so every later batch waits behind it on the ordered link
+    /// and all of them become ready at once when it arrives: more than twice
+    /// the receiver's capacity, with more than the capacity sent while that
+    /// backlog drains. Node 1 reads through the p2p codec's background
+    /// receiver with `Sequential` decode, which drops a decoded message when
+    /// its mailbox of the receiver's capacity is full; a consumer task empties
+    /// the mailbox each time it runs. With `held`, every receiver is held (a
+    /// pair hold that holds nothing), so the backlog goes through the held
+    /// receiver's queue instead of the plain receiver's pacing.
+    fn spell_release_under_load(held: bool) -> ingress::Drain {
+        let ms = Duration::from_millis;
+        let spell = |sender| Spell {
+            sender,
+            receiver: 1,
+            start: TICK / 2,
+            length: TICK,
+            extra: EXTRA,
+        };
+        let plan = SlowPlan::default().with_spells(vec![spell(0), spell(2), spell(3)]);
+        let release = TICK + EXTRA;
+        Slowed { inner: (), plan }.run(|()| {
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                input.configuration = N4F1C3;
+                input.partition = Partition::Connected;
+                input.degraded_network = false;
+                let pairs = held.then(clog::attach_pairs::<PublicKeyOf<SimplexCertificateMock>>);
+                let (oracle, participants, _, mut registrations) =
+                    setup_network::<SimplexCertificateMock>(&mut context, &input).await;
+                clog::detach_pairs();
+                assert_eq!(pairs.is_some(), held);
+                spells(&context, &oracle, &participants);
+                let origin = context.current();
+                let ((_, receiver), _, _) = registrations.remove(&participants[1]).unwrap();
+                let capacity = receiver.capacity().get();
+                let (ingress, mut mailbox) = WrappedBackgroundReceiver::<_, _, _, _, u64, _>::new(
+                    context.child("ingress"),
+                    receiver,
+                    (),
+                    NoopBlocker::default(),
+                    Sequential,
+                );
+                ingress.start();
+                let delivered = Arc::new(Mutex::new(Vec::new()));
+                let (sink, peers) = (delivered.clone(), participants.clone());
+                let _consumer = context.child("consumer").spawn(move |context| async move {
+                    while let Some((peer, seq)) = mailbox.recv().await {
+                        let from = peers.iter().position(|key| *key == peer).unwrap();
+                        sink.lock().push((from, seq, context.current()));
+                    }
+                });
+                let senders = [0, 2, 3];
+                let mut channels: Vec<_> = senders
+                    .iter()
+                    .map(|from| {
+                        let ((sender, _), _, _) =
+                            registrations.remove(&participants[*from]).unwrap();
+                        sender
+                    })
+                    .collect();
+                let to = participants[1].clone();
+                let mut next = [0u64; NODES];
+                let (mut held, mut last_held, mut sends) = (0, [0u64; NODES], Vec::new());
+                for tick in 1..(STOP.as_millis() / TICK.as_millis()) as u32 {
+                    let at = TICK * tick;
+                    context.sleep_until(origin + at).await;
+                    for (from, sender) in senders.iter().zip(channels.iter_mut()) {
+                        for _ in 0..BATCH {
+                            let message = next[*from].encode().to_vec();
+                            let sent = sender.send(Recipients::One(to.clone()), message, false);
+                            assert_eq!(sent, vec![to.clone()]);
+                            next[*from] += 1;
+                        }
+                        if at < release {
+                            held += BATCH;
+                            last_held[*from] = next[*from] - 1;
+                        }
+                    }
+                    sends.push(at);
+                }
+                let sent = senders.len() * BATCH * sends.len();
+                while delivered.lock().len() < sent && context.current() < origin + DEADLINE {
+                    context.sleep(ms(1_000)).await;
+                }
+                let delivered = delivered.lock().clone();
+                let drained = delivered
+                    .iter()
+                    .filter(|(from, seq, _)| *seq <= last_held[*from])
+                    .map(|(_, _, at)| at.duration_since(origin).unwrap())
+                    .max()
+                    .unwrap_or_default();
+                let during = sends
+                    .iter()
+                    .filter(|at| **at >= release && **at <= drained)
+                    .count()
+                    * senders.len()
+                    * BATCH;
+                ingress::Drain {
+                    capacity,
+                    held,
+                    during,
+                    sent,
+                    delivered: delivered
+                        .into_iter()
+                        .map(|(from, seq, _)| (from, seq))
+                        .collect(),
+                }
+            })
+        })
+    }
+
+    const BATCH: usize = 100;
+    const TICK: Duration = Duration::from_millis(100);
+    const EXTRA: Duration = Duration::from_millis(3_500);
+    const STOP: Duration = Duration::from_secs(6);
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    /// Healthy side of [`an_unpaced_spell_release_fails_pace`]: each sender's
+    /// backlog reaches the mailbox one quota burst at once and the rest paced,
+    /// so the pacing check holds.
+    #[test]
+    fn a_spell_release_keeps_pace() {
+        spell_release_under_load(false).check(true);
+    }
+
+    /// Planted fault: a receiver that returns what the network has ready with
+    /// no pacing overflows the mailbox of [`spell_release_under_load`].
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_spell_release_fails_pace() {
+        clog::unpaced(|| spell_release_under_load(false)).check(true);
+    }
+
+    /// [`a_spell_release_keeps_pace`] through held receivers.
+    #[test]
+    fn a_held_spell_release_keeps_pace() {
+        spell_release_under_load(true).check(true);
+    }
+
+    /// [`an_unpaced_spell_release_fails_pace`] through held receivers.
+    #[test]
+    #[should_panic(expected = "PACE violated")]
+    fn an_unpaced_held_spell_release_fails_pace() {
+        clog::unpaced(|| spell_release_under_load(true)).check(true);
     }
 
     /// Two spells back to back on a pair: the first one's end swaps the class

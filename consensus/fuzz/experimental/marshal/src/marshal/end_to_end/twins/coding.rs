@@ -193,7 +193,8 @@ where
                 |reporter| workload.reporter(idx, reporter),
             )
             .await;
-            let networks = register_engine_networks::<P>(&oracle, validator.clone()).await;
+            let networks =
+                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
             validators.push(setup);
             registrations.insert(validator.clone(), networks);
         }

@@ -507,7 +507,7 @@ pub fn run_scenario<P: Simplex>(
             );
 
             let (vote, certificate, resolver) =
-                register_engine_networks::<P>(&oracle, validator.clone()).await;
+                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
             let (vote_sender, vote_receiver) = vote;
             let (certificate_sender, certificate_receiver) = certificate;
             let (resolver_sender, resolver_receiver) = resolver;
