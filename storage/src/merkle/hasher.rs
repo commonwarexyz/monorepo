@@ -342,9 +342,9 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         H::strided_pair_layout(message)
     }
 
-    /// Nodes hash together through [`CHasher::hash_strided`] in chunks of `layout.width` when
-    /// `H` has a layout for internal node messages. Tails shorter than `layout.min_width` stay on
-    /// [`Hasher::node_digest_pair`].
+    /// Hash groups of up to `layout.width()` nodes with [`CHasher::hash_strided`].
+    /// Short tails and groups whose child slices differ in length from the empty
+    /// digest use [`Hasher::node_digest_pair`] and a single hash for any odd node.
     fn node_digest_many(
         &self,
         nodes: &[(Position<F>, Self::Digest, Self::Digest)],
@@ -355,8 +355,8 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             node_digest_pairs(self, nodes, out);
             return;
         };
-        let width = layout.width.get();
-        let min_width = layout.min_width.get();
+        let width = layout.width().get();
+        let min_width = layout.min_width().get();
         if nodes.len() < min_width {
             node_digest_pairs(self, nodes, out);
             return;
@@ -364,7 +364,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
 
         let digest_len = H::Digest::EMPTY.len();
         let message_len = POSITION_LEN + 2 * digest_len;
-        let stride = layout.stride;
+        let stride = layout.stride();
         let group_bytes = width * stride;
 
         // Hold a full group of 32 BLAKE3 nodes or 16 padded SHA-256 nodes on the stack.
@@ -379,10 +379,17 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         };
 
         for (node_chunk, out_chunk) in nodes.chunks(width).zip(out.chunks_mut(width)) {
-            if node_chunk.len() < min_width {
+            // A fixed codec size does not guarantee a fixed child byte width.
+            if node_chunk.len() < min_width
+                || node_chunk
+                    .iter()
+                    .any(|(_, left, right)| left.len() != digest_len || right.len() != digest_len)
+            {
                 node_digest_pairs(self, node_chunk, out_chunk);
-                break;
+                continue;
             }
+
+            // Pack the same position and child bytes as the scalar path.
             let active = &mut buf[..node_chunk.len() * stride];
             for (slot, (pos, left, right)) in active.chunks_exact_mut(stride).zip(node_chunk) {
                 slot[..POSITION_LEN].copy_from_slice(&(*pos).to_be_bytes());
@@ -400,7 +407,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
     /// Leaves hash together through [`CHasher::hash_strided`] when `H` has a layout for them and
     /// the slots fit it. The position goes in the 8 bytes ahead of each element, so each slot
     /// starts with the message [`Hasher::leaf_digest`] hashes. Any trailing partial group shorter
-    /// than `layout.min_width`, or any call whose slots do not fit the layout, hashes each leaf
+    /// than `layout.min_width()`, or any call whose slots do not fit the layout, hashes each leaf
     /// with [`Hasher::leaf_digest`].
     fn leaf_digests(
         &self,
@@ -413,11 +420,11 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         check_leaf_slots(buffer.len(), stride, len, out.len());
         let message = POSITION_LEN + len;
         let wide = H::strided_layout(message)
-            .filter(|layout| stride >= layout.stride)
+            .filter(|layout| stride >= layout.stride())
             .map_or(0, |layout| {
-                let width = layout.width.get();
+                let width = layout.width().get();
                 let rem = out.len() % width;
-                if rem >= layout.min_width.get() {
+                if rem >= layout.min_width().get() {
                     out.len()
                 } else {
                     out.len() - rem
@@ -706,7 +713,7 @@ mod tests {
         for len in [0, 1, 47, 48, 55, 56, 97, 103, 104, 111, 112, 200] {
             let slot = POSITION_LEN + len;
             let padded = (slot + 9).div_ceil(64) * 64;
-            let layout = hasher.leaf_layout(len).map(|layout| layout.stride);
+            let layout = hasher.leaf_layout(len).map(StridedLayout::stride);
             for stride in [slot, slot + 1, padded, padded + 5]
                 .into_iter()
                 .chain(layout)
@@ -726,7 +733,7 @@ mod tests {
         let standard: Standard<Sha256> = Standard::new(ForwardFold);
         for len in [0, 47, 48, 103, 104, 200] {
             if let Some(layout) = Hasher::<F>::leaf_layout(&standard, len) {
-                assert_eq!(layout.stride, (POSITION_LEN + len + 9).div_ceil(64) * 64);
+                assert_eq!(layout.stride(), (POSITION_LEN + len + 9).div_ceil(64) * 64);
             }
         }
         check_leaf_digests_shapes::<F>(&standard);

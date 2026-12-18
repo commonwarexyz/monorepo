@@ -824,10 +824,10 @@ mod tests {
             assert_eq!(layout.is_some(), x16_enabled(), "len={len}");
             let padded = (len + 9).div_ceil(BLOCK_LENGTH) * BLOCK_LENGTH;
             if let Some(layout) = layout {
-                assert_eq!(layout.stride, padded);
-                assert_eq!(layout.width.get(), 16);
-                assert_eq!(Some(layout.min_width.get()), minimum);
-                assert!(layout.min_width <= layout.width);
+                assert_eq!(layout.stride(), padded);
+                assert_eq!(layout.width().get(), 16);
+                assert_eq!(Some(layout.min_width().get()), minimum);
+                assert!(layout.min_width() <= layout.width());
             }
 
             let mut strides = vec![len, len + 1, padded - 1, padded, padded + 3, 256];
@@ -838,7 +838,7 @@ mod tests {
                         continue;
                     }
                     let wide = check_hash_strided(&mut buffer, count, stride, len);
-                    let fits = layout.is_some_and(|layout| stride >= layout.stride);
+                    let fits = layout.is_some_and(|layout| stride >= layout.stride());
                     let expected = match minimum {
                         Some(minimum) if fits => {
                             let last = count % 16;
@@ -858,7 +858,7 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         assert_eq!(layout.is_some(), x16_enabled());
         if let Some(layout) = layout {
-            assert_eq!(layout.stride, longest + 9);
+            assert_eq!(layout.stride(), longest + 9);
         }
         assert_eq!(Sha256::strided_layout(longest + 1), None);
         assert_eq!(Sha256::strided_layout(usize::MAX - 8), None);
@@ -876,8 +876,11 @@ mod tests {
             }
             if let Some(pair) = pair {
                 let single = single.expect("a pair layout implies a single layout");
-                assert_eq!((pair.stride, pair.width), (single.stride, single.width));
-                assert!(single.min_width <= pair.min_width && pair.min_width <= pair.width);
+                assert_eq!(
+                    (pair.stride(), pair.width()),
+                    (single.stride(), single.width())
+                );
+                assert!(single.min_width() <= pair.min_width() && pair.min_width() <= pair.width());
             }
         }
     }
