@@ -828,8 +828,7 @@ mod tests {
         check_node_digest_many::<F>(&&standard);
         check_node_digest_many::<F>(&Unbatched(standard));
         check_node_digest_many::<F>(&Standard::<Usable>::new(ForwardFold));
-
-        // This group is too wide for the stack buffer.
+        // Wide layout exceeding the 2048-byte stack buffer (16 * 256 = 4096 bytes).
         check_node_digest_many::<F>(&Standard::<Hinted<16, 3, 256, 128>>::new(ForwardFold));
     }
 

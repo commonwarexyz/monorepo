@@ -241,13 +241,9 @@ struct Record {
 }
 
 impl Record {
-    /// A record too large for the offset range starts at byte zero in its own block.
-    ///
-    /// ```text
-    /// | block (32 bits) | byte offset (32 bits) |
-    /// ```
+    /// Bits of a record's address that hold its offset in its block. The rest hold the block.
     #[cfg(not(test))]
-    const OFFSET_BITS: u32 = u32::BITS;
+    const OFFSET_BITS: u32 = 40;
 
     // Exercise the offset limit with a key that fits in a small test log.
     #[cfg(test)]
@@ -638,12 +634,16 @@ impl<R> Buckets<R> {
             rest = more;
         }
 
-        // Give an oversized record its own block. Distribution can move it ahead of
-        // smaller records whose new offsets would no longer fit in a sort address.
+        // Distribution can reorder records. Every start offset must still fit, so a
+        // record larger than the offset range needs its own block at offset zero.
+        let limit = 1usize.checked_shl(Record::OFFSET_BITS).unwrap_or(usize::MAX);
         while !rest.is_empty() {
-            let capacity = BLOCK_BYTES.max(self.layout.key_span(rest, 0).end);
-            let (fits, more) = rest.split_at(self.layout.fitting(rest, capacity));
-            let mut block = Vec::with_capacity(capacity);
+            let len = match self.layout.fitting(rest, limit) {
+                0 => self.layout.key_span(rest, 0).end,
+                len => len,
+            };
+            let (fits, more) = rest.split_at(len);
+            let mut block = Vec::with_capacity(BLOCK_BYTES.max(len));
             block.extend_from_slice(fits);
             records.blocks.push(block);
             rest = more;
@@ -1800,8 +1800,10 @@ mod tests {
 
     #[test]
     fn test_bucket_blocks_hold_whole_records() {
-        // Each block holds whole records in append order. The bucket keeps the smallest
-        // and largest key prefix across all blocks.
+        // Appends fill the room left in a bucket's last block with as many leading records as fit
+        // whole and start another block with the rest, and a batch larger than a block starts one
+        // of its own size. The blocks give back every record in the order it was appended, each
+        // within one block, and the bucket keeps the smallest and largest key prefix.
         let layout = Layout {
             partition_of: |_| 0,
             per_bucket: 1,
