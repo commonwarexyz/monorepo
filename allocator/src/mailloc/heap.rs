@@ -79,7 +79,7 @@
 
 use crate::mailloc::{
     cache::CacheLine,
-    chunks::CHUNK_SHIFT,
+    chunks::{CHUNK_SHIFT, WORD},
     region::{Entry, HUGE_PAGE_CHUNKS, Region},
     size_class::{CLASSES, Class, MAX_SMALL, Request, STEP, TABLE_MAX, TABLE_STEPS, classify},
     slab::{Block, Contiguous, List, Owned, Slab},
@@ -201,6 +201,14 @@ const BIN_OFFSETS: [u16; TABLE_STEPS] = {
 /// little memory each, whose huge pages would be mostly empty.
 const HUGE_ZONE_CHUNKS: usize = 16;
 
+/// Whether a whole-chunk request of `size` bytes rounded to `chunks` chunks is dense enough to
+/// prefer the huge-page zone: at least one huge page (leaving at most 1/32 unused), or filling at
+/// least seven eighths of its rounded chunks.
+#[inline(always)]
+const fn is_dense(size: usize, chunks: usize) -> bool {
+    chunks >= HUGE_PAGE_CHUNKS || size * 8 >= (chunks << CHUNK_SHIFT) * 7
+}
+
 /// The last miss of a bin was a refill of an empty bin.
 const UNDERFLOW: u8 = 0b01;
 
@@ -290,13 +298,19 @@ struct Kept {
     chunks: usize,
     /// Whether it was reused since the last maintenance step.
     reused: bool,
+    /// Whether this block is smaller than a huge page and touches a huge-page zone, so sparse
+    /// requests skip it on a cache lookup.
+    huge_zone: bool,
 }
+
+const _: () = assert!(size_of::<Kept>() == 3 * size_of::<usize>());
 
 impl Kept {
     const NONE: Self = Self {
         first: 0,
         chunks: 0,
         reused: false,
+        huge_zone: false,
     };
 }
 
@@ -954,33 +968,42 @@ impl HeapData {
                     .unwrap_or_else(|| unsafe { self.refill(class) })
                     .cast()
             }
-            // SAFETY: forwarded.
-            Some(Request::Huge { chunks, align }) => unsafe { self.alloc_whole(chunks, align) }.0,
+            Some(Request::Huge { chunks, align }) => {
+                // SAFETY: forwarded.
+                unsafe { self.alloc_whole(layout.size(), chunks, align) }.0
+            }
             None => ptr::null_mut(),
         }
     }
 
     /// Allocates a block of whole chunks and reports whether it already reads as zeros.
-    /// Both the size and alignment are in chunks. Returns null if there is no room.
+    /// `size` is the requested byte size; `chunks` and `align` are in chunks. Returns null if
+    /// there is no room.
     ///
     /// # Safety
     ///
     /// The caller must hold the claim on this slot. The run must be nonempty and the
     /// alignment a power of two no larger than 64 chunks.
     #[inline(never)]
-    unsafe fn alloc_whole(&self, chunks: usize, align: usize) -> (*mut u8, bool) {
+    unsafe fn alloc_whole(&self, size: usize, chunks: usize, align: usize) -> (*mut u8, bool) {
         debug_assert!(
             chunks > 0 && align.is_power_of_two() && align <= 64,
             "invalid whole-chunk allocation request"
         );
-        // The heap has the base address, so a cache hit never needs the region.
+        let dense = is_dense(size, chunks);
+        // The heap has the base address and each kept block's zone flag, so a cache hit never
+        // needs the region. Sparse requests skip cached blocks that touch a huge-page zone so
+        // THP does not back their unused tails.
         for kept in &self.private.kept {
             let block = kept.get();
             // The alignment is a power of two, and a mask saves a division on every reuse.
-            if block.chunks == chunks && block.first & (align - 1) == 0 {
+            if block.chunks == chunks
+                && (dense || !block.huge_zone)
+                && block.first & (align - 1) == 0
+            {
                 kept.set(Kept::NONE);
-                // The next kept block of this size has been asked for, so it stays a while.
-                self.mark_kept_reused(chunks);
+                // The next kept block of this size in an eligible zone stays a while.
+                self.mark_kept_reused(chunks, dense);
                 count!(self, HugeCacheHits, 1);
                 self.note_huge_alloc(chunks);
                 let base = self.private.base.get();
@@ -989,7 +1012,7 @@ impl HeapData {
         }
 
         // SAFETY: forwarded.
-        unsafe { self.claim_whole(chunks, align) }
+        unsafe { self.claim_whole(dense, chunks, align) }
     }
 
     /// Fills the empty bin of `class` and pops a block, or returns null if the region is out of
@@ -1217,7 +1240,7 @@ impl HeapData {
             }
             Some(Request::Huge { chunks, align }) => {
                 // SAFETY: the caller holds the claim and classification checked the alignment.
-                let (block, zeroed) = unsafe { self.alloc_whole(chunks, align) };
+                let (block, zeroed) = unsafe { self.alloc_whole(size, chunks, align) };
                 #[cfg(feature = "mailloc-metrics")]
                 if !block.is_null() && zeroed {
                     count!(self, ZeroedFresh, 1);
@@ -1371,26 +1394,42 @@ impl HeapData {
     /// Frees a huge block. A block of up to [`HUGE_CACHE_BLOCK`] is kept for the next request of
     /// its size if there is room, so a program that frees and allocates big buffers in a loop does
     /// not pay for the bitmap and the purge clock each time, as jemalloc and mimalloc keep large
-    /// extents and segments around for a while.
+    /// extents and segments around for a while. When the cache is full, freeing a sparse
+    /// small-zone block can swap out a same-size single-word huge-zone cached block.
     ///
     /// # Safety
     ///
     /// As for [`dealloc`](Self::dealloc), and the layout must be a huge one.
     #[inline(never)]
     unsafe fn free_huge(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: the claim keeps the region alive.
-        let region = unsafe { self.region() };
         let Some(Request::Huge { chunks, .. }) = classify(layout) else {
             // No caller passes the layout of a small block, so the region frees nothing here.
-            // SAFETY: forwarded.
-            return unsafe { region.dealloc(ptr, layout) };
+            // SAFETY: the claim keeps the region alive, and the call is forwarded.
+            return unsafe { self.region().dealloc(ptr, layout) };
         };
+        // SAFETY: forwarded, and `chunks` is the rounded extent of `layout`.
+        unsafe { self.free_huge_chunks(ptr, chunks, !is_dense(layout.size(), chunks)) };
+    }
+
+    /// Frees a huge block of `chunks` chunks. `sparse` is true when the freed layout is known to
+    /// be below the seven-eighths density threshold.
+    ///
+    /// # Safety
+    ///
+    /// The caller must hold the claim on this slot, and `ptr` must be a live huge block of
+    /// `chunks` chunks that is not used again.
+    #[inline(never)]
+    unsafe fn free_huge_chunks(&self, ptr: NonNull<u8>, chunks: usize, sparse: bool) {
+        debug_assert!(chunks > 0);
+        // SAFETY: the claim keeps the region alive.
+        let region = unsafe { self.region() };
         let bytes = chunks << CHUNK_SHIFT;
         self.private
             .runs
             .set(self.private.runs.get().saturating_sub(chunks));
         count!(self, HugeFrees, 1);
         count!(self, HugeBytesFreed, bytes);
+        let mut release_first = region.chunk_index(ptr.as_ptr());
         if bytes <= HUGE_CACHE_BLOCK {
             let held: usize = self
                 .private
@@ -1398,24 +1437,47 @@ impl HeapData {
                 .iter()
                 .map(|kept| kept.get().chunks << CHUNK_SHIFT)
                 .sum();
+            let huge_zone =
+                chunks < HUGE_PAGE_CHUNKS && region.touches_huge_zone(release_first, chunks);
             let empty = self.private.kept.iter().find(|kept| kept.get().chunks == 0);
             if let Some(empty) = empty
                 && held + bytes <= HUGE_CACHE_BYTES
             {
-                let first = region.chunk_index(ptr.as_ptr());
                 // A block kept now survives the next maintenance step, and goes at the one after
                 // unless it is asked for in between.
                 empty.set(Kept {
-                    first,
+                    first: release_first,
                     chunks,
                     reused: true,
+                    huge_zone,
                 });
                 return;
+            }
+            // A thread that allocates only whole chunks never runs maintenance. If its cache is
+            // full of skipped huge-zone blocks of this size when freeing a sparse small-zone
+            // block, swap it in for a single-word huge-zone victim so a sparse alloc/free loop
+            // still hits the cache without disturbing dense-only workloads or cross-word runs.
+            if sparse && chunks < HUGE_PAGE_CHUNKS && !huge_zone {
+                let victim = self.private.kept.iter().find(|kept| {
+                    let block = kept.get();
+                    block.chunks == chunks
+                        && block.huge_zone
+                        && block.first / WORD == (block.first + chunks - 1) / WORD
+                });
+                if let Some(victim) = victim {
+                    let evicted = victim.replace(Kept {
+                        first: release_first,
+                        chunks,
+                        reused: true,
+                        huge_zone: false,
+                    });
+                    release_first = evicted.first;
+                }
             }
         }
         // Giving the chunks back can call the system.
         keeping_errno(move || {
-            region.free_chunks(region.chunk_index(ptr.as_ptr()), chunks);
+            region.free_chunks(release_first, chunks);
             region.purge_if_due();
         });
     }
@@ -1460,13 +1522,9 @@ impl HeapData {
     #[inline(always)]
     pub(crate) unsafe fn free_with_entry(&self, ptr: NonNull<u8>, entry: Entry) {
         if let Some(chunks) = entry.huge_chunks() {
-            // SAFETY: a huge block of `chunks` chunks has this layout, and the caller gives it up.
-            return unsafe {
-                self.free_huge(
-                    ptr,
-                    Layout::from_size_align_unchecked(chunks << CHUNK_SHIFT, 16),
-                )
-            };
+            // Unsized frees do not know the original requested density, so stay conservative.
+            // SAFETY: the block is live and spans `chunks` chunks, and the caller gives it up.
+            return unsafe { self.free_huge_chunks(ptr, chunks, false) };
         }
         // SAFETY: the caller gives up a block of a slab.
         unsafe { self.free_entry(ptr.as_ptr().cast(), entry) };
@@ -1783,12 +1841,11 @@ impl HeapData {
             #[cfg(feature = "mailloc-metrics")]
             self.bin(class).frees.sub(1);
             let chunks = (owner & !Entry::HUGE_OWNER) as usize;
-            // SAFETY: a huge block of `chunks` chunks has this layout, and the caller gives it up.
+            // Every block of at most `MAX_SMALL` bytes in a whole-chunk run (>= 2 chunks) fills at
+            // most half of it, so it is always sparse.
+            // SAFETY: the block is live and spans `chunks` chunks, and the caller gives it up.
             return unsafe {
-                self.free_huge(
-                    NonNull::new_unchecked(block.cast()),
-                    Layout::from_size_align_unchecked(chunks << CHUNK_SHIFT, 16),
-                )
+                self.free_huge_chunks(NonNull::new_unchecked(block.cast()), chunks, true)
             };
         }
         count!(self, BlocksSent, 1);
@@ -2400,20 +2457,45 @@ impl HeapData {
     /// Claims a run from the region on a cache miss. Keeping the retry out of line
     /// saves the cache hit from having to preserve registers across a flush.
     ///
+    /// When a sparse request skipped a matching cached block that touches a huge-page zone, it
+    /// probes only its preferred small-page part (without waiting on unrelated purge passes)
+    /// before falling back to that cached block. That avoids claiming fresh huge-page chunks (and
+    /// fragmenting the huge-page zone) when the small-page zone has no immediately free run and an
+    /// aligned cached block of the same size is already held.
+    ///
     /// # Safety
     ///
     /// As for [`alloc_whole`](Self::alloc_whole).
     #[inline(never)]
-    unsafe fn claim_whole(&self, chunks: usize, align: usize) -> (*mut u8, bool) {
-        // Whole runs pack together on huge pages once the heap is big. A run at
-        // least a huge page long can use one regardless of heap size.
+    unsafe fn claim_whole(&self, dense: bool, chunks: usize, align: usize) -> (*mut u8, bool) {
         // SAFETY: the claim keeps the region alive.
         let region = unsafe { self.region() };
-        let claim = || {
-            let huge = chunks >= HUGE_PAGE_CHUNKS || self.is_big();
-            let part = region.part(self.private.node.get(), huge);
-            region.alloc_chunks_zeroed(chunks, align, 0, part)
+        // Dense whole runs pack together on huge pages once the heap is big; runs of at least one
+        // huge page use them regardless of heap size. Sparse runs stay in the small-page zone.
+        // Evaluate `is_big` on every miss (including sparse misses with a fallback) so the
+        // heap-size hysteresis state stays current.
+        let preferred_part = || {
+            let huge = chunks >= HUGE_PAGE_CHUNKS || (self.is_big() && dense);
+            region.part(self.private.node.get(), huge)
         };
+        if let Some(slot) = (!dense).then(|| self.find_kept(chunks, align)).flatten() {
+            debug_assert!(chunks < HUGE_PAGE_CHUNKS);
+            let part = preferred_part();
+            if let Some((first, zeroed)) =
+                region.try_alloc_chunks_in_part_zeroed(chunks, align, 0, part)
+            {
+                self.note_huge_alloc(chunks);
+                region.set_huge(first, chunks);
+                return (region.chunk_ptr(first), zeroed);
+            }
+            let block = self.private.kept[slot].replace(Kept::NONE);
+            self.mark_kept_reused(chunks, true);
+            count!(self, HugeCacheHits, 1);
+            self.note_huge_alloc(chunks);
+            return (region.chunk_ptr(block.first), false);
+        }
+
+        let claim = || region.alloc_chunks_zeroed(chunks, align, 0, preferred_part());
 
         // A flush may free enough chunks for the request and change the heap's size.
         let Some((first, zeroed)) = claim().or_else(|| {
@@ -2430,6 +2512,14 @@ impl HeapData {
         (region.chunk_ptr(first), zeroed)
     }
 
+    /// Returns the index of the first kept block of `chunks` chunks aligned to `align` chunks.
+    fn find_kept(&self, chunks: usize, align: usize) -> Option<usize> {
+        self.private.kept.iter().position(|kept| {
+            let block = kept.get();
+            block.chunks == chunks && block.first & (align - 1) == 0
+        })
+    }
+
     /// Records that a huge block of `chunks` chunks was handed out.
     fn note_huge_alloc(&self, chunks: usize) {
         self.private.runs.set(self.private.runs.get() + chunks);
@@ -2437,11 +2527,11 @@ impl HeapData {
         count!(self, HugeBytesAllocated, chunks << CHUNK_SHIFT);
     }
 
-    /// Marks the kept huge blocks of `chunks` chunks as wanted.
-    fn mark_kept_reused(&self, chunks: usize) {
+    /// Marks the kept huge blocks of `chunks` chunks whose zone is eligible as wanted.
+    fn mark_kept_reused(&self, chunks: usize, allow_huge: bool) {
         for kept in &self.private.kept {
             let block = kept.get();
-            if block.chunks == chunks {
+            if block.chunks == chunks && (allow_huge || !block.huge_zone) {
                 kept.set(Kept {
                     reused: true,
                     ..block
@@ -2735,6 +2825,29 @@ impl HeapData {
             held,
             self.private.held.get(),
             "the chunks of filled slabs disagree with the count"
+        );
+        let mut kept_bytes = 0;
+        for kept in &self.private.kept {
+            let block = kept.get();
+            if block.chunks == 0 {
+                continue;
+            }
+            kept_bytes += block.chunks << CHUNK_SHIFT;
+            assert_eq!(
+                region.entry(block.first).huge_chunks(),
+                Some(block.chunks),
+                "a kept block's chunk map entry disagrees with its length"
+            );
+            assert_eq!(
+                block.huge_zone,
+                block.chunks < HUGE_PAGE_CHUNKS
+                    && region.touches_huge_zone(block.first, block.chunks),
+                "a kept block's huge_zone flag disagrees with the region"
+            );
+        }
+        assert!(
+            kept_bytes <= HUGE_CACHE_BYTES,
+            "kept blocks exceed the cache budget"
         );
         for outbox in &self.private.outboxes {
             let message = outbox.message.get();
@@ -4163,6 +4276,757 @@ mod tests {
         // SAFETY: allocated above with this layout and freed once.
         unsafe { again.dealloc(slab, layout(8192, 8)) };
         again.validate();
+    }
+
+    #[test]
+    fn sparse_whole_chunk_blocks_stay_in_the_small_page_zone() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // Make the heap big so dense whole-chunk runs prefer the huge-page zone.
+        let big = layout(16 * CHUNK_SIZE, 8);
+        let seed = heap.alloc(big).unwrap();
+
+        // 64 KiB + 8 B rounds to 128 KiB (50% tail), so it stays in the small-page zone.
+        let sparse_layout = layout(CHUNK_SIZE + 8, 8);
+        let sparse = heap.alloc(sparse_layout).unwrap();
+        assert!(
+            chunk(sparse) < 128,
+            "sparse 2-chunk alloc landed in huge zone at chunk {}",
+            chunk(sparse)
+        );
+        let sparse_zeroed = heap.alloc_zeroed(sparse_layout).unwrap();
+        assert!(
+            chunk(sparse_zeroed) < 128,
+            "sparse zeroed 2-chunk alloc landed in huge zone at chunk {}",
+            chunk(sparse_zeroed)
+        );
+
+        // Exact 7/8 boundary for 2 chunks (112 KiB) uses huge pages; 1 byte less stays small.
+        let threshold = 2 * CHUNK_SIZE * 7 / 8;
+        let below_layout = layout(threshold - 1, 8);
+        let below = heap.alloc(below_layout).unwrap();
+        assert!(
+            chunk(below) < 128,
+            "block below 7/8 density landed in huge zone at chunk {}",
+            chunk(below)
+        );
+        let dense_layout = layout(threshold, 8);
+        let dense = heap.alloc(dense_layout).unwrap();
+        assert!(
+            chunk(dense) >= 128,
+            "block at 7/8 density stayed in small zone at chunk {}",
+            chunk(dense)
+        );
+
+        // A run of at least one huge page uses huge pages regardless of the trailing chunk.
+        let large_layout = layout(HUGE_PAGE_CHUNKS * CHUNK_SIZE + 8, 8);
+        let large = heap.alloc(large_layout).unwrap();
+        assert!(
+            chunk(large) >= 128,
+            "multi-megabyte block stayed in small zone at chunk {}",
+            chunk(large)
+        );
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(large, large_layout);
+            heap.dealloc(dense, dense_layout);
+            heap.dealloc(below, below_layout);
+            heap.dealloc(sparse_zeroed, sparse_layout);
+            heap.dealloc(sparse, sparse_layout);
+            heap.dealloc(seed, big);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_request_does_not_reuse_a_kept_block_from_the_huge_page_zone() {
+        // Four bitmap words: chunks 0 to 127 are the small zone and 128 up the huge one.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        let big = layout(16 * CHUNK_SIZE, 8);
+        let seed = heap.alloc(big).unwrap();
+
+        // Allocate and free a dense 2-chunk block so it sits in `kept` inside the huge zone.
+        let dense_layout = layout(2 * CHUNK_SIZE, 8);
+        let dense = heap.alloc(dense_layout).unwrap();
+        assert!(chunk(dense) >= 128);
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { heap.dealloc(dense, dense_layout) };
+
+        // A sparse 2-chunk request must skip the huge-zone cached block and take small pages.
+        let sparse_layout = layout(CHUNK_SIZE + 8, 8);
+        let sparse = heap.alloc(sparse_layout).unwrap();
+        assert!(
+            chunk(sparse) < 128,
+            "sparse request reused huge-zone kept block at chunk {}",
+            chunk(sparse)
+        );
+
+        // The next dense 2-chunk request still hits the huge-zone cached block.
+        let reused_dense = heap.alloc(dense_layout).unwrap();
+        assert_eq!(reused_dense, dense);
+
+        // Freeing the sparse block caches it in the small zone, where a sparse request reuses it.
+        // SAFETY: allocated above with this layout and freed once.
+        unsafe { heap.dealloc(sparse, sparse_layout) };
+        let reused_sparse = heap.alloc(sparse_layout).unwrap();
+        assert_eq!(reused_sparse, sparse);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(reused_sparse, sparse_layout);
+            heap.dealloc(reused_dense, dense_layout);
+            heap.dealloc(seed, big);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_fallback_reuses_cached_cross_word_run_when_region_is_full() {
+        // Three bitmap words (129 chunks): word 0 (0..64) is small-page, words 1..3 (64..129)
+        // are huge-page. A 3-chunk run at 126..129 crosses the word 1 / word 2 boundary, so
+        // flushing it would make a fresh 3-chunk search fail.
+        let test = TestRegion::new(129, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // A 126-chunk multi-word run claims chunks 0..126, leaving only 126..129 free.
+        let fill_layout = layout(126 * CHUNK_SIZE, 8);
+        let fill = heap.alloc(fill_layout).unwrap();
+        assert_eq!(chunk(fill), 0);
+        assert_eq!(region.stats().free, 3 * CHUNK_SIZE);
+
+        // Claim 126..128 and grow in place across word 2 into chunk 128.
+        let two = layout(2 * CHUNK_SIZE, 8);
+        let sparse_three = layout(2 * CHUNK_SIZE + 8, 8);
+        let run = heap.alloc(two).unwrap();
+        assert_eq!(chunk(run), 126);
+        // SAFETY: allocated above with `two`.
+        let grown = unsafe { heap.realloc(run, two, sparse_three.size()) }.unwrap();
+        assert_eq!(
+            grown, run,
+            "the 2-chunk run grows in place across the word boundary"
+        );
+        assert_eq!(region.stats().free, 0);
+
+        // Freeing caches 126..129 in `kept`. A sparse alloc must fall back to it rather than fail.
+        // SAFETY: the block now has `sparse_three` and is freed once.
+        unsafe { heap.dealloc(grown, sparse_three) };
+        let reused = heap
+            .alloc(sparse_three)
+            .expect("fallback must reuse cached cross-word run");
+        assert_eq!(reused, grown);
+
+        // Dirty it, free back into `kept`, and verify `alloc_zeroed` also falls back and zeroes.
+        // SAFETY: `reused` holds at least `sparse_three.size()` bytes.
+        unsafe { reused.as_ptr().write_bytes(0xAA, sparse_three.size()) };
+        // SAFETY: allocated above with `sparse_three` and freed once.
+        unsafe { heap.dealloc(reused, sparse_three) };
+        let zeroed = heap
+            .alloc_zeroed(sparse_three)
+            .expect("zeroed fallback must reuse cached cross-word run");
+        assert_eq!(zeroed, grown);
+        // SAFETY: `zeroed` holds `sparse_three.size()` initialized zero bytes.
+        let bytes = unsafe { core::slice::from_raw_parts(zeroed.as_ptr(), sparse_three.size()) };
+        assert!(bytes.iter().all(|&b| b == 0));
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(zeroed, sparse_three);
+            heap.dealloc(fill, fill_layout);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_request_skips_kept_block_that_grew_into_the_huge_page_zone() {
+        // Four bitmap words: chunks 0..128 are small-page and 128..256 are huge-page.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // On a small heap, the first 2-chunk run comes from the top of the small zone: 126..128.
+        let two = layout(2 * CHUNK_SIZE, 8);
+        let three = layout(3 * CHUNK_SIZE, 8);
+        let sparse_three = layout(2 * CHUNK_SIZE + 8, 8);
+        let run = heap.alloc(two).unwrap();
+        assert_eq!(chunk(run), 126);
+
+        // Growing in place to 3 chunks crosses into chunk 128 (the huge-page zone).
+        // SAFETY: allocated above with `two`.
+        let grown = unsafe { heap.realloc(run, two, three.size()) }.unwrap();
+        assert_eq!(grown, run);
+        assert!(!region.is_huge_zone(126));
+        assert!(region.is_huge_zone(128));
+        assert!(region.touches_huge_zone(126, 3));
+
+        // Freeing caches 126..129. A sparse 3-chunk request must skip it despite chunk 126 being
+        // in the small-page zone, and allocate purely inside the small-page zone instead.
+        // SAFETY: the block now has `three` and is freed once.
+        unsafe { heap.dealloc(grown, three) };
+        let sparse = heap.alloc(sparse_three).unwrap();
+        assert_ne!(sparse, grown);
+        assert!(
+            !region.touches_huge_zone(chunk(sparse), 3),
+            "sparse alloc reused cross-zone kept block at chunk {}",
+            chunk(sparse)
+        );
+
+        // A dense 3-chunk request still reuses the cached 126..129 block.
+        let dense = heap.alloc(three).unwrap();
+        assert_eq!(dense, grown);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(dense, three);
+            heap.dealloc(sparse, sparse_three);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_hits_do_not_keep_skipped_huge_zone_kept_blocks_alive() {
+        // Four bitmap words: chunks 0..128 are small-page and 128..256 are huge-page.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        let big = layout(16 * CHUNK_SIZE, 8);
+        let seed = heap.alloc(big).unwrap();
+
+        // Cache one huge-zone 2-chunk block and one small-zone 2-chunk block.
+        let dense_two = layout(2 * CHUNK_SIZE, 8);
+        let sparse_two = layout(CHUNK_SIZE + 8, 8);
+        let huge_block = heap.alloc(dense_two).unwrap();
+        let small_block = heap.alloc(sparse_two).unwrap();
+        assert!(chunk(huge_block) >= 128);
+        assert!(chunk(small_block) < 128);
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(huge_block, dense_two);
+            heap.dealloc(small_block, sparse_two);
+        }
+
+        // Trigger one maintenance step so `huge_block.reused` clears from true to false.
+        for _ in 0..MAINTENANCE_INTERVAL {
+            // SAFETY: heap holds its claim.
+            unsafe { heap.data.maintain(&region) };
+        }
+        // Repeated sparse alloc/free hits reuse `small_block` and must not refresh `huge_block`.
+        for _ in 0..4 {
+            let b = heap.alloc(sparse_two).unwrap();
+            assert_eq!(b, small_block);
+            // SAFETY: allocated above with `sparse_two` and freed once.
+            unsafe { heap.dealloc(b, sparse_two) };
+        }
+        // Next maintenance step must evict the unrefreshed `huge_block` back to the region.
+        for _ in 0..MAINTENANCE_INTERVAL {
+            // SAFETY: heap holds its claim.
+            unsafe { heap.data.maintain(&region) };
+        }
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .all(|k| k.get().chunks == 0 || k.get().first < 128),
+            "skipped huge-zone kept block should have aged out"
+        );
+
+        // SAFETY: allocated above with `big` and freed once.
+        unsafe { heap.dealloc(seed, big) };
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_fallback_refreshes_other_matching_kept_blocks() {
+        // Three bitmap words (129 chunks): word 0 (0..64) is small-page, words 1..3 (64..129)
+        // are huge-page. Two cached 3-chunk blocks live in the huge-page zone, with the second
+        // grown across the word 1 / word 2 boundary (126..129).
+        let test = TestRegion::new(129, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // Claim 0..121, leaving 121..128 in word 1 and 128 in word 2.
+        let fill_layout = layout(121 * CHUNK_SIZE, 8);
+        let fill = heap.alloc(fill_layout).unwrap();
+        assert_eq!(chunk(fill), 0);
+
+        // Claim 126..128 and grow in place into chunk 128 so B spans words 1 and 2 (126..129).
+        let two = layout(2 * CHUNK_SIZE, 8);
+        let three = layout(3 * CHUNK_SIZE, 8);
+        let sparse_three = layout(2 * CHUNK_SIZE + 8, 8);
+        let b2 = heap.alloc(two).unwrap();
+        assert_eq!(chunk(b2), 126);
+        // SAFETY: allocated above with `two`.
+        let block_b = unsafe { heap.realloc(b2, two, three.size()) }.unwrap();
+        assert_eq!(block_b, b2);
+
+        // Claim A at 123..126, leaving only 121..123 (2 chunks) free in the region.
+        let block_a = heap.alloc(three).unwrap();
+        assert_eq!(chunk(block_a), 123);
+        assert_eq!(region.stats().free, 2 * CHUNK_SIZE);
+
+        // Free A first (slot 0) and B second (slot 1) so fallback takes A and leaves B cached.
+        // SAFETY: allocated above with `three` and freed once.
+        unsafe {
+            heap.dealloc(block_a, three);
+            heap.dealloc(block_b, three);
+        }
+
+        // First maintenance step clears `reused` on both cached blocks.
+        for _ in 0..MAINTENANCE_INTERVAL {
+            // SAFETY: heap holds its claim.
+            unsafe { heap.data.maintain(&region) };
+        }
+
+        // Fallback takes A and must refresh B so the next maintenance step keeps B alive.
+        let first = heap
+            .alloc(sparse_three)
+            .expect("first sparse fallback must take cached A");
+        assert_eq!(first, block_a);
+
+        for _ in 0..MAINTENANCE_INTERVAL {
+            // SAFETY: heap holds its claim.
+            unsafe { heap.data.maintain(&region) };
+        }
+
+        // Second sparse request must still find B rather than failing after B is evicted.
+        let second = heap
+            .alloc(sparse_three)
+            .expect("second sparse fallback must still find refreshed cross-word B");
+        assert_eq!(second, block_b);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(second, sparse_three);
+            heap.dealloc(first, sparse_three);
+            heap.dealloc(fill, fill_layout);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_fallback_reuses_kept_before_carving_huge_page_zone() {
+        // Two bitmap words (128 chunks): word 0 (0..64) is small-page, word 1 (64..128) is
+        // huge-page. When the small-page zone is full, a sparse request must reuse a matching
+        // huge-zone block from `kept` instead of carving a free 3-chunk run in the huge zone.
+        let test = TestRegion::new(128, 2).with_huge_zone();
+        let region = test.region();
+        let heap1 = region.heap().unwrap();
+        let heap2 = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // Fill 0..121 (all of small-page word 0 plus 64..121 of huge-page word 1).
+        let fill_layout = layout(121 * CHUNK_SIZE, 8);
+        let fill = heap1.alloc(fill_layout).unwrap();
+        assert_eq!(chunk(fill), 0);
+
+        // Layout in word 1:
+        //   126..128: `cached` (2 chunks, freed into heap1's `kept`)
+        //   124..126: `spacer` (2 chunks, stays live so 121..124 and 126..128 cannot coalesce)
+        //   121..124: `hole`   (3 chunks, freed on heap2 and flushed to the region bitmap)
+        let two = layout(2 * CHUNK_SIZE, 8);
+        let three = layout(3 * CHUNK_SIZE, 8);
+        let sparse_two = layout(CHUNK_SIZE + 8, 8);
+
+        let cached = heap1.alloc(two).unwrap();
+        assert_eq!(chunk(cached), 126);
+        let spacer = heap1.alloc(two).unwrap();
+        assert_eq!(chunk(spacer), 124);
+        let hole = heap2.alloc(three).unwrap();
+        assert_eq!(chunk(hole), 121);
+        assert_eq!(region.stats().free, 0);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap1.dealloc(cached, two);
+            heap2.dealloc(hole, three);
+        }
+        heap2.flush();
+        assert_eq!(region.stats().free, 3 * CHUNK_SIZE);
+
+        // With the small-page zone full, the sparse 2-chunk request must reuse `cached` from
+        // `kept` instead of splitting the free 3-chunk run at 121..124.
+        let sparse = heap1.alloc(sparse_two).unwrap();
+        assert_eq!(sparse, cached);
+
+        // Because 121..124 stayed intact, a 3-chunk allocation still succeeds.
+        let big = heap1
+            .alloc(three)
+            .expect("3-chunk free run must remain intact for subsequent allocation");
+        assert_eq!(chunk(big), 121);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap1.dealloc(big, three);
+            heap1.dealloc(sparse, sparse_two);
+            heap1.dealloc(spacer, two);
+            heap1.dealloc(fill, fill_layout);
+        }
+        heap1.validate();
+        heap2.validate();
+    }
+
+    #[test]
+    fn sparse_loop_evicts_skipped_huge_zone_kept_block_when_cache_is_full() {
+        // Four bitmap words: chunks 0..128 are small-page and 128..256 are huge-page.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // Make the heap big without running any small allocations (no maintenance).
+        let big = layout(16 * CHUNK_SIZE, 8);
+        let seed = heap.alloc(big).unwrap();
+
+        // Fill all 4 `kept` slots with huge-zone 2-chunk blocks.
+        let dense_two = layout(2 * CHUNK_SIZE, 8);
+        let sparse_two = layout(CHUNK_SIZE + 8, 8);
+        let dense_blocks: [NonNull<u8>; HUGE_CACHE] =
+            core::array::from_fn(|_| heap.alloc(dense_two).unwrap());
+        for block in dense_blocks {
+            assert!(chunk(block) >= 128);
+            // SAFETY: allocated above with `dense_two` and freed once.
+            unsafe { heap.dealloc(block, dense_two) };
+        }
+
+        // First sparse 2-chunk allocation lands in the small-page zone; freeing it swaps it into
+        // `kept` by evicting one skipped huge-zone block, so the next sparse alloc hits the cache.
+        let first = heap.alloc(sparse_two).unwrap();
+        let first_chunk = chunk(first);
+        assert!(first_chunk < 128);
+        let free_before = region.stats().free;
+        // SAFETY: allocated above with `sparse_two` and freed once.
+        unsafe { heap.dealloc(first, sparse_two) };
+
+        assert_eq!(
+            region.stats().free,
+            free_before + 2 * CHUNK_SIZE,
+            "swapping into kept must release exactly one 2-chunk block to the region"
+        );
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .any(|k| k.get().chunks == 2 && k.get().first == first_chunk),
+            "freed small-zone block must be cached in kept"
+        );
+        assert_eq!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .filter(|k| k.get().chunks == 2 && k.get().first >= 128)
+                .count(),
+            HUGE_CACHE - 1,
+            "exactly one huge-zone kept block must be evicted"
+        );
+
+        let second = heap.alloc(sparse_two).unwrap();
+        assert_eq!(second, first);
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .all(|k| k.get().chunks == 0 || k.get().first != first_chunk),
+            "second sparse alloc must consume the cached small-zone block from kept"
+        );
+
+        // SAFETY: allocated above with `sparse_two` and freed once.
+        unsafe { heap.dealloc(second, sparse_two) };
+        heap.flush();
+
+        // Also cover a sized free of a tiny over-aligned Request::Huge (<= MAX_SMALL, align >
+        // CHUNK_SIZE), which routes through `free_small` -> `send`'s `HUGE_OWNER` sentinel.
+        let aligned_dense: [NonNull<u8>; HUGE_CACHE] =
+            core::array::from_fn(|_| heap.alloc(dense_two).unwrap());
+        for block in aligned_dense {
+            assert!(chunk(block) >= 128);
+            // SAFETY: allocated above with `dense_two` and freed once.
+            unsafe { heap.dealloc(block, dense_two) };
+        }
+        let tiny_aligned = layout(64, 2 * CHUNK_SIZE);
+        let first_aligned = heap.alloc(tiny_aligned).unwrap();
+        let aligned_chunk = chunk(first_aligned);
+        assert!(aligned_chunk < 128 && aligned_chunk % 2 == 0);
+        // SAFETY: allocated above with `tiny_aligned` and freed once.
+        unsafe { heap.dealloc(first_aligned, tiny_aligned) };
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .any(|k| k.get().chunks == 2 && k.get().first == aligned_chunk),
+            "freed over-aligned sparse small-zone block must swap into kept"
+        );
+        let second_aligned = heap.alloc(tiny_aligned).unwrap();
+        assert_eq!(second_aligned, first_aligned);
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .all(|k| k.get().chunks == 0 || k.get().first != aligned_chunk),
+            "second over-aligned sparse alloc must consume its block from kept"
+        );
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(second_aligned, tiny_aligned);
+            heap.dealloc(seed, big);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn free_huge_does_not_evict_cross_word_or_dense_only_kept_blocks() {
+        // Part A: a cross-word huge-zone kept block (126..129) must never be evicted when freeing
+        // a single-word small-zone 3-chunk block into a full cache.
+        let test = TestRegion::new(129, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        let two = layout(2 * CHUNK_SIZE, 8);
+        let three = layout(3 * CHUNK_SIZE, 8);
+        let sixty_two = layout(62 * CHUNK_SIZE, 8);
+        let sixty_four = layout(64 * CHUNK_SIZE, 8);
+
+        // Claim 64..128, shrink to 64..126, then allocate 126..128 and grow in place to 126..129.
+        let h64 = heap.alloc(sixty_four).unwrap();
+        assert_eq!(chunk(h64), 64);
+        // SAFETY: allocated above with `sixty_four`.
+        let h62 = unsafe { heap.realloc(h64, sixty_four, sixty_two.size()) }.unwrap();
+        assert_eq!(h62, h64);
+        let b2 = heap.alloc(two).unwrap();
+        assert_eq!(chunk(b2), 126);
+        // SAFETY: allocated above with `two`.
+        let cross_word = unsafe { heap.realloc(b2, two, three.size()) }.unwrap();
+        assert_eq!(cross_word, b2);
+
+        // Allocate sparse small-zone 3-chunk block A plus three 2-chunk fillers to fill `kept`.
+        let sparse_three = layout(2 * CHUNK_SIZE + 8, 8);
+        let small_three = heap.alloc(sparse_three).unwrap();
+        let small_chunk = chunk(small_three);
+        assert!(small_chunk < 64);
+        let fillers: [NonNull<u8>; HUGE_CACHE - 1] =
+            core::array::from_fn(|_| heap.alloc(two).unwrap());
+
+        // Fill all 4 `kept` slots with `cross_word` and the 3 fillers, then free `small_three`.
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(cross_word, three);
+            for f in fillers {
+                heap.dealloc(f, two);
+            }
+            heap.dealloc(small_three, sparse_three);
+        }
+
+        // `cross_word` (126..129) must remain in `kept`, and `small_three` was released instead.
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .any(|k| k.get().chunks == 3 && k.get().first == 126),
+            "cross-word kept block must not be evicted by free_huge"
+        );
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .all(|k| k.get().chunks != 3 || k.get().first != small_chunk),
+            "incoming small-zone block should have been released instead of evicting cross-word B"
+        );
+
+        // SAFETY: allocated above with `sixty_two` and freed once.
+        unsafe { heap.dealloc(h62, sixty_two) };
+        heap.validate();
+
+        // Part B: freeing a dense small-zone block (even of 2 chunks, from before the heap became
+        // big) into a full cache of huge-zone blocks must not evict them.
+        let test2 = TestRegion::new(256, 1).with_huge_zone();
+        let region2 = test2.region();
+        let heap2 = region2.heap().unwrap();
+        let chunk2 = |block: NonNull<u8>| region2.chunk_index(block.as_ptr());
+
+        let dense_two = layout(2 * CHUNK_SIZE, 8);
+        // Allocated while the heap is still small, so it lands in the small-page zone.
+        let small_dense = heap2.alloc(dense_two).unwrap();
+        assert!(chunk2(small_dense) < 128);
+        let seed2 = heap2.alloc(layout(16 * CHUNK_SIZE, 8)).unwrap();
+        let huge_twos: [NonNull<u8>; HUGE_CACHE] =
+            core::array::from_fn(|_| heap2.alloc(dense_two).unwrap());
+        for block in huge_twos {
+            assert!(chunk2(block) >= 128);
+            // SAFETY: allocated above with `dense_two` and freed once.
+            unsafe { heap2.dealloc(block, dense_two) };
+        }
+        // SAFETY: allocated above with `dense_two` and freed once.
+        unsafe { heap2.dealloc(small_dense, dense_two) };
+
+        assert!(
+            heap2
+                .data
+                .private
+                .kept
+                .iter()
+                .all(|k| k.get().chunks == 2 && k.get().first >= 128),
+            "dense small-zone free must not evict huge-zone kept blocks"
+        );
+
+        // SAFETY: allocated above with `16 * CHUNK_SIZE` and freed once.
+        unsafe { heap2.dealloc(seed2, layout(16 * CHUNK_SIZE, 8)) };
+        heap2.validate();
+    }
+
+    #[test]
+    fn sparse_fallback_does_not_wait_on_unrelated_purge_hold() {
+        // Two bitmap words (128 chunks): word 0 (0..64) is small-page, word 1 (64..128) is
+        // huge-page. When the small-page zone is full and a matching huge-zone block is in `kept`,
+        // an active purge hold elsewhere must not block fallback to the already-owned `kept` block.
+        let test = TestRegion::new(128, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        let fill_layout = layout(64 * CHUNK_SIZE, 8);
+        let fill_small = heap.alloc(fill_layout).unwrap();
+        // Make the heap big and fill the small-page zone (0..64).
+        let fill_huge = heap.alloc(fill_layout).unwrap();
+        assert!(chunk(fill_small) < 64 || chunk(fill_huge) < 64);
+        // Free whichever landed in the huge-page zone so the small-page zone stays 100% full.
+        let (small_fill, huge_fill) = if chunk(fill_small) < 64 {
+            (fill_small, fill_huge)
+        } else {
+            (fill_huge, fill_small)
+        };
+        assert_eq!(chunk(small_fill), 0);
+        assert_eq!(chunk(huge_fill), 64);
+        // SAFETY: allocated above with `fill_layout` and freed once.
+        unsafe { heap.dealloc(huge_fill, fill_layout) };
+        heap.flush();
+
+        // Cache a huge-zone 2-chunk block in `kept`.
+        let dense_two = layout(2 * CHUNK_SIZE, 8);
+        let sparse_two = layout(CHUNK_SIZE + 8, 8);
+        let cached = heap.alloc(dense_two).unwrap();
+        assert!(chunk(cached) >= 64);
+        // SAFETY: allocated above with `dense_two` and freed once.
+        unsafe { heap.dealloc(cached, dense_two) };
+
+        // Hold the region-wide purge counter as if another thread is mid-purge; fallback must
+        // return `cached` immediately rather than spinning.
+        region.set_purge_held(true);
+        let reused = heap.alloc(sparse_two).unwrap();
+        region.set_purge_held(false);
+        assert_eq!(reused, cached);
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(reused, sparse_two);
+            heap.dealloc(small_fill, fill_layout);
+        }
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_requests_reuse_kept_normally_without_huge_zones() {
+        // Without huge zones (`zones == 1`) on a 2-node region, part 1 is an odd part that is NOT
+        // a huge-page zone, so `touches_huge_zone` must stay false and sparse requests must reuse
+        // any aligned matching `kept` block directly.
+        let test = TestRegion::with_nodes(256, 1, 2);
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        heap.settle_on(1);
+
+        let dense_two = layout(2 * CHUNK_SIZE, 8);
+        let sparse_two = layout(CHUNK_SIZE + 8, 8);
+        let block = heap.alloc(dense_two).unwrap();
+        let block_chunk = region.chunk_index(block.as_ptr());
+        assert!(block_chunk >= 128, "expected allocation on odd node part 1");
+        assert!(!region.is_huge_zone(block_chunk));
+        // SAFETY: allocated above with `dense_two` and freed once.
+        unsafe { heap.dealloc(block, dense_two) };
+        assert!(
+            heap.data
+                .private
+                .kept
+                .iter()
+                .any(|k| k.get().chunks == 2 && k.get().first == block_chunk),
+            "freed block must be cached in kept"
+        );
+
+        let reused = heap.alloc(sparse_two).unwrap();
+        assert_eq!(reused, block);
+        assert!(
+            heap.data.private.kept.iter().all(|k| k.get().chunks == 0),
+            "sparse alloc must consume the cached block directly from kept"
+        );
+
+        // SAFETY: allocated above with `sparse_two` and freed once.
+        unsafe { heap.dealloc(reused, sparse_two) };
+        heap.validate();
+    }
+
+    #[test]
+    fn sparse_miss_with_fallback_updates_heap_size_hysteresis() {
+        // Four bitmap words: chunks 0..128 are small-page and 128..256 are huge-page.
+        let test = TestRegion::new(256, 1).with_huge_zone();
+        let region = test.region();
+        let heap = region.heap().unwrap();
+        let chunk = |block: NonNull<u8>| region.chunk_index(block.as_ptr());
+
+        // Grow past the 16-chunk threshold, claim a dense 4-chunk huge-zone block, then free both
+        // so `runs == 0` while `big` is still true and the 4-chunk block sits in `kept`.
+        let sixteen = layout(16 * CHUNK_SIZE, 8);
+        let dense_four = layout(4 * CHUNK_SIZE, 8);
+        let a = heap.alloc(sixteen).unwrap();
+        let b = heap.alloc(dense_four).unwrap();
+        assert!(chunk(b) >= 128);
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(a, sixteen);
+            heap.dealloc(b, dense_four);
+        }
+
+        // A sparse 4-chunk request skips `b`, probes the small zone while `runs == 0`, and
+        // must update `big` to false before recording the new 4-chunk run.
+        let sparse_four = layout(3 * CHUNK_SIZE + 1, 8);
+        let c = heap.alloc(sparse_four).unwrap();
+        assert!(chunk(c) < 128);
+
+        // With `runs == 4` and `big == false`, a fresh dense 3-chunk allocation stays small.
+        let dense_three = layout(3 * CHUNK_SIZE, 8);
+        let d = heap.alloc(dense_three).unwrap();
+        assert!(
+            chunk(d) < 128,
+            "dense 3-chunk alloc after hysteresis drop landed in huge zone at chunk {}",
+            chunk(d)
+        );
+
+        // SAFETY: allocated above with these layouts and freed once.
+        unsafe {
+            heap.dealloc(d, dense_three);
+            heap.dealloc(c, sparse_four);
+        }
+        heap.validate();
     }
 
     #[test]

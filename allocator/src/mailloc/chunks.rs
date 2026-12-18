@@ -187,6 +187,23 @@ const DIRTY: usize = 1;
 const PURGED: usize = 2;
 const STAMPS: usize = 3;
 
+/// Whether a commit has been refused in the current allocation search.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Refused {
+    /// No commit has been refused yet.
+    None,
+    /// A commit was refused without having refused the final bitmap word itself.
+    Other,
+    /// A commit of the final bitmap word itself was refused.
+    Last,
+}
+
+impl Refused {
+    const fn any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 impl<'a> Chunks<'a> {
     /// The number of bitmap words needed to track `chunks` chunks.
     pub(crate) const fn words_for(chunks: usize) -> usize {
@@ -462,22 +479,71 @@ impl<'a> Chunks<'a> {
         hint: usize,
         home: Range<usize>,
     ) -> Option<usize> {
+        self.alloc_with(n, align, hint, home, true)
+    }
+
+    /// Claims `n` contiguous chunks whose bitmap words all lie in `home`, without falling back
+    /// to the rest of the bitmap. `home` must be the full bounds of one frontier part (or empty).
+    pub(crate) fn alloc_in_part(
+        &self,
+        n: usize,
+        align: usize,
+        hint: usize,
+        home: Range<usize>,
+    ) -> Option<usize> {
+        debug_assert!(
+            home.is_empty() || self.frontier.bounds(self.frontier.part_of(home.start)) == home
+        );
+        self.alloc_with(n, align, hint, home, false)
+    }
+
+    fn alloc_with(
+        &self,
+        n: usize,
+        align: usize,
+        hint: usize,
+        home: Range<usize>,
+        fallback: bool,
+    ) -> Option<usize> {
         debug_assert!(n > 0 && align.is_power_of_two() && align <= WORD);
         if n > self.shape.len {
             return None;
         }
         let words = Self::words_for(self.shape.len);
         let home = home.start.min(words)..home.end.min(words);
-        // Once the system has refused to commit memory, the search goes on in what is committed
-        // and does not ask again.
-        let mut refused = false;
+        // Once the system has refused to commit memory, the search goes on in what is committed;
+        // only a smaller partial final word may still be tried below.
+        let mut refused = Refused::None;
+        if !fallback {
+            if home.is_empty() {
+                return None;
+            }
+            return self.alloc_in(n, align, hint, home, &mut refused);
+        }
         if !home.is_empty()
             && home.len() < words
             && let Some(first) = self.alloc_in(n, align, hint, home, &mut refused)
         {
             return Some(first);
         }
-        self.alloc_in(n, align, hint, 0..words, &mut refused)
+        if let Some(first) = self.alloc_in(n, align, hint, 0..words, &mut refused) {
+            return Some(first);
+        }
+        // A partial final word can cost less to commit than a full 64-chunk word. If a full-word
+        // commit was refused elsewhere (and the partial tail itself was not already refused), try
+        // the partial tail once without speculative multi-word growth when the run fits in it. If
+        // another thread committed `last` in the meantime, claim from it without committing again.
+        if refused.any() && words > 1 && n <= WORD && !self.shape.len.is_multiple_of(WORD) {
+            let last = words - 1;
+            if run_starts(self.valid_mask(last), n, align) != 0
+                && (self.frontier.extent_at(last).covers(last)
+                    || (refused == Refused::Other
+                        && self.frontier.ensure_least(last..last + 1, End::High)))
+            {
+                return self.claim(last, n, align, n >= 2);
+            }
+        }
+        None
     }
 
     /// Claims a run whose words all lie in `words`, as [`alloc_near`](Self::alloc_near) places
@@ -488,7 +554,7 @@ impl<'a> Chunks<'a> {
         align: usize,
         hint: usize,
         words: Range<usize>,
-        refused: &mut bool,
+        refused: &mut Refused,
     ) -> Option<usize> {
         match n {
             1 => {
@@ -527,7 +593,7 @@ impl<'a> Chunks<'a> {
         down: bool,
         n: usize,
         align: usize,
-        refused: &mut bool,
+        refused: &mut Refused,
     ) -> Option<usize> {
         let mut rest = words;
         while !rest.is_empty() {
@@ -564,19 +630,26 @@ impl<'a> Chunks<'a> {
             }
             // Every word between the marks is free, so the first one the run fits in will do. Only
             // the last word of the bitmap can be too short for it.
-            if !*refused && run_starts(self.valid_mask(w), n, align) != 0 {
+            if !refused.any() && run_starts(self.valid_mask(w), n, align) != 0 {
                 let end = if down { End::High } else { End::Low };
                 if self.frontier.ensure(w..w + 1, end) {
                     if let Some(first) = self.claim(w, n, align, down) {
                         return Some(first);
                     }
-                } else if let Some(first) = self.claim_by_a_mark(&extent, w, n, align, down) {
+                } else if let Some(first) =
+                    self.claim_by_a_mark(&extent, w, n, align, down, refused)
+                {
                     return Some(first);
-                } else {
-                    *refused = true;
+                } else if !refused.any() {
+                    let last = Self::words_for(self.shape.len) - 1;
+                    *refused = if w == last {
+                        Refused::Last
+                    } else {
+                        Refused::Other
+                    };
                 }
             }
-            rest = match (*refused, down) {
+            rest = match (refused.any(), down) {
                 // Nothing else between the marks can be used either.
                 (true, true) => rest.start..extent.low.min(w),
                 (true, false) => extent.high.max(w + 1)..rest.end,
@@ -601,16 +674,23 @@ impl<'a> Chunks<'a> {
         n: usize,
         align: usize,
         down: bool,
+        refused: &mut Refused,
     ) -> Option<usize> {
         let (low, high) = ((extent.low, End::Low), (extent.high - 1, End::High));
         if w == low.0 || w == high.0 {
             return None;
         }
+        let last = Self::words_for(self.shape.len) - 1;
         for (word, end) in if down { [high, low] } else { [low, high] } {
             if run_starts(self.valid_mask(word), n, align) == 0 {
                 continue;
             }
             if !self.frontier.ensure(word..word + 1, end) {
+                *refused = if word == last {
+                    Refused::Last
+                } else {
+                    Refused::Other
+                };
                 return None;
             }
             // Another thread may take the word first.
@@ -1080,7 +1160,7 @@ impl<'a> Chunks<'a> {
     /// it are free. Words that are not committed are free and are not read. Their memory is
     /// committed before the run is claimed, and once `refused` is set they count as taken and
     /// the search passes over all of them at once.
-    fn claim_span(&self, n: usize, words: Range<usize>, refused: &mut bool) -> Option<usize> {
+    fn claim_span(&self, n: usize, words: Range<usize>, refused: &mut Refused) -> Option<usize> {
         let (full, rest) = (n / WORD, n % WORD);
         let need = full + usize::from(rest > 0);
         let end = (words.end * WORD).min(self.shape.len);
@@ -1095,9 +1175,10 @@ impl<'a> Chunks<'a> {
         loop {
             #[cfg(all(test, not(feature = "loom")))]
             tests::PLACES.with(|places| places.set(places.get() + 1));
-            let Some(mut taken) = self.taken_in(first, full, rest, *refused, &mut extent) else {
+            let Some(mut taken) = self.taken_in(first, full, rest, refused.any(), &mut extent)
+            else {
                 if !self.frontier.ensure(first..first + need, End::High) {
-                    *refused = true;
+                    *refused = Refused::Other;
                 } else if self.try_claim_span(first, full, rest) {
                     return Some(first * WORD);
                 }
@@ -1113,7 +1194,7 @@ impl<'a> Chunks<'a> {
             }
             let as_tail = rest > 0
                 && taken < first + full
-                && self.is_free_in(taken, run_mask(rest, 0), *refused, &mut extent);
+                && self.is_free_in(taken, run_mask(rest, 0), refused.any(), &mut extent);
             let below = if as_tail { full } else { need };
             match taken.checked_sub(below) {
                 Some(next) if next >= words.start => first = next,
@@ -1691,6 +1772,128 @@ mod tests {
     }
 
     #[test]
+    fn partial_last_word_is_tried_after_full_word_commit_refusal() {
+        // 130 chunks (words 0, 1, and a 2-chunk partial tail in word 2) split into 2 parts:
+        // part 0 = 0..1 (word 0), part 1 = 1..3 (words 1..3).
+        let bitmap = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(130)
+        });
+        let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+        // Commit and fill word 1 (64..128), leaving words 0 and 2 uncommitted.
+        assert_eq!(chunks.alloc_near(WORD, 1, 0, 1..3), Some(WORD));
+        assert!(!record.is_committed(0));
+        assert!(record.is_committed(1));
+        assert!(!record.is_committed(2));
+
+        // Refuse the full 4 MiB word 0 while still permitting the smaller 128 KiB tail word 2.
+        record.refuse(0);
+        assert_eq!(chunks.alloc_near(2, 1, 0, 0..1), Some(2 * WORD));
+        assert_eq!(record.refusals(), 1);
+        assert!(record.is_committed(2));
+
+        // Contrast 1: a full 64-chunk final word (192 chunks) is not retried after word 0 fails.
+        let full = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(192)
+        });
+        let (full_chunks, full_record) = (full.chunks(), full.recorder());
+        assert_eq!(full_chunks.alloc_near(WORD, 1, 0, 1..2), Some(WORD));
+        full_record.refuse(0);
+        assert_eq!(full_chunks.alloc_near(2, 1, 0, 0..1), None);
+        assert_eq!(full_record.refusals(), 1);
+        assert!(!full_record.is_committed(2));
+
+        // Contrast 2: a partial tail too short for `n` (129 chunks, 1-chunk tail) is not tried.
+        let short = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(129)
+        });
+        let (short_chunks, short_record) = (short.chunks(), short.recorder());
+        assert_eq!(short_chunks.alloc_near(WORD, 1, 0, 1..3), Some(WORD));
+        short_record.refuse(0);
+        assert_eq!(short_chunks.alloc_near(2, 1, 0, 0..1), None);
+        assert_eq!(short_record.refusals(), 1);
+        assert!(!short_record.is_committed(2));
+
+        // Contrast 3: when the partial tail itself is refused (for both `n >= 2` and `n == 1`),
+        // it is not retried a second time in the same allocation.
+        let committed_home = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(66)
+        });
+        let (ch_chunks, ch_record) = (committed_home.chunks(), committed_home.recorder());
+        assert_eq!(ch_chunks.alloc_near(WORD, 1, 0, 0..1), Some(0));
+        ch_record.refuse(1);
+        assert_eq!(ch_chunks.alloc_near(2, 1, 0, 0..1), None);
+        assert_eq!(ch_record.refusals(), 1);
+        assert_eq!(ch_chunks.alloc_near(1, 1, 0, 0..1), None);
+        assert_eq!(ch_record.refusals(), 2);
+        assert_eq!(ch_chunks.alloc_near(1, 1, 1, 0..2), None);
+        assert_eq!(ch_record.refusals(), 3);
+        assert!(!ch_record.is_committed(1));
+
+        // Contrast 4: a single-chunk request whose home full-word commit is refused still retries
+        // the smaller partial tail once.
+        let single_retry = Bitmap::with_shape(Shape {
+            parts: 2,
+            ..Shape::plain(130)
+        });
+        let (sr_chunks, sr_record) = (single_retry.chunks(), single_retry.recorder());
+        assert_eq!(sr_chunks.alloc_near(WORD, 1, 0, 1..3), Some(WORD));
+        sr_record.refuse(0);
+        assert_eq!(sr_chunks.alloc_near(1, 1, 0, 0..1), Some(2 * WORD));
+        assert_eq!(sr_record.refusals(), 1);
+        assert!(sr_record.is_committed(2));
+
+        // Contrast 5: when the last part has >= 16 committed words (normal speculative step >= 2)
+        // and an uncommitted word below the partial tail is refused, the tail retry requests only
+        // the partial tail itself without repeating the larger refused speculative range.
+        let wide = Bitmap::new(17 * WORD + 2);
+        let (wide_chunks, wide_record) = (wide.chunks(), wide.recorder());
+        assert!(wide_chunks.claim_at(0, 16 * WORD));
+        wide_record.refuse(16);
+        assert_eq!(wide_chunks.alloc(1, 1, 0), Some(17 * WORD));
+        // Word 16's attempt refused `16..18` (speculative) and `16..17` (least); the tail retry
+        // asked straight for `17..18` and succeeded with no third refusal.
+        assert_eq!(wide_record.refusals(), 2);
+        assert!(wide_record.is_committed(17));
+        assert!(!wide_record.is_committed(16));
+    }
+
+    #[test]
+    fn concurrent_partial_tail_commits_both_succeed() {
+        // 132 chunks: word 0 (part 0) is refused, word 1 (part 1) is committed and full, and
+        // word 2 (part 1) is an uncommitted 4-chunk tail. Two threads racing for 2 chunks each
+        // must both succeed even when one commits word 2 after the other already scanned past it.
+        let rounds = if cfg!(miri) { 4 } else { 32 };
+        for _ in 0..rounds {
+            let bitmap = Bitmap::with_shape(Shape {
+                parts: 2,
+                ..Shape::plain(2 * WORD + 4)
+            });
+            let (chunks, record) = (bitmap.chunks(), bitmap.recorder());
+            assert_eq!(chunks.alloc_near(WORD, 1, 0, 1..3), Some(WORD));
+            record.refuse(0);
+            let gate = std::sync::Barrier::new(2);
+            let (a, b) = std::thread::scope(|scope| {
+                let first = scope.spawn(|| {
+                    gate.wait();
+                    chunks.alloc_near(2, 1, 0, 0..1)
+                });
+                let second = scope.spawn(|| {
+                    gate.wait();
+                    chunks.alloc_near(2, 1, 0, 0..1)
+                });
+                (first.join().unwrap(), second.join().unwrap())
+            });
+            assert!(a.is_some() && b.is_some(), "got ({a:?}, {b:?})");
+            assert_ne!(a, b);
+            assert!(a.unwrap() >= 2 * WORD && b.unwrap() >= 2 * WORD);
+        }
+    }
+
+    #[test]
     fn a_run_of_several_words_goes_to_the_highest_place_that_is_free() {
         let bitmap = Bitmap::new(12 * WORD);
         let chunks = bitmap.chunks();
@@ -2122,6 +2325,7 @@ mod tests {
 
 #[cfg(all(test, feature = "loom"))]
 mod loom_tests {
+    use super::{Shape, WORD};
     use crate::mailloc::{
         sync::Ordering,
         testing::{Bitmap, model_within},
@@ -2239,6 +2443,26 @@ mod loom_tests {
             let committed = counter.join().unwrap();
             assert!(committed <= 1, "{committed} chunks of one are committed");
             assert_eq!(bitmap.chunks().committed(), 1);
+        });
+    }
+
+    #[test]
+    fn concurrent_partial_tail_commits_both_succeed() {
+        model_within(2, || {
+            let bitmap = Arc::new(Bitmap::with_shape(Shape {
+                parts: 2,
+                ..Shape::plain(2 * WORD + 4)
+            }));
+            assert_eq!(bitmap.chunks().alloc_near(WORD, 1, 0, 1..3), Some(WORD));
+            bitmap.recorder().refuse(0);
+            let a = bitmap.clone();
+            let b = bitmap.clone();
+            let first = thread::spawn(move || a.chunks().alloc_near(2, 1, 0, 0..1));
+            let second = thread::spawn(move || b.chunks().alloc_near(2, 1, 0, 0..1));
+            let (x, y) = (first.join().unwrap(), second.join().unwrap());
+            assert!(x.is_some() && y.is_some(), "got ({x:?}, {y:?})");
+            assert_ne!(x, y);
+            assert_eq!(bitmap.chunks().free_chunks(), WORD);
         });
     }
 
