@@ -1,21 +1,36 @@
 //! Keep one epoch's proofs in an append-only journal. Proofs arrive in any height
 //! order, so an index of height to proof is rebuilt from the journal at open.
 
-use super::{Context, Proof};
+use super::{Context, Proof, Scheme};
+use commonware_consensus::{aggregation::driver::Reader, types::Height};
+use commonware_cryptography::sha256::Digest;
 use commonware_runtime::buffer::paged::CacheRef;
 use commonware_storage::journal::contiguous::{
     Contiguous as _, Many,
     variable::{Config, Journal},
 };
-use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64, sync::RwLock};
 use futures::StreamExt as _;
-use std::{collections::BTreeMap, num::NonZeroUsize, pin::pin};
+use std::{collections::BTreeMap, convert::Infallible, num::NonZeroUsize, pin::pin, sync::Arc};
 
 const BUFFER: NonZeroUsize = NZUsize!(1024);
 
 pub(super) struct Archive {
     journal: Journal<Context, Proof>,
-    proofs: BTreeMap<U64, Proof>,
+    pub(super) reader: ArchiveReader,
+}
+
+#[derive(Clone)]
+pub(super) struct ArchiveReader {
+    proofs: Arc<RwLock<BTreeMap<U64, Proof>>>,
+}
+
+impl Reader<Scheme, Digest> for ArchiveReader {
+    type Error = Infallible;
+
+    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
+        Ok(self.proofs.read().get(&U64::from(height)).cloned())
+    }
 }
 
 impl Archive {
@@ -47,11 +62,16 @@ impl Archive {
                 }
             }
         }
-        Self { journal, proofs }
+        Self {
+            journal,
+            reader: ArchiveReader {
+                proofs: Arc::new(RwLock::new(proofs)),
+            },
+        }
     }
 
-    pub(super) fn get(&self, height: &U64) -> Option<&Proof> {
-        self.proofs.get(height)
+    pub(super) fn get(&self, height: &U64) -> Option<Proof> {
+        self.reader.proofs.read().get(height).cloned()
     }
 
     // Append the batch and sync once. A proof is visible only after the sync.
@@ -62,9 +82,11 @@ impl Archive {
         }
         (self.journal, _) = self.journal.append_many(Many::Flat(&proofs)).await.unwrap();
         self.journal = self.journal.sync().await.unwrap();
-        for proof in proofs {
-            self.proofs.insert(U64::new(proof.item.height.get()), proof);
-        }
+        self.reader.proofs.write().extend(
+            proofs
+                .into_iter()
+                .map(|proof| (U64::from(proof.item.height), proof)),
+        );
         self
     }
 }
@@ -73,9 +95,8 @@ impl Archive {
 mod tests {
     use super::*;
     use crate::{Driver, EPOCH, EXACT, Runner, Vote, digest, network, proof, runner};
-    use commonware_consensus::{
-        aggregation::{History, driver, scheme::bls12381_threshold, types::Item},
-        types::Height,
+    use commonware_consensus::aggregation::{
+        History, driver, scheme::bls12381_threshold, types::Item,
     };
     use commonware_cryptography::bls12381::primitives::variant::MinSig;
     use commonware_parallel::Sequential;
@@ -91,7 +112,7 @@ mod tests {
     }
 
     fn assert_holds(archive: &Archive, proofs: &[Proof]) {
-        assert_eq!(archive.proofs.len(), proofs.len());
+        assert_eq!(archive.reader.proofs.read().len(), proofs.len());
         for proof in proofs {
             let key = U64::new(proof.item.height.get());
             let stored = archive.get(&key).unwrap();
@@ -112,7 +133,11 @@ mod tests {
             wrong_epoch.item.epoch = EPOCH.next();
             for (index, entry) in [wrong_height, wrong_epoch].into_iter().enumerate() {
                 let mut node = Driver::open(&context, &oracle, peers, index).await;
-                node.archive.proofs.insert(U64::new(height.get()), entry);
+                node.archive
+                    .reader
+                    .proofs
+                    .write()
+                    .insert(height.into(), entry);
                 let mut history = History::new(
                     EPOCH,
                     height..=height.next(),
@@ -174,7 +199,7 @@ mod tests {
 
             let (proofs, state) = Runner::from(state).start_and_recover(|context| async move {
                 let archive = open(&context).await;
-                let kept = archive.proofs.len();
+                let kept = archive.reader.proofs.read().len();
                 assert!(kept >= SYNCED);
                 assert_holds(&archive, &proofs[..kept]);
                 // Stop after the sync of the remaining proofs.
