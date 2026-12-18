@@ -42,7 +42,7 @@ use commonware_utils::{Array, NonZeroDuration, ordered::Set};
 use futures::{FutureExt as _, Stream, StreamExt, future, stream};
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     num::NonZeroU8,
     ops::RangeInclusive,
@@ -407,7 +407,7 @@ where
         let mut checked = None;
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
-        let mut turn = 0usize;
+        let mut refused = Vec::new();
         let me = window.scheme.me().map(|member| usize::from(member.index()));
         let committee = window.scheme.participants();
         let replicas = self
@@ -416,7 +416,7 @@ where
             .into_iter()
             .flatten()
             .filter(|name| committee.position(name).is_none());
-        let mut peers: Vec<_> = committee
+        let mut peers: VecDeque<_> = committee
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != me)
@@ -564,19 +564,29 @@ where
                         .take_while(|h| Some(*h) <= checked)
                         .take(peers.len())
                         .collect();
-                    for i in 0..missing.len() {
-                        let index = turn.wrapping_add(i) % peers.len();
-                        let (peer, offset) = &mut peers[index];
-                        let height = missing[*offset % missing.len()];
+                    // Move accepted peers to the back. A refused peer keeps
+                    // its place so a silent peer cannot take every open turn.
+                    let mut accepted = 0;
+                    for _ in 0..peers.len() {
+                        if accepted == missing.len() {
+                            break;
+                        }
+                        let (peer, offset) = peers.pop_front().unwrap();
+                        let height = missing[offset % missing.len()];
                         if self
                             .outbound
                             .request(peer.clone(), (window.epoch, height).encode())
                             .await
                         {
-                            *offset = offset.wrapping_add(1);
+                            accepted += 1;
+                            peers.push_back((peer, offset.wrapping_add(1)));
+                        } else {
+                            refused.push((peer, offset));
                         }
                     }
-                    turn = turn.wrapping_add(1);
+                    while let Some(peer) = refused.pop() {
+                        peers.push_front(peer);
+                    }
                     continue;
                 }
                 Packet::Closed => return Err(Error::Closed),

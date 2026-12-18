@@ -1,5 +1,5 @@
 use super::{
-    Archive, Driver, EPOCH, EXACT, Proof, PublicKey, Scheme, connect, digest, network, runner,
+    Archive, Driver, EPOCH, EXACT, Proof, PublicKey, Scheme, Vote, connect, digest, network, runner,
 };
 use bytes::Bytes;
 use commonware_codec::Encode as _;
@@ -12,6 +12,7 @@ use commonware_p2p::{Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::Runner as _;
 use commonware_utils::{NZUsize, channel::ring, sequence::U64};
+use futures::{StreamExt as _, stream};
 use std::{
     convert::Infallible,
     future::ready,
@@ -102,6 +103,57 @@ impl driver::Outbound for Silent {
     async fn block(&mut self, _: PublicKey) {
         unreachable!()
     }
+}
+
+#[test]
+fn execution_notice_completes_the_active_height_without_a_retry() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let item = super::proof(&committee, 1).item;
+        let height = item.height;
+        let mut history = History::new(
+            EPOCH,
+            height..=height.next(),
+            NZUsize!(1),
+            &committee.schemes[0],
+        );
+        for index in 1..=2 {
+            let vote = Vote::sign(&committee.schemes[index], item.clone()).unwrap();
+            history
+                .ack(
+                    &mut context,
+                    &committee.participants[index],
+                    vote,
+                    &Sequential,
+                )
+                .unwrap();
+        }
+
+        let available = AtomicBool::new(false);
+        let executed = stream::iter([height.next(), height]).inspect(|h| {
+            if *h == height {
+                available.store(true, Ordering::Relaxed);
+            }
+        });
+        let archive = super::archive(&context, 0).await;
+        let archive = driver::Exchange {
+            packets: stream::pending(),
+            outbound: Silent,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            archive,
+            |h| ready((h == height && available.load(Ordering::Relaxed)).then_some(item.digest)),
+            executed,
+            |h| h.first() == Some(height.next()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(archive.get(&U64::new(height.get())).unwrap().item, item);
+        assert!(history.missing().eq([height.next()]));
+    });
 }
 
 struct GatedArchive<'a> {

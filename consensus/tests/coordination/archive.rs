@@ -72,15 +72,16 @@ impl Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EPOCH, Runner, Vote, digest};
+    use crate::{Driver, EPOCH, EXACT, Runner, Vote, digest, network, proof, runner};
     use commonware_consensus::{
-        aggregation::{scheme::bls12381_threshold, types::Item},
+        aggregation::{History, driver, scheme::bls12381_threshold, types::Item},
         types::Height,
     };
     use commonware_cryptography::bls12381::primitives::variant::MinSig;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, Supervisor as _};
     use commonware_utils::non_empty;
+    use futures::stream;
 
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_AGGREGATION_ARCHIVE_TEST";
     const SYNCED: usize = 2;
@@ -97,6 +98,42 @@ mod tests {
             assert_eq!(stored.item, proof.item);
             assert_eq!(stored.certificate, proof.certificate);
         }
+    }
+
+    #[test]
+    fn replay_rejects_archive_entries_for_another_position() {
+        runner().start(|mut context| async move {
+            let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+            let peers = &committee.participants[..2];
+            let oracle = network(&context, peers).await;
+            let height = Height::new(1);
+            let wrong_height = proof(&committee, 2);
+            let mut wrong_epoch = proof(&committee, 1);
+            wrong_epoch.item.epoch = EPOCH.next();
+            for (index, entry) in [wrong_height, wrong_epoch].into_iter().enumerate() {
+                let mut node = Driver::open(&context, &oracle, peers, index).await;
+                node.archive.proofs.insert(U64::new(height.get()), entry);
+                let mut history = History::new(
+                    EPOCH,
+                    height..=height.next(),
+                    NZUsize!(2),
+                    &committee.schemes[index],
+                );
+                let result = node
+                    .driver
+                    .drive(
+                        &mut history,
+                        node.archive,
+                        |h| Some(digest(h.get())),
+                        stream::pending(),
+                        History::complete,
+                    )
+                    .await;
+                assert!(matches!(result, Err(driver::Error::Archive(h)) if h == height));
+                assert!(history.missing().eq([height, height.next()]));
+                assert!(history.own().next().is_none());
+            }
+        });
     }
 
     #[test]
