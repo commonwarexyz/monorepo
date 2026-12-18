@@ -2,7 +2,7 @@
 
 use super::Error;
 use commonware_codec::{Codec, EncodeSize, FixedSize as _};
-use commonware_cryptography::crc32;
+use commonware_cryptography_crc as crc32;
 use commonware_runtime::Handle;
 use commonware_storage::{
     Context,

@@ -24,7 +24,8 @@ use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, Error as CodecError, FixedSize, RangeCfg, Read, ReadExt, Write,
 };
-use commonware_cryptography::{Crc32, Digest, Hasher, crc32};
+use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{Blob as _, ReadOptions, WriteOptions};
 use commonware_storage::Context;
 use core::{future::Future, marker::PhantomData};

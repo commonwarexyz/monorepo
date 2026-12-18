@@ -23,6 +23,7 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-coding.workspace = true
 commonware-cryptography = { workspace = true, features = ["bls12381"] }
+commonware-cryptography-crc.workspace = true
 commonware-cryptography-faest.workspace = true
 commonware-cryptography-fn-dsa.workspace = true
 commonware-cryptography-ml-dsa.workspace = true
@@ -60,7 +61,6 @@ commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
 commonware-conformance.workspace = true
 commonware-consensus = { path = ".", features = ["mocks"] }
-commonware-cryptography-crc.workspace = true
 commonware-invariants.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-resolver = { workspace = true, features = ["mocks"] }
@@ -100,6 +100,7 @@ mocks = [
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-coding/arbitrary",
+	"commonware-cryptography-crc/arbitrary",
 	"commonware-cryptography-faest/arbitrary",
 	"commonware-cryptography-fn-dsa/arbitrary",
 	"commonware-cryptography-ml-dsa/arbitrary",

@@ -25,7 +25,8 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{EncodeSize as _, FixedSize as _};
-use commonware_cryptography::{Hasher, crc32};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_crc as crc32;
 use commonware_resolver::Resolver;
 use commonware_runtime::Spawner;
 use commonware_storage::Context;

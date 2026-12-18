@@ -12,7 +12,8 @@ use crate::multimmit::{
     types::Artifact,
 };
 use commonware_codec::Decode;
-use commonware_cryptography::{Crc32, ed25519};
+use commonware_cryptography::ed25519;
+use commonware_cryptography_crc::Crc32;
 use commonware_p2p::utils::mocks::NoopBlocker;
 use commonware_runtime::{
     Blob as _, Storage as _, WriteOptions,
