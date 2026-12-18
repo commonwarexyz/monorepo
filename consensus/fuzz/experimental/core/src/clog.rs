@@ -1191,12 +1191,12 @@ pub fn wrap<P: Array>(
 ///
 /// Both pace each origin as one quota-bound connection of the authenticated
 /// network delivers: a burst of the origin's share of the receiver's capacity,
-/// then one message per quota interval ([`INTERVAL`]), refilled as the
+/// then one message per quota interval (`INTERVAL`, 1/1,024 s), refilled as the
 /// runtime's clock advances, never by a gap alone. The share is the capacity
 /// `capacity` reports over the committee size every harness has
-/// ([`SENDERS`]), at least one message: one quota burst on a network that
+/// (`SENDERS`, four), at least one message: one quota burst on a network that
 /// retains one peer set. The receiver as a whole delivers at most its
-/// capacity at once and then [`SENDERS`] messages per interval, so a capacity
+/// capacity at once and then `SENDERS` messages per interval, so a capacity
 /// smaller than the senders is never exceeded at one time either. A plain
 /// receiver returns the earliest-read message whose origin has room, with no
 /// yield, so an origin with room passes ahead of one without, and yields while

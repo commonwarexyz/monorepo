@@ -514,6 +514,9 @@ pub(super) async fn register_channels(
     oracle: &Oracle<PublicKey, deterministic::Context>,
     identity: &PublicKey,
 ) -> RawChannels {
+    // Without the clog feature the receivers are not paced.
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let _ = context;
     let control = oracle.control(identity.clone());
     let register = async |channel| {
         let (sender, receiver) = control
