@@ -161,7 +161,6 @@ fn any_fixed_config(suffix: &str) -> any::Config<OneCap, FConfig, Sequential> {
         merkle: merkle_config(suffix),
         log: fixed_log_config(suffix, pc),
         translator: OneCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -173,7 +172,6 @@ fn any_variable_config(suffix: &str) -> any::Config<OneCap, VConfig<((), ())>, S
         merkle: merkle_config(suffix),
         log: variable_log_config(suffix, pc, ((), ())),
         translator: OneCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -186,7 +184,6 @@ fn current_fixed_config(suffix: &str) -> current::Config<OneCap, FConfig, Sequen
         log: fixed_log_config(suffix, pc),
         grafted_metadata_partition: format!("{suffix}-graft"),
         translator: OneCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -199,7 +196,6 @@ fn current_variable_config(suffix: &str) -> current::Config<OneCap, VConfig<((),
         log: variable_log_config(suffix, pc, ((), ())),
         grafted_metadata_partition: format!("{suffix}-graft"),
         translator: OneCap,
-        init_cache: Some(NZUsize!(1024)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -361,7 +357,6 @@ mod tests {
         store::Config {
             log: variable_log_config(suffix, pc, ((), ())),
             translator: OneCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
