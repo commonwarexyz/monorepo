@@ -587,17 +587,11 @@ commonware_macros::stability_scope!(BETA {
 
     /// A grouping of equal-length messages that [`Hasher::hash_strided`] is efficient with, as
     /// [`Hasher::strided_layout`] and [`Hasher::strided_pair_layout`] report it.
-    #[non_exhaustive]
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct StridedLayout {
-        /// The smallest slot size, in bytes, for the efficient case. It holds a message and the
-        /// scratch space the hasher uses after it.
-        pub stride: usize,
-        /// The number of messages per full group. Callers do best passing whole groups.
-        pub width: NonZeroUsize,
-        /// The fewest messages for which the caller should prefer strided hashing over the
-        /// alternative considered by this layout. Always at most `width`.
-        pub min_width: NonZeroUsize,
+        stride: usize,
+        width: NonZeroUsize,
+        min_width: NonZeroUsize,
     }
 
     impl StridedLayout {
@@ -622,6 +616,21 @@ commonware_macros::stability_scope!(BETA {
                 width,
                 min_width,
             }
+        }
+
+        /// Bytes per slot, including scratch space after the message.
+        pub const fn stride(self) -> usize {
+            self.stride
+        }
+
+        /// The number of messages in a full group.
+        pub const fn width(self) -> NonZeroUsize {
+            self.width
+        }
+
+        /// The smallest group worth hashing together. At most [Self::width].
+        pub const fn min_width(self) -> NonZeroUsize {
+            self.min_width
         }
     }
 
@@ -1178,11 +1187,14 @@ mod tests {
         assert_eq!(Keccak256::strided_layout(72).is_some(), native);
         if native {
             assert_eq!(
-                Sha3_256::strided_pair_layout(72).unwrap().min_width.get(),
+                Sha3_256::strided_pair_layout(72).unwrap().min_width().get(),
                 3
             );
             assert_eq!(
-                Keccak256::strided_pair_layout(72).unwrap().min_width.get(),
+                Keccak256::strided_pair_layout(72)
+                    .unwrap()
+                    .min_width()
+                    .get(),
                 2
             );
         }

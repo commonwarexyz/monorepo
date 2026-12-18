@@ -271,7 +271,7 @@ const MAX_LEAF_BUCKETS: usize = 4;
 struct LeafBucket<F: Family> {
     len: usize,
     layout: StridedLayout,
-    /// Contiguous slots of `layout.stride` bytes (up to `layout.width` slots).
+    /// Contiguous slots of `layout.stride()` bytes (up to `layout.width()` slots).
     buffer: Vec<u8>,
     /// Leaf position of each buffered slot, in slot order.
     positions: Vec<Position<F>>,
@@ -310,7 +310,7 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
         if filled == 0 {
             return;
         }
-        let stride = bucket.layout.stride;
+        let stride = bucket.layout.stride();
         if digests.len() < filled {
             digests.resize(filled, D::EMPTY);
         }
@@ -348,12 +348,12 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
                 nodes[(*pos - *first_pos) as usize] = hasher.leaf_digest(pos, element);
                 return;
             };
-            let group_bytes = layout.width.get() * layout.stride;
+            let group_bytes = layout.width().get() * layout.stride();
             self.buckets.push(LeafBucket {
                 len,
                 layout,
                 buffer: vec![0; group_bytes],
-                positions: Vec::with_capacity(layout.width.get()),
+                positions: Vec::with_capacity(layout.width().get()),
             });
             self.buckets.last_mut().expect("bucket just pushed")
         } else {
@@ -361,10 +361,10 @@ impl<F: Family, D: Digest> LeafBuffer<F, D> {
             return;
         };
 
-        let start = bucket.positions.len() * bucket.layout.stride + POSITION_LEN;
+        let start = bucket.positions.len() * bucket.layout.stride() + POSITION_LEN;
         bucket.buffer[start..start + len].copy_from_slice(element);
         bucket.positions.push(pos);
-        if bucket.positions.len() == bucket.layout.width.get() {
+        if bucket.positions.len() == bucket.layout.width().get() {
             Self::flush_bucket(bucket, &mut self.digests, hasher, nodes, first_pos);
         }
     }
@@ -405,8 +405,8 @@ fn build_range<F: Family, D: Digest, Item: Write>(
     let node_layout = hasher.node_layout();
     let batch_leaves = hasher
         .leaf_layout(0)
-        .is_some_and(|layout| items.len() >= layout.min_width.get());
-    let batch_nodes = node_layout.is_some_and(|layout| items.len() / 2 >= layout.min_width.get());
+        .is_some_and(|layout| items.len() >= layout.min_width().get());
+    let batch_nodes = node_layout.is_some_and(|layout| items.len() / 2 >= layout.min_width().get());
     if !batch_leaves && !batch_nodes {
         // Append the leaves one at a time, visiting the nodes each one creates in position order.
         // Each height can have one left child waiting for a sibling. The pair is ready
@@ -507,14 +507,14 @@ fn build_range<F: Family, D: Digest, Item: Write>(
             nodes[index(*a)] = hasher.node_digest(*a, &nodes[index(l)], &nodes[index(r)]);
         }
     };
-    let Some(layout) = node_layout.filter(|l| max_level_len >= l.min_width.get()) else {
+    let Some(layout) = node_layout.filter(|l| max_level_len >= l.min_width().get()) else {
         for (h, level) in local_levels.iter().enumerate() {
             hash_nodes_in_pairs(nodes, level, h as u32);
         }
         return unhashed;
     };
-    let chunk_len = layout.width.get();
-    let min_width = layout.min_width.get();
+    let chunk_len = layout.width().get();
+    let min_width = layout.min_width().get();
     let scratch_len = chunk_len.min(max_level_len);
     let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
     let mut heap_req;
@@ -735,6 +735,10 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
 
     /// Add `items` as leaves in order, encoding and hashing them across the strategy.
     ///
+    /// The strategy splits the leaves before each worker groups equal-length messages.
+    /// Small ranges can fall below the hasher's batching threshold. Parents that span
+    /// ranges are grouped by level during [Self::merkleize].
+    ///
     /// Matches calling [`add`](Self::add) on each item's encoding, which for `Bytes` includes a
     /// length prefix, provided [`merkleize`](Self::merkleize) uses the same `hasher`. Otherwise the
     /// root is unspecified.
@@ -947,7 +951,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
     ) {
         let Some(layout) = hasher
             .node_layout()
-            .filter(|layout| positions.len() >= layout.min_width.get())
+            .filter(|layout| positions.len() >= layout.min_width().get())
         else {
             let (pairs, remainder) = positions.as_chunks::<2>();
             let (pair_digests, remainder_digest) = digests.as_chunks_mut::<2>();
@@ -966,7 +970,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
             return;
         };
 
-        let chunk_len = layout.width.get();
+        let chunk_len = layout.width().get();
         let scratch_len = chunk_len.min(positions.len());
         let mut stack_req = [(Position::new(0), D::EMPTY, D::EMPTY); STACK_NODES];
         let mut heap_req;
@@ -1003,7 +1007,9 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         height: u32,
         digests: &mut [D],
     ) {
-        let unit = hasher.node_layout().map_or(2, |layout| layout.width.get());
+        let unit = hasher
+            .node_layout()
+            .map_or(2, |layout| layout.width().get());
         let units = positions.len().div_ceil(unit);
         self.parent
             .strategy
@@ -1347,9 +1353,16 @@ mod tests {
     use commonware_cryptography::{Sha256, sha256};
     use commonware_parallel::mocks::explore;
     #[cfg(feature = "std")]
-    use commonware_parallel::mocks::{self, Explorer};
+    use commonware_parallel::{
+        Rayon,
+        mocks::{self, Explorer},
+        rayon::ThreadPoolBuilder,
+    };
     #[cfg(feature = "std")]
     use commonware_utils::NZUsize;
+    #[cfg(feature = "std")]
+    #[commonware_macros::stability(ALPHA)]
+    use core::marker::PhantomData;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     type D = sha256::Digest;
@@ -2771,6 +2784,77 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "std")]
+    #[rstest::rstest]
+    // Four leaves per range fall below the minimum of seven.
+    #[case::below_minimum(32, 32 + 16 + 8, 0)]
+    // Each range batches sixteen leaves and eight first-level parents.
+    #[case::full_group(128, 128 + 64 + 32 + 16 + 8, 8 * (16 + 8))]
+    fn split_append_counts_local_groups(
+        #[case] len: u8,
+        #[case] serial_slots: usize,
+        #[case] split_slots: usize,
+    ) {
+        // Run all eight ranges on one worker so the thread-local counter sees every slot.
+        let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
+        let split =
+            Explorer::parallel(&Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(8)));
+        pool.install(|| {
+            let base = Mem::<crate::mmr::Family, D>::new();
+            let hasher = Standard::<Hinted<16, 7, 128, 128>>::new(ForwardFold);
+
+            // Count the batched slots on each path, then compare the roots.
+            let items: Vec<_> = (0..len).map(|i| RawLeaf(vec![i; 32])).collect();
+            let serial = base
+                .new_batch()
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(HINTED_SLOTS.replace(0), serial_slots);
+            let parallel = base
+                .new_batch_with_strategy(split)
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(HINTED_SLOTS.replace(0), split_slots);
+            assert_eq!(
+                parallel.root(&hasher, 0).unwrap(),
+                serial.root(&hasher, 0).unwrap()
+            );
+        });
+    }
+
+    #[cfg(feature = "std")]
+    #[commonware_macros::stability(ALPHA)]
+    #[rstest::rstest]
+    #[case::sha512(PhantomData::<commonware_cryptography::Sha512>)]
+    #[case::sha3_256(PhantomData::<commonware_cryptography::Sha3_256>)]
+    #[case::keccak256(PhantomData::<commonware_cryptography::Keccak256>)]
+    #[case::blake3(PhantomData::<commonware_cryptography::Blake3>)]
+    fn strided_merkle_roots_match_unbatched<H: commonware_cryptography::Hasher>(
+        #[case] _hasher: PhantomData<H>,
+        #[values(32, 1016, 1017)] len: usize,
+    ) {
+        // The position adds eight bytes, taking the two longer messages
+        // to the BLAKE3 chunk boundary and one byte beyond it.
+        let base = Mem::<crate::mmr::Family, H::Digest>::new();
+        let hasher = Standard::<H>::new(ForwardFold);
+        let unbatched = Unbatched(hasher.clone());
+        let items: Vec<_> = (0..65).map(|i| RawLeaf(vec![i; len])).collect();
+
+        // Compare the complete tree, including parents made from each hasher's digests.
+        let actual = base
+            .new_batch()
+            .add_many(&hasher, &items)
+            .merkleize(&base, &hasher);
+        let expected = base
+            .new_batch()
+            .add_many(&unbatched, &items)
+            .merkleize(&base, &unbatched);
+        assert_eq!(
+            actual.root(&hasher, 0).unwrap(),
+            expected.root(&hasher, 0).unwrap()
+        );
+    }
+
     /// Batched `add_many` matches unbatched hashing across small (streaming), large, mixed-length,
     /// and oversized leaf ranges, on empty and non-empty bases, for both serial and parallel runs.
     #[cfg(feature = "std")]
@@ -2899,7 +2983,7 @@ mod tests {
             "expected strided slots from internal nodes"
         );
 
-        // When leaves qualify for batching but no internal level reaches `node_layout.min_width`,
+        // When leaves qualify for batching but no internal level reaches `node_layout.min_width()`,
         // the internal levels use pairs.
         let min4: Standard<Hinted<4, 4, 256, 128>> = Standard::new(ForwardFold);
         let six: Vec<RawLeaf> = (0..6u8).map(|i| RawLeaf(vec![i; 32])).collect();

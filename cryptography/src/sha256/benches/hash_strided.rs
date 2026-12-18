@@ -1,4 +1,4 @@
-use commonware_cryptography::{Hasher, Sha256};
+use commonware_cryptography::{Hasher, Sha256, StridedLayout};
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
 use rand::Rng;
@@ -34,7 +34,7 @@ fn bench_hash_strided(c: &mut Criterion) {
         );
 
         // Each message copied into its slot, then all of them hashed together.
-        let stride = Sha256::strided_layout(len).map_or(len, |layout| layout.stride);
+        let stride = Sha256::strided_layout(len).map_or(len, StridedLayout::stride);
         let mut buffer = vec![0u8; COUNT * stride];
         c.bench_function(
             &format!("{}::strided/len={len} count={COUNT}", module_path!()),
