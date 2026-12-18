@@ -3,22 +3,30 @@ use crate::{
         elector::{self, RoundRobin},
         scheme::{
             Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
-            fn_dsa, ml_dsa, secp256r1,
+            fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
         },
     },
     types::{TermLength, ViewDelta},
 };
 use commonware_codec::Read;
 use commonware_cryptography::{
+    Signer as _,
     bls12381::primitives::variant::{MinPk, MinSig},
     certificate::{self, mocks::Fixture},
-    ed25519::PublicKey as Ed25519PublicKey,
+    ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
     sha256::Digest as Sha256Digest,
 };
 use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_cryptography_ml_dsa::MlDsa44;
+use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
+use commonware_cryptography_wots_c::{
+    LABEL_LEN, SEED_LEN, Variant, WotsCBlake3W16,
+    consensus::{Epoch2p10Roots4, EpochConfig, EpochRoots, EpochTree},
+};
+use commonware_math::algebra::Random as _;
 use commonware_runtime::deterministic;
-use commonware_utils::{NZDuration, TestRng, sync::Mutex};
+use commonware_utils::{NZDuration, TestRng, ordered::BiMap, sync::Mutex};
+use rand_core::Rng as _;
 use std::{collections::BTreeMap, time::Duration};
 
 /// Returns a round-robin elector config for the fuzzed term length and
@@ -47,6 +55,11 @@ where
         namespace: &[u8],
         n: u32,
     ) -> Fixture<Self::Scheme>;
+
+    /// Returns the one-time slots a signer has left, or `None` for a scheme without them.
+    fn slots_left(_scheme: &Self::Scheme) -> Option<u64> {
+        None
+    }
 }
 
 pub struct SimplexEd25519;
@@ -212,17 +225,170 @@ impl Simplex for SimplexFnDsa {
     }
 }
 
+pub struct SimplexSlhDsa;
+
+impl Simplex for SimplexSlhDsa {
+    type Scheme = slh_dsa::Scheme<Ed25519PublicKey, SlhDsaBlake3_128f>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    /// SLH-DSA keys come from a seed fixed by the validator count, not from the input, and each
+    /// fixture is made once per process, as for FN-DSA. A replay of one input in a fresh process
+    /// runs with the same keys.
+    fn fixture(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> Fixture<Self::Scheme> {
+        type Fixtures = BTreeMap<(Vec<u8>, u32), Fixture<<SimplexSlhDsa as Simplex>::Scheme>>;
+        static FIXTURES: Mutex<Fixtures> = Mutex::new(BTreeMap::new());
+        FIXTURES
+            .lock()
+            .entry((namespace.to_vec(), n))
+            .or_insert_with(|| {
+                slh_dsa::fixture::<SlhDsaBlake3_128f, _>(
+                    &mut TestRng::new(u64::from(n)),
+                    namespace,
+                    n,
+                )
+            })
+            .clone()
+    }
+}
+
+/// The WOTS+C epoch tree of the fuzz committee.
+type WotsCEpoch = Epoch2p10Roots4;
+
+/// What a WOTS+C committee keeps across runs, in participant order: identity keys, tree seeds
+/// and registered roots. It holds no signer, so no slot is spent across runs.
+#[derive(Clone)]
+struct WotsCKeys {
+    private_keys: Vec<Ed25519PrivateKey>,
+    seeds: Vec<[u8; SEED_LEN]>,
+    registrations: BiMap<Ed25519PublicKey, EpochRoots<WotsCBlake3W16, WotsCEpoch>>,
+}
+
+impl WotsCKeys {
+    /// Builds every validator's whole epoch tree, from a seed fixed by the validator count.
+    fn generate(n: u32) -> Self {
+        let mut rng = TestRng::new(u64::from(n));
+        let mut keys: Vec<_> = (0..n)
+            .map(|_| {
+                let private_key = Ed25519PrivateKey::random(&mut rng);
+                let mut seed = [0u8; SEED_LEN];
+                let mut label = [0u8; LABEL_LEN];
+                rng.fill_bytes(&mut seed);
+                rng.fill_bytes(&mut label);
+                let roots = EpochTree::<WotsCBlake3W16, WotsCEpoch>::build(seed, label).roots();
+                (private_key, seed, roots)
+            })
+            .collect();
+        keys.sort_by_key(|(private_key, _, _)| private_key.public_key());
+        let pairs: Vec<_> = keys
+            .iter()
+            .map(|(private_key, _, roots)| (private_key.public_key(), roots.clone()))
+            .collect();
+        Self {
+            registrations: BiMap::try_from(pairs)
+                .expect("identity keys and epoch roots must be distinct"),
+            private_keys: keys.iter().map(|(key, _, _)| key.clone()).collect(),
+            seeds: keys.iter().map(|(_, seed, _)| *seed).collect(),
+        }
+    }
+}
+
+/// WOTS+C with BLAKE3 and `W16`, the cheapest profile to build keys for, on an epoch tree of
+/// 1,024 one-time slots in four subtrees.
+///
+/// Slot budget: a correct validator signs at most two votes per view (a notarize, then a
+/// finalize or a nullify; a nullify retry resends the cached vote), so 1,024 slots last 512
+/// views. A connected run that can finalize needs at most `MAX_REQUIRED_CONTAINERS` (50)
+/// finalized views, well inside that budget, but the harness bounds neither its views nor its
+/// time: timeouts and Byzantine votes can spend views that finalize nothing. Such a run ends as
+/// `Outcome::SlotsExhausted` when a correct validator spends its last slot. Any other run ends
+/// after `MAX_SLEEP_DURATION` (15 s) and waits for no progress, so exhaustion cannot fail it.
+/// Byzantine identities may exhaust their slots (a twin's engine shares them with its
+/// Disrupter); an exhausted signer stops voting, and in a run that can finalize the correct
+/// validators alone are a quorum, so no run waits on a Byzantine vote.
+pub struct SimplexWotsC;
+
+impl SimplexWotsC {
+    /// Keys from a seed fixed by the validator count, made once per process: the whole epoch
+    /// trees take longer to build than a short run.
+    fn keys(n: u32) -> WotsCKeys {
+        static KEYS: Mutex<BTreeMap<u32, WotsCKeys>> = Mutex::new(BTreeMap::new());
+        KEYS.lock()
+            .entry(n)
+            .or_insert_with(|| WotsCKeys::generate(n))
+            .clone()
+    }
+}
+
+impl Simplex for SimplexWotsC {
+    type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, WotsCEpoch>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    /// Every call restores fresh signers from the cached seeds and roots, so each run starts at
+    /// slot zero and a replay of one input in a fresh process signs with the same slots.
+    fn fixture(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> Fixture<Self::Scheme> {
+        let keys = Self::keys(n);
+        let schemes = keys
+            .seeds
+            .iter()
+            .zip(keys.registrations.values())
+            .map(|(seed, roots)| {
+                let tree =
+                    EpochTree::from_roots(*seed, roots.clone()).expect("roots match their seed");
+                Self::Scheme::signer(namespace, keys.registrations.clone(), tree)
+                    .expect("tree roots must match participant")
+            })
+            .collect();
+        Fixture {
+            participants: keys.registrations.keys().iter().cloned().collect(),
+            private_keys: keys.private_keys,
+            schemes,
+            verifier: Self::Scheme::verifier(namespace, keys.registrations),
+        }
+    }
+
+    fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
+        wots_c_slots_left(scheme)
+    }
+}
+
+/// Returns the slots a WOTS+C signer has left in its epoch tree.
+fn wots_c_slots_left<V: Variant, E: EpochConfig>(
+    scheme: &wots_c::Scheme<Ed25519PublicKey, V, E>,
+) -> Option<u64> {
+    let slots = u64::try_from(E::SLOTS).expect("slot count fits in u64");
+    scheme.next_slot().map(|next| slots.saturating_sub(next))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         super::{
             FAULT_INJECTION_RATIO, FN_DSA_MAX_REQUIRED_CONTAINERS, FuzzInput, HANDOFF_DECISIONS,
             MAX_REQUIRED_CONTAINERS, MIN_NUMBER_OF_FAULTS, MIN_REQUIRED_CONTAINERS, Mode,
-            NAMESPACE, Scheme,
+            NAMESPACE, Outcome, Scheme,
             connected::{ConnectedPlan, TERM_LENGTH_BOUNDARIES, connected_input},
+            run_simulation,
             strategy::StrategyChoice,
         },
-        FnDsa512, Sha256Digest, Simplex, SimplexFnDsa, fn_dsa,
+        Ed25519PublicKey, FnDsa512, RoundRobin, Sha256Digest, Simplex, SimplexFnDsa, SimplexSlhDsa,
+        SimplexWotsC, SlhDsaBlake3_128f, WotsCBlake3W16, WotsCEpoch, fn_dsa, round_robin, slh_dsa,
+        wots_c, wots_c_slots_left,
     };
     use crate::{
         Handoff,
@@ -231,7 +397,8 @@ mod tests {
         types::{Epoch, Round, TermLength, View, ViewDelta},
     };
     use arbitrary::{Arbitrary as _, Unstructured};
-    use commonware_cryptography::certificate::{Attestation, Scheme as _};
+    use commonware_cryptography::certificate::{Attestation, Scheme as _, mocks::Fixture};
+    use commonware_cryptography_wots_c::consensus::{Epoch2p4Roots2, EpochConfig as _};
     use commonware_invariants::minifuzz;
     use commonware_macros::{test_group, test_traced};
     use commonware_parallel::Sequential;
@@ -366,6 +533,126 @@ mod tests {
             .expect("a signer signs");
         assert!(!verifies(&fresh.verifier, &attestation));
         assert!(verifies(&other.verifier, &attestation));
+    }
+
+    /// SLH-DSA fixtures come from a seed fixed by the validator count, whatever the input's
+    /// randomness and whether the fixture was cached, and draw nothing from the input's
+    /// randomness.
+    #[test]
+    fn test_slh_dsa_fixture_ignores_input() {
+        const N: u32 = 4;
+        let fresh =
+            slh_dsa::fixture::<SlhDsaBlake3_128f, _>(&mut TestRng::new(u64::from(N)), NAMESPACE, N);
+        let subject = Subject::<Sha256Digest>::Nullify {
+            round: Round::new(Epoch::new(0), View::new(1)),
+        };
+        for seed in [0, 1] {
+            let (fixture, next) =
+                deterministic::Runner::seeded(seed).start(|mut context| async move {
+                    let fixture = SimplexSlhDsa::fixture(&mut context, NAMESPACE, N);
+                    (fixture, context.next_u64())
+                });
+            let untouched = deterministic::Runner::seeded(seed)
+                .start(|mut context| async move { context.next_u64() });
+            assert_eq!(
+                next, untouched,
+                "the fixture drew from the input's randomness"
+            );
+            assert_eq!(fixture.participants, fresh.participants);
+            let attestation = fixture.schemes[0]
+                .sign::<Sha256Digest>(subject)
+                .expect("a signer signs");
+            assert!(fresh.verifier.verify_attestation::<_, Sha256Digest>(
+                &mut test_rng(),
+                subject,
+                &attestation,
+                &Sequential,
+            ));
+        }
+    }
+
+    /// WOTS+C fixtures come from a seed fixed by the validator count and draw nothing from the
+    /// input's randomness. Every fixture starts its signers at slot zero, also after an earlier
+    /// fixture spent slots, so a run signs as its replay in a fresh process does.
+    #[test]
+    fn test_wots_c_fixture_starts_fresh() {
+        const N: u32 = 4;
+        let slots = u64::try_from(WotsCEpoch::SLOTS).unwrap();
+        let subject = Subject::<Sha256Digest>::Nullify {
+            round: Round::new(Epoch::new(0), View::new(1)),
+        };
+        let mut first = Vec::new();
+        for seed in [0, 1] {
+            let (fixture, next) =
+                deterministic::Runner::seeded(seed).start(|mut context| async move {
+                    let fixture = SimplexWotsC::fixture(&mut context, NAMESPACE, N);
+                    (fixture, context.next_u64())
+                });
+            let untouched = deterministic::Runner::seeded(seed)
+                .start(|mut context| async move { context.next_u64() });
+            assert_eq!(
+                next, untouched,
+                "the fixture drew from the input's randomness"
+            );
+            assert_eq!(SimplexWotsC::slots_left(&fixture.verifier), None);
+            for (index, scheme) in fixture.schemes.iter().enumerate() {
+                assert_eq!(SimplexWotsC::slots_left(scheme), Some(slots));
+                let attestation = scheme
+                    .sign::<Sha256Digest>(subject)
+                    .expect("a signer signs");
+                assert_eq!(SimplexWotsC::slots_left(scheme), Some(slots - 1));
+                assert!(fixture.verifier.verify_attestation::<_, Sha256Digest>(
+                    &mut test_rng(),
+                    subject,
+                    &attestation,
+                    &Sequential,
+                ));
+                match first.get(index) {
+                    Some(earlier) => assert_eq!(&attestation, earlier),
+                    None => first.push(attestation),
+                }
+            }
+        }
+    }
+
+    /// A WOTS+C committee with 16 one-time slots per validator.
+    struct SimplexWotsCSmall;
+
+    impl Simplex for SimplexWotsCSmall {
+        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
+        type Elector = RoundRobin;
+
+        fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+            round_robin(term_length, optimistic_views)
+        }
+
+        fn fixture(
+            context: &mut deterministic::Context,
+            namespace: &[u8],
+            n: u32,
+        ) -> Fixture<Self::Scheme> {
+            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(context, namespace, n)
+        }
+
+        fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
+            wots_c_slots_left(scheme)
+        }
+    }
+
+    /// Planted fault: with too few slots to finalize the required containers, a connected run
+    /// ends as `Outcome::SlotsExhausted` instead of waiting forever, and the same input with
+    /// the fuzzing budget finalizes.
+    #[test]
+    fn test_wots_c_exhaustion_ends_run() {
+        const CONTAINERS: u64 = 3 * Epoch2p4Roots2::SLOTS as u64;
+        for mode in [Mode::Standard, Mode::Twin] {
+            let input = connected_input(SEED, CONTAINERS, TermLength::ONE);
+            assert_eq!(
+                run_simulation::<SimplexWotsCSmall>(input.clone(), mode),
+                Outcome::SlotsExhausted
+            );
+            assert_eq!(Scheme::WotsC.run(input, mode), Outcome::Finalized);
+        }
     }
 
     /// The FN-DSA container bound maps drawn inputs into the bound and keeps the fault window

@@ -6,7 +6,7 @@ use commonware_consensus::{
         mocks::reporter::Reporter,
         scheme,
         scheme::Scheme,
-        types::{Activity, Proposal},
+        types::{Activity, Finalize, Notarize, Nullify, Proposal},
     },
     types::{Attributable, Epoch, Round, TermLength, View, ViewDelta},
 };
@@ -15,7 +15,7 @@ use commonware_consensus_fuzz_core::{
     durability::{ReportedArtifacts, check_reported_durable},
     reach,
     simplex::Simplex,
-    simplex_audit::{AutomatonEvent, Completion, Event, RecordingReporter, summaries},
+    simplex_audit::{AuditLog, AutomatonEvent, Completion, Event, RecordingReporter, summaries},
     types::{Finalization, Notarization, Nullification, ReplicaState},
 };
 use commonware_cryptography::{
@@ -4049,9 +4049,133 @@ where
         .collect()
 }
 
+/// What one vote signature signed: its kind and its proposal or round.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SignedSubject {
+    Notarize(Proposal<Sha256Digest>),
+    Finalize(Proposal<Sha256Digest>),
+    Nullify(Round),
+}
+
+/// The one-time slots of `activity`'s signatures, with their signers and what they signed.
+fn spent_slots<P: Simplex>(
+    activity: &Activity<P::Scheme, Sha256Digest>,
+) -> Vec<(Participant, u64, SignedSubject)> {
+    let vote = |attestation: &certificate::Attestation<P::Scheme>, subject| {
+        attestation
+            .signature
+            .get()
+            .and_then(P::signature_slot)
+            .map(|slot| (attestation.signer, slot, subject))
+            .into_iter()
+            .collect()
+    };
+    let certificate = |certificate, subject: SignedSubject| {
+        P::certificate_slots(certificate)
+            .into_iter()
+            .map(|(signer, slot)| (signer, slot, subject.clone()))
+            .collect()
+    };
+    match activity {
+        Activity::Notarize(notarize) => vote(
+            &notarize.attestation,
+            SignedSubject::Notarize(notarize.proposal.clone()),
+        ),
+        Activity::Finalize(finalize) => vote(
+            &finalize.attestation,
+            SignedSubject::Finalize(finalize.proposal.clone()),
+        ),
+        Activity::Nullify(nullify) => {
+            vote(&nullify.attestation, SignedSubject::Nullify(nullify.round))
+        }
+        Activity::Notarization(notarization) | Activity::Certification(notarization) => {
+            certificate(
+                &notarization.certificate,
+                SignedSubject::Notarize(notarization.proposal.clone()),
+            )
+        }
+        Activity::Finalization(finalization) => certificate(
+            &finalization.certificate,
+            SignedSubject::Finalize(finalization.proposal.clone()),
+        ),
+        Activity::Nullification(nullification) => certificate(
+            &nullification.certificate,
+            SignedSubject::Nullify(nullification.round),
+        ),
+        // A peer that records evidence does not report its votes on their own, so evidence
+        // may hold the only copy of a vote.
+        Activity::ConflictingNotarize(evidence) => {
+            let (first, second): (Notarize<_, _>, Notarize<_, _>) = evidence_votes(evidence);
+            [first, second]
+                .into_iter()
+                .flat_map(|notarize| spent_slots::<P>(&Activity::Notarize(notarize)))
+                .collect()
+        }
+        Activity::ConflictingFinalize(evidence) => {
+            let (first, second): (Finalize<_, _>, Finalize<_, _>) = evidence_votes(evidence);
+            [first, second]
+                .into_iter()
+                .flat_map(|finalize| spent_slots::<P>(&Activity::Finalize(finalize)))
+                .collect()
+        }
+        Activity::NullifyFinalize(evidence) => {
+            let (nullify, finalize): (Nullify<_>, Finalize<_, _>) = evidence_votes(evidence);
+            let mut slots = spent_slots::<P>(&Activity::Nullify(nullify));
+            slots.extend(spent_slots::<P>(&Activity::Finalize(finalize)));
+            slots
+        }
+    }
+}
+
+/// The two votes of conflict evidence, which encodes as the two votes back to back.
+fn evidence_votes<A: Read<Cfg = ()>, B: Read<Cfg = ()>>(evidence: &impl Encode) -> (A, B) {
+    let mut bytes = evidence.encode();
+    let first = A::read_cfg(&mut bytes, &()).expect("evidence starts with a vote");
+    let second = B::read_cfg(&mut bytes, &()).expect("evidence ends with a vote");
+    (first, second)
+}
+
+/// Panics with `ONE-TIME-SLOT violated` if one signer spent one one-time slot on two
+/// different subjects, from every valid vote, certificate and piece of conflict evidence in
+/// `logs`. A second message under one one-time key reveals enough of it to forge a third. A
+/// retry of a vote resends the same signature on the same subject, which is allowed. Returns
+/// how many signatures it checked: none for a scheme without one-time slots.
+pub fn check_one_time_slots<P: Simplex>(logs: &[AuditLog<P::Scheme, Sha256Digest>]) -> usize {
+    let mut checked = 0;
+    let mut spent: BTreeMap<(Participant, u64), SignedSubject> = BTreeMap::new();
+    for log in logs {
+        for recorded in log.events() {
+            let Event::Activity {
+                valid: true,
+                activity,
+            } = recorded.event
+            else {
+                continue;
+            };
+            for (signer, slot, subject) in spent_slots::<P>(&activity) {
+                checked += 1;
+                match spent.entry((signer, slot)) {
+                    Entry::Vacant(entry) => {
+                        entry.insert(subject);
+                    }
+                    Entry::Occupied(entry) => assert!(
+                        *entry.get() == subject,
+                        "ONE-TIME-SLOT violated: participant {signer} spent slot {slot} on \
+                         {:?} and on {subject:?}",
+                        entry.get(),
+                    ),
+                }
+            }
+        }
+    }
+    checked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus_fuzz_core::{EPOCH, NAMESPACE, simplex::SimplexWotsC};
+    use commonware_runtime::Supervisor as _;
 
     #[test]
     fn blocks_that_name_a_byzantine_participant_return() {
@@ -4340,9 +4464,10 @@ mod tests {
             mocks::reporter::Config as ReporterConfig,
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
             types::{
-                ConflictingNotarize, Context, Finalization as SimplexFinalization, Finalize,
-                Notarization as SimplexNotarization, Notarize,
-                Nullification as SimplexNullification, Nullify, Proposal,
+                ConflictingFinalize, ConflictingNotarize, Context,
+                Finalization as SimplexFinalization, Finalize, Notarization as SimplexNotarization,
+                Notarize, Nullification as SimplexNullification, Nullify, NullifyFinalize,
+                Proposal,
             },
         },
         types::{Epoch, Round, View, ViewDelta},
@@ -9195,5 +9320,134 @@ mod tests {
             message.contains("conflicting quorum notarizations in view 3"),
             "wrong invariant fired: {message}"
         );
+    }
+
+    /// The audit logs of two reporters of a WOTS+C committee: the first holds `first`, the
+    /// second `second`, each signed by participant 1.
+    fn wots_c_logs(
+        first: impl FnOnce(
+            &[<SimplexWotsC as Simplex>::Scheme],
+        ) -> Vec<Activity<<SimplexWotsC as Simplex>::Scheme, Sha256Digest>>,
+        second: impl FnOnce(
+            &[<SimplexWotsC as Simplex>::Scheme],
+        ) -> Vec<Activity<<SimplexWotsC as Simplex>::Scheme, Sha256Digest>>,
+    ) -> Vec<AuditLog<<SimplexWotsC as Simplex>::Scheme, Sha256Digest>> {
+        deterministic::Runner::default().start(|mut context| async move {
+            let (participants, schemes) = SimplexWotsC::setup(&mut context, NAMESPACE, 4);
+            let mut logs = Vec::new();
+            for (observer, activities) in [(2, first(&schemes)), (3, second(&schemes))] {
+                let mut reporter = RecordingReporter::<_, _, RoundRobin, Sha256Digest>::new(
+                    context.child("reporter"),
+                    participants[observer].clone(),
+                    0,
+                    ReporterConfig {
+                        participants: participants
+                            .as_slice()
+                            .try_into()
+                            .expect("public keys are unique"),
+                        scheme: schemes[observer].clone(),
+                        elector: RoundRobin::default(),
+                    },
+                );
+                for activity in activities {
+                    reporter.report(activity);
+                }
+                logs.push(reporter.audit());
+            }
+            logs
+        })
+    }
+
+    fn wots_c_nullify(
+        scheme: &<SimplexWotsC as Simplex>::Scheme,
+        view: u64,
+    ) -> Activity<<SimplexWotsC as Simplex>::Scheme, Sha256Digest> {
+        let round = Round::new(Epoch::new(EPOCH), View::new(view));
+        Activity::Nullify(Nullify::sign::<Sha256Digest>(scheme, round).expect("signs"))
+    }
+
+    fn wots_c_proposal(view: u64, payload: u8) -> Proposal<Sha256Digest> {
+        Proposal::new(
+            Round::new(Epoch::new(EPOCH), View::new(view)),
+            View::new(view - 1),
+            digest(payload),
+        )
+    }
+
+    /// Each vote of conflict evidence is checked: three pieces of evidence carry six slots.
+    #[test]
+    fn the_votes_of_conflict_evidence_are_checked() {
+        let logs = wots_c_logs(
+            |schemes| {
+                let signer = &schemes[1];
+                let notarize =
+                    |payload| Notarize::sign(signer, wots_c_proposal(1, payload)).expect("signs");
+                let finalize = |view, payload| {
+                    Finalize::sign(signer, wots_c_proposal(view, payload)).expect("signs")
+                };
+                let nullify = Nullify::sign::<Sha256Digest>(
+                    signer,
+                    Round::new(Epoch::new(EPOCH), View::new(3)),
+                )
+                .expect("signs");
+                vec![
+                    Activity::ConflictingNotarize(ConflictingNotarize::new(
+                        notarize(0xA),
+                        notarize(0xB),
+                    )),
+                    Activity::ConflictingFinalize(ConflictingFinalize::new(
+                        finalize(2, 0xA),
+                        finalize(2, 0xB),
+                    )),
+                    Activity::NullifyFinalize(NullifyFinalize::new(nullify, finalize(3, 0xA))),
+                ]
+            },
+            |_| Vec::new(),
+        );
+        assert_eq!(check_one_time_slots::<SimplexWotsC>(&logs), 6);
+    }
+
+    /// A reuse that a log holds only inside conflict evidence violates.
+    #[test]
+    #[should_panic(expected = "ONE-TIME-SLOT violated: participant 1 spent slot 0")]
+    fn a_reuse_inside_conflict_evidence_violates() {
+        let logs = wots_c_logs(
+            |schemes| {
+                let rebuilt = SimplexWotsC::restart_scheme(&schemes[1], NAMESPACE);
+                vec![Activity::ConflictingNotarize(ConflictingNotarize::new(
+                    Notarize::sign(&schemes[1], wots_c_proposal(1, 0xA)).expect("signs"),
+                    Notarize::sign(&rebuilt, wots_c_proposal(1, 0xB)).expect("signs"),
+                ))]
+            },
+            |_| Vec::new(),
+        );
+        check_one_time_slots::<SimplexWotsC>(&logs);
+    }
+
+    /// A retried nullify resends its signature on the same round, which uses its slot once.
+    #[test]
+    fn a_retried_vote_spends_its_slot_once() {
+        let logs = wots_c_logs(
+            |schemes| {
+                let vote = wots_c_nullify(&schemes[1], 1);
+                vec![vote.clone(), vote]
+            },
+            |schemes| vec![wots_c_nullify(&schemes[1], 2)],
+        );
+        assert_eq!(check_one_time_slots::<SimplexWotsC>(&logs), 3);
+    }
+
+    /// A signer rebuilt with every slot unspent signs another round with a slot it spent.
+    #[test]
+    #[should_panic(expected = "ONE-TIME-SLOT violated: participant 1 spent slot 0")]
+    fn one_slot_on_two_rounds_violates() {
+        let logs = wots_c_logs(
+            |schemes| vec![wots_c_nullify(&schemes[1], 1)],
+            |schemes| {
+                let rebuilt = SimplexWotsC::restart_scheme(&schemes[1], NAMESPACE);
+                vec![wots_c_nullify(&rebuilt, 2)]
+            },
+        );
+        check_one_time_slots::<SimplexWotsC>(&logs);
     }
 }

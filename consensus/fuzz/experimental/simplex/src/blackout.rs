@@ -28,6 +28,17 @@
 //! to `T`, within [`LIVENESS_WINDOW`] (`blackout-liveness`). The run then settles and applies
 //! the crash-fault runner's safety checks to every live validator (`blackout-safety`).
 //!
+//! The WOTS+C variant ([`fuzz_wots_c`]) runs the same script on one-time signatures, and a
+//! restart rebuilds the signer from its seed with every slot unspent, so the restarted
+//! validator knows the slots it spent only from its journal. At the end, after the liveness
+//! check, no signer may have spent one slot on two different subjects
+//! (`ONE-TIME-SLOT violated`, [`check_one_time_slots`]). A slot spent on a vote that never
+//! reached the journal was never published, so its reuse is not observable; a journaled
+//! nullify that is retried resends its own signature. A live validator that spends its last
+//! slot stops voting, so a run whose liveness window passes while fewer than a quorum of live
+//! validators have slots left ends as [`Report::slots_exhausted`] instead of a liveness
+//! failure, still checked for safety. While a quorum still has slots, a missed window fails.
+//!
 //! Not asserted: a recovery time, liveness during or between blackouts, Byzantine
 //! validators, storage loss, other schemes, and the layers above the engine.
 
@@ -39,7 +50,11 @@ use crate::{
         watch::Checker,
     },
     evidence,
-    mallory::runner::{FinalizationClock, StepBoundary, liveness_target, wait_for_step_boundary},
+    invariants::check_one_time_slots,
+    mallory::{
+        lifecycle::{abort_tasks, amnesia_partition},
+        runner::{FinalizationClock, StepBoundary, liveness_target, wait_for_step_boundary},
+    },
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_consensus::{
@@ -51,11 +66,11 @@ use commonware_consensus::{
     types::{TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    BlockFilterChoice, CertifyChoice, N4F0C4, PublicKeyOf, ReporterWiring,
+    BlockFilterChoice, CertifyChoice, N4F0C4, NAMESPACE, PublicKeyOf, ReporterWiring,
     build_validator_with_reporter, clog,
     durability::JournalFrontier,
     gray_failure, setup_network, setup_network_with_keys,
-    simplex::{Simplex, SimplexCertificateMock},
+    simplex::{Simplex, SimplexCertificateMock, SimplexWotsC},
     simplex_audit::ReporterRecords,
     slow, state_bounds,
     strategy::StrategyChoice,
@@ -63,10 +78,10 @@ use commonware_consensus_fuzz_core::{
     utils::Partition,
     yielding_sync,
 };
-use commonware_cryptography::sha256::Digest as Sha256Digest;
+use commonware_cryptography::{certificate::Scheme as _, sha256::Digest as Sha256Digest};
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_runtime::{Clock, Metrics as _, Supervisor as _, deterministic};
-use commonware_utils::{FuzzRng, NZUsize, channel::ring, probability};
+use commonware_utils::{Faults as _, FuzzRng, N3f1, NZUsize, channel::ring, probability};
 use futures::future::join_all;
 use rand::RngExt as _;
 use std::{
@@ -274,6 +289,9 @@ pub struct Report {
     /// participant 0 absent, every live validator crashed, and `all_nullified`
     /// in some blackout.
     pub full_restart_after_nullify: bool,
+    /// The liveness window passed while fewer than a quorum of live validators had one-time
+    /// slots left, so liveness was not asserted: `recovery` is then the whole wait.
+    pub slots_exhausted: bool,
 }
 
 /// A fault planted at the observation boundary of an invariant, for negative
@@ -293,6 +311,11 @@ pub enum Plant {
     /// Right before `validator` is restarted in the first blackout, its reporter gets
     /// an own nullify at a view the run cannot reach.
     UndurableVote {
+        validator: usize,
+    },
+    /// In the first blackout, `validator` restarts on an empty partition: it forgets its
+    /// journal, so a scheme with one-time slots signs from slot zero again.
+    AmnesiacRestart {
         validator: usize,
     },
 }
@@ -447,14 +470,25 @@ pub fn fuzz(input: FuzzInput) {
     run(input);
 }
 
+/// The fuzz entry of the WOTS+C variant.
+pub fn fuzz_wots_c(input: FuzzInput) {
+    let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    run_inner::<SimplexWotsC>(input, Plant::None, false);
+}
+
 /// Run one scenario and return its report.
 pub fn run(input: FuzzInput) -> Report {
-    run_inner(input, Plant::None, false).0
+    run_inner::<SimplexCertificateMock>(input, Plant::None, false).0
 }
 
 /// [`run`] with a planted fault, also returning every [`Observation`].
 pub fn run_observed(input: FuzzInput, plant: Plant) -> (Report, Vec<Observed>) {
-    run_inner(input, plant, true)
+    run_inner::<SimplexCertificateMock>(input, plant, true)
+}
+
+/// [`run_observed`] on WOTS+C.
+pub fn run_wots_c_observed(input: FuzzInput, plant: Plant) -> (Report, Vec<Observed>) {
+    run_inner::<SimplexWotsC>(input, plant, true)
 }
 
 /// The shared constructors' input for this scenario: four participants, connected,
@@ -584,11 +618,8 @@ impl<K: commonware_utils::Array> Links<K> {
     }
 }
 
-/// The backend of every blackout run.
-type P = SimplexCertificateMock;
-
 /// What a crash-stopped validator carries across the runtime crash.
-struct CrashedValidator {
+struct CrashedValidator<P: Simplex> {
     idx: usize,
     partition: String,
     generation: u32,
@@ -597,11 +628,11 @@ struct CrashedValidator {
 }
 
 /// What a blackout run carries across its runtime crash.
-struct BlackoutCarry {
+struct BlackoutCarry<P: Simplex> {
     recorder: Recorder,
     participants: Vec<PublicKeyOf<P>>,
     schemes: Vec<<P as Simplex>::Scheme>,
-    validators: Vec<CrashedValidator>,
+    validators: Vec<CrashedValidator<P>>,
     latest: Vec<u64>,
     blackout_reports: Vec<BlackoutReport>,
     /// The blackout whose crash crashed the runtime.
@@ -619,18 +650,18 @@ struct BlackoutCarry {
 /// goes on with its downtime and restarts, which open the partitions the crash left. Every
 /// other blackout stays inside a runtime, and a run that arms a clog, gray-failure or slow
 /// plan never crashes its runtime.
-fn run_inner(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
+fn run_inner<P: Simplex>(input: FuzzInput, plant: Plant, observe: bool) -> (Report, Vec<Observed>) {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let executor = deterministic::Runner::new(deterministic::Config::new().with_rng(rng));
     torn_crash::run(executor, |context, carry| {
-        blackout_phase(context, input.clone(), plant, observe, carry)
+        blackout_phase::<P>(context, input.clone(), plant, observe, carry)
     })
 }
 
 /// Brings `clock` up to every finalization the `live` reporters recorded. A monitor holds
 /// only the last view its reporter sent, and a reporter sends a finalization it admits
 /// after a higher one too, so the drained monitors can sit below what was reported.
-fn settle_frontier(
+fn settle_frontier<P: Simplex>(
     clock: &mut FinalizationClock,
     reporters: &HashMap<usize, ChaosReporter<P>>,
     live: &[usize],
@@ -645,13 +676,13 @@ fn settle_frontier(
 
 /// One runtime of a blackout run: the whole run, or the part before or after the runtime
 /// crash.
-async fn blackout_phase(
+async fn blackout_phase<P: Simplex>(
     mut context: deterministic::Context,
     input: FuzzInput,
     plant: Plant,
     observe: bool,
-    carry: Option<BlackoutCarry>,
-) -> Phase<BlackoutCarry, (Report, Vec<Observed>)> {
+    carry: Option<BlackoutCarry<P>>,
+) -> Phase<BlackoutCarry<P>, (Report, Vec<Observed>)> {
     let base = base_input(input.raw_bytes.clone());
     let live = live_validators(input.absent);
     let term_length = P::effective_term_length(base.term_length);
@@ -839,7 +870,7 @@ async fn blackout_phase(
             // The connected run lasts until every validator of the crash set
             // finalizes the blackout's views past the frontier at the previous
             // heal, or until its fallback.
-            settle_frontier(&mut clock, &reporters, &live);
+            settle_frontier::<P>(&mut clock, &reporters, &live);
             let healed_at = live.iter().map(|&i| clock.latest[i]).max().unwrap_or(0);
             let views = blackout.lead_in_views();
             #[cfg(test)]
@@ -868,7 +899,7 @@ async fn blackout_phase(
                     }
                 }
             }
-            settle_frontier(&mut clock, &reporters, &live);
+            settle_frontier::<P>(&mut clock, &reporters, &live);
             let crashed_with_state = crash_set.iter().all(|&i| clock.latest[i] > healed_at);
             links.isolate(&mut recorder, &context).await;
             context
@@ -910,7 +941,7 @@ async fn blackout_phase(
                 // The monitors' queued finalizations die with the runtime, and
                 // the next runtime's reporters subscribe from view zero, so the
                 // carried frontier must hold every finalization reported so far.
-                settle_frontier(&mut clock, &reporters, &live);
+                settle_frontier::<P>(&mut clock, &reporters, &live);
                 let baseline = live.iter().map(|&i| clock.latest[i]).max().unwrap_or(0);
                 let waiting = yielding_sync::waiting();
                 recorder.push(
@@ -1010,16 +1041,28 @@ async fn blackout_phase(
                             participants_ref[validator].clone(),
                         );
                     }
-                    restart_durable::<P>(
-                        &mut mv,
-                        context_ref,
-                        &mut oracle,
-                        participants_ref,
-                        relay_ref,
-                        base_ref,
-                        Duration::ZERO,
-                    )
-                    .await;
+                    if index == 0 && plant == (Plant::AmnesiacRestart { validator: i }) {
+                        restart_amnesiac::<P>(
+                            &mut mv,
+                            context_ref,
+                            &mut oracle,
+                            participants_ref,
+                            relay_ref,
+                            base_ref,
+                        )
+                        .await;
+                    } else {
+                        restart_durable::<P>(
+                            &mut mv,
+                            context_ref,
+                            &mut oracle,
+                            participants_ref,
+                            relay_ref,
+                            base_ref,
+                            Duration::ZERO,
+                        )
+                        .await;
+                    }
                     (i, mv, started, context_ref.current())
                 }
             })
@@ -1066,7 +1109,7 @@ async fn blackout_phase(
         _silenced = Some(sender);
     }
     let live_set: HashSet<usize> = live.iter().copied().collect();
-    settle_frontier(&mut clock, &reporters, &live);
+    settle_frontier::<P>(&mut clock, &reporters, &live);
     let max_baseline = clock.baseline(&live_set);
     let target = liveness_target(REQUIRED_CONTAINERS, max_baseline);
     let healed = context.current();
@@ -1080,6 +1123,7 @@ async fn blackout_phase(
     );
 
     let mut crossed: HashMap<usize, SystemTime> = HashMap::new();
+    let mut slots_exhausted = false;
     loop {
         clock.drain();
         for &i in &live {
@@ -1113,6 +1157,17 @@ async fn blackout_phase(
             .await,
             StepBoundary::Timeout
         ) {
+            // A validator without slots no longer votes, but it still learns finalizations
+            // from the certificates of the others, so only the loss of a voting quorum
+            // excuses the missed target.
+            let voting = live
+                .iter()
+                .filter(|&i| P::slots_left(managed[i].scheme()) != Some(0))
+                .count();
+            if voting < N3f1::quorum(PARTICIPANTS) as usize {
+                slots_exhausted = true;
+                break;
+            }
             clock.drain();
             let mut diag = String::new();
             for &i in &live {
@@ -1148,11 +1203,15 @@ async fn blackout_phase(
             );
         }
     }
-    let last = crossed
-        .values()
-        .copied()
-        .max()
-        .expect("every live validator crossed");
+    let last = if slots_exhausted {
+        context.current()
+    } else {
+        crossed
+            .values()
+            .copied()
+            .max()
+            .expect("every live validator crossed")
+    };
     let recovery = last
         .duration_since(healed)
         .expect("a crossing never precedes the heal");
@@ -1177,6 +1236,16 @@ async fn blackout_phase(
     }
 
     let live_reporters: Vec<ChaosReporter<P>> = live.iter().map(|i| reporters[i].clone()).collect();
+    if schemes.iter().any(|scheme| scheme.is_stateful()) {
+        let logs: Vec<_> = live_reporters
+            .iter()
+            .map(|reporter| reporter.audit())
+            .collect();
+        assert!(
+            check_one_time_slots::<P>(&logs) > 0,
+            "ONE-TIME-SLOT blind: the check saw no signature"
+        );
+    }
     let mut checker = Checker::new();
     check_safety::<P>(
         &mut checker,
@@ -1201,8 +1270,58 @@ async fn blackout_phase(
         max_baseline,
         recovery,
         full_restart_after_nullify,
+        slots_exhausted,
     };
     Phase::Done((report, recorder.events))
+}
+
+/// Restarts `mv` as [`restart_durable`] does, but on an empty partition, for
+/// [`Plant::AmnesiacRestart`]. It keeps its reporter, so its history before the crash still
+/// reaches the end checks.
+async fn restart_amnesiac<P: Simplex>(
+    mv: &mut ChaosValidator<P>,
+    context: &deterministic::Context,
+    oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
+    input: &commonware_consensus_fuzz_core::FuzzInput,
+) {
+    abort_tasks(mv).await;
+    let validator = mv.validator().clone();
+    let mut fresh =
+        commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
+            .await;
+    let (pending, recovered, resolver) = fresh
+        .remove(&validator)
+        .expect("blackout harness: re-registration returned no channels");
+    let rebuilt = build_validator_with_reporter::<P, P::Elector, _, _, _, _, _, _, _>(
+        Some(mv.reporter()),
+        context
+            .child("validator")
+            .with_attribute("public_key", &validator),
+        oracle,
+        participants,
+        P::restart_scheme(mv.scheme(), NAMESPACE),
+        validator.clone(),
+        P::elector(
+            P::effective_term_length(input.term_length),
+            input.optimistic_views,
+        ),
+        relay.clone(),
+        LEADER_TIMEOUT,
+        CERTIFICATION_TIMEOUT,
+        input.mailbox_size,
+        input.forwarding,
+        amnesia_partition(&validator, mv.generation().wrapping_add(1)),
+        pending,
+        recovered,
+        resolver,
+        input.certify,
+        input.handoff,
+        input.reporting,
+    );
+    mv.adopt(rebuilt);
+    mv.reporter().set_generation(mv.generation());
 }
 
 #[cfg(test)]
@@ -1210,13 +1329,35 @@ mod tests {
     use super::*;
     use commonware_consensus::{
         Reporter as _,
-        simplex::types::{Activity, Finalization, Finalize, Proposal},
-        types::{Epoch, Round},
+        simplex::{
+            elector::RoundRobin,
+            scheme::wots_c,
+            types::{Activity, Finalization, Finalize, Proposal},
+        },
+        types::{Epoch, Participant, Round},
     };
-    use commonware_consensus_fuzz_core::EPOCH;
+    use commonware_consensus_fuzz_core::{
+        EPOCH,
+        simplex::{
+            WotsCEpoch, WotsCKeys, wots_c_certificate_slots, wots_c_signature_slot,
+            wots_c_slots_left,
+        },
+    };
+    use commonware_cryptography::{
+        certificate::Roster as _, ed25519::PublicKey as Ed25519PublicKey,
+    };
+    use commonware_cryptography_wots_c::{
+        WotsCBlake3W16,
+        consensus::{
+            Certificate as WotsCCertificate, Epoch2p4Roots2, EpochConfig as _, VoteSignature,
+        },
+    };
     use commonware_parallel::Sequential;
     use commonware_runtime::Runner as _;
     use commonware_utils::non_empty;
+
+    /// The backend of the certificate mock runs.
+    type P = SimplexCertificateMock;
 
     /// The longest the links' removal takes after the connected run.
     const UNLINK: Duration = Duration::from_millis(20);
@@ -1342,8 +1483,175 @@ mod tests {
                 monitors: vec![(me, monitor)],
             };
             let reporters = HashMap::from([(me, reporter)]);
-            settle_frontier(&mut clock, &reporters, &[me]);
+            settle_frontier::<P>(&mut clock, &reporters, &[me]);
             assert_eq!(clock.latest[me], 3, "the frontier lost view 3");
         });
+    }
+
+    /// One blackout that crashes the validators of `crash_mask` after a connected run of
+    /// two views.
+    fn wots_c_input(crash_mask: u8) -> FuzzInput {
+        FuzzInput {
+            raw_bytes: vec![7; 8],
+            absent: true,
+            latency_ms: 10,
+            jitter_ms: 10,
+            blackouts: vec![Blackout {
+                start_ms: 2 * START_MS_PER_VIEW,
+                isolate_ms: 500,
+                crash_mask,
+                down_ms: 100,
+                stagger_ms: 0,
+                relink_first: true,
+            }],
+        }
+    }
+
+    /// A WOTS+C blackout of every live validator restarts each on a signer with every slot
+    /// unspent, the cluster finalizes again, and the slot check passes.
+    #[test]
+    fn a_wots_c_blackout_restarts_on_fresh_signers() {
+        let (report, events) = run_wots_c_observed(wots_c_input(0), Plant::None);
+        assert!(report.blackouts[0].crashed_with_state, "{report:?}");
+        assert!(!report.slots_exhausted, "{report:?}");
+        let restarted: Vec<usize> = events
+            .iter()
+            .filter_map(|event| match event.what {
+                Observation::Restarted { validator, .. } => Some(validator),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(restarted, live_validators(true));
+    }
+
+    /// Planted fault: a WOTS+C validator that restarts on an empty partition signs from slot
+    /// zero again, and the slot check catches the reuse.
+    #[test]
+    #[should_panic(expected = "ONE-TIME-SLOT violated")]
+    fn an_amnesiac_wots_c_restart_reuses_a_slot() {
+        run_wots_c_observed(wots_c_input(0b001), Plant::AmnesiacRestart { validator: 1 });
+    }
+
+    /// A WOTS+C committee with 16 one-time slots per validator.
+    struct SimplexWotsCSmall;
+
+    impl Simplex for SimplexWotsCSmall {
+        type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, Epoch2p4Roots2>;
+        type Elector = RoundRobin;
+
+        fn elector(_term_length: TermLength, _optimistic_views: ViewDelta) -> Self::Elector {
+            RoundRobin::default()
+        }
+
+        fn setup(
+            _context: &mut deterministic::Context,
+            namespace: &[u8],
+            n: u32,
+        ) -> (Vec<Ed25519PublicKey>, Vec<Self::Scheme>) {
+            let keys = WotsCKeys::<Epoch2p4Roots2>::generate(n);
+            (keys.participants(), keys.signers(namespace))
+        }
+
+        fn restart_scheme(scheme: &Self::Scheme, namespace: &[u8]) -> Self::Scheme {
+            let n = u32::try_from(scheme.participants().len()).expect("participants fit in u32");
+            WotsCKeys::<Epoch2p4Roots2>::generate(n).restart(scheme, namespace)
+        }
+
+        fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
+            wots_c_slots_left(scheme)
+        }
+
+        fn signature_slot(
+            signature: &VoteSignature<WotsCBlake3W16, Epoch2p4Roots2>,
+        ) -> Option<u64> {
+            Some(wots_c_signature_slot(signature))
+        }
+
+        fn certificate_slots(
+            certificate: &WotsCCertificate<WotsCBlake3W16, Epoch2p4Roots2>,
+        ) -> Vec<(Participant, u64)> {
+            wots_c_certificate_slots(certificate)
+        }
+    }
+
+    /// Planted fault: validators with 16 slots spend them all in the connected runs, so no
+    /// fresh finalization follows the last heal, and the run ends as `slots_exhausted`
+    /// instead of a liveness failure.
+    #[test]
+    fn a_wots_c_blackout_that_spends_every_slot_ends_exhausted() {
+        let mut input = wots_c_input(0);
+        input.blackouts[0].start_ms = MAX_START_MS;
+        input.blackouts = vec![input.blackouts[0].clone(); MAX_BLACKOUTS];
+        let (report, _) = run_inner::<SimplexWotsCSmall>(input, Plant::None, false);
+        assert!(report.slots_exhausted, "{report:?}");
+    }
+
+    /// The participant of [`SimplexWotsCLow`] that starts, and restarts, with two slots left.
+    const LOW: usize = 1;
+
+    /// Gives `scheme` two slots left if it signs for [`LOW`].
+    fn lower(scheme: <SimplexWotsC as Simplex>::Scheme) -> <SimplexWotsC as Simplex>::Scheme {
+        if scheme.me().map(|me| usize::from(me.index())) == Some(LOW) {
+            scheme.recover_slot(WotsCEpoch::SLOTS as u64 - 3);
+        }
+        scheme
+    }
+
+    /// [`SimplexWotsC`], except that participant [`LOW`] has two slots left whenever it
+    /// starts: it spends its last slot on its first two votes and then stops voting.
+    struct SimplexWotsCLow;
+
+    impl Simplex for SimplexWotsCLow {
+        type Scheme = <SimplexWotsC as Simplex>::Scheme;
+        type Elector = <SimplexWotsC as Simplex>::Elector;
+
+        fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+            SimplexWotsC::elector(term_length, optimistic_views)
+        }
+
+        fn setup(
+            context: &mut deterministic::Context,
+            namespace: &[u8],
+            n: u32,
+        ) -> (Vec<Ed25519PublicKey>, Vec<Self::Scheme>) {
+            let (participants, schemes) = SimplexWotsC::setup(context, namespace, n);
+            (participants, schemes.into_iter().map(lower).collect())
+        }
+
+        fn restart_scheme(scheme: &Self::Scheme, namespace: &[u8]) -> Self::Scheme {
+            lower(SimplexWotsC::restart_scheme(scheme, namespace))
+        }
+
+        fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
+            SimplexWotsC::slots_left(scheme)
+        }
+
+        fn signature_slot(signature: &VoteSignature<WotsCBlake3W16, WotsCEpoch>) -> Option<u64> {
+            SimplexWotsC::signature_slot(signature)
+        }
+
+        fn certificate_slots(
+            certificate: &WotsCCertificate<WotsCBlake3W16, WotsCEpoch>,
+        ) -> Vec<(Participant, u64)> {
+            SimplexWotsC::certificate_slots(certificate)
+        }
+    }
+
+    /// Planted fault: with all four participants live, one exhausted validator leaves a
+    /// voting quorum, so a silenced validator still fails the liveness check.
+    #[test]
+    #[should_panic(expected = "blackout-liveness")]
+    fn one_exhausted_validator_does_not_excuse_a_missed_finalization() {
+        let mut input = wots_c_input(0);
+        input.absent = false;
+        run_inner::<SimplexWotsCLow>(input, Plant::SilenceFinalizations { validator: 2 }, false);
+    }
+
+    /// Without participant 0, the exhausted validator leaves two of three live validators
+    /// voting, fewer than a quorum, so the run ends as `slots_exhausted`.
+    #[test]
+    fn an_exhausted_validator_in_a_bare_quorum_ends_exhausted() {
+        let (report, _) = run_inner::<SimplexWotsCLow>(wots_c_input(0), Plant::None, false);
+        assert!(report.slots_exhausted, "{report:?}");
     }
 }
