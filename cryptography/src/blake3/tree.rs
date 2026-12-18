@@ -1,15 +1,48 @@
 //! Hash the chunk ranges chosen by a [Strategy] and join their BLAKE3 subtrees.
 
-use super::{Blake3, CoreBlake3, Digest};
+use super::Digest;
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blake3::{
-    CHUNK_LEN,
-    hazmat::{ChainingValue, HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
-};
+use blake3::{CHUNK_LEN, hazmat::ChainingValue};
 use commonware_parallel::Strategy;
 use core::{iter::Peekable, num::NonZeroUsize, ops::Range};
+
+/// Keep the same backend from the first chunk counter to the final root flag.
+pub(crate) trait Backend: Hasher<Digest = Digest> {
+    fn start(offset: u64) -> Self;
+    fn finish(self) -> ChainingValue;
+    fn merge(left: &ChainingValue, right: &ChainingValue, root: bool) -> ChainingValue;
+}
+
+// Both BLAKE3 crates expose the same subtree operations through their hazmat modules.
+macro_rules! impl_backend {
+    ($name:ty, $lib:ident) => {
+        use $lib::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root};
+
+        impl $crate::blake3::tree::Backend for $name {
+            fn start(offset: u64) -> Self {
+                let mut state = Self::default();
+                state.hasher.set_input_offset(offset);
+                state
+            }
+
+            fn finish(self) -> [u8; 32] {
+                self.hasher.finalize_non_root()
+            }
+
+            fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+                if root {
+                    *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+                } else {
+                    merge_subtrees_non_root(left, right, Mode::Hash)
+                }
+            }
+        }
+    };
+}
+
+pub(crate) use impl_backend;
 
 /// The remaining parts and the byte offset of the first one in the message.
 #[derive(Clone, Copy)]
@@ -27,10 +60,9 @@ impl Input<'_> {
         }
     }
 
-    fn subtree(&mut self, mut offset: usize, mut len: usize) -> ChainingValue {
+    fn subtree<H: Backend>(&mut self, mut offset: usize, mut len: usize) -> ChainingValue {
         // Chunk counters start at the subtree's position in the full message.
-        let mut hasher = CoreBlake3::new();
-        hasher.set_input_offset(offset as u64);
+        let mut hasher = H::start(offset as u64);
 
         // A part can span several subtrees or end in the middle of a chunk.
         while len > 0 {
@@ -41,7 +73,7 @@ impl Input<'_> {
             offset += take;
             len -= take;
         }
-        hasher.finalize_non_root()
+        hasher.finish()
     }
 
     /// A batch can cross tree boundaries. Hash the largest aligned subtree
@@ -51,7 +83,7 @@ impl Input<'_> {
     /// ranges     0..5     5..10      10..14
     /// subtrees   4 + 1    1 + 2 + 2  2 + 2
     /// ```
-    fn hash(
+    fn hash<H: Backend>(
         mut self,
         mut range: Range<usize>,
         len: usize,
@@ -64,7 +96,7 @@ impl Input<'_> {
             let count = 1usize << range.start.trailing_zeros().min(range.len().ilog2());
             let offset = range.start * CHUNK_LEN;
             let bytes = (len - offset).min(count * CHUNK_LEN);
-            let value = self.subtree(offset, bytes);
+            let value = self.subtree::<H>(offset, bytes);
             range.start += count;
             (count, value)
         };
@@ -80,7 +112,7 @@ impl Input<'_> {
 }
 
 /// Consume one BLAKE3 subtree from the ordered batch results.
-fn reduce(
+fn reduce<H: Backend>(
     nodes: &mut Peekable<impl Iterator<Item = (usize, ChainingValue)>>,
     chunks: usize,
     root: bool,
@@ -91,27 +123,23 @@ fn reduce(
 
     // The left child is the largest power of two strictly below the parent size.
     let left = 1usize << (chunks - 1).ilog2();
-    let l = reduce(nodes, left, false);
-    let r = reduce(nodes, chunks - left, false);
+    let l = reduce::<H>(nodes, left, false);
+    let r = reduce::<H>(nodes, chunks - left, false);
 
     // Only the final merge sets the BLAKE3 root flag.
-    if root {
-        *merge_subtrees_root(&l, &r, Mode::Hash).as_bytes()
-    } else {
-        merge_subtrees_non_root(&l, &r, Mode::Hash)
-    }
+    H::merge(&l, &r, root)
 }
 
-pub(super) fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
+pub(crate) fn hash_across<H: Backend>(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
     // Aliased parts can have a total length that only the streaming hasher can count.
     let Some(len) = parts
         .iter()
         .try_fold(0usize, |n, part| n.checked_add(part.len()))
     else {
-        return Blake3::hash(parts);
+        return H::hash(parts);
     };
     if len <= CHUNK_LEN {
-        return Blake3::hash(parts);
+        return H::hash(parts);
     }
 
     // Plan over complete chunks. Counting a short tail as a full chunk
@@ -119,7 +147,7 @@ pub(super) fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
     let full = len / CHUNK_LEN;
     strategy.run_batches(full, NonZeroUsize::MIN, len.div_ceil(full), |batches| {
         if batches.is_whole() {
-            return Blake3::hash(parts);
+            return H::hash(parts);
         }
 
         // Locate each batch in one pass over the parts. Workers borrow the message.
@@ -131,11 +159,11 @@ pub(super) fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Digest {
                     (input, range)
                 })
             },
-            |(input, range)| input.hash(range, len),
+            |(input, range)| input.hash::<H>(range, len),
         );
 
         // Batch order is message order, regardless of which worker finished first.
         let mut nodes = batches.into_iter().flatten().peekable();
-        Digest(reduce(&mut nodes, len.div_ceil(CHUNK_LEN), true))
+        Digest(reduce::<H>(&mut nodes, len.div_ceil(CHUNK_LEN), true))
     })
 }

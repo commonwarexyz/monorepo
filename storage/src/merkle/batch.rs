@@ -2826,9 +2826,11 @@ mod tests {
     #[commonware_macros::stability(ALPHA)]
     #[rstest::rstest]
     #[case::sha512(PhantomData::<commonware_cryptography::Sha512>)]
-    #[case::sha3_256(PhantomData::<commonware_cryptography::Sha3_256>)]
-    #[case::keccak256(PhantomData::<commonware_cryptography::Keccak256>)]
-    #[case::blake3(PhantomData::<commonware_cryptography::Blake3>)]
+    #[case::native_sha256(PhantomData::<commonware_cryptography::native::Sha256>)]
+    #[case::native_sha512(PhantomData::<commonware_cryptography::native::Sha512>)]
+    #[case::sha3_256(PhantomData::<commonware_cryptography::native::Sha3_256>)]
+    #[case::keccak256(PhantomData::<commonware_cryptography::native::Keccak256>)]
+    #[case::blake3(PhantomData::<commonware_cryptography::native::Blake3>)]
     fn strided_merkle_roots_match_unbatched<H: commonware_cryptography::Hasher>(
         #[case] _hasher: PhantomData<H>,
         #[values(32, 1016, 1017)] len: usize,

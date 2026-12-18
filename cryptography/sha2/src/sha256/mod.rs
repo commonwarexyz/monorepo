@@ -71,7 +71,7 @@ mod compress;
 mod message;
 mod stream;
 
-pub use batch::hash_many;
+pub use batch::{hash_many, x86_v4c_min_width};
 pub use compress::{IV, compress_many, compress_many_x86_v4c, compress_neon, compress_sha_ni};
 pub use message::{hash, hash_pair_parts, hash_parts};
 pub use stream::Hasher;

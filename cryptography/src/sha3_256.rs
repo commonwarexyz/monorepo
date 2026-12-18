@@ -15,7 +15,7 @@
 
 use crate::{Hasher, StridedLayout, strided};
 #[cfg(not(feature = "std"))]
-use alloc::{vec, vec::Vec};
+use alloc::vec::Vec;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_cryptography_keccak as keccak;
@@ -53,11 +53,7 @@ impl Hasher for Sha3_256 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        crate::hash_batches(messages, 1, strategy, |batch| {
-            let mut out = vec![[0; 32]; batch.len()];
-            keccak::hash_many(batch, &mut out);
-            out.into_iter().map(Digest).collect()
-        })
+        crate::native::hash_many_bytes(messages, 1, strategy, keccak::hash_many)
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
@@ -70,7 +66,7 @@ impl Hasher for Sha3_256 {
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        strided::hash_32::<Self, 8>(buffer, stride, len, out, keccak::hash_many);
+        strided::hash_bytes::<Self, 8, 32>(buffer, stride, len, out, keccak::hash_many);
     }
 
     #[inline]

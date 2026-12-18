@@ -1,5 +1,11 @@
 //! Generate keys, sign arbitrary messages, and deterministically verify signatures.
 //!
+//! # Choosing a hasher
+//!
+//! Import `commonware_cryptography::native::Blake3` for Commonware's BLAKE3 or
+//! `commonware_cryptography::Blake3` for the `blake3` crate. Both implement [Hasher]
+//! with the same [blake3::Digest]. The `native` module is available at ALPHA.
+//!
 //! # Randomness
 //!
 //! Cryptographic operations that accept an RNG require a cryptographically secure and
@@ -70,6 +76,8 @@ commonware_macros::stability_scope!(ALPHA {
 
     pub mod lthash;
     pub use crate::lthash::LtHash;
+
+    pub mod native;
 
     pub mod sha3_256;
     pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
@@ -1160,6 +1168,10 @@ mod tests {
         check_hash_strided::<Keccak256>();
         check_hash_strided::<Sha3_256>();
         check_hash_strided::<Sha512>();
+        check_hash_strided::<native::Blake3>();
+        check_hash_strided::<native::Keccak256>();
+        check_hash_strided::<native::Sha256>();
+        check_hash_strided::<native::Sha512>();
     }
 
     #[cfg(feature = "std")]
@@ -1173,25 +1185,42 @@ mod tests {
     fn test_strided_native_layouts() {
         // Check the actual Merkle message sizes on each backend.
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        let native = commonware_simd::native::NativeX86V4C::new().is_some();
+        let wide = commonware_simd::native::NativeX86V4C::new().is_some();
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        let native = commonware_simd::native::NativeArmV9::new().is_some();
+        let wide = commonware_simd::native::NativeArmV9::new().is_some();
         #[cfg(not(any(
             all(target_arch = "x86_64", target_feature = "sse2"),
             all(target_arch = "aarch64", target_feature = "neon"),
         )))]
-        let native = false;
-        assert_eq!(Blake3::strided_layout(72).is_some(), native);
-        assert!(Blake3::strided_layout(1025).is_none());
-        assert_eq!(Sha3_256::strided_layout(72).is_some(), native);
-        assert_eq!(Keccak256::strided_layout(72).is_some(), native);
-        if native {
+        let wide = false;
+
+        // SHA-256 also has a four-message kernel on NEON without Armv9.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        let sha256 = commonware_simd::native::NativeNeon::new().is_some();
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        let sha256 = wide;
+
+        // The crate-root BLAKE3 and Keccak-256 stay on their respective external backends.
+        assert!(Blake3::strided_layout(72).is_none());
+        assert!(Keccak256::strided_layout(72).is_none());
+
+        // Only the BLAKE3 kernel is limited to a single chunk.
+        assert_eq!(native::Blake3::strided_layout(72).is_some(), wide);
+        assert!(native::Blake3::strided_layout(1025).is_none());
+        assert_eq!(native::Sha256::strided_layout(72).is_some(), sha256);
+        assert_eq!(native::Sha512::strided_layout(136).is_some(), wide);
+        assert_eq!(native::Sha3_256::strided_layout(72).is_some(), wide);
+        assert_eq!(native::Keccak256::strided_layout(72).is_some(), wide);
+        if wide {
             assert_eq!(
-                Sha3_256::strided_pair_layout(72).unwrap().min_width().get(),
+                native::Sha3_256::strided_pair_layout(72)
+                    .unwrap()
+                    .min_width()
+                    .get(),
                 3
             );
             assert_eq!(
-                Keccak256::strided_pair_layout(72)
+                native::Keccak256::strided_pair_layout(72)
                     .unwrap()
                     .min_width()
                     .get(),

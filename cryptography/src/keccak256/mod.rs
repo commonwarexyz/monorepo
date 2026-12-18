@@ -1,7 +1,7 @@
 //! Keccak-256 implementation of the [Hasher] trait.
 //!
-//! Uses the `sha3` crate for streaming and [commonware_cryptography_keccak] for strided
-//! batches. Both use Ethereum's Keccak padding.
+//! Uses the `sha3` crate with Ethereum's original Keccak padding.
+//! For Commonware's implementation, use [crate::native::Keccak256].
 //! Keccak-256 and SHA3-256 produce different digests.
 //!
 //! # Example
@@ -20,10 +20,9 @@
 //! println!("digest: {:?}", digest);
 //! ```
 
-use crate::{Hasher, StridedLayout, strided};
+use crate::Hasher;
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_keccak as keccak;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -65,14 +64,6 @@ impl Hasher for Keccak256 {
         _strategy: &impl Strategy,
     ) -> (Self::Digest, Self::Digest) {
         (Self::hash(left), Self::hash(right))
-    }
-
-    fn strided_layout(len: usize) -> Option<StridedLayout> {
-        strided::KECCAK.layout(len, 2)
-    }
-
-    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
-        strided::hash_32::<Self, 8>(buffer, stride, len, out, keccak::keccak256_many);
     }
 
     fn update(&mut self, message: &[u8]) -> &mut Self {
