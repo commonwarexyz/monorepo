@@ -144,6 +144,8 @@ impl<const N: usize> ChunkOverlay<N> {
 /// for inactive operations. Produces the same sequence as repeatedly calling the `next_candidate`
 /// test oracle over the view.
 impl<F: Graftable, const N: usize> Candidates<F> for &BitmapView<'_, N> {
+    const INCLUDES_ANCESTORS: bool = true;
+
     fn fill(
         &mut self,
         floor: Location<F>,
@@ -885,13 +887,7 @@ where
     let batch_base = *inner.bounds.tip.size - batch_len as u64;
 
     // Build chunk overlay: materialized bytes for every dirty chunk.
-    let overlay = build_chunk_overlay(
-        &bitmap,
-        batch_len,
-        batch_base,
-        &inner.diff,
-        &db.strategy,
-    );
+    let overlay = build_chunk_overlay(&bitmap, batch_len, batch_base, &inner.diff, &db.strategy);
 
     let grafting_height = grafting::height::<N>();
 
@@ -1382,8 +1378,12 @@ mod tests {
         qmdb::{
             ProofExt,
             any::batch::tests::ReleaseAtLimits,
-            current::{tests::fixed_config, unordered::fixed},
+            current::{
+                tests::{fixed_config, fixed_config_full},
+                unordered::{fixed, proof::constant::KeyValueProof},
+            },
             floor::Hold,
+            value::FixedEncoding,
         },
         translator::OneCap,
         utils::detached::block_strategy,
@@ -1395,7 +1395,7 @@ mod tests {
         mocks::{Explorer, explore},
         rayon::ThreadPoolBuilder,
     };
-    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
     use std::{
         cell::Cell,
@@ -1539,8 +1539,7 @@ mod tests {
         ];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay =
-            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &Sequential);
+        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &Sequential);
 
         // Chunk 0 should have: bits 0-3 from base (all set), bit 4 set (key1), bits 5-6 false
         // (inactive), bit 7 set (Commit at loc 7). Also bit 3 cleared (previous commit).
@@ -1590,8 +1589,7 @@ mod tests {
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Segment of 8 ops starting at 64; previous commit at loc 63.
-        let overlay =
-            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &Sequential);
+        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &Sequential);
 
         // Verify bits 5 and 10 are cleared in chunk 0.
         let c0 = overlay.get(0).expect("chunk 0 should be dirty");
@@ -1679,9 +1677,8 @@ mod tests {
 
             // The serial and split runs must materialize the same set of chunks, byte for byte.
             let len = bits as usize + 3;
-            let chunks = explore(|strategy| {
-                build_chunk_overlay(&base, len, start, &diff, strategy).chunks
-            });
+            let chunks =
+                explore(|strategy| build_chunk_overlay(&base, len, start, &diff, strategy).chunks);
             assert!(!chunks.contains_key(&1));
             assert_eq!(chunks[&2], [0; BYTES]);
             assert_eq!(chunks[&3], [0; BYTES]);
@@ -2042,10 +2039,10 @@ mod tests {
         );
     }
 
-    type TestDb<F, const N: usize> =
-        fixed::Db<F, deterministic::Context, Digest, Digest, Sha256, OneCap, N, Sequential>;
+    type TestDb<F, const N: usize, S = Sequential> =
+        fixed::Db<F, deterministic::Context, Digest, Digest, Sha256, OneCap, N, S>;
 
-    type TestUpdate = update::Unordered<Digest, crate::qmdb::value::FixedEncoding<Digest>>;
+    type TestUpdate = update::Unordered<Digest, FixedEncoding<Digest>>;
 
     /// What a batch wrote: its pruned boundary, chunks, and grafted nodes.
     #[derive(Debug, PartialEq)]
@@ -2056,7 +2053,7 @@ mod tests {
     }
 
     impl<F: Graftable, const N: usize> Writes<F, N> {
-        fn of(batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, Sequential>) -> Self {
+        fn of(batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, impl Strategy>) -> Self {
             let writes = Self {
                 pruned_chunks: batch.pruned_chunks(),
                 chunks: batch.chunks(),
@@ -2303,6 +2300,74 @@ mod tests {
             mirror.apply(&writes);
             mirror.check(&db);
             db.destroy().await.unwrap();
+        });
+    }
+
+    /// Rewrite chunk 0 as chunk 1 becomes graftable without a bitmap write.
+    async fn mixed_graft(
+        ctx: deterministic::Context,
+        strategy: impl Strategy,
+    ) -> (
+        Writes<mmb::Family, 32>,
+        Digest,
+        KeyValueProof<mmb::Family, Digest, 32>,
+    ) {
+        let config = fixed_config_full("mixed", strategy, NZUsize!(2));
+        let db = TestDb::<mmb::Family, 32, _>::init(ctx, config, None)
+            .await
+            .unwrap();
+
+        // Stop one operation before the second chunk's root is born.
+        let height = grafting::height::<32>();
+        let chunk = 1 << height;
+        let root_at = |start| mmb::Family::subtree_root_position(mmb::Location::new(start), height);
+        let birth = mmb::Family::peak_birth_size(root_at(chunk), height);
+        let mut keys: Vec<_> = (0..birth - 3)
+            .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
+            .collect();
+        keys.sort_unstable();
+        let value = Digest::from([1; 32]);
+        let seed = keys
+            .iter()
+            .fold(db.new_batch(), |batch, &key| batch.write(key, Some(value)));
+        let seed = seed.merkleize_with(&db, &mut Hold).await.unwrap();
+        assert_eq!(*seed.bounds().tip.size, birth - 1);
+        assert!(seed.ops_root_witness().pending_chunk_digest.is_some());
+        let db = db.apply_batch(seed).await.unwrap();
+
+        // Only chunk 0 and the partial tail change bits. Both complete chunks need leaves.
+        let batch = keys[..8].iter().fold(db.new_batch(), |batch, &key| {
+            batch.write(key, Some(Digest::from([2; 32])))
+        });
+        let batch = batch.merkleize_with(&db, &mut Hold).await.unwrap();
+        let writes = Writes::of(&batch);
+        assert_eq!(
+            writes.chunks.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        for pos in [root_at(0), root_at(chunk)] {
+            assert!(writes.nodes.iter().any(|node| node.0 == pos));
+        }
+
+        // Prove an unchanged key from the newly grafted chunk against the applied root.
+        let root = batch.root();
+        let db = db.apply_batch(batch).await.unwrap();
+        assert_eq!(db.root(), root);
+        let key = keys[chunk as usize];
+        let (proof, found) = db.key_value_proof(&key).await.unwrap();
+        assert_eq!(found, value);
+        assert!(proof.verify::<Sha256, FixedEncoding<Digest>, _>(key, value, &root));
+        db.destroy().await.unwrap();
+        (writes, root, proof)
+    }
+
+    #[test_traced]
+    fn test_split_mmb_graft_matches_sequential() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let serial = mixed_graft(ctx.child("serial"), Sequential).await;
+            let strategy = Explorer::parallel(&ctx.strategy(NZUsize!(2)));
+            let split = mixed_graft(ctx.child("split"), strategy).await;
+            assert_eq!(split, serial);
         });
     }
 
