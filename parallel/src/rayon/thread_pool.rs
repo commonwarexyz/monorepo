@@ -195,6 +195,7 @@ impl ThreadPool {
                 &self.registry,
                 self.current_placement()
                     .unwrap_or(Placement::Wide { near: 0 }),
+                0,
             )
         }
     }
@@ -272,8 +273,18 @@ impl ThreadPool {
         OP: FnOnce() -> R + Send,
         R: Send,
     {
+        self.install_sourced(placement, 0, op)
+    }
+
+    /// Runs `op` under `placement` tagged with caller `source` for fair incoming admission.
+    pub(crate) fn install_sourced<OP, R>(&self, placement: Placement, source: u64, op: OP) -> R
+    where
+        OP: FnOnce() -> R + Send,
+        R: Send,
+    {
         self.registry.check_placement(placement);
-        self.registry.in_worker_placed(placement, |_, _| op())
+        self.registry
+            .in_worker_placed(placement, source, |_, _| op())
     }
 
     /// Executes `op` once on every worker of `group` and returns the results in worker order.
@@ -343,13 +354,22 @@ impl ThreadPool {
     ///
     /// Panics if `placement` names no group of the pool. If the task panics, the process aborts,
     /// since the panic has nowhere to propagate.
+    #[cfg(test)]
     pub(crate) fn spawn_in<OP>(&self, placement: Placement, op: OP)
+    where
+        OP: FnOnce() + Send + 'static,
+    {
+        self.spawn_sourced(placement, 0, op);
+    }
+
+    /// Spawns `op` under `placement` tagged with caller `source` for fair incoming admission.
+    pub(crate) fn spawn_sourced<OP>(&self, placement: Placement, source: u64, op: OP)
     where
         OP: FnOnce() + Send + 'static,
     {
         self.registry.check_placement(placement);
         // SAFETY: `self` holds a reference that keeps the registry from terminating.
-        unsafe { spawn::spawn_in(op, &self.registry, placement) }
+        unsafe { spawn::spawn_in(op, &self.registry, placement, source) }
     }
 
     /// Spawns an asynchronous task on every worker of `group` and returns at once.

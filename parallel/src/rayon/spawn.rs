@@ -13,8 +13,12 @@ mod test;
 /// # Safety
 ///
 /// `registry` must not have terminated.
-pub(super) unsafe fn spawn_in<F>(func: F, registry: &Arc<Registry>, placement: Placement)
-where
+pub(super) unsafe fn spawn_in<F>(
+    func: F,
+    registry: &Arc<Registry>,
+    placement: Placement,
+    source: u64,
+) where
     F: FnOnce() + Send + 'static,
 {
     // We assert that this does not hold any references (we know
@@ -25,7 +29,7 @@ where
     let abort_guard = unwind::AbortIfPanic; // just in case we are wrong, and code CAN panic
     // SAFETY: the caller guarantees `registry` has not terminated.
     let job_ref = unsafe { spawn_job(func, registry) };
-    registry.place(placement, job_ref);
+    registry.place(placement, source, job_ref);
     mem::forget(abort_guard);
 }
 
