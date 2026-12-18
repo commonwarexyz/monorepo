@@ -225,27 +225,34 @@ impl Demand {
     }
 }
 
-// A pending reply can hold the only read permit. Keep polling it while
+// A lookup or commit can hold the only I/O permit. Keep polling it while
 // recovery or an execution check waits for the same storage.
-struct ReplyReads<F: Future> {
+struct StorageTasks<F: Future> {
     pending: stream::FuturesUnordered<F>,
     ready: VecDeque<F::Output>,
 }
 
-impl<F: Future> ReplyReads<F> {
+impl<F: Future> StorageTasks<F> {
+    fn new() -> Self {
+        Self {
+            pending: stream::FuturesUnordered::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
     async fn during<T>(&mut self, foreground: impl Future<Output = T>) -> T {
         let mut foreground = pin!(foreground);
         loop {
             select! {
                 result = &mut foreground => return result,
-                Some(reply) = self.pending.next() => self.ready.push_back(reply),
+                Some(result) = self.pending.next() => self.ready.push_back(result),
             }
         }
     }
 
     async fn next(&mut self) -> Option<F::Output> {
-        if let Some(reply) = self.ready.pop_front() {
-            return Some(reply);
+        if let Some(result) = self.ready.pop_front() {
+            return Some(result);
         }
         self.pending.next().await
     }
@@ -517,13 +524,10 @@ where
         let mut events = stream::select(packets, notices);
         let mut checked = None;
         let reader = archive.reader();
-        let mut reads = ReplyReads {
-            pending: stream::FuturesUnordered::new(),
-            ready: VecDeque::new(),
-        };
+        let mut reads = StorageTasks::new();
         let mut reading = BTreeSet::<O::Name>::new();
         let mut store = Some(archive);
-        let mut writes = stream::FuturesUnordered::new();
+        let mut writes = StorageTasks::new();
         let mut lane = self.outbound.budget().map(Budget::lane);
         let mut requests = BTreeMap::new();
         let mut refused = Vec::new();
@@ -593,7 +597,7 @@ where
                 }
                 if !batch.is_empty() {
                     let writer = store.take().unwrap();
-                    writes.push(async move {
+                    writes.pending.push(async move {
                         let items: Vec<_> = batch.iter().map(|p| p.item.clone()).collect();
                         writer.commit(batch).await.map(|archive| (archive, items))
                     });
@@ -808,11 +812,8 @@ where
                         }
                         requests.remove(&height);
                         window.release_if_idle(&mut lane, checked);
-                        if reads
-                            .during(local(height))
-                            .await
-                            .is_some_and(|d| d != digest)
-                        {
+                        let execution = writes.during(reads.during(local(height))).await;
+                        if execution.is_some_and(|d| d != digest) {
                             return Err(Error::Diverged(height));
                         }
                     }
