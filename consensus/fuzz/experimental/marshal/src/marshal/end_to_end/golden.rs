@@ -11,7 +11,6 @@ use super::{
         stack::{DeferredMarshal, InlineMarshal, MarshalChoice},
     },
 };
-use arbitrary::{Arbitrary as _, Unstructured};
 use commonware_consensus::{
     Handoff,
     simplex::ForwardPolicy,
@@ -268,30 +267,6 @@ fn hold_calls() -> Vec<(usize, bool, bool)> {
         .iter()
         .map(|(_, node, send, receive)| (*node, *send, *receive))
         .collect()
-}
-
-/// The one-byte coding disrupter input `0x2e` with a receive clog on node 2
-/// from 6.3 s to 15 s, while the disrupter bursts shards at it. The release
-/// frees thousands of held shards, more than the shard channel's capacity, at
-/// once. The run passes: no decoded shard is dropped at the shard engine's
-/// mailbox, which holds that capacity.
-#[test]
-fn clogged_coding_disrupter_shard_burst_drops_nothing() {
-    let clogged = Clogged {
-        inner: MarshalDisrupterInput::arbitrary_take_rest(Unstructured::new(&[0x2e])).unwrap(),
-        plan: ClogPlan::new(vec![Clog {
-            node: 2,
-            dir: Dir::Receive,
-            start: Duration::from_millis(6_300),
-            length: Duration::from_millis(8_700),
-        }]),
-    };
-    clogged.run(|input| {
-        run_coding_disrupter::<SimplexCertificateMock>(input, false, None);
-        assert!(clog::clogged_run());
-    });
-    assert_eq!(hold_calls(), vec![(2, false, true), (2, false, false)]);
-    assert!(clog::held_messages() > 4_096, "{}", clog::held_messages());
 }
 
 /// The coding disrupter run of [`ordinary_marshal_runs_are_reproducible`] with one

@@ -41,6 +41,6 @@ pub const WORKLOAD_REFUSED_AT_CERTIFY: &str = "workload_refused_at_certify";
 pub const WORKLOAD_FLOOR_APPLIED: &str = "workload_floor_applied";
 /// Byzantine label: the Byzantine identity built a block that is not valid.
 pub const RING_FORGED_INVALID: &str = "ring_forged_invalid";
-/// Byzantine label: the Byzantine identity sent two blocks of one round that
-/// differ in validity.
+/// Byzantine label: honest nodes verified two Byzantine blocks of one round
+/// that differ in validity.
 pub const RING_SPLIT_VALIDITY: &str = "ring_split_validity";

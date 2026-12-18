@@ -53,7 +53,7 @@ fn driver_input(configuration: Configuration) -> DriverInput {
         required_containers: 4,
         term_length: TermLength::ONE,
         optimistic_views: ViewDelta::zero(),
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration,

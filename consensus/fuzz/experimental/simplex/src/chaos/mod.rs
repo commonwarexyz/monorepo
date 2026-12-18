@@ -4,7 +4,9 @@
 //!
 //! Where byzzfuzz owns bounded protocol-round Byzantine faults and mallory owns
 //! the adaptive Byzantine adversary, chaos owns the CRASH-FAULT axis. It checks
-//! SAFETY only. Its firsts relative to every existing mode:
+//! SAFETY at every step boundary, and LIVENESS once every heal has restored a
+//! fully connected all-honest committee: every node must then finalize again
+//! within a bounded window. Its firsts relative to every existing mode:
 //!
 //! - lifecycle faults on ANY node (mallory pins lifecycle to node 0);
 //! - multiple concurrently broken nodes (a killed node beside a disconnected
@@ -38,9 +40,9 @@
 //! saved input replays the execution exactly; findings panic (libfuzzer keeps
 //! the input) and the decision log is dumped when `CONSENSUS_FUZZ_LOG` is set.
 //!
-//! Out of scope, deliberately: liveness (a sound liveness oracle would need a
-//! journal-replay / catch-up completion signal the harness does not expose, and
-//! the finalization monitors are lossy, so chaos asserts none, at any point);
+//! Out of scope, deliberately: liveness while faults are active (a step that
+//! the schedule stalls ends at its timeout, a normal outcome; only the terminal
+//! gate after the last heal judges progress);
 //! a graceful per-node stop (the engine only honors a runtime-wide stop signal,
 //! so "stop" would be kill with extra steps); degraded-but-live network weather
 //! (the netem analog; mallory's packet-fault pump is the natural future home);

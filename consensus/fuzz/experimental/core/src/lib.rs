@@ -442,16 +442,15 @@ pub struct FuzzInput {
     /// under a multi-view term skips the entry-evidence invariants for
     /// intra-term views, which assume non-optimistic view entry.
     pub optimistic_views: ViewDelta,
-    /// Selects slow certifiers, not per-node lookaheads (every engine runs
-    /// `optimistic_views`): in a standard run with no Byzantine participant,
-    /// no network fault, no failing certifier and no withheld block, `true`
-    /// makes the two highest-index validators certify with an 80 ms mean
-    /// latency. Other drivers ignore it. Always `true` for a quiet pair input
+    /// Selects slow certifiers: in a standard run with no Byzantine
+    /// participant, no network fault, no failing certifier and no withheld
+    /// block, `true` makes the two highest-index validators certify with an
+    /// 80 ms mean latency. Other drivers ignore it. Always `true` for a quiet pair input
     /// (the 5% arm of the configuration draw), which also gets a connected
     /// partition, `CertifyChoice::Always`, `BlockFilterChoice::None`, at least
     /// one optimistic view, at least [`QUIET_PAIR_MIN_CONTAINERS`] containers
     /// and `Handoff::Vote` at term length 1.
-    pub heterogeneous_optimism: bool,
+    pub slow_certifiers: bool,
     /// Handoff decision every honest application returns for a term-start
     /// proposal whose parent is not yet certified.
     pub handoff: Handoff<()>,
@@ -627,7 +626,7 @@ impl FuzzInput {
         // Slow certifiers, for a run with no Byzantine participant only. Drawn
         // for every input, like the static index: a target may set the
         // configuration after the decode.
-        let heterogeneous_optimism = u.arbitrary()?;
+        let slow_certifiers = u.arbitrary()?;
 
         // Degraded links, for a connected run that is not a quiet pair, of any
         // configuration. Drawn for every input, like the static index.
@@ -718,7 +717,7 @@ impl FuzzInput {
             partition,
             certify,
             block_filter,
-            heterogeneous_optimism,
+            slow_certifiers,
             optimistic_views,
             required_containers,
             handoff,
@@ -741,7 +740,7 @@ impl FuzzInput {
                 partition,
                 certify,
                 block_filter,
-                heterogeneous_optimism,
+                slow_certifiers,
                 optimistic_views,
                 required_containers,
                 handoff,
@@ -757,7 +756,7 @@ impl FuzzInput {
             required_containers,
             term_length,
             optimistic_views,
-            heterogeneous_optimism,
+            slow_certifiers,
             handoff,
             strategy,
             mailbox_size,
@@ -3508,7 +3507,7 @@ mod tests {
             assert_eq!(input.required_containers, MIN_REQUIRED_CONTAINERS);
             assert_eq!(input.term_length.get(), u64::from(MIN_TERM_LENGTH));
             assert_eq!(input.optimistic_views, ViewDelta::zero());
-            assert!(!input.heterogeneous_optimism);
+            assert!(!input.slow_certifiers);
             assert_eq!(input.handoff, HANDOFF_DECISIONS[0]);
             assert_eq!(input.mailbox_size, DEFAULT_MAILBOX_SIZE);
             assert_eq!(input.reporting, ReporterWiring::Solo);
@@ -3559,7 +3558,7 @@ mod tests {
         let harsh = decode(&plain, Polarity::Harsh);
         for input in [&mild, &harsh] {
             assert_eq!(input.configuration, N4F0C4);
-            assert!(!input.heterogeneous_optimism);
+            assert!(!input.slow_certifiers);
         }
         assert_eq!(mild.certify, CertifyChoice::Always);
         assert_eq!(harsh.certify, CertifyChoice::SingleCancel { target_idx: 0 });
@@ -3569,7 +3568,7 @@ mod tests {
         for configuration in [0, u8::MAX] {
             let bytes = [0, 0, 0, 0, 0, 0, configuration, 1];
             for polarity in POLARITIES {
-                assert!(decode(&bytes, polarity).heterogeneous_optimism);
+                assert!(decode(&bytes, polarity).slow_certifiers);
             }
         }
     }

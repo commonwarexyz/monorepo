@@ -66,8 +66,13 @@ pub enum HealMode {
 /// clog and releases what the clogs hold ([`clog::release_all`]).
 ///
 /// Without slow links or clogs those two steps do nothing, so the heal is the
-/// baseline topology alone. Under [`HealMode::Progress`] the heal then opens
-/// the measured window of an armed fault budget ([`open_window`]).
+/// baseline topology alone. After each step it records in an armed fault
+/// budget ([`crate::fault_budget`]) the fault that step lifted from every
+/// participant: [`Fault::Partitioned`] after the baseline topology, and
+/// [`Fault::Slowed`] there too under [`HealMode::Progress`], which gives every
+/// pair its loss-free link; [`Fault::Clogged`] after the release. Under
+/// [`HealMode::Progress`] the heal then opens the measured window
+/// ([`open_window`]).
 pub async fn heal<P: Array>(
     oracle: &Oracle<P, deterministic::Context>,
     participants: &[P],
@@ -79,32 +84,41 @@ pub async fn heal<P: Array>(
         HealMode::SafetyOnly => slow::gst().await,
     }
     apply_partition_over_topology(oracle, participants, baseline, None).await;
-    clog::release_all().await;
+    healed(participants.len(), Fault::Partitioned);
     if mode == HealMode::Progress {
-        open_window(participants.len());
+        healed(participants.len(), Fault::Slowed);
+    }
+    clog::release_all().await;
+    healed(participants.len(), Fault::Clogged);
+    if mode == HealMode::Progress {
+        open_window();
+    }
+}
+
+/// Records in the armed fault budget that each of the `n` validators no longer
+/// carries `fault`.
+fn healed(n: usize, fault: Fault) {
+    for node in 0..n {
+        fault_budget::healed(node, fault);
     }
 }
 
 /// Opens the measured progress window of the fault budget armed on this
 /// thread ([`crate::fault_budget`]), once the run has ended its network faults:
-/// enters [`fault_budget::Phase::HealBarrier`], records that each of the `n`
-/// validators is no longer clogged, slowed or cut off, and enters
-/// [`fault_budget::Phase::MeasuredProgress`], which panics if a temporary fault
-/// is still recorded (a crash that did not restart, say). Call it where a
-/// liveness wait starts after the last heal; [`heal`] calls it under
-/// [`HealMode::Progress`].
+/// enters [`fault_budget::Phase::HealBarrier`], then
+/// [`fault_budget::Phase::MeasuredProgress`], which panics, naming the
+/// validator and its fault, if a temporary fault is still recorded: a fault
+/// whose heal the run did not perform, such as a clog never released or a
+/// crash that did not restart. The heals themselves are recorded where they
+/// happen ([`heal`], a restart). Call it where a liveness wait starts after
+/// the last heal; [`heal`] calls it under [`HealMode::Progress`].
 ///
 /// Without an armed budget it does nothing.
-pub fn open_window(n: usize) {
+pub fn open_window() {
     if !fault_budget::armed() {
         return;
     }
     fault_budget::enter(fault_budget::Phase::HealBarrier);
-    for node in 0..n {
-        for fault in [Fault::Clogged, Fault::Slowed, Fault::Partitioned] {
-            fault_budget::healed(node, fault);
-        }
-    }
     fault_budget::enter(fault_budget::Phase::MeasuredProgress);
 }
 
@@ -574,6 +588,75 @@ mod tests {
             )
         );
         assert_eq!(rollback::armed(), None);
+    }
+
+    /// A ledger of four validators with a temporary clog on 1, slow links on
+    /// 2 and a cut on 3.
+    fn faulted_budget() -> fault_budget::FaultBudget {
+        let mut budget = fault_budget::FaultBudget::new(4, 1);
+        let lifetime = fault_budget::Lifetime::Temporary {
+            heal_by: Duration::from_secs(5),
+        };
+        for (node, fault) in [
+            (1, Fault::Clogged),
+            (2, Fault::Slowed),
+            (3, Fault::Partitioned),
+        ] {
+            assert_eq!(
+                budget.request(node, fault, lifetime),
+                fault_budget::Decision::Granted
+            );
+        }
+        budget
+    }
+
+    /// The window does not mark faults healed: opened with no heal, it names
+    /// the first fault left.
+    #[test]
+    fn a_window_opened_without_a_heal_names_the_fault_left() {
+        let _armed = fault_budget::arm(faulted_budget());
+        let panic = catch_unwind(open_window).expect_err("the barrier must fail");
+        let message = panic
+            .downcast_ref::<String>()
+            .cloned()
+            .expect("a formatted panic");
+        assert_eq!(
+            message,
+            "fault budget: validator 1 still clogged at the heal barrier"
+        );
+    }
+
+    /// A heal records the faults its steps lift: under `Progress` the cut, the
+    /// slow links and the clogs, so the window opens; under `SafetyOnly` the
+    /// cut and the clogs.
+    #[test]
+    fn a_heal_records_the_faults_it_lifts() {
+        for mode in [HealMode::Progress, HealMode::SafetyOnly] {
+            let mut budget = faulted_budget();
+            if mode == HealMode::SafetyOnly {
+                budget.enter(fault_budget::Phase::SafetyOnly);
+            }
+            let _armed = fault_budget::arm(budget);
+            deterministic::Runner::seeded(1).start(|mut context| async move {
+                let baseline = BaselineTopology::full_mesh(4, &default_link());
+                let (oracle, participants, _, _registrations) = setup_baseline_network::<
+                    SimplexCertificateMock,
+                >(
+                    &mut context, N4F1C3, &baseline
+                )
+                .await;
+                heal(&oracle, &participants, &baseline, mode).await;
+            });
+            let budget = fault_budget::peek().expect("armed");
+            if mode == HealMode::Progress {
+                assert_eq!(budget.phase(), fault_budget::Phase::MeasuredProgress);
+                assert_eq!(budget.faulty(), 0);
+            } else {
+                assert!(budget.faults(1).is_empty());
+                assert_eq!(budget.faults(2), [Fault::Slowed]);
+                assert!(budget.faults(3).is_empty());
+            }
+        }
     }
 
     #[test]

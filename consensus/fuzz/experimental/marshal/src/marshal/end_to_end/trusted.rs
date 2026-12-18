@@ -368,7 +368,7 @@ fn plan_twins<P: Simplex>(
         required_containers: input.trailing_blocks.into(),
         term_length: TermLength::ONE,
         optimistic_views: PINNED_OPTIMISTIC_VIEWS,
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F1C3,
@@ -441,7 +441,7 @@ fn scratch_input(input: &mut MarshalDisrupterInput, term: bool) -> FuzzInput {
             TermLength::ONE
         },
         optimistic_views: PINNED_OPTIMISTIC_VIEWS,
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: input.degraded_network,
         configuration: N4F1C3,

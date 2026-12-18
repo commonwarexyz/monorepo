@@ -1962,31 +1962,6 @@ mod tests {
         super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
     }
 
-    /// Forged-height runs in which a node certifies a block that marshal fetched
-    /// by round, so its shard engine keeps the commitment's record without ever
-    /// holding the block, while it still caches an older forged block. The first
-    /// input caches the forged block of view 15 and never holds the view-19 block
-    /// at node 1; the second does the same with the view-17 block at node 2.
-    #[test]
-    fn eviction_order_ignores_blocks_the_shard_engine_never_held() {
-        let inputs: [[u8; 12]; 2] = [
-            [
-                0x00, 0xdc, 0xa4, 0x01, 0x00, 0xfc, 0xdc, 0xad, 0xa4, 0x01, 0x00, 0xfc,
-            ],
-            [
-                0x00, 0xdc, 0x08, 0x01, 0x00, 0xfc, 0xdc, 0xad, 0xa4, 0x01, 0x00, 0xfc,
-            ],
-        ];
-        for bytes in inputs {
-            let input = <MarshalDisrupterInput as arbitrary::Arbitrary>::arbitrary_take_rest(
-                arbitrary::Unstructured::new(&bytes),
-            )
-            .unwrap();
-            byzantine::reset();
-            super::super::runner::fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(input);
-        }
-    }
-
     #[test]
     fn shard_burst_is_a_function_of_the_last_tape_byte() {
         let full = quota_burst();

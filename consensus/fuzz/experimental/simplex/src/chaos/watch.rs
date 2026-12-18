@@ -8,9 +8,8 @@
 //! both payloads, so a conflict always surfaces here as a second distinct
 //! payload under the same view, no matter the poll timing.
 //!
-//! Chaos checks SAFETY only. It does not check liveness: a sound liveness
-//! oracle would need a journal-replay / catch-up completion signal the harness
-//! does not expose, and the finalization monitors are lossy.
+//! This is a safety check at every step boundary. Chaos checks liveness only
+//! after its last heal, in the runner's terminal gate.
 
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use std::collections::HashMap;

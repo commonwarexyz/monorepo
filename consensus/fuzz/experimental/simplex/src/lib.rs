@@ -224,9 +224,9 @@ fn checked_as_quiet(input: &FuzzInput, trusted: bool) -> bool {
 }
 
 /// Whether the two highest-index validators certify slowly: a quiet run
-/// (see [`quiet_run`]) whose `heterogeneous_optimism` bit is set.
+/// (see [`quiet_run`]) whose `slow_certifiers` bit is set.
 pub(crate) fn slow_pair(input: &FuzzInput, trusted: bool) -> bool {
-    quiet_run(input, trusted) && input.heterogeneous_optimism
+    quiet_run(input, trusted) && input.slow_certifiers
 }
 
 /// Whether a run must make progress: a valid configuration and no withheld
@@ -4208,13 +4208,17 @@ impl FuzzMode for MalloryContainer {
 /// seeded entirely by the fuzzer input. The schedule never takes the healthy
 /// set below quorum except through a rare, deliberately sanctioned and bounded
 /// outage window, and every fault is scheduled together with its own heal, so
-/// it never permanently wedges the cluster. Chaos checks SAFETY only: the
+/// it never permanently wedges the cluster. Chaos checks SAFETY throughout: the
 /// `invariants` suite runs at EVERY step boundary with an EMPTY Byzantine set
 /// (everyone is honest, so any conflicting finalization, equivocation, fault
 /// evidence, or invalid report is a finding the moment it appears), plus a
 /// step-level finalized-payload-uniqueness check over the reporters'
-/// append-only finalize-vote maps. It asserts no liveness. Chaos keeps no
-/// cross-input state, so replaying a saved input reproduces the run exactly.
+/// append-only finalize-vote maps. It checks LIVENESS after the last heal:
+/// once every heal has restored a fully connected all-honest committee, every
+/// node must finalize again, above the highest view any node had finalized by
+/// then and at least `required_containers`, within a bounded window. Chaos
+/// keeps no cross-input state, so replaying a saved input reproduces the run
+/// exactly.
 /// See `chaos`.
 pub struct Chaos;
 impl FuzzMode for Chaos {
@@ -4737,7 +4741,7 @@ mod tests {
             required_containers: MIN_REQUIRED_CONTAINERS,
             term_length: TermLength::ONE,
             optimistic_views: ViewDelta::zero(),
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
             configuration: N4F0C4,
@@ -4763,7 +4767,7 @@ mod tests {
         FuzzInput {
             term_length: TermLength::new(NZU32!(5)),
             optimistic_views: ViewDelta::new(2),
-            heterogeneous_optimism: true,
+            slow_certifiers: true,
             required_containers: 30,
             raw_bytes: vec![],
             ..audit_input()
@@ -4812,11 +4816,11 @@ mod tests {
     }
 
     #[test]
-    fn slow_pair_follows_the_heterogeneous_optimism_bit() {
+    fn slow_pair_follows_the_slow_certifiers_bit() {
         let on = quiet_slow_pair_input();
         assert!(slow_pair(&on, false));
         let off = FuzzInput {
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             ..on
         };
         assert!(quiet_run(&off, false));
@@ -4856,7 +4860,7 @@ mod tests {
                             assert_eq!(input.partition, Partition::Connected, "byte {b}");
                             assert_eq!(input.certify, CertifyChoice::Always, "byte {b}");
                             assert_eq!(input.block_filter, BlockFilterChoice::None, "byte {b}");
-                            assert!(input.heterogeneous_optimism, "byte {b}");
+                            assert!(input.slow_certifiers, "byte {b}");
                             assert!(input.optimistic_views.get() >= 1, "byte {b}");
                             assert!(
                                 input.required_containers >= QUIET_PAIR_MIN_CONTAINERS,
@@ -4871,7 +4875,7 @@ mod tests {
                             assert_eq!(input.configuration, N4F0C4, "byte {b}");
                             // The plain band keeps the bit its byte, the first of
                             // the tail, gives.
-                            assert_eq!(input.heterogeneous_optimism, tail == u8::MAX, "byte {b}");
+                            assert_eq!(input.slow_certifiers, tail == u8::MAX, "byte {b}");
                         }
                         _ => assert_eq!(input.configuration, N4F1C3, "byte {b}"),
                     }
@@ -6965,7 +6969,7 @@ mod tests {
             required_containers: 8,
             term_length: TermLength::ONE,
             optimistic_views: ViewDelta::zero(),
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             handoff: Handoff::Vote(()),
             degraded_network: false,
             configuration: N4F1C3,
@@ -7171,7 +7175,7 @@ mod tests {
             required_containers: containers,
             term_length,
             optimistic_views: ViewDelta::new(term_length.get()),
-            heterogeneous_optimism: true,
+            slow_certifiers: true,
             handoff: Handoff::Wait,
             degraded_network: false,
             strategy: StrategyChoice::AnyScope,

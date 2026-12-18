@@ -59,6 +59,9 @@ const MAX_TERM_LENGTH: u32 = commonware_consensus_fuzz_core::continuation::MARSH
 
 #[derive(Debug, Clone)]
 pub struct MarshalDisrupterInput {
+    /// Runtime tape: the bytes after the configuration, or the whole input
+    /// when the configuration uses every byte, so that a short input still
+    /// seeds the runtime. Only the empty input has an empty tape.
     pub raw_bytes: Vec<u8>,
     pub required_containers: u64,
     /// Leadership term length every engine runs. The block-dissemination
@@ -92,6 +95,9 @@ const FORGED_RUN_BAND: std::ops::RangeInclusive<u8> = 40..=49;
 
 impl Arbitrary<'_> for MarshalDisrupterInput {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let input = u
+            .peek_bytes(u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES))
+            .unwrap_or_default();
         let partition_draw: u8 = u.int_in_range(0..=99)?;
         let forged_run = FORGED_RUN_BAND.contains(&partition_draw);
         let partition = match partition_draw {
@@ -133,8 +139,12 @@ impl Arbitrary<'_> for MarshalDisrupterInput {
         let height_offset = u.arbitrary()?;
         let application = u.arbitrary()?;
 
-        let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
-        let raw_bytes = u.bytes(remaining)?.to_vec();
+        let raw_bytes = if u.is_empty() {
+            input.to_vec()
+        } else {
+            let remaining = u.len().min(commonware_consensus_fuzz_core::MAX_RAW_BYTES);
+            u.bytes(remaining)?.to_vec()
+        };
         let (required_containers, height_offset, degraded_network) = if forged_run {
             (MAX_REQUIRED, HeightOffset::Two, false)
         } else {
@@ -472,6 +482,56 @@ mod tests {
                 format!("{deferred:?}"),
                 "first byte {first}"
             );
+        }
+    }
+
+    fn decode_disrupter(bytes: &[u8]) -> MarshalDisrupterInput {
+        MarshalDisrupterInput::arbitrary(&mut arbitrary::Unstructured::new(bytes)).unwrap()
+    }
+
+    /// The configuration of `input`, without its tape.
+    fn configuration(input: &MarshalDisrupterInput) -> String {
+        let mut input = input.clone();
+        input.raw_bytes.clear();
+        format!("{input:?}")
+    }
+
+    /// The empty input has no tape and every one-byte input has its byte as
+    /// its tape.
+    #[test]
+    fn disrupter_short_inputs_get_a_tape() {
+        assert!(decode_disrupter(&[]).raw_bytes.is_empty());
+        for byte in 0..=u8::MAX {
+            assert_eq!(decode_disrupter(&[byte]).raw_bytes, [byte], "byte {byte}");
+        }
+    }
+
+    /// An input the configuration uses up to its last byte has the whole
+    /// input as its tape; one byte more, or any longer input, has exactly the
+    /// bytes past the configuration, at most `MAX_RAW_BYTES`.
+    #[test]
+    fn disrupter_tape_falls_back_only_when_the_configuration_uses_every_byte() {
+        let max = commonware_consensus_fuzz_core::MAX_RAW_BYTES;
+        for step in [1u8, 37, 101, 251] {
+            let bytes: Vec<u8> = (0..max + 256)
+                .map(|i| (i as u8).wrapping_mul(step).wrapping_add(step >> 1))
+                .collect();
+            let long = decode_disrupter(&bytes[..256]);
+            let used = 256 - long.raw_bytes.len();
+            assert!(used > 1, "step {step}: {used} configuration bytes");
+            assert_eq!(long.raw_bytes, &bytes[used..256], "step {step}");
+
+            let capped = decode_disrupter(&bytes);
+            assert_eq!(capped.raw_bytes, &bytes[used..used + max], "step {step}");
+            assert_eq!(configuration(&capped), configuration(&long));
+
+            let boundary = decode_disrupter(&bytes[..used]);
+            assert_eq!(boundary.raw_bytes, &bytes[..used], "step {step}");
+            assert_eq!(configuration(&boundary), configuration(&long));
+
+            let past = decode_disrupter(&bytes[..=used]);
+            assert_eq!(past.raw_bytes, [bytes[used]], "step {step}");
+            assert_eq!(configuration(&past), configuration(&long));
         }
     }
 

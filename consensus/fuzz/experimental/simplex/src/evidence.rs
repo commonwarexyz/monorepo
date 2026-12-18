@@ -1577,7 +1577,7 @@ fn base(input: &FuzzInput) -> BaseInput {
         required_containers: input.required_containers,
         term_length: input.term_length,
         optimistic_views: input.optimistic_views,
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F1C3,

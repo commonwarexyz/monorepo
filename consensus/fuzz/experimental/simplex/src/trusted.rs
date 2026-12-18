@@ -360,7 +360,7 @@ mod tests {
             required_containers: containers,
             term_length: TermLength::ONE,
             optimistic_views: ViewDelta::zero(),
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
             strategy: StrategyChoice::AnyScope,
