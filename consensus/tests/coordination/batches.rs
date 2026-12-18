@@ -61,7 +61,7 @@ fn only_a_durable_prefix_can_extend_a_reply() {
         let stored = [1, 2, 4, 5].map(|h| proof(&committee, h)).to_vec();
         let server = archive(&context, 0).await.commit(stored).await;
         let mut replies = Replies::default();
-        let packets = [1, 2, 4].into_iter().flat_map(|h| {
+        let packets = [1, 2, 4, 5].into_iter().flat_map(|h| {
             [
                 Packet::Request(peer.clone(), (EPOCH, Height::new(h)).encode()),
                 Packet::Retry,
@@ -92,7 +92,12 @@ fn only_a_durable_prefix_can_extend_a_reply() {
         };
         assert_eq!(
             replies.sent,
-            [encoded(&[1, 2]), encoded(&[2]), encoded(&[4])]
+            [
+                encoded(&[1, 2]),
+                encoded(&[2]),
+                encoded(&[4]),
+                encoded(&[5])
+            ]
         );
 
         let client = archive(&context, 1).await;
@@ -100,6 +105,8 @@ fn only_a_durable_prefix_can_extend_a_reply() {
         forged.item.digest = digest(99);
         let bad = committee.participants[1].clone();
         let packets = [
+            // Discard an out-of-window proof without penalizing the sender.
+            Packet::Proof(peer.clone(), encoded(&[6])),
             Packet::Proof(bad.clone(), encoded(&[])),
             Packet::Proof(bad.clone(), encoded(&[1, 2, 3])),
             Packet::Proof(bad.clone(), vec![proof(&committee, 4), forged].encode()),

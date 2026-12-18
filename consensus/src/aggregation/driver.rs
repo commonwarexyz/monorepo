@@ -43,7 +43,7 @@ use commonware_utils::{Array, NonZeroDuration, ordered::Set};
 use futures::{FutureExt as _, Stream, StreamExt, future, stream};
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     future::Future,
     num::NonZeroU8,
     ops::RangeInclusive,
@@ -440,9 +440,9 @@ where
         let mut checked = None;
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
-        let mut turn = 0usize;
         let mut lane = self.outbound.budget().map(Budget::lane);
         let mut requests = BTreeMap::new();
+        let mut refused = Vec::new();
         let me = window.scheme.me().map(|member| usize::from(member.index()));
         let committee = window.scheme.participants();
         let replicas = self
@@ -451,7 +451,7 @@ where
             .into_iter()
             .flatten()
             .filter(|name| committee.position(name).is_none());
-        let mut peers: Vec<_> = committee
+        let mut peers: VecDeque<_> = committee
             .iter()
             .enumerate()
             .filter(|(index, _)| Some(*index) != me)
@@ -606,29 +606,30 @@ where
                         .take(peers.len())
                         .collect();
                     requests.clear();
-                    let mut attempted = false;
                     let mut permit = None;
-                    // Count accepted sends. A refusal must not end the
-                    // round while another peer can fill the last gap.
+                    // Move accepted peers to the back. A refused peer keeps
+                    // its place so a silent peer cannot take every open turn.
                     let mut accepted = 0;
-                    for i in 0..peers.len() {
+                    for _ in 0..peers.len() {
                         if accepted == missing.len() {
                             break;
                         }
-                        let index = turn.wrapping_add(i) % peers.len();
-                        let (peer, offset) = &mut peers[index];
-                        let height = missing[*offset % missing.len()];
-                        // A refusal spends no credit. Keep the turn for the
-                        // next peer unless the send outlasted its lease.
+                        // Reuse credit after a refusal unless the lease expired.
                         if let Some(lane) = &mut lane
                             && permit.as_ref().is_none_or(Permit::expired)
                         {
                             permit = lane.acquire(accepted == 0);
                             if permit.is_none() {
+                                // If refusals consumed the entire lease, give
+                                // untried peers the next turn.
+                                if accepted == 0 {
+                                    peers.extend(refused.drain(..));
+                                }
                                 break;
                             }
                         }
-                        attempted = true;
+                        let (peer, offset) = peers.pop_front().unwrap();
+                        let height = missing[offset % missing.len()];
                         if self
                             .outbound
                             .request(peer.clone(), (window.epoch, height).encode())
@@ -640,13 +641,13 @@ where
                                 // Keep each send charged until this gap closes.
                                 requests.entry(height).or_insert_with(Vec::new).push(permit);
                             }
-                            *offset = offset.wrapping_add(1);
+                            peers.push_back((peer, offset.wrapping_add(1)));
+                        } else {
+                            refused.push((peer, offset));
                         }
                     }
-                    // Rotate only on a granted turn. Periodic contention must
-                    // not skip the sole holder on every successful retry.
-                    if attempted || lane.is_none() {
-                        turn = turn.wrapping_add(1);
+                    while let Some(peer) = refused.pop() {
+                        peers.push_front(peer);
                     }
                     continue;
                 }

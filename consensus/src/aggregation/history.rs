@@ -418,6 +418,26 @@ mod tests {
     }
 
     #[test]
+    fn batch_admission_reports_the_first_conflict() {
+        let mut rng = test_rng();
+        let f = ed25519::fixture(&mut rng, NAMESPACE, 4);
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(2),
+            NonZeroUsize::new(2).unwrap(),
+            &f.verifier,
+        );
+        for height in 1..=2 {
+            history
+                .certificate(&mut rng, proof(&f, item(height, 1)), &Sequential)
+                .unwrap();
+        }
+        history.admit(|_| Some(item(1, 2).digest), &Sequential);
+        assert_eq!(history.diverged().unwrap().height, Height::new(1));
+        assert!(!history.complete());
+    }
+
+    #[test]
     fn recovery_checks_local_execution_and_early_dissent_without_signing() {
         let mut rng = test_rng();
         let f = ed25519::fixture(&mut rng, NAMESPACE, 4);

@@ -470,6 +470,11 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
 
 #[test]
 fn a_silent_peer_cannot_hide_the_only_holder_on_every_admitted_turn() {
+    recover_from_only_holder(1);
+    recover_from_only_holder(2);
+}
+
+fn recover_from_only_holder(last: u64) {
     runner().start(|mut context| async move {
         let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
         let cap = Budget::new(
@@ -490,7 +495,7 @@ fn a_silent_peer_cannot_hide_the_only_holder_on_every_admitted_turn() {
         });
         let mut history = History::new(
             EPOCH,
-            Height::new(1)..=Height::new(2),
+            Height::new(1)..=Height::new(last),
             NZUsize!(2),
             &committee.verifier,
         );
@@ -506,17 +511,16 @@ fn a_silent_peer_cannot_hide_the_only_holder_on_every_admitted_turn() {
             store,
             |_| ready(None),
             stream::pending(),
-            |window| window.first() == Some(Height::new(2)),
+            |window| window.first() != Some(Height::new(1)),
         )
         .await
         .unwrap();
-        assert_eq!(
-            outbound.requests[6..8],
-            [
-                committee.participants[3].clone(),
-                committee.participants[0].clone()
-            ]
-        );
+        // D takes the first turn. A must get the next one. With two
+        // gaps, the second round must request height 1 from both A and D.
+        let peers = &committee.participants[..];
+        assert_eq!(&outbound.requests[..4], peers);
+        let expected = if last == 1 { &peers[..1] } else { peers };
+        assert_eq!(&outbound.requests[4..], expected);
     });
 }
 

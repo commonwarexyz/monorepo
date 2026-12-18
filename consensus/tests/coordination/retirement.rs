@@ -1,12 +1,12 @@
 use super::{
-    Driver, EPOCH, EXACT, Vote, archive, bls12381_threshold, connect, digest, network, proof,
-    proof_at, runner,
+    Digest, Driver, EPOCH, EXACT, Proof, Scheme, Vote, archive, bls12381_threshold, connect,
+    digest, network, proof, proof_at, runner,
 };
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     aggregation::{
         History,
-        driver::{CoverageError, verify_range},
+        driver::{Archive, CoverageError, verify_range},
     },
     types::{Epoch, Height},
 };
@@ -127,5 +127,50 @@ fn coverage_requires_the_scheduled_range_and_verifier() {
         ] {
             assert!(matches!(check(epoch, range, verifier).await, Err(CoverageError::Invalid(h)) if h == expected));
         }
+    });
+}
+
+#[test]
+fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
+    #[derive(Clone, Copy, Debug, thiserror::Error)]
+    #[error("archive read failed")]
+    struct ReadError;
+
+    struct ArchiveRead(Result<Proof, ReadError>);
+
+    impl Archive<Scheme, Digest> for ArchiveRead {
+        type Error = ReadError;
+
+        async fn get(&self, _: Height) -> Result<Option<Proof>, Self::Error> {
+            self.0.clone().map(Some)
+        }
+
+        async fn commit(self, _: Vec<Proof>) -> Result<Self, Self::Error> {
+            unreachable!()
+        }
+    }
+
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let height = Height::new(2);
+        let mut check = async |read| {
+            verify_range(
+                &mut context,
+                &ArchiveRead(read),
+                EPOCH,
+                height..=height,
+                &committee.verifier,
+                &Sequential,
+            )
+            .await
+        };
+        assert!(matches!(
+            check(Ok(proof(&committee, 1))).await,
+            Err(CoverageError::Invalid(h)) if h == height
+        ));
+        assert!(matches!(
+            check(Err(ReadError)).await,
+            Err(CoverageError::Storage(h, ReadError)) if h == height
+        ));
     });
 }
