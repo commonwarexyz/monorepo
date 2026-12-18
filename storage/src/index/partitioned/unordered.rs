@@ -71,7 +71,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
         RangeIndex { partitions, offset }
     }
 
-    /// Absorbs each slot's maps wholesale into the matching partition.
+    /// Install each slot's translator and maps in the matching partition.
     fn install_range(&mut self, worker: RangeIndex<T, V, P>) {
         let lo = worker.offset;
         for (local, slot) in worker.partitions.into_iter().enumerate() {
