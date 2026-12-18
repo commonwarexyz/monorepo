@@ -1,6 +1,6 @@
 # mailloc
 
-mailloc is a global allocator for Rust programs that run for a long time on many threads. It is the `mailloc` module of `commonware-allocator`, behind the `mailloc` feature and [`WIP` stability](../../README.md#stability) (outside this repository, enable the `mailloc` feature and build with `RUSTFLAGS="--cfg commonware_stability_WIP"`). The module's documentation in [`src/mailloc/mod.rs`](../src/mailloc/mod.rs) covers its use, configuration and limits. This directory holds everything else.
+mailloc is a global allocator for Rust programs that run for a long time on many threads. It is the `mailloc` module of `commonware-allocator`, behind the `mailloc` feature and [`ALPHA` stability](../../README.md#stability). The module's documentation in [`src/mailloc/mod.rs`](../src/mailloc/mod.rs) covers its use, configuration and limits. This directory holds everything else.
 
 - [DESIGN.md](DESIGN.md) explains how it works.
 - [BENCHMARKS.md](BENCHMARKS.md) has every measurement, all of them from [benchmarks.json](benchmarks.json).
