@@ -631,19 +631,36 @@
 //!
 //! ## Persistence
 //!
-//! The `Voter` caches all data required to participate in consensus to avoid any disk reads on
-//! the critical path. To enable recovery, it records its own votes, verified certificates, and
-//! application certification results in a write-ahead log (WAL) implemented by [commonware_storage::journal::segmented::variable::Journal].
-//! Raw votes from peers are neither journaled nor rebroadcast, though they may be reported as
-//! unverified [`types::Activity`].
+//! The voter journals its votes, verified certificates and application certification results in
+//! [commonware_storage::journal::segmented::variable::Journal]. Peer votes are never journaled.
+//! Rounds share one committee roster and retain the proposals and voting decisions they need.
+//! The voter and resolver can read historical certificates independently from the same records.
+//!
+//! [`Config::views_per_section`](config::Config::views_per_section) sets how many consecutive
+//! views share a file. For new journals, we recommend 1,024 views per file.
+//!
+//! ```text
+//! voter         append -> sync -> publish section -> send location
+//!                                        |                 |
+//! journal                          [section 0]             |
+//!                                        ^                 v
+//! resolver      ask for view 42 -> read(0, offset) <- index[42]
+//! ```
+//!
+//! The voter keeps the current view's signed timeout vote and entry proof for retries. Replay
+//! restores both without signing again. Past views keep the voting decision for safety.
+//!
+//! Ancestry checks use only round metadata. The voter keeps one recent notarization and reads
+//! an older one on successful certification to report it to the application. The resolver keeps
+//! the highest finalization ready to serve.
 //!
 //! The voter writes each view to section `view / views_per_section` in the configured
 //! [partition](config::Config::partition). It syncs each iteration's appends together before
 //! broadcasting a vote or certificate so a restart cannot lead to a conflicting vote.
 //!
-//! Each section holds one open file. Larger [sections](config::Config::views_per_section)
-//! reduce file creation and deletion but can retain up to `views_per_section - 1` extra views
-//! in the first retained section. The journal grows while finalization stalls.
+//! Each section holds one open file. Larger sections reduce file creation and deletion but
+//! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
+//! while finalization stalls.
 //!
 //! Listeners and stateless signers keep sections from the activity floor onward. A stateful signer
 //! stops pruning at the earlier of that floor and the view that spent its highest slot. If peers
@@ -660,9 +677,9 @@
 //! listener        drop    drop    keep    keep
 //! ```
 //!
-//! The voter can relay a proposal payload ([`Plan::Propose`]), stage a handoff candidate
-//! ([`Plan::Prepare`]) or give the resolver a certificate to serve before the sync. None of these
-//! actions commits the voter to a decision it could contradict after a restart.
+//! The voter can relay a proposal payload ([`Plan::Propose`]) or stage a handoff candidate
+//! ([`Plan::Prepare`]) before sync. Neither commits the voter to a decision it could contradict
+//! after a restart.
 //!
 //! ## Pending or Final Feedback
 //!

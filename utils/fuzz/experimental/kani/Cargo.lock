@@ -474,6 +474,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-simd"
+version = "2026.11.0"
+dependencies = [
+ "commonware-macros",
+]
+
+[[package]]
 name = "commonware-utils"
 version = "2026.11.0"
 dependencies = [
@@ -483,6 +490,7 @@ dependencies = [
  "commonware-codec",
  "commonware-formatting",
  "commonware-macros",
+ "commonware-simd",
  "futures",
  "getrandom 0.2.17",
  "getrandom 0.3.4",

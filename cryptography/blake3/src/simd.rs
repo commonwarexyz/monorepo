@@ -16,7 +16,7 @@ use commonware_simd::{
 };
 
 /// Maximum number of 32-bit lanes in one vector.
-const MAX_LANES: usize = 16;
+pub(super) const MAX_LANES: usize = 16;
 
 /// One pending left child per level for up to 2^54 chunks of 1024 bytes.
 const MAX_STACK_DEPTH: usize = 54;

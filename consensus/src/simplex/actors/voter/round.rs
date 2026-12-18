@@ -3,14 +3,17 @@ use crate::{
     simplex::{
         actors::span::ViewSpan,
         metrics::TimeoutReason,
-        types::{Artifact, Finalization, Notarization, Nullification, Nullify, Proposal},
+        types::{Finalization, Notarization, Proposal, Vote},
     },
     types::{Attributable, Participant, Round as Rnd, View},
 };
 use commonware_cryptography::{Digest, certificate::Scheme};
 use commonware_runtime::telemetry::traces::TracedExt as _;
 use commonware_utils::{Array, futures::Aborter, ordered::Quorum};
-use std::time::{Duration, SystemTime};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
 use tracing::{Span, debug, info_span};
 
 /// The local decision for this round and the timeouts that can still fire.
@@ -18,7 +21,7 @@ use tracing::{Span, debug, info_span};
 /// No honest participant votes both nullify and finalize in a single view (see
 /// [Same-Term Vote Safety](crate::simplex#same-term-vote-safety)). Neither
 /// vote is retracted, so a round never returns to [Decision::Pending].
-enum Decision<S: Scheme> {
+enum Decision {
     /// Neither vote broadcast. The leader and certification deadlines are
     /// armed on view entry. [Round::next_timeout] ignores the leader deadline
     /// once a proposal is known (which can happen before view entry) and the
@@ -31,17 +34,12 @@ enum Decision<S: Scheme> {
     },
     /// The round timed out. Retries reuse the signed vote, including after journal replay. A node
     /// that cannot sign still waits for the retry deadline.
-    Nullify {
-        /// The original vote, absent for a verifier or an exhausted signer.
-        vote: Option<Box<Nullify<S>>>,
-        /// The next poll sets this deadline after a timeout, a retry or replay.
-        retry: Option<SystemTime>,
-    },
+    Nullify { retry: Option<SystemTime> },
     /// The round chose to finalize. No round-local timeout can fire.
     Finalize,
 }
 
-impl<S: Scheme> Decision<S> {
+impl Decision {
     /// Returns whether the round can still choose between nullify and finalize.
     const fn is_pending(&self) -> bool {
         matches!(self, Self::Pending { .. })
@@ -101,7 +99,7 @@ pub struct Round<S: Scheme, D: Digest> {
     // (see `Self::proposed`). An optimistic leader proposes before it enters
     // the view, so latency samples anchor here when set.
     proposed_at: Option<SystemTime>,
-    scheme: S,
+    scheme: Arc<S>,
 
     round: Rnd,
 
@@ -113,21 +111,18 @@ pub struct Round<S: Scheme, D: Digest> {
 
     proposal: ProposalSlot<D>,
 
-    decision: Decision<S>,
+    decision: Decision,
 
     // Same-term stall anchor armed by `Self::set_deadlines`. Unlike the
     // round-local timeouts, it survives both local votes and is only
     // suppressed by an observed finalization (see `Self::stall_deadline`).
     stall_deadline: Option<SystemTime>,
 
-    // Certificates received from batcher (constructed or from network).
-    notarization: Option<Notarization<S, D>>,
+    // A certificate selects the authoritative proposal in the slot. Its signatures
+    // are needed for publication and repair only.
+    notarized: bool,
+    finalized: bool,
     broadcast_notarize: bool,
-    broadcast_notarization: bool,
-    nullification: Option<Nullification<S>>,
-    broadcast_nullification: bool,
-    finalization: Option<Finalization<S, D>>,
-    broadcast_finalization: bool,
     certify: CertifyState,
     last_ancestry_request: Option<View>,
 
@@ -138,7 +133,7 @@ pub struct Round<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Round<S, D> {
-    pub const fn new(scheme: S, round: Rnd) -> Self {
+    pub const fn new(scheme: Arc<S>, round: Rnd) -> Self {
         Self {
             entered_at: None,
             proposed_at: None,
@@ -153,13 +148,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 latch: None,
             },
             stall_deadline: None,
-            notarization: None,
+            notarized: false,
+            finalized: false,
             broadcast_notarize: false,
-            broadcast_notarization: false,
-            nullification: None,
-            broadcast_nullification: false,
-            finalization: None,
-            broadcast_finalization: false,
             certify: CertifyState::Ready,
             last_ancestry_request: None,
             verifying: None,
@@ -262,7 +253,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// recording the request. Record it with [`Self::set_certify_handle`],
     /// after which this method returns `None`.
     pub fn pending_certification(&self) -> Option<Proposal<D>> {
-        let notarization = self.notarization.as_ref()?;
+        if !self.notarized {
+            return None;
+        }
         match self.certify {
             CertifyState::Ready => {}
             CertifyState::Outstanding(_) | CertifyState::Certified(_) | CertifyState::Aborted => {
@@ -270,18 +263,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
             }
         }
 
-        // Adding a notarization replaces any conflicting slot proposal with
-        // the certificate's proposal, so the two must match.
-        let proposal = self
-            .proposal
-            .proposal()
-            .cloned()
-            .expect("proposal must be set if notarization is set");
-        assert_eq!(
-            &proposal, &notarization.proposal,
-            "slot proposal must match notarization proposal"
-        );
-        Some(proposal)
+        Some(
+            self.proposal()
+                .expect("a notarization establishes the proposal")
+                .clone(),
+        )
     }
 
     /// Sets the handle for the certification request.
@@ -347,19 +333,12 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.leader = Some(Leader { idx: leader, key });
     }
 
-    /// Returns the notarization certificate if we already reconstructed one.
-    pub const fn notarization(&self) -> Option<&Notarization<S, D>> {
-        self.notarization.as_ref()
+    pub const fn notarized(&self) -> bool {
+        self.notarized
     }
 
-    /// Returns the nullification certificate if we already reconstructed one.
-    pub const fn nullification(&self) -> Option<&Nullification<S>> {
-        self.nullification.as_ref()
-    }
-
-    /// Returns the finalization certificate if we already reconstructed one.
-    pub const fn finalization(&self) -> Option<&Finalization<S, D>> {
-        self.finalization.as_ref()
+    pub const fn finalized(&self) -> bool {
+        self.finalized
     }
 
     /// Returns true if we have explicitly certified the proposal.
@@ -370,36 +349,26 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns true if we observed a notarization or finalization certificate
     /// for this round, as opposed to one only implied by a descendant's.
     pub const fn is_directly_notarized(&self) -> bool {
-        self.notarization.is_some() || self.finalization.is_some()
+        self.notarized || self.finalized
     }
 
     /// Returns true if this round's certificate supports building on its
     /// proposal: finalized, or notarized unless our own certification
     /// rejected it (a finalization overrides the rejection).
     const fn has_usable_certificate(&self) -> bool {
-        self.finalization.is_some()
-            || (self.notarization.is_some() && !self.is_failed_certification())
+        self.finalized || (self.notarized && !self.is_failed_certification())
     }
 
-    /// Returns the payload of ancestry this round's certificate supports
-    /// (see [`Self::has_usable_certificate`]), read from the certificate
-    /// rather than the slot's proposal.
+    /// A certificate replaces a conflicting proposal in the slot, even after equivocation.
     pub fn certificate_ancestry_payload(&self) -> Option<&D> {
-        if !self.has_usable_certificate() {
-            return None;
-        }
-        if let Some(finalization) = &self.finalization {
-            return Some(&finalization.proposal.payload);
-        }
-        self.notarization
-            .as_ref()
-            .map(|notarization| &notarization.proposal.payload)
+        self.forwardable_proposal()
+            .map(|proposal| &proposal.payload)
     }
 
     /// Returns the certified proposal for this round, if any (a finalized
     /// round is implicitly certified).
     pub const fn certified_proposal(&self) -> Option<&Proposal<D>> {
-        if self.finalization.is_some() || self.is_certified() {
+        if self.finalized || self.is_certified() {
             return Some(self.proposal().expect("proposal must exist"));
         }
         None
@@ -570,30 +539,15 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
     }
 
-    /// Returns `(is_retry, vote)`. The first timeout signs the vote. Retries use the cached vote,
-    /// including one restored by replay. Returns `None` if the round chose to finalize or this node
-    /// cannot sign.
-    pub fn construct_nullify(&mut self) -> Option<(bool, Nullify<S>)>
-    where
-        S: crate::simplex::scheme::Scheme<D>,
-    {
-        match &mut self.decision {
-            Decision::Finalize => None,
-            Decision::Nullify { vote, retry } => {
-                *retry = None;
-                vote.as_deref().cloned().map(|v| (true, v))
-            }
-            Decision::Pending { .. } => {
-                // Leaving `Pending` lets a listener or an exhausted signer back off even when it
-                // has no vote to send.
-                let vote = Nullify::sign::<D>(&self.scheme, self.round);
-                self.decision = Decision::Nullify {
-                    vote: vote.clone().map(Box::new),
-                    retry: None,
-                };
-                vote.map(|v| (false, v))
-            }
+    /// Reserves the nullify decision and returns whether this is a retry.
+    /// Even a listener or exhausted signer must back off after a timeout.
+    pub const fn reserve_nullify(&mut self) -> Option<bool> {
+        if self.decision.is_finalize() {
+            return None;
         }
+        let retry = self.decision.is_nullify();
+        self.decision = Decision::Nullify { retry: None };
+        Some(retry)
     }
 
     /// Returns the next round-local timeout and its reason.
@@ -603,7 +557,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         retry_interval: Duration,
         allow_latched_timeout: bool,
     ) -> Option<(SystemTime, TimeoutReason)> {
-        if self.finalization().is_some() {
+        if self.finalized {
             return None;
         }
         let proposed = self.proposal().is_some();
@@ -612,7 +566,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
             Decision::Finalize => None,
 
             // Start the retry interval on the first poll, including after replay.
-            Decision::Nullify { retry, .. } => {
+            Decision::Nullify { retry } => {
                 let deadline = *retry.get_or_insert_with(|| now + retry_interval);
                 Some((deadline, TimeoutReason::Retry))
             }
@@ -633,7 +587,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
 
     /// Returns the same-term stall deadline while the round remains unfinalized.
     pub const fn stall_deadline(&self) -> Option<SystemTime> {
-        if self.finalization.is_some() {
+        if self.finalized {
             return None;
         }
         self.stall_deadline
@@ -671,11 +625,11 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns the leader's name if equivocation is detected.
     pub fn add_notarization(
         &mut self,
-        notarization: Notarization<S, D>,
+        notarization: &Notarization<S, D>,
     ) -> (bool, Option<S::Name>) {
         // Conflicting notarization certificates cannot exist unless safety already failed.
         // Once we've accepted one we simply ignore subsequent duplicates.
-        if self.notarization.is_some() {
+        if self.notarized {
             return (false, None);
         }
 
@@ -683,20 +637,8 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         // round must keep timing out if certification fails.
 
         let equivocator = self.add_recovered_proposal(&notarization.proposal);
-        self.notarization = Some(notarization);
+        self.notarized = true;
         (true, equivocator)
-    }
-
-    /// Adds a verified nullification certificate to the round.
-    ///
-    /// Returns `true` if newly added, `false` if already existed.
-    pub fn add_nullification(&mut self, nullification: Nullification<S>) -> bool {
-        // A nullification certificate is unique per view unless safety already failed.
-        if self.nullification.is_some() {
-            return false;
-        }
-        self.nullification = Some(nullification);
-        true
     }
 
     /// Adds a verified finalization certificate to the round.
@@ -705,53 +647,17 @@ impl<S: Scheme, D: Digest> Round<S, D> {
     /// Returns the leader's name if equivocation is detected.
     pub fn add_finalization(
         &mut self,
-        finalization: Finalization<S, D>,
+        finalization: &Finalization<S, D>,
     ) -> (bool, Option<S::Name>) {
         // Only one finalization certificate can exist unless safety already failed, so we ignore
         // later duplicates.
-        if self.finalization.is_some() {
+        if self.finalized {
             return (false, None);
         }
 
         let equivocator = self.add_recovered_proposal(&finalization.proposal);
-        self.finalization = Some(finalization);
+        self.finalized = true;
         (true, equivocator)
-    }
-
-    /// Returns a notarization certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_notarization(&mut self) -> Option<Notarization<S, D>> {
-        if self.broadcast_notarization {
-            return None;
-        }
-        if let Some(notarization) = &self.notarization {
-            self.broadcast_notarization = true;
-            return Some(notarization.clone());
-        }
-        None
-    }
-
-    /// Returns a nullification certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_nullification(&mut self) -> Option<Nullification<S>> {
-        if self.broadcast_nullification {
-            return None;
-        }
-        if let Some(nullification) = &self.nullification {
-            self.broadcast_nullification = true;
-            return Some(nullification.clone());
-        }
-        None
-    }
-
-    /// Returns a finalization certificate for broadcast if we have one and haven't broadcast it yet.
-    pub fn broadcast_finalization(&mut self) -> Option<Finalization<S, D>> {
-        if self.broadcast_finalization {
-            return None;
-        }
-        if let Some(finalization) = &self.finalization {
-            self.broadcast_finalization = true;
-            return Some(finalization.clone());
-        }
-        None
     }
 
     /// Returns true if [Self::construct_notarize] would yield a proposal,
@@ -800,7 +706,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         }
 
         // If there doesn't exist a notarization certificate, return None.
-        self.notarization.as_ref()?;
+        if !self.notarized {
+            return None;
+        }
 
         // If we haven't certified the proposal, return None.
         //
@@ -813,9 +721,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
         self.proposal.proposal()
     }
 
-    pub fn replay(&mut self, artifact: &Artifact<S, D>) {
-        match artifact {
-            Artifact::Notarize(notarize) => {
+    pub fn replay(&mut self, vote: &Vote<S, D>) {
+        match vote {
+            Vote::Notarize(notarize) => {
                 assert!(
                     self.is_signer(notarize.signer()),
                     "replaying notarize from another signer"
@@ -826,7 +734,7 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 self.proposal.record_verified(notarize.proposal.clone());
                 self.broadcast_notarize = true;
             }
-            Artifact::Nullify(nullify) => {
+            Vote::Nullify(nullify) => {
                 assert!(
                     self.is_signer(nullify.signer()),
                     "replaying nullify from another signer"
@@ -838,12 +746,9 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                     !self.decision.is_finalize(),
                     "replayed nullify conflicts with local finalize"
                 );
-                self.decision = Decision::Nullify {
-                    vote: Some(Box::new(nullify.clone())),
-                    retry: None,
-                };
+                self.decision = Decision::Nullify { retry: None };
             }
-            Artifact::Finalize(finalize) => {
+            Vote::Finalize(finalize) => {
                 assert!(
                     self.is_signer(finalize.signer()),
                     "replaying finalize from another signer"
@@ -857,18 +762,6 @@ impl<S: Scheme, D: Digest> Round<S, D> {
                 );
                 self.decision = Decision::Finalize;
             }
-            Artifact::Notarization(_) => {
-                self.broadcast_notarization = true;
-            }
-            Artifact::Nullification(_) => {
-                self.broadcast_nullification = true;
-            }
-            Artifact::Finalization(_) => {
-                self.broadcast_finalization = true;
-            }
-            Artifact::Certification(_, success) => {
-                self.certified(*success);
-            }
         }
     }
 }
@@ -879,9 +772,7 @@ mod tests {
     use crate::{
         simplex::{
             scheme::ed25519,
-            types::{
-                Finalization, Finalize, Notarization, Notarize, Nullification, Nullify, Proposal,
-            },
+            types::{Finalization, Finalize, Notarization, Notarize, Nullify, Proposal},
         },
         types::{Epoch, Participant, View},
     };
@@ -898,7 +789,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(1), View::new(10));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let requested = View::new(3);
 
         assert!(round.request(requested));
@@ -920,7 +811,7 @@ mod tests {
         let at = |secs: u64| t0 + Duration::from_secs(secs);
 
         // Never started: no sample.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         assert!(round.elapsed_since_start(at(5)).is_none());
         assert!(round.elapsed_since_entry(at(5)).is_none());
 
@@ -939,7 +830,7 @@ mod tests {
 
         // Optimistic leader: proposing before entering the view anchors the
         // sample at the proposal.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let proposal = Proposal::new(round_info, View::new(9), Sha256Digest::from([1u8; 32]));
         assert!(round.proposed(at(2), proposal.clone()));
         assert!(round.elapsed_since_entry(at(3)).is_none());
@@ -956,7 +847,7 @@ mod tests {
 
         // Normal leader: the proposal anchors the sample even when the view
         // was entered first, not whichever timestamp is earlier.
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         round.mark_entered(at(1));
         assert!(round.proposed(at(3), proposal));
         assert_eq!(
@@ -990,7 +881,7 @@ mod tests {
             Sha256Digest::from([2u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal_a.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal_a.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1013,11 +904,11 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Should not vote again
         assert_eq!(round.construct_notarize(), None);
@@ -1047,7 +938,7 @@ mod tests {
             Sha256Digest::from([2u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal_a.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal_a.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1070,11 +961,11 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_finalization(certificate.clone());
+        let (accepted, equivocator) = round.add_finalization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_some());
         assert_eq!(equivocator.unwrap(), participants[0]);
-        assert_eq!(round.broadcast_finalization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Add conflicting notarization certificate
         let notarization_votes: Vec<_> = schemes
@@ -1088,10 +979,10 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert_eq!(equivocator, None); // already detected
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
 
         // Should not vote again
         assert_eq!(round.construct_notarize(), None);
@@ -1121,12 +1012,12 @@ mod tests {
         let proposal_y = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
 
         // We are participant 1, and participant 0 is the equivocating leader.
-        let mut round = Round::new(schemes[1].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[1].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
         let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
         // the conflicting proposal.
@@ -1144,7 +1035,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_finalization(finalization);
+        let (added, equivocator) = round.add_finalization(&finalization);
         assert!(added);
         assert_eq!(equivocator.unwrap(), participants[0]);
 
@@ -1169,12 +1060,12 @@ mod tests {
         let proposal_y = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
 
         // We are participant 1, and participant 0 is the equivocating leader.
-        let mut round = Round::new(schemes[1].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[1].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // On restart, replay our journaled notarize for the leader's first proposal.
         let notarize = Notarize::sign(&schemes[1], proposal_x).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
 
         // The rebuilt batcher re-forwards the leader's notarize, now carrying
         // the conflicting proposal.
@@ -1192,7 +1083,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert_eq!(equivocator.unwrap(), participants[0]);
 
@@ -1220,7 +1111,7 @@ mod tests {
             Sha256Digest::from([1u8; 32]),
         );
         let leader_scheme = schemes[0].clone();
-        let mut round = Round::new(leader_scheme, proposal.round);
+        let mut round = Round::new(Arc::new(leader_scheme), proposal.round);
 
         // Set proposal from batcher
         round.set_leader(Participant::new(0));
@@ -1237,7 +1128,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate);
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
     }
@@ -1252,7 +1143,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([9u8; 32]));
 
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // Recover a certificate built entirely from remote votes.
@@ -1267,7 +1158,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_notarization(certificate.clone());
+        let (accepted, equivocator) = round.add_notarization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
 
@@ -1275,10 +1166,10 @@ mod tests {
         assert!(!round.broadcast_notarize);
         assert_eq!(round.construct_notarize(), None);
 
-        // But we should still broadcast the recovered certificate.
-        assert_eq!(round.broadcast_notarization(), Some(certificate));
+        // A duplicate cannot trigger another broadcast.
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.broadcast_notarize);
-        assert_eq!(round.broadcast_notarization(), None);
+        assert!(!round.add_notarization(&certificate).0);
     }
 
     #[test]
@@ -1291,7 +1182,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([10u8; 32]));
 
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(0));
 
         // Recover a certificate built entirely from remote votes.
@@ -1306,7 +1197,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (accepted, equivocator) = round.add_finalization(certificate.clone());
+        let (accepted, equivocator) = round.add_finalization(&certificate);
         assert!(accepted);
         assert!(equivocator.is_none());
 
@@ -1314,14 +1205,14 @@ mod tests {
         assert!(!round.decision.is_finalize());
         assert_eq!(round.construct_finalize(), None);
 
-        // But we should still broadcast the recovered certificate.
-        assert_eq!(round.broadcast_finalization(), Some(certificate));
+        // A duplicate cannot trigger another broadcast.
+        assert_eq!(round.proposal(), Some(&certificate.proposal));
         assert!(!round.decision.is_finalize());
-        assert_eq!(round.broadcast_finalization(), None);
+        assert!(!round.add_finalization(&certificate).0);
     }
 
     #[test]
-    fn replay_message_sets_broadcast_flags() {
+    fn replay_suppresses_duplicate_publication() {
         let mut rng = test_rng();
         let namespace = b"ns";
         let Fixture {
@@ -1347,15 +1238,6 @@ mod tests {
         )
         .expect("notarization");
 
-        // Create nullification
-        let nullify_votes: Vec<_> = schemes
-            .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).expect("nullify"))
-            .collect();
-        let nullification =
-            Nullification::from_nullifies(&verifier, non_empty![@&nullify_votes], &Sequential)
-                .expect("nullification");
-
         // Create finalize
         let finalize_votes: Vec<_> = schemes
             .iter()
@@ -1368,25 +1250,15 @@ mod tests {
         )
         .expect("finalization");
 
-        // Replay messages and verify broadcast flags
-        let mut round = Round::new(local_scheme, round);
+        // Recovered votes and certificates both suppress duplicate publication.
+        let mut round = Round::new(Arc::new(local_scheme), round);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Notarize(notarize_local));
+        round.replay(&Vote::Notarize(notarize_local));
         assert!(round.broadcast_notarize);
-        round.replay(&Artifact::Notarization(notarization.clone()));
-        assert!(round.broadcast_notarization);
-        round.replay(&Artifact::Nullification(nullification.clone()));
-        assert!(round.broadcast_nullification);
-        round.replay(&Artifact::Finalization(finalization.clone()));
-        assert!(round.broadcast_finalization);
-
-        // Replaying the certificate again should keep the flags set.
-        round.replay(&Artifact::Notarization(notarization));
-        assert!(round.broadcast_notarization);
-        round.replay(&Artifact::Nullification(nullification));
-        assert!(round.broadcast_nullification);
-        round.replay(&Artifact::Finalization(finalization));
-        assert!(round.broadcast_finalization);
+        assert!(round.add_notarization(&notarization).0);
+        assert!(round.add_finalization(&finalization).0);
+        assert!(!round.add_notarization(&notarization).0);
+        assert!(!round.add_finalization(&finalization).0);
     }
 
     /// A journal holding our finalize after our nullify for one view is
@@ -1400,10 +1272,10 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([40u8; 32]));
         let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round_info).expect("nullify");
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
-        round.replay(&Artifact::Nullify(nullify));
-        round.replay(&Artifact::Finalize(finalize));
+        round.replay(&Vote::Nullify(nullify));
+        round.replay(&Vote::Finalize(finalize));
     }
 
     /// A journal holding our nullify after our finalize for one view is
@@ -1417,10 +1289,10 @@ mod tests {
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([40u8; 32]));
         let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round_info).expect("nullify");
         let finalize = Finalize::sign(&schemes[0], proposal).expect("finalize");
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
 
-        round.replay(&Artifact::Finalize(finalize));
-        round.replay(&Artifact::Nullify(nullify));
+        round.replay(&Vote::Finalize(finalize));
+        round.replay(&Vote::Nullify(nullify));
     }
 
     /// Replaying a local notarize vote for a leader-owned proposal should
@@ -1440,9 +1312,9 @@ mod tests {
         let notarize_local = Notarize::sign(&local_scheme, proposal.clone()).expect("notarize");
 
         // Replay the local notarize into a fresh round.
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Notarize(notarize_local));
+        round.replay(&Vote::Notarize(notarize_local));
 
         // Proposal should be restored as verified.
         assert_eq!(round.proposal.proposal(), Some(&proposal));
@@ -1467,7 +1339,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
 
@@ -1478,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn construct_nullify_blocked_by_finalize() {
+    fn reserve_nullify_blocked_by_finalize() {
         let mut rng = test_rng();
         let namespace = b"ns";
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, namespace, 4);
@@ -1493,12 +1365,11 @@ mod tests {
         let finalize_local = Finalize::sign(&local_scheme, proposal).expect("finalize");
 
         // Replay finalize and verify nullify is blocked
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
-        round.replay(&Artifact::Finalize(finalize_local));
+        round.replay(&Vote::Finalize(finalize_local));
 
-        // Check that construct_nullify returns None
-        assert!(round.construct_nullify().is_none());
+        assert!(round.reserve_nullify().is_none());
     }
 
     /// Our nullify vote blocks a later finalize vote for the same view, even
@@ -1512,11 +1383,11 @@ mod tests {
         } = ed25519::fixture(&mut rng, namespace, 4);
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([2u8; 32]));
-        let mut round = Round::new(schemes[0].clone(), round_info);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), round_info);
         round.set_leader(Participant::new(1));
 
         // Time out before the proposal arrives.
-        assert!(matches!(round.construct_nullify(), Some((false, _))));
+        assert_eq!(round.reserve_nullify(), Some(false));
 
         // A peer notarization and successful certification would otherwise
         // allow a finalize vote.
@@ -1531,7 +1402,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
         round.certified(true);
@@ -1546,7 +1417,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(5), View::new(2));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let start = SystemTime::UNIX_EPOCH;
         let latched = start + Duration::from_secs(1);
         let leader = start + Duration::from_secs(10);
@@ -1574,7 +1445,7 @@ mod tests {
         let mut rng = test_rng();
         let Fixture { schemes, .. } = ed25519::fixture(&mut rng, b"ns", 4);
         let round_info = Rnd::new(Epoch::new(5), View::new(2));
-        let mut round = Round::<_, Sha256Digest>::new(schemes[0].clone(), round_info);
+        let mut round = Round::<_, Sha256Digest>::new(Arc::new(schemes[0].clone()), round_info);
         let start = SystemTime::UNIX_EPOCH;
         let retry = Duration::from_secs(5);
 
@@ -1585,10 +1456,7 @@ mod tests {
             None,
         );
         round.latch_timeout(start, TimeoutReason::Inactivity);
-        let (is_retry, first_vote) = round
-            .construct_nullify()
-            .expect("the first timeout must produce a nullify vote");
-        assert!(!is_retry);
+        assert_eq!(round.reserve_nullify(), Some(false));
         assert!(round.construct_finalize().is_none());
 
         // Later deadlines and latches are ignored, and the retry is scheduled
@@ -1609,8 +1477,8 @@ mod tests {
             first
         );
 
-        // A retry reuses the vote and starts a new interval at the next poll.
-        assert_eq!(round.construct_nullify(), Some((true, first_vote)));
+        // A retry starts a new interval at the next poll.
+        assert_eq!(round.reserve_nullify(), Some(true));
         assert_eq!(
             round.next_timeout(start + Duration::from_secs(30), retry, true),
             Some((start + Duration::from_secs(35), TimeoutReason::Retry))
@@ -1627,7 +1495,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1648,7 +1516,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1664,7 +1532,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The notarized proposal awaits certification.
@@ -1695,7 +1563,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([7u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.proposed(std::time::UNIX_EPOCH, proposal.clone()));
 
@@ -1709,7 +1577,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
 
@@ -1731,7 +1599,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1747,7 +1615,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The notarized proposal awaits certification.
@@ -1777,7 +1645,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1793,7 +1661,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Set a certify handle
@@ -1823,7 +1691,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(1));
 
         // Notarize a proposal the round has never seen, so the slot takes it
@@ -1838,7 +1706,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // The pending certification carries the certificate's proposal.
@@ -1860,7 +1728,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
 
@@ -1875,7 +1743,7 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Set a certify handle (simulating in-flight certification)
@@ -1902,7 +1770,7 @@ mod tests {
         let round_info = Rnd::new(Epoch::new(1), View::new(1));
         let proposal = Proposal::new(round_info, View::new(0), Sha256Digest::from([1u8; 32]));
 
-        let mut round = Round::new(local_scheme, round_info);
+        let mut round = Round::new(Arc::new(local_scheme), round_info);
         round.set_leader(Participant::new(0));
         assert!(round.set_proposal(&proposal));
         assert!(round.verified());
@@ -1929,14 +1797,14 @@ mod tests {
             &Sequential,
         )
         .unwrap();
-        let (added, _) = round.add_notarization(notarization);
+        let (added, _) = round.add_notarization(&notarization);
         assert!(added);
 
         // Now construct finalize succeeds
         assert!(round.construct_finalize().is_some());
 
         // Our finalize vote blocks a later nullify vote.
-        assert!(round.construct_nullify().is_none());
+        assert!(round.reserve_nullify().is_none());
     }
 
     #[test]
@@ -2005,7 +1873,7 @@ mod tests {
         proposal: &Proposal<Sha256Digest>,
         leader: Participant,
     ) -> Round<TestScheme, Sha256Digest> {
-        let mut round = Round::new(schemes[0].clone(), proposal.round);
+        let mut round = Round::new(Arc::new(schemes[0].clone()), proposal.round);
         round.set_leader(leader);
         let votes: Vec<_> = schemes
             .iter()
@@ -2015,7 +1883,7 @@ mod tests {
         let notarization =
             Notarization::from_notarizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
                 .unwrap();
-        let (added, equivocator) = round.add_notarization(notarization);
+        let (added, equivocator) = round.add_notarization(&notarization);
         assert!(added);
         assert!(equivocator.is_none());
         round
@@ -2066,7 +1934,7 @@ mod tests {
 
         // Replaying our own notarize for it restores the verdict without a new request.
         let notarize = Notarize::sign(&schemes[0], proposal.clone()).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&proposal));
         assert_eq!(round.proposal.status(), ProposalStatus::Verified);
         assert!(round.broadcast_notarize);
@@ -2084,7 +1952,7 @@ mod tests {
 
         // Our notarize for a different proposal does not verify the certified one.
         let notarize = Notarize::sign(&schemes[0], voted).expect("notarize");
-        round.replay(&Artifact::Notarize(notarize));
+        round.replay(&Vote::Notarize(notarize));
         assert_eq!(round.proposal.proposal(), Some(&certified));
         assert_eq!(round.proposal.status(), ProposalStatus::Unverified);
         assert!(round.broadcast_notarize);

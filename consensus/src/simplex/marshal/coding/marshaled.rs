@@ -1011,7 +1011,7 @@ where
         // deferred verification must survive that drop for certify to consume.
         let round = consensus_context.round;
         let task = self.deferred_verify(consensus_context, payload, None, Stage::Verified);
-        self.gates.insert(round, payload, task);
+        self.gates.insert_verification(round, payload, task);
 
         match verifier.me().and_then(|m| m.signer()) {
             Some(_) => {

@@ -24,6 +24,7 @@ commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std", "arbitrary", "fuzz"] }
 commonware-cryptography-aes = { workspace = true, features = ["std"] }
 commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
+commonware-cryptography-crc = { workspace = true, features = ["fuzz"] }
 commonware-cryptography-faest = { workspace = true, features = ["std", "arbitrary"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std", "arbitrary"] }
 commonware-cryptography-keccak = { workspace = true, features = ["std"] }

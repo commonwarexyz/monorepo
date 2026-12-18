@@ -9,7 +9,8 @@ use crate::{
 use commonware_codec::{
     Buf, CodecShared, Encode as _, FixedArray, FixedSize, Read, ReadExt, Write as CodecWrite,
 };
-use commonware_cryptography::{Crc32, Hasher, crc32};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{
     Blob, BufMut, IoBuf, IoBufMut, ReadOptions, WriteOptions, buffer,
     telemetry::metrics::{Counter, MetricsExt as _},

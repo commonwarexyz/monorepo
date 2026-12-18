@@ -3,8 +3,8 @@ use crate::slh_dsa::{
     hashes,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{boxed::Box, sync::Arc, vec};
-use bytes::BufMut;
+use alloc::sync::Arc;
+use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write,
@@ -21,7 +21,7 @@ use core::{
 };
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::{boxed::Box, sync::Arc, vec};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 /// Hash family for an SLH-DSA parameter set.
@@ -356,7 +356,7 @@ impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
         });
         debug_assert_eq!(sig.len(), V::Signature::SIZE);
         Signature {
-            raw: sig.into_boxed_slice(),
+            raw: sig.into(),
             _variant: PhantomData,
         }
     }
@@ -526,11 +526,11 @@ impl<V: Variant> arbitrary::Arbitrary<'_> for PublicKey<V> {
 
 /// SLH-DSA signature for variant `V`.
 ///
-/// Decoding checks the size and copies the signature out of the receive buffer. Verification checks
-/// the contents.
+/// Decoding copies the fixed-size signature out of the input. Clones share those bytes.
+/// Verification checks the contents.
 #[derive(Clone, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct Signature<V: Variant> {
-    raw: Box<[u8]>,
+    raw: Bytes,
     _variant: PhantomData<V>,
 }
 
@@ -546,15 +546,9 @@ impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
-        // Check the full length before allocating an owned buffer for the signature.
-        let len = V::Signature::SIZE;
-        if buf.remaining() < len {
-            return Err(CodecError::EndOfBuffer);
-        }
-        let mut raw = vec![0u8; len].into_boxed_slice();
-        buf.copy_to_slice(&mut raw);
+        // A certificate should retain only the signature bytes from each vote.
         Ok(Self {
-            raw,
+            raw: u8::read_vec(buf, Self::SIZE, &())?.into(),
             _variant: PhantomData,
         })
     }
@@ -596,10 +590,10 @@ impl<V: Variant> Display for Signature<V> {
 #[cfg(feature = "arbitrary")]
 impl<V: Variant> arbitrary::Arbitrary<'_> for Signature<V> {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let mut raw = vec![0u8; V::Signature::SIZE].into_boxed_slice();
+        let mut raw = vec![0u8; V::Signature::SIZE];
         u.fill_buffer(&mut raw)?;
         Ok(Self {
-            raw,
+            raw: raw.into(),
             _variant: PhantomData,
         })
     }
@@ -976,7 +970,16 @@ mod tests {
         let key = PrivateKey::<V>::random(TestRng::new(0));
         check_codec(&key);
         check_codec(&key.public_key());
-        check_codec(&key.sign(NAMESPACE, MESSAGE));
+
+        // Decoding releases the input buffer. Clones share the signature bytes.
+        let signature = key.sign(NAMESPACE, MESSAGE);
+        check_codec(&signature);
+        let encoded = signature.encode();
+        let decoded = Signature::<V>::decode(encoded.clone()).unwrap();
+        assert!(encoded.is_unique());
+        for sig in [signature, decoded] {
+            assert!(core::ptr::eq(sig.as_ref(), sig.clone().as_ref()));
+        }
     }
 
     /// Fixed arrays and byte slices must preserve the public key and signature encodings.

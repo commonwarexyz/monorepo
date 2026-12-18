@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use commonware_codec::{FixedSize, RangeCfg};
-    use commonware_cryptography::crc32;
+    use commonware_cryptography_crc as crc32;
     use commonware_formatting::hex;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
