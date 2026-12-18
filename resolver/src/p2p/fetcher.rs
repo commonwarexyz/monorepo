@@ -34,7 +34,8 @@ enum Waiter {
     Ready,
     /// Scan no earlier than the deadline.
     Until(SystemTime),
-    /// No deadline can wake the fetcher. Wait for an external change to set [Waiter::Ready].
+    /// The last scan found no deadline for the next scan. Wait for an external change to set
+    /// [Waiter::Ready].
     Parked,
 }
 
