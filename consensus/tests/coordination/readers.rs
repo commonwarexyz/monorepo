@@ -19,10 +19,10 @@ use commonware_utils::{
 };
 use futures::{future::join, stream};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     convert::Infallible,
     future::ready,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed},
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
 struct Gate {
@@ -37,16 +37,25 @@ impl Gate {
     }
 }
 
+enum Read {
+    Ready,
+    Wait(Gate),
+    Reply {
+        wait_for_notice: Gate,
+        release: oneshot::Sender<()>,
+    },
+}
+
 struct Storage {
     visible: Mutex<BTreeMap<Height, Proof>>,
     opened: AtomicBool,
-    cold_read: Mutex<Option<Gate>>,
-    old_reads: AtomicUsize,
+    reads: Mutex<VecDeque<(Height, Read)>>,
 }
 
 struct Store<'a> {
     storage: &'a Storage,
     first_commit: Option<Gate>,
+    commits_remaining: usize,
 }
 
 struct Reader<'a>(&'a Storage);
@@ -55,15 +64,17 @@ impl driver::Reader<Scheme, Digest> for Reader<'_> {
     type Error = Infallible;
 
     async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
-        if height == Height::new(1) {
-            // Recovery and the first reply finish immediately.
-            match self.0.old_reads.fetch_add(1, Relaxed) {
-                0 | 1 => {}
-                2 => {
-                    let gate = self.0.cold_read.lock().take().unwrap();
-                    gate.wait().await;
-                }
-                _ => panic!("started a duplicate read for a stalled reply"),
+        let (expected, read) = self.0.reads.lock().pop_front().expect("unexpected read");
+        assert_eq!(height, expected);
+        match read {
+            Read::Ready => {}
+            Read::Wait(gate) => gate.wait().await,
+            Read::Reply {
+                wait_for_notice,
+                release,
+            } => {
+                wait_for_notice.wait().await;
+                release.send(()).unwrap();
             }
         }
         Ok(self.0.visible.lock().get(&height).cloned())
@@ -80,6 +91,8 @@ impl<'a> driver::Archive<Scheme, Digest> for Store<'a> {
     }
 
     async fn commit(mut self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {
+        assert!(self.commits_remaining > 0, "unexpected commit");
+        self.commits_remaining -= 1;
         self.storage
             .visible
             .lock()
@@ -130,11 +143,19 @@ fn archive_reads_and_commits_make_independent_progress() {
         let storage = Storage {
             visible: Mutex::new(BTreeMap::from([(old, old_proof.clone())])),
             opened: AtomicBool::new(false),
-            cold_read: Mutex::new(Some(Gate {
-                started: read_started,
-                resume: resume_read,
-            })),
-            old_reads: AtomicUsize::new(0),
+            reads: Mutex::new(VecDeque::from([
+                (old, Read::Ready),
+                (writing, Read::Ready),
+                (next, Read::Ready),
+                (old, Read::Ready),
+                (
+                    old,
+                    Read::Wait(Gate {
+                        started: read_started,
+                        resume: resume_read,
+                    }),
+                ),
+            ])),
         };
         let archive = Store {
             storage: &storage,
@@ -142,6 +163,7 @@ fn archive_reads_and_commits_make_independent_progress() {
                 started: commit_started,
                 resume: resume_commit,
             }),
+            commits_remaining: 2,
         };
 
         let (send, packets) = ring::channel(NZUsize!(16));
@@ -195,5 +217,95 @@ fn archive_reads_and_commits_make_independent_progress() {
         assert!(history.complete());
         assert!(storage.visible.lock().contains_key(&next));
         assert!(read.is_closed());
+    });
+}
+
+#[test]
+fn archived_execution_and_peer_reply_can_share_a_serial_reader() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let proof = proof(&committee, 1);
+        let height = proof.item.height;
+        let digest = proof.item.digest;
+        let peer = committee.participants[0].clone();
+
+        let (reply_started, wait_reply_read) = oneshot::channel();
+        let (notice_started, wait_notice_read) = oneshot::channel();
+        let (released, wait_release) = oneshot::channel();
+        let storage = Storage {
+            visible: Mutex::new(BTreeMap::from([(height, proof.clone())])),
+            opened: AtomicBool::new(false),
+            reads: Mutex::new(VecDeque::from([
+                (height, Read::Ready),
+                (
+                    height,
+                    Read::Reply {
+                        wait_for_notice: Gate {
+                            started: reply_started,
+                            resume: wait_notice_read,
+                        },
+                        release: released,
+                    },
+                ),
+                // The peer read holds the slot until the notice asks for it.
+                (
+                    height,
+                    Read::Wait(Gate {
+                        started: notice_started,
+                        resume: wait_release,
+                    }),
+                ),
+            ])),
+        };
+        let archive = Store {
+            storage: &storage,
+            first_commit: None,
+            commits_remaining: 0,
+        };
+
+        let (send, packets) = ring::channel(NZUsize!(2));
+        let (notify, notices) = ring::channel(NZUsize!(1));
+        let (replies, mut receive) = ring::channel(NZUsize!(1));
+        let (checked, wait_checked) = oneshot::channel();
+        let mut checks = [None, Some(checked)].into_iter();
+        let done = AtomicBool::new(false);
+        let mut history = History::new(EPOCH, height..=height, NZUsize!(1), &committee.verifier);
+        let drive = Exchange {
+            packets,
+            outbound: Outbound(replies),
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            archive,
+            move |executed| {
+                assert_eq!(executed, height);
+                if let Some(checked) = checks.next().unwrap() {
+                    checked.send(()).unwrap();
+                }
+                ready(Some(digest))
+            },
+            notices,
+            |window| window.complete() && done.load(Relaxed),
+        );
+        let exercise = async {
+            assert!(send.send_lossy(Packet::Request(peer.clone(), (EPOCH, height).encode())));
+            assert!(send.send_lossy(Packet::Retry));
+            wait_reply_read.await.unwrap();
+            assert!(notify.send_lossy(height));
+
+            wait_checked.await.unwrap();
+            let (recipient, served) = receive.recv().await.unwrap();
+            assert_eq!(recipient, peer);
+            assert_eq!(served.item, proof.item);
+            assert_eq!(served.certificate, proof.certificate);
+            done.store(true, Relaxed);
+            assert!(send.send_lossy(Packet::Retry));
+        };
+
+        let (result, ()) = join(drive, exercise).await;
+        result.unwrap();
+        assert!(history.complete());
     });
 }
