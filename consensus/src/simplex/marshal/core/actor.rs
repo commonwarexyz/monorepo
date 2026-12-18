@@ -4,7 +4,7 @@ use super::{
     cache,
     certified::Certified,
     delivery::PendingVerification,
-    durability::{self, DispatchGate},
+    durability::{self, DispatchGate, Interrupted, SyncPool, finish_syncs, observe},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
     reader::{self, Reader},
@@ -38,8 +38,7 @@ use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_resolver::{Delivery, Outcome, Resolution, Resolver, TargetedResolver};
 use commonware_runtime::{
-    Clock, ContextCell, Error as RuntimeError, Handle, Metrics, Spawner, Storage, poll_once,
-    spawn_cell,
+    Clock, ContextCell, Error as RuntimeError, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::{
         metrics::{Gauge, GaugeExt, MetricsExt as _},
         traces::TracedExt as _,
@@ -53,9 +52,8 @@ use commonware_utils::{
     futures::{AbortablePool, OptionFuture},
 };
 use futures::{
-    FutureExt as _, TryFutureExt as _,
-    future::{self, BoxFuture, join, join_all},
-    stream::{FuturesUnordered, StreamExt as _},
+    FutureExt as _, StreamExt as _, TryFutureExt as _,
+    future::{self, join, join_all},
     try_join,
 };
 use rand_core::CryptoRng;
@@ -76,61 +74,6 @@ struct ResolverDelivery<V: Variant> {
     delivery: Delivery<ResolverRequestFor<V>, Annotation>,
     value: Bytes,
     response: oneshot::Sender<Outcome>,
-}
-
-/// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
-type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
-
-/// A stopped worker ends the actor. Its companion can still report a storage failure.
-struct Interrupted(Option<BoxFuture<'static, bool>>);
-
-/// Check outstanding reports after the actor drops its stores.
-async fn finish_syncs(result: Result<(), Interrupted>, syncs: SyncPool) {
-    // The stream can yield with ready entries still queued. Check each observer directly.
-    let mut companions = Vec::new();
-    for observer in syncs {
-        if let Some(Err(stopped)) = poll_once(observer) {
-            companions.extend(stopped.0);
-        }
-    }
-
-    // When a worker stops, join the paired writes together so a slow write cannot hide
-    // another pair's failure. On normal shutdown, check only ready results.
-    if let Err(stopped) = result {
-        companions.extend(stopped.0);
-        join_all(companions).await;
-    } else {
-        for companion in companions {
-            let _ = poll_once(companion);
-        }
-    }
-}
-
-/// Wait for one report or flush. Return on the first interruption so the actor can drop the
-/// stores and check other reports before waiting for the rest of this pair.
-async fn observe(
-    round: Option<Round>,
-    (first, name): (Handle<()>, &'static str),
-    second: Option<(Handle<()>, &'static str)>,
-) -> Result<(), Interrupted> {
-    // A pair succeeds only after both writes.
-    let mut first = durability::wait(first, round, name);
-    let last = if let Some((second, other_name)) = second {
-        let mut second = durability::wait(second, round, other_name);
-        let (durable, remaining) = select! {
-            done = &mut first => (done, second),
-            done = &mut second => (done, first),
-        };
-        if !durable {
-            return Err(Interrupted(Some(remaining.boxed())));
-        }
-        remaining
-    } else {
-        first
-    };
-
-    // A single write or the last write of a pair settles the report.
-    last.await.then_some(()).ok_or(Interrupted(None))
 }
 
 /// The [Actor] is responsible for receiving uncertified blocks from the broadcast mechanism,
@@ -762,7 +705,7 @@ where
                 }
                 Err(e) => {
                     debug!(?e, %height, "application acknowledgement dropped, stopping marshal");
-                    return Err(Interrupted(None));
+                    return Err(Interrupted::default());
                 }
             }
 
@@ -2341,7 +2284,7 @@ where
                         return Err(stopped);
                     }
                 },
-                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted(None)),
+                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted::default()),
             }
         }
     }
@@ -3234,56 +3177,5 @@ where
         )
         .unwrap_or_else(|e| panic!("failed to prune data below floor: {e}"));
         self
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Handle, Interrupted, Round, RuntimeError, SyncPool, finish_syncs, observe};
-    use commonware_runtime::mocks::with_last_budget_unit;
-    use futures::{FutureExt as _, TryFutureExt as _, future::try_join};
-
-    /// The index can spend the last unit before the failed value write is polled.
-    #[test]
-    #[should_panic(expected = "failed to sync notarization")]
-    fn interrupted_floor_observes_both_ready_writes() {
-        with_last_budget_unit(async {
-            // The archive receipt joins the index and value completions in that order.
-            let index = Handle::ready(Ok(()));
-            let values = Handle::<()>::ready(Err(RuntimeError::WriteFailed));
-            let receipt = Handle::from_future(try_join(index, values).map_ok(drop));
-            let syncs = SyncPool::new();
-            syncs.push(
-                observe(Some(Round::zero()), (receipt, "notarization"), None)
-                    .map_ok(|()| None)
-                    .boxed(),
-            );
-
-            // A floor interruption leaves this report for the actor's final check.
-            finish_syncs(Err(Interrupted(None)), syncs).await;
-        });
-    }
-
-    #[test]
-    #[should_panic(expected = "failed to sync finalizations")]
-    fn shutdown_observes_failure_paired_with_stopped_worker() {
-        with_last_budget_unit(async {
-            // The first receipt ends the report before it polls the second.
-            let blocks = Handle::ready(Err(RuntimeError::Closed));
-            let proofs = Handle::ready(Err(RuntimeError::WriteFailed));
-            let syncs = SyncPool::new();
-            syncs.push(
-                observe(
-                    Some(Round::zero()),
-                    (blocks, "finalized blocks"),
-                    Some((proofs, "finalizations")),
-                )
-                .map_ok(|()| None)
-                .boxed(),
-            );
-
-            // A simultaneous runtime stop leaves both receipts in the pool.
-            finish_syncs(Ok(()), syncs).await;
-        });
     }
 }
