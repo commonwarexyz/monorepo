@@ -5,7 +5,9 @@ use super::{
     certified::Certified,
     delivery::PendingVerification,
     durability::{self, DispatchGate},
-    floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
+    floor::{
+        Cutoff, FetchAdmission, Floor, Processed, State as FloorState, closed_epoch, retained_from,
+    },
     mailbox::{CommitmentFallback, Mailbox, Message},
     reader::{self, Reader},
     staged::Staged,
@@ -65,6 +67,13 @@ use tracing::{Instrument as _, Span, debug, info_span, warn};
 // Resolver request keys are expressed in the variant commitment type, which
 // may differ from the block digest for coded variants.
 type ResolverRequestFor<V> = Key<<V as Variant>::Commitment>;
+
+/// Distinguishes a live request from a reply still queued after cancellation.
+/// The round floor removes both states.
+enum NotarizedFetch {
+    Pending,
+    Canceled,
+}
 
 // The task that serves local height lookups and peer reads.
 type ReaderTask<E, V, FC, FB, T> =
@@ -201,6 +210,8 @@ where
     pending_acks: PendingAcks<A>,
     // Height of the highest stored finalization, or zero if none
     tip: Height,
+    // Requests and cancellations above the processed round floor
+    notarized_fetches: BTreeMap<Round, NotarizedFetch>,
     // Outstanding subscriptions for blocks
     block_subscriptions: Subscriptions<V>,
     // Commitments known certified above the finalized tip
@@ -437,6 +448,7 @@ where
                 stream,
                 pending_acks: PendingAcks::new(config.max_pending_acks.get()),
                 tip: Height::zero(),
+                notarized_fetches: BTreeMap::new(),
                 block_subscriptions: Subscriptions::new(),
                 certified: Certified::new(),
                 dispatch_gate: DispatchGate::default(),
@@ -917,6 +929,8 @@ where
                     }
                 });
                 ack.send_lossy(handle);
+                self.retire_notarized_fetch(round, &block, None, resolver)
+                    .await;
             }
             Message::Certification { notarization, .. } => {
                 // Certification also authenticates the parent commitment
@@ -975,6 +989,8 @@ where
                             self.cache.put_notarized(round, digest, &block).await;
                         block_sync = Some((handle, "notarized"));
                     }
+                    self.retire_notarized_fetch(round, &block, Some(&notarization), resolver)
+                        .await;
                     Ok(self)
                 }
                 .await;
@@ -1170,9 +1186,7 @@ where
                     .await
                     .is_none()
                 {
-                    self.floor
-                        .fetch_if_permitted(resolver, Request::notarized(round))
-                        .ignore();
+                    self.fetch_notarized(round, resolver);
                 }
             }
             Message::SetFloor {
@@ -1469,9 +1483,7 @@ where
                 // certified round context. The decoded block is heightable, but
                 // that height is not known soon enough to key, coalesce, or prune
                 // the in-flight resolver request.
-                self.floor
-                    .fetch_if_permitted(resolver, Request::notarized(round))
-                    .ignore();
+                self.fetch_notarized(round, resolver);
                 debug!(?round, ?digest, "notarized block unavailable");
             }
             CommitmentFallback::FetchByCommitment { height, round } => {
@@ -1600,6 +1612,77 @@ where
         Ok(self)
     }
 
+    fn fetch_notarized(
+        &mut self,
+        round: Round,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) {
+        // A fresh request supersedes any cancellation for this round.
+        if let FetchAdmission::Issued = self
+            .floor
+            .fetch_if_permitted(resolver, Request::notarized(round))
+        {
+            self.notarized_fetches
+                .insert(round, NotarizedFetch::Pending);
+        }
+    }
+
+    /// Retire a round request once Marshal holds its proof and matching block.
+    /// The caller has notified waiters and still owns the write's durability receipt.
+    async fn retire_notarized_fetch(
+        &mut self,
+        round: Round,
+        block: &V::Block,
+        proof: Option<&Notarization<P::Verifier, V::Commitment>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) {
+        // A broadcast can name a competing proposal. Only the proof pins the full commitment.
+        let Some(NotarizedFetch::Pending) = self.notarized_fetches.get(&round) else {
+            return;
+        };
+        let commitment = match proof {
+            Some(proof) => proof.proposal.payload,
+            None => {
+                let Some(proof) = self.cache.get_notarization(round).await else {
+                    return;
+                };
+                proof.proposal.payload
+            }
+        };
+        if commitment != V::commitment(block) {
+            return;
+        }
+
+        // A reply can complete a cached finalization or fill a gap under
+        // either archive's tip. A crash can leave either archive ahead.
+        //
+        // height          1  2
+        // blocks          .  B   <-- B names the missing parent at 1
+        // finalizations   .  .
+        let height = block.height();
+        let last_block = self.finalized_blocks.last_index().unwrap_or_default();
+        if height <= self.tip.max(last_block) {
+            if !self.has_finalized_block(height) || !self.has_finalization_by_height(height).await {
+                return;
+            }
+        } else if self
+            .cache
+            .get_finalization_for(block.digest())
+            .await
+            .is_some()
+        {
+            return;
+        }
+
+        // Only one proposal can be notarized in this round. Other candidates
+        // can still arrive through their own commitment fetches or local waits.
+        self.notarized_fetches
+            .insert(round, NotarizedFetch::Canceled);
+        resolver.retain(move |key, subscriber| {
+            *key != Key::Notarized { round } || *subscriber != Annotation::Notarization { round }
+        });
+    }
+
     /// Return the sync covering this block and the name of its archive.
     async fn persist_notarized(
         mut self: Box<Self>,
@@ -1645,6 +1728,8 @@ where
         let handle;
         (self.cache, handle) = self.cache.put_verified(round, digest, &block).await;
         ack.send_lossy(handle);
+        self.retire_notarized_fetch(round, &block, None, resolver)
+            .await;
         Ok(self)
     }
 
@@ -1949,12 +2034,24 @@ where
                 });
             }
             Key::Notarized { round } => {
+                // Retain runs on the resolver task. A reply can reach us before it closes
+                // the response channel. Drop the verdict so the peer receives no feedback.
+                if self.floor.cutoff().covers(round)
+                    || matches!(
+                        self.notarized_fetches.get(&round),
+                        Some(NotarizedFetch::Canceled)
+                    )
+                {
+                    return Ok(self);
+                }
+
                 // Standard can use a verify-only scope. Coding also needs the
                 // epoch's roster. If the required state is missing, the key is
                 // retired without crediting or blaming its source.
                 let Some((scoped, payload_config)) =
                     V::payload_config(&self.provider, round.epoch())
                 else {
+                    self.notarized_fetches.remove(&round);
                     debug!(
                         ?round,
                         floor = %self.floor.processed_height(),
@@ -2119,8 +2216,9 @@ where
                     };
 
                     // Valid notarization received.
-                    response.send_lossy(Outcome::Resolved(Resolution::Complete));
                     let round = notarization.round();
+                    self.notarized_fetches.remove(&round);
+                    response.send_lossy(Outcome::Resolved(Resolution::Complete));
                     let digest = V::commitment_to_inner(commitment);
                     debug!(?round, ?digest, "received notarization");
 
@@ -3161,6 +3259,8 @@ where
         self.stream.set_cutoff(cutoff);
 
         // Resolver request retention is independent of caller-owned block subscriptions.
+        self.notarized_fetches
+            .retain(|round, _| !cutoff.covers(*round));
         resolver.retain(handler::above_round_floor::<V::Commitment>(cutoff));
 
         // Finalized rounds and heights increase together along the finalized chain, so a pending

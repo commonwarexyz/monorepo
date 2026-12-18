@@ -5690,6 +5690,327 @@ mod tests {
         });
     }
 
+    /// A leader can broadcast A while the committee notarizes B.
+    #[rstest]
+    #[case::block_first(false, false)]
+    #[case::proof_first(true, false)]
+    #[case::other_root(true, true)]
+    #[test_traced("WARN")]
+    fn test_coding_retire_notarized_fetch(#[case] proof_first: bool, #[case] other_root: bool) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Build two candidates for the same round.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (mailbox, resolver, _actor) = start_coding_actor_with_recording(
+                context.child("validator"),
+                "retire-notarized",
+                ConstantProvider::new(schemes[0].clone()),
+                RecordingCodingBuffer::default(),
+            )
+            .await;
+            let (ctx, b) = missing_candidate(participants[0].clone());
+            let round = ctx.round;
+            let a: TestCodedBlock = encode_block(
+                make_coding_block(ctx, genesis_block().digest(), Height::new(1), 101),
+                b.config(),
+            );
+            let mut expected = b.commitment();
+            if other_root {
+                expected = TestCommitment::from((
+                    expected.block(),
+                    a.commitment().root(),
+                    expected.context(),
+                    expected.config(),
+                ));
+                assert_ne!(expected, b.commitment());
+            }
+            let proof = CodingHarness::make_notarization(
+                Proposal::new(round, View::zero(), expected),
+                &schemes,
+                QUORUM,
+            );
+
+            // Request B by round. Keep an independent block request and two other rounds live.
+            let mut winner = mailbox.subscribe_by_commitment(
+                expected,
+                core::CommitmentFallback::FetchByRound { round },
+            );
+            let mut other = mailbox.subscribe_by_commitment(
+                a.commitment(),
+                core::CommitmentFallback::FetchByCommitment {
+                    height: a.height(),
+                    round: Some(round),
+                },
+            );
+            let next = Round::new(round.epoch(), View::new(2));
+            let epoch = Round::new(Epoch::new(1), round.view());
+            mailbox.hint_notarized(next, b.commitment());
+            mailbox.hint_notarized(epoch, b.commitment());
+            let active = || {
+                resolver
+                    .active_fetches()
+                    .into_iter()
+                    .map(|f| f.key)
+                    .collect::<Vec<_>>()
+            };
+            let requested = [
+                handler::Key::Notarized { round },
+                handler::Key::Block(a.commitment()),
+                handler::Key::Notarized { round: next },
+                handler::Key::Notarized { round: epoch },
+            ];
+
+            // The losing candidate cannot satisfy the proof. A block alone cannot replace it.
+            if proof_first {
+                mailbox.report_notarization(proof.clone(), false);
+                assert!(mailbox.verified(round, a.clone()).await);
+                assert!(matches!(winner.try_recv(), Err(TryRecvError::Empty)));
+            } else {
+                assert!(mailbox.verified(round, b.clone()).await);
+            }
+            mailbox.get_processed().await;
+            assert_eq!(active(), requested);
+
+            // Only a full commitment match retires the request for this round.
+            if proof_first {
+                assert!(mailbox.verified(round, b.clone()).await);
+            } else {
+                mailbox.report_notarization(proof, false);
+            }
+            mailbox.get_processed().await;
+            if other_root {
+                assert!(matches!(winner.try_recv(), Err(TryRecvError::Empty)));
+                assert_eq!(active(), requested);
+            } else {
+                assert_eq!(winner.await.unwrap().commitment(), b.commitment());
+                assert_eq!(active(), &requested[1..]);
+            }
+
+            // The waiter for A can still receive it locally.
+            if !proof_first {
+                assert!(matches!(other.try_recv(), Err(TryRecvError::Empty)));
+                assert!(mailbox.verified(round, a.clone()).await);
+            }
+            assert_eq!(other.await.unwrap().commitment(), a.commitment());
+        });
+    }
+
+    /// A round reply can still supply a missing block of the finalized chain.
+    #[rstest]
+    #[case::cached_finalization(false, true)]
+    #[case::missing_parent(true, true)]
+    #[case::child_without_proof(true, false)]
+    #[test_traced("WARN")]
+    fn test_coding_notarized_fetch_repairs_finalized_chain(
+        #[case] stored_child: bool,
+        #[case] finalized: bool,
+    ) {
+        const PREFIX: &str = "notarized-repair";
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // A crash can leave height two in the block archive with or without its proof.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let [(block, finalization), child] =
+                harness::finalized_chain::<CodingHarness, 2>(&schemes);
+            if stored_child {
+                let proofs = [&child];
+                harness::seed_stores::<CodingHarness, Prunable>(
+                    &context.child("seed"),
+                    PREFIX,
+                    &[&child.0],
+                    if finalized { &proofs } else { &[] },
+                )
+                .await;
+            }
+            let (certs, blocks) = <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+            let (actor, mut mailbox, _) = core::Actor::<_, TestCodingVariant, _, _, _, _, _>::init(
+                context.child("validator"),
+                certs,
+                blocks,
+                test_config(PREFIX, ConstantProvider::new(schemes[0].clone())),
+            )
+            .await;
+            let (rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let _actor = actor.start_unbuffered(Application::default(), (rx, resolver.clone()));
+
+            // Request height one by round. Without a stored child, report height one's finalization.
+            let round = finalization.proposal.round;
+            let proof =
+                CodingHarness::make_notarization(finalization.proposal.clone(), &schemes, QUORUM);
+            mailbox.hint_notarized(round, block.commitment());
+            mailbox.report_notarization(proof.clone(), false);
+            if !stored_child {
+                mailbox.report(Activity::Finalization(finalization));
+            }
+
+            // The candidate is available, but height one still needs repair.
+            assert!(mailbox.verified(round, block.clone()).await);
+            assert!(mailbox.get_block(block.height()).await.is_none());
+            let fetch = resolver
+                .active_fetches()
+                .into_iter()
+                .find(|f| f.key == handler::Key::Notarized { round })
+                .expect("notarized reply can still repair the finalized block");
+
+            // Withhold every other reply. Only the round response can drive this repair.
+            assert!(
+                resolver
+                    .deliver(fetch, (proof, block.clone()).encode())
+                    .await
+            );
+            let repaired = mailbox
+                .get_block(block.height())
+                .await
+                .expect("missing parent");
+            assert_eq!(repaired.commitment(), block.commitment());
+
+            // Dispatch needs a surviving finalization at or above the repaired height.
+            if finalized {
+                let tip = if stored_child {
+                    child.0.height()
+                } else {
+                    block.height()
+                };
+                while mailbox.get_processed().await != Some(Processed::Block(tip)) {
+                    reschedule().await;
+                }
+            } else {
+                assert_eq!(
+                    mailbox.get_processed().await,
+                    Some(Processed::Block(Height::zero()))
+                );
+            }
+        });
+    }
+
+    /// A crash can lose a local match before its writes reach disk.
+    #[test_traced("WARN")]
+    fn test_coding_restart_after_retiring_notarized_fetch() {
+        const PREFIX: &str = "retire-before-sync";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, proof, block), checkpoint) =
+            runner.start_and_recover(|mut context| async move {
+                // Let genesis finish, then hold both candidate and proof syncs.
+                let Fixture {
+                    participants,
+                    schemes,
+                    ..
+                } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let provider = ConstantProvider::new(schemes[0].clone());
+                let (ctx, block) = missing_candidate(participants[0].clone());
+                let round = ctx.round;
+                let proof = CodingHarness::make_notarization(
+                    Proposal::new(round, View::zero(), block.commitment()),
+                    &schemes,
+                    QUORUM,
+                );
+                let writes = PendingSyncs::default();
+                let cache = DelayedSyncContext {
+                    inner: context.child("cache"),
+                    pending: writes.clone(),
+                };
+                let (certs, blocks) =
+                    <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+                let marshal = drive_pending_syncs(&writes, async {
+                    let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                        &cache,
+                        certs,
+                        blocks,
+                        test_config(PREFIX, provider.clone()),
+                        Application::default(),
+                        None,
+                    )
+                    .await;
+                    while marshal.mailbox.get_processed().await
+                        != Some(Processed::Block(Height::zero()))
+                    {
+                        reschedule().await;
+                    }
+                    marshal
+                })
+                .await;
+
+                // Local availability retires the reply without completing the durability receipt.
+                let mailbox = &marshal.mailbox;
+                mailbox.hint_notarized(round, block.commitment());
+                mailbox.report_notarization(proof.clone(), false);
+                let (ack, rx) = oneshot::channel();
+                mailbox.verified_deferred(round, block.clone(), ack);
+                let mut receipt = rx.await.unwrap();
+                mailbox.get_processed().await;
+                let fetch = marshal.resolver.fetches().pop().unwrap();
+                let (response, verdict) = oneshot::channel();
+                assert!(
+                    marshal
+                        .resolver
+                        .enqueue(handler::Message::Deliver {
+                            delivery: Delivery {
+                                key: fetch.key,
+                                subscribers: NonEmptyVec::new((
+                                    fetch.subscriber,
+                                    tracing::Span::none()
+                                )),
+                            },
+                            value: Bytes::new(),
+                            response,
+                        })
+                        .accepted()
+                );
+                assert!(verdict.await.is_err());
+                assert_eq!(
+                    mailbox.get_processed().await,
+                    Some(Processed::Block(Height::zero()))
+                );
+                assert!(futures::poll!(&mut receipt).is_pending());
+                (provider, proof, block)
+            });
+
+        // Restart without a buffer and recover the lost block from a fresh round request.
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let (certs, blocks) = <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+            let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                &context,
+                certs,
+                blocks,
+                test_config(PREFIX, provider),
+                Application::default(),
+                None,
+            )
+            .await;
+            let round = proof.proposal.round;
+            let commitment = block.commitment();
+            let waiting = marshal.mailbox.subscribe_by_commitment(
+                commitment,
+                core::CommitmentFallback::FetchByRound { round },
+            );
+            marshal.mailbox.get_processed().await;
+            let fetch = marshal
+                .resolver
+                .fetches()
+                .pop()
+                .expect("lost block needs a fresh fetch");
+            assert_eq!(fetch.key, handler::Key::Notarized { round });
+            assert_eq!(
+                harness::deliver(
+                    &marshal,
+                    fetch.key,
+                    fetch.subscriber,
+                    (proof, block).encode()
+                )
+                .await,
+                Outcome::Resolved(Resolution::Complete)
+            );
+            assert_eq!(waiting.await.unwrap().commitment(), commitment);
+        });
+    }
+
     #[test_traced("WARN")]
     fn test_coding_notarized_delivery_recomputes_root() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
