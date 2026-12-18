@@ -6,7 +6,9 @@ use commonware_consensus::{
         History,
         budget::Budget,
         driver::{CoverageError, Exchange, Outbound, Packet},
-        lifecycle::{Assignment, Horizon, Recovery, RetirementError, Retirements, can_erase},
+        lifecycle::{
+            Assignment, Horizon, Recovery, RecoveryError, RetirementError, Retirements, can_erase,
+        },
         scheme::bls12381_threshold,
     },
     types::{Epoch, EpochDelta, Height},
@@ -19,10 +21,18 @@ use commonware_runtime::{
 };
 use commonware_utils::{NZDuration, NZUsize, channel::mpsc, non_empty, sequence::U64};
 use futures::{
+    StreamExt as _,
     future::{join, pending, ready},
     stream,
 };
-use std::{convert::Infallible, time::Duration};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 const NEXT: Epoch = EPOCH.next();
 
@@ -62,6 +72,7 @@ struct Link {
     response: Option<Proof>,
     replies: mpsc::Sender<Packet<PublicKey>>,
     requests: Vec<PublicKey>,
+    periodic: Option<(Vec<PublicKey>, Arc<AtomicUsize>)>,
 }
 
 impl Outbound for &mut Link {
@@ -74,6 +85,23 @@ impl Outbound for &mut Link {
     async fn request(&mut self, peer: PublicKey, message: Bytes) -> bool {
         let (epoch, height) = <(Epoch, Height)>::decode(message).unwrap();
         self.requests.push(peer.clone());
+        if let Some((peers, tick)) = &self.periodic {
+            // Only A has height 1. D always
+            // accepts traffic but never responds.
+            let round = tick.load(Ordering::Relaxed) - 1;
+            if peer == peers[0] && !round.is_multiple_of(4) {
+                if height == Height::new(1) {
+                    self.replies
+                        .try_send(Packet::Proof(
+                            peer,
+                            self.response.as_ref().unwrap().encode(),
+                        ))
+                        .unwrap();
+                }
+                return true;
+            }
+            return peer == peers[3];
+        }
         if let Some(proof) = &self.response {
             assert_eq!((epoch, height), (NEXT, Height::new(4)));
             if self.requests.len() == 2 {
@@ -119,6 +147,7 @@ fn link(
             response,
             replies,
             requests: Vec::new(),
+            periodic: None,
         },
         stream::select(packets, ticks),
     )
@@ -396,6 +425,13 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
         let marks = records(&context).await;
         assert_eq!(marks.oldest_unretired(), Some(NEXT.next()));
         assert!(marks.marked(&old()));
+        let marks = marks
+            .cleanup(
+                &old(),
+                |_, _| -> std::future::Ready<Result<(), Infallible>> { panic!("deleted twice") },
+            )
+            .await
+            .unwrap();
         let other = Retirements::open(context.child("other"), "retired", digest(1), EPOCH)
             .await
             .unwrap();
@@ -422,5 +458,322 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
             .await
             .unwrap();
         assert!(can_erase(inventory(), &[one, two]));
+    });
+}
+
+#[test]
+fn a_silent_peer_cannot_hide_the_only_holder_on_every_admitted_turn() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let cap = Budget::new(
+            context.child("budget"),
+            NZUsize!(2),
+            NZDuration!(Duration::from_millis(50)),
+        );
+        let (mut outbound, packets) = link(&context, cap, Some(proof(&committee, 1)), 10);
+        let tick = Arc::new(AtomicUsize::new(0));
+        outbound.periodic = Some((committee.participants.to_vec(), tick.clone()));
+        let packets = packets.inspect(move |packet| {
+            if matches!(packet, Packet::Retry) {
+                assert!(
+                    tick.fetch_add(1, Ordering::Relaxed) < 4,
+                    "missed the only holder"
+                );
+            }
+        });
+        let mut history = History::new(
+            EPOCH,
+            Height::new(1)..=Height::new(2),
+            NZUsize!(2),
+            &committee.verifier,
+        );
+        let store = archive(&context, 0).await;
+        Exchange {
+            packets,
+            outbound: &mut outbound,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            store,
+            |_| ready(None),
+            stream::pending(),
+            |window| window.first() == Some(Height::new(2)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outbound.requests[6..8],
+            [
+                committee.participants[3].clone(),
+                committee.participants[0].clone()
+            ]
+        );
+    });
+}
+
+#[test]
+fn a_marker_cannot_be_reused_for_another_assignment() {
+    let (verifier, state) = runner().start_and_recover(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let archive = archive(&context, 1)
+            .await
+            .commit(vec![proof_at(&committee, NEXT, 4)])
+            .await;
+        let marks = records(&context).await;
+        assert!(matches!(
+            marks
+                .confirm(
+                    &mut context,
+                    &later(),
+                    &archive,
+                    &committee.verifier,
+                    &Sequential
+                )
+                .await,
+            Err(RetirementError::Mismatch(NEXT))
+        ));
+        let marks = marks
+            .mark(
+                &mut context,
+                &later(),
+                &archive,
+                &committee.verifier,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        let marks = marks
+            .mark(
+                &mut context,
+                &later(),
+                &archive,
+                &committee.verifier,
+                &Sequential,
+            )
+            .await
+            .unwrap();
+        let changed = Assignment {
+            heights: Height::new(4)..=Height::new(5),
+            ..later()
+        };
+        assert!(matches!(
+            marks
+                .mark(
+                    &mut context,
+                    &changed,
+                    &archive,
+                    &committee.verifier,
+                    &Sequential
+                )
+                .await,
+            Err(RetirementError::Mismatch(NEXT))
+        ));
+        committee.verifier
+    });
+    let ((), state) = Runner::from(state).start_and_recover(|context| async move {
+        assert!(
+            Retirements::open(context.child("markers"), "retired", digest(0), NEXT)
+                .await
+                .is_err()
+        );
+    });
+    let ((), state) = Runner::from(state).start_and_recover(|context| async move {
+        let marks = records(&context).await;
+        assert!(matches!(
+            marks
+                .cleanup(
+                    &old(),
+                    |_, _| -> std::future::Ready<Result<(), Infallible>> {
+                        panic!("unmarked journal")
+                    }
+                )
+                .await,
+            Err(RetirementError::Mismatch(EPOCH))
+        ));
+    });
+    Runner::from(state).start(|mut context| async move {
+        let marks = records(&context).await;
+        let archive = archive(&context, 1).await;
+        let foreign = Assignment {
+            namespace: digest(1),
+            ..old()
+        };
+        assert!(matches!(
+            marks
+                .mark(&mut context, &foreign, &archive, &verifier, &Sequential)
+                .await,
+            Err(RetirementError::Mismatch(EPOCH))
+        ));
+    });
+}
+
+#[test]
+fn parked_recovery_validates_each_store_and_can_run_without_a_journal() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let recovery = Recovery {
+            verifier: &committee.verifier,
+            strategy: &Sequential,
+            batch_size: NZUsize!(1),
+            budget: &budget(&context),
+        };
+        let one = proof(&committee, 1);
+        let mut bad = one.clone();
+        bad.item.digest = digest(9);
+        let corrupt = archive(&context, 0).await.commit(vec![bad]).await;
+        let destination = archive(&context, 1).await;
+        let empty = Assignment {
+            heights: Height::new(2)..=Height::new(1),
+            ..old()
+        };
+        assert!(matches!(
+            recovery
+                .recover(
+                    &mut context,
+                    &empty,
+                    Some(&corrupt),
+                    destination,
+                    |_, _, _| pending()
+                )
+                .await,
+            Err(RecoveryError::Archive(CoverageError::Empty))
+        ));
+        let destination = archive(&context, 2).await;
+        assert!(matches!(
+            recovery
+                .recover(
+                    &mut context,
+                    &old(),
+                    Some(&corrupt),
+                    destination,
+                    |_, _, _| pending()
+                )
+                .await,
+            Err(RecoveryError::Journal(CoverageError::Invalid(_)))
+        ));
+        let assignment = Assignment {
+            heights: Height::new(1)..=Height::new(1),
+            ..old()
+        };
+        let destination = archive(&context, 3).await;
+        let (durable, gap) = recovery
+            .recover(
+                &mut context,
+                &assignment,
+                None::<&super::Archive>,
+                destination,
+                |_, _, _| ready(Some(one.clone())),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gap, None);
+        let mut item = one.item.clone();
+        item.digest = digest(9);
+        let votes = committee.schemes[..3]
+            .iter()
+            .map(|scheme| super::Vote::sign(scheme, item.clone()).unwrap())
+            .collect::<Vec<_>>();
+        let conflict =
+            Proof::from_acks(&committee.verifier, non_empty![@&votes], &Sequential).unwrap();
+        let journal = archive(&context, 4).await.commit(vec![conflict]).await;
+        assert!(matches!(
+            recovery
+                .recover(
+                    &mut context,
+                    &assignment,
+                    Some(&journal),
+                    durable,
+                    |_, _, _| pending()
+                )
+                .await,
+            Err(RecoveryError::Diverged(_))
+        ));
+    });
+}
+
+#[test]
+fn accepting_a_proof_releases_the_queued_turn_before_a_slow_execution_read() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let cap = budget(&context);
+        let history =
+            |height| History::new(EPOCH, height..=height, NZUsize!(1), &committee.verifier);
+        let mut first = history(Height::new(2));
+        let (mut sender, _) = link(&context, cap.clone(), None, 10);
+        let mut rng = context.child("holder");
+        let mut holder = Box::pin(
+            Exchange {
+                packets: stream::iter([Packet::Retry]).chain(stream::pending()),
+                outbound: &mut sender,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut rng,
+                &mut first,
+                archive(&context, 0).await,
+                |_| ready(None),
+                stream::pending(),
+                |_| false,
+            ),
+        );
+        assert!(futures::poll!(&mut holder).is_pending());
+
+        // The retry queues behind the first exchange. A delayed proof then
+        // closes the only gap before the execution store answers.
+        let mut second = history(Height::new(1));
+        let (mut client, _) = link(&context, cap.clone(), None, 15);
+        let peer = committee.participants[0].clone();
+        let packets = stream::iter([
+            Packet::Retry,
+            Packet::Proof(peer, proof(&committee, 1).encode()),
+        ]);
+        let mut rng = context.child("client");
+        let reads = AtomicUsize::new(0);
+        let mut serving = std::pin::pin!(
+            Exchange {
+                packets: packets.chain(stream::pending()),
+                outbound: &mut client,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut rng,
+                &mut second,
+                archive(&context, 1).await,
+                |_| async {
+                    if reads.fetch_add(1, Ordering::Relaxed) >= 2 {
+                        pending::<()>().await;
+                    }
+                    None
+                },
+                stream::pending(),
+                |_| false
+            )
+        );
+        assert!(futures::poll!(&mut serving).is_pending());
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        drop(holder);
+        assert_eq!(sender.requests.len(), 1);
+        let recovery = Recovery {
+            verifier: &committee.verifier,
+            strategy: &Sequential,
+            batch_size: NZUsize!(1),
+            budget: &cap,
+        };
+        let destination = archive(&context, 2).await;
+        let start = context.current();
+        let (_, gap) = recovery
+            .recover(
+                &mut context,
+                &later(),
+                None::<&super::Archive>,
+                destination,
+                |_, _, _| ready(None),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gap, Some(Height::new(4)));
+        assert!(context.current().duration_since(start).unwrap() < Duration::from_millis(25));
     });
 }

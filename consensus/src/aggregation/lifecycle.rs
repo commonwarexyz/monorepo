@@ -27,7 +27,7 @@ use commonware_storage::{
 };
 use commonware_utils::{channel::watch, iter::NonEmpty, sequence::prefixed_u64::U64};
 use rand_core::CryptoRng;
-use std::{future::Future, num::NonZeroUsize, ops::RangeInclusive, time::Duration};
+use std::{future::Future, num::NonZeroUsize, ops::RangeInclusive};
 use thiserror::Error;
 
 /// Run the current exchange and at most the preceding `depth` epochs.
@@ -62,7 +62,10 @@ impl Horizon {
     /// cancellation interrupted a sync.
     pub async fn run<F: Future>(&self, epoch: Epoch, exchange: F) -> Option<F::Output> {
         let mut updates = self.current.subscribe();
-        let current = *updates.wait_for(|now| *now >= epoch).await.ok()?;
+        let current = *updates
+            .wait_for(|now| *now >= epoch)
+            .await
+            .expect("horizon owns watch sender");
         if epoch < current.saturating_sub(self.depth) {
             return None;
         }
@@ -140,9 +143,19 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
         if heights.is_empty() {
             return Err(RecoveryError::Archive(CoverageError::Empty));
         }
-        let lane = self.budget.lane();
+        let mut lane = self.budget.lane();
         let mut missing = None;
         let mut batch = Vec::new();
+        let flush = async |archive: A, batch: &mut Vec<Certificate<S, D>>| {
+            let Some(first) = batch.first() else {
+                return Ok(archive);
+            };
+            let start = first.item.height;
+            archive
+                .commit(std::mem::take(batch))
+                .await
+                .map_err(|err| RecoveryError::Archive(CoverageError::Storage(start, err)))
+        };
         for index in heights.start().get()..=heights.end().get() {
             reschedule().await;
             let height = Height::new(index);
@@ -183,14 +196,8 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
                 }
             } else {
                 let timeout = self.budget.timeout;
-                let permit = loop {
-                    if let Some(permit) = lane.acquire() {
-                        break permit;
-                    }
-                    context
-                        .sleep((timeout / 2).max(Duration::from_nanos(1)))
-                        .await;
-                };
+                archive = flush(archive, &mut batch).await?;
+                let permit = lane.wait(context).await;
                 let reply = select! {
                     _ = context.sleep(timeout) => None,
                     reply = fetch(assignment.namespace, epoch, height) => reply,
@@ -206,18 +213,9 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
                 };
                 batch.push(proof);
             }
-            archive = archive
-                .commit(std::mem::take(&mut batch))
-                .await
-                .map_err(|err| RecoveryError::Archive(CoverageError::Storage(height, err)))?;
+            archive = flush(archive, &mut batch).await?;
         }
-        if let Some(first) = batch.first() {
-            let height = first.item.height;
-            archive = archive
-                .commit(batch)
-                .await
-                .map_err(|err| RecoveryError::Archive(CoverageError::Storage(height, err)))?;
-        }
+        archive = flush(archive, &mut batch).await?;
         Ok((archive, missing))
     }
 }

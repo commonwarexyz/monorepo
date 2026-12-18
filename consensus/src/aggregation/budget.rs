@@ -5,8 +5,9 @@
 //! replies still have to pass the historical verifier. Transport quotas bound
 //! traffic independently of the number of outstanding requests.
 
+use commonware_macros::select;
 use commonware_runtime::Clock;
-use commonware_utils::{NonZeroDuration, sync::Mutex};
+use commonware_utils::{NonZeroDuration, channel::watch, sync::Mutex};
 use std::{
     collections::{BTreeSet, VecDeque},
     num::NonZeroUsize,
@@ -17,6 +18,7 @@ use std::{
 #[derive(Default)]
 struct State {
     next: u64,
+    latest: Option<SystemTime>,
     active: BTreeSet<(SystemTime, u64)>,
     waiting: VecDeque<(u64, SystemTime)>,
 }
@@ -32,6 +34,7 @@ impl State {
 #[derive(Clone)]
 pub struct Budget {
     state: Arc<Mutex<State>>,
+    released: watch::Sender<()>,
     now: Arc<dyn Fn() -> SystemTime + Send + Sync>,
     limit: NonZeroUsize,
     pub(super) timeout: Duration,
@@ -41,9 +44,18 @@ impl Budget {
     /// Use a timeout longer than the longest interval between retry polls.
     /// A stalled exchange loses its queued turn and outstanding credit after
     /// this interval, even when it stops polling altogether.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the clock cannot represent the configured deadline.
     pub fn new(clock: impl Clock, limit: NonZeroUsize, timeout: NonZeroDuration) -> Self {
+        clock
+            .current()
+            .checked_add(timeout.get())
+            .expect("lease deadline overflow");
         Self {
             state: Arc::default(),
+            released: watch::channel(()).0,
             now: Arc::new(move || clock.current()),
             limit,
             timeout: timeout.get(),
@@ -54,6 +66,7 @@ impl Budget {
         Lane {
             budget: self.clone(),
             id: self.state.lock().id(),
+            queued: false,
         }
     }
 }
@@ -61,14 +74,19 @@ impl Budget {
 pub(super) struct Lane {
     budget: Budget,
     id: u64,
+    pub(super) queued: bool,
 }
 
 impl Lane {
     // Never wait in the packet loop. Retry polls renew the same FIFO position.
-    pub(super) fn acquire(&self) -> Option<Permit> {
+    pub(super) fn acquire(&mut self, reserve: bool) -> Option<Permit> {
         let mut state = self.budget.state.lock();
         let now = (self.budget.now)();
-        let expires = now + self.budget.timeout;
+        let now = state.latest.map_or(now, |previous| previous.max(now));
+        state.latest = Some(now);
+        let expires = now
+            .checked_add(self.budget.timeout)
+            .expect("lease deadline overflow");
         while state.active.first().is_some_and(|(end, _)| *end <= now) {
             state.active.pop_first();
         }
@@ -78,6 +96,11 @@ impl Lane {
         let position = state.waiting.iter().position(|(id, _)| *id == self.id);
         let ahead = position.unwrap_or(state.waiting.len());
         if ahead >= self.budget.limit.get() - state.active.len() {
+            // An exchange that already sent a request has had its turn.
+            if !reserve {
+                return None;
+            }
+            self.queued = true;
             if let Some(index) = position {
                 state.waiting[index].1 = expires;
             } else {
@@ -88,20 +111,40 @@ impl Lane {
         if let Some(index) = position {
             state.waiting.remove(index);
         }
+        self.queued = false;
         let key = (expires, state.id());
         state.active.insert(key);
         Some(Permit {
-            state: self.budget.state.clone(),
+            budget: self.budget.clone(),
             key,
         })
     }
 
-    pub(super) fn cancel(&self) {
-        self.budget
-            .state
-            .lock()
-            .waiting
-            .retain(|(id, _)| *id != self.id);
+    pub(super) async fn wait(&mut self, clock: &impl Clock) -> Permit {
+        // Subscribe before checking capacity so a concurrent release cannot be lost.
+        let mut released = self.budget.released.subscribe();
+        loop {
+            if let Some(permit) = self.acquire(true) {
+                return permit;
+            }
+            let poll = (self.budget.timeout / 2).max(Duration::from_nanos(1));
+            select! {
+                _ = released.changed() => {},
+                _ = clock.sleep(poll) => {},
+            }
+        }
+    }
+
+    pub(super) fn cancel(&mut self) {
+        if self.queued {
+            self.queued = false;
+            self.budget
+                .state
+                .lock()
+                .waiting
+                .retain(|(id, _)| *id != self.id);
+            let _ = self.budget.released.send(());
+        }
     }
 }
 
@@ -112,13 +155,15 @@ impl Drop for Lane {
 }
 
 pub(super) struct Permit {
-    state: Arc<Mutex<State>>,
+    budget: Budget,
     key: (SystemTime, u64),
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        self.state.lock().active.remove(&self.key);
+        if self.budget.state.lock().active.remove(&self.key) {
+            let _ = self.budget.released.send(());
+        }
     }
 }
 
@@ -133,26 +178,55 @@ mod tests {
         Runner::default().start(|context| async move {
             let timeout = NZDuration!(Duration::from_secs(1));
             let budget = Budget::new(context.child("budget"), NZUsize!(2), timeout);
-            let live = budget.lane();
-            let parked = budget.lane();
-            let first = live.acquire().unwrap();
-            let second = live.acquire().unwrap();
-            assert!(parked.acquire().is_none());
+            let mut live = budget.lane();
+            let mut parked = budget.lane();
+            let first = live.acquire(true).unwrap();
+            let second = live.acquire(true).unwrap();
+            assert!(parked.acquire(true).is_none());
             drop(first);
             drop(second);
-            let third = live.acquire().unwrap();
-            assert!(live.acquire().is_none());
-            let fourth = parked.acquire().unwrap();
+            let third = live.acquire(true).unwrap();
+            assert!(live.acquire(false).is_none());
+            let fourth = parked.acquire(true).unwrap();
             // Neither exchange polls while its request expires.
             context.sleep(timeout.get()).await;
-            let fifth = live.acquire().unwrap();
-            let sixth = live.acquire().unwrap();
+            let fifth = live.acquire(true).unwrap();
+            let sixth = live.acquire(true).unwrap();
             drop((third, fourth));
-            assert!(parked.acquire().is_none());
+            assert!(parked.acquire(true).is_none());
             drop(parked);
             drop(fifth);
-            assert!(live.acquire().is_some());
+            assert!(live.acquire(true).is_some());
             drop(sixth);
+        });
+    }
+
+    #[test]
+    fn parked_recovery_wakes_on_release_and_cancellation() {
+        Runner::default().start(|context| async move {
+            let budget = Budget::new(
+                context.child("budget"),
+                NZUsize!(1),
+                NZDuration!(Duration::from_secs(2)),
+            );
+            let mut live = budget.lane();
+            let mut parked = budget.lane();
+            let held = live.acquire(true).unwrap();
+            assert!(live.acquire(false).is_none());
+            let start = context.current();
+            let mut wait = std::pin::pin!(parked.wait(&context));
+            assert!(futures::poll!(&mut wait).is_pending());
+            drop(held);
+            assert!(live.acquire(true).is_none());
+            let acquired = wait.await;
+            let mut next = budget.lane();
+            let mut wait = std::pin::pin!(next.wait(&context));
+            assert!(futures::poll!(&mut wait).is_pending());
+            drop(acquired);
+            assert!(futures::poll!(&mut wait).is_pending());
+            live.cancel();
+            let _permit = wait.await;
+            assert!(context.current().duration_since(start).unwrap() < Duration::from_secs(1));
         });
     }
 }

@@ -27,7 +27,7 @@
 
 use super::{
     History,
-    budget::Budget,
+    budget::{Budget, Lane},
     scheme::Scheme,
     types::{Ack, Certificate, Item},
 };
@@ -441,7 +441,7 @@ where
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
         let mut turn = 0usize;
-        let lane = self.outbound.budget().map(Budget::lane);
+        let mut lane = self.outbound.budget().map(Budget::lane);
         let mut requests = BTreeMap::new();
         let me = window.scheme.me().map(|member| usize::from(member.index()));
         let committee = window.scheme.participants();
@@ -504,6 +504,7 @@ where
                         .restore(rng, archive, &mut local, &self.strategy, &mut checked)
                         .await?;
                     requests.retain(|height, _| window.needs_proof(window.epoch, *height, checked));
+                    window.release_if_idle(&mut lane, checked);
                     announce = true;
                 }
                 if announce {
@@ -583,6 +584,7 @@ where
                         && let Some(digest) = local(height).await
                     {
                         announce = window.local(height, digest, &self.strategy);
+                        window.release_if_idle(&mut lane, checked);
                         if !window.needs_proof(window.epoch, height, checked) {
                             requests.remove(&height);
                         }
@@ -604,21 +606,15 @@ where
                         .take(peers.len())
                         .collect();
                     requests.clear();
-                    if missing.is_empty()
-                        && let Some(lane) = &lane
-                    {
-                        lane.cancel();
-                    }
                     let mut attempted = false;
                     for i in 0..missing.len() {
                         let index = turn.wrapping_add(i) % peers.len();
                         let (peer, offset) = &mut peers[index];
                         let height = missing[*offset % missing.len()];
-                        let permit = if let Some(lane) = &lane {
-                            if requests.contains_key(&height) {
-                                continue;
-                            }
-                            let Some(permit) = lane.acquire() else { break };
+                        let permit = if let Some(lane) = &mut lane {
+                            let Some(permit) = lane.acquire(requests.is_empty()) else {
+                                break;
+                            };
                             Some(permit)
                         } else {
                             None
@@ -630,7 +626,9 @@ where
                             .await
                         {
                             if let Some(permit) = permit {
-                                requests.insert(height, permit);
+                                // Peers can share a cursor after a quota refusal.
+                                // Keep each send charged until this gap closes.
+                                requests.entry(height).or_insert_with(Vec::new).push(permit);
                             }
                             *offset = offset.wrapping_add(1);
                         }
@@ -654,21 +652,18 @@ where
                         continue;
                     };
                     let height = vote.item.height;
-                    match window.optimistic_ack(rng, &peer, vote, &self.strategy) {
-                        Err(_) => {
-                            self.outbound.block(peer).await;
-                            continue;
-                        }
-                        Ok(invalid) => {
-                            for signer in invalid {
-                                let name =
-                                    window.scheme.participants()[usize::from(signer)].clone();
-                                self.outbound.block(name).await;
-                            }
-                        }
-                    }
+                    let result = window.optimistic_ack(rng, &peer, vote, &self.strategy);
+                    window.release_if_idle(&mut lane, checked);
                     if !requests.is_empty() && !window.needs_proof(window.epoch, height, checked) {
                         requests.remove(&height);
+                    }
+                    let Ok(invalid) = result else {
+                        self.outbound.block(peer).await;
+                        continue;
+                    };
+                    for signer in invalid {
+                        let name = window.scheme.participants()[usize::from(signer)].clone();
+                        self.outbound.block(name).await;
                     }
                     (peer, Demand::Vote(height))
                 }
@@ -721,6 +716,7 @@ where
                             break;
                         }
                         requests.remove(&height);
+                        window.release_if_idle(&mut lane, checked);
                         if local(height).await.is_some_and(|d| d != digest) {
                             return Err(Error::Diverged(height));
                         }
@@ -741,6 +737,16 @@ where
 }
 
 impl<S: Scheme<D>, D: Digest> History<S, D> {
+    // Release a queued turn before waiting on storage or the transport.
+    fn release_if_idle(&self, lane: &mut Option<Lane>, checked: Option<Height>) {
+        if let Some(lane) = lane
+            && lane.queued
+            && !self.missing().any(|height| Some(height) <= checked)
+        {
+            lane.cancel();
+        }
+    }
+
     // Check one window per turn. Filling a gap may expose more archived positions.
     async fn restore<A: Archive<S, D>, L: Future<Output = Option<D>> + Send>(
         &mut self,
