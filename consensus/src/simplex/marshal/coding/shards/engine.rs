@@ -1346,8 +1346,9 @@ where
         {
             // Any participant may have supplied this shard, even when the leader
             // proposed a different commitment in the same round.
-            if let Ok(checked) = sender.check(Recipients::AllBut(source))
-                && checked.send(shard, true).accepted()
+            if sender
+                .try_send(Recipients::AllBut(source), shard, true)
+                .is_ok()
             {
                 debug!(?commitment, "relayed assigned shard");
             }

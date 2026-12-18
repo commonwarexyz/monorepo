@@ -66,8 +66,9 @@ where
     /// Request timeout.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay after an unresolved attempt before retrying its fetch.
-    /// Zero permits immediate retries, subject to the sender's rate limit.
+    /// Delay before retrying an unresolved fetch. See [fetch_retry_delay].
+    ///
+    /// [fetch_retry_delay]: commonware_resolver::p2p::Config::fetch_retry_delay
     pub fetch_retry_delay: Duration,
 
     /// Largest `max_ops` served in a peer's operations request. Larger requests get an error

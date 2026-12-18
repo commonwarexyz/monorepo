@@ -126,10 +126,11 @@
 //! to serve data. Across attempts, sampling is with replacement: any eligible peer can be chosen
 //! again, including after a transient failure.
 //!
-//! To dispatch a request for one key, the resolver tries each eligible peer at most once.
-//! Rate-limit skips and locally rejected or closed sends continue with the remaining peers,
-//! without changing scores or `r`. These temporary exclusions end when a send succeeds or every
-//! eligible peer has been tried.
+//! In one pass over the due keys, the resolver tries each eligible peer at most once. For each draw
+//! it chooses a mode with the probabilities above and samples from the remaining eligible peers. If
+//! a peer is over quota or the local sender rejects the request or has closed, the resolver tries
+//! another peer without changing scores or `r`. All eligible peers can participate again in the
+//! next pass.
 //!
 //! Tracking a peer does not guarantee a connection. Sends to disconnected peers may be accepted
 //! locally and time out before a retry is scheduled.
@@ -238,6 +239,8 @@
 //!
 //! The peer supports arbitrarily many concurrent fetches, but resource usage generally
 //! depends on the rate-limiting configuration of the underlying P2P network.
+//! Requests and responses to the same peer share one outbound quota. If responses use all
+//! of that quota, requests to that peer must wait for it to refill. Size the quota for both.
 
 use bytes::Bytes;
 use commonware_utils::{Span, channel::oneshot};

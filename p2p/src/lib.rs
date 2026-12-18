@@ -150,67 +150,39 @@ stability_scope!(BETA {
         ) -> Unreliable<Feedback>;
     }
 
-    /// Interface for constructing a [`CheckedSender`] from a set of [`Recipients`],
-    /// filtering out any that are currently rate-limited.
-    pub trait LimitedSender: Clone + Send + Sync + 'static {
-        /// Type that names each recipient.
-        type Name: Array;
-
-        /// The type of [`CheckedSender`] returned after checking recipients.
-        type Checked<'a>: CheckedSender<Name = Self::Name>
-        where
-            Self: 'a;
-
-        /// Checks which recipients are within their rate limit and returns a
-        /// [`CheckedSender`] for sending to them.
-        ///
-        /// # Rate Limiting
-        ///
-        /// Recipients that exceed their rate limit will be filtered out. The
-        /// returned [`CheckedSender`] will only send to non-limited recipients.
-        ///
-        /// # Returns
-        ///
-        /// A [`CheckedSender`] containing only the recipients that are not
-        /// currently rate-limited, or an error with the earliest instant at which
-        /// all recipients will be available if all are rate-limited.
-        fn check(
-            &mut self,
-            recipients: Recipients<Self::Name>,
-        ) -> Result<Self::Checked<'_>, SystemTime>;
-    }
-
-    /// Interface for sending messages to [`Recipients`] that are not currently rate-limited.
-    pub trait CheckedSender: Send {
-        /// Type that names each peer in [`Recipients`].
-        type Name: Array;
-
-        /// Returns the recipients retained by the check.
-        fn recipients(&self) -> Vec<Self::Name>;
-
-        /// Sends a message to the pre-checked recipients.
-        ///
-        /// # Offline Recipients
-        ///
-        /// If a recipient is offline at the time a message is sent, the message
-        /// will be dropped. It is up to the application to handle retries (if
-        /// necessary).
-        ///
-        /// # Panics
-        ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
-        ///
-        /// # Returns
-        ///
-        /// Feedback from submitting the message for delivery.
-        /// [`Unreliable`] indicates that local submission may be rejected under backpressure.
-        /// [`Feedback::accepted`] does not guarantee that the recipient will receive the message.
-        fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback>;
+    /// Error returned when [`Sender::try_send`] does not submit a message.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+    pub enum SendError {
+        /// The submission has at least one recipient and all are over quota. The time is the
+        /// latest retry time among them. If the sender reroutes the message, the limit applies
+        /// to the recipients it selects.
+        #[error("all recipients are rate-limited (latest retry time {0:?})")]
+        Limited(SystemTime),
+        /// The sender declined the submission.
+        #[error("submission rejected")]
+        Rejected,
+        /// The sender has closed.
+        #[error("sender closed")]
+        Closed,
     }
 
     /// Interface for sending messages to a set of recipients.
-    pub trait Sender: LimitedSender {
-        /// Sends a message to a set of recipients.
+    pub trait Sender: Clone + Send + Sync + 'static {
+        /// Type that names each recipient.
+        type Name: Array;
+
+        /// Submits a message to a set of recipients.
+        ///
+        /// # Rate Limiting
+        ///
+        /// A rate-limited sender skips peers over quota. It charges each remaining peer for one
+        /// message only if it accepts the submission.
+        ///
+        /// # Payload Destructors
+        ///
+        /// A sender can drop this payload or an earlier one while holding a lock. A payload
+        /// destructor must not call any sender, directly or indirectly, or wait for a send to
+        /// finish.
         ///
         /// # Offline Recipients
         ///
@@ -218,43 +190,39 @@ stability_scope!(BETA {
         /// will be dropped. It is up to the application to handle retries (if
         /// necessary).
         ///
-        /// # Rate Limiting
-        ///
-        /// Recipients that exceed their rate limit will be skipped. The message is
-        /// still sent to non-limited recipients.
-        ///
         /// # Panics
         ///
-        /// Panics if `message` exceeds the sender's configured maximum application payload size.
+        /// Panics if `message` reaches the transport and exceeds its configured maximum
+        /// application payload size.
         ///
         /// # Returns
         ///
-        /// The recipients we will attempt to send to. Returns an
-        /// empty list if all recipients are rate-limited, the sender has closed, or the send is
-        /// not accepted.
+        /// On acceptance (see [`Feedback::accepted`]), returns each recipient once. The list can
+        /// differ from `recipients` because a sender can skip peers over quota or route the
+        /// message to other peers. An accepted submission with no recipients returns an empty
+        /// list. Acceptance does not guarantee delivery.
+        ///
+        /// Returns [`SendError::Limited`] if the submission has at least one recipient and all
+        /// are over quota. Returns [`SendError::Rejected`] if the sender declines the submission
+        /// or [`SendError::Closed`] if the sender has closed.
+        fn try_send(
+            &mut self,
+            recipients: Recipients<Self::Name>,
+            message: impl Into<IoBufs> + Send,
+            priority: bool,
+        ) -> Result<Vec<Self::Name>, SendError>;
+
+        /// Returns the recipients from [`Sender::try_send`] or an empty list on error.
         fn send(
             &mut self,
             recipients: Recipients<Self::Name>,
             message: impl Into<IoBufs> + Send,
             priority: bool,
         ) -> Vec<Self::Name> {
-            self.check(recipients).map_or_else(
-                |_| Vec::new(),
-                |checked_sender| {
-                    let recipients = checked_sender.recipients();
-                    let feedback = checked_sender.send(message, priority);
-                    if feedback.accepted() {
-                        recipients
-                    } else {
-                        Vec::new()
-                    }
-                },
-            )
+            self.try_send(recipients, message, priority)
+                .unwrap_or_default()
         }
     }
-
-    // Blanket implementation of `Sender` for all `LimitedSender`s.
-    impl<S: LimitedSender> Sender for S {}
 
     /// Interface for receiving messages from arbitrary recipients.
     pub trait Receiver: Debug + Send + 'static {

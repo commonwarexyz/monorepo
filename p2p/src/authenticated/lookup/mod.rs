@@ -524,8 +524,8 @@ pub use network::Network;
 mod tests {
     use super::*;
     use crate::{
-        Address, AddressableManager, Blocker as _, CheckedSender as _, Ingress, LimitedSender as _,
-        Provider, Receiver, Recipients, Sender, TrackedPeers,
+        Address, AddressableManager, Blocker as _, Ingress, Provider, Receiver, Recipients,
+        SendError, Sender, TrackedPeers,
         authenticated::{
             MAX_PAYLOAD_OVERHEAD, channels,
             data::Data,
@@ -630,11 +630,8 @@ mod tests {
             assert!(sent.is_empty());
 
             let recipient = ed25519::PrivateKey::from_seed(2).public_key();
-            let feedback = sender
-                .check(Recipients::One(recipient))
-                .unwrap()
-                .send(IoBuf::from(b"message"), false);
-            assert_eq!(feedback, Unreliable::new(Feedback::Closed));
+            let sent = sender.try_send(Recipients::One(recipient), IoBuf::from(b"message"), false);
+            assert_eq!(sent, Err(SendError::Closed));
 
             // Verify the receiver observes closure.
             assert!(matches!(
@@ -1120,9 +1117,7 @@ mod tests {
             let msg = vec![0u8; 1024]; // 1KB
             loop {
                 // Confirm message is sent to peer
-                let checked = sender0.check(Recipients::All).unwrap();
-                if !checked.recipients().is_empty() {
-                    checked.send(msg.clone(), true);
+                if !sender0.send(Recipients::All, msg.clone(), true).is_empty() {
                     break;
                 }
 
@@ -1865,10 +1860,11 @@ mod tests {
 
                 // Send until peers connect (may take multiple attempts due to random IP selection).
                 loop {
-                    let checked = sender1.check(Recipients::All).unwrap();
-                    if !checked.recipients().is_empty() {
-                        checked.send(signer1.public_key().as_ref().to_vec(), true);
-                    }
+                    sender1.send(
+                        Recipients::All,
+                        signer1.public_key().as_ref().to_vec(),
+                        true,
+                    );
 
                     select! {
                         result = receiver0.recv() => {
