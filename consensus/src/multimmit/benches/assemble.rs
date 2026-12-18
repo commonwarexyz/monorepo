@@ -4,7 +4,7 @@ use super::common::{Fixture, MultimmitScheme, PARTICIPANTS, Workload, bench_stra
 use commonware_codec::Encode as _;
 use commonware_consensus::{
     multimmit::{
-        mocks::{Fixture as Suite, FnDsa},
+        mocks::{Fixture as Suite, FnDsa, MlDsa},
         scheme::SignatureVerification,
         types::{DigestedLeader, LeaderBlock, Tally, ViewMessage, Vote},
     },
@@ -169,6 +169,7 @@ fn register<S: Suite>(c: &mut Criterion, variant: &str) {
 fn bench_assemble(c: &mut Criterion) {
     register::<FnDsa>(c, "fn_dsa_512");
     register::<FnDsa<FnDsa1024>>(c, "fn_dsa_1024");
+    register::<MlDsa>(c, "ml_dsa_65");
 }
 
 criterion_group! {

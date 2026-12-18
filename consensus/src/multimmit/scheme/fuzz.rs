@@ -3,7 +3,7 @@
 use crate::{
     multimmit::{
         fuzz::ByteSchedule,
-        mocks::{Committee, Fixture, FnDsa},
+        mocks::{Committee, Fixture, FnDsa, MlDsa},
         scheme::Verified,
         types::{
             Artifact, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
@@ -25,19 +25,25 @@ fn committee<S: Fixture>() -> Committee<S> {
 }
 
 thread_local! {
+    static ML_DSA_65: Committee<MlDsa> = committee();
     static FN_DSA_512: Committee<FnDsa> = committee();
     static FN_DSA_1024: Committee<FnDsa<FnDsa1024>> = committee();
 }
 
-/// Runs one campaign against the suite the first input byte selects.
+/// Runs the campaigns selected by the first input byte.
 pub(crate) fn exercise(input: &[u8]) {
-    if input.first().is_some_and(|byte| byte % 8 == 7) {
+    let selector = input.first().copied().unwrap_or(0);
+    if selector % 8 == 7 {
         crate::multimmit::epoch::fuzz::exercise(input);
         return;
     }
-    match input.first().copied().unwrap_or(0) % 2 {
+    match selector % 2 {
         0 => FN_DSA_512.with(|committee| campaign(committee, input)),
         _ => FN_DSA_1024.with(|committee| campaign(committee, input)),
+    }
+    // Replay a subset under ML-DSA too, preserving the suite of existing corpus entries.
+    if selector % 8 == 6 {
+        ML_DSA_65.with(|committee| campaign(committee, input));
     }
 }
 

@@ -17,8 +17,8 @@
 //! A role can only sign its own subject type, and every subject kind signs under its own
 //! namespace, so a signature of one role never verifies as another. A [`Scheme`] names one
 //! scheme per role, and [`Generic`] implements Multimmit's structural checks, signing,
-//! verification, and assembly once over any such suite. The [FN-DSA suite](fn_dsa) uses one key
-//! per participant for all three roles and lists one signature per signer.
+//! verification, and assembly once over any such suite. The [FN-DSA](fn_dsa) and [ML-DSA](ml_dsa)
+//! suites use one key per participant for all three roles and list one signature per signer.
 //!
 //! # Receipts
 //!
@@ -83,6 +83,8 @@ pub mod fn_dsa;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
 mod generic;
+mod individual;
+pub mod ml_dsa;
 #[cfg(test)]
 mod tests;
 

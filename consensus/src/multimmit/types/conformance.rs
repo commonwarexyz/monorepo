@@ -3,7 +3,7 @@
 //! Values come from the [`Arbitrary`] implementations and decode under their fixed codec profile.
 
 use super::{arbitrary::codec_config, *};
-use crate::multimmit::mocks::{FnDsa, MockBody};
+use crate::multimmit::mocks::{FnDsa, MlDsa, MockBody};
 use ::arbitrary::Arbitrary;
 use commonware_codec::{
     Decode, Encode, Read,
@@ -85,6 +85,11 @@ codec_cases!(config => {
         },
         128
     ),
+    SignedTransactionBlock<MlDsa, Sha256Digest> => ((), 128),
+    DaCertificate<MlDsa, Sha256Digest> => (config, 128),
+    Nullification<MlDsa> => (config, 128),
+    Vqc<MlDsa, Sha256Digest> => (config, 128),
+    Lqc<MlDsa, Sha256Digest> => (config, 128),
     Attestation<FnDsa> => ((), 128),
     DaAttestation<FnDsa> => ((), 128),
     NullifyAttestation<FnDsa> => ((), 128),

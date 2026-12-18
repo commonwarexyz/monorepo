@@ -7,20 +7,20 @@
 use super::*;
 use crate::{
     multimmit::{
-        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa},
+        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa, ml_dsa},
         types::{CodecConfig, PathLimits},
     },
     types::{Epoch, Height, Round, View},
 };
 use ::arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
-use commonware_codec::{DecodeExt as _, FixedSize as _, types::lazy::Lazy};
+use commonware_codec::{DecodeExt as _, types::lazy::Lazy};
 use commonware_cryptography::{
-    Digest, Hasher, Sha256,
+    Digest, Hasher, Sha256, Signature,
     certificate::{self, Signers},
     ed25519,
     sha256::Digest as Sha256Digest,
 };
-use commonware_cryptography_fn_dsa::{FnDsa512, Signature, Variant};
+use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_utils::{Array, Participant};
 use core::num::NonZeroUsize;
 
@@ -47,28 +47,31 @@ pub trait ArbitraryScheme: Scheme {
     fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>>;
 }
 
-fn arbitrary_signature<V: Variant>(u: &mut Unstructured<'_>) -> ArbitraryResult<Signature<V>> {
-    let mut bytes = vec![0; Signature::<V>::SIZE];
+fn arbitrary_signature<T: Signature>(u: &mut Unstructured<'_>) -> ArbitraryResult<Lazy<T>> {
+    let mut bytes = vec![0; T::SIZE];
     u.fill_buffer(&mut bytes)?;
-    Ok(Signature::decode(bytes).expect("signature has fixed width"))
+    Ok(Lazy::from(
+        T::decode(bytes).expect("signature has fixed width"),
+    ))
 }
 
-fn arbitrary_attestation<R, V: Variant>(
+fn arbitrary_attestation<R>(
     u: &mut Unstructured<'_>,
 ) -> ArbitraryResult<certificate::Attestation<R>>
 where
-    R: certificate::Scheme<Signature = Signature<V>>,
+    R: certificate::Scheme,
+    R::Signature: Signature,
 {
     Ok(certificate::Attestation {
         signer: u.arbitrary()?,
-        signature: Lazy::from(arbitrary_signature(u)?),
+        signature: arbitrary_signature(u)?,
     })
 }
 
-/// Generates an FN-DSA certificate whose signers fit the fixed codec profile.
-fn arbitrary_listed_certificate<V: Variant>(
+/// Generates a certificate whose signers fit the fixed codec profile.
+fn arbitrary_listed_certificate<T: Signature>(
     u: &mut Unstructured<'_>,
-) -> ArbitraryResult<certificate::individual::Certificate<Signature<V>>> {
+) -> ArbitraryResult<certificate::individual::Certificate<T>> {
     let mut indices = Vec::new();
     for index in 0..PARTICIPANTS {
         if u.arbitrary()? {
@@ -81,7 +84,7 @@ fn arbitrary_listed_certificate<V: Variant>(
     }
     let signatures = indices
         .iter()
-        .map(|_| Ok(Lazy::from(arbitrary_signature(u)?)))
+        .map(|_| arbitrary_signature(u))
         .collect::<ArbitraryResult<_>>()?;
     Ok(certificate::individual::Certificate::new(
         signers(PARTICIPANTS, indices),
@@ -89,33 +92,43 @@ fn arbitrary_listed_certificate<V: Variant>(
     ))
 }
 
-impl<P: Array, V: Variant> ArbitraryScheme for fn_dsa::Scheme<P, V> {
-    fn attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<Attestation<Self>> {
-        arbitrary_attestation(u)
-    }
+macro_rules! arbitrary_individual {
+    ($suite:ident, $crypto:ident) => {
+        impl<P: Array, V: $crypto::Variant> ArbitraryScheme for $suite::Scheme<P, V> {
+            fn attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<Attestation<Self>> {
+                arbitrary_attestation(u)
+            }
 
-    fn da_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<DaAttestation<Self>> {
-        arbitrary_attestation(u)
-    }
+            fn da_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<DaAttestation<Self>> {
+                arbitrary_attestation(u)
+            }
 
-    fn nullify_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<NullifyAttestation<Self>> {
-        arbitrary_attestation(u)
-    }
+            fn nullify_attestation(
+                u: &mut Unstructured<'_>,
+            ) -> ArbitraryResult<NullifyAttestation<Self>> {
+                arbitrary_attestation(u)
+            }
 
-    fn da_certificate(u: &mut Unstructured<'_>) -> ArbitraryResult<DaCertificateOf<Self>> {
-        arbitrary_listed_certificate(u)
-    }
+            fn da_certificate(u: &mut Unstructured<'_>) -> ArbitraryResult<DaCertificateOf<Self>> {
+                arbitrary_listed_certificate(u)
+            }
 
-    fn nullification(u: &mut Unstructured<'_>) -> ArbitraryResult<NullificationOf<Self>> {
-        arbitrary_listed_certificate(u)
-    }
+            fn nullification(u: &mut Unstructured<'_>) -> ArbitraryResult<NullificationOf<Self>> {
+                arbitrary_listed_certificate(u)
+            }
 
-    fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>> {
-        (0..terms)
-            .map(|_| Ok(Lazy::from(arbitrary_signature(u)?)))
-            .collect()
-    }
+            fn aggregate(
+                u: &mut Unstructured<'_>,
+                terms: usize,
+            ) -> ArbitraryResult<AggregateOf<Self>> {
+                (0..terms).map(|_| arbitrary_signature(u)).collect()
+            }
+        }
+    };
 }
+
+arbitrary_individual!(fn_dsa, commonware_cryptography_fn_dsa);
+arbitrary_individual!(ml_dsa, commonware_cryptography_ml_dsa);
 
 const PARTICIPANTS: usize = 6;
 const PIPELINE_DEPTH: u32 = 2;

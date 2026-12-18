@@ -6,22 +6,19 @@ use super::suite::{self, Ledger};
 use crate::{
     multimmit::{
         config::{Parameters, Protocol},
-        scheme::{Generic, Scheme, fn_dsa as fn_dsa_suite},
+        scheme::{Generic, Scheme, fn_dsa, ml_dsa},
         types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
     },
     types::{Epoch, Height},
 };
 use commonware_codec::{DecodeExt as _, FixedSize as _};
 use commonware_cryptography::{
-    Hasher, Sha256, Signer as _,
+    Hasher, Sha256, Signer,
     certificate::{Signers, individual::Certificate},
     ed25519,
     sha256::Digest as Sha256Digest,
 };
-use commonware_cryptography_fn_dsa::{
-    PrivateKey as FnDsaPrivateKey, PublicKey as FnDsaPublicKey, Signature, Variant as FnDsaVariant,
-};
-use commonware_math::algebra::Random as _;
+use commonware_cryptography_fn_dsa::{Signature, Variant as FnDsaVariant};
 use commonware_utils::{
     Participant, TestRng, TryFromIterator as _,
     ordered::{BiMap, Set},
@@ -30,7 +27,10 @@ use std::sync::Arc;
 
 /// The FN-DSA suite over Ed25519 identities, with the FN-DSA parameter set `V`.
 pub type FnDsa<V = commonware_cryptography_fn_dsa::FnDsa512> =
-    fn_dsa_suite::Scheme<ed25519::PublicKey, V>;
+    fn_dsa::Scheme<ed25519::PublicKey, V>;
+
+/// The ML-DSA suite over Ed25519 identities, with the ML-DSA parameter set `V`.
+pub type MlDsa<V = commonware_cryptography_ml_dsa::MlDsa65> = ml_dsa::Scheme<ed25519::PublicKey, V>;
 
 /// The ledger-backed mock suite (see [`suite`]).
 pub type Mock = suite::Scheme;
@@ -58,45 +58,47 @@ fn identities(network_keys: &[ed25519::PrivateKey]) -> Set<ed25519::PublicKey> {
 }
 
 /// Derives a signing key for each network identity in participant order.
-pub(crate) fn signing_keys<V: FnDsaVariant>(
+pub(crate) fn signing_keys<K: Signer>(
     rng: &mut TestRng,
     network_keys: &[ed25519::PrivateKey],
-) -> (
-    Vec<FnDsaPrivateKey<V>>,
-    BiMap<ed25519::PublicKey, FnDsaPublicKey<V>>,
-) {
-    let keys: Vec<FnDsaPrivateKey<V>> = network_keys
-        .iter()
-        .map(|_| FnDsaPrivateKey::random(&mut *rng))
-        .collect();
+) -> (Vec<K>, BiMap<ed25519::PublicKey, K::PublicKey>) {
+    let keys: Vec<K> = network_keys.iter().map(|_| K::random(&mut *rng)).collect();
     let participants = BiMap::try_from_iter(
         identities(network_keys)
             .into_iter()
             .zip(keys.iter().map(|key| key.public_key())),
     )
-    .expect("FN-DSA keys are unique");
+    .expect("signing keys are unique");
     (keys, participants)
 }
 
-impl<V: FnDsaVariant> Fixture for FnDsa<V> {
-    fn committee(
-        rng: &mut TestRng,
-        parameters: &Arc<Parameters>,
-        network_keys: &[ed25519::PrivateKey],
-    ) -> (Vec<Generic<Self>>, Generic<Self>) {
-        let (keys, participants) = signing_keys::<V>(rng, network_keys);
-        let signers = keys
-            .into_iter()
-            .map(|key| {
-                Self::signer(parameters, participants.clone(), key)
-                    .expect("mock committee material is consistent")
-            })
-            .collect();
-        let verifier = Self::verifier(parameters, participants)
-            .expect("mock committee material is consistent");
-        (signers, verifier)
-    }
+macro_rules! individual_fixture {
+    ($suite:ident, $crypto:ident) => {
+        impl<V: $crypto::Variant> Fixture for $suite<V> {
+            fn committee(
+                rng: &mut TestRng,
+                parameters: &Arc<Parameters>,
+                network_keys: &[ed25519::PrivateKey],
+            ) -> (Vec<Generic<Self>>, Generic<Self>) {
+                let (keys, participants) =
+                    signing_keys::<$crypto::PrivateKey<V>>(rng, network_keys);
+                let signers = keys
+                    .into_iter()
+                    .map(|key| {
+                        Self::signer(parameters, participants.clone(), key)
+                            .expect("mock committee material is consistent")
+                    })
+                    .collect();
+                let verifier = Self::verifier(parameters, participants)
+                    .expect("mock committee material is consistent");
+                (signers, verifier)
+            }
+        }
+    };
 }
+
+individual_fixture!(FnDsa, commonware_cryptography_fn_dsa);
+individual_fixture!(MlDsa, commonware_cryptography_ml_dsa);
 
 impl Fixture for Mock {
     fn committee(

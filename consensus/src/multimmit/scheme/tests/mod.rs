@@ -2,13 +2,14 @@
 //!
 //! Suite-independent properties are generic over [`Suite`] and run for every suite (see
 //! [`for_each_suite`]), including the ledger-backed [`Mock`], which protocol tests rely on to
-//! honor the same contract as FN-DSA.
+//! honor the same contract as the real suites.
 
 /// Runs a generic test body once for every suite the mocks can deal.
 macro_rules! for_each_suite {
     ($test:ident) => {{
         $test::<FnDsa<FnDsa1024>>();
         $test::<FnDsa<FnDsa512>>();
+        $test::<MlDsa>();
         $test::<Mock>();
     }};
 }
@@ -40,7 +41,7 @@ use crate::{
         },
         config::{Parameters, Protocol},
         mocks::{
-            Committee, Fixture as Suite, FnDsa, Mock,
+            Committee, Fixture as Suite, FnDsa, MlDsa, Mock,
             keys::{self, digest},
         },
         types::{
@@ -61,7 +62,8 @@ use commonware_cryptography::{
     ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
     sha256::Digest,
 };
-use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024};
+use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024, PrivateKey as FnDsaPrivateKey};
+use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa87};
 use commonware_parallel::{Rayon, Sequential};
 use commonware_utils::{Faults as _, N5f1, NZUsize, Participant, TestRng, test_rng};
 use fixture::{

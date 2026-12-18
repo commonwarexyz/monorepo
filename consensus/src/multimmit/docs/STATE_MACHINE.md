@@ -75,7 +75,7 @@ Protocol terms follow the specification.
   and its producer forms receipts.
 - **Receipt:** a DA certificate counting at least `n - f` signers, which a payment chain's producer
   assembles after the block's `n - 2f` certificate. It needs DA certificates that reveal their
-  signers, as FN-DSA does.
+  signers, as FN-DSA and ML-DSA do.
 - **Network plane:** one of the engine's network channels, distinct from a chain plane.
 
 ## Canonical state
@@ -570,8 +570,8 @@ Core checks for the following conflicts from the same participant:
 - two different vote bodies for the same view, or a vote and novote for the same view;
 - two DA shares from the same participant for different headers at one chain and height.
 
-FN-DSA certificates carry the individual signatures of their signers. Applications requiring
-evidence of participation should retain the corresponding attestations.
+FN-DSA and ML-DSA certificates list each signer's signature. Applications that need evidence of
+participation should retain the corresponding attestations.
 
 DA ingress normally uses structural checks because quorum recovery authenticates the shares
 as a batch. When a possible DA equivocation appears, the verification worker checks both shares
@@ -725,8 +725,8 @@ record, and a lost send is repeated at a later view entry.
      same block that `Endorsed` would reach within the chain's pipeline depth `d`, falling back
      to the certificate otherwise; the proposed tip, voters, and validity rules are unchanged.
 
-   `TipAnchored` targets suites whose DA certificates list signatures (such as FN-DSA), where
-   inlined certificates otherwise dominate leader-block and V-QC size and slow every view. Safety
+   `TipAnchored` targets suites such as FN-DSA and ML-DSA whose DA certificates list signatures.
+   Inlined certificates can dominate leader-block and V-QC size and slow every view. Safety
    (well-formed per footnote 28 of the specification; a Byzantine leader could already send it),
    data availability (`3f + 1` votes endorsing a position guarantee `2f + 1` correct holders),
    leader-independent block inclusion, certified-only and payment chains (`d = 0` allows no
