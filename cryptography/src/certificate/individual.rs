@@ -382,12 +382,11 @@ where
         // Claim `positions[i]` owns `entries[offsets[i]..offsets[i + 1]]`, so any range of
         // staged claims owns a contiguous range of entries.
         let mut verdicts = vec![true; claims.len()];
-        let mut messages = Vec::with_capacity(claims.len());
         let mut entries = Vec::with_capacity(claims.len());
         let mut positions = Vec::with_capacity(claims.len());
         let mut offsets = vec![0];
         for (position, claim) in claims.iter().enumerate() {
-            let staged = (messages.len(), entries.len());
+            let start = entries.len();
             let valid = stage_listed(
                 self.participants.keys(),
                 claim,
@@ -395,20 +394,23 @@ where
                     let Some(public_key) = self.participants.value(signer.into()) else {
                         return false;
                     };
-                    entries.push((messages.len(), public_key, signature));
-                    messages.push((subject.namespace(&self.namespace), subject.message()));
+                    entries.push((
+                        subject.namespace(&self.namespace),
+                        subject.message(),
+                        public_key,
+                        signature,
+                    ));
                     true
                 },
             );
             if !valid {
                 verdicts[position] = false;
-                messages.truncate(staged.0);
-                entries.truncate(staged.1);
+                entries.truncate(start);
                 continue;
             }
 
             // Every listed signature matched a known attestation.
-            if entries.len() == staged.1 {
+            if entries.len() == start {
                 continue;
             }
             positions.push(position);
@@ -418,9 +420,9 @@ where
             K::PublicKey::verify_batch(
                 rng,
                 &entries[offsets[range.start]..offsets[range.end]],
-                |_, (message, public_key, signature)| BatchEntry {
-                    namespace: messages[*message].0,
-                    message: &messages[*message].1,
+                |_, (namespace, message, public_key, signature)| BatchEntry {
+                    namespace,
+                    message,
                     public_key,
                     signature,
                 },
@@ -2323,6 +2325,26 @@ macro_rules! certificate_tests {
 
             aggregate[1] = $crate::certificate::mocks::malformed::<TestScheme>();
             assert!(!verify(&mut rng, &terms, &aggregate));
+
+            // Staging stops at the malformed second signature. The first entry
+            // is decodable but wrong and must not leak into the next claim.
+            let mut partial = aggregate.clone();
+            partial[0] = attestations[1].signature.clone();
+            let claims = [
+                Claim::Aggregate {
+                    terms: &terms,
+                    aggregate: &partial,
+                },
+                Claim::Attestation {
+                    subject: indexed_subject(2),
+                    attestation: &attestations[2],
+                },
+            ];
+            assert_eq!(
+                verifier.verify_aggregates(&mut rng, &claims, &Sequential),
+                [false, true]
+            );
+
             terms[1].known = Some(&attestations[1]);
             assert!(!verify(&mut rng, &terms, &aggregate));
         }
