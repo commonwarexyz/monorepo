@@ -911,14 +911,14 @@ where
                 };
                 let mut visitor = scan.visitor(chunk.clone());
                 let (log, buckets) = (log.clone(), buckets.clone());
-                let decoder =
-                    context
-                        .child("index_decoder")
-                        .dedicated()
-                        .spawn(move |_| async move {
-                            route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
-                            Ok::<_, Error<F>>((index, visitor.finish()?))
-                        });
+                let decoder = context
+                    .child("index_decoder")
+                    .dedicated()
+                    .inline_io()
+                    .spawn(move |_| async move {
+                        route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
+                        Ok::<_, Error<F>>((index, visitor.finish()?))
+                    });
                 running.0.push(decoder);
                 started += 1;
             }

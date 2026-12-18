@@ -367,6 +367,21 @@ impl Blob {
         self.shared.tracker.skipped()
     }
 
+    /// Run the blocking `read` on this thread when the current task opted into inline I/O, and on
+    /// the blocking pool otherwise.
+    async fn run_read<T: Send + 'static>(
+        read: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    ) -> Result<T, Error> {
+        // A dedicated task that opted in owns its thread, so the read runs on it directly and
+        // skips the blocking-pool handoff (a pool wake plus a park of this thread per read).
+        if crate::utils::thread::INLINE_IO.with(|inline| inline.get()) {
+            return read();
+        }
+        task::spawn_blocking(read)
+            .await
+            .map_err(|_| Error::ReadFailed)?
+    }
+
     /// Read the `len` bytes at `offset` into a new buffer, through its spare capacity.
     fn read_owned_at(
         cache: Cache,
@@ -613,7 +628,7 @@ impl crate::Blob for Blob {
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
             let file = self.shared.clone();
-            return task::spawn_blocking(move || {
+            return Self::run_read(move || {
                 if let Some(buf) = aio::read_direct(&file, physical, len) {
                     return Ok(buf.into());
                 }
@@ -622,8 +637,7 @@ impl crate::Blob for Blob {
                 // RWF_DONTCACHE hint until the kernel or filesystem rejects it.
                 Ok(Self::read_owned_at(Cache::Disabled, &file, physical, len)?.into())
             })
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+            .await;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = physical;
@@ -653,7 +667,7 @@ impl crate::Blob for Blob {
         } else {
             Cache::Enabled
         };
-        task::spawn_blocking(move || {
+        let read = move || {
             // An uncached read first tries a direct read of the range's aligned superset, then
             // copies the range into the caller's buffers.
             #[cfg(target_os = "linux")]
@@ -677,9 +691,8 @@ impl crate::Blob for Blob {
                 bufs.copy_from_slice(temp.as_ref());
             }
             Ok(bufs)
-        })
-        .await
-        .map_err(|_| Error::ReadFailed)?
+        };
+        Self::run_read(read).await
     }
 
     fn read_many(

@@ -635,6 +635,11 @@ macro_rules! forward_spawner {
                 self
             }
 
+            fn inline_io(mut self) -> Self {
+                self.inner = self.inner.inline_io();
+                self
+            }
+
             fn spawn<F, Fut, T>(self, f: F) -> Handle<T>
             where
                 F: FnOnce(Self) -> Fut + Send + 'static,
