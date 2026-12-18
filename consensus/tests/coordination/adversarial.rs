@@ -2,9 +2,13 @@ use super::{
     Driver, EPOCH, EXACT, Peers, Proof, PublicKey, Scheme, Vote, bls12381_threshold, connect,
     digest, network, runner,
 };
+use bytes::Bytes;
 use commonware_codec::{DecodeExt as _, Encode as _};
 use commonware_consensus::{
-    aggregation::{History, driver},
+    aggregation::{
+        History,
+        driver::{self, Exchange, Outbound, Packet},
+    },
     types::Height,
 };
 use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Digest};
@@ -13,8 +17,9 @@ use commonware_p2p::{Receiver as _, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _};
 use commonware_utils::{NZUsize, probability, sequence::U64};
-use futures::{FutureExt as _, future::join_all, stream};
+use futures::{FutureExt as _, StreamExt as _, future::join_all, stream};
 use std::{
+    future::ready,
     pin::pin,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
@@ -267,5 +272,248 @@ fn replay_polls_requests_before_reaching_a_corrupt_suffix() {
         assert!(server.driver.requests.1.recv().now_or_never().is_none());
         assert!(client.driver.votes.1.recv().now_or_never().is_none());
         assert!(client.driver.proofs.1.recv().now_or_never().is_none());
+    });
+}
+
+#[derive(Default)]
+struct Traffic {
+    blocked: Vec<PublicKey>,
+    requests: Vec<PublicKey>,
+    votes: Vec<Bytes>,
+    replies: Vec<(PublicKey, Option<Bytes>)>,
+}
+
+impl Outbound for &mut Traffic {
+    type Name = PublicKey;
+
+    async fn broadcast(&mut self, bytes: Bytes) {
+        self.votes.push(bytes);
+    }
+
+    async fn request(&mut self, peer: PublicKey, _: Bytes) -> bool {
+        self.requests.push(peer);
+        self.requests.len() > 1
+    }
+
+    async fn reply(&mut self, peer: PublicKey, encode: impl FnOnce() -> Bytes + Send) -> bool {
+        // Reject the first send, as a depleted reply quota would.
+        let accepted = !self.replies.is_empty();
+        self.replies.push((peer, accepted.then(encode)));
+        accepted
+    }
+
+    async fn block(&mut self, peer: PublicKey) {
+        self.blocked.push(peer);
+    }
+}
+
+#[test]
+fn native_packets_block_invalid_evidence_and_ignore_other_epochs() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants;
+        let bad = &peers[1];
+        let expected = super::proof(&committee, 1);
+        let vote =
+            |index: usize| Vote::sign(&committee.schemes[index], expected.item.clone()).unwrap();
+        let mut wrong = expected.item.clone();
+        wrong.digest = digest(2);
+        let mut forged = Vote::sign(&committee.schemes[1], wrong).unwrap();
+        forged.item = expected.item.clone();
+        let header = (EPOCH, expected.item.height).encode();
+        let foreign = (EPOCH.next(), expected.item.height).encode();
+        let packets = [
+            Packet::Vote(bad.clone(), Bytes::new()),
+            Packet::Request(bad.clone(), Bytes::new()),
+            Packet::Proof(bad.clone(), Bytes::new()),
+            Packet::Proof(bad.clone(), header),
+            Packet::Vote(peers[2].clone(), foreign.clone()),
+            Packet::Proof(peers[2].clone(), foreign),
+            Packet::Vote(bad.clone(), vote(2).encode()),
+            // The honest vote triggers verification of the earlier forged share.
+            Packet::Vote(bad.clone(), forged.encode()),
+            Packet::Vote(peers[2].clone(), vote(2).encode()),
+            Packet::Vote(peers[3].clone(), vote(3).encode()),
+        ];
+        let archive = super::archive(&context, 0).await;
+        let mut traffic = Traffic::default();
+        let archive = Exchange {
+            packets: stream::iter(packets).chain(stream::pending()),
+            outbound: &mut traffic,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut checkpoint(&committee.schemes[0]),
+            archive,
+            |h| ready(Some(digest(h.get()))),
+            stream::pending(),
+            History::complete,
+        )
+        .await
+        .unwrap();
+        assert_eq!(traffic.blocked, vec![bad.clone(); 6]);
+        assert_eq!(
+            archive.get(&U64::new(1)).unwrap().encode(),
+            expected.encode()
+        );
+    });
+}
+
+#[test]
+fn a_vote_for_a_durable_height_is_answered_after_reply_quota_refills() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let proof = super::proof(&committee, 1);
+        let vote = Vote::sign(&committee.schemes[1], proof.item.clone()).unwrap();
+        let archive = super::archive(&context, 0)
+            .await
+            .commit(vec![proof.clone()])
+            .await;
+        let peer = &committee.participants[1];
+        let packets = [
+            Packet::Request(peer.clone(), (EPOCH.next(), proof.item.height).encode()),
+            Packet::Retry,
+            Packet::Retry,
+            Packet::Vote(peer.clone(), vote.encode()),
+            Packet::Retry,
+            Packet::Retry,
+            Packet::Retry,
+            Packet::Closed,
+        ];
+        let mut history = checkpoint(&committee.schemes[0]);
+        let mut traffic = Traffic::default();
+        let result = Exchange {
+            packets: stream::iter(packets),
+            outbound: &mut traffic,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut history,
+            archive,
+            |h| ready(Some(digest(h.get()))),
+            stream::pending(),
+            |_| false,
+        )
+        .await;
+        assert!(matches!(result, Err(driver::Error::Closed)));
+        assert!(history.complete());
+        assert!(traffic.votes.is_empty());
+        assert_eq!(
+            traffic.replies,
+            [(peer.clone(), None), (peer.clone(), Some(proof.encode()))]
+        );
+        assert!(traffic.blocked.is_empty());
+    });
+}
+
+#[test]
+fn verified_proof_conflicts_with_local_execution() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let proof = super::proof(&committee, 1);
+        for (node, replay) in [false, true].into_iter().enumerate() {
+            let mut archive = super::archive(&context, node).await;
+            let packet = if replay {
+                archive = archive.commit(vec![proof.clone()]).await;
+                None
+            } else {
+                Some(Packet::Proof(
+                    committee.participants[1].clone(),
+                    proof.encode(),
+                ))
+            };
+            let mut history = checkpoint(&committee.verifier);
+            let mut traffic = Traffic::default();
+            let result = Exchange {
+                packets: stream::iter(packet).chain(stream::pending()),
+                outbound: &mut traffic,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut context,
+                &mut history,
+                archive,
+                |_| ready(Some(digest(2))),
+                stream::pending(),
+                History::complete,
+            )
+            .await;
+            assert!(matches!(result, Err(driver::Error::Diverged(h)) if h == proof.item.height));
+            assert!(!history.complete());
+            assert!(traffic.blocked.is_empty());
+        }
+    });
+}
+
+#[test]
+fn a_refused_holder_keeps_priority_for_the_only_gap() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let peers = &committee.participants;
+        let mut traffic = Traffic::default();
+        let archive = super::archive(&context, 0).await;
+        let result = Exchange {
+            packets: stream::iter([Packet::Retry, Packet::Retry, Packet::Closed]),
+            outbound: &mut traffic,
+            strategy: Sequential,
+        }
+        .drive(
+            &mut context,
+            &mut checkpoint(&committee.verifier),
+            archive,
+            |_| ready(None),
+            stream::pending(),
+            |_| false,
+        )
+        .await;
+        assert!(matches!(result, Err(driver::Error::Closed)));
+        // A refuses the first send. B accepts but stays silent. Retry A first.
+        assert_eq!(
+            traffic.requests,
+            [peers[0].clone(), peers[1].clone(), peers[0].clone()]
+        );
+    });
+}
+
+#[test]
+fn dissent_stops_the_driver_before_or_after_local_execution() {
+    runner().start(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let item = super::proof(&committee, 1).item;
+        for (node, early) in [false, true].into_iter().enumerate() {
+            let mut history = checkpoint(&committee.schemes[0]);
+            let mut packets = Vec::new();
+            for index in 1..=2 {
+                let sender = &committee.participants[index];
+                let vote = Vote::sign(&committee.schemes[index], item.clone()).unwrap();
+                if early {
+                    history
+                        .ack(&mut context, sender, vote, &Sequential)
+                        .unwrap();
+                } else {
+                    packets.push(Packet::Vote(sender.clone(), vote.encode()));
+                }
+            }
+            let mut traffic = Traffic::default();
+            let archive = super::archive(&context, node).await;
+            let result = Exchange {
+                packets: stream::iter(packets).chain(stream::pending()),
+                outbound: &mut traffic,
+                strategy: Sequential,
+            }
+            .drive(
+                &mut context,
+                &mut history,
+                archive,
+                |_| ready(Some(digest(2))),
+                stream::pending(),
+                |_| false,
+            )
+            .await;
+            assert!(matches!(result, Err(driver::Error::Diverged(h)) if h == item.height));
+            assert!(traffic.blocked.is_empty());
+        }
     });
 }
