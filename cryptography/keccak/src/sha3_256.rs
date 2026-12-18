@@ -371,7 +371,6 @@ mod tests {
     use commonware_simd::{
         check_consistent,
         emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
-        test_dispatch,
     };
     use core::array;
     use sha3::{Digest as _, Keccak256, Sha3_256};
@@ -468,8 +467,7 @@ mod tests {
             .map(|m| Keccak256::digest(m).into())
             .collect();
         let expected = (sha3, keccak);
-        assert_eq!(test_dispatch(Check(messages)), expected);
-        check_consistent(|| Check(messages));
+        assert_eq!(check_consistent(|| Check(messages)), expected);
 
         // Check the selected hardware profile and the public output order.
         let mut out = vec![[0xa5; 32]; messages.len()];
