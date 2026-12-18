@@ -17,7 +17,7 @@
 //! that checkpoint needs, and every open with the checkpoint must refuse it without resizing it.
 
 use arbitrary::Arbitrary;
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Blob as _, Runner, Storage as _, Supervisor as _,
     buffer::paged::CacheRef,

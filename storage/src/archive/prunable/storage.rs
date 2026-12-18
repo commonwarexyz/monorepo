@@ -1,10 +1,7 @@
 use super::{Config, Translator};
 use crate::{
     Context,
-    archive::{
-        Error, Identifier, Lookup,
-        view::{Latest, Publisher},
-    },
+    archive::{Error, Identifier, Lookup},
     journal::{
         durability::join_syncs,
         segmented::{
@@ -15,6 +12,7 @@ use crate::{
         },
     },
     rmap::RMap,
+    view::{Latest, Publisher},
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{

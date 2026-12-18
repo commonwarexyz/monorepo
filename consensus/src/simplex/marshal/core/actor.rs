@@ -652,8 +652,7 @@ where
             // for the batches it covers and resumes application dispatch.
             sync = next_sync => {
                 if let Some(seq) = sync? {
-                    self.dispatch_gate.release(seq);
-                    self = self.try_dispatch_blocks(&mut application).await;
+                    self = self.release_finalized(seq, &mut application).await;
                 }
             },
             // Handle waiter completions first
@@ -896,23 +895,10 @@ where
                 (self, _) = self
                     .ingest(block.clone(), buffer, application, resolver)
                     .await?;
-                let digest = block.digest();
 
-                // A block the verified archive already holds needs no second copy:
-                // the verified archive's covering sync handle vouches for it. At
-                // most one notarization exists per round, so the notarized slot can
-                // never belong to a different payload: a duplicate put is a no-op
-                // whose handle still covers the original write. If the round has
-                // already been pruned by tip advancement, both writes are no-ops
-                // because the round is below the retention floor.
+                // Certification needs a durable block even if verification is still syncing it.
                 let block_sync;
-                if self.cache.has_verified(round, &digest).await {
-                    debug!(?round, "certified block covered by verified write");
-                    (self.cache, block_sync) = self.cache.start_sync_verified(round).await;
-                } else {
-                    (self.cache, block_sync) =
-                        self.cache.put_notarized(round, digest, &block).await;
-                }
+                (self, (block_sync, _)) = self.persist_notarized(round, &block).await;
 
                 // Hold the certify barrier until the round's notarization
                 // certificate (when one was accepted before this message) is
@@ -945,7 +931,11 @@ where
                     self.certified.insert(parent, V::parent_commitment(&block));
                 }
             }
-            Message::Notarization { notarization, .. } => {
+            Message::Notarization {
+                notarization,
+                verifying,
+                ..
+            } => {
                 let round = notarization.round();
                 let commitment = notarization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
@@ -973,6 +963,12 @@ where
                         .await?;
                     if self.cache.has_verified(round, &digest).await {
                         debug!(?round, "notarized block covered by verified write");
+                    } else if verifying {
+                        // Ingest can wake the verifier before it has queued its store. Start
+                        // the write here so its receipt covers the same copy.
+                        let handle;
+                        (self.cache, handle) = self.cache.put_verified(round, digest, &block).await;
+                        block_sync = Some((handle, "verified"));
                     } else {
                         let handle;
                         (self.cache, handle) =
@@ -996,11 +992,15 @@ where
                 let commitment = finalization.proposal.payload;
                 let digest = V::commitment_to_inner(commitment);
 
-                // Cache finalization by round.
-                self.cache = self
+                // Earlier blocks can become durable while this certificate syncs.
+                let sync;
+                (self.cache, sync) = self
                     .cache
-                    .put_finalization(round, digest, &finalization)
+                    .start_finalization(round, digest, &finalization)
                     .await;
+                self = self
+                    .wait_for_finalization(round, sync, syncs, application)
+                    .await?;
 
                 // Search for the finalized block locally, otherwise fetch it remotely.
                 if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
@@ -1600,6 +1600,28 @@ where
         Ok(self)
     }
 
+    /// Return the sync covering this block and the name of its archive.
+    async fn persist_notarized(
+        mut self: Box<Self>,
+        round: Round,
+        block: &V::Block,
+    ) -> (Box<Self>, (Handle<()>, &'static str)) {
+        // A view can have competing candidates. A matching digest at an earlier view
+        // can also be pruned while this round still needs the block.
+        let digest = block.digest();
+        let sync;
+        if self.cache.has_verified(round, &digest).await {
+            debug!(?round, "notarized block covered by verified write");
+            (self.cache, sync) = self.cache.start_sync_verified(round).await;
+            return (self, (sync, "verified"));
+        }
+
+        // Only one payload can be notarized at a round. A duplicate put covers the
+        // original write, and a round below the retention floor needs no write.
+        (self.cache, sync) = self.cache.put_notarized(round, digest, block).await;
+        (self, (sync, "notarized"))
+    }
+
     /// Ingests `block` and persists it as a verify-stage candidate for `round`,
     /// delivering the write's durable-sync handle through `ack`.
     ///
@@ -2102,13 +2124,11 @@ where
                     let digest = V::commitment_to_inner(commitment);
                     debug!(?round, ?digest, "received notarization");
 
-                    // Cache the notarization and block, blocking until both are
-                    // durable (or the runtime is shutting down) so the repair
-                    // bookkeeping below never runs ahead of storage.
+                    // Verification can store the block while the reply is in flight.
+                    // Repair needs both the block and its notarization to be durable.
                     let height = block.height();
                     let block_sync;
-                    (self.cache, block_sync) =
-                        self.cache.put_notarized(round, digest, &block).await;
+                    (self, block_sync) = self.persist_notarized(round, &block).await;
                     let notarization_sync;
                     (self.cache, notarization_sync) = self
                         .cache
@@ -2116,7 +2136,7 @@ where
                         .await;
                     observe(
                         Some(round),
-                        (block_sync, "notarized"),
+                        block_sync,
                         Some((notarization_sync, "notarization")),
                     )
                     .await?;
@@ -2277,6 +2297,46 @@ where
             self.staged.retain(height.next());
         }
         self
+    }
+
+    /// Release only the batches covered by this pair of archive receipts.
+    async fn release_finalized(
+        mut self: Box<Self>,
+        seq: u64,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Box<Self> {
+        self.dispatch_gate.release(seq);
+        self.try_dispatch_blocks(application).await
+    }
+
+    /// Drive earlier receipts without admitting another message or advancing the tip.
+    ///
+    /// ```text
+    /// archives 1   [----- sync -----] -> deliver 1
+    /// cache 2           [----------- sync -----------] -> store 2
+    /// ```
+    async fn wait_for_finalization(
+        mut self: Box<Self>,
+        round: Round,
+        sync: Handle<()>,
+        syncs: &mut SyncPool,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+    ) -> Result<Box<Self>, Interrupted> {
+        let mut cached = durability::wait(sync, Some(round), "finalization");
+        loop {
+            select! {
+                Some(result) = syncs.next() => match result {
+                    Ok(Some(seq)) => self = self.release_finalized(seq, application).await,
+                    Ok(None) => {}
+                    Err(stopped) => {
+                        // Shutdown must still observe a ready cache write failure.
+                        syncs.push(cached.map(|_| Ok(None)).boxed());
+                        return Err(stopped);
+                    }
+                },
+                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted(None)),
+            }
+        }
     }
 
     /// Wait for both archives before advancing the processed floor or releasing delivery.

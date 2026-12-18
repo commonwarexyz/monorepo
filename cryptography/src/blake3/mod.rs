@@ -1,7 +1,7 @@
 //! BLAKE3 implementation of the [Hasher] trait.
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
-//! The final batch also hashes any trailing bytes.
+//! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
 //!
 //! # Example
 //! ```rust
@@ -32,7 +32,10 @@
 use crate::Hasher;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use blake3::Hash;
+use blake3::{
+    Hash,
+    hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
+};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
 use commonware_formatting::Hex;
@@ -49,6 +52,8 @@ use zeroize::Zeroize;
 
 mod tree;
 
+pub use tree::{Backend, hash_across};
+
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
 pub type CoreBlake3 = blake3::Hasher;
 
@@ -58,6 +63,26 @@ const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 #[derive(Debug, Default)]
 pub struct Blake3 {
     hasher: CoreBlake3,
+}
+
+impl Backend for Blake3 {
+    fn start(offset: u64) -> Self {
+        let mut state = Self::default();
+        state.hasher.set_input_offset(offset);
+        state
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize_non_root()
+    }
+
+    fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
 }
 
 impl Hasher for Blake3 {
@@ -72,7 +97,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        tree::hash_across(parts, strategy)
+        hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(

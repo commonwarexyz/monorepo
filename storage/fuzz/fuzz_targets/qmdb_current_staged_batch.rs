@@ -65,7 +65,6 @@ const PAGE_SIZE: NonZeroU16 = NZU16!(137);
 const PAGE_CACHE_SIZE: usize = 2;
 const ITEMS_PER_BLOB: u64 = 13;
 const BUFFER_SIZE: usize = 1024;
-const INIT_CACHE_SIZE: usize = 3;
 const INIT_BUFFER_SIZE: usize = 1 << 21;
 const INIT_CONCURRENCY: usize = 2;
 
@@ -104,7 +103,6 @@ macro_rules! staged_scenario {
                     },
                     grafted_metadata_partition: format!("{name}-grafted"),
                     translator: OneCap,
-                    init_cache: Some(NZUsize!(INIT_CACHE_SIZE)),
                     init_buffer: NZUsize!(INIT_BUFFER_SIZE),
                     init_concurrency: NZUsize!(INIT_CONCURRENCY),
                 };

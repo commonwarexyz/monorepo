@@ -774,6 +774,12 @@ pub trait X86V4C: ClMul {
     /// where `sigma1(x) = rotr_32(x, 17) ^ rotr_32(x, 19) ^ (x >> 10)` (SHA256MSG2).
     fn sha256_msg2(self, a: Self::U32x4, b: Self::U32x4) -> Self::U32x4;
 
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 16`.
+    fn u32_eq_mask(self, a: Self::U32, b: Self::U32) -> u16;
+
+    /// `bit(r, i) = 1` if `a[i] == b[i]` and `0` otherwise, for `0 <= i < 8`.
+    fn u64_eq_mask(self, a: Self::U64, b: Self::U64) -> u8;
+
     /// `bit(r[i], j) = bit(MASK, 4*bit(a[i], j) + 2*bit(b[i], j) + bit(c[i], j))`
     /// for `0 <= j < 32` (VPTERNLOGD).
     ///
@@ -987,6 +993,12 @@ pub trait Neon: ClMul {
     ///
     /// For `a[i], b[i] < 2^15`, `r[i] = floor(a[i] * b[i] / 2^15)`.
     fn u16_doubling_mul_high(self, a: Self::U16, b: Self::U16) -> Self::U16;
+
+    /// `r[i] = 2^32 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32;
+
+    /// `r[i] = 2^64 - 1` if `a[i] == b[i]`, otherwise `r[i] = 0` (CMEQ).
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64;
 
     /// Vector of two unsigned 32-bit lanes, matching this profile's two
     /// [`Simd::U64`] lanes in order. This is half the width of the common

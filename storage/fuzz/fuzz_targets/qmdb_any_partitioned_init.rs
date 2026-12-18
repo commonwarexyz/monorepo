@@ -47,7 +47,7 @@ const MAX_COMMITS: usize = 8;
 const MAX_WRITES: usize = 32;
 
 /// One write in this many is a [Write::Flood]. About half of all inputs flood, so ordered
-/// partitions spill in the build, and about a third flood twice, which spends the key budget.
+/// partition leaves split in the build, and about a third flood twice, which spends the key budget.
 const FLOOD_ONE_IN: u32 = 64;
 
 /// One key write in this many deletes its key, which often meets a key an earlier commit set.
@@ -76,8 +76,7 @@ const ENTROPY_BYTES: usize = 32;
 /// Keys written past this count across all commits are ignored, which bounds the cost of floods.
 const MAX_KEYS_WRITTEN: usize = 1024;
 
-/// Keys a flood sets in one partition, past the 512 entries at which an ordered partition spills
-/// out of its sorted array.
+/// Keys a flood sets in one partition, enough to split its ordered index leaves.
 const FLOOD: u16 = 520;
 
 /// Translated keys per partition: [OneCap] keeps the byte after the one-byte partition prefix.
@@ -109,7 +108,6 @@ struct Commit {
 #[derive(Debug)]
 struct FuzzInput {
     init_concurrency: u8,
-    init_cache: u8,
     commits: Vec<Commit>,
     probe: Vec<Write>,
     entropy: Entropy,
@@ -161,7 +159,6 @@ impl<'a> Arbitrary<'a> for FuzzInput {
         let (scenario, entropy) = stream.split_at(stream.len() - ENTROPY_BYTES);
         let u = &mut Unstructured::new(scenario);
         let init_concurrency = concurrency_seed(u)?;
-        let init_cache = u.arbitrary()?;
         let commits = (0..u.int_in_range(1..=MAX_COMMITS)?)
             .map(|i| {
                 Ok(Commit {
@@ -172,7 +169,6 @@ impl<'a> Arbitrary<'a> for FuzzInput {
             .collect::<arbitrary::Result<_>>()?;
         Ok(Self {
             init_concurrency,
-            init_cache,
             commits,
             probe: writes(u, 0)?,
             entropy: Unstructured::new(entropy).arbitrary()?,
@@ -225,11 +221,7 @@ fn concurrency(seed: u8) -> NonZeroUsize {
     }
 }
 
-fn config(
-    name: &str,
-    init_cache: u8,
-    init_concurrency: NonZeroUsize,
-) -> Config<OneCap, Sequential> {
+fn config(name: &str, init_concurrency: NonZeroUsize) -> Config<OneCap, Sequential> {
     let page_cache = CacheRef::new(PAGE_SIZE, NZUsize!(2));
     Config {
         merkle: MerkleConfig {
@@ -246,7 +238,6 @@ fn config(
             page_cache,
         },
         translator: OneCap,
-        init_cache: NonZeroUsize::new(usize::from(init_cache)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency,
     }
@@ -291,7 +282,7 @@ async fn merkleize<D: Open>(db: &D, writes: &[(Key, Option<Value>)], hold: bool)
 }
 
 async fn check<D: Open>(context: deterministic::Context, input: &FuzzInput, name: &str) {
-    let cfg = config(name, input.init_cache, NZUsize!(1));
+    let cfg = config(name, NZUsize!(1));
     let mut db = D::open(context.child("populate"), cfg).await;
     let mut model = BTreeMap::new();
     let mut budget = MAX_KEYS_WRITTEN;
@@ -310,7 +301,7 @@ async fn check<D: Open>(context: deterministic::Context, input: &FuzzInput, name
     db.sync().await.expect("sync");
 
     let concurrency = concurrency(input.init_concurrency);
-    let cfg = config(name, input.init_cache, concurrency);
+    let cfg = config(name, concurrency);
     let db = D::open(context.child("reopen"), cfg).await;
     assert_eq!(
         db.root(),

@@ -11,7 +11,8 @@
 //! # Example
 //!
 //! ```rust
-//! use commonware_cryptography::{Hasher, Crc32};
+//! use commonware_cryptography::Hasher;
+//! use commonware_cryptography_crc::Crc32;
 //!
 //! // One-shot checksum (returns u32 directly)
 //! let checksum: u32 = Crc32::checksum(b"hello world");
@@ -26,10 +27,10 @@
 //! assert_eq!(digest.as_u32(), checksum);
 //! ```
 
-use crate::Hasher;
+use crate::{checksum as crc32c, checksum_parts, extend};
 use bytes::BufMut;
 use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
-use commonware_cryptography_crc::{checksum as crc32c, checksum_parts, extend};
+use commonware_cryptography::Hasher;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -42,19 +43,6 @@ use rand_core::CryptoRng;
 
 /// Size of a CRC32 checksum in bytes.
 const SIZE: usize = 4;
-
-// Independent reference for the table and hardware implementations.
-#[cfg(any(test, all(feature = "fuzz", not(commonware_stability_BETA))))]
-pub(crate) fn bitwise(checksum: u32, data: &[u8]) -> u32 {
-    let mut crc = !checksum;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0x82F6_3B78 & (crc & 1).wrapping_neg());
-        }
-    }
-    !crc
-}
 
 /// Incremental CRC-32C hasher. Finalizing a stream resets the checksum to zero.
 #[derive(Debug, Default)]
@@ -181,7 +169,7 @@ impl Display for Digest {
     }
 }
 
-impl crate::Digest for Digest {
+impl commonware_cryptography::Digest for Digest {
     const EMPTY: Self = Self([0u8; SIZE]);
 }
 
@@ -196,8 +184,9 @@ impl Random for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Hasher;
+    use crate::fuzz::crc32c as bitwise;
     use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_cryptography::test;
 
     fn verify(data: &[u8], expected: u32) {
         assert_eq!(bitwise(0, data), expected);
@@ -406,6 +395,12 @@ mod tests {
         ] {
             assert_eq!(Crc32::resume(checksum).finalize().1.as_u32(), checksum);
         }
+    }
+
+    #[test]
+    fn strided_checksums() {
+        assert!(Crc32::strided_layout(64).is_none());
+        test::hash_strided::<Crc32>();
     }
 
     #[test]
