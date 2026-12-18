@@ -47,8 +47,7 @@ impl RuntimeMetrics for Metrics {
 
 /// Sender that accepts messages without delivering them.
 ///
-/// The sender retains a static peer set so that [`Recipients::All`] can be
-/// expanded consistently with the [`crate::Sender`] contract.
+/// Broadcasts use a static peer set.
 #[derive(Clone, Debug, Default)]
 pub struct InertSender<N> {
     peers: Arc<[N]>,
@@ -70,7 +69,12 @@ impl<N: Array> Sender for InertSender<N> {
         _: bool,
     ) -> Result<Vec<Self::Name>, SendError> {
         Ok(match recipients {
-            Recipients::All => self.peers.iter().cloned().collect(),
+            Recipients::All | Recipients::AllBut(_) => self
+                .peers
+                .iter()
+                .filter(|peer| recipients.contains(peer))
+                .cloned()
+                .collect(),
             Recipients::Some(recipients) => unique(recipients),
             Recipients::One(recipient) => vec![recipient],
         })

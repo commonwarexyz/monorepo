@@ -832,7 +832,7 @@ mod tests {
         priority: bool,
     ) -> Result<Vec<S::Name>, SendError> {
         let peers = match &recipients {
-            Recipients::All => Vec::new(),
+            Recipients::All | Recipients::AllBut(_) => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
         };

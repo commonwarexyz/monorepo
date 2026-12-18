@@ -715,7 +715,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         }
     }
 
-    /// Peers used when expanding [`Recipients::All`] for a sender.
+    /// Peers available for broadcasts from a sender.
     ///
     /// The list comes from tracked peer sets. Membership does not imply a live connection.
     fn connected_peers_for(&self, sender: &N) -> Vec<N> {
@@ -782,6 +782,11 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         // Collect recipients
         let recipients = match recipients {
             Recipients::All => self.connected_peers_for(&origin),
+            Recipients::AllBut(excluded) => {
+                let mut peers = self.connected_peers_for(&origin);
+                peers.retain(|peer| *peer != excluded);
+                peers
+            }
             Recipients::Some(keys) => keys,
             Recipients::One(key) => vec![key],
         };
@@ -1748,11 +1753,10 @@ mod tests {
                 .register(0, TEST_QUOTA)
                 .await
                 .unwrap();
-            let peer_a_for_router = peer_a.clone();
             let peer_b_for_router = peer_b.clone();
             let (mut twin_primary_sender, mut twin_secondary_sender) =
                 twin_sender.split_with(move |origin, _, _| match origin {
-                    SplitOrigin::Primary => Some(Recipients::One(peer_a_for_router.clone())),
+                    SplitOrigin::Primary => Some(Recipients::AllBut(peer_b_for_router.clone())),
                     SplitOrigin::Secondary => Some(Recipients::One(peer_b_for_router.clone())),
                 });
             let peer_a_for_recv = peer_a.clone();

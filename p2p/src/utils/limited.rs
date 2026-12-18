@@ -6,7 +6,7 @@ use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
 use commonware_utils::{Array, sync::Mutex};
 use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
-/// Broadcast recipients for [`LimitedSender`] ([`Recipients::All`]).
+/// Broadcast recipients for [`LimitedSender`] ([`Recipients::All`] and [`Recipients::AllBut`]).
 ///
 /// Clones share the list. [`PeerList::set`] replaces it and increments its version even when the
 /// entries are identical. On each broadcast, the sender reads the list and version together and
@@ -77,7 +77,7 @@ const MIN_PRUNE_AT: usize = 64;
 struct State<N: Array, E: Clock> {
     // Per-peer rate limiter shared by all clones
     rate_limit: KeyedRateLimiter<N, E>,
-    // Peers used for Recipients::All
+    // Peers used for broadcasts
     peers: PeerList<N>,
     // Version of peers at the last read
     peers_version: u64,
@@ -99,14 +99,19 @@ impl<N: Array, E: Clock> State<N, E> {
             Recipients::Some(peers) => {
                 filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
             }
-            Recipients::All => {
+            recipients @ (Recipients::All | Recipients::AllBut(_)) => {
                 // Prune when the version differs from the last read
                 let (version, peers) = self.peers.get();
                 if version != self.peers_version {
                     self.peers_version = version;
                     self.prune();
                 }
-                filter_rate_limited(peers.iter(), &mut self.rate_limit)
+
+                // Skip the excluded peer before the check so its quota cannot limit the send
+                filter_rate_limited(
+                    peers.iter().filter(|peer| recipients.contains(peer)),
+                    &mut self.rate_limit,
+                )
             }
         };
         match max_retry {
@@ -172,7 +177,7 @@ where
     E: Clock,
     S: UnlimitedSender,
 {
-    /// Wraps `sender` with a per-peer [`Quota`] and a shared [`PeerList`] for [`Recipients::All`].
+    /// Wraps `sender` with a per-peer [`Quota`] and a shared [`PeerList`] for broadcasts.
     pub fn new(sender: S, quota: Quota, clock: E, peers: PeerList<S::Name>) -> Self {
         let (peers_version, _) = peers.get();
         let state = Arc::new(Mutex::new(State {
@@ -235,7 +240,9 @@ fn resolved<N: Array>(recipients: &Recipients<N>) -> Vec<N> {
     match recipients {
         Recipients::One(peer) => vec![peer.clone()],
         Recipients::Some(peers) => peers.clone(),
-        Recipients::All => unreachable!("available recipients are always resolved"),
+        Recipients::All | Recipients::AllBut(_) => {
+            unreachable!("available recipients are always resolved")
+        }
     }
 }
 
@@ -553,6 +560,60 @@ mod tests {
             // Sending to all should fail since all peers are rate limited
             let result = limited.try_send(Recipients::All, IoBuf::from(b"limited"), false);
             assert!(matches!(result, Err(SendError::Limited(_))));
+        });
+    }
+
+    /// Only the peers selected by a broadcast spend quota.
+    #[test]
+    fn send_all_but_preserves_excluded_quota() {
+        Runner::default().start(|context| async move {
+            let sender = MockSender::new();
+            let peers = with_peers(vec![key(1), key(2), key(3)]);
+            let mut limited =
+                LimitedSender::new(sender.clone(), quota_per_second(1), context, peers);
+
+            // The returned recipients and the underlying send must agree.
+            assert_eq!(
+                limited.try_send(Recipients::AllBut(key(2)), IoBuf::from(b"shard"), true),
+                Ok(vec![key(1), key(3)])
+            );
+            assert_sent_to(&sender, 0, &[key(1), key(3)]);
+
+            // The excluded peer cannot mask the retry for the other two peers.
+            let result = limited.try_send(Recipients::AllBut(key(2)), IoBuf::from(b"shard"), true);
+            assert!(matches!(result, Err(SendError::Limited(_))));
+            assert_eq!(
+                limited.try_send(Recipients::One(key(2)), IoBuf::from(b"direct"), true),
+                Ok(vec![key(2)])
+            );
+            let result = limited.try_send(Recipients::All, IoBuf::from(b"all"), true);
+            assert!(matches!(result, Err(SendError::Limited(_))));
+        });
+    }
+
+    /// Excluding the only peer leaves the shared list and its quota intact.
+    #[test]
+    fn send_all_but_uses_latest_list() {
+        Runner::default().start(|context| async move {
+            let peers = with_peers(vec![key(1)]);
+            let mut limited = LimitedSender::new(
+                MockSender::new(),
+                quota_per_second(1),
+                context,
+                peers.clone(),
+            );
+            let mut other = limited.clone();
+
+            // Both clones must see the replacement peer.
+            peers.set(vec![key(2)]);
+            assert_eq!(
+                limited.try_send(Recipients::AllBut(key(2)), IoBuf::from(b"none"), true),
+                Ok(Vec::new())
+            );
+            assert_eq!(
+                other.try_send(Recipients::AllBut(key(1)), IoBuf::from(b"shard"), true),
+                Ok(vec![key(2)])
+            );
         });
     }
 

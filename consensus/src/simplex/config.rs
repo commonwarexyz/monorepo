@@ -224,8 +224,6 @@ where
 
     /// Number of views per [voter journal file](crate::simplex#persistence).
     ///
-    /// We recommend `NZU64!(1024)` for new journals. Use `NZU64!(1)` for one file per view.
-    ///
     /// Keep this value fixed for the life of a batched [partition](Self::partition).
     /// Startup rejects records whose section does not match `view / views_per_section`.
     /// Existing per-view journals keep one file per view regardless of this setting.

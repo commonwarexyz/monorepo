@@ -62,7 +62,7 @@ impl<N: Array> Sender for Recording<N> {
         priority: bool,
     ) -> Result<Vec<N>, SendError> {
         let mut sent = match &recipients {
-            Recipients::All => Vec::new(),
+            Recipients::All | Recipients::AllBut(_) => Vec::new(),
             Recipients::Some(peers) => peers.clone(),
             Recipients::One(peer) => vec![peer.clone()],
         };

@@ -72,14 +72,13 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     self.send(recipient, encoded.clone(), priority);
                 }
             }
-            Recipients::All => {
-                // Send to all connected peers
-                for (_, relay) in self
-                    .connections
-                    .values_mut()
-                    .filter_map(|relays| relays.last_mut())
-                {
-                    let _ = relay.send(encoded.clone(), priority);
+            Recipients::All | Recipients::AllBut(_) => {
+                for (peer, relays) in &mut self.connections {
+                    if recipients.contains(peer)
+                        && let Some((_, relay)) = relays.last_mut()
+                    {
+                        let _ = relay.send(encoded.clone(), priority);
+                    }
                 }
             }
         }
@@ -158,6 +157,31 @@ mod tests {
     use commonware_utils::{NZU32, NZUsize};
     use rstest::rstest;
     use std::time::Duration;
+
+    /// An unmetered broadcast skips the named peer even when its connection is ready.
+    #[test]
+    fn route_all_but() {
+        deterministic::Runner::default().start(|context| async move {
+            // Give both peers a ready connection.
+            let (mut router, _) = Actor::new(
+                context.child("router"),
+                Config {
+                    mailbox_size: NZUsize!(1),
+                },
+            );
+            let [a, b] = [1, 2].map(|seed| PrivateKey::from_seed(seed).public_key());
+            let (first, mut excluded) = Relay::new(context.child("first"), NZUsize!(1));
+            let (second, mut included) = Relay::new(context.child("second"), NZUsize!(1));
+            router.connections.insert(a.clone(), vec![(0, first)]);
+            router.connections.insert(b, vec![(0, second)]);
+
+            // Route directly so the limiter cannot expand the broadcast first.
+            let message = EncodedData::new(0, IoBuf::from(b"message").into());
+            router.route(Recipients::AllBut(a), message, false);
+            assert!(included.low.try_recv().is_ok());
+            assert!(excluded.low.try_recv().is_err());
+        });
+    }
 
     /// Checks that a channel registered before startup sees a peer when its first connection is
     /// ready and stops listing it after its last connection closes.
