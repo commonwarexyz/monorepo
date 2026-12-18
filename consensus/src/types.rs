@@ -1203,7 +1203,10 @@ pub mod coding {
             let mut buf = [0u8; COMMITMENT_SIZE];
             Self::write_field(&mut buf[Self::BLOCK_OFFSET..Self::ROOT_OFFSET], &block);
             Self::write_field(&mut buf[Self::ROOT_OFFSET..Self::CONTEXT_OFFSET], &root);
-            Self::write_field(&mut buf[Self::CONTEXT_OFFSET..Self::CONFIG_OFFSET], &context);
+            Self::write_field(
+                &mut buf[Self::CONTEXT_OFFSET..Self::CONFIG_OFFSET],
+                &context,
+            );
             Self::write_field(&mut buf[Self::CONFIG_OFFSET..], &config);
             Self(buf, PhantomData)
         }
