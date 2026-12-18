@@ -892,9 +892,9 @@ where
 /// Stages every signature of a claim whose aggregate lists signatures in term order, skipping
 /// listed signatures equal to their term's known attestation.
 ///
-/// `stage` receives the signer, subject, and signature of each signature left to verify, and
-/// returns `false` if the signer is unknown. Returns `false`, possibly after staging some
-/// signatures, if the claim is structurally invalid.
+/// `stage` receives an in-roster signer, subject, and signature for each remaining term.
+/// Returns `false`, possibly after staging earlier signatures, if the claim is structurally
+/// invalid or `stage` rejects a term.
 #[commonware_macros::stability(ALPHA)]
 pub(crate) fn stage_listed<'r, 'a, P, S, D>(
     participants: &Set<P>,
@@ -909,10 +909,13 @@ where
         Claim::Attestation {
             subject,
             attestation,
-        } => attestation
-            .signature
-            .get()
-            .is_some_and(|signature| stage(attestation.signer, subject, signature)),
+        } => {
+            usize::from(attestation.signer) < participants.len()
+                && attestation
+                    .signature
+                    .get()
+                    .is_some_and(|signature| stage(attestation.signer, subject, signature))
+        }
         Claim::Aggregate { terms, aggregate } => {
             if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
                 return false;

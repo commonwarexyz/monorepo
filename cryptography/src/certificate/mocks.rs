@@ -482,8 +482,7 @@ where
             .iter()
             .map(|claim| {
                 stage_listed(&self.participants, claim, |signer, subject, signature| {
-                    self.participants.key(signer).is_some()
-                        && self.matches_signature(signer, subject.clone(), signature)
+                    self.matches_signature(signer, subject.clone(), signature)
                 }) || Self::invalid("aggregate claim invalid")
             })
             .collect()

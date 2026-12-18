@@ -360,25 +360,23 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     .ok_or(AssemblyError::MalformedSignature(attestation.signer))?,
             );
         }
-        Ok(Lazy::from(signature))
+        Ok(Lazy::encoded(signature))
     }
 
     #[commonware_macros::stability(ALPHA)]
-    fn resolve_term(
+    fn term(
         &self,
-        signer: Participant,
+        public: V::Public,
         subject: &impl Subject<Namespace = N>,
-    ) -> Option<(V::Public, &[u8], Bytes)> {
-        let public = *self.participants.value(signer.into())?;
-        Some((
+    ) -> (V::Public, &[u8], Bytes) {
+        (
             public,
             subject.namespace(&self.namespace),
             subject.message(),
-        ))
+        )
     }
 
-    /// Verifies attestations and aggregates over any subjects with one randomly weighted batch,
-    /// returning one verdict per claim.
+    /// Verifies attestations and aggregates over any subjects, returning one verdict per claim.
     ///
     /// Known terms are subtracted from their aggregate before the batch, so they cost no
     /// pairing.
@@ -411,15 +409,15 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     subject,
                     attestation,
                 } => {
-                    let Some(signature) = attestation.signature.get() else {
+                    let Some(&public) = self.participants.value(attestation.signer.into()) else {
                         return Prepared::Settled(false);
                     };
-                    let Some(term) = self.resolve_term(attestation.signer, subject) else {
+                    let Some(signature) = attestation.signature.get() else {
                         return Prepared::Settled(false);
                     };
                     Prepared::Pending {
                         signature: *signature,
-                        terms: vec![term],
+                        terms: vec![self.term(public, subject)],
                     }
                 }
                 Claim::Aggregate { terms, aggregate } => {
@@ -438,11 +436,10 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
                     let mut remaining = Vec::with_capacity(terms.len());
                     for term in terms.iter() {
                         let Some(known) = term.known else {
-                            let Some(resolved) = self.resolve_term(term.signer, &term.subject)
-                            else {
+                            let Some(&public) = self.participants.value(term.signer.into()) else {
                                 return Prepared::Settled(false);
                             };
-                            remaining.push(resolved);
+                            remaining.push(self.term(public, &term.subject));
                             continue;
                         };
                         if known.signer != term.signer {
