@@ -225,6 +225,21 @@ impl<'a, S: UnlimitedSender> crate::CheckedSender for CheckedSender<'a, S> {
         }
     }
 
+    fn try_exclude(&mut self, peer: &Self::Name) -> bool {
+        match &mut self.recipients {
+            Recipients::Some(peers) => {
+                let before = peers.len();
+                peers.retain(|p| p != peer);
+                peers.len() < before
+            }
+            Recipients::One(p) if p == peer => {
+                self.recipients = Recipients::Some(Vec::new());
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
         self.sender.send(self.recipients, message, priority)
     }
@@ -337,6 +352,31 @@ mod tests {
 
     fn quota_per_second(n: u32) -> Quota {
         Quota::per_second(NZU32!(n))
+    }
+
+    /// Excluding a recipient leaves its quota spent and the other sends intact.
+    #[test]
+    fn exclude_from_checked_recipients() {
+        Runner::default().start(|context| async move {
+            let sender = MockSender::new();
+            let peers = MockPeers::with_peers(vec![key(1), key(2), key(3)]);
+            let mut limited = LimitedSender::new(sender, quota_per_second(1), context, peers);
+
+            // Preserve the other recipients and the quota charged at the check.
+            let mut checked = limited.check(Recipients::All).unwrap();
+            assert!(checked.try_exclude(&key(2)));
+            assert!(!checked.try_exclude(&key(2)));
+            assert_eq!(checked.recipients(), vec![key(1), key(3)]);
+            assert!(checked.send(IoBuf::from(b"shard"), true).accepted());
+            assert_sent_to(&limited.sender, 0, &[key(1), key(3)]);
+            assert!(limited.check(Recipients::One(key(2))).is_err());
+
+            // A single explicit target can be removed too.
+            let mut one = limited.check(Recipients::One(key(4))).unwrap();
+            assert!(!one.try_exclude(&key(3)));
+            assert!(one.try_exclude(&key(4)));
+            assert!(one.recipients().is_empty());
+        });
     }
 
     #[test]

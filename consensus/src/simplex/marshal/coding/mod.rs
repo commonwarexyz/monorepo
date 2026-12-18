@@ -28,8 +28,8 @@
 //!
 //! 1. The application produces a block through [`Marshaled`], which encodes the payload and
 //!    obtains a [`crate::types::coding::Commitment`] describing the shard layout.
-//! 2. The block is dispersed via [`shards::Engine`]. Each participant receives exactly one shard
-//!    and reshares it to everyone else once it verifies the fragment.
+//! 2. The proposer sends each other participant its assigned shard via [`shards::Engine`].
+//!    Each participant verifies its shard and relays it, skipping the sender where supported.
 //! 3. The actor ingests notarizations/finalizations from `simplex`, pulls reconstructed blocks
 //!    from the shard engine or backfills them through [`super::resolver`], and durably
 //!    persists the ordered data.
@@ -42,7 +42,8 @@
 //! blocks are migrated into immutable archives. Any gaps are filled by asking peers for specific
 //! commitments through the resolver pipeline. The shard engine keeps only ephemeral, in-memory
 //! caches. Its commitment records are bounded by a window that evicts records with the lowest
-//! rounds first.
+//! rounds first. A proposer that restarts without the notarized block can fetch it by round
+//! from a peer that holds both the block and its notarization.
 //!
 //! # Message Sizes
 //!
@@ -1444,6 +1445,110 @@ mod tests {
                 resolver.targeted().is_empty(),
                 "missing candidate certify must not issue targeted fetches"
             );
+        });
+    }
+
+    /// After restart, the proposer can certify the notarized block without any returned shards,
+    /// even if it stored a different proposal for the same round.
+    #[test_traced("WARN")]
+    fn test_restart_fetches_notarized_replacement() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            // Connect only the proposer and the peer that can serve the notarization.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let peers = &participants[..2];
+            let mut oracle = setup_network_with_participants(
+                context.child("network"),
+                NZUsize!(1),
+                peers.iter().cloned(),
+                1024 * 1024,
+            )
+            .await;
+            let start = async |oracle: &mut _, index: usize, label: &'static str| {
+                CodingHarness::setup_validator(
+                    context.child(label),
+                    oracle,
+                    peers[index].clone(),
+                    ConstantProvider::new(schemes[index].clone()),
+                )
+                .await
+            };
+
+            // The proposer persisted A before crashing. The quorum notarized B.
+            let (ctx, b) = missing_candidate(peers[0].clone());
+            let round = ctx.round;
+            let a: TestCodedBlock = encode_block(
+                make_coding_block(ctx, genesis_block().digest(), Height::new(1), 101),
+                b.commitment().config(),
+            );
+            assert_ne!(a.digest(), b.digest());
+            let first = start(&mut oracle, 0, "proposer").await;
+            let (ack, receipt) = oneshot::channel();
+            assert!(
+                first
+                    .mailbox
+                    .proposed(round, a.clone(), Recipients::All, ack)
+                    .accepted()
+            );
+            assert!(receipt.await.unwrap().durable(round, "proposed").await);
+            first.crash().await;
+
+            // Only the peer has B. Neither node disperses its shards.
+            let mut peer = start(&mut oracle, 1, "peer").await;
+            let client = start(&mut oracle, 0, "restarted").await;
+            setup_network_links(&mut oracle, peers, LINK).await;
+            assert!(peer.mailbox.verified(round, a.clone()).await);
+            assert!(peer.mailbox.certified(round, b.clone()).await);
+            let proof = CodingHarness::make_notarization(
+                Proposal::new(round, View::zero(), b.commitment()),
+                &schemes,
+                QUORUM,
+            );
+            CodingHarness::report_notarization(&mut peer.mailbox, proof).await;
+            let original = client.mailbox.get_verified(round).await.unwrap();
+            assert_eq!(original.commitment(), a.commitment());
+            assert!(client.mailbox.get_block(&b.digest()).await.is_none());
+
+            // Certification must fetch B by round and validate it against the full commitment.
+            let application = WalkingVerifyingApp::<CodingB, S>::default();
+            let mut wrapper = Marshaled::new(
+                context.child("wrapper"),
+                MarshaledConfig {
+                    application: application.clone(),
+                    marshal: client.mailbox.clone(),
+                    shards: client.extra.clone(),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: Sequential,
+                },
+            );
+            assert!(wrapper.certify(round, b.commitment()).await.await.unwrap());
+            assert_eq!(
+                *application.blocks.lock(),
+                [b.digest(), genesis_block().digest()]
+            );
+            assert!(client.extra.get(b.commitment()).await.is_none());
+            drop(wrapper);
+            client.crash().await;
+            peer.crash().await;
+
+            // Reopen offline with a fresh shard cache. Both commitments must survive.
+            let mut isolated = setup_network_with_participants(
+                context.child("isolated"),
+                NZUsize!(1),
+                [peers[0].clone()],
+                1024 * 1024,
+            )
+            .await;
+            let recovered = start(&mut isolated, 0, "recovered").await;
+            for block in [a, b] {
+                let stored = recovered.mailbox.get_block(&block.digest()).await.unwrap();
+                assert_eq!(stored.commitment(), block.commitment());
+            }
         });
     }
 

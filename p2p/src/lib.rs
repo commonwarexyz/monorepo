@@ -159,6 +159,13 @@ stability_scope!(BETA {
         /// Returns the recipients retained by the check.
         fn recipients(&self) -> Vec<Self::Name>;
 
+        /// Tries to remove a peer that already has the message without refunding its quota.
+        /// Returns false if the peer was absent or the sender cannot filter recipients.
+        /// Use this only to avoid redundant traffic.
+        fn try_exclude(&mut self, _peer: &Self::Name) -> bool {
+            false
+        }
+
         /// Sends a message to the pre-checked recipients.
         ///
         /// # Offline Recipients
