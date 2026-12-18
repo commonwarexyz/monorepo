@@ -1354,6 +1354,13 @@ where
             ]),
             Err(AssemblyError::DuplicateSigner(attestations[1].signer))
         );
+        // A lazy iterator's size hint can exceed any possible signature list.
+        let repeated =
+            NonEmpty::try_new(core::iter::repeat_n(&attestations[0], usize::MAX)).unwrap();
+        assert_eq!(
+            self.verifier.aggregate(repeated),
+            Err(AssemblyError::DuplicateSigner(attestations[0].signer))
+        );
         let malformed = Attestation {
             signer: attestations[2].signer,
             signature: malformed::<S>(),

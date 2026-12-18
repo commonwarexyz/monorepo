@@ -877,7 +877,7 @@ where
 {
     let mut signers = Signers::try_from((participants, core::iter::empty()))?;
     let attestations = attestations.into_iter();
-    let mut signatures = Vec::with_capacity(attestations.size_hint().0);
+    let mut signatures = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
     for attestation in attestations {
         signers.insert(attestation.signer)?;
         let signature = attestation
