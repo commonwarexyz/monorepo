@@ -246,7 +246,7 @@ pub struct Claim<'a, V: Variant> {
 ///
 /// Pairing terms are grouped by common messages or common public keys, whichever requires fewer
 /// pairings. If the batch fails, bisection isolates the invalid claims and reuses the batch's
-/// scalars at every step, grouping each checked range the cheaper way.
+/// scalars for multi-claim ranges. Singletons use the original unscaled equation.
 ///
 /// # Warning
 ///
@@ -549,6 +549,17 @@ impl<V: Variant> IndexedClaims<V> {
         )
     }
 
+    /// A singleton needs no randomization. In particular a zero batch weight
+    /// would otherwise turn a valid signature into a rejected identity.
+    fn verify_one(&self, index: usize, strategy: &impl Strategy) -> bool {
+        let groups = &self.groups[self.group_offsets[index]..self.group_offsets[index + 1]];
+        let (publics, hms): (Vec<_>, Vec<_>) = groups
+            .iter()
+            .map(|&(message, public)| (public, self.hms[message]))
+            .unzip();
+        V::verify_pairing_product(&publics, &hms, &self.signatures[index], strategy).is_ok()
+    }
+
     /// Verifies the claims and returns the positions of invalid claims.
     ///
     /// Fast path computes pairing inputs with one MSM per distinct key of the chosen grouping and
@@ -557,11 +568,7 @@ impl<V: Variant> IndexedClaims<V> {
     fn verify(&self, scalars: &[SmallScalar], strategy: &impl Strategy) -> Vec<usize> {
         let claims = self.signatures.len();
         if claims == 1 {
-            let publics: Vec<_> = self.groups.iter().map(|&(_, public)| public).collect();
-            let hms: Vec<_> = self.groups.iter().map(|&(msg, _)| self.hms[msg]).collect();
-            return if V::verify_pairing_product(&publics, &hms, &self.signatures[0], strategy)
-                .is_ok()
-            {
+            return if self.verify_one(0, strategy) {
                 Vec::new()
             } else {
                 vec![0]
@@ -589,6 +596,9 @@ impl<V: Variant> IndexedClaims<V> {
             |(signature, scalar)| *signature * scalar,
         );
         bisect_ranges(claims, true, |_, range| {
+            if range.len() == 1 {
+                return self.verify_one(range.start, strategy);
+            }
             let signature = signatures[range.clone()]
                 .iter()
                 .fold(V::Signature::zero(), |sum, signature| sum + signature);
@@ -1630,6 +1640,37 @@ mod tests {
         // on first use.
         verify_claims_mixed_shapes::<MinPk>(7, 6);
         verify_claims_mixed_shapes::<MinSig>(7, 6);
+    }
+
+    fn bisect_mixed_claims<V: Variant>() {
+        let mut rng = test_rng();
+        let mut claims = mixed_claims::<V>(&mut rng, 6, 6);
+        // The right half forces a split. The left half groups by public key and
+        // must retain independent weights even though its two errors sum to zero.
+        let delta = V::Signature::generator();
+        claims[1].signature += &delta;
+        claims[4].signature -= &delta;
+        claims[8].signature += &delta;
+        assert_eq!(
+            explore(|strategy| verify_owned(&mut rng, &claims, strategy)),
+            [1, 4, 8]
+        );
+
+        // A zero weight must not turn a valid leaf into an identity signature.
+        let pair = [0, 1].map(|i| Claim::<V> {
+            signature: claims[i].signature,
+            terms: &claims[i].terms,
+        });
+        let (indexed, invalid) = IndexedClaims::prepare(&pair, &Sequential);
+        assert!(invalid.is_empty());
+        let weights = [SmallScalar::zero(), SmallScalar::random(&mut rng)];
+        assert_eq!(explore(|strategy| indexed.verify(&weights, strategy)), [1]);
+    }
+
+    #[test]
+    fn test_bisect_mixed_claims() {
+        bisect_mixed_claims::<MinPk>();
+        bisect_mixed_claims::<MinSig>();
     }
 
     #[test]
