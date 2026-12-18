@@ -16,9 +16,10 @@ use commonware_consensus::{
 use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, Runner as _, Supervisor as _,
+    Clock, Runner as _, Storage as _, Supervisor as _,
     deterministic::{Context, Runner},
 };
+use commonware_storage::metadata::{self, Metadata};
 use commonware_utils::{
     NZDuration, NZUsize,
     channel::{mpsc, ring},
@@ -1004,6 +1005,14 @@ fn cleanup_crosses_a_page_boundary_and_stops_at_the_next_hole() {
         let mut marks = Retirements::open(context.child("markers"), "retired", digest(0), first)
             .await
             .unwrap();
+        assert!(!marks.marked(&assignment(256)).await.unwrap());
+        for page in [0, 2] {
+            let partition = format!("retired-{}-{page}", digest(0));
+            assert!(matches!(
+                context.scan(&partition).await,
+                Err(commonware_runtime::Error::PartitionMissing(_))
+            ));
+        }
         for index in order {
             assert_eq!(marks.oldest_unretired(), Some(first));
             let target = assignment(index);
@@ -1022,6 +1031,26 @@ fn cleanup_crosses_a_page_boundary_and_stops_at_the_next_hole() {
                 .unwrap();
         }
         assert_eq!(marks.oldest_unretired(), Some(Epoch::new(129)));
+    });
+    let ((), state) = Runner::from(state).start_and_recover(|context| async move {
+        let marks = Retirements::open(context.child("markers"), "retired", digest(0), first)
+            .await
+            .unwrap();
+        assert_eq!(marks.oldest_unretired(), Some(Epoch::new(129)));
+        drop(marks);
+
+        // Model a crash after the cleanup bits reached disk but before the
+        // checkpoint for epoch 128 did. Only the earlier cursor survives.
+        let floor = Metadata::<_, U64, (u64, Option<u64>)>::init(
+            context.child("checkpoint"),
+            metadata::Config {
+                partition: format!("retired-{}-floor", digest(0)),
+                codec_config: ((), ()),
+            },
+        )
+        .await
+        .unwrap();
+        floor.put_sync(U64::new(0), (127, Some(127))).await.unwrap();
     });
     Runner::from(state).start(|context| async move {
         let mut marks = Retirements::open(context.child("markers"), "retired", digest(0), first)
