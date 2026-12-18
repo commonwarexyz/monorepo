@@ -60,7 +60,8 @@ use crate::{
 };
 use bytes::BufMut;
 use commonware_codec::{EncodeSize, Write};
-use commonware_cryptography::{Crc32, Hasher};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_crc::Crc32;
 use commonware_utils::Widen;
 use std::{
     marker::PhantomData,

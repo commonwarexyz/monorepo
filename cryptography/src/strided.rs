@@ -1,55 +1,12 @@
 //! Adapt equal-length slots to kernels that take a slice per message.
 
 use crate::{Hasher, StridedLayout, check_strided};
-use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 
-/// Messages per group on each backend with a specialized kernel.
-pub(crate) struct Width {
-    pub x86_v4c: usize,
-    pub arm_v9: usize,
-}
-
-impl<S: Simd> Operation<S> for Width {
-    type Output = usize;
-
-    #[inline(always)]
-    fn portable(self, _: S) -> usize {
-        1
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, _: S) -> usize
-    where
-        S: X86V4C,
-    {
-        self.x86_v4c
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _: S) -> usize
-    where
-        S: ArmV9,
-    {
-        self.arm_v9
-    }
-}
-
-impl Width {
-    pub(crate) fn layout(self, len: usize, minimum: usize) -> Option<StridedLayout> {
-        layout(len, dispatch(self), minimum)
-    }
-}
-
-/// Keccak-f runs eight states on AVX-512 or a vector pair and a scalar together on Armv9.
-pub(crate) const KECCAK: Width = Width {
-    x86_v4c: 8,
-    arm_v9: 3,
-};
-
-/// These kernels supply their own padding and need no space after each message.
-pub(crate) fn layout(len: usize, width: usize, minimum: usize) -> Option<StridedLayout> {
-    if width < 2 || len > isize::MAX as usize / width {
+/// Group `width` messages of `len` bytes each, with no scratch space between them.
+/// Returns `None` for scalar kernels, invalid widths or groups too large for a slice.
+pub fn layout(len: usize, width: usize, minimum: usize) -> Option<StridedLayout> {
+    if width < 2 || minimum > width || len > isize::MAX as usize / width {
         return None;
     }
     Some(StridedLayout::new(
@@ -92,18 +49,25 @@ pub(crate) fn hash<'a, H: Hasher, const N: usize>(
     }
 }
 
-/// BLAKE3 and the two Keccak variants return arrays in digest byte order.
-pub(crate) fn hash_32<'a, H: Hasher, const N: usize>(
+/// Feed groups of borrowed message prefixes to a kernel that writes digest bytes.
+/// Groups below the minimum width use [Hasher::hash]. The kernel must write one digest
+/// per message in order.
+///
+/// # Panics
+///
+/// Panics on invalid [Hasher::hash_strided] dimensions or if a group contains more
+/// than `N` messages.
+pub fn hash_bytes<'a, H: Hasher, const N: usize, const BYTES: usize>(
     buffer: &'a [u8],
     stride: usize,
     len: usize,
     out: &mut [H::Digest],
-    mut batch: impl FnMut(&[&'a [u8]], &mut [[u8; 32]]),
+    mut batch: impl FnMut(&[&'a [u8]], &mut [[u8; BYTES]]),
 ) where
-    H::Digest: From<[u8; 32]>,
+    H::Digest: From<[u8; BYTES]>,
 {
     hash::<H, N>(buffer, stride, len, out, |inputs, dst| {
-        let mut hashes = [[0; 32]; N];
+        let mut hashes = [[0; BYTES]; N];
         batch(inputs, &mut hashes[..dst.len()]);
         for (digest, hash) in dst.iter_mut().zip(&hashes) {
             *digest = (*hash).into();

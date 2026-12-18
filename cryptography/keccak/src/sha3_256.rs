@@ -1,10 +1,11 @@
-//! SHA3-256 with the FIPS 202 domain suffix.
+//! SHA3-256 and Keccak-256 share the same rate and use distinct domain suffixes.
 
 use crate::{
     Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
-use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use commonware_cryptography::{StridedLayout, strided};
+use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -14,7 +15,7 @@ const RATE: usize = SHAKE256;
 /// Original Keccak appends the first padding bit without the SHA-3 domain bits.
 const KECCAK_SUFFIX: u8 = 0x01;
 
-/// Incremental SHA3-256. The state is cleared on drop.
+/// Incremental SHA3-256 or Keccak-256. The state is cleared on drop.
 #[derive(Clone, Default)]
 pub struct Hasher(Shake<RATE>);
 
@@ -50,10 +51,21 @@ impl Hasher {
         self
     }
 
-    /// Returns a digest without consuming or changing the current state.
+    /// Returns the SHA3-256 digest without changing the current state.
     pub fn finalize(&self) -> [u8; 32] {
+        self.finish(SHA3_SUFFIX)
+    }
+
+    /// Returns the Keccak-256 digest with Ethereum's original padding, leaving the state open.
+    pub fn finalize_keccak256(&self) -> [u8; 32] {
+        self.finish(KECCAK_SUFFIX)
+    }
+
+    fn finish(&self, suffix: u8) -> [u8; 32] {
         let mut out = [0; 32];
-        self.0.clone().digest(&mut out, |a| dispatch(Permute(a)));
+        self.0
+            .clone()
+            .digest(suffix, &mut out, |a| dispatch(Permute(a)));
         out
     }
 }
@@ -103,7 +115,44 @@ pub fn keccak256_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
 }
 
 // One independent message per 64-bit lane of the widest backend.
-const LANES: usize = 8;
+pub(super) const LANES: usize = 8;
+
+// Armv9 advances a vector pair and one scalar state in the same permutation.
+const HYBRID_STATES: usize = 3;
+
+struct Layout {
+    len: usize,
+    minimum: usize,
+}
+
+impl<S: Simd> Operation<S> for Layout {
+    type Output = Option<StridedLayout>;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> Self::Output {
+        None
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, _: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        strided::layout(self.len, S::U64_LANES, self.minimum)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        strided::layout(self.len, HYBRID_STATES, self.minimum)
+    }
+}
+
+pub(super) fn strided_layout(len: usize, minimum: usize) -> Option<StridedLayout> {
+    dispatch(Layout { len, minimum })
+}
 
 struct Pair<'a> {
     left: &'a [&'a [u8]],
@@ -201,8 +250,8 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
     where
         S: ArmV9,
     {
-        const { assert!(S::U64_LANES == 2) };
-        self.run::<S, 3>(simd, 3);
+        const { assert!(S::U64_LANES + 1 == HYBRID_STATES) };
+        self.run::<S, HYBRID_STATES>(simd, HYBRID_STATES);
     }
 }
 
@@ -318,12 +367,30 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_cryptography::test;
+    use commonware_simd::{
+        check_consistent,
+        emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
+        test_dispatch,
+    };
     use core::array;
     use sha3::{Digest as _, Keccak256, Sha3_256};
 
     fn reference(input: &[u8]) -> [u8; 32] {
         Sha3_256::digest(input).into()
+    }
+
+    #[test]
+    fn strided_layouts() {
+        // The pair threshold changes when batching replaces a direct SHA3-256 pair.
+        for minimum in [2, 3] {
+            let layout = || Layout { len: 72, minimum };
+            test::strided_layout(EmulatedX86V4C.execute(layout()), 72, 8, minimum);
+            test::strided_layout(EmulatedArmV9.execute(layout()), 72, 3, minimum);
+            assert_eq!(EmulatedNeon.execute(layout()), None);
+            assert_eq!(EmulatedX86V3.execute(layout()), None);
+            assert_eq!(EmulatedScalar.execute(layout()), None);
+        }
     }
 
     #[test]
@@ -335,6 +402,7 @@ mod tests {
         for len in [0, 1, 7, 8, 9, 135, 136, 137, 271, 272, 273, 409] {
             let bytes = &input[..len];
             let expected = reference(bytes);
+            let keccak: [u8; 32] = Keccak256::digest(bytes).into();
             assert_eq!(hash(bytes), expected);
 
             // A snapshot leaves the prefix open for both continuations.
@@ -345,6 +413,8 @@ mod tests {
                 let mut prefix = h.clone();
                 assert_eq!(h.finalize(), reference(left));
                 assert_eq!(h.update(&[]).update(right).finalize(), expected);
+                assert_eq!(h.finalize_keccak256(), keccak);
+                assert_eq!(h.finalize(), expected);
                 assert_eq!(prefix.update(right).finalize(), expected);
                 assert_eq!(h.reset().finalize(), reference(&[]));
             }

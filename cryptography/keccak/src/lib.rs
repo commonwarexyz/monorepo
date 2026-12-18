@@ -2,7 +2,9 @@
 //!
 //! Use [hash] for SHA3-256 over one slice, [hash_parts] for a message in pieces, or
 //! [Hasher] to take a digest while keeping the stream open. [hash_pair_parts] and
-//! [hash_many] hash independent messages.
+//! [hash_many] hash independent messages. For Ethereum's Keccak-256, use
+//! [Hasher::finalize_keccak256] or [keccak256_many]. [Sha3_256] and [Keccak256]
+//! implement [commonware_cryptography::Hasher].
 //!
 //! ```
 //! use commonware_cryptography_keccak::{Hasher, hash, hash_many, hash_parts};
@@ -73,10 +75,17 @@
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
+    mod keccak256;
     mod permutation;
+    mod scheme;
     mod sha3_256;
     mod sponge;
 
+    pub use keccak256::Keccak256;
+    pub use scheme::{Digest as Sha3_256Digest, Sha3_256};
     pub use sha3_256::{Hasher, hash, hash_many, hash_pair_parts, keccak256_many};
     pub use sponge::sha3_256 as hash_parts;
     pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
