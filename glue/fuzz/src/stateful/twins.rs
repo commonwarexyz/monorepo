@@ -19,6 +19,7 @@ use super::{
     backend::{Any, Backend},
     input::StatefulTwinsFuzzInput,
     invariants::EngineObservations,
+    liveness::{LivenessOutcome, LivenessSkip},
     marshal::Marshal,
     network::{
         Scripted, TwinsScript, backfill_forwarder, backfill_router, broadcast_forwarder,
@@ -27,7 +28,8 @@ use super::{
     },
     runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
     stack::{
-        EngineChannels, EngineConfig, SYNC_CONFIG, register_channels, round_robin, spawn_engine,
+        EngineChannels, EngineConfig, PipelineConfig, SYNC_CONFIG, register_channels, round_robin,
+        spawn_engine,
     },
 };
 use commonware_consensus::simplex::marshal::{
@@ -56,7 +58,8 @@ const NUM_ENGINES: usize = SECONDARY_ENGINE + 1;
 #[cfg(feature = "stateful-cert-mock-twins")]
 pub fn fuzz_stateful_cert_mock_twins(input: StatefulTwinsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    runner::report(&raw_bytes, || run_stateful_twins(input));
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_twins(input));
 }
 
 /// Run one twins scenario over the standard marshal and return what it
@@ -72,7 +75,8 @@ pub fn run_stateful_twins(input: StatefulTwinsFuzzInput) -> RunReport {
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 pub fn fuzz_stateful_cert_mock_twins_coding(input: StatefulTwinsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    runner::report(&raw_bytes, || run_stateful_twins_coding(input));
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_twins_coding(input));
 }
 
 /// Run one twins scenario over the coding marshal and return what it
@@ -92,9 +96,24 @@ where
     M: Marshal,
     MarshalMailbox<super::Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
 {
+    let pipeline = input.pipeline();
+    execute_with_pipeline::<B, M>(target, input, pipeline)
+}
+
+fn execute_with_pipeline<B, M>(
+    target: &'static str,
+    input: StatefulTwinsFuzzInput,
+    pipeline: PipelineConfig,
+) -> RunReport
+where
+    B: Backend,
+    M: Marshal,
+    MarshalMailbox<super::Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+{
     let entropy = input.raw_bytes.clone();
     let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
-    deterministic::Runner::new(config).start(|context| run::<B, M>(context, target, input, entropy))
+    deterministic::Runner::new(config)
+        .start(|context| run::<B, M>(context, target, input, entropy, pipeline))
 }
 
 async fn run<B, M>(
@@ -102,6 +121,7 @@ async fn run<B, M>(
     target: &'static str,
     input: StatefulTwinsFuzzInput,
     entropy: Vec<u8>,
+    pipeline: PipelineConfig,
 ) -> RunReport
 where
     B: Backend,
@@ -119,10 +139,21 @@ where
         input.sustained,
         input.case_selector,
     ) else {
-        return RunReport::skipped(target, B::NAME, M::NAME, B::READS_BACK, Outcome::NoCase);
+        return RunReport::skipped(
+            target,
+            B::NAME,
+            M::NAME,
+            pipeline,
+            B::READS_BACK,
+            Outcome::NoCase,
+            LivenessOutcome::Skipped(LivenessSkip::SkippedRun),
+        );
     };
     let term_length = input.term_length;
-    let elector = Scripted::new(round_robin(term_length), scenario.clone());
+    let elector = Scripted::new(
+        round_robin(term_length, pipeline.optimistic_views),
+        scenario.clone(),
+    );
 
     let observations: Vec<EngineObservations> = (0..NUM_ENGINES)
         .map(|_| EngineObservations::new())
@@ -139,7 +170,7 @@ where
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), None),
+                NodeConfig::new(elector.clone(), None, pipeline.handoff),
                 node.clone(),
             )
             .await,
@@ -250,6 +281,7 @@ where
             application: CorrectApp::<B, M>::new(
                 cluster.genesis.clone(),
                 observations[compromised].clone(),
+                pipeline.handoff,
             ),
             observations: observations[compromised].clone(),
             prune: None,
@@ -274,6 +306,7 @@ where
                 CorrectApp::<B, M>::new(
                     cluster.genesis.clone(),
                     observations[SECONDARY_ENGINE].clone(),
+                    pipeline.handoff,
                 ),
                 schedule,
             ),
@@ -305,7 +338,9 @@ where
     // Measurement point. Both halves of the compromised identity are excluded.
     runner::measure(
         target,
+        pipeline,
         outcome,
+        LivenessOutcome::Skipped(LivenessSkip::SafetyOnlyTarget),
         &correct,
         &observations,
         &cluster.genesis,
@@ -367,7 +402,7 @@ mod tests {
     /// The driver's test suite, run once per marshal variant the crate is
     /// built with.
     macro_rules! twins_suite {
-        ($name:ident, $run:path, $feature:literal) => {
+        ($name:ident, $run:path, $target:ident, $marshal:ty, $feature:literal) => {
             #[cfg(feature = $feature)]
             mod $name {
                 use super::*;
@@ -401,6 +436,30 @@ mod tests {
                 #[test]
                 fn long_terms_hold_invariants() {
                     measured(input(3, true, ALL_FAULTS, 2, 4, 7));
+                }
+
+                /// Early handoff (`Stage` and `Vote`) and maximum sampled
+                /// optimistic lookahead (`MAX_TERM_LENGTH + LOOKAHEAD_OVERHANG`)
+                /// hold invariants under both standard and coding marshal.
+                #[test]
+                fn early_handoff_and_max_lookahead_smoke() {
+                    use crate::stateful::stack::LOOKAHEAD_OVERHANG;
+                    use commonware_consensus::{Handoff, types::ViewDelta};
+
+                    let max_lookahead =
+                        ViewDelta::new(u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG);
+                    for handoff in [Handoff::Stage(()), Handoff::Vote(())] {
+                        let pipeline = PipelineConfig {
+                            handoff,
+                            optimistic_views: max_lookahead,
+                        };
+                        let report = execute_with_pipeline::<Any, $marshal>(
+                            $target,
+                            input(3, true, ALL_FAULTS, 2, MAX_TERM_LENGTH, 7),
+                            pipeline,
+                        );
+                        assert!(report.measured(), "{report}");
+                    }
                 }
 
                 /// The scenario may script any number of leading rounds, or
@@ -471,10 +530,18 @@ mod tests {
         };
     }
 
-    twins_suite!(standard, run_stateful_twins, "stateful-cert-mock-twins");
+    twins_suite!(
+        standard,
+        run_stateful_twins,
+        TARGET,
+        crate::stateful::marshal::Standard,
+        "stateful-cert-mock-twins"
+    );
     twins_suite!(
         coding,
         run_stateful_twins_coding,
+        CODING_TARGET,
+        crate::stateful::marshal::Coding,
         "stateful-cert-mock-twins-coding"
     );
 

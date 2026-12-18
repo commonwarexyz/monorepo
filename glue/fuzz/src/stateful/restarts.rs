@@ -12,20 +12,20 @@
 //! Every node runs the standard marshal.
 
 use super::{
-    NUM_IDENTITIES, RUN_TIMEOUT,
+    NUM_IDENTITIES,
     backend::{Any, Backend},
     input::{PruneControls, StatefulRestartsFuzzInput},
     invariants::EngineObservations,
+    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy},
     marshal::Standard,
-    runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
-    stack::round_robin,
+    runner::{self, CorrectEngine, NodeConfig, RunReport},
+    stack::{PipelineConfig, round_robin},
     yielding_sync,
 };
 use commonware_consensus::types::View;
-use commonware_macros::select;
-use commonware_runtime::{Clock, Runner as _, deterministic};
+use commonware_runtime::{Runner as _, deterministic};
 use commonware_utils::FuzzRng;
-use futures::future::join_all;
+use std::time::Duration;
 
 /// Label this driver reports under.
 const TARGET: &str = "glue-stateful-restarts";
@@ -33,7 +33,8 @@ const TARGET: &str = "glue-stateful-restarts";
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_restarts(input: StatefulRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    runner::report(&raw_bytes, || run_stateful_restarts(input));
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_restarts(input));
 }
 
 /// Run one restart schedule and return what it measured.
@@ -53,11 +54,39 @@ pub(super) fn execute<B: Backend>(
     target: &'static str,
     input: StatefulRestartsFuzzInput,
 ) -> RunReport {
+    let pipeline = input.pipeline();
+    execute_with_pipeline::<B>(target, input, pipeline)
+}
+
+pub(super) fn execute_with_pipeline<B: Backend>(
+    target: &'static str,
+    input: StatefulRestartsFuzzInput,
+    pipeline: PipelineConfig,
+) -> RunReport {
+    #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
+    let degraded = super::net_faults::degraded();
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let degraded = false;
+    let mode = if degraded {
+        HealMode::SafetyOnly(LivenessSkip::DegradedNetwork)
+    } else if input.prune.is_some() {
+        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
+    } else {
+        HealMode::Progress
+    };
+    let window = match mode {
+        HealMode::Progress => liveness::post_gst_window(input.term_length, input.required_heights),
+        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
+    };
+    let latest_gst = runner::latest_restart_phase(input.restarts);
     let entropy = input.raw_bytes.clone();
-    let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    let config = deterministic::Config::new()
+        .with_rng(FuzzRng::new(entropy.clone()))
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // Every engine restarts, so its syncs wait and a crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config).start(|context| run::<B>(context, target, input, entropy))
+    deterministic::Runner::new(config)
+        .start(|context| run::<B>(context, target, input, entropy, pipeline, mode, window))
 }
 
 async fn run<B: Backend>(
@@ -65,9 +94,12 @@ async fn run<B: Backend>(
     target: &'static str,
     input: StatefulRestartsFuzzInput,
     entropy: Vec<u8>,
+    pipeline: PipelineConfig,
+    mode: HealMode,
+    window: Duration,
 ) -> RunReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
-    let elector = round_robin(input.term_length);
+    let elector = round_robin(input.term_length, pipeline.optimistic_views);
     let prune = input.prune.map(PruneControls::config);
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -80,7 +112,7 @@ async fn run<B: Backend>(
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), prune),
+                NodeConfig::new(elector.clone(), prune, pipeline.handoff),
                 node.clone(),
             )
             .await,
@@ -91,43 +123,56 @@ async fn run<B: Backend>(
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::open_on_progress(&context, &observations);
 
-    // The scheduler runs the events one at a time, so at most one correct
-    // identity is ever down.
+    // Phases 0 and 1: the scheduler paces and executes restarts one at a time,
+    // so at most one correct identity is ever down.
     let mut restart_rng = FuzzRng::new(entropy);
     let events = runner::restart_schedule(&mut restart_rng, input.restarts, correct.len());
+    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
-    // Nothing is scripted per view here, so every applied height counts.
-    let waiters = runner::waiters(
+    // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let heal = liveness::end_fault_phase(
         &context,
-        &correct,
+        HealNetwork {
+            oracle: &cluster.oracle,
+            participants: &cluster.participants,
+            link: &runner::LINK,
+        },
+        &watched,
+        &observations,
+        mode,
+        TargetPolicy::AdvanceGlobalMax {
+            required: u64::from(input.required_heights),
+        },
+    )
+    .await;
+    let phase = Phase {
+        failure: liveness::NO_PROGRESS_AFTER_GST,
+        name: "restarts-post-gst",
+        since: heal.at,
+        window,
+        mode,
+    };
+    let wait = liveness::wait_post_gst(
+        &context,
+        &phase,
+        &heal,
+        &observations,
         usize::from(input.required_heights),
         View::zero(),
-    );
-    let outcome = {
-        let run = async {
-            runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
-            join_all(waiters).await;
-        };
-        select! {
-            _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
-            _ = run => Outcome::Suffix,
-        }
-    };
+        || format!(" {pipeline}"),
+    )
+    .await;
 
     #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
     super::net_faults::check_ingress(
         &context,
-        &correct.iter().map(|node| node.engine).collect::<Vec<_>>(),
+        &watched,
         commonware_consensus_fuzz_core::ingress::Sample::Required,
     );
-    runner::measure(
-        target,
-        outcome,
-        &correct,
-        &observations,
-        &cluster.genesis,
-        prune,
-    )
+    let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
+    let (outcome, liveness) = wait.finish();
+    runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)
 }
 
 #[cfg(test)]
@@ -407,5 +452,71 @@ mod tests {
         let rendered = format!("{input:?}");
         assert!(rendered.contains("raw_bytes_len: 1024"));
         assert!(!rendered.contains("171"));
+    }
+
+    /// Smoke and live equivalence across every handoff decision and nonzero
+    /// optimistic lookahead.
+    #[test]
+    fn pipeline_modes_smoke_and_live_equivalence() {
+        use commonware_consensus::{Handoff, types::ViewDelta};
+
+        let sample = input(4, 4, 1, 9);
+        let drawn = sample.pipeline();
+        assert_eq!(
+            run_stateful_restarts(sample.clone()),
+            execute_with_pipeline::<Any>(TARGET, sample.clone(), drawn),
+        );
+
+        for decision in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
+            let pipeline = PipelineConfig {
+                handoff: decision,
+                optimistic_views: ViewDelta::new(2),
+            };
+            let report = execute_with_pipeline::<Any>(TARGET, sample.clone(), pipeline);
+            assert!(report.measured(), "{report}");
+        }
+    }
+
+    /// Live I16 control on the restart target: an unpruned run checks I16 over
+    /// all four nodes and fails with `I16 violated:` when one node is isolated
+    /// at GST, while a pruned run stays safety-only and skips I16.
+    #[test]
+    fn unpruned_recovery_checks_i16_and_detects_post_gst_stall() {
+        use crate::stateful::{
+            backend::plant::Reported,
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let mut unpruned = input(2, 1, 1, 0);
+        unpruned.prune = None;
+        let healthy = run_stateful_restarts(unpruned.clone());
+        assert!(healthy.measured(), "{healthy}");
+        assert!(
+            matches!(
+                healthy.liveness,
+                LivenessOutcome::Checked { watched: 4, .. }
+            ),
+            "{healthy}"
+        );
+
+        let message = reported_failure(unpruned.clone(), Reported::StallAfterGst(0));
+        assert!(message.starts_with("I16 violated:"), "{message}");
+
+        // Safety checks run before a missed I16 window panics: a workload fault
+        // (I14) on the same stalled run must fail with I14 rather than I16.
+        let safety_first = {
+            use crate::stateful::backend::plant::{self, Workload};
+            let _workload = plant::arm(Workload::DebitOnly(2));
+            reported_failure(unpruned, Reported::StallAfterGst(0))
+        };
+        assert!(safety_first.starts_with("I14 violated:"), "{safety_first}");
+
+        let _planted = crate::stateful::backend::plant::report(Reported::StallAfterGst(0));
+        let pruned = run_stateful_restarts(input(2, 1, 1, 0));
+        assert_eq!(
+            pruned.liveness,
+            LivenessOutcome::Skipped(LivenessSkip::PruneEnabled),
+            "{pruned}"
+        );
     }
 }

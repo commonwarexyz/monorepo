@@ -1,14 +1,13 @@
 //! Machinery shared by the two drivers: cluster setup, correct-node startup and
 //! restart, the measurement point, and the run report.
 //!
-//! A run ends when every correct node has applied the required number of
-//! heights past the last round its driver scripts, or when its bounded timeout
-//! expires.
-//! Completion is keyed on application rather than on delivery, because the
-//! database commitment I2 compares is written only once the batch is applied.
-//! Progress is never asserted: a cluster that stalls simply stops at the
-//! timeout, and the invariants are then checked over whatever was observed,
-//! including nothing.
+//! A run ends when every watched node has applied the required heights past the
+//! last round its driver scripts (and past the post-heal target under I16), or
+//! when its bounded window expires. Completion is keyed on application rather
+//! than on delivery, because the database commitment I2 compares is written
+//! only once the batch is applied. Twins and safety-only runs stop cleanly at
+//! their window; runs under `HealMode::Progress` fail with `I16 violated` when
+//! a watched node misses its post-GST window.
 
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 use super::net_faults;
@@ -17,12 +16,15 @@ use super::{
     app::{Block, CorrectApp},
     backend::Backend,
     invariants::{self, Counts, EngineObservations, RetentionWindow},
+    liveness::LivenessOutcome,
     marshal::Marshal,
     stack::{
-        ElectorConfig, EngineConfig, MAX_PENDING_ACKS, SYNC_CONFIG, register_channels, spawn_engine,
+        ElectorConfig, EngineConfig, MAX_PENDING_ACKS, PipelineConfig, SYNC_CONFIG,
+        register_channels, spawn_engine,
     },
 };
 use commonware_consensus::{
+    Handoff,
     simplex::marshal::{ancestry::BlockProvider, core::Mailbox as MarshalMailbox},
     types::View,
 };
@@ -87,8 +89,13 @@ pub struct RunReport {
     pub database: &'static str,
     /// The marshal variant every node ran.
     pub marshal: &'static str,
+    /// The per-run handoff decision and optimistic lookahead shared by all
+    /// correct nodes.
+    pub pipeline: PipelineConfig,
     /// Why the run stopped.
     pub outcome: Outcome,
+    /// Explicit post-GST liveness outcome (checked or skipped with reason).
+    pub liveness: LivenessOutcome,
     /// How much each check compared.
     pub counts: Counts,
 }
@@ -101,14 +108,18 @@ impl RunReport {
         target: &'static str,
         database: &'static str,
         marshal: &'static str,
+        pipeline: PipelineConfig,
         keyed: bool,
         outcome: Outcome,
+        liveness: LivenessOutcome,
     ) -> Self {
         Self {
             target,
             database,
             marshal,
+            pipeline,
             outcome,
+            liveness,
             counts: Counts {
                 correct_nodes: 0,
                 chain_heights: 0,
@@ -123,6 +134,7 @@ impl RunReport {
                 live_restarts: 0,
                 fold_checks: if keyed { Some(0) } else { None },
                 fold_keys: 0,
+                prepared_handoffs: 0,
             },
         }
     }
@@ -137,14 +149,16 @@ impl fmt::Display for RunReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "[{}] database={} marshal={} outcome={} correct_nodes={} chain_heights={} \
-             unlinked_anchors={} state_comparisons={} verdict_comparisons={} retention_checks={} \
-             prunes={} sync_starts={} synced_nodes={} restarts={} live_restarts={} fold_checks={} \
-             fold_keys={}{}",
+            "[{}] database={} marshal={} {} outcome={} liveness={} correct_nodes={} \
+             chain_heights={} unlinked_anchors={} state_comparisons={} verdict_comparisons={} \
+             retention_checks={} prunes={} sync_starts={} synced_nodes={} restarts={} \
+             live_restarts={} prepared_handoffs={} fold_checks={} fold_keys={}{}",
             self.target,
             self.database,
             self.marshal,
+            self.pipeline,
             self.outcome,
+            self.liveness,
             self.counts.correct_nodes,
             self.counts.chain_heights,
             self.counts.unlinked_anchors,
@@ -156,6 +170,7 @@ impl fmt::Display for RunReport {
             self.counts.synced_nodes,
             self.counts.restarts,
             self.counts.live_restarts,
+            self.counts.prepared_handoffs,
             self.counts
                 .fold_checks
                 .map_or_else(|| "-".to_string(), |checks| checks.to_string()),
@@ -356,6 +371,8 @@ pub(super) struct NodeConfig<EC> {
     pub(super) elector: EC,
     /// Periodic marshal and database pruning, or none.
     pub(super) prune: Option<PruneConfig>,
+    /// Early handoff decision returned by `Application::prepare`.
+    pub(super) handoff: Handoff<()>,
     /// Sync engine tuning.
     pub(super) sync: SyncEngineConfig,
     /// Request peer state sync at every start. The startup plan honours the
@@ -368,11 +385,13 @@ pub(super) struct NodeConfig<EC> {
 }
 
 impl<EC> NodeConfig<EC> {
-    /// A node that never state syncs, with pruning `prune`.
-    pub(super) const fn new(elector: EC, prune: Option<PruneConfig>) -> Self {
+    /// A node that never state syncs, with pruning `prune` and early handoff
+    /// decision `handoff`.
+    pub(super) const fn new(elector: EC, prune: Option<PruneConfig>, handoff: Handoff<()>) -> Self {
         Self {
             elector,
             prune,
+            handoff,
             sync: SYNC_CONFIG,
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-rollback-db")]
@@ -499,7 +518,11 @@ where
         elector: config.elector.clone(),
         genesis: cluster.genesis.clone(),
         partition_prefix: partition.to_string(),
-        application: CorrectApp::<B, M>::new(cluster.genesis.clone(), observations.clone()),
+        application: CorrectApp::<B, M>::new(
+            cluster.genesis.clone(),
+            observations.clone(),
+            config.handoff,
+        ),
         observations: observations.clone(),
         prune: config.prune,
         sync: config.sync,
@@ -557,6 +580,46 @@ pub(crate) fn restart_schedule(
         .collect()
 }
 
+/// Spawns one waiter per `(engine, observations, min_height)` entry, completing
+/// once the node has applied at least `required` distinct heights in views
+/// after `scripted_through` and, when `min_height` is `Some(target)`, applied
+/// at least height `target`.
+pub(super) fn spawn_height_waiters<'a>(
+    context: &deterministic::Context,
+    targets: impl IntoIterator<Item = (usize, &'a EngineObservations, Option<u64>)>,
+    required: usize,
+    scripted_through: View,
+) -> Vec<Handle<()>> {
+    targets
+        .into_iter()
+        .map(|(engine, observations, min_height)| {
+            let mut applied = observations.subscribe_applied();
+            context
+                .child("waiter")
+                .with_attribute("index", engine)
+                .spawn(move |_| async move {
+                    let mut heights = BTreeSet::new();
+                    let mut max_seen = 0u64;
+                    let done = |heights: &BTreeSet<_>, max_seen: u64| {
+                        heights.len() >= required
+                            && min_height.is_none_or(|target| max_seen >= target)
+                    };
+                    while !done(&heights, max_seen) {
+                        match applied.recv().await {
+                            Some((height, view)) => {
+                                max_seen = max_seen.max(height.get());
+                                if view > scripted_through {
+                                    heights.insert(height);
+                                }
+                            }
+                            None => std::future::pending().await,
+                        }
+                    }
+                })
+        })
+        .collect()
+}
+
 /// One waiter per correct node, each completing once its node has applied the
 /// required number of distinct heights in views after `scripted_through`.
 ///
@@ -572,39 +635,24 @@ pub(super) fn waiters<B: Backend, M: Marshal, EC>(
     required: usize,
     scripted_through: View,
 ) -> Vec<Handle<()>> {
-    nodes
-        .iter()
-        .map(|node| {
-            let mut applied = node.observations.subscribe_applied();
-            context
-                .child("waiter")
-                .with_attribute("index", node.engine)
-                .spawn(move |_| async move {
-                    let mut heights = BTreeSet::new();
-                    while heights.len() < required {
-                        match applied.recv().await {
-                            Some((height, view)) => {
-                                if view > scripted_through {
-                                    heights.insert(height);
-                                }
-                            }
-                            None => std::future::pending().await,
-                        }
-                    }
-                })
-        })
-        .collect()
+    spawn_height_waiters(
+        context,
+        nodes
+            .iter()
+            .map(|node| (node.engine, &node.observations, None)),
+        required,
+        scripted_through,
+    )
 }
 
-/// Check the invariants over the correct nodes and report what was compared.
-pub(super) fn measure<B: Backend, M: Marshal, EC>(
-    target: &'static str,
-    outcome: Outcome,
+/// Check all end-of-run safety invariants (I9, I10, I13, I1-I3, I14) over the
+/// correct nodes and return the comparison counts.
+pub(super) fn check_invariants<B: Backend, M: Marshal, EC>(
     nodes: &[CorrectEngine<B, M, EC>],
     observations: &[EngineObservations],
     genesis: &Block<M>,
     prune: Option<PruneConfig>,
-) -> RunReport {
+) -> Counts {
     let correct: Vec<(usize, &EngineObservations)> = nodes
         .iter()
         .map(|node| (node.engine, &node.observations))
@@ -620,7 +668,7 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
     // I14 comes after I1-I3, so a state every correct node holds identically
     // wrong is told apart from one they disagree on.
     let (fold_checks, fold_keys) = invariants::check_state_fold(&correct);
-    let counts = Counts {
+    Counts {
         correct_nodes: correct.len(),
         chain_heights,
         unlinked_anchors,
@@ -637,14 +685,43 @@ pub(super) fn measure<B: Backend, M: Marshal, EC>(
             .sum(),
         fold_checks: B::READS_BACK.then_some(fold_checks),
         fold_keys,
-    };
+        prepared_handoffs: correct.iter().map(|(_, obs)| obs.prepared_handoffs()).sum(),
+    }
+}
+
+/// Assemble a [`RunReport`] from already-checked [`Counts`].
+pub(super) const fn build_report<B: Backend, M: Marshal>(
+    target: &'static str,
+    pipeline: PipelineConfig,
+    outcome: Outcome,
+    liveness: LivenessOutcome,
+    counts: Counts,
+) -> RunReport {
     RunReport {
         target,
         database: B::NAME,
         marshal: M::NAME,
+        pipeline,
         outcome,
+        liveness,
         counts,
     }
+}
+
+/// Check the invariants over the correct nodes and report what was compared.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn measure<B: Backend, M: Marshal, EC>(
+    target: &'static str,
+    pipeline: PipelineConfig,
+    outcome: Outcome,
+    liveness: LivenessOutcome,
+    nodes: &[CorrectEngine<B, M, EC>],
+    observations: &[EngineObservations],
+    genesis: &Block<M>,
+    prune: Option<PruneConfig>,
+) -> RunReport {
+    let counts = check_invariants(nodes, observations, genesis, prune);
+    build_report::<B, M>(target, pipeline, outcome, liveness, counts)
 }
 
 /// The downtime a scheduled restart waits between abort and rejoin.
@@ -652,10 +729,24 @@ pub(super) const fn downtime() -> Duration {
     RESTART_DOWNTIME
 }
 
-/// The longest a scheduled restart waits for its victim's progress: long
-/// enough for a node that has just started, or has just restarted, to apply
-/// its next height, and well inside the 30 s run timeout.
+/// The longest a scheduled restart waits for its victim's progress or for a
+/// restarted engine's new start to be recorded: long enough for a node that has
+/// just started, or has just restarted, to apply its next height without
+/// hanging a stalled event.
 pub(super) const MAX_RESTART_WAIT: Duration = Duration::from_secs(3);
+
+/// Per-event poll and scheduling slack added when bounding [`paced_restarts`].
+const RESTART_PHASE_EVENT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Worst-case simulated duration of a [`paced_restarts`] schedule of `restarts`
+/// events. Each event waits at most [`MAX_RESTART_WAIT`] for victim progress,
+/// stays down for [`downtime`], waits at most [`MAX_RESTART_WAIT`] in
+/// [`restart_observed`] for its new start to be recorded, and gets
+/// [`RESTART_PHASE_EVENT_MARGIN`] of poll and scheduling slack.
+pub(super) fn latest_restart_phase(restarts: u8) -> Duration {
+    (MAX_RESTART_WAIT * 2 + downtime() + RESTART_PHASE_EVENT_MARGIN)
+        .saturating_mul(u32::from(restarts))
+}
 
 /// Milliseconds of a drawn restart delay per height the victim applies
 /// before the restart: a delay of 50 ms to 800 ms waits for one to four new
@@ -718,9 +809,9 @@ pub(super) async fn paced_restarts<B, M, EC>(
     }
 }
 
-/// Restarts `node` and waits until its new start is recorded, or
-/// [`MAX_RESTART_WAIT`] when it is not, so the checks of that start see every
-/// restart, even one that comes when the run has met its goal.
+/// Restarts `node` with [`downtime`] and waits until its new start is
+/// recorded, or [`MAX_RESTART_WAIT`] when it is not, so the checks of that
+/// start see every restart, even one that comes when the run has met its goal.
 pub(super) async fn restart_observed<B, M, EC>(
     context: &deterministic::Context,
     cluster: &Cluster<M>,
@@ -731,8 +822,23 @@ pub(super) async fn restart_observed<B, M, EC>(
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     EC: ElectorConfig,
 {
+    restart_observed_with(context, cluster, node, downtime()).await;
+}
+
+/// Like [`restart_observed`], waiting `down` between abort and rejoin.
+pub(super) async fn restart_observed_with<B, M, EC>(
+    context: &deterministic::Context,
+    cluster: &Cluster<M>,
+    node: &mut CorrectEngine<B, M, EC>,
+    down: Duration,
+) where
+    B: Backend,
+    M: Marshal,
+    MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
+    EC: ElectorConfig,
+{
     let starts = node.observations.starts();
-    node.restart(context, cluster, downtime()).await;
+    node.restart(context, cluster, down).await;
     wait_for_progress(context, MAX_RESTART_WAIT, || {
         node.observations.starts() > starts
     })
@@ -791,7 +897,12 @@ mod tests {
             target: "test",
             database: "any",
             marshal: "standard",
+            pipeline: PipelineConfig {
+                handoff: Handoff::Wait,
+                optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+            },
             outcome: Outcome::Suffix,
+            liveness: LivenessOutcome::Skipped(super::super::liveness::LivenessSkip::PruneEnabled),
             counts: Counts {
                 correct_nodes: 4,
                 chain_heights: 1,
@@ -806,6 +917,7 @@ mod tests {
                 live_restarts: 0,
                 fold_checks,
                 fold_keys: 2,
+                prepared_handoffs: 0,
             },
         }
     }
@@ -814,6 +926,10 @@ mod tests {
     /// is missing, nothing compared otherwise.
     #[test]
     fn an_unmeasured_report_names_its_reason() {
+        let pipeline = PipelineConfig {
+            handoff: Handoff::Wait,
+            optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+        };
         assert!(report(Some(1)).measured());
         assert!(report(None).measured());
         assert!(
@@ -821,14 +937,31 @@ mod tests {
                 .to_string()
                 .ends_with(" UNMEASURED (nothing was read back)")
         );
-        let keyed = RunReport::skipped("test", "any", "standard", true, Outcome::NoCase);
+        let skipped = LivenessOutcome::Skipped(super::super::liveness::LivenessSkip::SkippedRun);
+        let keyed = RunReport::skipped(
+            "test",
+            "any",
+            "standard",
+            pipeline,
+            true,
+            Outcome::NoCase,
+            skipped,
+        );
         assert_eq!(keyed.counts.fold_checks, Some(0));
         assert!(
             keyed
                 .to_string()
                 .ends_with(" UNMEASURED (nothing was compared)")
         );
-        let plain = RunReport::skipped("test", "keyless", "standard", false, Outcome::NoCase);
+        let plain = RunReport::skipped(
+            "test",
+            "keyless",
+            "standard",
+            pipeline,
+            false,
+            Outcome::NoCase,
+            skipped,
+        );
         assert_eq!(plain.counts.fold_checks, None);
         assert!(plain.to_string().contains(" fold_checks=- "));
     }

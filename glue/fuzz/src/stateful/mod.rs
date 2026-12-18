@@ -18,11 +18,19 @@
 //! backend class. The rollback target runs the same four correct identities
 //! and confines one leader's proposal to one peer, over every backend class.
 //!
-//! The cluster targets check safety only: the correct nodes must agree on the
-//! chain, on the database state that chain produces, and on whether a block
-//! verifies. No liveness property is asserted and a stalled run is healthy.
-//! The probe target checks that every floor the discovering probe emits is
-//! justified by valid responses from distinct committee members.
+//! The Twins targets and degraded-network runs check safety only: the correct
+//! nodes must agree on the chain, on the database state that chain produces,
+//! and on whether a block verifies. The restart, database-adapter, and
+//! state-sync targets also assert post-GST liveness (I16) over all four
+//! correct nodes whenever periodic pruning is disabled and no clogs or slow
+//! links are armed (pruned and degraded runs stay safety-only); the rollback
+//! target asserts I16 on every run (all four nodes when pruning is disabled or
+//! `L` does not crash, and the surviving 3-node quorum `P`, `O1`, `O2` when
+//! pruning is enabled and `L` crashes). Every cluster target samples per-run
+//! early handoff (`Application::prepare`) and optimistic intra-term lookahead
+//! from a tagged byte stream. The probe target checks that every floor the
+//! discovering probe emits is justified by valid responses from distinct
+//! committee members.
 //!
 //! # Layout
 //!
@@ -62,6 +70,8 @@
 //!   marshal with.
 //! - `invariants` records what each engine delivered, committed, and verified,
 //!   and holds the checks.
+//! - `liveness` implements the unified three-phase GST heal barrier and the
+//!   post-GST liveness gate (I16).
 //! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
 //!   resumes the driver on what the storage kept.
 //! - `yielding_sync` wraps every engine's storage so the restart drivers can
@@ -78,6 +88,7 @@ mod db_restarts;
 mod db_sync;
 pub(crate) mod input;
 mod invariants;
+mod liveness;
 mod marshal;
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 mod net_faults;
@@ -124,6 +135,7 @@ pub use input::{
     StatefulRollbackDbFuzzInput, StatefulStateSyncFuzzInput, StatefulTwinsFuzzInput, SyncControls,
 };
 pub use invariants::Counts;
+pub use liveness::{LivenessOutcome, LivenessSkip};
 use marshal::Marshal;
 #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
 pub use net_faults::{
@@ -144,6 +156,7 @@ pub use rollback::{
     run_stateful_rollback_db, target_view,
 };
 pub use runner::{Outcome, RunReport};
+pub use stack::PipelineConfig;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 pub use state_sync::{fuzz_stateful_cert_mock_state_sync, run_stateful_state_sync};
 use std::{
@@ -239,10 +252,11 @@ pub(crate) const TIP_UPDATE_DELAY: Duration = Duration::from_millis(100);
 /// eventually and the history is finite, so the coordinator must converge.
 pub(crate) const SYNC_RUN_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Bound on the simulated duration of a run. The run normally ends when
-/// every correct node has delivered its required suffix heights; this bound
-/// exists so a stalled cluster still terminates, and a run that hits it is
-/// healthy, not a failure.
+/// Bound on the simulated duration of a Twins run. A Twins run normally ends
+/// when every correct node has applied its required suffix heights; this bound
+/// exists so a stalled Twins cluster still terminates, and a run that hits it
+/// is healthy, not a failure. Recovery targets bound Phase 2 through
+/// `liveness.rs` instead.
 pub(crate) const RUN_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Twins cases sampled before one is selected.

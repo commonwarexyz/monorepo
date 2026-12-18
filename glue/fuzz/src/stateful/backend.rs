@@ -994,6 +994,9 @@ pub(super) mod plant {
         /// The first payload checked against its limit is measured one byte
         /// over it (I12).
         PayloadOver,
+        /// The named eligible node is isolated at GST by removing all of its
+        /// links right at the heal barrier (I16).
+        StallAfterGst(usize),
     }
 
     /// How far [`Reported::InflatedProcessed`] raises a processed height:
@@ -1087,6 +1090,18 @@ pub(super) mod plant {
             REPORTED.set(None);
         }
         hit
+    }
+
+    /// The node to isolate at GST if [`Reported::StallAfterGst`] is planted;
+    /// the plant is then spent.
+    pub(in super::super) fn stall_after_gst() -> Option<usize> {
+        match REPORTED.get() {
+            Some(Reported::StallAfterGst(node)) => {
+                REPORTED.set(None);
+                Some(node)
+            }
+            _ => None,
+        }
     }
 
     /// The block to record for one delivered at its height: a copy with a

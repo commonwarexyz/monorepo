@@ -37,7 +37,7 @@ use commonware_codec::{
     Write,
 };
 use commonware_consensus::{
-    Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Heightable,
+    Block as ConsensusBlock, BoundedBlock, CertifiableBlock, Handoff, Heightable,
     simplex::{marshal::ancestry::Ancestry, types::Context},
     types::{Epoch, Height, Round, View},
 };
@@ -208,6 +208,7 @@ impl<M: Marshal> Block<M> {
 pub(super) struct CorrectApp<B: Backend, M: Marshal> {
     genesis: Block<M>,
     observations: EngineObservations,
+    handoff: Handoff<()>,
     backend: PhantomData<B>,
 }
 
@@ -216,18 +217,28 @@ impl<B: Backend, M: Marshal> Clone for CorrectApp<B, M> {
         Self {
             genesis: self.genesis.clone(),
             observations: self.observations.clone(),
+            handoff: self.handoff,
             backend: PhantomData,
         }
     }
 }
 
 impl<B: Backend, M: Marshal> CorrectApp<B, M> {
-    pub(super) const fn new(genesis: Block<M>, observations: EngineObservations) -> Self {
+    pub(super) const fn new(
+        genesis: Block<M>,
+        observations: EngineObservations,
+        handoff: Handoff<()>,
+    ) -> Self {
         Self {
             genesis,
             observations,
+            handoff,
             backend: PhantomData,
         }
+    }
+
+    pub(super) const fn handoff(&self) -> Handoff<()> {
+        self.handoff
     }
 }
 
@@ -246,6 +257,27 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
 
     async fn genesis(&mut self) -> Self::Block {
         self.genesis.clone()
+    }
+
+    async fn prepare(
+        &mut self,
+        context: (Runtime, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        batches: Batches<B>,
+        input: Input<Self::Input, Self::Provider>,
+    ) -> Result<Handoff<Proposed<Self, Runtime>>, ExecutionError> {
+        let decision = self.handoff;
+        if decision.is_wait() {
+            return Ok(Handoff::Wait);
+        }
+        let prepared = self
+            .propose(context, ancestry, batches, input)
+            .await?
+            .map_or(Handoff::Wait, |proposed| decision.map(|()| proposed));
+        if !prepared.is_wait() {
+            self.observations.record_prepared();
+        }
+        Ok(prepared)
     }
 
     async fn propose(
@@ -489,6 +521,27 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
         self.inner.genesis().await
     }
 
+    async fn prepare(
+        &mut self,
+        context: (Runtime, Self::Context),
+        ancestry: impl Ancestry<Self::Block>,
+        batches: Batches<B>,
+        input: Input<Self::Input, Self::Provider>,
+    ) -> Result<Handoff<Proposed<Self, Runtime>>, ExecutionError> {
+        let decision = self.inner.handoff();
+        if decision.is_wait() {
+            return Ok(Handoff::Wait);
+        }
+        let prepared = self
+            .propose(context, ancestry, batches, input)
+            .await?
+            .map_or(Handoff::Wait, |proposed| decision.map(|()| proposed));
+        if !prepared.is_wait() {
+            self.inner.observations.record_prepared();
+        }
+        Ok(prepared)
+    }
+
     async fn propose(
         &mut self,
         context: (Runtime, Self::Context),
@@ -577,5 +630,199 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
         self.inner
             .finalized(context, block, captured, readers)
             .await;
+    }
+}
+
+#[cfg(all(
+    test,
+    any(
+        feature = "stateful-cert-mock-restarts",
+        feature = "stateful-cert-mock-twins"
+    )
+))]
+mod tests {
+    use super::*;
+    use crate::stateful::{
+        PAGE_CACHE_SIZE, PAGE_SIZE, backend::Any, marshal::Standard,
+        yielding_sync::YieldingSyncContext,
+    };
+    use commonware_consensus::simplex::marshal::ancestry;
+    use commonware_cryptography::{Digested, Signer as _, ed25519};
+    use commonware_glue::stateful::db::{DatabaseSet as _, Single};
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    };
+
+    fn schedule_with(fault: Fault) -> FaultSchedule {
+        FaultSchedule(Arc::new([fault; FAULT_VIEWS]))
+    }
+
+    #[test]
+    fn correct_and_faulty_prepare_match_handoff_and_respect_a2_a3() {
+        deterministic::Runner::default().start(|context| async move {
+            let runtime = |name: &'static str| YieldingSyncContext::new(context.child(name), 0);
+            let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
+            let set = Single::<<Any as Backend>::Db>::init(
+                runtime("db"),
+                Any::config("app-prepare-unit", page_cache),
+                None,
+            )
+            .await;
+            let readers = set.readers();
+
+            let leader = ed25519::PrivateKey::from_seed(1).public_key();
+            let genesis = Block::<Standard>::genesis(leader.clone(), Any::initial());
+            let parent = Digested::precomputed(genesis.clone(), genesis.digest());
+            let ctx = Context {
+                round: Round::new(Epoch::zero(), View::new(1)),
+                leader,
+                parent: (View::zero(), parent.digest()),
+            };
+            let input = || Input {
+                upstream: (),
+                provider: (),
+            };
+            let new_batch = || Single::<<Any as Backend>::Db>::new_batches(&readers);
+
+            // Baseline CorrectApp::propose output for comparison.
+            let obs_base = EngineObservations::new();
+            let mut base =
+                CorrectApp::<Any, Standard>::new(genesis.clone(), obs_base, Handoff::Wait);
+            let proposed = base
+                .propose(
+                    (runtime("propose"), ctx.clone()),
+                    ancestry::from_iter([parent.clone()]),
+                    new_batch().await.expect("open"),
+                    input(),
+                )
+                .await
+                .expect("propose succeeds")
+                .expect("propose builds block");
+
+            // CorrectApp::prepare for Wait, Stage, and Vote.
+            for decision in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
+                let obs = EngineObservations::new();
+                let mut app =
+                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs.clone(), decision);
+                let out = app
+                    .prepare(
+                        (runtime("correct_prepare"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds");
+                match (decision, out) {
+                    (Handoff::Wait, Handoff::Wait) => {
+                        assert_eq!(obs.prepared_handoffs(), 0);
+                    }
+                    (Handoff::Stage(()), Handoff::Stage(built))
+                    | (Handoff::Vote(()), Handoff::Vote(built)) => {
+                        assert_eq!(obs.prepared_handoffs(), 1);
+                        assert_eq!(built.block, proposed.block);
+                        assert!(Single::<<Any as Backend>::Db>::matches_sync_targets(
+                            &built.merkleized,
+                            &CorrectApp::<Any, Standard>::sync_targets(&built.block),
+                        ));
+                    }
+                    _ => panic!("CorrectApp::prepare returned mismatched Handoff variant"),
+                }
+            }
+
+            // FaultyApp::prepare respects A2/A3 for Wait, DeclineProposal,
+            // DivergentProposal, and None.
+            let obs_wait = EngineObservations::new();
+            let mut faulty_wait = FaultyApp::new(
+                CorrectApp::<Any, Standard>::new(genesis.clone(), obs_wait.clone(), Handoff::Wait),
+                schedule_with(Fault::DivergentProposal),
+            );
+            assert!(
+                faulty_wait
+                    .prepare(
+                        (runtime("faulty_wait"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds")
+                    .is_wait()
+            );
+            assert_eq!(obs_wait.prepared_handoffs(), 0);
+
+            let obs_decline = EngineObservations::new();
+            let mut faulty_decline = FaultyApp::new(
+                CorrectApp::<Any, Standard>::new(
+                    genesis.clone(),
+                    obs_decline.clone(),
+                    Handoff::Vote(()),
+                ),
+                schedule_with(Fault::DeclineProposal),
+            );
+            assert!(
+                faulty_decline
+                    .prepare(
+                        (runtime("faulty_decline"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds")
+                    .is_wait()
+            );
+            assert_eq!(obs_decline.prepared_handoffs(), 0);
+
+            for decision in [Handoff::Stage(()), Handoff::Vote(())] {
+                let obs_div = EngineObservations::new();
+                let mut faulty_div = FaultyApp::new(
+                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs_div.clone(), decision),
+                    schedule_with(Fault::DivergentProposal),
+                );
+                let out = faulty_div
+                    .prepare(
+                        (runtime("faulty_div"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds");
+                let built = match (decision, out) {
+                    (Handoff::Stage(()), Handoff::Stage(built))
+                    | (Handoff::Vote(()), Handoff::Vote(built)) => built,
+                    _ => panic!("FaultyApp::prepare returned mismatched Handoff variant"),
+                };
+                assert_eq!(obs_div.prepared_handoffs(), 1);
+                assert_ne!(built.block.commitment, proposed.block.commitment);
+                assert!(Single::<<Any as Backend>::Db>::matches_sync_targets(
+                    &built.merkleized,
+                    &FaultyApp::<Any, Standard>::sync_targets(&built.block),
+                ));
+
+                let obs_none = EngineObservations::new();
+                let mut faulty_none = FaultyApp::new(
+                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs_none.clone(), decision),
+                    schedule_with(Fault::None),
+                );
+                let out_none = faulty_none
+                    .prepare(
+                        (runtime("faulty_none"), ctx.clone()),
+                        ancestry::from_iter([parent.clone()]),
+                        new_batch().await.expect("open"),
+                        input(),
+                    )
+                    .await
+                    .expect("prepare succeeds");
+                let built_none = match (decision, out_none) {
+                    (Handoff::Stage(()), Handoff::Stage(built))
+                    | (Handoff::Vote(()), Handoff::Vote(built)) => built,
+                    _ => panic!("FaultyApp::prepare(None) returned mismatched Handoff variant"),
+                };
+                assert_eq!(obs_none.prepared_handoffs(), 1);
+                assert_eq!(built_none.block, proposed.block);
+            }
+        });
     }
 }

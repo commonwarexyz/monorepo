@@ -1,0 +1,691 @@
+//! Unified three-phase GST heal barrier and post-GST liveness gate (I16).
+//!
+//! Mirrors the consensus fuzzers' three-phase GST and progress-gate model
+//! without adding a crate dependency (R16):
+//!
+//! - **Phase 0 (Lead-in)** and **Phase 1 (Fault phase)** run under the driver's
+//!   bounded schedule until GST, when zero nodes are down and every baseline
+//!   link is healthy.
+//! - **Phase 2 (Heal and post-GST recovery)** enters [`end_fault_phase`]:
+//!   under [`HealMode::Progress`], it waits for pre-GST in-flight messages
+//!   ([`longest_latency`]) plus [`PROCESSING_ALLOWANCE`] so pre-GST
+//!   finalizations land in the baselines rather than counting as post-GST
+//!   progress, then reads fresh per-node baselines from `Application::finalized`
+//!   (`EngineObservations::max_applied`) and computes
+//!   `max(global_max + 1, required)` via [`TargetPolicy::AdvanceGlobalMax`].
+//!   [`wait_post_gst`] races per-node waiters against a separate timer-aware
+//!   window counted from GST. Missing the window returns [`WaitResult::Stalled`]
+//!   so callers run end-of-run safety checks before [`WaitResult::finish`]
+//!   panics with `I16 violated`.
+//! - Under [`HealMode::SafetyOnly`], baselines are read immediately, no
+//!   liveness panic can fire, and the skipped reason is recorded explicitly on
+//!   [`super::runner::RunReport`].
+
+use super::{
+    PublicKey,
+    invariants::EngineObservations,
+    runner::{self, Outcome},
+    stack::{
+        CERTIFICATION_TIMEOUT, FETCH_TIMEOUT, LEADER_TIMEOUT, PROBE_RETRY, RESOLVER_TIMEOUT,
+        SKIP_TIMEOUT, TERM_STALL_TIMEOUT,
+    },
+};
+use commonware_consensus::types::{TermLength, View};
+use commonware_macros::select;
+use commonware_p2p::simulated::{Link, Oracle};
+use commonware_runtime::{Clock as _, deterministic};
+use futures::future::join_all;
+use std::{
+    fmt::{self, Write as _},
+    time::{Duration, SystemTime},
+};
+
+/// How many standard deviations a message's latency can stray from its link's
+/// mean under the deterministic runtime's normal sampler.
+const JITTER_SPAN: u32 = 14;
+
+/// How long a progress heal waits, after pre-GST messages have crossed their
+/// links, for engines to apply any pre-GST finalizations before baselines are
+/// read.
+pub(super) const PROCESSING_ALLOWANCE: Duration = Duration::from_millis(100);
+
+/// How much later than the end of the post-GST window the deterministic
+/// runtime times out, so a named `I16 violated` panic precedes any runtime
+/// timeout.
+pub(super) const DEADLINE_MARGIN: Duration = Duration::from_secs(60);
+
+/// Maximum simulated time Phase 0 waits for the serving nodes' lead-in before
+/// starting the late joiner.
+pub(super) const LEAD_IN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum simulated time Phase 1 waits for a rollback run (crashing or
+/// non-crashing) to apply a height past the target term before entering Phase 2.
+pub(super) const ROLLBACK_FAULT_PHASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Slack added to Phase-1 latest-GST bounds to cover poll intervals and startup
+/// scheduling before Phase 2 starts.
+pub(super) const PHASE_BOUND_MARGIN: Duration = Duration::from_secs(1);
+
+/// Extra Phase-1 slack for `state_sync` to cover late-joiner spawn, probe
+/// startup, and optional joiner-crash scheduling before general restarts.
+pub(super) const STATE_SYNC_PHASE_MARGIN: Duration = Duration::from_secs(2);
+
+/// Bounded safety-only recovery tail after Phase 1 when I16 is not active.
+pub(super) const SAFETY_TAIL_WINDOW: Duration = Duration::from_secs(15);
+
+/// Full rotating-view recovery cycles covered by the rotating-leader base
+/// post-GST window.
+const ROTATING_RECOVERY_CYCLES: u32 = 3;
+
+/// Stable-leader term-stall cycles added to the base post-GST window when
+/// `term_length > 1`.
+const STABLE_TERM_CYCLES: u32 = 3;
+
+/// Probe retry cycles added to the state-sync post-GST window.
+const STATE_SYNC_PROBE_CYCLES: u32 = 6;
+
+/// Database resolver timeout cycles added to the state-sync post-GST window to
+/// cover small-batch p2p sync under `yielding_sync`.
+const STATE_SYNC_RESOLVER_CYCLES: u32 = 24;
+
+/// View-certification cycles allowed per required height after GST.
+const PER_HEIGHT_CYCLES: u32 = 2;
+
+/// One full rotating-view recovery cycle across view, certification, skip,
+/// fetch, and resolver timers.
+const fn rotating_recovery_cycle() -> Duration {
+    LEADER_TIMEOUT
+        .saturating_add(CERTIFICATION_TIMEOUT)
+        .saturating_add(SKIP_TIMEOUT)
+        .saturating_add(FETCH_TIMEOUT)
+        .saturating_add(RESOLVER_TIMEOUT)
+}
+
+/// Timer-derived base post-GST window for single-view terms
+/// (`ROTATING_RECOVERY_CYCLES` full view-recovery cycles).
+const fn base_recovery_window_rotating() -> Duration {
+    rotating_recovery_cycle().saturating_mul(ROTATING_RECOVERY_CYCLES)
+}
+
+/// Timer-derived base post-GST window for multi-view terms, adding
+/// `STABLE_TERM_CYCLES` of [`TERM_STALL_TIMEOUT`] headroom.
+const fn base_recovery_window_stable() -> Duration {
+    base_recovery_window_rotating()
+        .saturating_add(TERM_STALL_TIMEOUT.saturating_mul(STABLE_TERM_CYCLES))
+}
+
+/// Timer-derived extra post-GST allowance for `state_sync` covering probe
+/// retries and small-batch p2p database sync.
+const fn state_sync_extra_window() -> Duration {
+    PROBE_RETRY
+        .saturating_mul(STATE_SYNC_PROBE_CYCLES)
+        .saturating_add(RESOLVER_TIMEOUT.saturating_mul(STATE_SYNC_RESOLVER_CYCLES))
+}
+
+/// Timer-derived post-GST allowance per required height.
+const fn per_height_allowance() -> Duration {
+    LEADER_TIMEOUT
+        .saturating_add(CERTIFICATION_TIMEOUT)
+        .saturating_mul(PER_HEIGHT_CYCLES)
+}
+
+/// Prefix of every I16 liveness failure message.
+pub(super) const NO_PROGRESS_AFTER_GST: &str = "I16 violated: glue: no progress after GST";
+
+/// The longest latency a message sent on `link` can draw.
+pub(super) fn longest_latency(link: &Link) -> Duration {
+    link.latency + link.jitter * JITTER_SPAN
+}
+
+/// Timer-aware post-GST recovery window for non-sync recovery targets
+/// (`restarts`, `restarts_db`, `rollback_db`).
+pub(super) const fn post_gst_window(term_length: TermLength, required_heights: u8) -> Duration {
+    let base = if term_length.get() == 1 {
+        base_recovery_window_rotating()
+    } else {
+        base_recovery_window_stable()
+    };
+    base.saturating_add(per_height_allowance().saturating_mul(required_heights as u32))
+}
+
+/// Maximum simulated time needed for the surviving quorum (`P`, `O1`, `O2`) to
+/// nullify any remaining views of a rollback target term when Phase 1 exits on
+/// [`ROLLBACK_FAULT_PHASE_TIMEOUT`].
+#[cfg(feature = "stateful-cert-mock-rollback-db")]
+const fn rollback_term_tail(term_length: TermLength) -> Duration {
+    LEADER_TIMEOUT
+        .saturating_add(super::stack::TIMEOUT_RETRY)
+        .saturating_mul(term_length.get() as u32)
+}
+
+/// Timer-aware post-GST recovery window for the rollback target, adding
+/// [`rollback_term_tail`] headroom so any remaining views of the target term
+/// can nullify inside Phase 2 when Phase 1 exits on its cap.
+#[cfg(feature = "stateful-cert-mock-rollback-db")]
+pub(super) const fn rollback_post_gst_window(
+    term_length: TermLength,
+    required_heights: u8,
+) -> Duration {
+    post_gst_window(term_length, required_heights).saturating_add(rollback_term_tail(term_length))
+}
+
+/// Timer-aware post-GST recovery window for the late-joiner state-sync target.
+pub(super) const fn state_sync_post_gst_window(
+    term_length: TermLength,
+    required_heights: u8,
+) -> Duration {
+    post_gst_window(term_length, required_heights).saturating_add(state_sync_extra_window())
+}
+
+/// Deterministic runtime deadline covering `latest_gst`, `window`, and
+/// [`DEADLINE_MARGIN`], so any `I16 violated` panic fires before the runtime
+/// times out.
+pub(super) fn runtime_timeout(latest_gst: Duration, window: Duration) -> Duration {
+    latest_gst + window + DEADLINE_MARGIN
+}
+
+/// Why post-GST liveness (I16) was not asserted on a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivenessSkip {
+    /// Target is strictly safety-only under R8 (Twins).
+    SafetyOnlyTarget,
+    /// Periodic pruning can legally strand a restarted or late-joining node
+    /// behind the marshal or QMDB prune floor.
+    PruneEnabled,
+    /// Clogs or slow links are armed on this run without GST heal.
+    DegradedNetwork,
+    /// No eligible nodes remained in the post-GST watch set.
+    EmptyWatchSet,
+    /// The run never started (for example, no Twins case).
+    SkippedRun,
+}
+
+impl fmt::Display for LivenessSkip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SafetyOnlyTarget => f.write_str("safety-only"),
+            Self::PruneEnabled => f.write_str("prune-enabled"),
+            Self::DegradedNetwork => f.write_str("degraded-network"),
+            Self::EmptyWatchSet => f.write_str("empty-watch-set"),
+            Self::SkippedRun => f.write_str("skipped-run"),
+        }
+    }
+}
+
+/// Explicit outcome of post-GST liveness on a run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivenessOutcome {
+    /// Post-GST liveness ran over a non-empty eligible set and every watched
+    /// node advanced to `target`.
+    Checked {
+        /// Eligible nodes watched after GST.
+        watched: usize,
+        /// Minimum applied height every watched node had to reach.
+        target: u64,
+        /// Simulated duration from GST (`heal.at`) until all watched nodes
+        /// satisfied their post-GST target.
+        elapsed: Duration,
+    },
+    /// Post-GST liveness was not checked for a documented contract reason.
+    Skipped(LivenessSkip),
+}
+
+impl fmt::Display for LivenessOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Checked {
+                watched,
+                target,
+                elapsed,
+            } => {
+                write!(
+                    f,
+                    "checked(watched={watched},target={target},elapsed_ms={})",
+                    elapsed.as_millis()
+                )
+            }
+            Self::Skipped(reason) => write!(f, "skipped({reason})"),
+        }
+    }
+}
+
+/// Whether Phase 2 asserts post-GST liveness or runs a safety-only tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HealMode {
+    /// Assert I16: wait for pre-GST in-flight drain, read fresh baselines, and
+    /// panic if any watched node misses its target within the post-GST window.
+    Progress,
+    /// Safety-only tail: never panic on timeout, and report `LivenessSkip`.
+    SafetyOnly(LivenessSkip),
+}
+
+/// How post-heal per-node baselines map to the post-GST height target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TargetPolicy {
+    /// Every watched node must reach at least `max(global_max + 1, required)`.
+    AdvanceGlobalMax { required: u64 },
+}
+
+impl TargetPolicy {
+    /// Computes the shared post-GST target height from `baselines`.
+    pub(super) fn target(self, baselines: &[u64]) -> u64 {
+        match self {
+            Self::AdvanceGlobalMax { required } => {
+                let highest = baselines.iter().copied().max().unwrap_or(0);
+                highest.saturating_add(1).max(required)
+            }
+        }
+    }
+}
+
+/// One node watched during Phase 2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Watch {
+    /// Participant/engine index.
+    pub(super) node: usize,
+    /// Highest applied height (`Application::finalized`) observed after heal.
+    pub(super) baseline: u64,
+    /// Applied height this node must reach within the post-GST window.
+    pub(super) target: u64,
+}
+
+/// Bounded post-GST wait configuration.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Phase<'a> {
+    /// Failure message prefix.
+    pub(super) failure: &'a str,
+    /// Human-readable phase name in the failure message.
+    pub(super) name: &'a str,
+    /// Heal instant (GST); the post-GST window counts from here.
+    pub(super) since: SystemTime,
+    /// Maximum simulated duration from `since`.
+    pub(super) window: Duration,
+    /// Whether missing the window fails the run.
+    pub(super) mode: HealMode,
+}
+
+impl Phase<'_> {
+    /// Instant when the post-GST window expires.
+    pub(super) fn deadline(&self) -> SystemTime {
+        self.since + self.window
+    }
+}
+
+/// State captured at the Phase 2 heal barrier.
+#[derive(Clone, Debug)]
+pub(super) struct Heal {
+    /// The GST instant (start of the post-GST window).
+    pub(super) at: SystemTime,
+    /// Watched eligible nodes with their post-heal baselines and targets.
+    pub(super) watches: Vec<Watch>,
+    /// Shared target height computed from the post-heal baselines.
+    pub(super) target: u64,
+}
+
+/// Simulated network references passed into [`end_fault_phase`].
+pub(super) struct HealNetwork<'a> {
+    /// Network oracle (used by test-only post-GST stall controls).
+    pub(super) oracle: &'a Oracle<PublicKey, deterministic::Context>,
+    /// Ordered cluster participants.
+    pub(super) participants: &'a [PublicKey],
+    /// Baseline healthy full-mesh link profile.
+    pub(super) link: &'a Link,
+}
+
+/// Ends Phase 1 at GST, drains pre-GST in-flight messages and processing under
+/// [`HealMode::Progress`], and captures fresh per-node baselines from
+/// `Application::finalized`.
+pub(super) async fn end_fault_phase(
+    context: &deterministic::Context,
+    network: HealNetwork<'_>,
+    watched_nodes: &[usize],
+    observations: &[EngineObservations],
+    mode: HealMode,
+    policy: TargetPolicy,
+) -> Heal {
+    let at = context.current();
+
+    #[cfg(not(test))]
+    let _ = (network.oracle, network.participants);
+
+    #[cfg(test)]
+    if let Some(stalled) = super::backend::plant::stall_after_gst()
+        && let Some(victim) = network.participants.get(stalled)
+    {
+        for (index, peer) in network.participants.iter().enumerate() {
+            if index == stalled {
+                continue;
+            }
+            let _ = network
+                .oracle
+                .remove_link(victim.clone(), peer.clone())
+                .await;
+            let _ = network
+                .oracle
+                .remove_link(peer.clone(), victim.clone())
+                .await;
+        }
+    }
+
+    if mode == HealMode::Progress {
+        context.sleep(longest_latency(network.link)).await;
+        context.sleep(PROCESSING_ALLOWANCE).await;
+    }
+
+    let baselines: Vec<u64> = watched_nodes
+        .iter()
+        .map(|&node| observations[node].max_applied())
+        .collect();
+    let target = policy.target(&baselines);
+    let watches = watched_nodes
+        .iter()
+        .copied()
+        .zip(baselines)
+        .map(|(node, baseline)| Watch {
+            node,
+            baseline,
+            target,
+        })
+        .collect();
+
+    Heal {
+        at,
+        watches,
+        target,
+    }
+}
+
+/// Outcome of [`wait_post_gst`].
+///
+/// A missed [`HealMode::Progress`] post-GST window returns [`Self::Stalled`]
+/// rather than panicking inside [`wait_post_gst`], so the caller runs
+/// end-of-run safety checks (`runner::check_invariants`, and I15 where armed)
+/// before calling [`Self::finish`] to raise `I16 violated`.
+#[must_use = "call finish() after end-of-run safety checks so any I16 violation panics"]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum WaitResult {
+    /// Phase 2 finished normally (reached its target or hit a bounded
+    /// safety-only tail).
+    Completed {
+        outcome: Outcome,
+        liveness: LivenessOutcome,
+    },
+    /// A [`HealMode::Progress`] post-GST window expired.
+    Stalled(String),
+}
+
+impl WaitResult {
+    /// Returns `(outcome, liveness)` for a completed wait, or panics with
+    /// `I16 violated` when the post-GST progress window expired.
+    pub(super) fn finish(self) -> (Outcome, LivenessOutcome) {
+        match self {
+            Self::Completed { outcome, liveness } => (outcome, liveness),
+            Self::Stalled(message) => panic!("{message}"),
+        }
+    }
+}
+
+/// Runs the bounded Phase 2 wait after [`end_fault_phase`].
+///
+/// An empty watch set is reported as [`LivenessSkip::EmptyWatchSet`], never as
+/// passed. Under [`HealMode::Progress`], missing `phase.deadline()` aborts all
+/// unfinished waiters and returns [`WaitResult::Stalled`] so the caller runs
+/// end-of-run safety checks before raising `I16 violated` via
+/// [`WaitResult::finish`]. Under [`HealMode::SafetyOnly`], missing the deadline
+/// aborts all unfinished waiters and returns [`WaitResult::Completed`] with
+/// `(Outcome::Timeout, LivenessOutcome::Skipped(reason))`.
+pub(super) async fn wait_post_gst(
+    context: &deterministic::Context,
+    phase: &Phase<'_>,
+    heal: &Heal,
+    observations: &[EngineObservations],
+    required_heights: usize,
+    scripted_through: View,
+    extra_state: impl FnOnce() -> String,
+) -> WaitResult {
+    if heal.watches.is_empty() {
+        return WaitResult::Completed {
+            outcome: Outcome::Suffix,
+            liveness: LivenessOutcome::Skipped(LivenessSkip::EmptyWatchSet),
+        };
+    }
+
+    let require_fresh = phase.mode == HealMode::Progress;
+    let mut waiters = runner::spawn_height_waiters(
+        context,
+        heal.watches.iter().map(|watch| {
+            (
+                watch.node,
+                &observations[watch.node],
+                require_fresh.then_some(watch.target),
+            )
+        }),
+        required_heights,
+        scripted_through,
+    );
+    let reached = select! {
+        _ = join_all(waiters.iter_mut()) => true,
+        _ = context.sleep_until(phase.deadline()) => false,
+    };
+    if !reached {
+        for waiter in waiters {
+            waiter.abort();
+        }
+    }
+
+    match phase.mode {
+        HealMode::SafetyOnly(reason) => WaitResult::Completed {
+            outcome: if reached {
+                Outcome::Suffix
+            } else {
+                Outcome::Timeout
+            },
+            liveness: LivenessOutcome::Skipped(reason),
+        },
+        HealMode::Progress => {
+            if reached {
+                let elapsed = context
+                    .current()
+                    .duration_since(phase.since)
+                    .unwrap_or(Duration::ZERO);
+                return WaitResult::Completed {
+                    outcome: Outcome::Suffix,
+                    liveness: LivenessOutcome::Checked {
+                        watched: heal.watches.len(),
+                        target: heal.target,
+                        elapsed,
+                    },
+                };
+            }
+            let current: Vec<u64> = heal
+                .watches
+                .iter()
+                .map(|watch| observations[watch.node].max_applied())
+                .collect();
+            WaitResult::Stalled(format_stall(phase, &heal.watches, &current, &extra_state()))
+        }
+    }
+}
+
+/// Formats the I16 failure message for a missed [`HealMode::Progress`] wait.
+fn format_stall(phase: &Phase<'_>, watches: &[Watch], current: &[u64], extra: &str) -> String {
+    let mut nodes = String::new();
+    for (watch, &now) in watches.iter().zip(current) {
+        let _ = write!(
+            nodes,
+            " node{}={{baseline={} target={} current={now}}}",
+            watch.node, watch.baseline, watch.target
+        );
+    }
+    format!(
+        "{} within {:?}: phase={};{}{extra}",
+        phase.failure, phase.window, phase.name, nodes
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::runner::LINK;
+    use commonware_runtime::Runner as _;
+    use commonware_utils::NZU32;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    #[test]
+    fn advance_global_max_requires_strict_progress_and_minimum_floor() {
+        assert_eq!(
+            TargetPolicy::AdvanceGlobalMax { required: 3 }.target(&[0, 0, 0, 0]),
+            3
+        );
+        assert_eq!(
+            TargetPolicy::AdvanceGlobalMax { required: 3 }.target(&[2, 5, 4, 1]),
+            6
+        );
+        assert_eq!(
+            TargetPolicy::AdvanceGlobalMax { required: 10 }.target(&[2, 5, 4, 1]),
+            10
+        );
+        assert_eq!(
+            TargetPolicy::AdvanceGlobalMax { required: 1 }.target(&[]),
+            1
+        );
+    }
+
+    #[test]
+    fn post_gst_windows_cover_drain_and_grow_monotonically() {
+        use crate::stateful::{MAX_REQUIRED_HEIGHTS, MAX_TERM_LENGTH};
+
+        let drain = longest_latency(&LINK) + PROCESSING_ALLOWANCE;
+        let rotating_1 = post_gst_window(TermLength::ONE, 1);
+        let rotating_max = post_gst_window(TermLength::ONE, MAX_REQUIRED_HEIGHTS);
+        let stable_1 = post_gst_window(TermLength::new(NZU32!(MAX_TERM_LENGTH)), 1);
+        let stable_max = post_gst_window(
+            TermLength::new(NZU32!(MAX_TERM_LENGTH)),
+            MAX_REQUIRED_HEIGHTS,
+        );
+        let sync_1 = state_sync_post_gst_window(TermLength::ONE, 1);
+
+        assert!(rotating_1 > drain);
+        assert!(rotating_max > rotating_1);
+        assert!(stable_1 > rotating_1);
+        assert!(stable_max > rotating_max);
+        assert!(sync_1 > rotating_1);
+        #[cfg(feature = "stateful-cert-mock-rollback-db")]
+        {
+            let rollback_max = rollback_post_gst_window(
+                TermLength::new(NZU32!(MAX_TERM_LENGTH)),
+                MAX_REQUIRED_HEIGHTS,
+            );
+            assert!(rollback_max > stable_max);
+        }
+    }
+
+    #[test]
+    fn empty_watch_set_is_reported_as_skipped() {
+        deterministic::Runner::default().start(|context| async move {
+            let phase = Phase {
+                failure: NO_PROGRESS_AFTER_GST,
+                name: "test",
+                since: context.current(),
+                window: Duration::from_secs(5),
+                mode: HealMode::Progress,
+            };
+            let heal = Heal {
+                at: phase.since,
+                watches: Vec::new(),
+                target: 1,
+            };
+            let (outcome, liveness) =
+                wait_post_gst(&context, &phase, &heal, &[], 1, View::zero(), String::new)
+                    .await
+                    .finish();
+            assert_eq!(outcome, Outcome::Suffix);
+            assert_eq!(
+                liveness,
+                LivenessOutcome::Skipped(LivenessSkip::EmptyWatchSet)
+            );
+        });
+    }
+
+    #[test]
+    fn safety_only_expiry_returns_timeout_without_panicking() {
+        deterministic::Runner::default().start(|context| async move {
+            let observations = [EngineObservations::new()];
+            let phase = Phase {
+                failure: NO_PROGRESS_AFTER_GST,
+                name: "safety-tail",
+                since: context.current(),
+                window: Duration::from_millis(50),
+                mode: HealMode::SafetyOnly(LivenessSkip::PruneEnabled),
+            };
+            let heal = Heal {
+                at: phase.since,
+                watches: vec![Watch {
+                    node: 0,
+                    baseline: 0,
+                    target: 1,
+                }],
+                target: 1,
+            };
+            let (outcome, liveness) = wait_post_gst(
+                &context,
+                &phase,
+                &heal,
+                &observations,
+                1,
+                View::zero(),
+                String::new,
+            )
+            .await
+            .finish();
+            assert_eq!(outcome, Outcome::Timeout);
+            assert_eq!(
+                liveness,
+                LivenessOutcome::Skipped(LivenessSkip::PruneEnabled)
+            );
+        });
+    }
+
+    #[test]
+    fn progress_expiry_panics_with_i16_prefix_and_node_state() {
+        let expected = "I16 violated: glue: no progress after GST within 50ms: \
+                        phase=restarts-post-gst; node0={baseline=2 target=3 current=0} \
+                        handoff=wait lookahead=0";
+        let wait = deterministic::Runner::default().start(|context| async move {
+            let observations = [EngineObservations::new()];
+            let phase = Phase {
+                failure: NO_PROGRESS_AFTER_GST,
+                name: "restarts-post-gst",
+                since: context.current(),
+                window: Duration::from_millis(50),
+                mode: HealMode::Progress,
+            };
+            let heal = Heal {
+                at: phase.since,
+                watches: vec![Watch {
+                    node: 0,
+                    baseline: 2,
+                    target: 3,
+                }],
+                target: 3,
+            };
+            wait_post_gst(
+                &context,
+                &phase,
+                &heal,
+                &observations,
+                1,
+                View::zero(),
+                || " handoff=wait lookahead=0".to_owned(),
+            )
+            .await
+        });
+        assert_eq!(wait, WaitResult::Stalled(expected.to_owned()));
+        let payload = catch_unwind(AssertUnwindSafe(|| wait.finish()))
+            .expect_err("finishing a stalled Progress wait must panic");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("I16 panics with a formatted message");
+        assert_eq!(message, expected);
+    }
+}
