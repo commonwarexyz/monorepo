@@ -636,9 +636,10 @@
 //! Rounds share one committee roster and retain the proposals and voting decisions they need.
 //! The voter and resolver can read historical certificates independently from the same records.
 //!
-//! ```text
-//! 1,024 views per section
+//! [`Config::views_per_section`](config::Config::views_per_section) sets how many consecutive
+//! views share a file. For new journals, we recommend 1,024 views per file.
 //!
+//! ```text
 //! voter         append -> sync -> publish section -> send location
 //!                                        |                 |
 //! journal                          [section 0]             |
@@ -657,9 +658,9 @@
 //! [partition](config::Config::partition). It syncs each iteration's appends together before
 //! broadcasting a vote or certificate so a restart cannot lead to a conflicting vote.
 //!
-//! Each section holds one open file. Larger [sections](config::Config::views_per_section)
-//! reduce file creation and deletion but can retain up to `views_per_section - 1` extra views
-//! in the first retained section. The journal grows while finalization stalls.
+//! Each section holds one open file. Larger sections reduce file creation and deletion but
+//! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
+//! while finalization stalls.
 //!
 //! Listeners and stateless signers keep sections from the activity floor onward. A stateful signer
 //! stops pruning at the earlier of that floor and the view that spent its highest slot. If peers
