@@ -52,7 +52,6 @@ use zeroize::Zeroize;
 
 mod tree;
 
-#[commonware_macros::stability(ALPHA)]
 pub use tree::{Backend, hash_across};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
@@ -66,7 +65,7 @@ pub struct Blake3 {
     hasher: CoreBlake3,
 }
 
-impl tree::Backend for Blake3 {
+impl Backend for Blake3 {
     fn start(offset: u64) -> Self {
         let mut state = Self::default();
         state.hasher.set_input_offset(offset);
@@ -98,7 +97,7 @@ impl Hasher for Blake3 {
     }
 
     fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
-        tree::hash_across::<Self>(parts, strategy)
+        hash_across::<Self>(parts, strategy)
     }
 
     fn hash_pair(
