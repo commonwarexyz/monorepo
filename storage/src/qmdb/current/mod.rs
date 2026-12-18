@@ -339,7 +339,7 @@ use crate::{
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
-        operation::Key,
+        operation::{Key, ReadKey},
         value::ValueEncoding,
     },
     translator::Translator,
@@ -419,7 +419,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, UnorderedUpdate<K, V>>: Codec,
+    Operation<F, UnorderedUpdate<K, V>>: Codec + ReadKey<F>,
 {
     /// Initialize an unordered `Current` authenticated db from the given config.
     ///
@@ -447,7 +447,7 @@ where
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     S: Strategy,
-    Operation<F, OrderedUpdate<K, V>>: Codec,
+    Operation<F, OrderedUpdate<K, V>>: Codec + ReadKey<F>,
 {
     /// Initialize an ordered `Current` authenticated db from the given config.
     ///
@@ -480,7 +480,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
-    Operation<F, U>: Codec,
+    Operation<F, U>: Codec + ReadKey<F>,
 {
     // TODO: Re-evaluate assertion placement after `generic_const_exprs` is stable.
     const {
