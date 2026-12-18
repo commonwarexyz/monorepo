@@ -360,49 +360,62 @@ impl ChunkPlan {
             min_height: self.min_height,
             hasher,
             encoded: Vec::new(),
+            buffer: batch::LeafBuffer::new(),
         }
     }
 }
 
 /// Hashes the operations of one replay chunk, given in position order.
+///
+/// An operation whose encoded length has a [Hasher::leaf_layout] may wait to hash together with
+/// others of its length. Other operations hash as they arrive.
 pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     chunk: Range<u64>,
     is_subtree: bool,
     height: u32,
     min_height: u32,
     hasher: H,
+    /// The digest of each operation pushed, in chunk order. An operation waiting in `buffer` holds
+    /// [Digest::EMPTY] until it hashes.
     leaves: Vec<H::Digest>,
+    /// The encoding of the operation [Self::push] is adding.
     encoded: Vec<u8>,
+    /// Operations waiting to hash with others of their encoded length.
+    buffer: batch::LeafBuffer<F, H::Digest>,
 }
 
 impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
     /// Hash the chunk's next operation into its leaf.
     pub(crate) fn push(&mut self, item: &impl Encode) {
-        let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
-        self.encoded.clear();
-        item.write(&mut self.encoded);
-        let digest = self
-            .hasher
-            .leaf_digest(F::location_to_position(loc), &self.encoded);
-        self.leaves.push(digest);
+        let mut encoded = core::mem::take(&mut self.encoded);
+        encoded.clear();
+        item.write(&mut encoded);
+        self.push_encoded(&encoded);
+        self.encoded = encoded;
     }
 
     /// Hash the chunk's next operation, given as its encoding, into its leaf.
     pub(crate) fn push_encoded(&mut self, encoded: &[u8]) {
-        let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
-        let digest = self
-            .hasher
-            .leaf_digest(F::location_to_position(loc), encoded);
-        self.leaves.push(digest);
+        let index = self.leaves.len();
+        let loc = Location::new(self.chunk.start + index as u64);
+        self.leaves.push(H::Digest::EMPTY);
+        self.buffer.push(
+            &self.hasher,
+            F::location_to_position(loc),
+            encoded,
+            &mut self.leaves,
+            index,
+        );
     }
 
     /// The chunk's digests, once every operation in it has been pushed.
-    pub(crate) fn finish(self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
+    pub(crate) fn finish(mut self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
         if self.leaves.len() as u64 != self.chunk.end - self.chunk.start {
             return Err(merkle::Error::DataCorrupted(
                 "replay ended before its range",
             ));
         }
+        self.buffer.finish(&self.hasher, &mut self.leaves);
         if !self.is_subtree {
             return Ok(Chunk::Leaves {
                 start: self.chunk.start,
@@ -1214,7 +1227,11 @@ mod tests {
             authenticated::{Journal, ResidentHeight},
             contiguous::{Batch, Many, Mutable},
         },
-        merkle::{Bagging, hasher::Standard, mmb, mmr},
+        merkle::{
+            Bagging,
+            hasher::{HINTED_SLOTS, Standard, Unbatched, Usable},
+            mmb, mmr,
+        },
     };
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
@@ -1991,6 +2008,186 @@ mod tests {
     #[test]
     fn misplaced_chunks_are_rejected_mmb() {
         deterministic::Runner::default().start(misplaced_chunks_are_rejected::<mmb::Family>);
+    }
+
+    /// A chunk's leaf or subtree row digests, and the low peaks of a subtree.
+    type ChunkDigests<F> = (Vec<D>, Vec<(Position<F>, D)>);
+
+    /// The digests of each chunk of a plan over `range` with subtrees of `2^height` leaves, with
+    /// the operation at location `i` taken from `items[i]`. Operations at even locations are
+    /// pushed whole and the others as their encodings.
+    fn chunk_digests<F: Family, H: Hasher<F, Digest = D>>(
+        hasher: &H,
+        items: &[impl Encode],
+        range: Range<u64>,
+        height: u32,
+        min_height: u32,
+    ) -> Vec<ChunkDigests<F>> {
+        let plan = ChunkPlan {
+            range,
+            height,
+            min_height,
+        };
+        plan.chunks()
+            .map(|chunk| {
+                let mut chunk_hasher = plan.hasher(chunk.clone(), hasher.clone());
+                for loc in chunk {
+                    let item = &items[loc as usize];
+                    if loc % 2 == 0 {
+                        chunk_hasher.push(item);
+                    } else {
+                        chunk_hasher.push_encoded(&item.encode());
+                    }
+                }
+                match chunk_hasher.finish().unwrap() {
+                    Chunk::Subtree(subtree) => (subtree.rows, subtree.peaks),
+                    Chunk::Leaves { digests, .. } => (digests, Vec::new()),
+                }
+            })
+            .collect()
+    }
+
+    /// Operations of `len` bytes, one for each of `lens`, whose bytes differ by location.
+    fn operations(lens: impl IntoIterator<Item = usize>) -> Vec<Vec<u8>> {
+        lens.into_iter()
+            .enumerate()
+            .map(|(i, len)| (0..len).map(|j| (i ^ j) as u8).collect())
+            .collect()
+    }
+
+    /// Check that chunks hashed by `hasher` match hashing each leaf alone and each node in pairs.
+    /// The operations are of one size, of runs of sizes, or of sizes that change at every
+    /// operation, and the chunks are and are not multiples of 16 long.
+    fn check_chunk_hasher<F: Family, H: Hasher<F, Digest = D>>(hasher: H) {
+        let unbatched = Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold));
+
+        // Encoded sizes 8 and 97 (one and two blocks with the position), and runs whose encoded
+        // sizes put the message at 105, 55, 56, 9, 119, 120, 310, 1110, 105, 14, and 105 bytes:
+        // across the one, two and three block boundaries, past the usable hints' 128 bytes, and
+        // past the 1024-byte encodings that hash in groups, then back.
+        let words: Vec<u64> = (0..400).collect();
+        let fixed: Vec<Vec<u8>> = (0..400).map(|i| vec![i as u8; 96]).collect();
+        let runs = [
+            (96, 40),
+            (46, 17),
+            (47, 16),
+            (0, 3),
+            (110, 33),
+            (111, 16),
+            (300, 2),
+            (1100, 2),
+            (96, 1),
+            (5, 31),
+            (96, 239),
+        ];
+        let mixed = operations(
+            runs.iter()
+                .flat_map(|&(len, count)| core::iter::repeat_n(len, count)),
+        );
+        assert_eq!(mixed.len(), 400);
+
+        // Sizes that repeat only every seventh operation. Under the usable hints, five of them
+        // have a layout, more than wait in groups at once, and one is past the 1024-byte
+        // encodings that hash in groups.
+        let interleaved = operations((0..400).map(|i| [96, 46, 300, 5, 1100, 111, 0][i % 7]));
+
+        // Subtrees of 256, 128, 16, and 4 leaves, with partial chunks before and after them.
+        for (range, height, min_height) in [
+            (0..400, 7, 3),
+            (5..400, 7, 0),
+            (3..300, 4, 2),
+            (0..256, 8, 8),
+            (7..100, 2, 1),
+        ] {
+            let context = format!("range={range:?} height={height} min_height={min_height}");
+            for (name, items) in [
+                ("fixed", &fixed),
+                ("mixed", &mixed),
+                ("interleaved", &interleaved),
+            ] {
+                let batched =
+                    chunk_digests::<F, _>(&hasher, items, range.clone(), height, min_height);
+                let expected =
+                    chunk_digests::<F, _>(&unbatched, items, range.clone(), height, min_height);
+                assert!(batched == expected, "{name} {context}");
+            }
+            let batched = chunk_digests::<F, _>(&hasher, &words, range.clone(), height, min_height);
+            let expected = chunk_digests::<F, _>(&unbatched, &words, range, height, min_height);
+            assert!(batched == expected, "words {context}");
+        }
+    }
+
+    /// Chunks match the unbatched path with SHA-256, which hashes groups together where the CPU
+    /// has a kernel for them, and with a hinted layout.
+    fn chunk_hasher_matches_unbatched<F: Family>() {
+        check_chunk_hasher::<F, _>(Standard::<Sha256>::new(Bagging::ForwardFold));
+        check_chunk_hasher::<F, _>(Standard::<Usable>::new(Bagging::ForwardFold));
+    }
+
+    #[test]
+    fn chunk_hasher_matches_unbatched_mmr() {
+        chunk_hasher_matches_unbatched::<mmr::Family>();
+    }
+
+    #[test]
+    fn chunk_hasher_matches_unbatched_mmb() {
+        chunk_hasher_matches_unbatched::<mmb::Family>();
+    }
+
+    /// Operations of one length hash together wherever they sit in the chunk, and a length
+    /// without a layout hashes on its own.
+    fn chunk_hasher_groups_lengths_apart<F: Family>() {
+        let hasher = Standard::<Usable>::new(Bagging::ForwardFold);
+        let unbatched = Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold));
+
+        // One subtree of four lengths with a layout of 4 slots, interleaved with a length past
+        // the usable hints' 128 bytes. The first length has 52 operations and the others 51.
+        let items = operations((0..256).map(|i| [3, 20, 50, 90, 200][i % 5]));
+        HINTED_SLOTS.with(|slots| slots.set(0));
+        let batched = chunk_digests::<F, _>(&hasher, &items, 0..256, 8, 0);
+        let slots = HINTED_SLOTS.with(core::cell::Cell::get);
+        let expected = chunk_digests::<F, _>(&unbatched, &items, 0..256, 8, 0);
+        assert!(batched == expected);
+
+        // Every operation with a layout hashes in a group, the last group of each length that
+        // has 51 holding 3, which is at least the layout's minimum.
+        assert_eq!(slots, 52 + 3 * 51);
+
+        // A group never spans chunks. Two operations of one length hash together in one partial
+        // chunk of four slots, and alone when a chunk boundary falls between them.
+        let items = operations(core::iter::repeat_n(3, 5));
+        for (range, grouped) in [(2..4, 2), (3..5, 0)] {
+            HINTED_SLOTS.with(|slots| slots.set(0));
+            let batched = chunk_digests::<F, _>(&hasher, &items, range.clone(), 2, 0);
+            assert_eq!(HINTED_SLOTS.with(core::cell::Cell::get), grouped);
+            assert!(batched == chunk_digests::<F, _>(&unbatched, &items, range, 2, 0));
+        }
+
+        // A chunk replayed short of its range is rejected, though operations still wait in a group.
+        let plan = ChunkPlan {
+            range: 0..4,
+            height: 2,
+            min_height: 0,
+        };
+        let chunk = plan.chunks().next().unwrap();
+        let mut chunk_hasher: ChunkHasher<F, _> = plan.hasher(chunk, hasher);
+        for item in &items[..3] {
+            chunk_hasher.push_encoded(&item.encode());
+        }
+        assert!(matches!(
+            chunk_hasher.finish(),
+            Err(merkle::Error::DataCorrupted(_))
+        ));
+    }
+
+    #[test]
+    fn chunk_hasher_groups_lengths_apart_mmr() {
+        chunk_hasher_groups_lengths_apart::<mmr::Family>();
+    }
+
+    #[test]
+    fn chunk_hasher_groups_lengths_apart_mmb() {
+        chunk_hasher_groups_lengths_apart::<mmb::Family>();
     }
 
     /// Appending up to the largest supported size matches an oracle, and rebuilding the regions
