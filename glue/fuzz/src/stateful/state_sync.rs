@@ -1,8 +1,9 @@
 //! The state-sync driver: a late joiner over the cluster of correct nodes.
 //!
-//! Three correct identities start at genesis; the fourth starts only after
-//! they have finalized a tape-selected number of heights, and requests peer
-//! state sync. Its probe collects a finalized floor from the running nodes,
+//! Three correct identities start at genesis; the fourth starts once they have
+//! finalized a tape-selected number of heights or the lead-in cap expires, and
+//! requests peer state sync. Its probe collects a finalized floor from the
+//! running nodes,
 //! its database set syncs from their resolvers through the real p2p sync
 //! source, and the stateful actor hands the synced set over to marshal-driven
 //! processing. The restart schedule may crash any node, the joiner included,
@@ -15,25 +16,26 @@
 //! disagreement at the first height it applies. I10 holds the joiner to a
 //! single sync with a durable, monotone completion. Pruning on the serving
 //! nodes is fuzz-controlled, so the joiner may find the operations its
-//! targets need already pruned; a sync that then stalls is a healthy timeout,
-//! not a failure.
+//! targets need already pruned; pruned runs stay safety-only and a sync that
+//! then stalls is a healthy timeout, while unpruned runs assert post-GST
+//! liveness (I16) over all four nodes, the joiner included.
 
 use super::{
-    JOINER_CRASH_STEP, NUM_IDENTITIES, RUN_TIMEOUT,
+    JOINER_CRASH_STEP, NUM_IDENTITIES,
     backend::Any,
     input::{PruneControls, StatefulStateSyncFuzzInput},
     invariants::EngineObservations,
+    liveness::{self, HealMode, HealNetwork, LivenessSkip, Phase, TargetPolicy},
     marshal::Standard,
-    runner::{self, CorrectEngine, NodeConfig, Outcome, RunReport},
-    stack::round_robin,
+    runner::{self, CorrectEngine, NodeConfig, RunReport},
+    stack::{PipelineConfig, SYNC_CONFIG, round_robin},
     yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_glue::stateful::db::SyncEngineConfig;
 use commonware_macros::select;
 use commonware_runtime::{Clock, Runner as _, deterministic};
-use commonware_utils::{FuzzRng, NZUsize};
-use futures::future::join_all;
+use commonware_utils::FuzzRng;
 use std::time::Duration;
 
 /// Label this driver reports under.
@@ -45,42 +47,67 @@ const JOINER: usize = NUM_IDENTITIES as usize - 1;
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    runner::report(&raw_bytes, || run_stateful_state_sync(input));
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_state_sync(input));
 }
 
 /// Run one late-joiner schedule and return what it measured.
 ///
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
+    let pipeline = input.pipeline();
+    let mode = if input.prune.is_some() {
+        HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
+    } else {
+        HealMode::Progress
+    };
+    let window = match mode {
+        HealMode::Progress => {
+            liveness::state_sync_post_gst_window(input.term_length, input.required_heights)
+        }
+        HealMode::SafetyOnly(_) => liveness::SAFETY_TAIL_WINDOW,
+    };
+    let latest_gst = liveness::LEAD_IN_TIMEOUT
+        + JOINER_STAGE_FALLBACK
+        + runner::downtime()
+        + runner::MAX_RESTART_WAIT
+        + runner::latest_restart_phase(input.restarts)
+        + liveness::STATE_SYNC_PHASE_MARGIN;
     let entropy = input.raw_bytes.clone();
-    let config = deterministic::Config::new().with_rng(FuzzRng::new(entropy.clone()));
+    let config = deterministic::Config::new()
+        .with_rng(FuzzRng::new(entropy.clone()))
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // Restarts may interrupt the joiner, so every sync waits and a crash can
     // land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config).start(|context| run(context, input, entropy))
+    deterministic::Runner::new(config)
+        .start(|context| run(context, input, entropy, pipeline, mode, window))
 }
 
 async fn run(
     mut context: deterministic::Context,
     input: StatefulStateSyncFuzzInput,
     entropy: Vec<u8>,
+    pipeline: PipelineConfig,
+    mode: HealMode,
+    window: Duration,
 ) -> RunReport {
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
-    let elector = round_robin(input.term_length);
+    let elector = round_robin(input.term_length, pipeline.optimistic_views);
     let prune = input.prune.map(PruneControls::config);
     let sync = SyncEngineConfig {
         fetch_batch_size: input.sync_batch,
         apply_batch_size: input.sync_batch,
-        max_outstanding_requests: NZUsize!(4),
+        ..SYNC_CONFIG
     };
     let serving = NodeConfig {
         sync,
-        ..NodeConfig::new(elector.clone(), prune)
+        ..NodeConfig::new(elector.clone(), prune, pipeline.handoff)
     };
     let joining = NodeConfig {
         sync,
         state_sync: true,
-        ..NodeConfig::new(elector, prune)
+        ..NodeConfig::new(elector, prune, pipeline.handoff)
     };
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -102,65 +129,91 @@ async fn run(
         );
     }
 
-    // The joiner starts once the serving nodes have applied the heights it
-    // must catch up on, then the restart schedule runs over every node, and
-    // the run ends when every node, the joiner included, has applied the
-    // required heights. The joiner counts only heights it applied itself,
-    // above its sync.
+    // Phase 0 (Lead-in): serving nodes advance to `join_after` (bounded by
+    // `LEAD_IN_TIMEOUT`).
+    let mut ahead = runner::waiters(
+        &context,
+        &correct[..1],
+        usize::from(input.join_after),
+        View::zero(),
+    );
+    let mut lead_in = ahead.remove(0);
+    let reached_lead_in = select! {
+        res = &mut lead_in => {
+            res.expect("waiter must not be aborted");
+            true
+        },
+        _ = context.sleep(liveness::LEAD_IN_TIMEOUT) => false,
+    };
+    if !reached_lead_in {
+        lead_in.abort();
+    }
+
+    // Phase 1 (Fault phase): start the late joiner, run any joiner crash, and
+    // run the general restart schedule over every node.
+    correct.push(
+        CorrectEngine::<Any, Standard, _>::start(
+            &context,
+            &cluster,
+            JOINER,
+            joining,
+            observations[JOINER].clone(),
+        )
+        .await,
+    );
+    if let Some(steps) = input.joiner_crash {
+        joiner_crash(
+            &context,
+            &observations[JOINER],
+            steps,
+            usize::from(input.required_heights),
+        )
+        .await;
+        runner::restart_observed(&context, &cluster, &mut correct[JOINER]).await;
+    }
     let mut restart_rng = FuzzRng::new(entropy);
     let events = runner::restart_schedule(&mut restart_rng, input.restarts, observations.len());
-    let outcome = {
-        let run = async {
-            let mut ahead = runner::waiters(
-                &context,
-                &correct[..1],
-                usize::from(input.join_after),
-                View::zero(),
-            );
-            ahead.remove(0).await.expect("waiter must not be aborted");
-            correct.push(
-                CorrectEngine::<Any, Standard, _>::start(
-                    &context,
-                    &cluster,
-                    JOINER,
-                    joining,
-                    observations[JOINER].clone(),
-                )
-                .await,
-            );
-            let waiters = runner::waiters(
-                &context,
-                &correct,
-                usize::from(input.required_heights),
-                View::zero(),
-            );
-            if let Some(steps) = input.joiner_crash {
-                joiner_crash(
-                    &context,
-                    &observations[JOINER],
-                    steps,
-                    usize::from(input.required_heights),
-                )
-                .await;
-                runner::restart_observed(&context, &cluster, &mut correct[JOINER]).await;
-            }
-            runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
-            join_all(waiters).await;
-        };
-        select! {
-            _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
-            _ = run => Outcome::Suffix,
-        }
-    };
+    runner::paced_restarts(&context, &cluster, &mut correct, &observations, events).await;
 
-    runner::measure(
-        TARGET,
-        outcome,
-        &correct,
+    // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
+    // The joiner counts only heights it applied itself, above its sync.
+    let watched: Vec<usize> = correct.iter().map(|node| node.engine).collect();
+    let heal = liveness::end_fault_phase(
+        &context,
+        HealNetwork {
+            oracle: &cluster.oracle,
+            participants: &cluster.participants,
+            link: &runner::LINK,
+        },
+        &watched,
         &observations,
-        &cluster.genesis,
-        prune,
+        mode,
+        TargetPolicy::AdvanceGlobalMax {
+            required: u64::from(input.required_heights),
+        },
     )
+    .await;
+    let phase = Phase {
+        failure: liveness::NO_PROGRESS_AFTER_GST,
+        name: "state-sync-post-gst",
+        since: heal.at,
+        window,
+        mode,
+    };
+    let wait = liveness::wait_post_gst(
+        &context,
+        &phase,
+        &heal,
+        &observations,
+        usize::from(input.required_heights),
+        View::zero(),
+        || format!(" {pipeline}"),
+    )
+    .await;
+
+    let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
+    let (outcome, liveness) = wait.finish();
+    runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)
 }
 
 /// The stage of the joiner's lifecycle its crash meets, from its input's
@@ -436,5 +489,51 @@ mod tests {
         let rendered = format!("{input:?}");
         assert!(rendered.contains("raw_bytes_len: 1024"));
         assert!(!rendered.contains("171"));
+    }
+
+    /// Live I16 control on the state-sync target: unpruned runs check I16 over
+    /// all four nodes (joiner included) and fail with `I16 violated:` when the
+    /// joiner is isolated at GST, while pruned runs stay safety-only.
+    #[test]
+    fn unpruned_state_sync_checks_i16_and_detects_post_gst_stall() {
+        use crate::stateful::{
+            backend::plant::{self, Reported},
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let unpruned = input(2, 3, 16, 0, None, 0);
+        let healthy = synced(unpruned.clone());
+        assert!(
+            matches!(
+                healthy.liveness,
+                LivenessOutcome::Checked { watched: 4, .. }
+            ),
+            "{healthy}"
+        );
+
+        let message = {
+            let _planted = plant::report(Reported::StallAfterGst(JOINER));
+            runner::failure(|| run_stateful_state_sync(unpruned))
+        };
+        assert!(message.starts_with("I16 violated:"), "{message}");
+
+        let _planted = plant::report(Reported::StallAfterGst(JOINER));
+        let pruned = run_stateful_state_sync(input(
+            2,
+            3,
+            16,
+            0,
+            Some(PruneControls {
+                maintenance_interval: 1,
+                retained_marshal_blocks: 0,
+                retained_qmdb_blocks: 0,
+            }),
+            0,
+        ));
+        assert_eq!(
+            pruned.liveness,
+            LivenessOutcome::Skipped(LivenessSkip::PruneEnabled),
+            "{pruned}"
+        );
     }
 }

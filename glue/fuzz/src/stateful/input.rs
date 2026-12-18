@@ -10,7 +10,7 @@ use super::{
     MAX_MAINTENANCE_INTERVAL, MAX_MINIMUM_EPOCH, MAX_POST_HEIGHTS, MAX_PREFIX_ROUNDS,
     MAX_PROBE_EVENTS, MAX_RAW_PAYLOAD, MAX_REQUIRED_HEIGHTS, MAX_RETAINED_BLOCKS,
     MAX_SERVED_HEIGHTS, MAX_SOURCE_HEIGHT, MAX_SYNC_BATCH, MAX_TERM_LENGTH, NUM_SOURCES,
-    app::FaultArming,
+    app::FaultArming, stack::PipelineConfig,
 };
 use arbitrary::Arbitrary;
 use commonware_consensus::types::TermLength;
@@ -69,6 +69,28 @@ pub struct StatefulTwinsFuzzInput {
     /// Byte tape seeding the deterministic runtime, the scenario sampler, the
     /// fault schedule, and the restart schedule.
     pub raw_bytes: Vec<u8>,
+}
+
+impl StatefulTwinsFuzzInput {
+    /// Deterministic per-run pipeline configuration seeded from this input's
+    /// decoded controls and byte tape.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let faults = u8::from(self.faults.reject_verification)
+            | (u8::from(self.faults.abstain_verification) << 1)
+            | (u8::from(self.faults.divergent_proposal) << 2)
+            | (u8::from(self.faults.decline_proposal) << 3);
+        let [sel_lo, sel_hi] = self.case_selector.to_le_bytes();
+        let knobs = [
+            sel_lo,
+            sel_hi,
+            u8::from(self.sustained),
+            self.prefix.unwrap_or(0),
+            faults,
+            self.required_heights,
+            self.term_length.get() as u8,
+        ];
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
 }
 
 impl fmt::Debug for StatefulTwinsFuzzInput {
@@ -206,6 +228,55 @@ pub struct StatefulRestartsFuzzInput {
     pub raw_bytes: Vec<u8>,
 }
 
+/// Encodes optional pruning controls into a fixed 4-byte tag for pipeline
+/// stream seeding.
+const fn prune_knob_bytes(prune: Option<PruneControls>) -> [u8; 4] {
+    match prune {
+        None => [0, 0, 0, 0],
+        Some(p) => [
+            1,
+            p.maintenance_interval,
+            p.retained_marshal_blocks,
+            p.retained_qmdb_blocks,
+        ],
+    }
+}
+
+/// Encodes restart controls into a fixed 7-byte knob slice shared by the
+/// restart and database-adapter targets so `DatabaseKind::Any` matches the
+/// restart target identically.
+const fn restart_knob_bytes(
+    required_heights: u8,
+    term_length: TermLength,
+    restarts: u8,
+    prune: Option<PruneControls>,
+) -> [u8; 7] {
+    let [p0, p1, p2, p3] = prune_knob_bytes(prune);
+    [
+        required_heights,
+        term_length.get() as u8,
+        restarts,
+        p0,
+        p1,
+        p2,
+        p3,
+    ]
+}
+
+impl StatefulRestartsFuzzInput {
+    /// Deterministic per-run pipeline configuration seeded from this input's
+    /// decoded controls and byte tape.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let knobs = restart_knob_bytes(
+            self.required_heights,
+            self.term_length,
+            self.restarts,
+            self.prune,
+        );
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
+}
+
 impl fmt::Debug for StatefulRestartsFuzzInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatefulRestartsFuzzInput")
@@ -236,9 +307,10 @@ impl RestartControls {
         // schedule always has at least one event.
         let restarts = u.int_in_range(1..=MAX_RESTARTS)?;
 
-        // Pruning stays on unless the input turns it off, so the prune path
-        // keeps its reach as the surrounding axes mutate.
-        let prune = if u.int_in_range(0..=7)? == 7 {
+        // Three quarters of runs prune so retention stays well exercised, while
+        // one quarter leave pruning off so post-GST liveness (I16) checks
+        // unpruned recovery.
+        let prune = if u.int_in_range(0..=3)? == 3 {
             None
         } else {
             Some(u.arbitrary()?)
@@ -300,6 +372,18 @@ impl DatabaseKind {
         Self::KeylessStandard,
         Self::KeylessCompact,
     ];
+
+    /// Stable byte tag for pipeline stream seeding.
+    const fn tag(self) -> u8 {
+        match self {
+            Self::Any => 0,
+            Self::Current => 1,
+            Self::ImmutableStandard => 2,
+            Self::ImmutableCompact => 3,
+            Self::KeylessStandard => 4,
+            Self::KeylessCompact => 5,
+        }
+    }
 }
 
 impl Arbitrary<'_> for DatabaseKind {
@@ -328,6 +412,18 @@ pub struct StatefulDbRestartsFuzzInput {
 }
 
 impl StatefulDbRestartsFuzzInput {
+    /// Deterministic per-run pipeline configuration matching the restart
+    /// controls that this run dispatches to.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let knobs = restart_knob_bytes(
+            self.required_heights,
+            self.term_length,
+            self.restarts,
+            self.prune,
+        );
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
+
     /// Split into the selected adapter and the restart controls it runs under.
     pub(super) fn into_controls(self) -> (DatabaseKind, StatefulRestartsFuzzInput) {
         (
@@ -397,6 +493,24 @@ pub struct StatefulRollbackDbFuzzInput {
     pub raw_bytes: Vec<u8>,
 }
 
+impl StatefulRollbackDbFuzzInput {
+    /// Deterministic per-run pipeline configuration seeded from this input's
+    /// decoded controls and byte tape.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let [p0, p1, p2, p3] = prune_knob_bytes(self.prune);
+        let knobs = [
+            self.database.tag(),
+            self.required_heights,
+            self.term_length.get() as u8,
+            p0,
+            p1,
+            p2,
+            p3,
+        ];
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
+}
+
 impl fmt::Debug for StatefulRollbackDbFuzzInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StatefulRollbackDbFuzzInput")
@@ -414,9 +528,10 @@ impl Arbitrary<'_> for StatefulRollbackDbFuzzInput {
         let database = u.arbitrary()?;
         let required_heights = u.int_in_range(1..=MAX_REQUIRED_HEIGHTS)?;
         let term_length = TermLength::new(NZU32!(u.int_in_range(1..=MAX_TERM_LENGTH)?));
-        // Pruning stays on unless the input turns it off, as in the restart
-        // targets.
-        let prune = if u.int_in_range(0..=7)? == 7 {
+        // Three quarters of runs prune and one quarter leave pruning off so
+        // post-GST liveness (I16) checks unpruned rollback recovery, matching
+        // the restart targets.
+        let prune = if u.int_in_range(0..=3)? == 3 {
             None
         } else {
             Some(u.arbitrary()?)
@@ -461,6 +576,32 @@ pub struct StatefulStateSyncFuzzInput {
     pub prune: Option<PruneControls>,
     /// Byte tape seeding the deterministic runtime and the restart schedule.
     pub raw_bytes: Vec<u8>,
+}
+
+impl StatefulStateSyncFuzzInput {
+    /// Deterministic per-run pipeline configuration seeded from this input's
+    /// decoded controls and byte tape.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        let [p0, p1, p2, p3] = prune_knob_bytes(self.prune);
+        let (crash_tag, crash_steps) = match self.joiner_crash {
+            None => (0, 0),
+            Some(steps) => (1, steps),
+        };
+        let knobs = [
+            self.required_heights,
+            self.term_length.get() as u8,
+            self.join_after,
+            self.sync_batch.get() as u8,
+            crash_tag,
+            crash_steps,
+            self.restarts,
+            p0,
+            p1,
+            p2,
+            p3,
+        ];
+        PipelineConfig::draw(&knobs, &self.raw_bytes, self.term_length)
+    }
 }
 
 impl fmt::Debug for StatefulStateSyncFuzzInput {
@@ -807,5 +948,46 @@ impl Arbitrary<'_> for StatefulProbeFuzzInput {
             events,
             raw_bytes,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arbitrary::Unstructured;
+
+    #[test]
+    fn prune_none_share_is_one_quarter() {
+        let empty_restarts = StatefulRestartsFuzzInput::arbitrary(&mut Unstructured::new(&[]))
+            .expect("empty input decodes");
+        assert!(empty_restarts.prune.is_some());
+
+        let empty_rollback = StatefulRollbackDbFuzzInput::arbitrary(&mut Unstructured::new(&[]))
+            .expect("empty input decodes");
+        assert!(empty_rollback.prune.is_some());
+
+        // Across all 256 byte values for the prune selector byte (4th byte of
+        // RestartControls and 4th byte of StatefulRollbackDbFuzzInput), exactly
+        // 64 of 256 (1/4) select `prune == None`.
+        let mut restart_none = 0usize;
+        let mut rollback_none = 0usize;
+        for selector in 0..=255u8 {
+            let restart_bytes = [0u8, 0, 0, selector, 0, 0, 0, 0];
+            let restarts =
+                StatefulRestartsFuzzInput::arbitrary(&mut Unstructured::new(&restart_bytes))
+                    .expect("restart input decodes");
+            restart_none += usize::from(restarts.prune.is_none());
+
+            let rollback_bytes = [0u8, 0, 0, selector, 0, 0, 0, 0];
+            let rollback =
+                StatefulRollbackDbFuzzInput::arbitrary(&mut Unstructured::new(&rollback_bytes))
+                    .expect("rollback input decodes");
+            rollback_none += usize::from(rollback.prune.is_none());
+        }
+        assert_eq!(restart_none, 64, "restarts prune == None share must be 1/4");
+        assert_eq!(
+            rollback_none, 64,
+            "rollback prune == None share must be 1/4"
+        );
     }
 }

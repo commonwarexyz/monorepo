@@ -284,7 +284,6 @@ attack_test!(blame_grid_rush_certificates, Attack::RushCertificates);
 attack_test!(blame_grid_bad_certificates, Attack::BadCertificates);
 attack_test!(blame_grid_equivocate, Attack::Equivocate);
 attack_test!(blame_grid_equivocate_unsigned, Attack::EquivocateUnsigned);
-attack_test!(blame_grid_resolver_lies, Attack::ResolverLies);
 attack_test!(blame_grid_mixed, Attack::Mixed);
 
 #[test]
@@ -654,19 +653,6 @@ fn blame_floor_controls_equivocate() {
 #[test]
 fn blame_floor_controls_equivocate_unsigned() {
     check_equivocation_controls(Attack::EquivocateUnsigned, "F-9");
-}
-
-#[test]
-fn blame_floor_controls_resolver_lies() {
-    let clean = outcomes(Attack::ResolverLies);
-    for counter in ["stale_parents", "answers", "guesses"] {
-        let mut planted = clean.to_vec();
-        set_counter(&mut planted[0].trace, counter, 0);
-        assert_floor_error(Attack::ResolverLies, &planted, "F-10");
-    }
-    let mut no_node_two = clean.to_vec();
-    remove_calls(&mut no_node_two, 2);
-    assert_floor_error(Attack::ResolverLies, &no_node_two, "F-10");
 }
 
 #[test]

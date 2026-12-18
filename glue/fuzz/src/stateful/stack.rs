@@ -28,6 +28,7 @@ use super::{
 };
 use commonware_codec::FixedSize as _;
 use commonware_consensus::{
+    Handoff,
     simplex::{
         self,
         config::{ForwardPolicy, SkipPolicy},
@@ -57,8 +58,9 @@ use commonware_runtime::{
     Handle, Quota, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_storage::{archive::prunable, mmr, translator::TwoCap};
-use commonware_utils::{NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
-use std::{num::NonZeroU64, time::Duration};
+use commonware_utils::{FuzzRng, NZDuration, NZU32, NZU64, NZUsize, NonZeroDuration};
+use rand::RngExt as _;
+use std::{fmt, num::NonZeroU64, time::Duration};
 
 /// Per-peer rate whose burst also sizes every simulated channel's receiver capacity.
 pub(crate) const TEST_QUOTA: Quota = Quota::per_second(NZU32!(1_024));
@@ -75,12 +77,12 @@ pub(super) const CHANNEL_PROBE: u64 = 6;
 
 pub(super) const LEADER_TIMEOUT: Duration = Duration::from_millis(250);
 pub(super) const CERTIFICATION_TIMEOUT: Duration = Duration::from_millis(500);
-const TIMEOUT_RETRY: Duration = Duration::from_millis(250);
-const FETCH_TIMEOUT: Duration = Duration::from_millis(500);
-const SKIP_TIMEOUT: Duration = Duration::from_secs(2);
-const RESOLVER_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const TIMEOUT_RETRY: Duration = Duration::from_millis(250);
+pub(super) const FETCH_TIMEOUT: Duration = Duration::from_millis(500);
+pub(super) const SKIP_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const RESOLVER_TIMEOUT: Duration = Duration::from_millis(500);
 const RESOLVER_RETRY: Duration = Duration::from_millis(100);
-const PROBE_RETRY: Duration = Duration::from_millis(500);
+pub(super) const PROBE_RETRY: Duration = Duration::from_millis(500);
 const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
 const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
 
@@ -90,7 +92,7 @@ const VIEWS_PER_SECTION: NonZeroU64 = NZU64!(16);
 pub(super) const MAX_PENDING_ACKS: std::num::NonZeroUsize = NZUsize!(2);
 
 /// How long a stable leader may stall before its term is abandoned.
-const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
+pub(super) const TERM_STALL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Items per archive section.
 const SECTION_ITEMS: NonZeroU64 = NZU64!(10);
@@ -98,28 +100,102 @@ const SECTION_ITEMS: NonZeroU64 = NZU64!(10);
 /// Operations the database resolver serves per request.
 const MAX_SERVE_OPS: NonZeroU64 = NZU64!(16);
 
+/// Mixed into every byte of the stream the pipeline configuration is drawn
+/// from, so the pipeline stream, the runtime's seed, and other tagged streams
+/// do not read the same bytes alike.
+pub(super) const PIPELINE_TAG: u8 = 0x5c;
+
+/// The handoff decisions a cluster run may sample for `Application::prepare`.
+pub(super) const HANDOFF_DECISIONS: [Handoff<()>; 3] =
+    [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())];
+
+/// Extra optimistic lookahead sampled beyond `term_length` to exercise
+/// consensus capping while staying inside the coding shard engine's record
+/// window (`2 * (max(1, optimistic_views) + 2)`).
+pub(super) const LOOKAHEAD_OVERHANG: u64 = 2;
+
+/// Per-run pipelining settings shared by every correct node (P1): the early
+/// handoff decision returned by `Application::prepare` and the optimistic
+/// intra-term lookahead configured on the elector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PipelineConfig {
+    /// Early handoff decision returned by `Application::prepare`.
+    pub handoff: Handoff<()>,
+    /// Optimistic intra-term lookahead. Always zero for single-view terms.
+    pub optimistic_views: ViewDelta,
+}
+
+impl PipelineConfig {
+    /// Draws a deterministic per-run pipeline configuration from the run's
+    /// decoded structured `knobs` followed by its `tape`, each byte XORed with
+    /// the pipeline tag, for a cluster running `term_length`.
+    pub fn draw(knobs: &[u8], tape: &[u8], term_length: TermLength) -> Self {
+        let seed: Vec<u8> = knobs
+            .iter()
+            .chain(tape.iter())
+            .map(|byte| byte ^ PIPELINE_TAG)
+            .collect();
+        let mut stream = FuzzRng::new(seed);
+        let handoff = HANDOFF_DECISIONS[stream.random_range(0..HANDOFF_DECISIONS.len())];
+        let optimistic_views = if term_length.get() == 1 {
+            ViewDelta::zero()
+        } else {
+            let max = term_length.get() + LOOKAHEAD_OVERHANG;
+            ViewDelta::new(stream.random_range(0..=max))
+        };
+        Self {
+            handoff,
+            optimistic_views,
+        }
+    }
+
+    /// Short label for `handoff`, suitable for reports.
+    pub const fn handoff_label(self) -> &'static str {
+        match self.handoff {
+            Handoff::Wait => "wait",
+            Handoff::Stage(()) => "stage",
+            Handoff::Vote(()) => "vote",
+        }
+    }
+}
+
+impl fmt::Display for PipelineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "handoff={} lookahead={}",
+            self.handoff_label(),
+            self.optimistic_views.get(),
+        )
+    }
+}
+
 /// What an engine needs of a leader-election configuration.
 pub(super) trait ElectorConfig: elector::Config<Scheme> + Sync {}
 
 impl<T> ElectorConfig for T where T: elector::Config<Scheme> + Sync {}
 
-/// The fallback elector, built for the run's term length so that the elector and
-/// the channel split agree on where each term begins.
-pub(super) fn round_robin(term_length: TermLength) -> RoundRobin<Sha256> {
+/// The fallback elector, built for the run's term length and optimistic
+/// lookahead so that the elector and the channel split agree on where each
+/// term begins.
+pub(super) fn round_robin(
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+) -> RoundRobin<Sha256> {
     if term_length.get() == 1 {
         RoundRobin::default()
     } else {
         RoundRobin::default().with_term(
             term_length,
             NonZeroDuration::new_panic(TERM_STALL_TIMEOUT),
-            ViewDelta::zero(),
+            optimistic_views,
         )
     }
 }
 
-/// State-sync tuning for the drivers whose nodes never attach a finalized
-/// floor: the sync engines are never entered there, but the configuration is
-/// still required to build the actor.
+/// Default state-sync tuning: used as-is by drivers whose nodes never attach a
+/// finalized floor, and as the concurrency baseline (`max_outstanding_requests`)
+/// by the state-sync driver, which overrides the batch sizes from its input.
 pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
     fetch_batch_size: NZU64!(16),
     apply_batch_size: NZU64!(64),
@@ -569,3 +645,199 @@ const _: fn() = || {
     fn assert_receiver<R: ReceiverTrait<Name = PublicKey>>() {}
     assert_receiver::<ChannelReceiver>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stateful::{MAX_TERM_LENGTH, NAMESPACE, NUM_IDENTITIES};
+    use commonware_runtime::Runner as _;
+    use std::collections::BTreeSet;
+
+    fn tape(seed: u8) -> Vec<u8> {
+        (0..64u8)
+            .map(|byte| byte.wrapping_mul(31).wrapping_add(seed))
+            .collect()
+    }
+
+    #[test]
+    fn pipeline_config_draws_every_handoff_and_lookahead_value() {
+        #[cfg(feature = "stateful-cert-mock-rollback-db")]
+        assert_ne!(PIPELINE_TAG, crate::stateful::rollback::ROLLBACK_TAG);
+
+        let rotating = TermLength::new(NZU32!(1));
+        for seed in 0..=255u8 {
+            let bytes = tape(seed);
+            let drawn = PipelineConfig::draw(&[], &bytes, rotating);
+            assert_eq!(drawn, PipelineConfig::draw(&[], &bytes, rotating));
+            assert_eq!(drawn.optimistic_views, ViewDelta::zero());
+        }
+
+        let stable = TermLength::new(NZU32!(MAX_TERM_LENGTH));
+        let mut handoffs = BTreeSet::new();
+        let mut lookaheads = BTreeSet::new();
+        let mut differs_from_untagged = 0usize;
+        for seed in 0..=255u8 {
+            let bytes = tape(seed);
+            let drawn = PipelineConfig::draw(&[], &bytes, stable);
+            assert_eq!(drawn, PipelineConfig::draw(&[], &bytes, stable));
+            handoffs.insert(drawn.handoff_label());
+            lookaheads.insert(drawn.optimistic_views.get());
+            let untagged: Vec<u8> = bytes.iter().map(|b| b ^ PIPELINE_TAG).collect();
+            if drawn != PipelineConfig::draw(&[], &untagged, stable) {
+                differs_from_untagged += 1;
+            }
+        }
+        assert_eq!(
+            handoffs,
+            BTreeSet::from(["wait", "stage", "vote"]),
+            "every handoff decision must be reachable"
+        );
+        assert_eq!(
+            lookaheads,
+            (0..=u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG).collect(),
+            "every optimistic lookahead up to term_length + LOOKAHEAD_OVERHANG must be reachable"
+        );
+        assert!(
+            differs_from_untagged > 180,
+            "PIPELINE_TAG must decorrelate the stream: only {differs_from_untagged}/256 differed"
+        );
+
+        // Short inputs whose tape is the fallback `[0]` still reach every
+        // handoff decision and lookahead value across real decoded knob tuples.
+        use super::super::input::{PruneControls, StatefulRestartsFuzzInput};
+        let mut short_handoffs = BTreeSet::new();
+        let mut short_lookaheads = BTreeSet::new();
+        let prunes = [
+            None,
+            Some(PruneControls {
+                maintenance_interval: 1,
+                retained_marshal_blocks: 0,
+                retained_qmdb_blocks: 0,
+            }),
+            Some(PruneControls {
+                maintenance_interval: 2,
+                retained_marshal_blocks: 1,
+                retained_qmdb_blocks: 1,
+            }),
+        ];
+        for required_heights in 1..=10u8 {
+            for restarts in 1..=3u8 {
+                for prune in prunes {
+                    let drawn = StatefulRestartsFuzzInput {
+                        required_heights,
+                        term_length: stable,
+                        restarts,
+                        prune,
+                        raw_bytes: vec![0],
+                    }
+                    .pipeline();
+                    short_handoffs.insert(drawn.handoff_label());
+                    short_lookaheads.insert(drawn.optimistic_views.get());
+                }
+            }
+        }
+        assert_eq!(
+            short_handoffs,
+            BTreeSet::from(["wait", "stage", "vote"]),
+            "short inputs with `[0]` tape must reach every handoff decision"
+        );
+        assert_eq!(
+            short_lookaheads,
+            (0..=u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG).collect(),
+            "short inputs with `[0]` tape must reach every optimistic lookahead value"
+        );
+
+        assert_eq!(
+            PipelineConfig {
+                handoff: Handoff::Stage(()),
+                optimistic_views: ViewDelta::new(3),
+            }
+            .to_string(),
+            "handoff=stage lookahead=3"
+        );
+    }
+
+    #[cfg(feature = "stateful-cert-mock-twins-coding")]
+    #[test]
+    fn coding_shard_records_cover_max_sampled_lookahead() {
+        let max_lookahead = u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG;
+        let required_records = 2 * (max_lookahead.max(1) + 2);
+        assert!(
+            required_records <= crate::stateful::marshal::CODING_RECORDS.get() as u64,
+            "coding shard records ({}) must cover max sampled lookahead ({max_lookahead}, needs {required_records})",
+            crate::stateful::marshal::CODING_RECORDS.get()
+        );
+    }
+
+    #[test]
+    fn round_robin_propagates_optimistic_lookahead() {
+        use commonware_utils::{TryCollect as _, ordered::Set};
+
+        deterministic::Runner::default().start(|mut context| async move {
+            let fixture = commonware_consensus::simplex::mocks::scheme::fixture_with::<
+                false,
+                true,
+                true,
+                _,
+            >(&mut context, NAMESPACE, NUM_IDENTITIES);
+            let set: Set<PublicKey> = fixture
+                .participants
+                .into_iter()
+                .try_collect()
+                .expect("unique participants");
+
+            let rotating = elector::Config::<Scheme>::build(
+                round_robin(TermLength::new(NZU32!(1)), ViewDelta::new(2)),
+                &set,
+            );
+            assert_eq!(
+                elector::Elector::<Scheme>::terms(&rotating).length(),
+                TermLength::ONE
+            );
+            assert_eq!(
+                elector::Elector::<Scheme>::terms(&rotating).optimistic_views(),
+                ViewDelta::zero()
+            );
+
+            let stable = elector::Config::<Scheme>::build(
+                round_robin(TermLength::new(NZU32!(4)), ViewDelta::new(3)),
+                &set,
+            );
+            assert_eq!(
+                elector::Elector::<Scheme>::terms(&stable).length(),
+                TermLength::new(NZU32!(4))
+            );
+            assert_eq!(
+                elector::Elector::<Scheme>::terms(&stable).optimistic_views(),
+                ViewDelta::new(3)
+            );
+
+            #[cfg(any(
+                feature = "stateful-cert-mock-twins",
+                feature = "stateful-cert-mock-twins-coding"
+            ))]
+            {
+                use crate::stateful::network::{Scripted, TwinsScript};
+
+                let (_, script) =
+                    TwinsScript::select(vec![1, 2, 3, 4], set.len(), Some(2), false, 0)
+                        .expect("script selects");
+                let scripted = elector::Config::<Scheme>::build(
+                    Scripted::new(
+                        round_robin(TermLength::new(NZU32!(4)), ViewDelta::new(3)),
+                        script,
+                    ),
+                    &set,
+                );
+                assert_eq!(
+                    elector::Elector::<Scheme>::terms(&scripted).length(),
+                    TermLength::new(NZU32!(4))
+                );
+                assert_eq!(
+                    elector::Elector::<Scheme>::terms(&scripted).optimistic_views(),
+                    ViewDelta::new(3)
+                );
+            }
+        });
+    }
+}

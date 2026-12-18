@@ -19,10 +19,13 @@
 //!    the downtime it restarts `L` on its storage under the same filter.
 //!    Otherwise `L` runs on, apart from `O1` and `O2` only for the views of
 //!    the target term.
-//! 3. **Measurement.** The run ends when every node has applied the required
-//!    heights in views after the target term, or at the timeout, and the
-//!    restart cluster's checks run over all four: I1-I4, I9, I13, and I14 for
-//!    every adapter but the compact ones. No progress is asserted.
+//! 3. **Measurement.** Phase 1 ends once `L` has restarted (if crashing) and
+//!    any node applies a height past the target term, or a bounded fault-phase
+//!    cap expires. Phase 2 enforces post-GST liveness (I16): over all four
+//!    identities when pruning is disabled or `L` did not crash, and over the
+//!    surviving 3-node quorum (`P`, `O1`, `O2`) when pruning is enabled and `L`
+//!    crashed. The restart cluster's checks still run over all four: I1-I4,
+//!    I9, I13, and I14 for every adapter but the compact ones.
 //!
 //! The filter only narrows recipients, by the view each message names, and
 //! never delays a message: Glue keeps its links up and partitions on channels
@@ -32,31 +35,31 @@
 //! `L`'s restart is the run's only one, which keeps at most one identity down.
 //!
 //! The report says whether the rollback staged and whether it was superseded
-//! ([`Sighting`]). A run whose rollback did not stage is vacuous; that, and a
-//! run that staged but was not superseded before the timeout, is reported and
-//! is not a failure.
+//! ([`Sighting`]). A run whose rollback did not stage is vacuous and is not a
+//! failure on its own.
 
 use super::{
-    Digest, NUM_IDENTITIES, PublicKey, RUN_TIMEOUT, Scheme,
+    Digest, NUM_IDENTITIES, PublicKey, Scheme,
     backend::{
         Any, Backend, Current, ImmutableCompact, ImmutableStandard, KeylessCompact, KeylessStandard,
     },
     input::{DatabaseKind, PruneControls, StatefulRollbackDbFuzzInput},
     invariants::EngineObservations,
+    liveness::{self, HealMode, HealNetwork, Phase, TargetPolicy},
     marshal::{Marshal, Standard},
     network::{
         Addressing, Routing, backfill_routing, broadcast_routing, certificate_routing,
         simplex_resolver_routing,
     },
-    runner::{self, CorrectEngine, NodeConfig, Outcome, Reportable, RunReport},
-    stack::{EngineChannels, RawChannels, round_robin},
+    runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
+    stack::{EngineChannels, PipelineConfig, RawChannels, round_robin},
     yielding_sync,
 };
 use commonware_codec::DecodeExt as _;
 use commonware_consensus::{
     Viewable as _,
     simplex::{elector, types::Vote},
-    types::{Epoch, Round, TermLength, View},
+    types::{Epoch, Round, TermLength, View, ViewDelta},
 };
 use commonware_cryptography::certificate::Verifier;
 use commonware_macros::select;
@@ -68,7 +71,6 @@ use commonware_utils::{
     ordered::{Quorum as _, Set},
     sync::Mutex,
 };
-use futures::future::join_all;
 use rand::RngExt as _;
 use std::{fmt, sync::Arc, time::Duration};
 
@@ -204,13 +206,15 @@ impl Roles {
 pub(super) fn leaders(
     participants: &[PublicKey],
     term_length: TermLength,
+    optimistic_views: ViewDelta,
 ) -> impl Fn(View) -> usize + use<> {
     let set: Set<PublicKey> = participants
         .iter()
         .cloned()
         .try_collect()
         .expect("public keys are unique");
-    let elector = elector::Config::<Scheme>::build(round_robin(term_length), &set);
+    let elector =
+        elector::Config::<Scheme>::build(round_robin(term_length, optimistic_views), &set);
     let participants = participants.to_vec();
     move |view| {
         let leader =
@@ -585,7 +589,11 @@ impl Reportable for RollbackReport {
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_rollback_db(input: StatefulRollbackDbFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    let controls = format!("{input:?} rollback={}", RollbackPlan::draw(&raw_bytes));
+    let controls = format!(
+        "{input:?} {} rollback={}",
+        input.pipeline(),
+        RollbackPlan::draw(&raw_bytes)
+    );
     runner::report_input(&controls, &raw_bytes, || run_stateful_rollback_db(input));
 }
 
@@ -606,25 +614,45 @@ pub fn run_stateful_rollback_db(input: StatefulRollbackDbFuzzInput) -> RollbackR
 
 fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
     let plan = RollbackPlan::draw(&input.raw_bytes);
-    let config = deterministic::Config::new().with_rng(FuzzRng::new(input.raw_bytes.clone()));
+    let pipeline = input.pipeline();
+    let mode = HealMode::Progress;
+    let window = liveness::rollback_post_gst_window(input.term_length, input.required_heights);
+    let crash_phase = if plan.crash {
+        STAGE_DEADLINE + plan.stage_delay + plan.down + runner::MAX_RESTART_WAIT
+    } else {
+        Duration::ZERO
+    };
+    let latest_gst =
+        crash_phase + liveness::ROLLBACK_FAULT_PHASE_TIMEOUT + liveness::PHASE_BOUND_MARGIN;
+    let config = deterministic::Config::new()
+        .with_rng(FuzzRng::new(input.raw_bytes.clone()))
+        .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // `L`'s engine may crash, so its syncs wait and the crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config).start(|context| run::<B>(context, input, plan))
+    deterministic::Runner::new(config)
+        .start(|context| run::<B>(context, input, plan, pipeline, mode, window))
 }
 
 async fn run<B: Backend>(
     mut context: deterministic::Context,
     input: StatefulRollbackDbFuzzInput,
     plan: RollbackPlan,
+    pipeline: PipelineConfig,
+    mode: HealMode,
+    window: Duration,
 ) -> RollbackReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let term_length = input.term_length;
-    let elector = round_robin(term_length);
+    let elector = round_robin(term_length, pipeline.optimistic_views);
     let prune = input.prune.map(PruneControls::config);
 
     let target = target_view(&plan, term_length);
     let roles = Roles::new(
-        leaders(&cluster.participants, term_length)(target),
+        leaders(
+            &cluster.participants,
+            term_length,
+            pipeline.optimistic_views,
+        )(target),
         plan.peer,
     );
     let (partition, voted) = Partition::new(&cluster.participants, roles, target, term_length);
@@ -634,7 +662,7 @@ async fn run<B: Backend>(
         .collect();
     let mut nodes = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        let mut config = NodeConfig::new(elector.clone(), prune);
+        let mut config = NodeConfig::new(elector.clone(), prune, pipeline.handoff);
         config.rollback = partition.filter(index, roles, &plan);
         nodes.push(
             CorrectEngine::<B, Standard, _>::start(&context, &cluster, index, config, node.clone())
@@ -642,50 +670,81 @@ async fn run<B: Backend>(
         );
     }
 
-    // Only heights past the target term count, so no run ends before its
-    // rollback has played out.
-    let waiters = runner::waiters(
+    // Phases 0 and 1: target term, optional leader crash/restart, and exit
+    // past `partition.last` so the view-scoped rollback filter is inert at GST.
+    if plan.crash {
+        select! {
+            _ = voted => {},
+            _ = context.sleep(STAGE_DEADLINE) => {},
+        }
+        context.sleep(plan.stage_delay).await;
+        // R12: `L`'s restart is the run's only one, so no other
+        // identity is down while `L` is.
+        assert!(
+            observations.iter().all(|node| node.restarts() == 0),
+            "R12 violated: an identity restarted before the rollback's leader"
+        );
+        runner::restart_observed_with(&context, &cluster, &mut nodes[roles.leader], plan.down)
+            .await;
+    }
+    runner::wait_for_progress(&context, liveness::ROLLBACK_FAULT_PHASE_TIMEOUT, || {
+        observations
+            .iter()
+            .any(|obs| obs.max_applied_view() > partition.last)
+    })
+    .await;
+
+    // Phase 2: heal barrier, fresh post-heal baselines, and bounded recovery.
+    // Only heights past the target term count toward `required_heights`, so no
+    // run ends before its rollback has played out. Under pruning with a leader
+    // crash, `L` can legally fall behind the marshal prune floor while down,
+    // so only the surviving 3-node quorum (`P`, `O1`, `O2`) is watched.
+    let watched: Vec<usize> = if input.prune.is_some() && plan.crash {
+        vec![roles.peer, roles.others[0], roles.others[1]]
+    } else {
+        nodes.iter().map(|node| node.engine).collect()
+    };
+    let heal = liveness::end_fault_phase(
         &context,
-        &nodes,
+        HealNetwork {
+            oracle: &cluster.oracle,
+            participants: &cluster.participants,
+            link: &runner::LINK,
+        },
+        &watched,
+        &observations,
+        mode,
+        TargetPolicy::AdvanceGlobalMax { required: 1 },
+    )
+    .await;
+    let phase = Phase {
+        failure: liveness::NO_PROGRESS_AFTER_GST,
+        name: "rollback-post-gst",
+        since: heal.at,
+        window,
+        mode,
+    };
+    let wait = liveness::wait_post_gst(
+        &context,
+        &phase,
+        &heal,
+        &observations,
         usize::from(input.required_heights),
         partition.last,
-    );
-    let outcome = {
-        let run = async {
-            if plan.crash {
-                select! {
-                    _ = voted => {},
-                    _ = context.sleep(STAGE_DEADLINE) => {},
-                }
-                context.sleep(plan.stage_delay).await;
-                // R12: `L`'s restart is the run's only one, so no other
-                // identity is down while `L` is.
-                assert!(
-                    observations.iter().all(|node| node.restarts() == 0),
-                    "R12 violated: an identity restarted before the rollback's leader"
-                );
-                nodes[roles.leader]
-                    .restart(&context, &cluster, plan.down)
-                    .await;
-            }
-            join_all(waiters).await;
-        };
-        select! {
-            _ = context.sleep(RUN_TIMEOUT) => Outcome::Timeout,
-            _ = run => Outcome::Suffix,
-        }
-    };
+        || format!(" {pipeline} rollback={plan}"),
+    )
+    .await;
 
-    let run = runner::measure(
-        TARGET,
-        outcome,
-        &nodes,
-        &observations,
-        &cluster.genesis,
-        prune,
-    );
+    let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
+    let (outcome, liveness) = wait.finish();
+    let run = runner::build_report::<B, Standard>(TARGET, pipeline, outcome, liveness, counts);
     #[cfg(test)]
-    tests::record_elections(&cluster.participants, &observations, term_length);
+    tests::record_elections(
+        &cluster.participants,
+        &observations,
+        term_length,
+        pipeline.optimistic_views,
+    );
     RollbackReport {
         run,
         plan,
@@ -772,8 +831,9 @@ mod tests {
         participants: &[PublicKey],
         observations: &[EngineObservations],
         term_length: TermLength,
+        optimistic_views: ViewDelta,
     ) {
-        let lookup = leaders(participants, term_length);
+        let lookup = leaders(participants, term_length, optimistic_views);
         let mut elections = Elections::default();
         for node in observations {
             for (view, key) in node.leaders() {
@@ -1229,5 +1289,66 @@ mod tests {
         assert!(rendered.contains("database: KeylessCompact"));
         assert!(rendered.contains("raw_bytes_len: 1024"));
         assert!(!rendered.contains("171"));
+    }
+
+    /// Live I16 controls on the rollback target: unpruned runs watch all four
+    /// nodes and fail with `I16 violated:` when one node is isolated at GST;
+    /// pruned crashing runs watch only the surviving 3-node quorum (`P`, `O1`,
+    /// `O2`), so isolating `L` at GST still passes while isolating `P` fails
+    /// with `I16 violated:`.
+    #[test]
+    fn rollback_checks_i16_and_detects_post_gst_stall() {
+        use crate::stateful::{
+            backend::plant::{self, Reported},
+            liveness::LivenessOutcome,
+        };
+
+        let unpruned = input(DatabaseKind::Any, 2, 2, None, 7);
+        let healthy = run_stateful_rollback_db(unpruned.clone());
+        assert!(healthy.measured(), "{healthy}");
+        assert!(
+            matches!(
+                healthy.run.liveness,
+                LivenessOutcome::Checked { watched: 4, .. }
+            ),
+            "{healthy}"
+        );
+
+        let message = {
+            let _planted = plant::report(Reported::StallAfterGst(0));
+            runner::failure(|| run_stateful_rollback_db(unpruned))
+        };
+        assert!(message.starts_with("I16 violated:"), "{message}");
+
+        // Pruned + crashing (`empty()` draws `plan.crash == true` and
+        // `prune == Some(AGGRESSIVE_PRUNE)`): only `P`, `O1`, `O2` are watched.
+        let pruned_crash = empty();
+        let baseline = run_stateful_rollback_db(pruned_crash.clone());
+        assert!(baseline.plan.crash, "{baseline}");
+        assert!(
+            matches!(
+                baseline.run.liveness,
+                LivenessOutcome::Checked { watched: 3, .. }
+            ),
+            "{baseline}"
+        );
+
+        let leader_stalled = {
+            let _planted = plant::report(Reported::StallAfterGst(baseline.roles.leader));
+            run_stateful_rollback_db(pruned_crash.clone())
+        };
+        assert!(
+            matches!(
+                leader_stalled.run.liveness,
+                LivenessOutcome::Checked { watched: 3, .. }
+            ),
+            "{leader_stalled}"
+        );
+
+        let peer_message = {
+            let _planted = plant::report(Reported::StallAfterGst(baseline.roles.peer));
+            runner::failure(|| run_stateful_rollback_db(pruned_crash))
+        };
+        assert!(peer_message.starts_with("I16 violated:"), "{peer_message}");
     }
 }

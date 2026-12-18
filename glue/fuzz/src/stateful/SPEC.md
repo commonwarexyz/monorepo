@@ -11,8 +11,8 @@ Used throughout this document with exactly these meanings.
 - **Stateful** — the actor defined in `glue/src/stateful/mod.rs` that maintains speculative
   database state for every pending fork above the finalized tip on behalf of an inner application.
 - **Application** — the trait in `glue/src/stateful/mod.rs` that Stateful drives: `genesis`,
-  `propose`, `verify`, `apply`, `finalized`, `sync_targets`. The system under test is Stateful's
-  handling of that trait, not the trait's implementations.
+  `prepare`, `propose`, `process`, `capture`, `finalized`, `sync_targets`. The system under test
+  is Stateful's handling of that trait, not the trait's implementations.
 - **Identity** — one signing key in the validator set. There are four.
 - **Engine** — one running node stack. There are five: three correct identities with one engine
   each, and the compromised identity with two.
@@ -52,6 +52,13 @@ Used throughout this document with exactly these meanings.
   `L`'s proposal for the target term reaches `P` alone; `P`, `O1` and `O2` supersede the term
   without it; and `L`, crashed and restarted or kept running, rejoins a chain that does not hold
   its proposal.
+- **Early handoff** — an application's response from `Application::prepare` on a term-start
+  proposal whose parent is not yet certified: `Handoff::Wait` (defer until parent certification),
+  `Handoff::Stage` (build and relay the candidate while withholding the proposer's vote), or
+  `Handoff::Vote` (build, relay, and cast the proposer's notarize vote early).
+- **Optimistic lookahead** — the elector's `optimistic_views` setting for multi-view terms, which
+  allows participants to propose and vote within a term ahead of certified ancestry. Single-view
+  terms (`Terms::rotating`) always have zero optimistic lookahead.
 
 The invariants in §8 belong to the fuzz crate. Nothing under `glue/src` or `consensus/src` is held
 to them, and nothing under those trees is modified to satisfy them.
@@ -110,6 +117,10 @@ produces, and on whether a block verifies.
   leader and one peer build speculative state for it, the other three identities finalize past
   it, and Stateful must keep that state out of the chain, whether the leader crashes and
   recovers lazily or runs on, over every adapter class and under pruning.
+- **G12 — Early handoff and optimistic lookahead.** Exercise Stateful's `prepare` handoff path
+  (`Handoff::Wait`, `Handoff::Stage`, `Handoff::Vote`) and Simplex's intra-term optimistic
+  lookahead across the cluster targets, so speculative pending-tip trees built ahead of parent
+  certification are checked under every cluster safety invariant.
 
 ## 3. Technical requirements
 
@@ -143,8 +154,42 @@ produces, and on whether a block verifies.
   sometimes does not. The two halves MUST be subject to different partitions. The message-level
   Twins logic MUST match that of `consensus/fuzz`: per-view partitions drawn from a twins scenario,
   applied by splitting each identity's channels rather than by manipulating network links.
-- **R8 — Safety only.** The feature targets safety. It MUST NOT assert liveness, and a run that
-  makes no progress MUST NOT be reported as a failure.
+- **R8 — Safety and conditional post-GST liveness.** Three cluster targets remain strictly
+  safety-only whenever adversarial faults or unhealed network degradation apply:
+  `stateful_cert_mock_twins`, `stateful_cert_mock_twins_coding`, and
+  `stateful_cert_mock_restarts_db_clog` (whenever any clog or slow plan is armed). A run of those
+  safety-only targets or modes that makes no progress MUST NOT be reported as a failure.
+  The four all-correct recovery targets (`stateful_cert_mock_restarts`,
+  `stateful_cert_mock_restarts_db`, `stateful_cert_mock_rollback_db`, and
+  `stateful_cert_mock_state_sync`) MUST assert bounded post-GST liveness (I16) following the
+  unified three-phase GST model (Phase 0 lead-in, Phase 1 fault phase, Phase 2 heal barrier with
+  in-flight drain and processing allowance, fresh `Application::finalized` baselines,
+  `TargetPolicy::AdvanceGlobalMax`, and a separate timer-derived recovery window):
+  - `restarts`, `restarts_db`, and `state_sync` assert I16 over all four nodes whenever
+    `prune == None` and no clogs or slow links are armed; pruned runs (`prune == Some(_)`) remain
+    safety-only because `PruneControls` retains only `MAX_PENDING_ACKS + 1 + retained_marshal_blocks`
+    (3 to 9 blocks), which can legally strand a restarted or late-joining node behind the prune
+    boundary.
+  - `rollback_db` asserts I16 on every run: over all four nodes when `prune == None` or `L` does
+    not crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and
+    `L` crashes (since `L` can legally fall behind the marshal prune boundary while down, whereas
+    `P`, `O1`, and `O2` never crash and hold a quorum).
+  - `restarts_db_clog` runs in `HealMode::SafetyOnly(DegradedNetwork)` whenever a non-empty clog
+    or slow plan is armed; when both plans are empty and `prune == None`, it preserves R28's
+    exact equivalence with `restarts_db` and checks I16.
+
+  Every run MUST report whether liveness was checked (including watched count, target height, and
+  simulated GST-to-target duration) or skipped with its reason; an empty eligible set is reported
+  as skipped, never passed.
+
+  Decision, 2026-12-18: narrowed R8 from universal safety-only to conditional post-GST liveness
+  (I16) on the four all-correct recovery targets using the unified three-phase GST lifecycle
+  (all four nodes on unpruned `restarts`, `restarts_db`, and `state_sync`; all four on unpruned
+  or non-crashing `rollback_db` and the surviving 3-node quorum `P`, `O1`, `O2` on pruned
+  crashing `rollback_db`), raising the `prune == None` share from 1/8 to 1/4 in the restart,
+  database-adapter, and rollback inputs. Twins and degraded `restarts_db_clog` runs stay
+  safety-only; empty-plan `restarts_db_clog` runs keep exact equivalence with `restarts_db`
+  under R28, including I16 when `prune == None`.
 - **R9 — Mock certificate scheme.** SimplexCertMock MUST be used. No real cryptography may be used
   in the signing or certificate path, because it is too slow for fuzzing.
 - **R10 — Fuzz-only implementation.** Every file changed by this feature MUST be under
@@ -175,6 +220,23 @@ produces, and on whether a block verifies.
   limits. The prefix, cluster suffix heights, and leader term length MAY vary with the fuzz input
   only within those fixed bounds. Distinct targets may use different bounds because they exercise
   different search spaces.
+
+  Decision, 2026-12-18: for the recovery targets (`restarts`, `restarts_db`, `restarts_db_clog`,
+  `rollback_db`, and `state_sync`), the Phase-2 post-GST window and the deterministic runtime
+  deadline are fixed deterministic functions of the decoded liveness mode, `term_length`,
+  `required_heights`, `restarts` (for the restart and state-sync targets), and the rollback plan's
+  crash, stage delay, and downtime (for `rollback_db`), independent of database adapter, capped by
+  a fixed per-target maximum derived from the stack timers:
+  - Twins targets: fixed `RUN_TIMEOUT` (30 s).
+  - `restarts`, `restarts_db`, `restarts_db_clog`: post-GST window at most 35.25 s (15 s in
+    `SafetyOnly`); runtime deadline at most 117.75 s (worst-case 3 restarts: 22.5 s Phase 1 +
+    35.25 s window + 60 s `DEADLINE_MARGIN`).
+  - `rollback_db`: post-GST window at most 37.25 s (including up to 2.0 s rollback term tail);
+    runtime deadline at most 123.20 s (worst-case crashing rollback: 25.95 s Phase 1 + 37.25 s
+    window + 60 s `DEADLINE_MARGIN`).
+  - `state_sync`: post-GST window at most 50.25 s (15 s in `SafetyOnly`); runtime deadline at
+    most 151.25 s (worst-case 3 restarts + joiner crash: 41.0 s Phase 1 + 50.25 s window + 60 s
+    `DEADLINE_MARGIN`).
 - **R14 — Deterministic execution.** Every target MUST reproduce the same behavior and observations
   from the same input. Scheduling and randomized choices MUST depend only on the input bytes and
   execute under the deterministic runtime, without entropy-backed randomness or wall-clock time.
@@ -246,16 +308,25 @@ produces, and on whether a block verifies.
   fuzz-controlled periodic pruning: the maintenance interval and the marshal and QMDB retention
   windows beyond the acknowledgement window, or no pruning at all. QMDB retention MUST NOT exceed
   marshal retention, which the actor asserts. The Twins targets do not prune.
+
+  Note on short inputs: in `RestartControls` and `StatefulDbRestartsFuzzInput`, the prune selector
+  sits at the fourth and fifth decoded bytes respectively and decodes an exhausted byte as `0`
+  (pruned), keeping libFuzzer's empty input on aggressive pruning while unpruned I16 runs enter
+  once inputs reach those bytes (`rollback_db` checks I16 on every run and `state_sync` defaults
+  to `prune == None` on short inputs).
 - **R25 — Late-joiner state sync.** The state-sync target MUST run three correct identities from
-  genesis and start the fourth only after they have applied a fuzz-selected number of heights,
-  requesting peer state sync. The joiner MUST discover its floor through the real `Probe` from
-  the serving nodes, sync its database set through the real p2p sync source from their resolvers,
-  and hand off to marshal-driven processing through the real Stateful actor. Every node serves
-  floors and sync operations. The input MUST control the sync batch size, an optional crash of the
-  joiner at a chosen stage of its sync and handoff, the general restart schedule over every node, and
-  pruning per R24. A restarted joiner MUST request state sync again and leave the startup plan to
-  decide: an interrupted sync resumes from its persisted floor or a newer discovered one, and a
-  completed sync is never repeated.
+  genesis and start the fourth once they have applied a fuzz-selected number of heights or the
+  lead-in cap (`LEAD_IN_TIMEOUT`, 10 s) expires, requesting peer state sync. The joiner MUST
+  discover its floor through the real `Probe` from the serving nodes, sync its database set
+  through the real p2p sync source from their resolvers, and hand off to marshal-driven processing
+  through the real Stateful actor. Every node serves floors and sync operations. The input MUST
+  control the sync batch size, an optional crash of the joiner at a chosen stage of its sync and
+  handoff, the general restart schedule over every node, and pruning per R24. A restarted joiner
+  MUST request state sync again and leave the startup plan to decide: an interrupted sync resumes
+  from its persisted floor or a newer discovered one, and a completed sync is never repeated.
+
+  Decision, 2026-12-18: capped Phase 0 lead-in at `LEAD_IN_TIMEOUT` (10 s) so the joiner starts
+  and Phase 1 stays bounded for I16 even if the serving nodes stall before reaching `join_after`.
 - **R26 — Database-set state sync.** The database-set target MUST drive a `DatabaseSet` through
   `StateSyncSet::sync`, `prune`, `init` at the anchor, and re-execution with no consensus above
   it. A serving set of the selected shape applies a tape-driven history and serves the sync
@@ -276,14 +347,15 @@ produces, and on whether a block verifies.
   engines compute it. Over the views of the target term, `L`'s messages MUST reach `P` alone, so
   its proposal reaches at most two identities, below the quorum of three. The partition is an
   environment fault: it drops messages and never delays, alters or redirects one, and it takes
-  the view from the message (§11). R8, R12 and R16 apply unchanged:
-  - no progress is asserted;
+  the view from the message (§11). R8, R12 and R16 apply:
+  - post-GST liveness (I16) applies on every run: over all four nodes when `prune == None` or
+    `L` does not crash, and over the surviving 3-node quorum (`P`, `O1`, `O2`) when
+    `prune == Some(_)` and `L` crashes;
   - all four identities are correct, and `L`'s restart is the run's only one;
   - the plan and the partition are re-derived in `glue/fuzz`.
 
   Every run MUST report whether its rollback staged and whether it was superseded. A run whose
-  rollback did not stage is vacuous. A vacuous run, and a run that staged but was not superseded
-  before the timeout, are reported and are not failures.
+  rollback did not stage is vacuous and is not a failure on its own.
 - **R28 — Clogs and slow links.** The clogged database-adapter target MUST run the
   database-adapter target's run (§7.2) with two time-based environment faults at the channel
   layer, drawn from its input (§7.7):
@@ -297,13 +369,42 @@ produces, and on whether a block verifies.
   These are the only faults that change delivery by time rather than by the view a message names.
   No other target arms them: the Twins targets and the rollback target keep their view-derived
   routing (§11). R8, R12 and R16's exception apply:
-  - no progress is asserted;
+  - no progress is asserted whenever a clog or slow plan is armed; when both plans are empty and
+    `prune == None`, the run is identical to the database-adapter target and asserts I16
+    (Decision, 2026-12-18: preserve exact equivalence with the database-adapter target under R28
+    since every degraded-network reason requires a non-empty plan);
   - all four identities are correct, and at most one is down at a time;
   - the faults are the consensus fuzzers' own (R16).
 
   Every run MUST report how many messages a clog held and how many links the slow plan changed. A
   run whose plans held or slowed nothing is not a failure and is not unmeasured: a clog can start
   after a fast run has ended.
+- **R29 — Early handoff and optimistic lookahead.** Every cluster target (§7.1, §7.2, §7.4, §7.6,
+  §7.7) MUST draw one deterministic per-run pipeline configuration from a tagged byte stream
+  seeded by the run's decoded structured knobs followed by its byte tape (each byte XORed with a
+  fixed tag distinct from the rollback plan's tag), keeping every existing structured input layout
+  unchanged while ensuring short inputs whose tape falls back to `[0]` still vary across handoff
+  decisions and optimistic lookahead values.
+  - The configuration chooses one handoff decision uniformly from `Handoff::Wait`,
+    `Handoff::Stage`, and `Handoff::Vote`, and one optimistic intra-term lookahead
+    (`optimistic_views`): zero when `term_length == 1`, and sampled over `0..=term_length + 2`
+    when `term_length > 1`. The maximum sampled lookahead MUST stay within the coding shard
+    engine's commitment-record bound (`records >= 2 * (max(1, optimistic_views) + 2)`).
+  - Every correct node and the Twins primary half MUST receive the same handoff decision and
+    elector lookahead (P1).
+  - `CorrectApp::prepare` MUST return `Handoff::Wait` immediately when the run's decision is
+    `Wait`, and otherwise reuse `CorrectApp::propose` and wrap any built proposal in that decision
+    (returning `Handoff::Wait` if `propose` declines).
+  - `FaultyApp::prepare` MUST return `Handoff::Wait` immediately when the run's decision is `Wait`,
+    and otherwise reuse `FaultyApp::propose` and wrap any built proposal in that decision, so
+    `DeclineProposal` maps to `Handoff::Wait` and `DivergentProposal` produces a
+    commitment-consistent divergent block inside A2 and A3.
+  - Every cluster safety invariant (I1-I4, I9, I10, I12-I15) MUST remain active without weakening
+    under all handoff decisions and lookahead values.
+
+  Decision, 2026-12-18: cluster targets sample per-run early handoff and optimistic lookahead from
+  a tagged stream rather than fixing `Handoff::Wait` and zero lookahead, so Stateful's `prepare`
+  and multi-view speculative pending-state paths are exercised.
 
 ## 4. Properties
 
@@ -311,10 +412,10 @@ The feature must exhibit the following qualitative guarantees. These are the aud
 criteria; the checkable predicates are enumerated in §8.
 
 - **P1 — Correct-node symmetry.** Within each cluster run, every correct node runs the same
-  application, stack, and selected database configuration. Any divergence among them is therefore
-  attributable to the exercised system rather than a distinguishing harness setting. This
-  property does not apply to the probe target, whose source finalizations are intentionally
-  fuzz-controlled under R21.
+  application, stack, handoff decision, elector lookahead, and selected database configuration. Any
+  divergence among them is therefore attributable to the exercised system rather than a
+  distinguishing harness setting. This property does not apply to the probe target, whose source
+  finalizations are intentionally fuzz-controlled under R21.
 - **P2 — Uniform per-target bounds.** See R13.
 - **P3 — Adversary confinement.** For the Twins, restart, and rollback targets, see R5-R7, R12,
   and R27. Probe adversarial input is confined to the public boundaries and controls listed in
@@ -334,8 +435,10 @@ criteria; the checkable predicates are enumerated in §8.
   7.1), a control decoded before their fault controls, where they had a fixed prefix of three
   rounds, and their run end counts past the script's last round (7.1, step 4). Adding the
   rollback target MUST likewise leave every existing target's decoding, topology, scheduling,
-  fault model, safety predicates and pinned measurements unchanged. No corpus compatibility is
-  promised: no corpus is kept, and every campaign starts from an empty corpus.
+  fault model, safety predicates and pinned measurements unchanged. Drawing the per-run pipeline
+  configuration of R29 from a tagged stream preserves every target's structured input decoding
+  while extending the exercised execution modes across the cluster targets. No corpus compatibility
+  is promised: no corpus is kept, and every campaign starts from an empty corpus.
 
 ## 5. Files and interfaces
 
@@ -368,6 +471,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   from it, the hooks through which the network and the channels take them, and its report.
 - `runner.rs` — deterministic cluster execution and measurement shared by the Twins, restart,
   database-adapter, and rollback targets.
+- `liveness.rs` — the unified three-phase GST heal barrier, fresh `Application::finalized`
+  baseline capture, target policy, timer-aware post-GST recovery window, and I16 progress gate.
 - `invariants.rs` — the checks in §8.
 
 ### 5.2 Fuzz targets
@@ -437,12 +542,16 @@ target contains none either: its partition and its leader's crash are environmen
   - decline to resolve a verification, which the trait defines as abstention;
   - decline to build a proposal.
 
-  Which of these is armed, and how often, MUST be derived from the run's input tape.
-- **A3 — Excluded deviations.** The faulty application MUST NOT return a proposal whose
-  commitments disagree with its merkleized result, and MUST NOT return a replay result that
-  disagrees with the block being replayed. Both are documented as conditions under which Stateful
-  panics deliberately. Admitting them would require allowlisting panics on the compromised
-  identity, which would weaken I4 for every run in the corpus. They are recorded in §9.
+  Which of these is armed, and how often, MUST be derived from the run's input tape. On
+  `Application::prepare`, the faulty application reuses `propose` when the run's handoff decision
+  is not `Handoff::Wait`, so declining a proposal returns `Handoff::Wait` and a divergent proposal
+  is wrapped in the run's handoff decision with matching commitments.
+- **A3 — Excluded deviations.** The faulty application MUST NOT return a proposal (from either
+  `propose` or `prepare`) whose commitments disagree with its merkleized result, and MUST NOT
+  return a replay result that disagrees with the block being replayed. Both are documented as
+  conditions under which Stateful panics deliberately. Admitting them would require allowlisting
+  panics on the compromised identity, which would weaken I4 for every run in the corpus. They are
+  recorded in §9.
 - **A4 — Non-shadowing.** The two layers act on disjoint surfaces: A1 decides who hears a message,
   A2 decides what the secondary half's application computes. The primary half runs the correct
   application, so the pair's disagreement is genuine application-level equivocation under one
@@ -458,7 +567,12 @@ send one to an identity the engine did not address.
 
 ## 7. Run structures
 
-Every target MUST use its bounded, deterministic structure below.
+Every target MUST use its bounded, deterministic structure below. Every cluster target (§7.1,
+§7.2, §7.4, §7.6, §7.7) draws its per-run handoff decision and optimistic lookahead per R29 and
+installs them on every engine. In the Twins targets, the fallback elector inside the scripted
+elector carries the run's optimistic lookahead. In the rollback target, the target-term filter
+covers every view of the target term, so early handoffs at the target view and optimistic
+proposals within the target term are confined to `P` alike.
 
 ### 7.1 Twins
 
@@ -487,22 +601,29 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 1. **Setup.** Four correct identities are constructed. The restart target uses its existing
    database configuration; the restart-based database-adapter target uses the backend selected by
    its structured input.
-2. **Execution and restarts.** Correct nodes execute the real stack, pruning per the input (R24),
-   while a bounded schedule crashes and restarts at most one identity at a time. Storage
+2. **Execution and restarts (Phases 0 and 1).** Correct nodes execute the real stack on the
+   baseline full-mesh `LINK`, pruning per the input (R24, with `prune == None` drawn in 1/4 of
+   inputs), while a bounded schedule crashes and restarts at most one identity at a time. Storage
    partitions are retained, forcing reconciliation and lazy recovery. Each restart is paced by
    its victim's progress rather than by time: an event drawn with a delay of 50 to 800 ms
    restarts its victim once the victim has applied one to four heights (one per 200 ms of the
    delay past 50 ms) above the highest it had applied, across restarts, when the event before it
    ended, or after 3 s when it has not, so a stalled node never hangs the run. The schedule then waits, for at most 3 s,
    until the restarted node has recorded its new start, so the checks of that start (I10, I13)
-   see every restart, even one paced past the run's goal.
+   see every restart, even one paced past the run's goal. The completion of all scheduled restarts
+   is the run's GST.
    Every run reports how many of its restarts met a victim with state from its current start: it
    had been delivered a block above genesis (applied or still in flight) or applied a height since
    that start, or that start chose peer state sync.
-3. **Measurement.** The run ends when every correct node applies the required heights or the bounded
-   timeout expires. I1-I4 and I9 are checked using the same observations and predicates as
-   before, and I14 for every adapter but the compact ones. A stalled run is not a liveness
-   failure.
+3. **Post-GST recovery and measurement (Phase 2).** At GST, if `prune == None` and no clogs or
+   slow links are armed, the driver waits for pre-GST in-flight messages (`longest_latency(&LINK)`)
+   plus `PROCESSING_ALLOWANCE`, reads fresh per-node `max_applied` baselines from
+   `Application::finalized`, and requires every node to advance to
+   `max(global_max + 1, required_heights)` within the timer-aware post-GST recovery window (I16).
+   Otherwise the driver runs a bounded safety-only tail until every node applies the required
+   heights or the tail cap expires, reporting `LivenessOutcome::Skipped` with its reason and never
+   failing on timeout. I1-I4 and I9 are checked using the same observations and predicates as
+   before, and I14 for every adapter but the compact ones.
 4. **Durability.** Every storage sync of an engine waits 16 scheduler turns before it reaches
    storage, so a crash can land while one is in flight; a restart aborts the engine and awaits its
    task before the partitions reopen; I13 is checked.
@@ -523,21 +644,29 @@ Twins observations MUST be keyed by engine because the compromised halves share 
 
 1. **Setup.** Four correct identities are constructed over the representative `any` adapter, with
    pruning per the input. Three start at genesis; every engine owns a probe channel and serves
-   floors once its marshal is attached.
-2. **Join.** Once the first serving node has applied the input's join height, the fourth engine
-   starts requesting peer state sync (R25). Its probe subscribes for a floor, the plan attaches
-   it, the database set syncs from the serving nodes' resolvers, and the actor hands off.
-3. **Crashes.** If the input names a joiner crash, its steps pick the stage of the joiner's life
-   it meets: below 14 steps, during its sync, that many steps of 10 ms after it started, so an
-   in-flight sync is interrupted and resumed; below 28, at its handoff, its first applied height;
-   from 28 on, once it has applied two to five heights, at most one fewer than the run requires
-   (at once, during the sync, when the run requires one height). A stage the joiner has not
-   reached within 3 s crashes it where it is. The general restart schedule then runs over every
-   node, paced as in §7.2.
-4. **Measurement.** The run ends when every node, the joiner included, has applied the required
-   heights, or the bounded timeout expires. I1-I4, I9, I10, and I14 are checked. The joiner's
-   first read-back, at the height above its sync anchor, reads every key the sync brought in. A
-   joiner whose sync stalls because the serving nodes pruned what it needed is a healthy timeout.
+   floors once its marshal is attached. Sync concurrency inherits
+   `SYNC_CONFIG.max_outstanding_requests` (8), like the other Glue configurations, while
+   `fetch_batch_size` and `apply_batch_size` come from `sync_batch`.
+2. **Join (Phase 0).** Once the first serving node has applied the input's join height (or the
+   lead-in timer expires), the fourth engine starts requesting peer state sync (R25). Its probe
+   subscribes for a floor, the plan attaches it, the database set syncs from the serving nodes'
+   resolvers, and the actor hands off.
+3. **Crashes (Phase 1).** If the input names a joiner crash, its steps pick the stage of the
+   joiner's life it meets: below 14 steps, during its sync, that many steps of 10 ms after it
+   started, so an in-flight sync is interrupted and resumed; below 28, at its handoff, its first
+   applied height; from 28 on, once it has applied two to five heights, at most one fewer than
+   the run requires (at once, during the sync, when the run requires one height). A stage the
+   joiner has not reached within 3 s crashes it where it is. The general restart schedule then
+   runs over every node, paced as in §7.2. The completion of all scheduled crashes is GST.
+4. **Post-GST recovery and measurement (Phase 2).** When `prune == None`, the driver enters
+   `HealMode::Progress`: it waits `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh
+   per-node `max_applied` baselines, and requires every node (the joiner included) to reach
+   `max(global_max + 1, required_heights)` and apply `required_heights` heights itself within the
+   timer-aware sync recovery window (I16). When `prune == Some(_)`, the driver runs a bounded
+   safety-only tail and reports `LivenessOutcome::Skipped(PruneEnabled)`: a joiner whose sync or
+   backfill stalls because the serving nodes pruned what it needed is a healthy timeout. I1-I4,
+   I9, I10, and I14 are checked. The joiner's first read-back, at the height above its sync
+   anchor, reads every key the sync brought in.
 5. **Durability.** As in §7.2: syncs wait 16 scheduler turns, a restart awaits the aborted
    engine, and I13 is checked.
 
@@ -601,21 +730,35 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    addressed, so that `O1` and `O2` collect the votes that nullify the term themselves rather
    than only through `P`'s nullification certificate. A peer verifies a proposal only
    from the leader's own notarize vote, so the proposal reaches at most `L` and `P`.
-3. **Supersede.** `P`, `O1` and `O2` nullify the target term (a nullification covers the rest
-   of its term) and finalize past it. If the plan crashes `L`, the harness:
+3. **Supersede (Phase 1).** `P`, `O1` and `O2` nullify the target term (a nullification covers the
+   rest of its term) and finalize past it. If the plan crashes `L`, the harness:
    1. waits until `L` sends its notarize vote for `v`, or until a bounded deadline passes;
    2. waits the decoded stage delay, which is below the leader timeout;
    3. aborts `L`'s engine and awaits its task;
    4. waits the decoded downtime;
-   5. restarts `L` on its retained storage, under the same filter.
+   5. restarts `L` on its retained storage, under the same filter, and waits for its new start to
+      be recorded (at most 3 s).
 
    Syncs wait as in §7.2 step 4, so the abort may land in one. The runtime is never crashed
-   whole, so no write tears. If the plan does not crash `L`, `L` keeps running: it is apart
-   from `O1` and `O2` only for the views of the target term.
-4. **Measurement.** The run ends when every node has applied the required heights in views
-   after the target term, or when the bounded timeout expires. I1-I4, I9 and I13 are checked as
-   in §7.2, and I14 for every adapter but the compact ones. A stalled run is not a liveness
-   failure.
+   whole, so no write tears. After `L` restarts (or immediately when the plan does not crash `L`),
+   Phase 1 ends once any node applies a height in a view after the target term or the fault-phase
+   cap (`ROLLBACK_FAULT_PHASE_TIMEOUT`, 10 s) expires. If a node passed the target term, the
+   view-scoped rollback filter is inert on all later views; if the cap expired first, the
+   remainder of the target term plays out inside the post-GST window (where `P`, `O1`, and `O2`
+   still hold a 3-of-4 quorum). The end of Phase 1 is GST.
+
+   Decision, 2026-12-18: `rollback_db` still enters Phase-2 I16 when Phase 1 exits on its 10 s
+   cap without passing the target term, because `P`'s nullify votes and certificates and all
+   traffic from `O1` and `O2` remain unfiltered (a 3-of-4 quorum), so staying inside the target
+   term past the cap plus the post-GST window is the deadlock the rollback target exists to catch.
+4. **Post-GST recovery and measurement (Phase 2).** The driver enters `HealMode::Progress`,
+   watching all four nodes when `prune == None` or `L` did not crash, and watching the surviving
+   3-node quorum (`P`, `O1`, `O2`) when `prune == Some(_)` and `L` crashed. It waits
+   `longest_latency(&LINK)` plus `PROCESSING_ALLOWANCE`, reads fresh per-node `max_applied`
+   baselines, and requires every watched node to advance strictly above `global_max` and apply
+   `required_heights` distinct heights in views after the target term within the timer-derived
+   post-GST recovery window (I16). I1-I4, I9 and I13 are checked over all four nodes as in §7.2,
+   and I14 for every adapter but the compact ones.
 5. **Report.** The rollback **staged** if all of these hold:
    - `L` sent its notarize vote for a proposal of `v`;
    - `P`'s application accepted that proposal;
@@ -655,8 +798,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
    the node's channels behind the same clogs. No other link change happens in the run, so a
    spell never meets another one.
 3. **Measurement.** As in §7.2: I1-I4, I9 and I13 are checked, and I14 for every adapter but the
-   compact ones. I15 is checked before each restart and at the measurement point. A stalled run
-   is not a liveness failure.
+   compact ones. I15 is checked before each restart and at the measurement point. Whenever a
+   non-empty clog or slow plan is armed, Phase 2 runs in `HealMode::SafetyOnly(DegradedNetwork)`:
+   a stalled run is not a liveness failure. When both plans are empty, the run behaves identically
+   to the database-adapter target on the same input.
 4. **Report.** The run's report, plus the messages the clogs held and the links the slow plan
    changed (class links and spell links).
 
@@ -673,7 +818,10 @@ rollback targets. I14 applies to correct nodes in the Twins, restart, database-a
 state-sync, and rollback targets whose adapter is `any`, `current`, immutable standard, or
 keyless standard, and to the members of those adapters in the database-set target. The compact
 adapters support no historical reads (R19), so they read nothing. I15 applies to the correct nodes
-of the clogged database-adapter target.
+of the clogged database-adapter target. I16 applies to all four correct nodes of the restart,
+database-adapter, and state-sync targets when `prune == None` and no clogs or slow links are
+armed, and to `rollback_db` on every run (all four nodes when `prune == None` or `!plan.crash`;
+the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.crash`).
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -839,12 +987,65 @@ of the clogged database-adapter target.
   is quota-bound (every sender goes through the simulated network's quota, and every fault layer
   between the network and the receiver releases what it holds paced, at most one message per
   poll). The target keeps both: the only such mailbox is each node's buffered broadcast engine's,
-  every node is correct and sends about one block per view, far below the mailbox's capacity, a
-  clog releases what it holds paced, and a slow link or spell changes only the simulated
-  network's links.
+  every node is correct and sends about one block per view (even with early handoff and bounded
+  optimistic lookahead), far below the mailbox's capacity, a clog releases what it holds paced, and
+  a slow link or spell changes only the simulated network's links.
 
   Decision, 2026-12-13: added I15 for the clogged database-adapter target, with the precondition
   above, after a clogged run dropped decoded messages that a clog released in one poll.
+
+- **I16 — Post-GST liveness.** In the restart, database-adapter, and state-sync targets whenever
+  `prune == None` and no clogs or slow links are armed (all four nodes), and in the rollback target
+  on every run (all four nodes when `prune == None` or `!plan.crash`, and `P`, `O1`, `O2` when
+  `prune == Some(_)` and `plan.crash`), every eligible correct node MUST make fresh applied-state
+  progress after Phase 1 completes (GST) within the target's timer-derived post-GST recovery
+  window.
+  - **Completed heal and fresh baselines.** At GST (zero nodes down, all scheduled restarts
+    recorded, baseline full-mesh `LINK` intact), the driver waits `longest_latency(&LINK)`
+    (`LINK.latency + 14 * LINK.jitter`, 24 ms) for pre-GST in-flight messages to cross their links
+    plus `PROCESSING_ALLOWANCE` (100 ms) for engines to apply any pre-GST finalizations. Both waits
+    count inside the post-GST window. It then reads each watched node's `max_applied` from
+    `EngineObservations`, which is recorded strictly inside `Application::finalized` after database
+    batch application (never from marshal delivery or tip notifications).
+  - **Fresh target.** Every watched node MUST advance to at least `max(global_max + 1, required)`
+    where `global_max` is the highest post-heal baseline across watched nodes, and satisfy the
+    target's `required_heights` count past `scripted_through` (or above its sync anchor for a late
+    joiner).
+  - **Timer-derived window and runtime margin.** The post-GST window is separate from Phase 1 and
+    is computed directly in `liveness.rs` from `stack.rs` timer constants:
+    - rotating base (`term_length == 1`): `3 * (LEADER_TIMEOUT + CERTIFICATION_TIMEOUT + SKIP_TIMEOUT + FETCH_TIMEOUT + RESOLVER_TIMEOUT)` = 11.25 s;
+    - stable base (`term_length > 1`): rotating base `+ 3 * TERM_STALL_TIMEOUT` = 20.25 s;
+    - per-height allowance: `2 * (LEADER_TIMEOUT + CERTIFICATION_TIMEOUT)` = 1.5 s per required
+      height;
+    - rollback term-tail allowance: `term_length * (LEADER_TIMEOUT + TIMEOUT_RETRY)` = 0.5 s to
+      2.0 s, covering nullification of any remaining target-term views when Phase 1 exits on its
+      cap;
+    - state-sync extra allowance: `6 * PROBE_RETRY + 24 * RESOLVER_TIMEOUT` = 15 s.
+    Unlike the Simplex unified GST model's 300 s floor (which covers multi-second slow links and
+    partition recovery with longer timeouts), Glue runs a 10 ms / 1 ms full-mesh healthy network
+    after GST with a 3 s maximum timer (`TERM_STALL_TIMEOUT`); deriving the window from those
+    timers keeps recovery margins wide while keeping planted-stall and timeout bounds tight.
+    Across local empty-corpus and wide-length replays (434 checked runs total), the largest
+    observed simulated GST-to-target duration was 0.85 s on `restarts`, 0.83 s on `restarts_db`,
+    1.04 s on `rollback_db`, and 1.54 s on `state_sync` (leaving at least a 12x margin below the
+    corresponding 12.75 s to 50.25 s post-GST windows). The deterministic runtime deadline lies
+    `DEADLINE_MARGIN` (60 s) past the end of the worst-case Phase 1 plus post-GST window so an
+    I16 panic precedes any runtime timeout.
+  - **Failure reporting and explicit unmeasured outcomes.** Missing the window panics with
+    `I16 violated: glue: no progress after GST within <window>: phase=<name>;` followed by each
+    watched node's `node<i>={baseline=.. target=.. current=..}` and the run's pipeline (and
+    rollback) configuration. The panic is raised only after end-of-run safety checks (I9, I10,
+    I13, I1-I3, I14, and I15 where armed) complete, so any safety violation on a stalled run fails
+    with its own invariant ID first. Passing runs record
+    `LivenessOutcome::Checked { watched, target, elapsed }`. Runs excluded by contract
+    (safety-only targets, `prune == Some(_)` on restarts/state-sync, armed clogs or slow links,
+    skipped runs, or an empty watch set) MUST record `LivenessOutcome::Skipped(reason)` on
+    `RunReport` rather than claiming a liveness pass.
+
+  Decision, 2026-12-18: added I16 under the unified three-phase GST model for all-correct recovery
+  runs (all four nodes on unpruned restarts/state-sync and unpruned or non-crashing rollback;
+  surviving 3-node quorum on pruned crashing rollback) while keeping Twins, degraded clogged/slow
+  runs, and pruned restarts/state-sync safety-only.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -854,13 +1055,19 @@ no exclusion may be introduced in code.
 
 - **Fuzzers for all components of the glue.** This feature covers the Stateful module only.
 - **100% coverage.**
-- **Liveness.** Excluded by R8. No progress requirement is asserted, and a stalled run is healthy.
+- **Unconditional liveness.** Twins targets (`prefix == None`, active `FaultyApp`, early handoff
+  under a Byzantine outgoing leader), clogged/slow runs (`stateful_cert_mock_restarts_db_clog` with
+  non-empty plans and no GST heal), pruned restart and state-sync runs (`prune == Some(_)`, where
+  `PruneControls` can legally prune blocks or QMDB operations a restarted or late-joining node
+  needs), and the crashed leader `L` in a pruned crashing rollback run remain excluded from I16
+  per R8; stalled runs there are healthy.
 - **Contract-violating application faults.** Proposals whose commitments disagree with their
   merkleized result, and replays that disagree with the block replayed, are excluded by A3.
 - **Restarting the compromised identity.** Excluded by R12.
-- **Progress after a rollback.** Excluded by R8. A run whose rollback did not stage is reported
-  as vacuous; neither it nor a run that staged but was not superseded before the timeout is a
-  failure.
+- **Requiring a rollback to stage, or requiring a crashed pruned leader to recover.** A run whose
+  rollback did not stage is reported as vacuous and is not a failure on its own. When a rollback
+  run prunes and crashes `L`, `L` is excluded from I16 while the surviving 3-node quorum (`P`,
+  `O1`, `O2`) remains held to I16.
 - **Delayed delivery in the rollback target.** The rollback partition drops. It never holds a
   message to deliver it at the rejoin: that would route by time rather than by the message's
   view (§11). The consensus rollback targets in `consensus/fuzz/experimental` cover held stale
@@ -878,9 +1085,11 @@ no exclusion may be introduced in code.
   database-set target syncs, prunes, and reopens tuple sets with no consensus above them.
 - **Pruning in the Twins targets.** The restart, database-adapter, state-sync, and rollback
   targets prune per R24.
-- **Liveness of the late joiner.** A joiner whose sync never completes, because its serving
-  nodes pruned the operations it needs or because the run ends first, is a healthy timeout. Only
-  the database-set target's bounded convergence check (§7.5) asserts progress.
+- **Liveness of a pruned late joiner.** When `prune == Some(_)`, a joiner whose sync or backfill
+  stalls because its serving nodes pruned the operations or marshal blocks it needs is a healthy
+  timeout (`LivenessOutcome::Skipped(PruneEnabled)`). When `prune == None`, the late joiner and
+  serving nodes are held to I16. The database-set target's bounded convergence check (§7.5)
+  continues to assert progress without consensus.
 - **Real cryptography and non-deterministic runtimes.** Excluded by R9 and R14.
 - **Modifying any file outside `glue/fuzz/`.** Excluded by R10.
 
@@ -925,7 +1134,11 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
    Each explicit plan runs with pruning, holds messages, slows links by class, installs spells,
    and restarts nodes. Each reads state back (I14), except over the compact adapters, which have
    none to read. The plan over `any` also moves its oldest retained height. A run without plans
-   measures exactly what the database-adapter target measures on the same input.
+   measures exactly what the database-adapter target measures on the same input. Unit tests and
+   controls verify that the tagged pipeline stream reaches every handoff decision and lookahead
+   range, that `round_robin` and `Scripted` propagate optimistic lookahead into `Terms`, and that
+   `CorrectApp::prepare` and `FaultyApp::prepare` return early handoffs while keeping faulty
+   deviations inside A2 and A3.
 
 6. **The fuzz targets build.**
    `cargo +nightly fuzz build --fuzz-dir glue/fuzz <target>` completes with no warnings and no
@@ -1001,6 +1214,15 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      height it applied.
    - I15: every held receiver reports a capacity of 2, and a clog's release frees everything
      it holds in one poll; the same run with the release paced passes at that capacity.
+   - I16: one eligible node is isolated at GST by removing all of its links right at the heal
+     barrier; on unpruned restart, state-sync, and rollback runs the driver panics with
+     `I16 violated`, and when a workload fault (I14) is planted on the same stalled unpruned
+     restart run, `I14 violated` fires before `I16 violated`. On restart and state-sync runs with
+     pruning enabled (and on clogged runs with clogs or slow links armed), the run passes without
+     panicking and reports `LivenessOutcome::Skipped`; the database-adapter target shares
+     `restarts::execute` and is covered by both the restart control and live equivalence tests. On
+     a pruned crashing rollback run, isolating the crashed leader `L` at GST still passes with
+     `LivenessOutcome::Checked { watched: 3, .. }` while isolating `P` panics with `I16 violated`.
    - I7, I8, I12: the probe records a finalization floor one view above the one it sampled,
      leaves the first block it places unrecorded, or records the first message it takes as
      blocked as well; the probe and the database resolver each measure one payload one byte over
@@ -1016,14 +1238,16 @@ reference implementation and may change without amending this document.
 
 - **Correct application.** It MUST be a pure function of the context, ancestry and batches it is
   given, with all mutable state carried in those batches, so that clones invoked concurrently
-  agree. It MUST commit to its execution result in the block it proposes and MUST reject a block
-  whose committed state disagrees with the result of executing it. R5's agreement property then
-  holds by construction of the harness, which is what makes a violation of I3 a glue defect rather
-  than a harness defect.
+  agree. It MUST commit to its execution result in the block it proposes (in both `propose` and
+  `prepare`) and MUST reject a block whose committed state disagrees with the result of executing
+  it. Its `prepare` decision MUST be a deterministic per-run `Handoff<()>` value shared across all
+  correct nodes (P1, R29). R5's agreement property then holds by construction of the harness, which
+  is what makes a violation of I3 a glue defect rather than a harness defect.
 - **Faulty application.** Its fault decisions MUST derive solely from the run's input tape, never
   from wall-clock time, task scheduling order, addresses, or iteration order over an unordered
-  collection. It MUST be confined to the secondary half; sharing an instance or a fault schedule
-  with any other engine is a defect under P3.
+  collection. Its `prepare` MUST reuse its `propose` under the run's handoff decision so every
+  prepared block stays within A2 and A3. It MUST be confined to the secondary half; sharing an
+  instance or a fault schedule with any other engine is a defect under P3.
 - **Channel splitting.** Every channel carrying view-addressable traffic MUST be split, and the
   split MUST derive the view from the message itself rather than from ambient state, so that
   routing a message never depends on when it is routed. Channels whose traffic carries no

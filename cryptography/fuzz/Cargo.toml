@@ -22,14 +22,19 @@ blst = { workspace = true, features = ["no-threads"] }
 bytes.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std", "arbitrary", "fuzz"] }
+commonware-cryptography-aes = { workspace = true, features = ["std"] }
+commonware-cryptography-blake3 = { workspace = true, features = ["std"] }
 commonware-cryptography-crc = { workspace = true, features = ["fuzz"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std", "arbitrary"] }
+commonware-cryptography-keccak = { workspace = true, features = ["std"] }
+commonware-cryptography-sha2 = { workspace = true, features = ["std"] }
 commonware-cryptography-slh-dsa = { workspace = true, features = ["std", "arbitrary"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std", "arbitrary"] }
 commonware-formatting = { workspace = true, features = ["std"] }
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["std", "test-utils"] }
 commonware-runtime.workspace = true
+commonware-simd = { workspace = true, features = ["std"] }
 commonware-utils = { workspace = true, features = ["std", "arbitrary"] }
 ed25519-consensus.workspace = true
 fn-dsa-comm = "=0.4.0"
@@ -354,6 +359,48 @@ bench = false
 [[bin]]
 name = "wots_c_consensus"
 path = "fuzz_targets/wots_c_consensus.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aes_operations"
+path = "fuzz_targets/aes_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "blake3_operations"
+path = "fuzz_targets/blake3_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sha2_operations"
+path = "fuzz_targets/sha2_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sha3_256_operations"
+path = "fuzz_targets/sha3_256_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "secp256r1_operations"
+path = "fuzz_targets/secp256r1_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bls12381_scheme_operations"
+path = "fuzz_targets/bls12381_scheme_operations.rs"
 test = false
 doc = false
 bench = false

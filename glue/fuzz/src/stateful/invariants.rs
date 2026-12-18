@@ -72,6 +72,9 @@ struct Records {
     folds: Vec<StateFold>,
     /// Subscribers woken when a height is applied and committed.
     waiters: Vec<mpsc::UnboundedSender<(Height, View)>>,
+    /// Early handoff proposals (`Handoff::Stage` or `Handoff::Vote`) built in
+    /// `Application::prepare`.
+    prepared_handoffs: usize,
     /// The leader each delivered block's consensus context names, by view.
     #[cfg(all(test, feature = "stateful-cert-mock-rollback-db"))]
     leaders: BTreeMap<View, super::PublicKey>,
@@ -173,6 +176,19 @@ impl EngineObservations {
             .verdicts
             .get(digest)
             .map(|verdicts| verdicts.accepted)
+    }
+
+    /// The highest view of any height this engine applied, or `View::zero()`
+    /// before its first application.
+    #[cfg(feature = "stateful-cert-mock-rollback-db")]
+    pub(super) fn max_applied_view(&self) -> View {
+        self.0
+            .lock()
+            .applied
+            .iter()
+            .map(|(_, view)| *view)
+            .max()
+            .unwrap_or_else(View::zero)
     }
 
     /// The views of the heights this engine applied, in order, repeats
@@ -292,6 +308,14 @@ impl EngineObservations {
             Event::Startup(startup) => startup.should_sync,
             Event::Delivered(..) | Event::Applied(_) => false,
         })
+    }
+
+    pub(super) fn record_prepared(&self) {
+        self.0.lock().prepared_handoffs += 1;
+    }
+
+    pub(super) fn prepared_handoffs(&self) -> usize {
+        self.0.lock().prepared_handoffs
     }
 
     pub(super) fn restarts(&self) -> usize {
@@ -481,6 +505,9 @@ pub struct Counts {
     pub fold_checks: Option<usize>,
     /// Keys those read-backs read.
     pub fold_keys: usize,
+    /// Early handoff proposals (`Handoff::Stage` or `Handoff::Vote`) built by
+    /// correct nodes in `Application::prepare`.
+    pub prepared_handoffs: usize,
 }
 
 impl Counts {
@@ -1633,6 +1660,7 @@ mod tests {
             live_restarts: 0,
             fold_checks: None,
             fold_keys: 0,
+            prepared_handoffs: 0,
         };
         assert!(!counts.measured());
     }
@@ -1826,6 +1854,7 @@ mod tests {
             live_restarts: 0,
             fold_checks,
             fold_keys: 0,
+            prepared_handoffs: 0,
         };
         assert!(!counts(Some(0)).measured());
         assert!(counts(Some(1)).measured());
