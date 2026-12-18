@@ -251,7 +251,7 @@ where
                     continue;
                 }
 
-                // Check the handshake rate limits and the number of ongoing handshakes
+                // Only connections that pass both IP checks count toward the handshake limits
                 let Some(reservation) = self.handshake_limiter.try_acquire(ip) else {
                     continue;
                 };
@@ -407,8 +407,8 @@ mod tests {
         });
     }
 
-    /// Dials the listener twice with a subnet quota of one. Both dials pass the listener's IP
-    /// checks, so neither is blocked and the second is rate-limited under the subnet quota only.
+    /// Dials twice with a subnet quota of one. Both dials pass the listener's IP checks.
+    /// Only the subnet limit rejects the second dial.
     fn check_allowed(bypass_ip_check: bool, registered_ips: HashSet<IpAddr>) {
         let runner = deterministic::Runner::default();
         runner.start(|context| async move {
@@ -489,7 +489,6 @@ mod tests {
             let _ = stream.recv(1).await;
             drop((sink, stream));
 
-            // Connect again
             let (sink, mut stream) = context.dial(address).await.expect("dial");
             let _ = stream.recv(1).await;
             drop((sink, stream));
