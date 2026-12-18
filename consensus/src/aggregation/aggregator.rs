@@ -5,7 +5,7 @@ use super::{
     types::{Ack, Activity, Certificate, Item},
 };
 use crate::types::{Epoch, Height, Participant};
-use commonware_cryptography::Digest;
+use commonware_cryptography::{Digest, certificate::Attestation};
 use commonware_parallel::Strategy;
 use commonware_utils::{Widen, non_empty, ordered::Quorum, sync::Mutex};
 use rand_core::CryptoRng;
@@ -47,6 +47,7 @@ enum State<S: Scheme<D>, D: Digest> {
         digest: D,
         own: Option<Participant>,
         acks: BTreeMap<Participant, Ack<S, D>>,
+        pending: BTreeMap<Participant, Attestation<S>>,
         dissent: BTreeSet<Participant>,
     },
 }
@@ -180,6 +181,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         self.state = State::Local {
             digest,
             own,
+            pending: BTreeMap::new(),
             acks,
             dissent,
         };
@@ -194,6 +196,18 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
         sender: &S::Name,
         ack: Ack<S, D>,
         strategy: &impl Strategy,
+    ) -> Result<Option<Activity<S, D>>, Error> {
+        self.collect(rng, sender, ack, strategy, None)
+    }
+
+    // Defer matching votes only when the caller can handle invalid signers from earlier calls.
+    pub(super) fn collect(
+        &mut self,
+        rng: &mut impl CryptoRng,
+        sender: &S::Name,
+        ack: Ack<S, D>,
+        strategy: &impl Strategy,
+        invalid: Option<&mut Vec<Participant>>,
     ) -> Result<Option<Activity<S, D>>, Error> {
         if ack.item.epoch != self.epoch || ack.item.height != self.height {
             return Ok(None);
@@ -228,6 +242,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
             State::Local {
                 digest,
                 acks,
+                pending,
                 dissent,
                 ..
             } => {
@@ -235,6 +250,43 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                 if (agrees && acks.contains_key(&signer)) || (!agrees && dissent.contains(&signer))
                 {
                     return Ok(None);
+                }
+                if agrees
+                    && S::is_batchable()
+                    && let Some(invalid) = invalid
+                {
+                    pending.entry(signer).or_insert(ack.attestation);
+                    if acks.len() + pending.len() < self.quorum {
+                        return Ok(None);
+                    }
+                    let item = ack.item;
+                    match self.scheme.optimistic_assemble::<_, D, _, _>(
+                        rng,
+                        &item,
+                        mem::take(pending).into_values(),
+                        acks.values().map(|vote| &vote.attestation),
+                        strategy,
+                    ) {
+                        Ok(certificate) => {
+                            return Ok(Some(Activity::Certified(Certificate {
+                                item,
+                                certificate,
+                            })));
+                        }
+                        Err(result) => {
+                            *invalid = result.invalid;
+                            for attestation in result.verified {
+                                acks.insert(
+                                    attestation.signer,
+                                    Ack {
+                                        item: item.clone(),
+                                        attestation,
+                                    },
+                                );
+                            }
+                            return Ok(self.certify(strategy));
+                        }
+                    }
                 }
                 if !ack.verify(rng, &self.scheme, strategy) {
                     return Err(Error::InvalidAck);
@@ -248,6 +300,7 @@ impl<S: Scheme<D>, D: Digest> Aggregator<S, D> {
                         })),
                     );
                 }
+                pending.remove(&signer);
                 acks.insert(signer, ack);
                 Ok(self.certify(strategy))
             }
