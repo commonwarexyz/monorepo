@@ -175,7 +175,7 @@ impl Variant for MinPk {
             || G2::msm(signatures, &scalars, par),
             || par.map_collect_vec(publics.iter().zip(scalars.iter()), |(&pk, s)| pk * s),
         );
-        if !G2::multi_pairing_check(hms, &scaled_pks, &s_agg, &-G1::generator(), par) {
+        if !G2::multi_pairing_check(hms, &scaled_pks, &s_agg, &-G1::generator(), &Sequential) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -306,7 +306,7 @@ impl Variant for MinSig {
             || G1::msm(signatures, &scalars, par),
             || par.map_collect_vec(hms.iter().zip(scalars.iter()), |(&hm, s)| hm * s),
         );
-        if !G1::multi_pairing_check(&scaled_hms, publics, &s_agg, &-G2::generator(), par) {
+        if !G1::multi_pairing_check(&scaled_hms, publics, &s_agg, &-G2::generator(), &Sequential) {
             return Err(Error::InvalidSignature);
         }
         Ok(())
@@ -485,20 +485,51 @@ mod tests {
         batch_verify_rejects_identity_entry::<MinSig>();
     }
 
+    fn pairing_product_ignores_neutral_pairs<V: Variant>() {
+        let mut rng = test_rng();
+        let (private, public) = ops::keypair::<_, V>(&mut rng);
+        let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
+        let signature = ops::sign_message::<V>(&private, b"test", b"message");
+        let mut sum = V::Signature::zero();
+        for _ in 0..7 {
+            sum += &signature;
+        }
+
+        // The signature and seven terms fill one blst buffer. Move a neutral pair from
+        // a separate buffer into the full one without changing the pairing equation.
+        for (key, hash) in [(V::Public::zero(), hm), (public, V::Signature::zero())] {
+            for index in [0, 7] {
+                let mut publics = [public; 8];
+                let mut hms = [hm; 8];
+                publics[index] = key;
+                hms[index] = hash;
+                assert!(explore(|strategy| {
+                    V::verify_pairing_product(&publics, &hms, &sum, strategy).is_ok()
+                }));
+            }
+        }
+    }
+
+    #[test]
+    fn test_pairing_product_ignores_neutral_pairs() {
+        pairing_product_ignores_neutral_pairs::<MinPk>();
+        pairing_product_ignores_neutral_pairs::<MinSig>();
+    }
+
     fn verify_pairing_product_rejects_identity_signature<V: Variant>() {
         // Opposite keys on one message cancel, so only the identity signature completes the
         // product.
         let (_, public) = ops::keypair::<_, V>(&mut test_rng());
         let hm = ops::hash_with_namespace::<V>(V::MESSAGE, b"test", b"message");
-        assert!(matches!(
+        assert!(explore(|strategy| matches!(
             V::verify_pairing_product(
                 &[public, -public],
                 &[hm, hm],
                 &V::Signature::zero(),
-                &Sequential,
+                strategy
             ),
             Err(Error::InvalidSignature)
-        ));
+        )));
     }
 
     #[test]

@@ -65,54 +65,47 @@ fn all_zero(bytes: &[u8]) -> Choice {
 
 /// Partial product of pairings that can be built in parallel and merged before one final
 /// exponentiation.
-struct PairingProduct {
-    pairing: Pairing,
-    /// Whether pending Miller loops were folded into the accumulator. Merging and the final
-    /// check both require a commit, and a merged product may be merged again, so a second
-    /// commit is a no-op. No pairs may be aggregated after a commit.
-    committed: bool,
-}
+#[derive(Default)]
+struct PairingProduct(Option<Pairing>);
 
 impl PairingProduct {
-    /// Creates an empty product over raw group elements (no hashing or domain separation tag).
-    fn new() -> Self {
-        Self {
-            pairing: Pairing::new(false, &[]),
-            committed: false,
-        }
-    }
-
-    /// Multiplies `e(p1, p2)` into the product.
+    /// Multiplies `e(p1, p2)` into the product. blst handles one-sided infinity in
+    /// singleton Miller loops, but a shared loop can give a different result.
     fn aggregate(&mut self, p1: &blst_p1_affine, p2: &blst_p2_affine) {
-        debug_assert!(!self.committed);
-        self.pairing.raw_aggregate(p2, p1);
-    }
-
-    /// Folds pending Miller loops into the accumulator, once.
-    fn commit(&mut self) {
-        if self.committed {
+        if p1 == &blst_p1_affine::default() || p2 == &blst_p2_affine::default() {
             return;
         }
-        self.pairing.commit();
-        self.committed = true;
+        self.0
+            .get_or_insert_with(|| Pairing::new(false, &[]))
+            .raw_aggregate(p2, p1);
     }
 
-    /// Returns the product of `self` and `other`.
-    fn merge(mut self, mut other: Self) -> Self {
-        self.commit();
-        other.commit();
+    fn merge(self, other: Self) -> Self {
+        let (mut left, mut right) = match (self.0, other.0) {
+            (Some(left), Some(right)) => (left, right),
+            (product, None) | (None, product) => return Self(product),
+        };
+        // A strategy can fold more pairs into a merged product. Commit any pending
+        // pairs each time blst consumes an accumulator. Empty commits are cheap.
+        left.commit();
+        right.commit();
         assert_eq!(
-            self.pairing.merge(&other.pairing),
+            left.merge(&right),
             BLST_ERROR::BLST_SUCCESS,
-            "products created by PairingProduct::new share one configuration"
+            "all raw pairing products share one configuration"
         );
-        self
+        Self(Some(left))
     }
 
     /// Returns whether the product equals the identity.
-    fn verify(mut self) -> bool {
-        self.commit();
-        self.pairing.finalverify(None)
+    fn verify(self) -> bool {
+        let Some(mut pairing) = self.0 else {
+            // The empty product is the identity. blst requires a nonempty accumulator.
+            return true;
+        };
+        pairing.commit();
+        // The signature is already paired with the negated generator.
+        pairing.finalverify(None)
     }
 }
 
@@ -1122,7 +1115,8 @@ impl G1 {
 
     /// Checks that `sum_i e(p1[i], p2[i]) + e(t1, t2) == 0`.
     ///
-    /// `p1` and `p2` MUST have the same length.
+    /// `p1` and `p2` MUST have the same length. Pairs with either operand at infinity
+    /// contribute the identity and are skipped before blst batches the Miller loops.
     #[must_use]
     pub(crate) fn multi_pairing_check(
         p1: &[Self],
@@ -1138,7 +1132,7 @@ impl G1 {
         strategy
             .fold(
                 iter::once(terminal).chain(p1_affine.into_iter().zip(p2_affine)),
-                PairingProduct::new,
+                PairingProduct::default,
                 |mut product, (p1, p2)| {
                     product.aggregate(&p1, &p2);
                     product
@@ -1572,7 +1566,8 @@ impl G2 {
 
     /// Checks that `sum_i e(p1[i], p2[i]) + e(t1, t2) == 0`.
     ///
-    /// `p1` and `p2` MUST have the same length.
+    /// `p1` and `p2` MUST have the same length. Pairs with either operand at infinity
+    /// contribute the identity and are skipped before blst batches the Miller loops.
     #[must_use]
     pub(crate) fn multi_pairing_check(
         p1: &[Self],
@@ -1970,6 +1965,39 @@ mod tests {
         convert::Infallible,
         num::NonZeroUsize,
     };
+
+    #[test]
+    fn neutral_pairing_products_are_empty() {
+        let g = G1::generator();
+        let h = G2::generator();
+        assert!(explore(|strategy| G1::multi_pairing_check(
+            &[G1::zero(), g],
+            &[h, G2::zero()],
+            &G1::zero(),
+            &h,
+            strategy
+        )));
+    }
+
+    #[test]
+    fn pairing_product_accepts_terms_after_a_merge() {
+        let g = G1::generator();
+        let h = G2::generator();
+        let p = g.as_blst_p1_affine();
+        let q = h.as_blst_p2_affine();
+
+        // A strategy can reduce two partial products, then fold another term into the result.
+        // Both terms pair g with h, so only the signature 2h covers the complete product.
+        for (signature, valid) in [(h, false), (h + &h, true)] {
+            let mut terminal = PairingProduct::default();
+            terminal.aggregate(&(-g).as_blst_p1_affine(), &signature.as_blst_p2_affine());
+            let mut first = PairingProduct::default();
+            first.aggregate(&p, &q);
+            let mut product = terminal.merge(first);
+            product.aggregate(&p, &q);
+            assert_eq!(product.verify(), valid);
+        }
+    }
 
     #[test]
     fn test_scalar_as_field() {
