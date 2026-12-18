@@ -14,7 +14,7 @@ use rand::RngExt as _;
 use std::{sync::Arc, time::Duration};
 
 /// Connection namespace committed by both handshake peers.
-const NAMESPACE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_CONFORMANCE_TESTS";
+const NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_CONFORMANCE_TESTS";
 
 /// Receive limit advertised in both signed offers.
 const MAX_MESSAGE_SIZE: u32 = 4096;

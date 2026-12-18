@@ -27,25 +27,25 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 /// Separates this handshake from other protocols using the same identity.
-const PROTOCOL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM";
+const PROTOCOL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C";
 
 /// Transcript fork signed by the dialer.
-const SYN_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYN";
+const SYN_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYN";
 
 /// Transcript fork signed by the listener.
-const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SYNACK";
+const SYN_ACK_LABEL: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SYNACK";
 
 /// Signing namespace for the dialer's proof under its first one-time key.
-const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_ACK";
+const HANDSHAKE_ACK_NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_ACK";
 
 /// Transcript fork that derives the session identifier.
-const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_SESSION";
+const SESSION_ID_DOMAIN: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_SESSION";
 
 /// Prefix for records from the dialer to the listener.
-const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_D2L";
+const DIR_D2L_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_D2L";
 
 /// Prefix for records from the listener to the dialer.
-const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_L2D";
+const DIR_L2D_PREFIX: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_L2D";
 
 fn validate_frame_len(len: usize, max_message_size: u32) -> Result<u32, Error> {
     u32::try_from(len)
@@ -872,7 +872,7 @@ mod tests {
     };
 
     /// Connection namespace shared by the test peers.
-    const NS: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_STREAM_TEST";
+    const NS: &[u8] = b"_COMMONWARE_STREAM_WOTS_C_TEST";
 
     fn admit(ok: bool) -> Admission<()> {
         if ok {
