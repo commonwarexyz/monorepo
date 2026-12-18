@@ -261,10 +261,8 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     pos: u64,
     /// Exclusive end position within this blob.
     end_pos: u64,
-    /// Items in the last batch this state yielded, used to size the next batch.
-    last_items: usize,
-    /// Encoded size in bytes of the last batch this state yielded, or zero before the first.
-    last_bytes: u64,
+    /// Most items in any batch this state has yielded, used to size the next batch.
+    most_items: usize,
     /// Byte offset of the next frame in this blob.
     offset: u64,
     /// Codec configuration for decoded items.
@@ -285,18 +283,18 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
 
         let start = self.pos;
 
-        // A blob's items are of similar sizes, so a batch starts with room for as many as the
-        // previous batch's items would number in a full budget, and a sixteenth more for batches
-        // that vary a little, rather than growing as it fills. The count rounds up because a
-        // batch ends with the frame that reaches the budget.
+        // A blob's batches tend to hold similar numbers of items, so a batch starts with room for
+        // as many as the blob's largest batch so far, and a sixteenth more for batches that vary
+        // a little, rather than growing as it fills. A batch can end short of the budget, where
+        // the buffered bytes run out, and sizing for the largest batch keeps one that does from
+        // lowering the reservations after it. The room never exceeds the items the blob has left
+        // or the most a `Vec` of the item can hold.
         let left = usize::try_from(self.end_pos - self.pos).unwrap_or(usize::MAX);
-        let expected = if self.last_bytes == 0 {
-            0
-        } else {
-            let scaled = self.last_items as u128 * u128::from(self.budget);
-            usize::try_from(scaled.div_ceil(u128::from(self.last_bytes))).unwrap_or(usize::MAX)
-        };
-        let mut items = Vec::with_capacity(expected.saturating_add(expected / 16).min(left));
+        let fits = MAX_ALLOCATION_BYTES
+            .checked_div(size_of::<V>())
+            .unwrap_or(usize::MAX);
+        let expected = self.most_items.saturating_add(self.most_items / 16);
+        let mut items = Vec::with_capacity(expected.min(left).min(fits));
         let start_offset = self.offset;
         loop {
             if self.pos == self.end_pos {
@@ -403,8 +401,7 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
             }
         }
 
-        self.last_items = items.len();
-        self.last_bytes = self.offset - start_offset;
+        self.most_items = self.most_items.max(items.len());
         Some((
             Decoded {
                 batch: Batch { start, items },
@@ -913,8 +910,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                     budget: buffer.get() as u64,
                     pos: first_pos,
                     end_pos,
-                    last_items: 0,
-                    last_bytes: 0,
+                    most_items: 0,
                     offset,
                     codec_config: self.codec_config.clone(),
                     compressed: self.compressed,
@@ -7653,8 +7649,7 @@ mod tests {
                         budget: 1024,
                         pos: blob * 10,
                         end_pos: (blob + 1) * 10,
-                        last_items: 0,
-                        last_bytes: 0,
+                        most_items: 0,
                         offset: 0,
                         codec_config: (),
                         compressed: false,
@@ -7685,6 +7680,55 @@ mod tests {
                 assert!(stream.next().await.is_none());
             }
         });
+    }
+
+    /// Replay all of `journal` with `buffer` and check how each batch was sized. A blob's first
+    /// batch grows from empty as it fills. Every later batch starts with room for as many items
+    /// as the blob's largest batch before it held and a sixteenth more, capped at the items the
+    /// blob has left. Returns the length of each batch.
+    async fn replay_batch_lens<J: Contiguous>(
+        journal: &J,
+        items_per_blob: u64,
+        buffer: NonZeroUsize,
+        item: fn(u64) -> J::Item,
+    ) -> Vec<usize>
+    where
+        J::Item: PartialEq + std::fmt::Debug,
+    {
+        let end = journal.bounds().end;
+        let stream = journal
+            .replay(0..end, buffer, ReadOptions::default())
+            .await
+            .unwrap();
+        futures::pin_mut!(stream);
+        let mut lens = Vec::new();
+        let mut most = 0;
+        let mut next = 0u64;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+            assert_eq!(batch.start, next);
+            let blob_end = ((batch.start / items_per_blob + 1) * items_per_blob).min(end);
+            let left = (blob_end - batch.start) as usize;
+            let (len, capacity) = (batch.items.len(), batch.items.capacity());
+            if batch.start % items_per_blob == 0 {
+                let mut grown = Vec::new();
+                for position in 0..len as u64 {
+                    grown.push(item(position));
+                }
+                assert_eq!(capacity, grown.capacity());
+                most = 0;
+            } else {
+                assert_eq!(capacity, (most + most / 16).min(left));
+            }
+            most = most.max(len);
+            lens.push(len);
+            for (position, got) in batch {
+                assert_eq!(got, item(position));
+                next = position + 1;
+            }
+        }
+        assert_eq!(next, end);
+        lens
     }
 
     #[test_traced]
@@ -7739,8 +7783,7 @@ mod tests {
                         budget,
                         pos: blob * 100,
                         end_pos: ((blob + 1) * 100).min(250),
-                        last_items: 0,
-                        last_bytes: 0,
+                        most_items: 0,
                         offset: 0,
                         codec_config: (),
                         compressed: false,
@@ -7769,6 +7812,43 @@ mod tests {
                 }
                 assert_eq!(next, 250);
             }
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6055.
+    ///
+    /// The batch after one that ends short of the byte budget, where a read of the blob ends,
+    /// starts with room for the items a batch has held, not for a full budget of them.
+    #[test_traced]
+    fn issue_6055_regression() {
+        let executor = deterministic::Runner::default();
+        executor.start(|context| async move {
+            let cfg = Config {
+                partition: "replay-batches-end-with-a-read".into(),
+                items_per_section: NZU64!(4500),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10)),
+                write_buffer: NZUsize!(2048),
+                replay_buffer: NZUsize!(4096),
+            };
+            let mut journal = Journal::<_, u16>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..10_000u64 {
+                (journal, _) = journal.append(&(i as u16)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // The replay reads a quarter of its buffer at a time, here at most two of the seven
+            // pages that fit in it. A frame is three bytes, fewer than a length prefix can take,
+            // so every batch ends where the buffered bytes run out, far short of the budget. The
+            // batches of a full blob hold 682, 682, 683, 683, 682 and 683 items before its last
+            // pages, so the sixth starts sized for 683 items, not for the 682 before it.
+            let budget = 8192;
+            let lens = replay_batch_lens(&journal, 4500, NZUsize!(budget), |i| i as u16).await;
+            assert_eq!(lens[..6], [682, 682, 683, 683, 682, 683]);
+            assert!(lens.iter().all(|len| len * 3 <= budget / 2));
         });
     }
 
