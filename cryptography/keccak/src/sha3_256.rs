@@ -11,6 +11,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 // SHA3-256 and SHAKE256 absorb 136 bytes per permutation. Their suffixes differ.
 const RATE: usize = SHAKE256;
 
+/// Original Keccak appends the first padding bit without the SHA-3 domain bits.
+const KECCAK_SUFFIX: u8 = 0x01;
+
 /// Incremental SHA3-256. The state is cleared on drop.
 #[derive(Clone, Default)]
 pub struct Hasher(Shake<RATE>);
@@ -78,7 +81,25 @@ pub fn hash_pair_parts(left: &[&[u8]], right: &[&[u8]]) -> ([u8; 32], [u8; 32]) 
 /// Panics if the input and output counts differ.
 pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
     assert_eq!(inputs.len(), out.len(), "each message requires one digest");
-    dispatch(Many { inputs, out });
+    dispatch(Many {
+        inputs,
+        out,
+        suffix: SHA3_SUFFIX,
+    });
+}
+
+/// Hashes independent Keccak-256 messages with Ethereum's original padding.
+///
+/// # Panics
+///
+/// Panics if the input and output counts differ.
+pub fn keccak256_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
+    assert_eq!(inputs.len(), out.len(), "each message requires one digest");
+    dispatch(Many {
+        inputs,
+        out,
+        suffix: KECCAK_SUFFIX,
+    });
 }
 
 // One independent message per 64-bit lane of the widest backend.
@@ -164,6 +185,7 @@ impl<S: Simd> Operation<S> for PermuteGroup<'_> {
 struct Many<'a, M> {
     inputs: &'a [M],
     out: &'a mut [[u8; 32]],
+    suffix: u8,
 }
 
 impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
@@ -188,8 +210,10 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
     #[inline(always)]
     fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
         for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // Use the single-state backend for a lone message.
-            if let [input] = inputs {
+            // The single-message SHA3 path always applies the FIPS 202 suffix.
+            if let [input] = inputs
+                && self.suffix == SHA3_SUFFIX
+            {
                 simd.execute(Sha3 {
                     parts: &[input.as_ref()],
                     output: &mut out[0],
@@ -219,7 +243,7 @@ impl<M: AsRef<[u8]>> Many<'_, M> {
                 state.absorb(simd, input);
             }
             for state in states.iter_mut() {
-                state.pad_block(SHA3_SUFFIX);
+                state.pad_block(self.suffix);
             }
             PermuteGroup(states).run(simd);
 
@@ -296,7 +320,7 @@ mod tests {
     use super::*;
     use commonware_simd::{check_consistent, test_dispatch};
     use core::array;
-    use sha3::{Digest as _, Sha3_256};
+    use sha3::{Digest as _, Keccak256, Sha3_256};
 
     fn reference(input: &[u8]) -> [u8; 32] {
         Sha3_256::digest(input).into()
@@ -330,12 +354,13 @@ mod tests {
     struct Check<'a>(&'a [&'a [u8]]);
 
     impl<S: Simd> Operation<S> for Check<'_> {
-        type Output = Vec<[u8; 32]>;
+        type Output = (Vec<[u8; 32]>, Vec<[u8; 32]>);
 
         fn portable(self, simd: S) -> Self::Output {
             // Keep the chosen backend for both the batch and the multipart pair.
             let mut out = vec![[0xa5; 32]; self.0.len()];
             simd.execute(Many {
+                suffix: SHA3_SUFFIX,
                 inputs: self.0,
                 out: &mut out,
             });
@@ -353,20 +378,35 @@ mod tests {
                 });
                 assert_eq!(&pair, expected);
             }
-            out
+
+            // Use the same messages to check the original Keccak suffix on every backend.
+            let mut keccak = vec![[0xa5; 32]; self.0.len()];
+            simd.execute(Many {
+                suffix: KECCAK_SUFFIX,
+                inputs: self.0,
+                out: &mut keccak,
+            });
+            (out, keccak)
         }
     }
 
     fn compare(messages: &[&[u8]]) {
         // Compare the scalar result with the reference, then check every backend against it.
-        let expected: Vec<_> = messages.iter().map(|m| reference(m)).collect();
+        let sha3: Vec<_> = messages.iter().map(|m| reference(m)).collect();
+        let keccak: Vec<[u8; 32]> = messages
+            .iter()
+            .map(|m| Keccak256::digest(m).into())
+            .collect();
+        let expected = (sha3, keccak);
         assert_eq!(test_dispatch(Check(messages)), expected);
         check_consistent(|| Check(messages));
 
         // Check the selected hardware profile and the public output order.
         let mut out = vec![[0xa5; 32]; messages.len()];
         hash_many(messages, &mut out);
-        assert_eq!(out, expected);
+        assert_eq!(out, expected.0);
+        keccak256_many(messages, &mut out);
+        assert_eq!(out, expected.1);
         assert_eq!(dispatch(Check(messages)), expected);
     }
 

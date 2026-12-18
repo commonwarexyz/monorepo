@@ -13,7 +13,7 @@
 //! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
 //! ```
 
-use crate::Hasher;
+use crate::{Hasher, StridedLayout, strided};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
 use bytes::BufMut;
@@ -58,6 +58,19 @@ impl Hasher for Sha3_256 {
             keccak::hash_many(batch, &mut out);
             out.into_iter().map(Digest).collect()
         })
+    }
+
+    fn strided_layout(len: usize) -> Option<StridedLayout> {
+        strided::KECCAK.layout(len, 2)
+    }
+
+    fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+        // A pair can absorb its parts directly without packing them into slots.
+        strided::KECCAK.layout(len, 3)
+    }
+
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
+        strided::hash_32::<Self, 8>(buffer, stride, len, out, keccak::hash_many);
     }
 
     #[inline]
