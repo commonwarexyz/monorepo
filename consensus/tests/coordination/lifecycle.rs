@@ -219,7 +219,7 @@ fn a_stalled_committee_yields_the_last_request_and_parks() {
             assert!(collected.get(&U64::new(4)).is_some());
             horizon.advance(NEXT.next());
         };
-        assert!(join(drain, advance).await.0.is_none());
+        assert!(join(Box::pin(drain), advance).await.0.is_none());
         assert!(!draining.requests.is_empty());
         assert_eq!(active.requests.len(), 2);
         assert_ne!(active.requests[0], active.requests[1]);
