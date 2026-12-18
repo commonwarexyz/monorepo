@@ -4071,22 +4071,26 @@ fn test_shutdown_drains_queued_writes_on_every_ring() {
         .with_storage_directory(directory.clone());
 
     Runner::new(cfg.clone()).start(|context| async move {
+        // Finish setup before placing any writers. Each writer has just
+        // one poll to register all eight writes before the root exits.
+        let mut writers = Vec::new();
         for actor in 0_u8..4 {
-            let write = {
-                let context = context.child("writer");
-                async move {
-                    let (blob, _) = context.open("retained", &[actor]).await.unwrap();
-                    for offset in 0..8 {
-                        let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
-                        let mut write = pin!(write);
+            let (blob, _) = context.open("retained", &[actor]).await.unwrap();
+            writers.push((actor, blob));
+        }
 
-                        // Dropping a registered write retains its kernel work,
-                        // including submissions queued behind the single slot.
-                        let _ = futures::poll!(&mut write);
-                    }
+        for (actor, blob) in writers {
+            let write = async move {
+                for offset in 0..8 {
+                    let write = blob.write_at(offset, vec![actor + 1], WriteOptions::default());
+                    let mut write = pin!(write);
 
-                    pending::<()>().await;
+                    // Dropping a registered write retains its kernel work,
+                    // including submissions queued behind the single slot.
+                    let _ = futures::poll!(&mut write);
                 }
+
+                pending::<()>().await;
             };
 
             // The first writer stays here, and the others start on worker one.

@@ -35,11 +35,11 @@
 //! do not grow with blocking concurrency. The runner starts one blocking I/O
 //! worker with its pool, a thread with a ring of its own outside the blocking
 //! thread limit, which performs the ring-backed I/O of every blocking task
-//! until the runner shuts down. Storage namespace operations (open, scan, and
-//! removal), binds, and accepts that find a connection waiting run
-//! synchronously on the blocking thread itself. Like a pool worker's failure, a
-//! failure of the blocking I/O worker fails the runner, and so does a panic in
-//! a waker or buffer destructor that it runs for a blocking task's I/O.
+//! until the runner shuts down. Binds and accepts that find a connection
+//! waiting run synchronously on the blocking thread itself. Like a pool
+//! worker's failure, a failure of the blocking I/O worker fails the runner,
+//! and so does a panic in a waker or buffer destructor that it runs for
+//! a blocking task's I/O.
 //!
 //! Ring-backed I/O in a blocking task is slower than in an ordinary or
 //! dedicated task, since each operation crosses to the blocking I/O worker's
@@ -69,6 +69,17 @@
 //!
 //! # Storage
 //!
+//! Storage has its own threads for synchronous filesystem calls. All workers
+//! submit opens, scans and removals in one order. The first uncached read
+//! can wait for a direct descriptor before registering its I/O. If the task
+//! moves during that wait, the worker that resumes it registers the read.
+//!
+//! The runner drains accepted storage work after retiring its ring requests.
+//! Open blobs retain their storage pool so even a last close after shutdown
+//! runs on a storage thread. Both descriptors close before the directory
+//! hold is released. A context that outlives its runner gets [`crate::Error::Closed`]
+//! when submitting new directory operations.
+//!
 //! Failures while synchronizing blob contents, including during
 //! [SYNC](crate::WriteOptions::SYNC) writes, are retained across opens of the
 //! blob, even after every handle is dropped. Creation failures are retained
@@ -81,7 +92,7 @@
 //! The runtime requires Linux 7.0 or newer. Each ring uses single-issuer mode
 //! with deferred task work and rewinds its submission queue on every enter.
 //! Task polls must return so their worker can service I/O and deadlines. I/O
-//! stays registered on the worker that first polled it, or on the blocking I/O
+//! stays on the worker that registered it, or on the blocking I/O
 //! worker for a blocking task, so a poll that blocks one worker also delays its
 //! results for tasks that have moved elsewhere. The blocking I/O worker polls
 //! no task, so a blocking task's I/O is not held up this way. It runs the
@@ -123,8 +134,8 @@
 //! spawns whose factories return after shutdown begins, and the I/O of pool
 //! tasks, aborts supervised tasks, and drains registered I/O before returning.
 //! Dedicated and blocking tasks still running can register I/O until they end.
-//! The first poll registers an I/O request with its worker. Registered storage
-//! writes, syncs, and resizes run to completion even if their futures are
+//! An uncached read can wait for a descriptor before registering. Registered
+//! storage writes, syncs, and resizes run to completion even if their futures are
 //! dropped while still queued. For pending reads and network operations,
 //! dropping the future or closing the worker requests cancellation.
 //!

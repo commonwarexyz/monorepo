@@ -875,7 +875,7 @@ pub struct Shared {
     /// Every live ordinary task, retained so the pool workers' cleanup can
     /// drop its future.
     tasks: Tasks,
-    /// Metered storage with its metadata lock and directory hold.
+    /// Metered storage with its filesystem pool and directory hold.
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,
@@ -2429,6 +2429,10 @@ impl crate::Runner for Runner {
             }
             worker.result(output)
         });
+
+        // The last ring retirement may have released a file. Drain all
+        // admitted storage work even if a context escapes the runner.
+        shared.storage.inner().shutdown();
         metric.finish();
 
         match output {
