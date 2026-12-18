@@ -975,6 +975,8 @@ pub struct Suite<'s, S, T> {
     pub verifier: &'s S,
     /// Returns subject `i`. Distinct indices give distinct subjects, all signable together.
     pub subject: fn(usize) -> T,
+    /// Whether the aggregate adds signatures and subtracts known attestations.
+    pub additive: bool,
 }
 
 #[commonware_macros::stability(ALPHA)]
@@ -1066,10 +1068,10 @@ where
         let single = self.aggregate(&attestations[1..2]);
         assert!(self.verify_one(&terms[1..2], &single));
 
-        // Signatures in a list follow term order.
+        // Additive aggregates do not depend on term order, while lists do.
         let mut reversed = terms.clone();
         reversed.reverse();
-        assert!(!self.verify_one(&reversed, &aggregate));
+        assert_eq!(self.verify_one(&reversed, &aggregate), self.additive);
     }
 
     /// A batch mixing valid and invalid attestations and aggregates returns each claim's verdict.
@@ -1190,7 +1192,10 @@ where
         // A known signature by the right signer over another subject never discharges the term.
         // Lists verify the listed signature instead, which is valid here.
         let other = self.sign(0, n + 1);
-        assert!(self.verify_one(&with_known(&terms, &[(0, &other)]), &aggregate));
+        assert_eq!(
+            self.verify_one(&with_known(&terms, &[(0, &other)]), &aggregate),
+            !self.additive
+        );
 
         // A forged signature in the aggregate fails whether its own term or another is known.
         let mut forged: Vec<_> = attestations.iter().collect();
@@ -1280,9 +1285,12 @@ where
             assert!(self.verify_one(&terms[..count], &decoded));
 
             // Lists bound their length by the number of terms.
-            assert!(
-                S::Aggregate::decode_cfg(encoded, &S::aggregate_codec_config(bound - 1)).is_err()
-            );
+            if !self.additive {
+                assert!(
+                    S::Aggregate::decode_cfg(encoded, &S::aggregate_codec_config(bound - 1))
+                        .is_err()
+                );
+            }
         }
     }
 
@@ -2041,6 +2049,7 @@ mod tests {
                 schemes: &fixture.schemes,
                 verifier: &fixture.verifier,
                 subject,
+                additive: false,
             }
             .run();
 
@@ -2056,6 +2065,7 @@ mod tests {
                 schemes: &fixture.schemes,
                 verifier: &member,
                 subject,
+                additive: false,
             }
             .run();
         }
