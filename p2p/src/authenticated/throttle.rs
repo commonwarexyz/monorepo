@@ -27,29 +27,28 @@ impl<E: Clock> Throttle<E> {
         }
     }
 
-    /// Records a received message and, if `limit` is set, waits until the rate limiter
-    /// admits it.
-    pub(crate) async fn receive(&mut self, limit: bool) {
-        admit(&mut self.limiter, &self.received, &self.limited, limit).await;
+    /// Records a received message and waits until the rate limiter admits it.
+    pub(crate) async fn receive(&mut self) {
+        admit(&mut self.limiter, &self.received, &self.limited).await;
     }
 
-    /// Records a received message under `received` and, if `limit` is set, waits until the
-    /// rate limiter admits it, charging throttling to `limited`.
-    pub(crate) async fn receive_as(&mut self, received: &Counter, limited: &Counter, limit: bool) {
-        admit(&mut self.limiter, received, limited, limit).await;
+    /// Increments `received` for each message. If the message exceeds the quota, increments
+    /// `limited` and waits until the rate limiter admits it.
+    pub(crate) async fn receive_as(&mut self, received: &Counter, limited: &Counter) {
+        admit(&mut self.limiter, received, limited).await;
     }
 }
 
-/// Counts a message under `received`. If `limit` is set and `limiter` rejects the message, counts
-/// it under `limited` and waits until `limiter` admits it.
-async fn admit<E: Clock>(
-    limiter: &mut RateLimiter<E>,
-    received: &Counter,
-    limited: &Counter,
-    limit: bool,
-) {
+/// Counts a message under `received`. If `limiter` rejects the message, counts it under
+/// `limited` and waits until `limiter` admits it.
+///
+/// The receive loop reads nothing from the connection during the wait, so a flooding peer cannot
+/// make it work faster than the quota allows. If the loop dropped the message and kept reading,
+/// it would still receive every frame of a flood. If it closed the connection, it would
+/// disconnect an honest peer whose messages arrive together after a stall.
+async fn admit<E: Clock>(limiter: &mut RateLimiter<E>, received: &Counter, limited: &Counter) {
     received.inc();
-    if !limit || limiter.check().is_ok() {
+    if limiter.check().is_ok() {
         return;
     }
     limited.inc();
@@ -82,20 +81,16 @@ mod tests {
             assert_eq!(count(&received), 0);
             assert_eq!(count(&limited), 0);
 
-            // The first limited message consumes the burst without waiting
+            // The first message consumes the burst without waiting
             let start = context.current();
-            throttle.receive(true).await;
-            assert_eq!(context.current(), start);
-
-            // An unlimited message skips the exhausted limiter
-            throttle.receive(false).await;
+            throttle.receive().await;
             assert_eq!(context.current(), start);
             assert_eq!(count(&limited), 0);
 
-            // A limited message over quota is counted and waits for the next cell
-            throttle.receive(true).await;
+            // A message over quota is counted and waits for the next cell
+            throttle.receive().await;
             assert_eq!(context.current(), start + Duration::from_secs(1));
-            assert_eq!(count(&received), 3);
+            assert_eq!(count(&received), 2);
             assert_eq!(count(&limited), 1);
         });
     }
@@ -112,7 +107,7 @@ mod tests {
             // Each delayed message takes its own cell, so a flood is admitted one per period
             let start = context.current();
             for i in 0..5 {
-                throttle.receive(true).await;
+                throttle.receive().await;
                 assert_eq!(context.current(), start + Duration::from_secs(i));
             }
             assert_eq!(received.get(&LABEL).unwrap().get(), 5);

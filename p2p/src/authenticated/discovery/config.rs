@@ -166,7 +166,9 @@ where
     /// and should be sent more often than the read_timeout.
     ///
     /// This also determines the rate limit for incoming BitVec messages and for incoming Peers
-    /// and NamedPeers messages (one per half this frequency to account for jitter).
+    /// and NamedPeers messages. Peers and NamedPeers share a quota. BitVec has its own.
+    /// To allow for jitter, each quota permits a burst of two and refills one cell every
+    /// half interval. A message over quota waits and delays all later messages on the connection.
     pub gossip_bit_vec_frequency: NonZeroDuration,
 
     /// Maximum number of peers we will send or consider valid when receiving in a single message.
