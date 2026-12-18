@@ -810,16 +810,11 @@ pub struct Notarize<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Notarize<S, D> {
-    /// Signs a notarize vote for the provided proposal.
-    pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
-    where
-        S: scheme::Scheme<D>,
-    {
-        Self::sign_at(scheme, proposal.view(), proposal)
-    }
-
-    /// The voter can be in an earlier view than the proposal it signs.
-    pub(super) fn sign_at(scheme: &S, current: View, proposal: Proposal<D>) -> Option<Self>
+    /// Signs a notarize vote for `proposal`.
+    ///
+    /// When voting ahead, the signer uses the voter's `current` view to keep
+    /// a one-time key for a timeout there. Peers see only the proposal's view.
+    pub fn sign(scheme: &S, current: View, proposal: Proposal<D>) -> Option<Self>
     where
         S: scheme::Scheme<D>,
     {
@@ -1399,20 +1394,9 @@ impl<S: Scheme, D: Digest> Finalize<S, D> {
     where
         S: scheme::Scheme<D>,
     {
-        Self::sign_at(scheme, proposal.view(), proposal)
-    }
-
-    /// The voter can be in an earlier view than the proposal it signs.
-    pub(super) fn sign_at(scheme: &S, current: View, proposal: Proposal<D>) -> Option<Self>
-    where
-        S: scheme::Scheme<D>,
-    {
-        let attestation = scheme.sign_at::<D>(
-            Subject::Finalize {
-                proposal: &proposal,
-            },
-            current.get(),
-        )?;
+        let attestation = scheme.sign::<D>(Subject::Finalize {
+            proposal: &proposal,
+        })?;
 
         Some(Self {
             proposal,
@@ -2526,7 +2510,7 @@ mod tests {
         // Certify the proposal and the round with the votes of every participant.
         let notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
         let nullifies: Vec<_> = schemes
             .iter()
@@ -2596,7 +2580,7 @@ mod tests {
         let fixture = fixture(&mut rng, NAMESPACE, 5);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], round.view(), proposal).unwrap();
 
         let encoded = notarize.encode();
         let decoded = Notarize::decode(encoded).unwrap();
@@ -2637,7 +2621,7 @@ mod tests {
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.view(), proposal.clone()).unwrap())
             .collect();
         let notarization =
             Notarization::from_notarizes(&fixture.schemes[0], non_empty![@&notarizes], &Sequential)
@@ -2832,8 +2816,8 @@ mod tests {
             View::new(5),
             sample_digest(2),
         );
-        let notarize1 = Notarize::sign(&fixture.schemes[0], proposal1).unwrap();
-        let notarize2 = Notarize::sign(&fixture.schemes[0], proposal2).unwrap();
+        let notarize1 = Notarize::sign(&fixture.schemes[0], proposal1.view(), proposal1).unwrap();
+        let notarize2 = Notarize::sign(&fixture.schemes[0], proposal2.view(), proposal2).unwrap();
         let conflicting = ConflictingNotarize::new(notarize1, notarize2);
 
         let encoded = conflicting.encode();
@@ -2953,7 +2937,7 @@ mod tests {
         let wrong_fixture = setup_seeded_ns(5, 0, b"wrong_namespace", &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], round.view(), proposal).unwrap();
 
         assert!(notarize.verify(&mut rng, &fixture.schemes[0], &Sequential));
         assert!(!notarize.verify(&mut rng, &wrong_fixture.schemes[0], &Sequential));
@@ -2986,7 +2970,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(2));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], round.view(), proposal).unwrap();
 
         assert!(notarize.verify(&mut rng, &fixture.schemes[0], &Sequential));
         assert!(!notarize.verify(&mut rng, &wrong_fixture.verifier, &Sequential));
@@ -3024,7 +3008,7 @@ mod tests {
             .schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =
@@ -3067,7 +3051,7 @@ mod tests {
             .schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =
@@ -3113,7 +3097,7 @@ mod tests {
             .schemes
             .iter()
             .take(subquorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
 
         assert_eq!(
@@ -3159,8 +3143,8 @@ mod tests {
         let proposal1 = Proposal::new(round, View::new(5), sample_digest(6));
         let proposal2 = Proposal::new(round, View::new(5), sample_digest(7));
 
-        let notarize1 = Notarize::sign(&fixture.schemes[0], proposal1).unwrap();
-        let notarize2 = Notarize::sign(&fixture.schemes[0], proposal2).unwrap();
+        let notarize1 = Notarize::sign(&fixture.schemes[0], round.view(), proposal1).unwrap();
+        let notarize2 = Notarize::sign(&fixture.schemes[0], round.view(), proposal2).unwrap();
         let conflict = ConflictingNotarize::new(notarize1, notarize2);
 
         assert!(conflict.verify(&mut rng, &fixture.schemes[0], &Sequential));
@@ -3296,7 +3280,7 @@ mod tests {
         let proposal = Proposal::new(round, View::new(5), sample_digest(7));
         let notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round.view(), proposal.clone()).unwrap())
             .collect();
         let nullifies: Vec<_> = schemes
             .iter()
@@ -3444,7 +3428,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], proposal.view(), proposal).unwrap();
         let _ = ConflictingNotarize::new(notarize.clone(), notarize);
     }
 
@@ -3457,7 +3441,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], proposal.view(), proposal).unwrap();
 
         // Manually encode two identical notarizes
         let mut buf = Vec::new();

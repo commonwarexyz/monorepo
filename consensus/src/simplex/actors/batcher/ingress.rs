@@ -235,7 +235,7 @@ mod tests {
     }
 
     fn notarize_vote(view: View) -> Vote<TestScheme, Sha256Digest> {
-        Vote::Notarize(Notarize::sign(&scheme(), proposal(view)).expect("notarize"))
+        Vote::Notarize(Notarize::sign(&scheme(), view, proposal(view)).expect("notarize"))
     }
 
     fn finalize_vote(view: View) -> Vote<TestScheme, Sha256Digest> {

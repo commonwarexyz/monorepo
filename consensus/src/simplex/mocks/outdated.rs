@@ -74,7 +74,7 @@ where
                         continue;
                     };
                     debug!(%view, "notarizing old proposal");
-                    let n = Notarize::<S, _>::sign(&self.scheme, proposal.clone()).unwrap();
+                    let n = Notarize::<S, _>::sign(&self.scheme, view, proposal.clone()).unwrap();
                     let msg = Vote::Notarize(n).encode();
                     sender.send(Recipients::All, msg, true);
                 }

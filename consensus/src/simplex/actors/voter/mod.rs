@@ -259,7 +259,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .take(count as usize)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.view(), proposal.clone()).unwrap())
             .collect();
         let certificate =
             Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
@@ -15194,7 +15194,7 @@ mod tests {
                 voted_view.previous().unwrap(),
                 Sha256::hash(&[b"vote-above-floor"]),
             );
-            let notarize = Notarize::sign(&schemes[0], voted_proposal).unwrap();
+            let notarize = Notarize::sign(&schemes[0], voted_view, voted_proposal).unwrap();
             seed_voter_journal_artifacts(
                 context.child("seed_vote"),
                 partition.clone(),

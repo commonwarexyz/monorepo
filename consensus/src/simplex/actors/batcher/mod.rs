@@ -328,7 +328,7 @@ mod tests {
         let votes: Vec<_> = schemes
             .iter()
             .take(count)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, proposal.view(), proposal.clone()).unwrap())
             .collect();
         Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
             .expect("notarization requires a quorum of votes")
@@ -435,7 +435,7 @@ mod tests {
         let proposal = Proposal::new(round_id, View::new(0), Sha256::hash(&[b"payload"]));
         round.set_leader(Participant::from_usize(0));
         for (i, scheme) in schemes.iter().enumerate() {
-            let notarize = Notarize::sign(scheme, proposal.clone()).unwrap();
+            let notarize = Notarize::sign(scheme, round_id.view(), proposal.clone()).unwrap();
             assert!(round.add_network(participants[i].clone(), Vote::Notarize(notarize)));
         }
 
@@ -467,7 +467,9 @@ mod tests {
         proposal: &Proposal<Sha256Digest>,
     ) -> Vote<S, Sha256Digest> {
         match kind {
-            Kind::Notarization => Vote::Notarize(Notarize::sign(scheme, proposal.clone()).unwrap()),
+            Kind::Notarization => {
+                Vote::Notarize(Notarize::sign(scheme, proposal.view(), proposal.clone()).unwrap())
+            }
             Kind::Nullification => {
                 Vote::Nullify(Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
             }
@@ -715,7 +717,7 @@ mod tests {
         let proposal = Proposal::new(round_id, View::new(8), Sha256::hash(&[b"per_kind"]));
         let mut notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_id.view(), proposal.clone()).unwrap())
             .collect();
         notarizes[0].attestation.signature = notarizes[quorum].attestation.signature.clone();
 
@@ -798,7 +800,7 @@ mod tests {
         let mut votes: Vec<_> = schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, round_id.view(), proposal.clone()).unwrap())
             .collect();
 
         // Reuse the same signer's seed signature from another round, preserving
@@ -808,7 +810,7 @@ mod tests {
             View::new(9),
             Sha256::hash(&[b"other"]),
         );
-        let other = Notarize::sign(&schemes[0], other_proposal).unwrap();
+        let other = Notarize::sign(&schemes[0], other_proposal.view(), other_proposal).unwrap();
         corrupt_seed(&mut votes[0], &other);
 
         let mut tracked = super::Round::new(
@@ -863,7 +865,7 @@ mod tests {
         // A single local vote is a quorum in this fixture. It is already trusted,
         // but the round cannot forward its proposal until authority is established.
         round.accept_vote(
-            Vote::Notarize(Notarize::sign(&schemes[0], proposal.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], round_id.view(), proposal.clone()).unwrap()),
             true,
         );
         assert!(round.try_forward_proposal(Participant::new(0)).is_none());
@@ -918,7 +920,7 @@ mod tests {
         round.set_leader(Participant::from_usize(0));
 
         let proposal = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"payload"]));
-        let leader_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+        let leader_vote = Notarize::sign(&schemes[0], round_id.view(), proposal.clone()).unwrap();
         assert!(matches!(
             round.accept_vote(Vote::Notarize(leader_vote.clone()), true),
             Outcome::Added { retained: true }
@@ -927,14 +929,14 @@ mod tests {
         // VoteTracker rejects the network copy before it reaches the verifier.
         assert!(!round.add_network(participants[0].clone(), Vote::Notarize(leader_vote)));
         for i in 1..quorum - 1 {
-            let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+            let vote = Notarize::sign(&schemes[i], round_id.view(), proposal.clone()).unwrap();
             assert!(round.add_network(participants[i].clone(), Vote::Notarize(vote)));
         }
         assert!(round.try_construct(&mut rng, &Sequential).await.is_none());
 
         // One more unique signer completes the quorum. The trusted local vote
         // contributes to construction without entering the pending batch.
-        let vote = Notarize::sign(&schemes[quorum - 1], proposal).unwrap();
+        let vote = Notarize::sign(&schemes[quorum - 1], round_id.view(), proposal).unwrap();
         assert!(round.add_network(participants[quorum - 1].clone(), Vote::Notarize(vote)));
         let Batch {
             processed,
@@ -992,7 +994,7 @@ mod tests {
 
         // The leader's notarize arrives before the leader is known
         let proposal = Proposal::new(round_id, View::new(0), Sha256::hash(&[b"payload"]));
-        let notarize = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+        let notarize = Notarize::sign(&schemes[0], round_id.view(), proposal.clone()).unwrap();
         assert!(round.add_network(participants[0].clone(), Vote::Notarize(notarize)));
 
         // A verified notarization establishes the proposal and drops the
@@ -1039,11 +1041,11 @@ mod tests {
 
         match kind {
             Kind::Notarization => {
-                let vote = Notarize::sign(&schemes[0], first.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[0], first.view(), first.clone()).unwrap();
                 assert!(round.add_network(participants[0].clone(), Vote::Notarize(vote)));
                 let certificate = build_notarization(&schemes, &proposal, quorum(5) as usize);
                 assert!(round.record_certificate(&Certificate::Notarization(certificate)));
-                let vote = Notarize::sign(&schemes[0], second.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[0], second.view(), second.clone()).unwrap();
                 assert!(!round.add_network(participants[0].clone(), Vote::Notarize(vote)));
             }
             Kind::Finalization => {
@@ -1251,7 +1253,7 @@ mod tests {
             &schemes, &proposal, quorum,
         )));
         round.accept_vote(
-            Vote::Notarize(Notarize::sign(&schemes[0], proposal.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(&schemes[0], round_id.view(), proposal.clone()).unwrap()),
             true,
         );
 
@@ -1349,7 +1351,7 @@ mod tests {
 
         // The leader's notarize arrives before the leader is known.
         let leader_proposal = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"leader"]));
-        let notarize = Notarize::sign(&schemes[0], leader_proposal).unwrap();
+        let notarize = Notarize::sign(&schemes[0], round_id.view(), leader_proposal).unwrap();
         assert!(round.add_network(participants[0].clone(), Vote::Notarize(notarize)));
 
         // Setting the leader selects its buffered proposal.
@@ -1422,13 +1424,14 @@ mod tests {
             );
 
             let leader = Participant::from_usize(0);
-            let notarize = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let notarize = Notarize::sign(&schemes[0], round_id.view(), proposal.clone()).unwrap();
             assert!(round.add_network(participants[0].clone(), Vote::Notarize(notarize)));
             round.set_leader(leader);
             match kind {
                 Kind::Notarization => {
                     for i in 1..quorum_size {
-                        let notarize = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                        let notarize =
+                            Notarize::sign(&schemes[i], round_id.view(), proposal.clone()).unwrap();
                         assert!(
                             round.add_network(participants[i].clone(), Vote::Notarize(notarize))
                         );
@@ -1508,7 +1511,7 @@ mod tests {
         // Select a conflicting proposal from the leader's buffered vote.
         let leader = Participant::from_usize(quorum_size);
         let conflicting = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"conflicting"]));
-        let notarize = Notarize::sign(&schemes[quorum_size], conflicting).unwrap();
+        let notarize = Notarize::sign(&schemes[quorum_size], round_id.view(), conflicting).unwrap();
         assert!(round.add_network(participants[quorum_size].clone(), Vote::Notarize(notarize)));
         round.set_leader(leader);
 
@@ -1574,7 +1577,7 @@ mod tests {
         // Selecting a conflicting leader proposal filters the buffered votes.
         let leader = Participant::from_usize(quorum_size);
         let conflicting = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"conflicting"]));
-        let notarize = Notarize::sign(&schemes[quorum_size], conflicting).unwrap();
+        let notarize = Notarize::sign(&schemes[quorum_size], round_id.view(), conflicting).unwrap();
         assert!(round.add_network(participants[quorum_size].clone(), Vote::Notarize(notarize)));
         round.set_leader(leader);
 
@@ -1630,7 +1633,7 @@ mod tests {
         let proposal = Proposal::new(round_id, View::zero(), Sha256::hash(&[b"payload"]));
         for (i, scheme) in schemes.iter().enumerate() {
             if i < quorum {
-                let vote = Notarize::sign(scheme, proposal.clone()).unwrap();
+                let vote = Notarize::sign(scheme, round_id.view(), proposal.clone()).unwrap();
                 assert!(round.add_network(participants[i].clone(), Vote::Notarize(vote)));
             }
             let vote = Nullify::sign::<Sha256Digest>(scheme, round_id).unwrap();
@@ -1732,7 +1735,7 @@ mod tests {
                     );
             }
             for i in 1..usize::from(leader) {
-                let notarize = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let notarize = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 participant_senders[i]
                     .as_mut()
                     .unwrap()
@@ -1745,7 +1748,7 @@ mod tests {
             context.sleep(Duration::from_millis(50)).await;
 
             let leader = usize::from(leader);
-            let notarize = Notarize::sign(&schemes[leader], proposal).unwrap();
+            let notarize = Notarize::sign(&schemes[leader], view, proposal).unwrap();
             participant_senders[leader]
                 .as_mut()
                 .unwrap()
@@ -1815,7 +1818,9 @@ mod tests {
             let proposal_b = Proposal::new(round_id, View::new(6), Sha256::hash(&[b"proposal_b"]));
             round.set_leader(Participant::new(0));
             round.accept_vote(
-                Vote::Notarize(Notarize::sign(&schemes[0], proposal_a.clone()).unwrap()),
+                Vote::Notarize(
+                    Notarize::sign(&schemes[0], round_id.view(), proposal_a.clone()).unwrap(),
+                ),
                 true,
             );
             for scheme in schemes.iter().take(quorum - 1) {
@@ -2042,7 +2047,8 @@ mod tests {
             let mut s = buffered_finalization_setup(&mut context).await;
 
             for i in 2..=s.quorum {
-                let vote = Notarize::sign(&s.schemes[i], s.proposal.clone()).unwrap();
+                let vote =
+                    Notarize::sign(&s.schemes[i], s.proposal.view(), s.proposal.clone()).unwrap();
                 s.participant_senders[i]
                     .as_mut()
                     .expect("participant sender")
@@ -2054,7 +2060,8 @@ mod tests {
             }
             context.sleep(Duration::from_millis(10)).await;
 
-            let leader_vote = Notarize::sign(&s.schemes[1], s.proposal.clone()).unwrap();
+            let leader_vote =
+                Notarize::sign(&s.schemes[1], s.proposal.view(), s.proposal.clone()).unwrap();
             s.participant_senders[1]
                 .as_mut()
                 .expect("leader sender")
@@ -3017,7 +3024,7 @@ mod tests {
             // Participant 0's vote will be sent via mailbox.constructed()
             // Participant 1 is the leader, so their vote triggers proposal forwarding
             for i in 1..quorum_size {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -3029,7 +3036,7 @@ mod tests {
             }
 
             // Send our own vote via constructed message
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox
                 .constructed(Vote::Notarize(our_vote));
 
@@ -3201,9 +3208,10 @@ mod tests {
 
             // Corrupt only the leader's seed component while preserving the
             // valid vote signature and in-range signer index.
-            let mut leader_vote = Notarize::sign(&schemes[1], proposal.clone()).unwrap();
+            let mut leader_vote = Notarize::sign(&schemes[1], view, proposal.clone()).unwrap();
             let other = Notarize::sign(
                 &schemes[1],
+                view.next(),
                 Proposal::new(
                     Round::new(epoch, view.next()),
                     view,
@@ -3221,7 +3229,7 @@ mod tests {
                 true,
             );
             for i in 2..quorum {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 participant_senders[i].as_mut().unwrap().send(
                     Recipients::One(me.clone()),
                     Vote::Notarize(vote).encode(),
@@ -3229,7 +3237,7 @@ mod tests {
                 );
             }
             batcher_mailbox.constructed(Vote::Notarize(
-                Notarize::sign(&schemes[0], proposal.clone()).unwrap(),
+                Notarize::sign(&schemes[0], view, proposal.clone()).unwrap(),
             ));
             context.sleep(Duration::from_millis(50)).await;
 
@@ -3264,7 +3272,7 @@ mod tests {
 
             // A fresh signer completes the retained quorum in a second attempt,
             // which must deliver the certificate without another fallback.
-            let replacement = Notarize::sign(&schemes[quorum], proposal.clone()).unwrap();
+            let replacement = Notarize::sign(&schemes[quorum], view, proposal.clone()).unwrap();
             participant_senders[quorum].as_mut().unwrap().send(
                 Recipients::One(me.clone()),
                 Vote::Notarize(replacement).encode(),
@@ -3438,7 +3446,7 @@ mod tests {
 
             // Send notarize votes from participants 1..quorum_size via network
             for i in 1..quorum_size {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -3450,7 +3458,7 @@ mod tests {
             }
 
             // Send our own vote (participant 0) via constructed
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote));
 
             // Give the batcher time to process and construct the notarization.
@@ -3609,7 +3617,7 @@ mod tests {
             // Toggle whether the next leader appears in the observed vote set.
             let voter_indices: &[usize] = if leader_voted { &[1, 2, 3] } else { &[1, 3, 4] };
             for &i in voter_indices {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -3620,7 +3628,7 @@ mod tests {
                 }
             }
 
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote));
 
             // Wait until the batcher has a notarization for the proposal. That
@@ -3854,7 +3862,7 @@ mod tests {
                 Sha256::hash(&[b"payload"]),
             );
             for i in 1..(quorum_size - 1) {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -3864,7 +3872,7 @@ mod tests {
                         );
                 }
             }
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote));
 
             // The injected certificate completes notarization, but forwarding
@@ -4237,7 +4245,7 @@ mod tests {
             let proposal_a = Proposal::new(round2, View::new(1), Sha256::hash(&[b"proposal_a"]));
             let proposal_b = Proposal::new(round2, View::new(1), Sha256::hash(&[b"proposal_b"]));
 
-            let leader_vote = Notarize::sign(&schemes[1], proposal_a.clone()).unwrap();
+            let leader_vote = Notarize::sign(&schemes[1], view2, proposal_a.clone()).unwrap();
             if let Some(ref mut sender) = participant_senders[1] {
                 sender
                     .send(
@@ -4259,7 +4267,7 @@ mod tests {
 
             context.sleep(Duration::from_millis(50)).await;
 
-            let conflicting_vote = Notarize::sign(&schemes[2], proposal_b).unwrap();
+            let conflicting_vote = Notarize::sign(&schemes[2], view2, proposal_b).unwrap();
             if let Some(ref mut sender) = participant_senders[2] {
                 sender
                     .send(
@@ -4272,7 +4280,7 @@ mod tests {
             // Participants 3..5 vote for the leader proposal, so the batcher
             // can still notarize it even though participant 2 equivocated.
             for i in 3..=5 {
-                let honest_vote = Notarize::sign(&schemes[i], proposal_a.clone()).unwrap();
+                let honest_vote = Notarize::sign(&schemes[i], view2, proposal_a.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -4283,7 +4291,7 @@ mod tests {
                 }
             }
 
-            let our_vote2 = Notarize::sign(&schemes[0], proposal_a.clone()).unwrap();
+            let our_vote2 = Notarize::sign(&schemes[0], view2, proposal_a.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote2));
 
             context.sleep(Duration::from_millis(100)).await;
@@ -4463,7 +4471,7 @@ mod tests {
 
             // Send notarize votes from participants 1..5 (quorum = 5 for n=7)
             for i in 1..5 {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view2, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -4475,7 +4483,7 @@ mod tests {
             }
 
             // Our own notarize vote (participant 0)
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view2, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote));
 
             context.sleep(Duration::from_millis(100)).await;
@@ -4660,7 +4668,7 @@ mod tests {
             // Send some votes (but not enough for quorum), starting with leader (participant 1)
             // This triggers proposal forwarding
             for i in 1..quorum_size - 1 {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -4672,7 +4680,7 @@ mod tests {
             }
 
             // Send our own vote
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_vote));
 
             // Give network time to deliver votes
@@ -4701,7 +4709,7 @@ mod tests {
 
             // Now send enough votes to reach quorum (this vote would complete quorum)
             let last_vote =
-                Notarize::sign(&schemes[quorum_size - 1], proposal.clone()).unwrap();
+                Notarize::sign(&schemes[quorum_size - 1], view, proposal.clone()).unwrap();
             if let Some(ref mut sender) = participant_senders[quorum_size - 1] {
                 sender
                     .send(
@@ -4828,7 +4836,7 @@ mod tests {
             // Send vote for proposal_a from participant 1 (the leader)
             // This establishes proposal_a as the leader's proposal
             let leader_vote =
-                Notarize::sign(&schemes[1], proposal_a.clone()).unwrap();
+                Notarize::sign(&schemes[1], view, proposal_a.clone()).unwrap();
             if let Some(ref mut sender) = participant_senders[1] {
                 sender
                     .send(
@@ -4851,7 +4859,7 @@ mod tests {
             // Now send votes for proposal_b from participants 2, 3, 4, 5 (4 votes)
             // These are for a DIFFERENT proposal and should be filtered out by BatchVerifier
             for i in 2..=5 {
-                let vote = Notarize::sign(&schemes[i], proposal_b.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal_b.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -4882,12 +4890,12 @@ mod tests {
 
             // Now send 4 more votes for proposal_a (from participants 0,2,3,4)
             // Participant 0 is us, use constructed
-            let our_vote = Notarize::sign(&schemes[0], proposal_a.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal_a.clone()).unwrap();
             batcher_mailbox
                 .constructed(Vote::Notarize(our_vote));
 
             // Participant 6 hasn't voted yet, so use it for proposal_a
-            let vote6 = Notarize::sign(&schemes[6], proposal_a.clone()).unwrap();
+            let vote6 = Notarize::sign(&schemes[6], view, proposal_a.clone()).unwrap();
             if let Some(ref mut sender) = participant_senders[6] {
                 sender
                     .send(
@@ -5020,7 +5028,7 @@ mod tests {
             // Build proposal and leader's vote
             let round = Round::new(epoch, view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
-            let leader_vote = Notarize::sign(&schemes[1], proposal.clone()).unwrap();
+            let leader_vote = Notarize::sign(&schemes[1], view, proposal.clone()).unwrap();
 
             // Sending the leader's vote should trigger proposal forwarding
             leader_sender
@@ -5134,7 +5142,7 @@ mod tests {
             let view = View::new(1);
             let round = Round::new(epoch, view);
             let proposal = Proposal::new(round, View::zero(), Sha256::hash(&[b"test_payload"]));
-            let leader_vote = Notarize::sign(&schemes[1], proposal.clone()).unwrap();
+            let leader_vote = Notarize::sign(&schemes[1], view, proposal.clone()).unwrap();
 
             // Send the leader's vote BEFORE setting the leader
             leader_sender
@@ -5255,7 +5263,7 @@ mod tests {
                 View::new(2),
                 Sha256::hash(&[b"optimistic_future_proposal"]),
             );
-            let vote = Notarize::sign(&schemes[usize::from(leader)], proposal.clone()).unwrap();
+            let vote = Notarize::sign(&schemes[usize::from(leader)], future_view, proposal.clone()).unwrap();
             let _ = leader_sender.send(
                 Recipients::One(me),
                 Vote::<S, Sha256Digest>::Notarize(vote).encode(),
@@ -6305,6 +6313,7 @@ mod tests {
             let accepted_payload = Sha256::hash(&[b"accepted_optimistic_view"]);
             let accepted_vote = Notarize::sign(
                 &schemes[usize::from(peer)],
+                accepted_view,
                 Proposal::new(
                     Round::new(epoch, accepted_view),
                     View::new(5),
@@ -6337,6 +6346,7 @@ mod tests {
             let rejected_view = View::new(7);
             let rejected_vote = Notarize::sign(
                 &schemes[usize::from(peer)],
+                rejected_view,
                 Proposal::new(
                     Round::new(epoch, rejected_view),
                     View::new(6),
@@ -6449,7 +6459,7 @@ mod tests {
                 .zip(peer_senders.iter_mut())
                 .take(quorum_votes)
             {
-                let vote = Notarize::sign(scheme, proposal.clone()).expect("notarize");
+                let vote = Notarize::sign(scheme, future_view, proposal.clone()).expect("notarize");
                 let _ = sender.send(
                     Recipients::One(me.clone()),
                     Vote::<S, Sha256Digest>::Notarize(vote).encode(),
@@ -6591,7 +6601,7 @@ mod tests {
             let round1 = Round::new(epoch, view1);
             let proposal1 = Proposal::new(round1, View::zero(), Sha256::hash(&[b"payload1"]));
             for i in 1..quorum_size {
-                let vote = Notarize::sign(&schemes[i], proposal1.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view1, proposal1.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -6603,7 +6613,7 @@ mod tests {
             }
 
             // Send our own notarize vote for view 1 via constructed
-            let our_notarize = Notarize::sign(&schemes[0], proposal1.clone()).unwrap();
+            let our_notarize = Notarize::sign(&schemes[0], view1, proposal1.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_notarize));
 
             // Should receive a notarization certificate (view 1 is above finalized=0)
@@ -6632,7 +6642,7 @@ mod tests {
             let round2 = Round::new(epoch, view2);
             let proposal2 = Proposal::new(round2, view1, Sha256::hash(&[b"payload2"]));
             for i in 1..quorum_size {
-                let vote = Notarize::sign(&schemes[i], proposal2.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view2, proposal2.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -6644,7 +6654,7 @@ mod tests {
             }
 
             // Send our own notarize vote for view 2 via constructed
-            let our_notarize2 = Notarize::sign(&schemes[0], proposal2.clone()).unwrap();
+            let our_notarize2 = Notarize::sign(&schemes[0], view2, proposal2.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(our_notarize2));
 
             // Should NOT receive any certificate for the finalized view
@@ -6760,7 +6770,7 @@ mod tests {
                 View::zero(),
                 Sha256::hash(&[b"stale"]),
             );
-            let stale = Notarize::sign(&schemes[1], stale_proposal.clone()).unwrap();
+            let stale = Notarize::sign(&schemes[1], stale_view, stale_proposal.clone()).unwrap();
             peer_sender.send(
                 Recipients::One(me.clone()),
                 Vote::Notarize(stale).encode(),
@@ -6774,7 +6784,7 @@ mod tests {
             batcher_mailbox.update(Span::none(), current, Participant::new(1), floor, None);
             let live_proposal =
                 Proposal::new(Round::new(epoch, current), floor, Sha256::hash(&[b"live"]));
-            let live = Notarize::sign(&schemes[1], live_proposal.clone()).unwrap();
+            let live = Notarize::sign(&schemes[1], current, live_proposal.clone()).unwrap();
             peer_sender.send(Recipients::One(me), Vote::Notarize(live).encode(), true);
             while reporter
                 .notarizes
@@ -6907,7 +6917,7 @@ mod tests {
                 View::new(6),
                 Sha256::hash(&[b"stale"]),
             );
-            let stale = Notarize::sign(&schemes[1], stale_proposal).unwrap();
+            let stale = Notarize::sign(&schemes[1], stale_view, stale_proposal).unwrap();
             peer_sender.send(
                 Recipients::One(me.clone()),
                 Vote::Notarize(stale).encode(),
@@ -6923,7 +6933,7 @@ mod tests {
                 View::new(8),
                 Sha256::hash(&[b"window"]),
             );
-            let window = Notarize::sign(&schemes[1], window_proposal.clone()).unwrap();
+            let window = Notarize::sign(&schemes[1], window_view, window_proposal.clone()).unwrap();
             peer_sender.send(Recipients::One(me), Vote::Notarize(window).encode(), true);
             while reporter
                 .notarizes
@@ -7057,7 +7067,7 @@ mod tests {
                 View::new(1),
                 Sha256::hash(&[b"ahead"]),
             );
-            let notarize = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let notarize = Notarize::sign(&schemes[0], future_view, proposal.clone()).unwrap();
             batcher_mailbox.constructed(Vote::Notarize(notarize));
             context.sleep(Duration::from_millis(50)).await;
 
@@ -7078,7 +7088,7 @@ mod tests {
                 None,
             );
             for (scheme, sender) in schemes[1..quorum_size].iter().zip(&mut participant_senders) {
-                let vote = Notarize::sign(scheme, proposal.clone()).unwrap();
+                let vote = Notarize::sign(scheme, future_view, proposal.clone()).unwrap();
                 sender.send(
                     Recipients::One(me.clone()),
                     Vote::Notarize(vote).encode(),
@@ -7236,7 +7246,7 @@ mod tests {
 
             // Send votes from participants 1 through quorum_size-1 (excluding 0, our own)
             for i in 1..quorum_size {
-                let vote = Notarize::sign(&schemes[i], proposal.clone()).unwrap();
+                let vote = Notarize::sign(&schemes[i], view, proposal.clone()).unwrap();
                 if let Some(ref mut sender) = participant_senders[i] {
                     sender
                         .send(
@@ -7248,7 +7258,7 @@ mod tests {
             }
 
             // Send our own vote to complete the quorum
-            let our_vote = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+            let our_vote = Notarize::sign(&schemes[0], view, proposal.clone()).unwrap();
             batcher_mailbox
                 .constructed(Vote::Notarize(our_vote));
 
@@ -7283,7 +7293,7 @@ mod tests {
             // Now send a vote from a participant who hasn't voted yet (after quorum)
             // This tests that votes are still tracked even after certificate construction
             let late_voter = quorum_size;
-            let late_vote = Notarize::sign(&schemes[late_voter], proposal.clone()).unwrap();
+            let late_vote = Notarize::sign(&schemes[late_voter], view, proposal.clone()).unwrap();
             if let Some(ref mut sender) = participant_senders[late_voter] {
                 sender
                     .send(
@@ -7311,7 +7321,7 @@ mod tests {
             let view3 = View::new(3);
             let round3 = Round::new(epoch, view3);
             let proposal3 = Proposal::new(round3, View::zero(), Sha256::hash(&[b"payload3"]));
-            let vote_v3 = Notarize::sign(&schemes[1], proposal3).unwrap();
+            let vote_v3 = Notarize::sign(&schemes[1], proposal3.view(), proposal3).unwrap();
             if let Some(ref mut sender) = participant_senders[1] {
                 sender
                     .send(
@@ -7465,7 +7475,7 @@ mod tests {
         scheme: &S,
         p: Proposal<Sha256Digest>,
     ) -> Vote<S, Sha256Digest> {
-        Vote::Notarize(Notarize::sign(scheme, p).unwrap())
+        Vote::Notarize(Notarize::sign(scheme, p.view(), p).unwrap())
     }
 
     fn sign_finalize<S: Scheme<Sha256Digest>>(
@@ -7764,7 +7774,7 @@ mod tests {
         // Every participant's notarize is reported once and its redelivery is a duplicate
         let proposal = Proposal::new(round_id, View::new(2), Sha256::hash(&[b"skipped"]));
         for (i, scheme) in schemes.iter().enumerate() {
-            let notarize = Notarize::sign(scheme, proposal.clone()).unwrap();
+            let notarize = Notarize::sign(scheme, round_id.view(), proposal.clone()).unwrap();
             assert!(round.add_network(participants[i].clone(), Vote::Notarize(notarize.clone())));
             assert!(!round.add_network(participants[i].clone(), Vote::Notarize(notarize)));
         }
@@ -7803,7 +7813,7 @@ mod tests {
 
         // Record a vote before any proposal is known
         let proposal = Proposal::new(round_id, View::new(2), Sha256::hash(&[b"certified"]));
-        let notarize = Notarize::sign(&schemes[1], proposal.clone()).unwrap();
+        let notarize = Notarize::sign(&schemes[1], round_id.view(), proposal.clone()).unwrap();
         assert!(round.add_network(participants[1].clone(), Vote::Notarize(notarize.clone())));
 
         // A certificate establishes the proposal, and the same vote redelivered is a duplicate
@@ -7814,7 +7824,7 @@ mod tests {
 
         // A vote for another proposal is now a conflict
         let other = Proposal::new(round_id, View::new(2), Sha256::hash(&[b"other"]));
-        let conflicting = Notarize::sign(&schemes[1], other).unwrap();
+        let conflicting = Notarize::sign(&schemes[1], round_id.view(), other).unwrap();
         assert!(!round.add_network(participants[1].clone(), Vote::Notarize(conflicting)));
         assert_eq!(blocked.lock().as_slice(), &[participants[1].clone()]);
     }

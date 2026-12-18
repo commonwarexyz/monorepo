@@ -79,7 +79,7 @@ mod tests {
 
         // Assembly checks signer bounds and decoding without verifying signatures, so replicating
         // one real signature per vote type across every participant tests the full certificate size.
-        let notarize = Notarize::sign(&schemes[0], proposal.clone()).unwrap();
+        let notarize = Notarize::sign(&schemes[0], round.view(), proposal.clone()).unwrap();
         let nullify = Nullify::sign::<Sha256Digest>(&schemes[0], round).unwrap();
         let finalize = Finalize::sign(&schemes[0], proposal.clone()).unwrap();
         let notarizes: Vec<_> = (0..participants)

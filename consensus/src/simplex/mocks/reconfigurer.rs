@@ -63,7 +63,7 @@ where
                     proposal.round = (new_epoch, old_round.view()).into();
 
                     // Sign and broadcast
-                    let n = Notarize::sign(&self.scheme, proposal).unwrap();
+                    let n = Notarize::sign(&self.scheme, proposal.round.view(), proposal).unwrap();
                     let msg = Vote::Notarize(n).encode();
                     sender.send(Recipients::All, msg, true);
                 }
