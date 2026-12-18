@@ -498,7 +498,7 @@ fn run_inner<P: simplex::Simplex>(input: GhostInput) -> (GhostEvidence, String) 
         )
         .await;
         network2.start();
-        let mut registrations2 = register_plain(&mut oracle2, &participants).await;
+        let mut registrations2 = register_plain(&context, &mut oracle2, &participants).await;
         link_peers(
             &mut oracle2,
             &participants,

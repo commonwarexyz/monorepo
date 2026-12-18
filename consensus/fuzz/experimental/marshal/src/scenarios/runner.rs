@@ -171,7 +171,7 @@ where
         for (idx, validator) in participants.iter().enumerate() {
             let validator_ctx = context.child("validator").with_attribute("index", idx);
             engine_channels.push(Some(
-                register_engine_networks::<P>(&oracle, validator.clone()).await,
+                register_engine_networks::<P>(&context, &oracle, validator.clone()).await,
             ));
             if byzantine && idx == Node::A.idx() {
                 nodes.push(None);

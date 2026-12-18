@@ -167,7 +167,9 @@ fn run<R>(
 /// view through the simulated network's quota, far below the mailbox's
 /// capacity. All four nodes are honest; a held pair releases what it holds
 /// paced, one message per poll; a slow or lossy pair changes only the simulated
-/// network's link; a slow acknowledgement holds marshal, not the engine.
+/// network's link, and each receiver paces what that link makes ready at once
+/// past one quota burst per origin; a slow acknowledgement holds marshal, not
+/// the engine.
 pub fn fuzz_marshal_standard_gray_failure<P: Simplex>(input: GrayFailureInput) {
     let (input, plan, knobs) = decode(&input);
     ingress::checked(|| {

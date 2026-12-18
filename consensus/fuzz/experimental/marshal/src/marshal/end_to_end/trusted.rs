@@ -555,6 +555,7 @@ pub(super) fn start_runner<P: Simplex>(
 /// runner, and registers and hands over its marshal channels, which nothing else
 /// registers for it under a continuation.
 pub(super) async fn adopt_byzantine<P: Simplex>(
+    context: &deterministic::Context,
     runner: &mut Runner<P>,
     oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
     validator: &PublicKeyOf<P>,
@@ -565,12 +566,18 @@ pub(super) async fn adopt_byzantine<P: Simplex>(
         .register(1, TEST_QUOTA)
         .await
         .expect("byzantine backfill channel registration failed");
-    let backfill = (backfill_sender, clog::wrap(validator, backfill_receiver));
+    let backfill = (
+        backfill_sender,
+        clog::wrap(context, validator, backfill_receiver),
+    );
     let (broadcast_sender, broadcast_receiver) = control
         .register(2, TEST_QUOTA)
         .await
         .expect("byzantine broadcast channel registration failed");
-    let broadcast = (broadcast_sender, clog::wrap(validator, broadcast_receiver));
+    let broadcast = (
+        broadcast_sender,
+        clog::wrap(context, validator, broadcast_receiver),
+    );
     runner.adopt(channels);
     runner.adopt_marshal((backfill, broadcast));
 }

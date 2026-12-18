@@ -274,7 +274,10 @@ pub(crate) async fn start<P: Simplex>(
         .register(2, TEST_QUOTA)
         .await
         .expect("byzantine block-gossip channel registration failed");
-    let broadcast = (broadcast_sender, clog::wrap(&byzantine, broadcast_receiver));
+    let broadcast = (
+        broadcast_sender,
+        clog::wrap(&context, &byzantine, broadcast_receiver),
+    );
     // The gossip engine detaches: it stops once the dissemination is done.
     drop(start_with::<P>(
         context,

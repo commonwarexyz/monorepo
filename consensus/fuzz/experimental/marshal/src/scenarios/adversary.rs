@@ -184,7 +184,7 @@ async fn disseminate<P: Simplex>(
         .register(MARSHAL_BROADCAST, TEST_QUOTA)
         .await
         .expect("byzantine block-gossip channel registration failed");
-    let broadcast_receiver = clog::wrap(&node, broadcast_receiver);
+    let broadcast_receiver = clog::wrap(context, &node, broadcast_receiver);
     let (engine, mailbox) = commonware_broadcast::buffered::Engine::new(
         context.child("broadcast"),
         commonware_broadcast::buffered::Config {
@@ -282,7 +282,7 @@ async fn serve_backfill<P: Simplex>(
         .register(MARSHAL_BACKFILL, TEST_QUOTA)
         .await
         .expect("byzantine backfill channel registration failed");
-    let mut receiver = clog::wrap(&leader, receiver);
+    let mut receiver = clog::wrap(context, &leader, receiver);
     let mut sender = Counting::new(sender, BACKFILL_ACTOR);
     context.child("serve_backfill").spawn(move |_| async move {
         while let Ok((peer, message)) = receiver.recv().await {

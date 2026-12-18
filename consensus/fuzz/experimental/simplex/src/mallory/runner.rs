@@ -509,9 +509,12 @@ async fn restart<P: Simplex>(
     // (3) Re-register the three channels: overwrites this node's mailboxes, which
     //     disconnects the OLD receivers the crashed incarnation's pumps still hold
     //     (they then stop), and hands back fresh raw channels.
-    let mut fresh =
-        commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
-            .await;
+    let mut fresh = commonware_consensus_fuzz_core::utils::register(
+        context,
+        oracle,
+        std::slice::from_ref(&validator),
+    )
+    .await;
     let (pending_raw, recovered_raw, resolver_raw) = fresh.remove(&validator).unwrap();
 
     // (4) Re-wrap the fresh channels EXACTLY as setup does. The old pumps are gone,

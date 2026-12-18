@@ -102,7 +102,9 @@ impl fmt::Display for Report {
 /// view through the simulated network's quota, far below the mailbox's
 /// capacity. The disrupter sends no blocks; the clog layer releases what
 /// it holds paced, one message per poll; slow links and the cut change only the
-/// simulated network's links; the crashed node is checked before its abort.
+/// simulated network's links, and each receiver paces what an origin's link
+/// makes ready at once past one quota burst; the crashed node is checked before
+/// its abort.
 pub fn fuzz_marshal_standard_compound<P: Simplex>(
     envelope: FaultEnvelope<MarshalDisrupterInput>,
 ) -> Report {
@@ -115,6 +117,11 @@ pub fn fuzz_marshal_standard_compound<P: Simplex>(
 
 /// The entry of `exp_marshal_e2e_coding_cert_mock_compound`: the coding
 /// disrupter run of `envelope`'s input with its stacked faults.
+///
+/// RD-1 is checked as in every coding run. The stacked faults keep its
+/// precondition as RD-2's above: the clog layer and each receiver pace what
+/// they release, so a slow spell's backlog reaches the shard mailbox no more
+/// than one quota burst per origin at once.
 pub fn fuzz_marshal_coding_compound<P>(envelope: FaultEnvelope<MarshalDisrupterInput>) -> Report
 where
     P: Simplex,

@@ -197,6 +197,15 @@ const SHARD_DECODE_METRIC: &str = "shard_ingress_decode_total";
 
 /// RD-1: no honest shard ingress dropped a decoded shard at a full mailbox.
 ///
+/// Every coding run checks it, so every fault layer of those runs must keep
+/// its precondition (see `commonware_consensus_fuzz_core::ingress`). The
+/// shard engine handles each shard without waiting on the network. Every
+/// sender, the Byzantine identity included, goes through the simulated
+/// network's quota; the clog layer releases what it holds one message per
+/// poll; and each receiver paces each origin to a quota burst and then the
+/// quota's rate, which covers the backlog that a slow spell, a gray-failure
+/// kind or a jitter draw makes ready at once on an ordered link.
+///
 /// `metrics` is the text of `Metrics::encode`. Sums the values of every sample whose
 /// metric name ends with `shard_ingress_decode_total` and whose labels hold
 /// `status="Dropped"`.

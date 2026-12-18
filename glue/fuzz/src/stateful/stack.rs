@@ -507,11 +507,16 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
     std::future::pending::<()>().await
 }
 
-/// Register one identity's seven channels.
+/// Register one identity's seven channels; with the clog feature, each
+/// receiver is paced by the clock of `context`.
 pub(super) async fn register_channels(
+    context: &deterministic::Context,
     oracle: &Oracle<PublicKey, deterministic::Context>,
     identity: &PublicKey,
 ) -> RawChannels {
+    // Without the clog feature the receivers are not paced.
+    #[cfg(not(feature = "stateful-cert-mock-restarts-db-clog"))]
+    let _ = context;
     let control = oracle.control(identity.clone());
     let register = async |channel| {
         let (sender, receiver) = control
@@ -519,7 +524,7 @@ pub(super) async fn register_channels(
             .await
             .expect("channel registration failed");
         #[cfg(feature = "stateful-cert-mock-restarts-db-clog")]
-        let receiver = super::net_faults::wrap(identity, receiver);
+        let receiver = super::net_faults::wrap(context, identity, receiver);
         (sender, receiver)
     };
     RawChannels {

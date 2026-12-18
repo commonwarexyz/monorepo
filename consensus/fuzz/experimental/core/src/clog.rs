@@ -22,6 +22,18 @@
 //! behind it. A receiver with an empty queue returns each message as it
 //! arrives, with no yield.
 //!
+//! Every wrapped receiver, held or plain, also paces each origin as one
+//! quota-bound connection does, by the runtime's clock: a burst of its share
+//! of the receiver's capacity, then the quota's rate (see [`Receiver`]). The
+//! simulated network applies a quota only on send and delivers each link in
+//! order, so a link whose latency drops, as at the end of a slow spell
+//! ([`crate::slow`]), makes every message queued behind its delayed head ready
+//! at once: many bursts of one quota-bound sender, which one steady connection
+//! of the authenticated network, throttled to a burst and then the quota's
+//! rate, never delivers at once. The pacing removes that pile; it models one
+//! such connection per origin, not a bound per identity across several
+//! connections.
+//!
 //! A fuzz target opts in by wrapping its input in [`Clogged`] and calling
 //! [`Clogged::run`]. The plan reaches the network builders through a
 //! thread-local: the deterministic runtime executes every task inline on the
@@ -576,9 +588,11 @@ impl<T: Copy + 'static> Drop for Restore<T> {
 }
 
 /// Runs `f` with a planted fault in every hold-and-release layer on this
-/// thread (held receivers, continuation gates, the packet pump): a release
-/// returns everything it frees in one poll, with no yield and without reading
-/// what arrived meanwhile. Only planted-fault controls use it: a bounded
+/// thread (held receivers, the receivers' per-origin pacing, continuation
+/// gates, the packet pump): a release returns everything it frees in one poll,
+/// with no yield and without reading what arrived meanwhile, and a receiver
+/// returns what the network has ready with no pacing. Only planted-fault
+/// controls use it: a bounded
 /// mailbox behind such a layer overflows at a release of more messages than
 /// it holds. The fault is cleared when `f` returns or unwinds.
 #[doc(hidden)]
@@ -1144,15 +1158,20 @@ fn apply<P: Array>(
 /// this run: the hold of the last [`attach`] on this thread, while no
 /// [`release_all`] or [`settle`] has taken it, or else the pair hold of
 /// [`attach_pairs`] until [`detach_pairs`]. With no such hold, or one for
-/// another key type, the receiver is plain: it only forwards, with no timing
-/// effect.
-pub fn wrap<P: Array>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> {
+/// another key type, the receiver is plain: it only forwards, paced per origin
+/// as every [`Receiver`] is, by the clock of `context`.
+pub fn wrap<P: Array>(
+    context: &deterministic::Context,
+    key: &P,
+    receiver: simulated::Receiver<P>,
+) -> Receiver<P> {
     let hold = ACTIVE
         .with_borrow(|active| active.as_ref().map(|active| active.hold.clone()))
         .or_else(|| PAIRS.with_borrow(Clone::clone));
+    let now = now_of(context);
     match hold.and_then(|hold| hold.downcast::<Hold<P>>().ok()) {
-        Some(hold) => Receiver::held(receiver, key.clone(), hold),
-        None => Receiver::plain(receiver),
+        Some(hold) => Receiver::held(now, receiver, key.clone(), hold),
+        None => Receiver::plain_with(now, receiver),
     }
 }
 
@@ -1170,10 +1189,231 @@ pub fn wrap<P: Array>(key: &P, receiver: simulated::Receiver<P>) -> Receiver<P> 
 /// ready, held or not at that time, so no more than one message leaves per
 /// poll until the queue is empty. A plain receiver only forwards.
 ///
+/// Both pace each origin as one quota-bound connection of the authenticated
+/// network delivers: a burst of the origin's share of the receiver's capacity,
+/// then one message per quota interval (`INTERVAL`, 1/1,024 s), refilled as the
+/// runtime's clock advances, never by a gap alone. The share is the capacity
+/// `capacity` reports over the committee size every harness has
+/// (`SENDERS`, four), at least one message: one quota burst on a network that
+/// retains one peer set. The receiver as a whole delivers at most its
+/// capacity at once and then `SENDERS` messages per interval, so a capacity
+/// smaller than the senders is never exceeded at one time either. A plain
+/// receiver returns the earliest-read message whose origin has room, with no
+/// yield, so an origin with room passes ahead of one without, and yields while
+/// only messages without room wait. A held receiver queues a message without
+/// room instead, not held, so it leaves through the drain above: one message
+/// per poll, in arrival order, with every message read from the network as it
+/// arrives, judged by the hold at that time and counted for [`drain`]. What
+/// the drain returns spends the allowance too. This removes the pile the
+/// simulator makes when an ordered link's latency drops, and several piles in
+/// short succession alike; it does not model a bound per identity across
+/// several connections.
+///
 /// [`recv`]: commonware_p2p::Receiver::recv
-pub struct Receiver<P: Array> {
-    inner: simulated::Receiver<P>,
-    held: Option<Queue<P>>,
+pub struct Receiver<P: Array, R = simulated::Receiver<P>> {
+    inner: Inner<P, R>,
+}
+
+/// The two kinds of [`Receiver`].
+enum Inner<P: Array, R> {
+    Plain(Paced<P, R>),
+    Held {
+        network: R,
+        queue: Queue<P>,
+        pace: Pace<P>,
+    },
+}
+
+/// The senders that share a receiver's capacity: every harness that receives
+/// through this module has a committee of four, on a network that retains one
+/// peer set or more of the same four. Each origin's burst is the capacity over
+/// this count; the receiver's own allowance keeps the total within the
+/// capacity whatever the count of origins.
+const SENDERS: usize = 4;
+
+/// One message of the quota every harness registers its channels with, 1,024
+/// messages per second, rounded down so the pacing never runs slower than a
+/// sender may send.
+const INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 1_024);
+
+/// The runtime's clock, as a [`Receiver`] reads it for its pacing.
+type Now = Arc<dyn Fn() -> SystemTime + Send + Sync>;
+
+/// The clock of `context`, kept by a [`Receiver`].
+fn now_of(context: &deterministic::Context) -> Now {
+    let clock = context.child("pace");
+    Arc::new(move || clock.current())
+}
+
+/// The messages one origin may deliver at once to a receiver of `capacity`.
+const fn share(capacity: NonZeroUsize) -> usize {
+    let share = capacity.get() / SENDERS;
+    if share == 0 { 1 } else { share }
+}
+
+/// Whether an allowance spent up to `spent`, refilled one message per
+/// `interval` up to `burst` messages, has room for one more at `now` (a
+/// generic cell rate check: `spent` is the time the allowance is full again).
+fn has_room(spent: SystemTime, now: SystemTime, interval: Duration, burst: usize) -> bool {
+    let tolerance = interval.saturating_mul(u32::try_from(burst - 1).unwrap_or(u32::MAX));
+    now.checked_add(tolerance)
+        .is_none_or(|limit| spent <= limit)
+}
+
+/// The allowances of a [`Receiver`]: one per origin, and one for the receiver
+/// as a whole.
+struct Pace<P: Array> {
+    now: Now,
+    /// When each origin's allowance is full again; an origin with a full
+    /// allowance has no entry.
+    origins: BTreeMap<P, SystemTime>,
+    /// When the receiver's allowance is full again.
+    total: SystemTime,
+}
+
+impl<P: Array> Pace<P> {
+    fn new(now: Now) -> Self {
+        Self {
+            now,
+            origins: BTreeMap::new(),
+            total: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    fn now(&self) -> SystemTime {
+        (self.now)()
+    }
+
+    /// Whether `origin` may deliver one more message at `now` to a receiver
+    /// of `capacity`.
+    fn allows(&self, origin: &P, capacity: NonZeroUsize, now: SystemTime) -> bool {
+        self.origins
+            .get(origin)
+            .is_none_or(|spent| has_room(*spent, now, INTERVAL, share(capacity)))
+            && has_room(self.total, now, INTERVAL / SENDERS as u32, capacity.get())
+    }
+
+    /// Spends one message of `origin`'s allowance and of the receiver's.
+    fn spend(&mut self, origin: &P, now: SystemTime) {
+        self.origins.retain(|_, spent| *spent > now);
+        let spent = self.origins.entry(origin.clone()).or_insert(now);
+        *spent = (*spent).max(now) + INTERVAL;
+        self.total = self.total.max(now) + INTERVAL / SENDERS as u32;
+    }
+}
+
+/// The network side of a plain [`Receiver`], paced by its [`Pace`].
+///
+/// It moves every message the network has ready into its queue and returns
+/// the earliest-read one whose origin has room, with no yield. While only
+/// messages without room wait, it yields: the runtime's clock advances and
+/// refills the allowances. A message leaves only as the return value of
+/// `recv`, so a dropped future loses nothing. Under [`unpaced`] it forwards.
+struct Paced<P: Array, R> {
+    inner: R,
+    /// Messages read from `inner` and not yet returned, by origin, each with
+    /// its arrival number.
+    queue: BTreeMap<P, VecDeque<(u64, IoBuf)>>,
+    arrivals: u64,
+    pace: Pace<P>,
+}
+
+impl<P: Array, R> Paced<P, R> {
+    fn new(inner: R, now: Now) -> Self {
+        Self {
+            inner,
+            queue: BTreeMap::new(),
+            arrivals: 0,
+            pace: Pace::new(now),
+        }
+    }
+}
+
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> Paced<P, R> {
+    /// Queues every message `inner` has ready now. Nothing is awaited.
+    fn catch_up(&mut self) {
+        while let Some(Ok((origin, payload))) = self.inner.recv().now_or_never() {
+            self.enqueue(origin, payload);
+        }
+    }
+
+    fn enqueue(&mut self, origin: P, payload: IoBuf) {
+        self.queue
+            .entry(origin)
+            .or_default()
+            .push_back((self.arrivals, payload));
+        self.arrivals += 1;
+    }
+
+    /// The earliest-read queued message whose origin has room, which it
+    /// spends, or of any origin with `all`.
+    fn pop(&mut self, all: bool) -> Option<Message<P>> {
+        let capacity = self.inner.capacity();
+        let now = self.pace.now();
+        let pace = &self.pace;
+        let origin = self
+            .queue
+            .iter()
+            .filter(|(origin, _)| all || pace.allows(origin, capacity, now))
+            .filter_map(|(origin, queue)| queue.front().map(|(at, _)| (*at, origin)))
+            .min()
+            .map(|(_, origin)| origin.clone())?;
+        let queue = self.queue.get_mut(&origin)?;
+        let (_, payload) = queue.pop_front()?;
+        if queue.is_empty() {
+            self.queue.remove(&origin);
+        }
+        if !all {
+            self.pace.spend(&origin, now);
+        }
+        Some((origin, payload))
+    }
+}
+
+impl<P: Array, R: commonware_p2p::Receiver<Name = P>> commonware_p2p::Receiver for Paced<P, R> {
+    type Error = R::Error;
+    type Name = P;
+
+    async fn recv(&mut self) -> Result<Message<P>, R::Error> {
+        if !paced() {
+            if let Some(message) = self.pop(true) {
+                return Ok(message);
+            }
+            return self.inner.recv().await;
+        }
+        loop {
+            self.catch_up();
+            if let Some(message) = self.pop(false) {
+                return Ok(message);
+            }
+            if self.queue.is_empty() {
+                // Queued in the poll that reads it, so a dropped future
+                // loses nothing.
+                let (origin, payload) = self.inner.recv().await?;
+                self.enqueue(origin, payload);
+                continue;
+            }
+            // Only messages without room wait. Nothing is taken before the
+            // await, so a dropped future loses nothing.
+            reschedule().await;
+        }
+    }
+
+    fn capacity(&self) -> NonZeroUsize {
+        self.inner.capacity()
+    }
+}
+
+impl<P: Array, R: fmt::Debug> fmt::Debug for Paced<P, R> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Paced")
+            .field("inner", &self.inner)
+            .field(
+                "queued",
+                &self.queue.values().map(VecDeque::len).sum::<usize>(),
+            )
+            .finish()
+    }
 }
 
 /// The queue of a held [`Receiver`].
@@ -1230,12 +1470,24 @@ impl<P: Array> Queue<P> {
         Some((origin, payload))
     }
 
-    /// Queues `message`, or gives it back when nothing is queued and it is not
-    /// held.
-    fn push(&mut self, (origin, payload): Message<P>) -> Option<Message<P>> {
+    /// Queues `message`, or gives it back when nothing is queued, it is not
+    /// held and `pace` allows it at `capacity` (any origin under [`unpaced`]).
+    fn push(
+        &mut self,
+        (origin, payload): Message<P>,
+        pace: &mut Pace<P>,
+        capacity: NonZeroUsize,
+    ) -> Option<Message<P>> {
         let held = Hold::holds(&self.hold.state.lock(), &origin, &self.me);
         if !held && self.len == 0 {
-            return Some((origin, payload));
+            if !paced() {
+                return Some((origin, payload));
+            }
+            let now = pace.now();
+            if pace.allows(&origin, capacity, now) {
+                pace.spend(&origin, now);
+                return Some((origin, payload));
+            }
         }
         self.enqueue(origin, payload, held);
         None
@@ -1275,55 +1527,91 @@ impl<P: Array> Drop for Queue<P> {
     }
 }
 
-impl<P: Array> Receiver<P> {
-    /// A receiver that only forwards `inner`.
-    pub const fn plain(inner: simulated::Receiver<P>) -> Self {
-        Self { inner, held: None }
+impl<P: Array, R> Receiver<P, R> {
+    /// A receiver that only forwards `inner`, paced per origin by the clock of
+    /// `context`.
+    pub fn plain(context: &deterministic::Context, inner: R) -> Self {
+        Self::plain_with(now_of(context), inner)
     }
 
-    fn held(inner: simulated::Receiver<P>, me: P, hold: Arc<Hold<P>>) -> Self {
+    fn plain_with(now: Now, inner: R) -> Self {
         Self {
-            inner,
-            held: Some(Queue::new(me, hold)),
+            inner: Inner::Plain(Paced::new(inner, now)),
         }
     }
 
+    fn held(now: Now, network: R, me: P, hold: Arc<Hold<P>>) -> Self {
+        Self {
+            inner: Inner::Held {
+                network,
+                queue: Queue::new(me, hold),
+                pace: Pace::new(now),
+            },
+        }
+    }
+}
+
+impl<P: Array> Receiver<P> {
     /// Splits the receiver as [`simulated::Receiver::split_with`] does, with
     /// the same context and router, and puts both halves behind the same hold
-    /// with the same node key. A plain receiver gives plain halves.
+    /// with the same node key and clock, each half with its own allowances. A
+    /// plain receiver gives plain halves.
     ///
-    /// Split before the first `recv`: a held receiver must have an empty queue.
+    /// Split before the first `recv`: a receiver must have an empty queue.
     pub fn split_with<E: Spawner, R: SplitRouter<P>>(self, context: E, router: R) -> (Self, Self) {
-        let Self { inner, held } = self;
-        let (primary, secondary) = inner.split_with(context, router);
-        match held {
-            None => (Self::plain(primary), Self::plain(secondary)),
-            Some(held) => {
+        match self.inner {
+            Inner::Plain(paced) => {
+                debug_assert!(
+                    paced.queue.is_empty(),
+                    "a receiver is split before its first recv"
+                );
+                let now = paced.pace.now;
+                let (primary, secondary) = paced.inner.split_with(context, router);
+                (
+                    Self::plain_with(now.clone(), primary),
+                    Self::plain_with(now, secondary),
+                )
+            }
+            Inner::Held {
+                network,
+                queue,
+                pace,
+            } => {
                 debug_assert_eq!(
-                    held.len, 0,
+                    queue.len, 0,
                     "a held receiver is split before its first recv"
                 );
-                let (me, hold) = (held.me.clone(), held.hold.clone());
+                let (me, hold) = (queue.me.clone(), queue.hold.clone());
+                let (primary, secondary) = network.split_with(context, router);
                 (
-                    Self::held(primary, me.clone(), hold.clone()),
-                    Self::held(secondary, me, hold),
+                    Self::held(pace.now.clone(), primary, me.clone(), hold.clone()),
+                    Self::held(pace.now, secondary, me, hold),
                 )
             }
         }
     }
 }
 
-impl<P: Array> commonware_p2p::Receiver for Receiver<P> {
+impl<P, R> commonware_p2p::Receiver for Receiver<P, R>
+where
+    P: Array,
+    R: commonware_p2p::Receiver<Name = P, Error = Error>,
+{
     type Error = Error;
     type Name = P;
 
     async fn recv(&mut self) -> Result<Message<P>, Error> {
-        let Self { inner, held } = self;
-        let Some(held) = held.as_mut() else {
-            return inner.recv().await;
+        let capacity = self.capacity();
+        let (network, queue, pace) = match &mut self.inner {
+            Inner::Plain(paced) => return paced.recv().await,
+            Inner::Held {
+                network,
+                queue,
+                pace,
+            } => (network, queue, pace),
         };
         loop {
-            if held.ready().is_some() {
+            if queue.ready().is_some() {
                 // A release frees the whole backlog at once. Yield before each
                 // queued message so the consumer's downstream tasks run between
                 // them, as they do between network deliveries; a bounded
@@ -1335,41 +1623,57 @@ impl<P: Array> commonware_p2p::Receiver for Receiver<P> {
                 // behind a drain.
                 if paced() {
                     reschedule().await;
-                    held.catch_up(inner);
+                    queue.catch_up(network);
                 }
-                if let Some(message) = held.pop() {
-                    return Ok(message);
+                if let Some((origin, payload)) = queue.pop() {
+                    if paced() {
+                        let now = pace.now();
+                        pace.spend(&origin, now);
+                    }
+                    return Ok((origin, payload));
                 }
                 continue;
             }
             // The message is queued in the poll that reads it, so a dropped
             // future loses nothing.
-            select! {
-                message = inner.recv() => {
-                    if let Some(message) = held.push(message?) {
-                        return Ok(message);
-                    }
-                },
-                _ = held.wake.recv() => {},
+            let message = match network.recv().now_or_never() {
+                Some(message) => message,
+                None => {
+                    let message = select! {
+                        message = network.recv() => Some(message),
+                        _ = queue.wake.recv() => None,
+                    };
+                    let Some(message) = message else {
+                        continue;
+                    };
+                    message
+                }
+            };
+            if let Some(message) = queue.push(message?, pace, capacity) {
+                return Ok(message);
             }
         }
     }
 
     fn capacity(&self) -> NonZeroUsize {
-        match (&self.held, CAPACITY.get()) {
-            (Some(_), Some(capacity)) => capacity,
-            _ => self.inner.capacity(),
+        match &self.inner {
+            Inner::Plain(paced) => paced.capacity(),
+            Inner::Held { network, .. } => CAPACITY.get().unwrap_or_else(|| network.capacity()),
         }
     }
 }
 
-impl<P: Array> fmt::Debug for Receiver<P> {
+impl<P: Array, R: fmt::Debug> fmt::Debug for Receiver<P, R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Receiver")
-            .field("inner", &self.inner)
-            .field("node", &self.held.as_ref().map(|held| &held.me))
-            .field("queued", &self.held.as_ref().map_or(0, |held| held.len))
-            .finish()
+        match &self.inner {
+            Inner::Plain(paced) => f.debug_struct("Receiver").field("inner", paced).finish(),
+            Inner::Held { network, queue, .. } => f
+                .debug_struct("Receiver")
+                .field("inner", network)
+                .field("node", &queue.me)
+                .field("queued", &queue.len)
+                .finish(),
+        }
     }
 }
 
@@ -1394,7 +1698,7 @@ mod tests {
     use commonware_runtime::{Quota, Runner as _};
     use commonware_utils::{NZU32, NZUsize, ordered::Set, probability};
     use rand::Rng as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     const PEERS: usize = 4;
     const CHANNEL: u64 = 0;
@@ -1462,7 +1766,7 @@ mod tests {
                     .await
                     .unwrap();
                 senders.push(sender);
-                receivers.push(wrap(peer, receiver));
+                receivers.push(wrap(&context, peer, receiver));
             }
             link_peers(&mut oracle, &peers, Action::Link(link), None).await;
             Self {
@@ -2200,16 +2504,25 @@ mod tests {
             .collect();
         let hold = Arc::new(Hold::new());
         let mut queue = Queue::new(keys[1].clone(), hold.clone());
+        let mut pace = Pace::new(manual_clock().1);
         let message = |from: usize, seq: u8| (keys[from].clone(), IoBuf::from(vec![seq]));
         let seq = |message: Option<Message<Key>>| message.map(|(_, payload)| payload.as_ref()[0]);
         hold.set(&keys[1], false, true);
-        assert!(queue.push(message(0, 0)).is_none());
-        assert!(queue.push(message(0, 1)).is_none());
+        assert!(
+            queue
+                .push(message(0, 0), &mut pace, NonZeroUsize::MAX)
+                .is_none()
+        );
+        assert!(
+            queue
+                .push(message(0, 1), &mut pace, NonZeroUsize::MAX)
+                .is_none()
+        );
         assert_eq!(queue.ready(), None, "a held receiver releases nothing");
         hold.set(&keys[1], false, false);
         hold.set(&keys[2], true, false);
         let (feed, rx) = mpsc::unbounded_channel();
-        let mut network = Feed(rx);
+        let mut network = Feed(rx, NZUsize!(1));
         for message in [message(2, 2), message(0, 3)] {
             feed.send(message).unwrap();
         }
@@ -2224,9 +2537,268 @@ mod tests {
         assert_eq!(seq(queue.pop()), Some(2));
     }
 
-    /// A receiver over an unbounded channel, as the simulated network's is.
+    /// A clock the test sets, in milliseconds.
+    fn manual_clock() -> (Arc<AtomicU64>, Now) {
+        let millis = Arc::new(AtomicU64::new(0));
+        let read = millis.clone();
+        let now: Now = Arc::new(move || {
+            SystemTime::UNIX_EPOCH + Duration::from_millis(read.load(Ordering::Relaxed))
+        });
+        (millis, now)
+    }
+
+    /// Each origin delivers a burst of its share of the capacity at once (here
+    /// 2 of 8) and then one message per quota interval, refilled by the
+    /// clock: a yield with no time passing frees nothing, and a short gap
+    /// frees one message, not a second burst, while a long gap does. Another
+    /// origin with room passes ahead, and each origin keeps its order. Under
+    /// [`unpaced`] everything leaves with no yield.
+    #[test]
+    fn a_paced_origin_spends_a_burst_then_the_quota() {
+        let keys = keys(2);
+        let (clock, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut paced = Paced::new(Feed(rx, NZUsize!(8)), now);
+        let send = |from: usize, seq: u8| {
+            feed.send((keys[from].clone(), IoBuf::from(vec![seq])))
+                .unwrap();
+        };
+        let read = |message: Result<Message<Key>, Error>| {
+            let (origin, payload) = message.unwrap();
+            let from = keys.iter().position(|key| *key == origin).unwrap();
+            (from, payload.as_ref()[0])
+        };
+        let at_once = |paced: &mut Paced<Key, Feed>| paced.recv().now_or_never().map(read);
+        let after_a_yield = |paced: &mut Paced<Key, Feed>| {
+            let mut next = Box::pin(paced.recv());
+            assert!((&mut next).now_or_never().is_none(), "no yield");
+            (&mut next).now_or_never().map(read)
+        };
+        let advance = |millis: u64| clock.fetch_add(millis, Ordering::Relaxed);
+
+        for (from, seq) in [(0, 0), (0, 1), (0, 2), (1, 0), (0, 3), (0, 4)] {
+            send(from, seq);
+        }
+        assert_eq!(at_once(&mut paced), Some((0, 0)));
+        assert_eq!(at_once(&mut paced), Some((0, 1)), "the burst");
+        assert_eq!(at_once(&mut paced), Some((1, 0)), "origin 1 has room");
+        assert_eq!(at_once(&mut paced), None, "origin 0 has no room");
+        assert_eq!(after_a_yield(&mut paced), None, "no time passed");
+        for seq in 2..5 {
+            advance(1);
+            assert_eq!(at_once(&mut paced), Some((0, seq)), "one per interval");
+            assert_eq!(at_once(&mut paced), None);
+        }
+
+        // A second wave a millisecond later frees one message, not a burst.
+        advance(1);
+        send(0, 5);
+        send(0, 6);
+        assert_eq!(at_once(&mut paced), Some((0, 5)));
+        assert_eq!(at_once(&mut paced), None, "a short gap refills one");
+        advance(1);
+        assert_eq!(at_once(&mut paced), Some((0, 6)));
+
+        // A long gap refills the burst.
+        advance(10);
+        for seq in 7..10 {
+            send(0, seq);
+        }
+        assert_eq!(at_once(&mut paced), Some((0, 7)));
+        assert_eq!(at_once(&mut paced), Some((0, 8)), "a burst again");
+        assert_eq!(at_once(&mut paced), None);
+        advance(1);
+        assert_eq!(at_once(&mut paced), Some((0, 9)));
+
+        unpaced(|| {
+            for seq in 10..13 {
+                send(0, seq);
+            }
+            for seq in 10..13 {
+                assert_eq!(at_once(&mut paced), Some((0, seq)));
+            }
+        });
+    }
+
+    /// A receiver whose capacity is smaller than its senders delivers at most
+    /// its capacity at once, plain or held: here 2 of three origins with one
+    /// message each, and the third after the clock advances (plain) or through
+    /// the drain (held). Under [`unpaced`] all three leave at once.
+    #[test]
+    fn a_receiver_delivers_at_most_its_capacity_at_once() {
+        let keys = keys(4);
+        let me = keys[3].clone();
+        let read = |message: Result<Message<Key>, Error>| {
+            let (origin, payload) = message.unwrap();
+            let from = keys.iter().position(|key| *key == origin).unwrap();
+            (from, payload.as_ref()[0])
+        };
+        let three = |feed: &mpsc::UnboundedSender<Message<Key>>| {
+            for key in &keys[..3] {
+                feed.send((key.clone(), IoBuf::from(vec![0]))).unwrap();
+            }
+        };
+
+        let (clock, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut plain = Receiver::plain_with(now, Feed(rx, NZUsize!(2)));
+        three(&feed);
+        assert_eq!(plain.recv().now_or_never().map(read), Some((0, 0)));
+        assert_eq!(plain.recv().now_or_never().map(read), Some((1, 0)));
+        assert_eq!(plain.recv().now_or_never().map(read), None, "the capacity");
+        clock.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(plain.recv().now_or_never().map(read), Some((2, 0)));
+        unpaced(|| {
+            three(&feed);
+            for from in 0..3 {
+                assert_eq!(plain.recv().now_or_never().map(read), Some((from, 0)));
+            }
+        });
+
+        let hold = Arc::new(Hold::new());
+        let (_, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut held = Receiver::held(now, Feed(rx, NZUsize!(2)), me.clone(), hold.clone());
+        let before = held_messages();
+        three(&feed);
+        assert_eq!(held.recv().now_or_never().map(read), Some((0, 0)));
+        assert_eq!(held.recv().now_or_never().map(read), Some((1, 0)));
+        assert_eq!(held.recv().now_or_never().map(read), None, "the capacity");
+        assert_eq!(hold.queued_at(std::slice::from_ref(&me)), 1);
+        assert_eq!(held_messages(), before, "queued, not held");
+        let mut next = Box::pin(held.recv());
+        assert!((&mut next).now_or_never().is_none(), "no yield");
+        assert_eq!((&mut next).now_or_never().map(read), Some((2, 0)));
+    }
+
+    /// A held receiver applies the pacing on its way through (a capacity of
+    /// 1, so a burst of one message, on a clock that stands still): a message
+    /// whose origin has no room is queued, not held, and leaves through the
+    /// drain, one message per poll, in arrival order. Every message is read
+    /// from the network when the receiver is polled, judged by the hold at
+    /// that time and counted for [`drain`]: a pile from one origin joins the
+    /// queue at once, both while the queue drains and while that origin is
+    /// held, and nothing waits outside the queue. What the drain returns
+    /// spends the allowance, and the clock refills it.
+    #[test]
+    fn a_held_receiver_queues_a_message_without_room() {
+        let keys = keys(3);
+        let me = keys[1].clone();
+        let hold = Arc::new(Hold::new());
+        let (clock, now) = manual_clock();
+        let (feed, rx) = mpsc::unbounded_channel();
+        let mut receiver = Receiver::held(now, Feed(rx, NZUsize!(1)), me.clone(), hold.clone());
+        let send = |from: usize, seq: u8| {
+            feed.send((keys[from].clone(), IoBuf::from(vec![seq])))
+                .unwrap();
+        };
+        let read = |message: Result<Message<Key>, Error>| {
+            let (origin, payload) = message.unwrap();
+            let from = keys.iter().position(|key| *key == origin).unwrap();
+            (from, payload.as_ref()[0])
+        };
+        let at_once = |receiver: &mut Receiver<Key, Feed>| receiver.recv().now_or_never().map(read);
+        let after_a_yield = |receiver: &mut Receiver<Key, Feed>| {
+            let mut next = Box::pin(receiver.recv());
+            assert!((&mut next).now_or_never().is_none(), "no yield");
+            (&mut next).now_or_never().map(read)
+        };
+        let queued = || hold.queued_at(std::slice::from_ref(&me));
+
+        // Messages without room queue and drain in arrival order; an origin
+        // with room waits behind them.
+        for (from, seq) in [(0, 0), (0, 1), (0, 2), (2, 0)] {
+            send(from, seq);
+        }
+        let before = held_messages();
+        assert_eq!(at_once(&mut receiver), Some((0, 0)), "origin 0 has room");
+        assert_eq!(at_once(&mut receiver), None, "origin 0 has no room");
+        assert_eq!(queued(), 1);
+        assert_eq!(after_a_yield(&mut receiver), Some((0, 1)));
+        assert_eq!(queued(), 2, "the rest joined the queue at the yield");
+        assert_eq!(after_a_yield(&mut receiver), Some((0, 2)));
+        assert_eq!(after_a_yield(&mut receiver), Some((2, 0)));
+        assert_eq!(at_once(&mut receiver), None, "nothing ready");
+        assert_eq!(held_messages(), before, "a paced message is not held");
+
+        // A pile from one origin during a drain joins the queue at once, each
+        // message judged by the hold when it is read.
+        hold.set(&keys[2], true, false);
+        send(2, 1);
+        assert_eq!(at_once(&mut receiver), None, "origin 2 is held");
+        assert_eq!(held_messages(), before + 1);
+        hold.set(&keys[2], false, false);
+        send(0, 3);
+        assert_eq!(
+            after_a_yield(&mut receiver),
+            Some((2, 1)),
+            "the released backlog"
+        );
+        for seq in 4..8 {
+            send(0, seq);
+        }
+        assert_eq!(after_a_yield(&mut receiver), Some((0, 3)));
+        assert_eq!(queued(), 4, "the whole pile joined the queue at once");
+        assert_eq!(held_messages(), before + 1, "read while not held");
+        hold.set(&keys[0], true, false);
+        send(0, 8);
+        assert_eq!(at_once(&mut receiver), None, "origin 0 is held");
+        assert_eq!(held_messages(), before + 2, "read while held");
+        hold.set(&keys[0], false, false);
+        for seq in 4..9 {
+            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+        }
+        assert_eq!(queued(), 0);
+
+        // A pile from a held origin is queued, held, in the poll that reads it.
+        hold.set(&keys[0], true, false);
+        for seq in 9..12 {
+            send(0, seq);
+        }
+        assert_eq!(at_once(&mut receiver), None);
+        assert_eq!(queued(), 3);
+        assert_eq!(held_messages(), before + 5);
+        hold.set(&keys[0], false, false);
+        for seq in 9..12 {
+            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+        }
+        assert_eq!(at_once(&mut receiver), None);
+
+        // What the drain returns spends the allowance: with the allowance
+        // full again, a drained pile leaves no room for a message after it,
+        // until the clock refills it.
+        clock.fetch_add(20, Ordering::Relaxed);
+        hold.set(&keys[0], true, false);
+        for seq in 12..15 {
+            send(0, seq);
+        }
+        assert_eq!(at_once(&mut receiver), None);
+        hold.set(&keys[0], false, false);
+        for seq in 12..15 {
+            assert_eq!(after_a_yield(&mut receiver), Some((0, seq)));
+        }
+        send(0, 15);
+        assert_eq!(at_once(&mut receiver), None, "the drain spent the room");
+        assert_eq!(queued(), 1);
+        assert_eq!(after_a_yield(&mut receiver), Some((0, 15)));
+        clock.fetch_add(20, Ordering::Relaxed);
+        send(0, 16);
+        assert_eq!(at_once(&mut receiver), Some((0, 16)), "room again");
+
+        unpaced(|| {
+            for seq in 17..20 {
+                send(0, seq);
+            }
+            for seq in 17..20 {
+                assert_eq!(at_once(&mut receiver), Some((0, seq)));
+            }
+        });
+    }
+
+    /// A receiver over an unbounded channel, as the simulated network's is,
+    /// that reports the given capacity.
     #[derive(Debug)]
-    struct Feed(mpsc::UnboundedReceiver<Message<Key>>);
+    struct Feed(mpsc::UnboundedReceiver<Message<Key>>, NonZeroUsize);
 
     impl commonware_p2p::Receiver for Feed {
         type Error = Error;
@@ -2237,7 +2809,7 @@ mod tests {
         }
 
         fn capacity(&self) -> NonZeroUsize {
-            NZUsize!(1)
+            self.1
         }
     }
 
@@ -2349,7 +2921,7 @@ mod tests {
                 match mode {
                     Mode::Raw => drop(task.spawn(move |_| drain(receiver, index, done))),
                     Mode::Wrapped => {
-                        let receiver = wrap(key, receiver);
+                        let receiver = wrap(&context, key, receiver);
                         drop(task.spawn(move |_| drain(receiver, index, done)));
                     }
                     Mode::RawSplit => {
@@ -2357,7 +2929,8 @@ mod tests {
                         drop(task.spawn(move |_| drain(receiver, index, done)));
                     }
                     Mode::WrappedSplit => {
-                        let (receiver, _) = wrap(key, receiver).split_with(split, primary);
+                        let (receiver, _) =
+                            wrap(&context, key, receiver).split_with(split, primary);
                         drop(task.spawn(move |_| drain(receiver, index, done)));
                     }
                 }

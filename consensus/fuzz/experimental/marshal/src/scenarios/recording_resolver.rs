@@ -347,7 +347,10 @@ pub async fn init_injectable<P: Simplex>(
 ) {
     let control = oracle.control(validator.clone());
     let (backfill_sender, backfill_receiver) = control.register(1, TEST_QUOTA).await.unwrap();
-    let backfill = (backfill_sender, clog::wrap(&validator, backfill_receiver));
+    let backfill = (
+        backfill_sender,
+        clog::wrap(context, &validator, backfill_receiver),
+    );
     let (receiver, handler) = handler::init(context.child("handler"), NZUsize!(100));
     let (engine, mailbox) = p2p::Engine::new(
         context.child("resolver"),

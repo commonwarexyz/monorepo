@@ -150,7 +150,7 @@ where
     // halves run the correct and the faulty application respectively.
     let identity = participants[compromised].clone();
     let scheme = cluster.schemes[compromised].clone();
-    let raw = register_channels(&cluster.oracle, &identity).await;
+    let raw = register_channels(&context, &cluster.oracle, &identity).await;
     let node_context = context
         .child("compromised")
         .with_attribute("index", compromised);

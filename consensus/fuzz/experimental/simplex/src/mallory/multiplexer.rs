@@ -150,6 +150,7 @@ impl<P: Simplex> RoleMultiplexer<P> {
         //     disconnects the aborted actor's receivers) and hands back fresh raw
         //     channels, while the honest<->`BYZANTINE_IDX` links stay intact.
         let mut fresh = commonware_consensus_fuzz_core::utils::register(
+            context,
             &mut self.oracle,
             std::slice::from_ref(&self.node0),
         )

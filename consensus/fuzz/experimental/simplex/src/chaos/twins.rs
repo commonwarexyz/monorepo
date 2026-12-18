@@ -520,9 +520,12 @@ async fn restart_honest<P: Simplex>(
     let reporter = mv.reporter();
     check_durable_restart(mv, reporter.inner(), context).await;
     let validator = mv.validator().clone();
-    let mut fresh =
-        commonware_consensus_fuzz_core::utils::register(oracle, std::slice::from_ref(&validator))
-            .await;
+    let mut fresh = commonware_consensus_fuzz_core::utils::register(
+        context,
+        oracle,
+        std::slice::from_ref(&validator),
+    )
+    .await;
     let channels = fresh
         .remove(&validator)
         .expect("chaos-twins: re-registration returned no channels");

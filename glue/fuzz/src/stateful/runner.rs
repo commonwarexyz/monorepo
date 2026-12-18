@@ -491,7 +491,7 @@ where
     MarshalMailbox<Scheme, M::Variant>: BlockProvider<Block = Block<M>>,
     EC: ElectorConfig,
 {
-    let channels = register_channels(&cluster.oracle, identity).await;
+    let channels = register_channels(context, &cluster.oracle, identity).await;
     let context = context.child("correct").with_attribute("index", engine);
     let engine_config = EngineConfig {
         identity: identity.clone(),

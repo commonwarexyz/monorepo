@@ -2000,6 +2000,8 @@ struct Shared<P: Simplex> {
     epoch: Epoch,
     leader: Box<dyn Fn(View) -> usize + Send + Sync>,
     oracle: commonware_p2p::simulated::Oracle<PublicKeyOf<P>, deterministic::Context>,
+    /// The clock that paces a restarted replica's receivers.
+    clock: deterministic::Context,
     relay: Option<Arc<block_relay::Relay<PublicKeyOf<P>>>>,
     taps: Vec<Option<Arc<ReplicaTap<P>>>>,
     revoked: AtomicBool,
@@ -2160,6 +2162,7 @@ impl<P: Simplex> Runner<P> {
             epoch,
             leader,
             oracle: topology.oracle,
+            clock: context.child("restart_clock"),
             relay: topology.relay,
             taps,
             revoked: AtomicBool::new(false),
@@ -2579,7 +2582,7 @@ async fn restart<P: Simplex>(shared: &Shared<P>, tap: &Arc<ReplicaTap<P>>) -> bo
         return false;
     };
     let mut oracle = shared.oracle.clone();
-    let mut fresh = utils::register(&mut oracle, std::slice::from_ref(&key)).await;
+    let mut fresh = utils::register(&shared.clock, &mut oracle, std::slice::from_ref(&key)).await;
     let Some(channels) = fresh.remove(&key) else {
         return false;
     };
@@ -4020,8 +4023,14 @@ mod tests {
                 marshal.insert(
                     key.clone(),
                     (
-                        (backfill, crate::clog::Receiver::plain(backfill_receiver)),
-                        (broadcast, crate::clog::Receiver::plain(broadcast_receiver)),
+                        (
+                            backfill,
+                            crate::clog::Receiver::plain(&*context, backfill_receiver),
+                        ),
+                        (
+                            broadcast,
+                            crate::clog::Receiver::plain(&*context, broadcast_receiver),
+                        ),
                     ),
                 );
             }
@@ -4407,7 +4416,8 @@ mod tests {
             );
             let byzantine = &net.participants[0];
             let control = net.oracle.control(byzantine.clone());
-            let plain = |(sender, receiver)| (sender, crate::clog::Receiver::plain(receiver));
+            let plain =
+                |(sender, receiver)| (sender, crate::clog::Receiver::plain(&context, receiver));
             net.engine.get_mut(byzantine).unwrap().0 =
                 plain(control.register(0, quota).await.unwrap());
             net.marshal.get_mut(byzantine).unwrap().0 =

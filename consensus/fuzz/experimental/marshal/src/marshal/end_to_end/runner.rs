@@ -1275,13 +1275,14 @@ where
         for (idx, validator) in participants.iter().enumerate() {
             let scheme = schemes[idx].clone();
             let (vote, certificate, resolver) =
-                register_engine_networks::<P>(&oracle, validator.clone()).await;
+                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
 
             if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
                 if let Some(runner) = runner.as_mut() {
                     // The prefix acts as the byzantine node; its actor starts at the
                     // release.
                     trusted::adopt_byzantine(
+                        &context,
                         runner,
                         &oracle,
                         validator,
@@ -1455,7 +1456,8 @@ where
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
             let (_node, parent) = node_task(&context).await;
-            let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
+            let channels =
+                register_engine_networks::<P>(&context, &oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
             let (_, from, mailbox) = start_honest(
                 &mut oracle,
@@ -2504,8 +2506,9 @@ where
             {
                 // The prefix acts as the byzantine node on every channel it has; its
                 // actor starts at the release with the fault sampler left in its slot.
-                let channels = register_engine_networks::<P>(&oracle, validator.clone()).await;
-                trusted::adopt_byzantine(runner, &oracle, validator, channels).await;
+                let channels =
+                    register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
+                trusted::adopt_byzantine(&context, runner, &oracle, validator, channels).await;
                 continue;
             }
             if idx == BYZANTINE_IDX && gray.is_none() && !rollback {
@@ -2520,7 +2523,10 @@ where
                         .register(1, TEST_QUOTA)
                         .await
                         .expect("byzantine backfill channel registration failed");
-                    let backfill = (backfill_sender, clog::wrap(validator, backfill_receiver));
+                    let backfill = (
+                        backfill_sender,
+                        clog::wrap(&context, validator, backfill_receiver),
+                    );
                     drop(coding_disrupter::start_backfill_poison::<P>(
                         validator_ctx.child("poisoner"),
                         schemes.clone(),
@@ -2535,9 +2541,12 @@ where
                     .register(2, TEST_QUOTA)
                     .await
                     .expect("byzantine shard channel registration failed");
-                let shards = (shard_sender, clog::wrap(validator, shard_receiver));
+                let shards = (
+                    shard_sender,
+                    clog::wrap(&context, validator, shard_receiver),
+                );
                 let (vote, certificate, resolver) =
-                    register_engine_networks::<P>(&oracle, validator.clone()).await;
+                    register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
                 let faults = CodingFaults {
                     shards: Some((
                         shards,
@@ -2565,7 +2574,8 @@ where
 
             // Honest validator, behind the runner's taps under a continuation.
             let tap = runner.as_ref().and_then(|runner| runner.tap(idx));
-            let channels = register_engine_networks::<P>(&oracle, validator.clone()).await;
+            let channels =
+                register_engine_networks::<P>(&context, &oracle, validator.clone()).await;
             let (application, shards, _, _) =
                 match schedule.as_ref().filter(|schedule| schedule.crashes(idx)) {
                     Some(schedule) => {
@@ -2740,7 +2750,8 @@ where
             crashed.plant(plant);
             schedule.down(&context, &honest_apps, &stack_label).await;
             let (_node, parent) = node_task(&context).await;
-            let channels = register_engine_networks::<P>(&oracle, participants[idx].clone()).await;
+            let channels =
+                register_engine_networks::<P>(&context, &oracle, participants[idx].clone()).await;
             let at = application.delivered().len();
             let (_, shards, from, mailbox) = start_honest(
                 &mut oracle,

@@ -10,8 +10,10 @@
 //! - a responsive consumer: the engine behind the mailbox handles each message
 //!   without waiting on the network, and nothing stalls it;
 //! - quota-bound arrivals: every sender goes through the simulated network's
-//!   quota, and every fault layer between the network and the receiver releases
-//!   what it holds paced, at most one message per poll (see [`crate::clog`]).
+//!   quota, every fault layer between the network and the receiver releases
+//!   what it holds paced, at most one message per poll, and the receiver paces
+//!   what an ordered link makes ready at once past one quota burst per origin,
+//!   as after a slow spell (see [`crate::clog::Receiver`]).
 //!
 //! A run opts in with [`checked`]; each target that does states in its code
 //! why it meets both.
