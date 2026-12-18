@@ -656,7 +656,11 @@ where
                 .ok_or(Error::StaleBatch)?;
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
-            .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
+            .walk_floor_and_merkleize(
+                any::batch::Writes::Merge(Vec::new()),
+                &bitmap_parent,
+                policy,
+            )
             .await?;
         compute_current_layer(inner, db, &grafted_parent, bitmap_parent).await
     }
@@ -754,8 +758,8 @@ fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: us
     // 2. Inactivate previous Commit.
     overlay.clear_bit(base, batch_base - 1);
 
-    // 3. Set active bits + clear superseded locations from the diff. The diff is key-sorted,
-    // so ancestor resolution streams (one cursor per ancestor diff).
+    // 3. Set active bits + clear superseded locations from the diff. We visit every key in
+    // sorted order, so scan the ancestor diffs linearly without probing ahead for gaps.
     let mut ancestors = DiffCursors::new(ancestor_diffs.iter().map(|d| d.as_slice()));
     for (key, entry) in diff {
         // Set the active bit for this key's final location.
@@ -769,7 +773,7 @@ fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: us
         // Clear the most recent superseded location. Older locations were already cleared by the
         // ancestor batch that superseded them.
         let mut prev_loc = entry.base_old_loc();
-        if let Some(ancestor_entry) = ancestors.resolve(key) {
+        if let Some(ancestor_entry) = ancestors.resolve_linear(key) {
             prev_loc = ancestor_entry.loc();
         }
         if let Some(old) = prev_loc {
