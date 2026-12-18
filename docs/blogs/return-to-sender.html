@@ -12,8 +12,8 @@
     <meta name="description" content="A worker hands a buffer to another
 thread, which drops it without reading a byte. Why should freeing it
 pull that data across cores? We built mailloc, a pure-Rust allocator
-built on one virtual reservation that ran 17% faster than mimalloc with
-32% less peak memory across eight Rust application workloads.">
+built on one virtual reservation that ran 18% faster than mimalloc with
+31% less peak memory across eight Rust application workloads.">
     <meta name="author" content="Ben Clabby">
     <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
 
@@ -25,12 +25,12 @@ built on one virtual reservation that ran 17% faster than mimalloc with
     <meta property="og:description" content="A worker hands a buffer to
 another thread, which drops it without reading a byte. Why should
 freeing it pull that data across cores? We built mailloc, a pure-Rust
-allocator built on one virtual reservation that ran 17% faster than
-mimalloc with 32% less peak memory across eight Rust application
+allocator built on one virtual reservation that ran 18% faster than
+mimalloc with 31% less peak memory across eight Rust application
 workloads." />
     <meta property="article:author" content="Ben Clabby" />
     <meta property="article:published_time" content="2026-12-17T00:00:00Z" />
-    <meta property="article:modified_time" content="2026-12-17T00:00:00Z" />
+    <meta property="article:modified_time" content="2026-12-18T00:00:00Z" />
 
     <link rel="canonical" href="https://commonware.xyz/blogs/return-to-sender" />
 
@@ -41,8 +41,8 @@ workloads." />
     <meta property="twitter:description" content="A worker hands a
 buffer to another thread, which drops it without reading a byte. Why
 should freeing it pull that data across cores? We built mailloc, a
-pure-Rust allocator built on one virtual reservation that ran 17% faster
-than mimalloc with 32% less peak memory across eight Rust application
+pure-Rust allocator built on one virtual reservation that ran 18% faster
+than mimalloc with 31% less peak memory across eight Rust application
 workloads." />
     <meta property="twitter:image" content="https://commonware.xyz/imgs/return-to-sender.png" />
     <meta property="twitter:site" content="@commonwarexyz" />
@@ -130,9 +130,9 @@ Clabby</a></div>
         (pronounced “mail-lock”), a pure-Rust allocator that takes its
         address space in one reservation. That lets us find which heap
         owns a small block from its address alone. Across eight Rust
-        application workloads, <code>mailloc</code> ran <strong>17%
+        application workloads, <code>mailloc</code> ran <strong>18%
         faster</strong> than our default <code>mimalloc</code>
-        configuration while using <strong>32% less memory at
+        configuration while using <strong>31% less memory at
         peak</strong>. The <a href="#did-it-work">results below</a>
         cover the methodology and breakdown, with full hardware specs
         and all 87 workloads in <a
@@ -310,44 +310,48 @@ Clabby</a></div>
         <div class="image-caption">
         <p>Figure 4. Warm throughput and peak resident set size (RSS)
         relative to <code>mimalloc</code> on eight Rust application
-        workloads. Across the suite, <code>mailloc</code> ran 17% faster
-        with 32% less peak memory.</p>
+        workloads. Across the suite, <code>mailloc</code> ran 18% faster
+        with 31% less peak memory.</p>
         </div>
         </div>
         <p>The biggest jump came in a Rayon pipeline that builds, sorts,
         and groups 1.2 million records across worker threads before the
         caller thread drops the groups. With <code>mailloc</code>,
-        throughput reached 2.80 million records per second, up from 1.33
-        million with <code>mimalloc</code> (2.11×), while using 10% less
+        throughput reached 2.55 million records per second, up from 1.22
+        million with <code>mimalloc</code> (2.08×), while using 9% less
         memory at peak. Across the other seven Rust workloads,
-        <code>mailloc</code> averaged 7% higher throughput than
+        <code>mailloc</code> averaged 9% higher throughput than
         <code>mimalloc</code>. Across all five tested allocators, it
         posted the highest median throughput on six of the eight
-        workloads, though <code>jemalloc</code> and the system allocator
-        used less peak memory still.</p>
+        workloads and the lowest peak memory of the four custom
+        allocators, with only the system allocator using less.</p>
         <p>Cross-thread traffic does not guarantee a win. In a synthetic
-        one-way channel benchmark (<code>channel 1 pair</code>), one
-        thread allocates blocks ranging from 32 to 512 bytes and sends
-        them to a second thread that only drops them. Here
-        <code>mimalloc</code> handled 83% more blocks per second than
-        <code>mailloc</code>, and <code>jemalloc</code> handled 96%
-        more. We chose not to add a special fast path for a tight
-        one-producer, one-consumer loop when multi-worker message
-        passing looked very different in practice. In the Tokio channel
-        workload, where four workers transform and route messages,
-        <code>mailloc</code> ran 28% faster than <code>mimalloc</code>
-        with 38% less peak memory.</p>
+        one-way channel benchmark (<code>channel 4 pairs</code>), four
+        producer threads allocate blocks ranging from 32 to 512 bytes
+        and send them to four consumer threads that only drop them. Here
+        <code>jemalloc</code> handled 23% more blocks per second than
+        <code>mailloc</code> (and edged out <code>mailloc</code> by 13%
+        on <code>channel 1 pair</code> with overlapping intervals,
+        though <code>mailloc</code> nearly doubled <code>mimalloc</code>
+        on <code>channel 4 pairs</code> and more than doubled it on
+        <code>channel 1 pair</code>). In the Tokio channel workload,
+        where four workers transform and route messages,
+        <code>mailloc</code> ran 31% faster than <code>mimalloc</code>
+        with 39% less peak memory, while <code>jemalloc</code> led
+        <code>mailloc</code> by 4% in throughput.</p>
         <p>We also tested <code>mailloc</code>, <code>mimalloc</code>,
         <code>snmalloc</code>, and <code>jemalloc</code> across 27 C and
         C++ benchmark cases from <code>mimalloc-bench</code>.
-        <code>mailloc</code> ran about 2% faster than
-        <code>mimalloc</code> (ahead of <code>snmalloc</code> at 0.94×
-        and <code>jemalloc</code> at 0.82×) and used 31% less memory at
+        <code>mailloc</code> ran about 4% faster than
+        <code>mimalloc</code> (ahead of <code>snmalloc</code> at 0.95×
+        and <code>jemalloc</code> at 0.80×) and used 29% less memory at
         peak, the lowest geometric mean footprint of the four.
-        <code>jemalloc</code> still beat <code>mailloc</code> on
-        <code>xmalloc-testN</code> by 8.7%, and <code>mimalloc</code>
-        posted lower median runtimes on <code>mstressN</code> and
-        <code>sh6benchN</code> with overlapping observed ranges.</p>
+        <code>mailloc</code> posted the fastest median on 16 of the 27
+        cases (including <code>xmalloc-testN</code>,
+        <code>mstressN</code>, <code>sh6benchN</code>, and
+        <code>leanN</code>), while <code>snmalloc</code> led on
+        <code>glibc-thread</code> (10%), <code>redis</code> (6%),
+        <code>glibc-simple</code> (2%), and <code>cfrac</code> (2%).</p>
         <div class="image-container">
         <img src="/imgs/return-to-sender-memory.svg" alt="Three-panel bar chart on a common 0 to 280 MiB scale showing retained memory across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system.">
         <div class="image-caption">
@@ -372,8 +376,8 @@ Clabby</a></div>
         and frees half at random, all four custom allocators stayed
         within 4 MiB of each other. When the working set shifted across
         size classes (<code>phase churn</code>), <code>mailloc</code>
-        held the most memory, averaging 184.2 MiB above baseline
-        compared with 135.2 MiB for the system allocator. Full tables
+        held the most memory, averaging 185.0 MiB above baseline
+        compared with 138.1 MiB for the system allocator. Full tables
         across all 87 workloads and machine details live in <a
         href="https://github.com/commonwarexyz/monorepo/blob/main/allocator/mailloc/BENCHMARKS.md"><code>BENCHMARKS.md</code></a>.</p>
         <h2 id="what-happens-when-the-reservation-fills">What happens
