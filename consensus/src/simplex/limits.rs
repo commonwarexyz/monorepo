@@ -40,13 +40,13 @@ mod tests {
     use commonware_cryptography::{
         bls12381::primitives::variant::{MinPk, MinSig},
         certificate::{Attestation, mocks::Fixture},
+        faest::FaestEm128f,
+        fn_dsa::FnDsa512,
+        ml_dsa::MlDsa65,
         sha256::Digest as Sha256Digest,
+        slh_dsa::SlhDsaBlake3_128f,
+        wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2},
     };
-    use commonware_cryptography_faest::FaestEm128f;
-    use commonware_cryptography_fn_dsa::FnDsa512;
-    use commonware_cryptography_ml_dsa::MlDsa65;
-    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};

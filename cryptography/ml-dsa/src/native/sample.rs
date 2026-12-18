@@ -19,7 +19,7 @@ use super::{
     params::Parameters,
     poly::{MAX_LANES, N, Poly},
 };
-use commonware_cryptography_keccak::{self as keccak, WORDS};
+use commonware_cryptography_keccak::native::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C};
 use zeroize::Zeroize;
 

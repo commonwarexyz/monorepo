@@ -17,8 +17,8 @@ workspace = true
 [dependencies]
 arbitrary = { workspace = true, optional = true }
 commonware-codec.workspace = true
-commonware-cryptography.workspace = true
 commonware-cryptography-keccak.workspace = true
+commonware-cryptography-traits.workspace = true
 commonware-macros.workspace = true
 commonware-simd.workspace = true
 commonware-utils.workspace = true
@@ -56,7 +56,8 @@ required-features = [ "std" ]
 default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
-	"commonware-cryptography/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
+	"commonware-cryptography-traits/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",
 	"std",
@@ -65,7 +66,7 @@ fuzz = [ "arbitrary", "arbitrary/derive", "dep:arbitrary", "dep:sha3", "std" ]
 std = [
 	"commonware-codec/std",
 	"commonware-cryptography-keccak/std",
-	"commonware-cryptography/std",
+	"commonware-cryptography-traits/std",
 	"commonware-macros/std",
 	"commonware-simd/std",
 	"commonware-utils/std",

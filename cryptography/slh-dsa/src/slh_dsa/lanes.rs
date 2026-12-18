@@ -4,7 +4,7 @@
 //! chains can write their outputs in message order.
 
 use super::{Adrs, MAX_N};
-use commonware_cryptography::hash::{LaneKernel, run_chains};
+use commonware_cryptography_traits::hash::{LaneKernel, run_chains};
 use core::ops::Range;
 
 /// Maximum jobs per call to [run]. [chunks] splits longer lists.

@@ -6,10 +6,10 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, varint::UInt,
 };
-use commonware_cryptography::Secret;
-use commonware_cryptography_blake3::Hasher as Blake3Hasher;
-use commonware_cryptography_keccak::{sha3_256, shake256};
-use commonware_cryptography_sha2::sha256;
+use commonware_cryptography_blake3::native::Hasher as Blake3Hasher;
+use commonware_cryptography_keccak::native::{sha3_256, shake256};
+use commonware_cryptography_sha2::native::sha256;
+use commonware_cryptography_traits::Secret;
 use commonware_formatting::Hex;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
 use core::{
@@ -209,7 +209,7 @@ pub struct Blake3;
 
 impl private::HashSuite for Blake3 {
     fn hash_32(parts: &[&[u8]]) -> [u8; 32] {
-        *commonware_cryptography_blake3::hash_parts(parts).as_bytes()
+        *commonware_cryptography_blake3::native::hash_parts(parts).as_bytes()
     }
 
     fn hash_secret_32(parts: &[&[u8]]) -> [u8; 32] {

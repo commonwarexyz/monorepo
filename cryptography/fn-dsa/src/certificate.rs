@@ -4,10 +4,14 @@
 //! macro to generate protocol-specific wrappers.
 
 use crate::Signature;
-use commonware_cryptography::certificate::individual;
 // `impl_certificate_fn_dsa!` reaches the macro it wraps through `$crate`.
+#[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
-pub use commonware_cryptography::impl_certificate_individual;
+pub use commonware_cryptography_legacy::impl_certificate_individual;
+use commonware_cryptography_traits::certificate::individual;
+#[cfg(not(any(test, feature = "mocks")))]
+#[doc(hidden)]
+pub use commonware_cryptography_traits::impl_certificate_individual;
 
 /// An [`individual::Certificate`] of FN-DSA signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
@@ -15,8 +19,7 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// Generates an FN-DSA signing scheme wrapper for a specific protocol.
 ///
 /// This macro creates a complete wrapper struct with constructors, `Scheme` trait
-/// implementation, and a `fixture` function for testing when the `mocks` feature of
-/// `commonware-cryptography` is enabled.
+/// implementation, and a `fixture` function for testing when the `mocks` feature is enabled.
 ///
 /// # Parameters
 ///
@@ -46,7 +49,7 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// );
 /// ```
 ///
-/// [`Namespace`]: commonware_cryptography::certificate::Namespace
+/// [`Namespace`]: commonware_cryptography_traits::certificate::Namespace
 #[macro_export]
 macro_rules! impl_certificate_fn_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
@@ -66,7 +69,7 @@ mod tests {
     use crate::FnDsa512;
 
     // The tests sign with FN-DSA-512.
-    commonware_cryptography::certificate::individual::certificate_tests!(
+    commonware_cryptography_legacy::certificate::individual::certificate_tests!(
         impl_certificate_fn_dsa,
         crate::PrivateKey<FnDsa512>,
         FnDsa512

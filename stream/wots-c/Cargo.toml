@@ -17,7 +17,6 @@ workspace = true
 [dependencies]
 commonware-codec.workspace = true
 commonware-cryptography = { workspace = true, features = ["std"] }
-commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-macros.workspace = true
 commonware-runtime.workspace = true
 commonware-stream.workspace = true
@@ -28,7 +27,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 commonware-conformance.workspace = true
-commonware-cryptography-slh-dsa.workspace = true
 commonware-math.workspace = true
 futures.workspace = true
 rand.workspace = true
@@ -36,7 +34,6 @@ rand.workspace = true
 [features]
 arbitrary = [
 	"commonware-codec/arbitrary",
-	"commonware-cryptography-wots-c/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-runtime/arbitrary",
 	"commonware-stream/arbitrary",

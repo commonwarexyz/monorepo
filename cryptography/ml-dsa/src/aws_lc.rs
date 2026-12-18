@@ -346,7 +346,7 @@ mod tests {
         ML_DSA_44, ML_DSA_65, ML_DSA_87, PqdsaVerificationAlgorithm, UnparsedPublicKey,
     };
     use commonware_codec::{DecodeExt as _, FixedSize};
-    use commonware_cryptography::{Signer as _, Verifier as _};
+    use commonware_cryptography_traits::{Signer as _, Verifier as _};
     use commonware_utils::union_unique;
     use core::marker::PhantomData;
     use rstest::rstest;

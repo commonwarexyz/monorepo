@@ -1,0 +1,385 @@
+//! BLAKE3 implementation of the [Hasher] trait.
+//!
+//! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
+//! The final batch also hashes any trailing bytes.
+//!
+//! # Example
+//! ```rust
+//! use commonware_cryptography_blake3::Blake3;
+//! use commonware_cryptography_traits::Hasher;
+//! use commonware_parallel::{Rayon, rayon::ThreadPoolBuilder};
+//! use commonware_utils::NZUsize;
+//!
+//! // Hash data in a single shot
+//! let digest = Blake3::hash(&[b"hello,", b"world!"]);
+//! println!("digest: {:?}", digest);
+//!
+//! // Or stream data incrementally
+//! let mut hasher = Blake3::default();
+//! hasher.update(b"hello,");
+//! hasher.update(b"world!");
+//! let (_hasher, digest) = hasher.finalize();
+//! println!("digest: {:?}", digest);
+//!
+//! // Hash a long message across a thread pool
+//! let strategy = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
+//! let message = vec![7u8; 1 << 20];
+//! assert_eq!(
+//!     Blake3::hash_across(&[&message], &strategy),
+//!     Blake3::hash(&[&message]),
+//! );
+//! ```
+
+use crate::{DIGEST_LENGTH, Digest, parallel};
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
+use blake3::{
+    Hash,
+    hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtrees_root},
+};
+use commonware_cryptography_traits::Hasher;
+use commonware_parallel::Strategy;
+
+/// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
+pub type CoreBlake3 = blake3::Hasher;
+
+/// BLAKE3 hasher.
+#[derive(Debug, Default)]
+pub struct Blake3 {
+    hasher: CoreBlake3,
+}
+
+impl Hasher for Blake3 {
+    type Digest = Digest;
+
+    fn hash(parts: &[&[u8]]) -> Self::Digest {
+        let mut hasher = CoreBlake3::new();
+        for part in parts {
+            hasher.update(part);
+        }
+        hasher.finalize().into()
+    }
+
+    fn hash_across(parts: &[&[u8]], strategy: &impl Strategy) -> Self::Digest {
+        parallel::hash_across::<Self>(parts, strategy)
+    }
+
+    fn hash_pair(
+        left: &[&[u8]],
+        right: &[&[u8]],
+        strategy: &impl Strategy,
+    ) -> (Self::Digest, Self::Digest) {
+        (
+            Self::hash_across(left, strategy),
+            Self::hash_across(right, strategy),
+        )
+    }
+
+    fn hash_many<M: AsRef<[u8]> + Sync>(
+        messages: &[M],
+        strategy: &impl Strategy,
+    ) -> Vec<Self::Digest> {
+        if let [message] = messages {
+            return Vec::from([Self::hash_across(&[message.as_ref()], strategy)]);
+        }
+
+        // Each message belongs to one batch. Hash it locally on the selected worker.
+        commonware_cryptography_traits::hash_batches(messages, 1, strategy, |batch| {
+            batch.iter().map(|m| Self::hash(&[m.as_ref()])).collect()
+        })
+    }
+
+    fn update(&mut self, message: &[u8]) -> &mut Self {
+        self.hasher.update(message);
+        self
+    }
+
+    fn finalize(mut self) -> (Self, Self::Digest) {
+        let finalized = self.hasher.finalize();
+        self.hasher.reset();
+        let array: [u8; DIGEST_LENGTH] = finalized.into();
+        (self, Self::Digest::from(array))
+    }
+}
+
+impl parallel::Backend for Blake3 {
+    fn start(offset: u64) -> Self {
+        let mut state = Self::default();
+        state.hasher.set_input_offset(offset);
+        state
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.hasher.finalize_non_root()
+    }
+
+    fn merge(left: &[u8; 32], right: &[u8; 32], root: bool) -> [u8; 32] {
+        if root {
+            *merge_subtrees_root(left, right, Mode::Hash).as_bytes()
+        } else {
+            merge_subtrees_non_root(left, right, Mode::Hash)
+        }
+    }
+}
+
+impl From<Hash> for Digest {
+    fn from(value: Hash) -> Self {
+        Self(value.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blake3::CHUNK_LEN;
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
+    use commonware_parallel::{
+        Rayon,
+        mocks::{Explorer, explore},
+        rayon::{ThreadPoolBuilder, Yield},
+    };
+    use commonware_utils::{NZUsize, TestRng};
+    use core::cmp::Ordering;
+    use rand::Rng as _;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc,
+    };
+
+    const HELLO_DIGEST: [u8; DIGEST_LENGTH] = commonware_formatting::hex!(
+        "d74981efa70a0c880b8d8c1985d075dbcbf679b99a5f9914e5aaf96b831a9e24"
+    );
+
+    /// Return `len` random bytes, distinct per `seed`.
+    fn random(len: usize, seed: u64) -> Vec<u8> {
+        let mut bytes = vec![0; len];
+        TestRng::new(seed).fill_bytes(&mut bytes);
+        bytes
+    }
+
+    #[test]
+    fn test_blake3() {
+        let msg = b"hello world";
+
+        // Generate initial hash
+        let mut hasher = Blake3::default();
+        hasher.update(msg);
+        let (hasher, digest) = hasher.finalize();
+        assert!(Digest::decode(Copying(&digest)).is_ok());
+        assert_eq!(digest.as_ref(), HELLO_DIGEST);
+
+        // Reuse the reset hasher
+        let mut hasher = hasher;
+        hasher.update(msg);
+        let (_, digest) = hasher.finalize();
+        assert!(Digest::decode(Copying(&digest)).is_ok());
+        assert_eq!(digest.as_ref(), HELLO_DIGEST);
+
+        // Test one-shot hasher
+        let hash = Blake3::hash(&[msg]);
+        assert_eq!(hash.as_ref(), HELLO_DIGEST);
+
+        // Test multi-part one-shot hasher
+        let hash = Blake3::hash(&[b"hello", b" world"]);
+        assert_eq!(hash.as_ref(), HELLO_DIGEST);
+    }
+
+    /// Official BLAKE3 test vectors. Hashing 16 KiB or more in one update reaches the 16-way
+    /// AVX-512 chunk kernel, and 32 KiB or more also reaches the 16-way parent kernel.
+    #[test]
+    fn test_official_vectors() {
+        const VECTORS: [(usize, [u8; DIGEST_LENGTH]); 3] = [
+            (
+                16384,
+                commonware_formatting::hex!(
+                    "f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"
+                ),
+            ),
+            (
+                31744,
+                commonware_formatting::hex!(
+                    "62b6960e1a44bcc1eb1a611a8d6235b6b4b78f32e7abc4fb4c6cdcce94895c47"
+                ),
+            ),
+            (
+                102400,
+                commonware_formatting::hex!(
+                    "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"
+                ),
+            ),
+        ];
+        for (len, expected) in VECTORS {
+            // The official input repeats the bytes 0 through 250.
+            let input: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut hasher = Blake3::default();
+            hasher.update(&input);
+            let (_, digest) = hasher.finalize();
+            assert_eq!(digest.as_ref(), expected, "len {len}");
+        }
+    }
+
+    /// Part, chunk and subtree boundaries must not change the digest.
+    #[test]
+    fn test_hash_long_messages() {
+        /// Size in bytes of a complete 16-chunk subtree.
+        const GROUP: usize = 16 * CHUNK_LEN;
+
+        let data = random((1 << 20) + 5000, 0);
+        for len in [
+            0,
+            1,
+            CHUNK_LEN,
+            CHUNK_LEN + 1,
+            3 * CHUNK_LEN + 7,
+            GROUP - 1,
+            GROUP,
+            GROUP + 1,
+            GROUP + CHUNK_LEN,
+            2 * GROUP - 1,
+            2 * GROUP,
+            2 * GROUP + 1,
+            2 * GROUP + 3 * CHUNK_LEN + 7,
+            3 * GROUP + 17,
+            128 * CHUNK_LEN - 1,
+            128 * CHUNK_LEN,
+            128 * CHUNK_LEN + GROUP + 1,
+            384 * CHUNK_LEN + 17,
+            (1 << 20) - 1,
+            (1 << 20) + 1,
+            (1 << 20) + 5000,
+        ] {
+            // Include empty parts on both sides of an aligned subtree boundary.
+            let message = &data[..len];
+            let expected: Digest = blake3::hash(message).into();
+            let (a, b) = (len / 3, len / 3 + GROUP.min(len - len / 3));
+            let (left, right) = message.split_at(GROUP.min(len));
+            let splits: [Vec<&[u8]>; 4] = [
+                vec![message],
+                vec![&message[..a], &message[a..b], &message[b..]],
+                vec![&[], left, &[], &[], right, &[]],
+                message.chunks(1000).collect(),
+            ];
+
+            // Compare every partition with a single hash of the contiguous message.
+            for parts in &splits {
+                assert_eq!(Blake3::hash(parts), expected, "len={len}");
+                assert_eq!(
+                    explore(|strategy| Blake3::hash_across(parts, strategy)),
+                    expected,
+                    "len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hash_many_preserves_message_order() {
+        // Mix empty messages and multi-chunk inputs across uneven batch boundaries.
+        let data = random(33 * CHUNK_LEN + 17, 7);
+        let messages = [&data[..0], &data[..64], &data, &data[..32], &data[1..]];
+        for batch in [&messages[..0], &messages[2..3], &messages[..]] {
+            let expected: Vec<Digest> = batch.iter().map(|m| blake3::hash(m).into()).collect();
+            assert_eq!(explore(|s| Blake3::hash_many(batch, s)), expected);
+        }
+    }
+
+    /// A forced parallel plan submits one job once there are two complete
+    /// chunks. The final batch handles any partial chunk.
+    #[test]
+    fn test_hash_splits_long_messages() {
+        // One worker counts jobs while the strategy plans for four.
+        let pool = Arc::new(ThreadPoolBuilder::new(NZUsize!(1)).build().unwrap());
+        let strategy =
+            Explorer::parallel(&Rayon::with_pool(pool.clone()).with_parallelism(NZUsize!(4)));
+        let data = random(257 * CHUNK_LEN, 0);
+        for (len, jobs) in [
+            (CHUNK_LEN, 0),
+            (CHUNK_LEN + 1, 0),
+            (2 * CHUNK_LEN, 1),
+            (2 * CHUNK_LEN + 1, 1),
+            (17 * CHUNK_LEN, 1),
+            (data.len(), 1),
+        ] {
+            let done = Arc::new(AtomicBool::new(false));
+            let (started, ready) = mpsc::channel();
+            let (sender, receiver) = mpsc::channel();
+            pool.spawn({
+                let done = done.clone();
+                let pool = pool.clone();
+                move || {
+                    started.send(()).unwrap();
+                    let mut jobs = 0;
+                    while !done.load(Relaxed) {
+                        if pool.yield_now() == Some(Yield::Executed) {
+                            jobs += 1;
+                        }
+                    }
+                    sender.send(jobs).unwrap();
+                }
+            });
+            ready.recv().unwrap();
+
+            // Hash, then release the worker and compare its job count.
+            let message = &data[..len];
+            let digest = Blake3::hash_across(&[message], &strategy);
+            done.store(true, Relaxed);
+            assert_eq!(digest, blake3::hash(message).into(), "len={len}");
+            assert_eq!(receiver.recv().unwrap(), jobs, "len={len}");
+        }
+    }
+
+    #[test]
+    fn test_blake3_len() {
+        assert_eq!(Digest::SIZE, DIGEST_LENGTH);
+    }
+
+    #[test]
+    fn test_codec() {
+        let msg = b"hello world";
+        let mut hasher = Blake3::default();
+        hasher.update(msg);
+        let (_, digest) = hasher.finalize();
+
+        let encoded = digest.encode();
+        assert_eq!(encoded.len(), DIGEST_LENGTH);
+        assert_eq!(encoded, digest.as_ref());
+
+        let decoded = Digest::decode(encoded).unwrap();
+        assert_eq!(digest, decoded);
+    }
+
+    #[test]
+    fn test_digest_ord() {
+        let a = Digest([0; DIGEST_LENGTH]);
+        let mut b = a;
+        b.0[DIGEST_LENGTH - 1] = 1;
+
+        // The first byte decides even when the remaining bytes order the other way.
+        let mut c = a;
+        c.0[0] = 0x7f;
+        c.0[1..].fill(0xff);
+        let mut d = a;
+        d.0[0] = 0x80;
+        for (a, b, expected) in [
+            (a, a, Ordering::Equal),
+            (a, b, Ordering::Less),
+            (b, a, Ordering::Greater),
+            (c, d, Ordering::Less),
+            (d, c, Ordering::Greater),
+        ] {
+            assert_eq!(a.cmp(&b), expected);
+            assert_eq!(a.partial_cmp(&b), Some(expected));
+        }
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<Digest>,
+        }
+    }
+}

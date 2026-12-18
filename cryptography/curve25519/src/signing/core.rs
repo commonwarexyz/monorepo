@@ -9,7 +9,8 @@ use crate::curve::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_codec::{Buf, Write as _};
-use commonware_cryptography::{Hasher as _, Sha512, sha512::Digest};
+use commonware_cryptography_sha2::{Sha512, sha512::Digest};
+use commonware_cryptography_traits::Hasher as _;
 use commonware_parallel::{Sequential, Strategy};
 use core::num::NonZeroUsize;
 use msm::Term;
@@ -731,7 +732,7 @@ mod tests {
     };
     use arbitrary::Unstructured;
     use commonware_codec::{Copying, DecodeExt};
-    use commonware_cryptography::{BatchEntry, BatchVerifier as _};
+    use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _};
     use commonware_invariants::minifuzz::Builder;
     use commonware_parallel::{
         Rayon, Sequential,

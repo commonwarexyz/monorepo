@@ -59,8 +59,10 @@ use common::{
     Closed, Recorded, Suite, Used, current_entry, current_suite, legacy_entry, legacy_suite, port,
     post_quantum_entry, post_quantum_suite, rollout, stock, wait_for,
 };
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
-use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
+use commonware_cryptography::{
+    ChaCha20Poly1305, Signer, ed25519,
+    ml_dsa::{self, MlDsa65},
+};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Manager as _, Receiver as _, Recipients, Sender as _,

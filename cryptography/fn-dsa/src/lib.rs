@@ -1,5 +1,5 @@
-//! FN-DSA (Falcon) implementations of [commonware_cryptography::Signer] and
-//! [commonware_cryptography::Verifier] compatible with [fn-dsa](https://crates.io/crates/fn-dsa)
+//! FN-DSA (Falcon) implementations of [commonware_cryptography_traits::Signer] and
+//! [commonware_cryptography_traits::Verifier] compatible with [fn-dsa](https://crates.io/crates/fn-dsa)
 //! 0.4.0.
 //!
 //! Every type takes its parameter set as a [Variant]. Sizes are in bytes:
@@ -70,7 +70,7 @@
 //! #     commonware_stability_RESERVED
 //! # )))] // ALPHA
 //! # {
-//! use commonware_cryptography::{Signer as _, Verifier as _};
+//! use commonware_cryptography_traits::{Signer as _, Verifier as _};
 //! use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
 //! use commonware_math::algebra::Random;
 //! use commonware_utils::test_rng;

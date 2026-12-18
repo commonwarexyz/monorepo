@@ -25,8 +25,7 @@
 #[path = "common/logged.rs"]
 mod logged;
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
-use commonware_cryptography_ml_kem::MlKem768;
+use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519, ml_kem::MlKem768};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     Manager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,

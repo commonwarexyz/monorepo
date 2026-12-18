@@ -1,0 +1,7 @@
+["commonware_cryptography_keccak::keccak256::platform::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "c341c1f05040d0821a58043738d4a8fc0b327b4b0aa701fa9c6adac9b9f41982"
+
+["commonware_cryptography_keccak::sha3_256::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "8f0512de4ab202736b14de86bdf26b615f2d93666b81d81db56694466f73fc8e"

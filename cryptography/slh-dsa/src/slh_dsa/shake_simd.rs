@@ -16,8 +16,8 @@ use super::{
     Adrs, clear_rows,
     lanes::{self, Msgs},
 };
-use commonware_cryptography::hash::LaneKernel;
-use commonware_cryptography_keccak::{self as keccak, WORDS};
+use commonware_cryptography_keccak::native::{self as keccak, WORDS};
+use commonware_cryptography_traits::hash::LaneKernel;
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 
 /// Largest vector group of 64-bit Keccak lanes.

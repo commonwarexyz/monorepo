@@ -275,7 +275,7 @@ jobs:
       run: |
         case "${{ matrix.group }}" in
           core)
-            just miri -p commonware-coding -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
+            just miri -p commonware-coding -p commonware-runtime -p commonware-utils -p commonware-p2p -p commonware-cryptography-traits -p commonware-cryptography-sha2 --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}
             ;;
           mailloc)
             just -f allocator/justfile mailloc-miri --partition slice:${{ matrix.partition }}/${{ matrix.partitions }}

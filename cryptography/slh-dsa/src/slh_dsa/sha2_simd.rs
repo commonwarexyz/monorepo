@@ -28,8 +28,8 @@ use super::{
     Adrs, clear_rows,
     lanes::{self, Msgs},
 };
-use commonware_cryptography::hash::{LaneKernel, MAX_LANES};
-use commonware_cryptography_sha2::sha256;
+use commonware_cryptography_sha2::native::sha256;
+use commonware_cryptography_traits::hash::{LaneKernel, MAX_LANES};
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
 
 /// The first block of every PRF, F and SHA-256 H call is the same for a given key.

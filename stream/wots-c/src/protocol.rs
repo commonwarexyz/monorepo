@@ -4,11 +4,12 @@ use commonware_codec::{
     varint::{MAX_U32_VARINT_SIZE, UInt},
 };
 use commonware_cryptography::{
-    PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake, transcript::Transcript,
-};
-use commonware_cryptography_wots_c::{
-    ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN, Label,
-    PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+    PublicKey as IdentityPublicKey, Signer as IdentitySigner, handshake,
+    transcript::Transcript,
+    wots_c::{
+        ChainSigner, ChainVerifier, ChainedSignature, Error as WotsError, HashFamily, LABEL_LEN,
+        Label, PublicKey, SEED_LEN, Variant, WotsCBlake3W256Balanced,
+    },
 };
 use commonware_runtime::{
     Buf, BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -848,9 +849,11 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::ed25519;
-    use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
+    use commonware_cryptography::{
+        ed25519,
+        slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s},
+        wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16},
+    };
     use commonware_math::algebra::Random;
     use commonware_runtime::{
         IoBuf, Runner as _, Spawner as _, Supervisor as _, deterministic, mocks,

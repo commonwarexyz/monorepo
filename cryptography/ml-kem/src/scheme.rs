@@ -1,7 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec;
 use commonware_codec::{DecodeExt as _, FixedSize};
-use commonware_cryptography::{Kem, Secret};
+use commonware_cryptography_traits::{Kem, Secret};
 use commonware_utils::{Array, sequence::FixedBytes};
 use core::hash::Hash;
 use private::Backend;
@@ -40,7 +40,7 @@ pub trait Variant:
 
 pub(super) mod private {
     use super::{ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH};
-    use commonware_cryptography::Secret;
+    use commonware_cryptography_traits::Secret;
     use zeroize::ZeroizeOnDrop;
 
     /// An implementation of FIPS 203 for the parameter set `V`.

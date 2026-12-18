@@ -1,6 +1,6 @@
-//! ML-KEM (FIPS 203) implementation of the [commonware_cryptography::Kem] trait.
+//! ML-KEM (FIPS 203) implementation of the [commonware_cryptography_traits::Kem] trait.
 //!
-//! Each [Variant] implements [commonware_cryptography::Kem] for one parameter set, on one
+//! Each [Variant] implements [commonware_cryptography_traits::Kem] for one parameter set, on one
 //! implementation of FIPS 203 (see [Implementations](#implementations)). Sizes are in bytes:
 //!
 //! ```text
@@ -13,7 +13,7 @@
 //!
 //! An encapsulation key encodes as the FIPS 203 `ek` and a ciphertext as the FIPS 203 `c`, and any
 //! bytes of their size decode. Encapsulation returns `None` for a key that fails the modulus check
-//! of FIPS 203, which every key from [commonware_cryptography::Kem::generate] passes.
+//! of FIPS 203, which every key from [commonware_cryptography_traits::Kem::generate] passes.
 //!
 //! Decapsulation returns a secret for every ciphertext. If encapsulation to the key does not give
 //! the ciphertext, the secret is a hash of the ciphertext and of a seed that only the
@@ -21,7 +21,7 @@
 //! probability. Decapsulation does not report which of the two it returned, so a protocol must
 //! confirm that both sides hold the same secret. Decapsulation returns `None` only with aws-lc, if
 //! aws-lc rejects the key or cannot allocate memory, and aws-lc accepts every key from
-//! [commonware_cryptography::Kem::generate].
+//! [commonware_cryptography_traits::Kem::generate].
 //!
 //! A decapsulation key has no encoding, so it cannot be stored or loaded, and decapsulation
 //! consumes it. With aws-lc it holds the FIPS 203 `dk`, of 1632, 2400, or 3168 bytes. With the
@@ -76,7 +76,7 @@
 //! # Zeroization
 //!
 //! Key generation and encapsulation zeroize the seeds that they draw. A shared secret is a
-//! [commonware_cryptography::Secret], which is zeroized on drop. Dropping a decapsulation key
+//! [commonware_cryptography_traits::Secret], which is zeroized on drop. Dropping a decapsulation key
 //! zeroizes its secret parts: the whole FIPS 203 `dk` with aws-lc, and the secret vector and the
 //! seed `z` with the implementation of this crate. aws-lc also cleanses the copy of a key that it
 //! makes for an operation when it frees that copy.
@@ -102,7 +102,7 @@
 //! #     ))
 //! # ))] // ALPHA
 //! # {
-//! use commonware_cryptography::Kem;
+//! use commonware_cryptography_traits::Kem;
 //! use commonware_cryptography_ml_kem::MlKem768;
 //! use commonware_utils::test_rng;
 //!

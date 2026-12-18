@@ -553,34 +553,34 @@
 //!
 //! ### [scheme::ml_dsa]
 //!
-//! [commonware_cryptography_ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
+//! [commonware_cryptography::ml_dsa] signatures are ML-DSA ([FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)),
 //! a post-quantum scheme with three parameter sets. ML-DSA-65 has 1952 byte public keys and 3309 byte signatures.
 //! Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with quorum size.
 //! For 34 ML-DSA-65 signers, a certificate is about 112 KB.
 //!
 //! ### [scheme::fn_dsa]
 //!
-//! [commonware_cryptography_fn_dsa] signatures are FN-DSA (Falcon), a post-quantum scheme that NIST has selected and not
+//! [commonware_cryptography::fn_dsa] signatures are FN-DSA (Falcon), a post-quantum scheme that NIST has selected and not
 //! yet standardized (expected FIPS 206). FN-DSA-512 has 897 byte public keys and 666 byte signatures, and FN-DSA-1024
 //! has 1793 and 1280. Like Secp256r1, it does not benefit from batch verification, and certificates grow linearly with
 //! quorum size. For 34 FN-DSA-512 signers, a certificate is about 23 KB. Signing is deterministic and computes with
-//! integers only, so every target produces the same signatures (see `commonware_cryptography_fn_dsa`).
+//! integers only, so every target produces the same signatures (see `commonware_cryptography::fn_dsa`).
 //!
 //! ### [scheme::faest]
 //!
-//! [commonware_cryptography_faest] implements FAEST v3.0 with AES or Rijndael and VOLE-in-the-Head.
+//! [commonware_cryptography::faest] implements FAEST v3.0 with AES or Rijndael and VOLE-in-the-Head.
 //! FAEST-EM-128s and FAEST-EM-128f both use 32-byte public keys. Their signatures occupy 3,466 and
 //! 4,170 bytes respectively. A certificate carries one signature per signer, about 142 KB in total
 //! for 34 FAEST-EM-128f signers.
 //!
 //! ### [scheme::slh_dsa]
 //!
-//! [commonware_cryptography_slh_dsa] provides stateless hash-based signatures using SHA-2 or SHAKE
+//! [commonware_cryptography::slh_dsa] provides stateless hash-based signatures using SHA-2 or SHAKE
 //! (FIPS 205) or BLAKE3 (PQC Suite B). Certificates carry one signature per signer.
 //!
 //! ### [scheme::wots_c]
 //!
-//! [commonware_cryptography_wots_c] authenticates each vote with a one-time key from the signer's
+//! [commonware_cryptography::wots_c] authenticates each vote with a one-time key from the signer's
 //! epoch tree. Verification can batch work across signatures. Certificates carry a signature and a
 //! Merkle path for each signer.
 //!
@@ -1040,13 +1040,13 @@ mod tests {
         bls12381::primitives::variant::{MinPk, MinSig, Variant},
         certificate::mocks::Fixture,
         ed25519::{PrivateKey, PublicKey},
+        faest::FaestEm128f,
+        fn_dsa::FnDsa512,
+        ml_dsa::MlDsa65,
         sha256::{Digest as Sha256Digest, Digest as D},
+        slh_dsa::SlhDsaBlake3_128f,
+        wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4},
     };
-    use commonware_cryptography_faest::FaestEm128f;
-    use commonware_cryptography_fn_dsa::FnDsa512;
-    use commonware_cryptography_ml_dsa::MlDsa65;
-    use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,

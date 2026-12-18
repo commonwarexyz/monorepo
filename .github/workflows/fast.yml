@@ -363,14 +363,14 @@ jobs:
           # AVX-512 slowly on runners without it, so the SDE rows split their tests in two.
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             sde: icx
             simd-backend: x86_v4c
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
             partition: 1/2
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             sde: icx
             simd-backend: x86_v4c
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha avx512f avx512cd avx512bw avx512vl avx512ifma avx512vnni gfni vaes vpclmulqdq"
@@ -379,7 +379,7 @@ jobs:
           # Skylake-SP has AVX-512 without SHA-NI, IFMA, VNNI, GFNI, VAES, or VPCLMULQDQ.
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             sde: skx
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
@@ -387,7 +387,7 @@ jobs:
             skip-cache-save: true
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             sde: skx
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq avx512f avx512cd avx512bw avx512vl"
@@ -397,7 +397,7 @@ jobs:
           # every runner without that exact feature set, so the full row splits its tests in two.
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: EPYC-Rome
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
@@ -405,7 +405,7 @@ jobs:
             skip-cache-save: true
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: EPYC-Rome
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq sha"
@@ -422,7 +422,7 @@ jobs:
           # tests in two as well.
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: Broadwell
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
@@ -430,7 +430,7 @@ jobs:
             skip-cache-save: true
           - os: ubuntu-latest
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: Broadwell
             simd-backend: x86_v3
             cpu-features: "sse4.2 avx2 bmi2 adx pclmulqdq"
@@ -439,7 +439,7 @@ jobs:
           # Neoverse N2 has SHA-3 and SVE2.
           - os: ubuntu-26.04-arm
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: neoverse-n2
             simd-backend: arm_v9
             cpu-features: "neon aes pmull crc sha2 sha3 sve sve2"
@@ -453,7 +453,7 @@ jobs:
           # Neoverse N1 has SHA-2 without SHA-3 or SVE.
           - os: ubuntu-26.04-arm
             package: commonware-cryptography
-            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-wots-c -p commonware-simd"
+            flags: "--cargo-profile release -p commonware-coding -p commonware-cryptography-aes -p commonware-cryptography-blake3 -p commonware-cryptography-crc -p commonware-cryptography-curve25519 -p commonware-cryptography-faest -p commonware-cryptography-fn-dsa -p commonware-cryptography-keccak -p commonware-cryptography-legacy -p commonware-cryptography-ml-dsa -p commonware-cryptography-ml-kem -p commonware-cryptography-sha2 -p commonware-cryptography-slh-dsa -p commonware-cryptography-traits -p commonware-cryptography-wots-c -p commonware-simd"
             qemu: neoverse-n1
             simd-backend: neon
             cpu-features: "neon aes pmull crc sha2"
@@ -879,6 +879,8 @@ jobs:
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/fn-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_fn_dsa.wasm"
     - name: Build cryptography-keccak
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/keccak/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_keccak.wasm"
+    - name: Build cryptography-legacy
+      run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/legacy/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_legacy.wasm"
     - name: Build cryptography-ml-dsa
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/ml-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_ml_dsa.wasm"
     - name: Build cryptography-ml-kem
@@ -887,6 +889,8 @@ jobs:
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/sha2/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_sha2.wasm"
     - name: Build cryptography-slh-dsa
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/slh-dsa/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_slh_dsa.wasm"
+    - name: Build cryptography-traits
+      run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/traits/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_traits.wasm"
     - name: Build cryptography-wots-c
       run: cargo rustc --target wasm32-unknown-unknown --release --manifest-path cryptography/wots-c/Cargo.toml --crate-type cdylib && du -h "${CARGO_TARGET_DIR:-target}/wasm32-unknown-unknown/release/commonware_cryptography_wots_c.wasm"
     - name: Build macros

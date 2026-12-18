@@ -1,15 +1,7 @@
-//! SHA-256 and SHA-512 (FIPS 180-4) with runtime or compile-time SIMD dispatch.
+//! SHA-256 and SHA-512.
 //!
-//! Both modules hash contiguous messages, borrowed parts and batches without allocating.
-//! Choose the module by digest size. An incremental hasher can be finalized repeatedly.
-//!
-//! ```
-//! use commonware_cryptography_sha2::{sha256, sha512};
-//!
-//! let parts: &[&[u8]] = &[b"ab", b"c"];
-//! assert_eq!(sha256::hash_parts(parts), sha256::hash(b"abc"));
-//! assert_eq!(sha512::hash_parts(parts), sha512::hash(b"abc"));
-//! ```
+//! The `platform` feature provides `Sha256` and `Sha512` with RustCrypto and specialized
+//! batch kernels. Choose `native::Sha256` or `native::Sha512` for Commonware throughout.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
@@ -17,8 +9,18 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-commonware_macros::stability_scope!(ALPHA {
-    mod batch;
+commonware_macros::stability_scope!(BETA {
+    #[cfg(all(not(feature = "std"), any(feature = "platform", not(commonware_stability_BETA))))]
+    extern crate alloc;
+
     pub mod sha256;
+    #[cfg(feature = "platform")]
+    pub use sha256::{CoreSha256, Sha256};
+});
+
+commonware_macros::stability_scope!(ALPHA {
+    pub mod native;
     pub mod sha512;
+    #[cfg(feature = "platform")]
+    pub use sha512::{CoreSha512, Sha512};
 });

@@ -18,8 +18,9 @@ workspace = true
 arbitrary = { workspace = true, optional = true }
 bytes.workspace = true
 commonware-codec.workspace = true
-commonware-cryptography.workspace = true
 commonware-cryptography-keccak.workspace = true
+commonware-cryptography-legacy = { workspace = true, optional = true }
+commonware-cryptography-traits.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
@@ -45,7 +46,7 @@ features = ["alloc", "zeroize"]
 arbitrary = { workspace = true, features = ["derive"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-conformance.workspace = true
-commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-cryptography-legacy = { workspace = true, features = ["mocks"] }
 commonware-invariants.workspace = true
 commonware-parallel.workspace = true
 commonware-utils = { workspace = true, features = ["std"] }
@@ -70,9 +71,16 @@ required-features = [ "std" ]
 
 [features]
 default = [ "std" ]
+mocks = [
+	"commonware-cryptography-legacy?/mocks",
+	"dep:commonware-cryptography-legacy",
+	"std",
+]
 arbitrary = [
 	"commonware-codec/arbitrary",
-	"commonware-cryptography/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
+	"commonware-cryptography-legacy?/arbitrary",
+	"commonware-cryptography-traits/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",
@@ -83,7 +91,8 @@ std = [
 	"bytes/std",
 	"commonware-codec/std",
 	"commonware-cryptography-keccak/std",
-	"commonware-cryptography/std",
+	"commonware-cryptography-legacy?/std",
+	"commonware-cryptography-traits/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",
 	"commonware-math/std",

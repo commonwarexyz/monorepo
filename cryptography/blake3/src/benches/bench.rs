@@ -1,5 +1,5 @@
 use commonware_allocator::mimalloc;
-use commonware_cryptography_blake3::{
+use commonware_cryptography_blake3::native::{
     Hasher, hash, hash_chains, hash_many, hash_many_packed_32, hash_pairs, hash_parts,
 };
 use commonware_utils::test_rng;

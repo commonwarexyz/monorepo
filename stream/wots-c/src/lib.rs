@@ -4,7 +4,7 @@
 //! direction uses a fresh chain of [WOTS+C signatures] to authenticate records in order and reject
 //! replays. The peers exchange no shared secret. Payloads travel in cleartext.
 //!
-//! [WOTS+C signatures]: commonware_cryptography_wots_c::ChainedSignature
+//! [WOTS+C signatures]: commonware_cryptography::wots_c::ChainedSignature
 //!
 //! The default `WotsCBlake3W256Balanced` adds 288 signature bytes per record.
 //! `WotsCBlake3W16` uses smaller key tables.

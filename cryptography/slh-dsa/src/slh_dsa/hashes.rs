@@ -8,8 +8,8 @@ use super::{
     lanes::{Msgs, ONE_STEP, chunks},
     sha2_simd, shake_simd,
 };
-use commonware_cryptography_keccak::shake256;
-use commonware_cryptography_sha2::{sha256, sha512};
+use commonware_cryptography_keccak::native::shake256;
+use commonware_cryptography_sha2::native::{sha256, sha512};
 use core::fmt::Debug;
 use zeroize::{Zeroize as _, Zeroizing};
 
@@ -487,11 +487,11 @@ pub struct Blake3;
 fn blake3_short_into(parts: &[&[u8]], out: &mut [u8]) {
     // One BLAKE3 digest supplies up to 32 bytes. Longer message digests need extendable output.
     if out.len() <= 32 {
-        let hash = commonware_cryptography_blake3::hash_parts(parts);
+        let hash = commonware_cryptography_blake3::native::hash_parts(parts);
         out.copy_from_slice(&hash.as_bytes()[..out.len()]);
         return;
     }
-    let mut h = commonware_cryptography_blake3::Hasher::new();
+    let mut h = commonware_cryptography_blake3::native::Hasher::new();
     for p in parts {
         h.update(p);
     }
@@ -552,7 +552,7 @@ impl HashSuite for Blake3 {
         n: usize,
         out: &mut [u8],
     ) {
-        let mut h = commonware_cryptography_blake3::Hasher::new();
+        let mut h = commonware_cryptography_blake3::native::Hasher::new();
         h.update(&sk_prf[..n]);
         h.update(&opt_rand[..n]);
         h.update(prefix);
@@ -592,8 +592,11 @@ impl HashSuite for Blake3 {
 
     #[inline]
     fn t_l(ctx: &Self::Context, adrs: &Adrs, m: &[u8], n: usize, out: &mut [u8]) {
-        let digest =
-            commonware_cryptography_blake3::hash_parts(&[&ctx.pk_seed[..n], adrs.as_bytes(), m]);
+        let digest = commonware_cryptography_blake3::native::hash_parts(&[
+            &ctx.pk_seed[..n],
+            adrs.as_bytes(),
+            m,
+        ]);
         out[..n].copy_from_slice(&digest.as_bytes()[..n]);
     }
 

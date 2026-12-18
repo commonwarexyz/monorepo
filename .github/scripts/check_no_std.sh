@@ -12,10 +12,12 @@ no_std_packages=(
   commonware-cryptography-faest
   commonware-cryptography-fn-dsa
   commonware-cryptography-keccak
+  commonware-cryptography-legacy
   commonware-cryptography-ml-dsa
   commonware-cryptography-ml-kem
   commonware-cryptography-sha2
   commonware-cryptography-slh-dsa
+  commonware-cryptography-traits
   commonware-cryptography-wots-c
   commonware-math
   commonware-storage

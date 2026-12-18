@@ -1,5 +1,5 @@
-use commonware_cryptography::Signer as _;
 use commonware_cryptography_ml_dsa::{MlDsa44, MlDsa65, MlDsa87, PrivateKey, Variant, native};
+use commonware_cryptography_traits::Signer as _;
 use commonware_math::algebra::Random as _;
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};

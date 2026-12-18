@@ -19,8 +19,8 @@
 //! a group. All four functions use the same permutation, so [super::stream] can mix them in a
 //! batch.
 
-use commonware_cryptography_keccak::{self as keccak, WORDS};
-pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256};
+use commonware_cryptography_keccak::native::{self as keccak, WORDS};
+pub use commonware_cryptography_keccak::native::{SHAKE128, SHAKE256};
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C};
 use zeroize::ZeroizeOnDrop;
 

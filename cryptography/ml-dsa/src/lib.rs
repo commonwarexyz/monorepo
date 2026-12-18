@@ -1,5 +1,5 @@
-//! ML-DSA (FIPS 204) implementation of the [commonware_cryptography::Verifier] and
-//! [commonware_cryptography::Signer] traits.
+//! ML-DSA (FIPS 204) implementation of the [commonware_cryptography_traits::Verifier] and
+//! [commonware_cryptography_traits::Signer] traits.
 //!
 //! Three implementations of FIPS 204 back the crate, and the type of a [Variant] names the one it
 //! runs. All of them derive the same keys and signatures from the same inputs and accept the same
@@ -92,7 +92,7 @@
 //! #     ))
 //! # ))] // ALPHA
 //! # {
-//! use commonware_cryptography::{Signer as _, Verifier as _};
+//! use commonware_cryptography_traits::{Signer as _, Verifier as _};
 //! use commonware_cryptography_ml_dsa::{MlDsa65, PrivateKey};
 //! use commonware_math::algebra::Random;
 //! use commonware_utils::test_rng;

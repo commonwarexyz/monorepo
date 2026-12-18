@@ -14,7 +14,7 @@ use aws_lc_sys::{
     EVP_PKEY_kem_new_raw_public_key, EVP_PKEY_kem_new_raw_secret_key,
     EVP_PKEY_keygen_deterministic, EVP_PKEY_keygen_init, NID_MLKEM512, NID_MLKEM768, NID_MLKEM1024,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography_traits::Secret;
 use core::{
     ffi::c_int,
     ptr::{self, NonNull},

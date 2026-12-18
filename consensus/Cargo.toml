@@ -23,11 +23,6 @@ commonware-broadcast.workspace = true
 commonware-codec.workspace = true
 commonware-coding.workspace = true
 commonware-cryptography = { workspace = true, features = ["bls12381"] }
-commonware-cryptography-faest.workspace = true
-commonware-cryptography-fn-dsa.workspace = true
-commonware-cryptography-ml-dsa.workspace = true
-commonware-cryptography-slh-dsa.workspace = true
-commonware-cryptography-wots-c.workspace = true
 commonware-formatting.workspace = true
 commonware-macros.workspace = true
 commonware-math.workspace = true
@@ -40,10 +35,7 @@ rand_core.workspace = true
 thiserror.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-commonware-cryptography-faest = { workspace = true, features = ["std"] }
-commonware-cryptography-ml-dsa = { workspace = true, features = ["std"] }
-commonware-cryptography-slh-dsa = { workspace = true, features = ["std"] }
-commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-cryptography = { workspace = true, features = ["std"] }
 commonware-macros = { workspace = true, features = ["std"] }
 commonware-p2p.workspace = true
 commonware-parallel = { workspace = true, features = ["std"] }
@@ -92,11 +84,6 @@ mocks = [
 arbitrary = [
 	"commonware-codec/arbitrary",
 	"commonware-coding/arbitrary",
-	"commonware-cryptography-faest/arbitrary",
-	"commonware-cryptography-fn-dsa/arbitrary",
-	"commonware-cryptography-ml-dsa/arbitrary",
-	"commonware-cryptography-slh-dsa/arbitrary",
-	"commonware-cryptography-wots-c/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-p2p/arbitrary",

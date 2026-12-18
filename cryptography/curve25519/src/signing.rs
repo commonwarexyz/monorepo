@@ -41,7 +41,7 @@ use bytes::BufMut;
 use commonware_codec::{Buf, FixedSize, Read, Write, util::at_least_items};
 #[cfg(feature = "arbitrary")]
 use commonware_codec::{Copying, DecodeExt as _};
-use commonware_cryptography::{BatchEntry, BatchVerifier, Signer, Verifier};
+use commonware_cryptography_traits::{BatchEntry, BatchVerifier, Signer, Verifier};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -173,7 +173,7 @@ impl SigningKey {
     }
 }
 
-impl commonware_cryptography::PrivateKey for SigningKey {}
+impl commonware_cryptography_traits::PrivateKey for SigningKey {}
 
 impl Signer for SigningKey {
     type Signature = Signature;
@@ -409,7 +409,7 @@ impl VerifyingKey {
     }
 }
 
-impl commonware_cryptography::PublicKey for VerifyingKey {}
+impl commonware_cryptography_traits::PublicKey for VerifyingKey {}
 
 impl Verifier for VerifyingKey {
     type Signature = Signature;
@@ -443,7 +443,7 @@ impl BatchVerifier for VerifyingKey {
     /// # Examples
     ///
     /// ```
-    /// use commonware_cryptography::{BatchEntry, BatchVerifier as _};
+    /// use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _};
     /// use commonware_cryptography_curve25519::signing::{SigningKey, VerifyingKey};
     /// use commonware_math::algebra::Random;
     /// use commonware_parallel::Sequential;
@@ -580,7 +580,7 @@ impl Span for Signature {}
 
 impl Array for Signature {}
 
-impl commonware_cryptography::Signature for Signature {}
+impl commonware_cryptography_traits::Signature for Signature {}
 
 #[cfg(feature = "arbitrary")]
 impl arbitrary::Arbitrary<'_> for Signature {
@@ -595,7 +595,7 @@ impl arbitrary::Arbitrary<'_> for Signature {
 mod tests {
     use super::{SigningKey, VerifyingKey};
     use commonware_codec::{Copying, DecodeExt, Encode};
-    use commonware_cryptography::{BatchEntry, BatchVerifier as _, PrivateKey, Verifier};
+    use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _, PrivateKey, Verifier};
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use core::cmp::Ordering;

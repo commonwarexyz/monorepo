@@ -15,7 +15,13 @@ documentation = "https://docs.rs/commonware-cryptography-blake3"
 workspace = true
 
 [dependencies]
+arbitrary = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true, features = ["zeroize"] }
+commonware-codec.workspace = true
+commonware-cryptography-traits.workspace = true
+commonware-formatting.workspace = true
 commonware-macros.workspace = true
+commonware-parallel.workspace = true
 commonware-simd.workspace = true
 subtle.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
@@ -23,7 +29,9 @@ zeroize = { workspace = true, features = ["zeroize_derive"] }
 [dev-dependencies]
 blake3 = { workspace = true, features = ["std"] }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-conformance.workspace = true
 commonware-invariants.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 rand.workspace = true
@@ -37,9 +45,22 @@ harness = false
 path = "src/benches/bench.rs"
 
 [features]
-default = [ "std" ]
+default = [ "platform", "std" ]
+platform = [ "dep:blake3" ]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-cryptography-traits/arbitrary",
+	"dep:arbitrary",
+	"platform",
+	"std",
+]
 std = [
+	"blake3?/std",
+	"commonware-codec/std",
+	"commonware-cryptography-traits/std",
+	"commonware-formatting/std",
 	"commonware-macros/std",
+	"commonware-parallel/std",
 	"commonware-simd/std",
 	"subtle/std",
 	"zeroize/std",

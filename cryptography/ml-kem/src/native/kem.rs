@@ -35,7 +35,7 @@ use super::{
 };
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
-use commonware_cryptography_keccak::Sha3;
+use commonware_cryptography_keccak::native::Sha3;
 use commonware_simd::Simd;
 use subtle::{Choice, ConditionallySelectable as _, ConstantTimeEq as _};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};

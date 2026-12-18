@@ -1,5 +1,5 @@
-//! SLH-DSA implementations of [commonware_cryptography::Signer] and
-//! [commonware_cryptography::Verifier].
+//! SLH-DSA implementations of [commonware_cryptography_traits::Signer] and
+//! [commonware_cryptography_traits::Verifier].
 //!
 //! A [Variant] combines a [HashFamily] with a security and speed profile. The `s` profiles
 //! ([L128s], [L192s], [L256s]) favor compact signatures. The `f` profiles ([L128f], [L192f],
@@ -33,7 +33,7 @@
 //! #     commonware_stability_RESERVED
 //! # )))] // ALPHA
 //! # {
-//! use commonware_cryptography::{Signer as _, Verifier as _};
+//! use commonware_cryptography_traits::{Signer as _, Verifier as _};
 //! use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaBlake3_128f};
 //! use commonware_math::algebra::Random;
 //! use commonware_utils::test_rng;
@@ -56,9 +56,6 @@
 )]
 #![cfg_attr(not(any(feature = "std", test)), no_std)]
 
-#[cfg(not(feature = "std"))]
-extern crate alloc;
-
 // Gate the module directly so its exported macro remains accessible by absolute path.
 #[cfg(not(any(
     commonware_stability_BETA,
@@ -72,6 +69,9 @@ commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod slh_dsa);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     pub use scheme::{
         Blake3, HashFamily, L128f, L128s, L192f, L192s, L256f, L256s, Parameters, PrivateKey,
         PublicKey, Sha2, Shake, Signature, SlhDsa, SlhDsaBlake3_128f, SlhDsaBlake3_128s,

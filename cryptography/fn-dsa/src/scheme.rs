@@ -19,7 +19,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
 };
-use commonware_cryptography::{Secret, Signer, Verifier};
+use commonware_cryptography_traits::{Secret, Signer, Verifier};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes};
@@ -161,7 +161,7 @@ impl<V: Variant> PrivateKey<V> {
     }
 }
 
-impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+impl<V: Variant> commonware_cryptography_traits::PrivateKey for PrivateKey<V> {}
 
 impl<V: Variant> Signer for PrivateKey<V> {
     type Signature = Signature<V>;
@@ -314,7 +314,7 @@ impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
     }
 }
 
-impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
+impl<V: Variant> commonware_cryptography_traits::PublicKey for PublicKey<V> {}
 
 impl<V: Variant> Verifier for PublicKey<V> {
     type Signature = Signature<V>;
@@ -397,7 +397,7 @@ pub struct Signature<V: Variant> {
     _variant: PhantomData<V>,
 }
 
-impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
+impl<V: Variant> commonware_cryptography_traits::Signature for Signature<V> {}
 
 impl<V: Variant> Write for Signature<V> {
     fn write(&self, buf: &mut impl BufMut) {

@@ -7,10 +7,10 @@
 use crate::scheme::MAX_L;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
-use commonware_cryptography_blake3::KeyedBlocks;
-use commonware_cryptography_keccak as keccak;
-use commonware_cryptography_sha2::sha256;
+use commonware_cryptography_blake3::native::KeyedBlocks;
+use commonware_cryptography_keccak::native as keccak;
+use commonware_cryptography_sha2::native::sha256;
+use commonware_cryptography_traits::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 use core::array;
 #[cfg(feature = "std")]

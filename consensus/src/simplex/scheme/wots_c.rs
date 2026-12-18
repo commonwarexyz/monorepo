@@ -13,7 +13,7 @@
 //! independently of progress in the current epoch.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_wots_c::impl_certificate_wots_c;
+use commonware_cryptography::wots_c::impl_certificate_wots_c;
 use commonware_utils::N3f1;
 
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
@@ -28,10 +28,10 @@ mod mocks {
         Signer as _,
         certificate::mocks::Fixture,
         ed25519::{PrivateKey, PublicKey},
-    };
-    use commonware_cryptography_wots_c::{
-        LABEL_LEN, SEED_LEN, Variant,
-        consensus::{EpochConfig, EpochTree},
+        wots_c::{
+            LABEL_LEN, SEED_LEN, Variant,
+            consensus::{EpochConfig, EpochTree},
+        },
     };
     use commonware_math::algebra::Random;
     use commonware_utils::ordered::BiMap;

@@ -8,7 +8,7 @@
 //! signatures.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_slh_dsa::impl_certificate_slh_dsa;
+use commonware_cryptography::slh_dsa::impl_certificate_slh_dsa;
 use commonware_utils::N3f1;
 
 impl_certificate_slh_dsa!(Subject<'a, D>, Namespace, N3f1);

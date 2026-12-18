@@ -29,14 +29,14 @@
     allow(dead_code, unused_imports)
 )]
 
-#[cfg(not(feature = "std"))]
-extern crate alloc;
-
 commonware_macros::stability_mod!(ALPHA, mod curve);
 commonware_macros::stability_mod!(ALPHA, pub mod key_exchange);
 commonware_macros::stability_mod!(ALPHA, pub mod signing);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     #[cfg(any(test, feature = "fuzz"))]
     pub mod fuzz;
     #[cfg(any(test, feature = "fuzz"))]

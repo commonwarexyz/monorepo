@@ -1,5 +1,5 @@
-//! FAEST v3.0 implementations of [commonware_cryptography::Signer] and
-//! [commonware_cryptography::Verifier].
+//! FAEST v3.0 implementations of [commonware_cryptography_traits::Signer] and
+//! [commonware_cryptography_traits::Verifier].
 //!
 //! Choose a [Variant] from the AES family ([Faest128s] through [Faest256f]) or the Even-Mansour
 //! family ([FaestEm128s] through [FaestEm256f]). Sizes are in bytes.
@@ -56,7 +56,7 @@
 //! #     commonware_stability_RESERVED
 //! # )))] // ALPHA
 //! # {
-//! use commonware_cryptography::{Signer as _, Verifier as _};
+//! use commonware_cryptography_traits::{Signer as _, Verifier as _};
 //! use commonware_cryptography_faest::{FaestEm128f, PrivateKey};
 //! use commonware_math::algebra::Random;
 //! use commonware_utils::test_rng;

@@ -1,434 +1,140 @@
-//! SHA3-256 with the FIPS 202 domain suffix.
+//! SHA3-256 (FIPS 202) using Commonware Keccak-f.
+//!
+//! SHA3-256 and [Keccak256](crate::native::Keccak256) use different domain suffixes.
+//! Their digests have the same length and distinct types.
+//!
+//! ```
+//! use commonware_cryptography_keccak::Sha3_256;
+//! use commonware_cryptography_traits::Hasher;
+//!
+//! let mut state = Sha3_256::default();
+//! state.update(b"a").update(b"bc");
+//! let (fresh, digest) = state.finalize();
+//! assert_eq!(digest, Sha3_256::hash(&[b"abc"]));
+//! assert_eq!(fresh.finalize().1, Sha3_256::hash(&[]));
+//! ```
 
-use crate::{
-    Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
-    sponge::{SHA3_SUFFIX, copy_bytes},
-};
-use commonware_simd::{ArmV9, Operation, Simd, dispatch};
-use core::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use crate::native as keccak;
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
+use commonware_cryptography_traits::{Hasher, StridedLayout, hash_many_bytes, strided};
+use commonware_parallel::Strategy;
 
-// SHA3-256 and SHAKE256 absorb 136 bytes per permutation. Their suffixes differ.
-const RATE: usize = SHAKE256;
+commonware_cryptography_traits::define_digest!("SHA3-256", 32, Sha3_256);
 
-/// Original Keccak appends the first padding bit without the SHA-3 domain bits.
-const KECCAK_SUFFIX: u8 = 0x01;
+/// The underlying incremental SHA3-256 implementation.
+pub type CoreSha3_256 = keccak::Hasher;
 
-/// Incremental SHA3-256. The state is cleared on drop.
-#[derive(Clone, Default)]
-pub struct Hasher(Shake<RATE>);
+/// SHA3-256 with a 32-byte digest.
+#[derive(Debug, Default)]
+pub struct Sha3_256(CoreSha3_256);
 
-impl fmt::Debug for Hasher {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hasher").finish_non_exhaustive()
-    }
-}
+impl Hasher for Sha3_256 {
+    type Digest = Digest;
 
-impl Zeroize for Hasher {
-    fn zeroize(&mut self) {
-        self.reset();
-    }
-}
-
-impl ZeroizeOnDrop for Hasher {}
-
-impl Hasher {
-    /// Starts an empty message.
-    pub const fn new() -> Self {
-        Self(Shake::new())
-    }
-
-    /// Clears the current message and starts an empty one.
-    pub fn reset(&mut self) -> &mut Self {
-        *self = Self::new();
-        self
+    #[inline]
+    fn hash(parts: &[&[u8]]) -> Digest {
+        Digest(keccak::hash_parts(parts))
     }
 
-    /// Appends bytes to the current message.
-    pub fn update(&mut self, bytes: &[u8]) -> &mut Self {
+    #[inline]
+    fn hash_pair(left: &[&[u8]], right: &[&[u8]], _: &impl Strategy) -> (Digest, Digest) {
+        let (a, b) = keccak::hash_pair_parts(left, right);
+        (Digest(a), Digest(b))
+    }
+
+    fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
+        hash_many_bytes(messages, 1, strategy, keccak::hash_many)
+    }
+
+    fn strided_layout(len: usize) -> Option<StridedLayout> {
+        keccak::WIDTH.layout(len, 2)
+    }
+
+    fn strided_pair_layout(len: usize) -> Option<StridedLayout> {
+        // A pair can absorb its parts directly without packing them into slots.
+        keccak::WIDTH.layout(len, 3)
+    }
+
+    fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
+        strided::hash_bytes::<Self, 8, 32>(buffer, stride, len, out, keccak::hash_many);
+    }
+
+    #[inline]
+    fn update(&mut self, bytes: &[u8]) -> &mut Self {
         self.0.update(bytes);
         self
     }
 
-    /// Returns a digest without consuming or changing the current state.
-    pub fn finalize(&self) -> [u8; 32] {
-        let mut out = [0; 32];
-        self.0.clone().digest(&mut out, |a| dispatch(Permute(a)));
-        out
+    #[inline]
+    fn finalize(self) -> (Self, Digest) {
+        (Self::default(), Digest(self.0.finalize()))
     }
-}
-
-/// Computes SHA3-256 over one byte slice.
-pub fn hash(input: &[u8]) -> [u8; 32] {
-    hash_parts(&[input])
-}
-
-/// Hashes two independent multipart messages in order.
-pub fn hash_pair_parts(left: &[&[u8]], right: &[&[u8]]) -> ([u8; 32], [u8; 32]) {
-    let mut out = [[0; 32]; 2];
-    dispatch(Pair {
-        left,
-        right,
-        out: &mut out,
-    });
-    (out[0], out[1])
-}
-
-/// Hashes independent messages in order. Messages may overlap or have different lengths.
-///
-/// # Panics
-///
-/// Panics if the input and output counts differ.
-pub fn hash_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
-    assert_eq!(inputs.len(), out.len(), "each message requires one digest");
-    dispatch(Many {
-        inputs,
-        out,
-        suffix: SHA3_SUFFIX,
-    });
-}
-
-/// Hashes independent Keccak-256 messages with Ethereum's original padding.
-///
-/// # Panics
-///
-/// Panics if the input and output counts differ.
-pub fn keccak256_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
-    assert_eq!(inputs.len(), out.len(), "each message requires one digest");
-    dispatch(Many {
-        inputs,
-        out,
-        suffix: KECCAK_SUFFIX,
-    });
-}
-
-// One independent message per 64-bit lane of the widest backend.
-const LANES: usize = 8;
-
-struct Pair<'a> {
-    left: &'a [&'a [u8]],
-    right: &'a [&'a [u8]],
-    out: &'a mut [[u8; 32]; 2],
-}
-
-impl<S: Simd> Operation<S> for Pair<'_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn portable(self, simd: S) {
-        // Each message has its own part boundaries and buffered byte count.
-        let mut states = [const { Shake::<RATE>::new() }; 2];
-        for (state, parts) in states.iter_mut().zip([self.left, self.right]) {
-            for part in parts {
-                state.absorb(simd, part);
-            }
-        }
-
-        // Short messages need only this permutation.
-        for state in states.iter_mut() {
-            state.pad_block(SHA3_SUFFIX);
-        }
-        for chunk in states.chunks_mut(S::U64_LANES) {
-            permute_group(simd, chunk);
-        }
-        for (state, dst) in states.iter().zip(self.out.iter_mut()) {
-            copy_bytes(&state.state, 0, dst);
-        }
-    }
-}
-
-struct PermuteGroup<'a>(&'a mut [Shake<RATE>]);
-
-impl PermuteGroup<'_> {
-    #[inline(always)]
-    fn run<S: Simd>(self, simd: S) {
-        // With all eight states present, the gather can store whole rows without a mask.
-        if self.0.len() == LANES {
-            permute_group(simd, self.0);
-        } else {
-            simd.execute(self);
-        }
-    }
-}
-
-impl<S: Simd> Operation<S> for PermuteGroup<'_> {
-    type Output = ();
-
-    #[inline(always)]
-    fn portable(self, simd: S) {
-        permute_group(simd, self.0);
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, simd: S)
-    where
-        S: ArmV9,
-    {
-        const { assert!(S::U64_LANES == 2) };
-
-        // Run a third message on the integer pipeline alongside the vector pair.
-        let [a, b, c] = self.0 else {
-            return permute_group(simd, self.0);
-        };
-        let mut pair = core::array::from_fn(
-            #[inline(always)]
-            |i| simd.u64_load(&[a.state[i], b.state[i]]),
-        );
-        permute_hybrid(simd, &mut pair, &mut c.state);
-        for (i, vector) in pair.into_iter().enumerate() {
-            a.state[i] = simd.u64_extract::<0>(vector);
-            b.state[i] = simd.u64_extract::<1>(vector);
-        }
-    }
-}
-
-struct Many<'a, M> {
-    inputs: &'a [M],
-    out: &'a mut [[u8; 32]],
-    suffix: u8,
-}
-
-impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
-    type Output = ();
-
-    #[inline(always)]
-    fn portable(self, simd: S) {
-        self.run::<S, LANES>(simd, S::U64_LANES);
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, simd: S)
-    where
-        S: ArmV9,
-    {
-        const { assert!(S::U64_LANES == 2) };
-        self.run::<S, 3>(simd, 3);
-    }
-}
-
-impl<M: AsRef<[u8]>> Many<'_, M> {
-    #[inline(always)]
-    fn run<S: Simd, const N: usize>(self, simd: S, width: usize) {
-        for (inputs, out) in self.inputs.chunks(width).zip(self.out.chunks_mut(width)) {
-            // The single-message SHA3 path always applies the FIPS 202 suffix.
-            if let [input] = inputs
-                && self.suffix == SHA3_SUFFIX
-            {
-                simd.execute(Sha3 {
-                    parts: &[input.as_ref()],
-                    output: &mut out[0],
-                });
-                continue;
-            }
-
-            // Absorb complete blocks together while every message has one.
-            let mut sources: [&[u8]; N] = [&[]; N];
-            let mut states = [const { Shake::<RATE>::new() }; N];
-            let sources = &mut sources[..inputs.len()];
-            let states = &mut states[..inputs.len()];
-            for (source, input) in sources.iter_mut().zip(inputs) {
-                *source = input.as_ref();
-            }
-            while sources.iter().all(|input| input.len() >= RATE) {
-                for (state, input) in states.iter_mut().zip(sources.iter_mut()) {
-                    state
-                        .absorb_block(input)
-                        .expect("each input has a full block");
-                }
-                PermuteGroup(states).run(simd);
-            }
-
-            // Finish longer messages individually before sharing the padded permutation.
-            for (state, input) in states.iter_mut().zip(sources) {
-                state.absorb(simd, input);
-            }
-            for state in states.iter_mut() {
-                state.pad_block(self.suffix);
-            }
-            PermuteGroup(states).run(simd);
-
-            // The digest occupies the first four words in little-endian order.
-            for (state, dst) in states.iter().zip(out) {
-                copy_bytes(&state.state, 0, dst);
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn gather_word<S: Simd>(
-    simd: S,
-    states: &[Shake<RATE>],
-    row: &mut [u64; LANES],
-    i: usize,
-) -> S::U64 {
-    for (word, state) in row.iter_mut().zip(states) {
-        *word = state.state[i];
-    }
-    simd.u64_load(row)
-}
-
-/// Each vector holds one word from every message. Ignore the unused lanes of the last group.
-#[inline(always)]
-fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
-    const { assert!(S::U64_LANES <= LANES) };
-
-    // Gather the same word from each state directly into the array without zeroing it first or
-    // going through core::array::try_from_fn (which can stay out of line on aarch64).
-    let mut row = [0; LANES];
-    let mut vectors = [
-        gather_word(simd, states, &mut row, 0),
-        gather_word(simd, states, &mut row, 1),
-        gather_word(simd, states, &mut row, 2),
-        gather_word(simd, states, &mut row, 3),
-        gather_word(simd, states, &mut row, 4),
-        gather_word(simd, states, &mut row, 5),
-        gather_word(simd, states, &mut row, 6),
-        gather_word(simd, states, &mut row, 7),
-        gather_word(simd, states, &mut row, 8),
-        gather_word(simd, states, &mut row, 9),
-        gather_word(simd, states, &mut row, 10),
-        gather_word(simd, states, &mut row, 11),
-        gather_word(simd, states, &mut row, 12),
-        gather_word(simd, states, &mut row, 13),
-        gather_word(simd, states, &mut row, 14),
-        gather_word(simd, states, &mut row, 15),
-        gather_word(simd, states, &mut row, 16),
-        gather_word(simd, states, &mut row, 17),
-        gather_word(simd, states, &mut row, 18),
-        gather_word(simd, states, &mut row, 19),
-        gather_word(simd, states, &mut row, 20),
-        gather_word(simd, states, &mut row, 21),
-        gather_word(simd, states, &mut row, 22),
-        gather_word(simd, states, &mut row, 23),
-        gather_word(simd, states, &mut row, 24),
-    ];
-    permute_many(simd, &mut vectors);
-
-    // Restore each state for the next block or digest extraction.
-    for (i, vector) in vectors.into_iter().enumerate() {
-        simd.u64_store(vector, &mut row);
-        for (state, word) in states.iter_mut().zip(row) {
-            state.state[i] = word;
-        }
-    }
-    row.zeroize();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use crate::native::Keccak256;
+    use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_cryptography_traits::Digest as _;
+    use commonware_formatting::hex;
+    use commonware_parallel::mocks::explore;
     use core::array;
-    use sha3::{Digest as _, Keccak256, Sha3_256};
+    use sha3::Digest as _;
+    use zeroize::Zeroize;
 
-    fn reference(input: &[u8]) -> [u8; 32] {
-        Sha3_256::digest(input).into()
+    #[test]
+    fn sha3_padding_and_digest_encoding() {
+        // SHA3-256 and Keccak-256 share the permutation and rate but select different domains.
+        let empty = hex!("a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+        let abc = hex!("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+        assert_eq!(Sha3_256::hash(&[]), Digest(empty));
+        let mut digest = Sha3_256::hash(&[b"a", b"", b"bc"]);
+        assert_eq!(digest, Digest(abc));
+        assert_ne!(digest.as_ref(), Keccak256::hash(&[b"abc"]).as_ref());
+
+        // Every 32-byte string is a digest. Short and trailing encodings must fail.
+        assert_eq!(digest.encode().as_ref(), abc);
+        assert_eq!(Digest::decode(Copying(&abc[..])).unwrap(), digest);
+        assert!(Digest::decode(Copying(&abc[..31])).is_err());
+        assert!(Digest::decode(Copying(&[0u8; 33][..])).is_err());
+        digest.zeroize();
+        assert_eq!(digest, Digest::EMPTY);
     }
 
     #[test]
-    fn snapshots_and_reset_at_rate_boundaries() {
-        // Use one input long enough to cross three full rate blocks.
-        let input: [u8; 3 * RATE + 1] = array::from_fn(|i| i as u8);
-
-        // A suffix in the last byte shares that byte with the final padding bit.
-        for len in [0, 1, 7, 8, 9, 135, 136, 137, 271, 272, 273, 409] {
-            let bytes = &input[..len];
-            let expected = reference(bytes);
-            assert_eq!(hash(bytes), expected);
-
-            // A snapshot leaves the prefix open for both continuations.
-            for split in 0..=len {
-                let (left, right) = bytes.split_at(split);
-                let mut h = Hasher::new();
-                h.update(left);
-                let mut prefix = h.clone();
-                assert_eq!(h.finalize(), reference(left));
-                assert_eq!(h.update(&[]).update(right).finalize(), expected);
-                assert_eq!(prefix.update(right).finalize(), expected);
-                assert_eq!(h.reset().finalize(), reference(&[]));
-            }
-        }
-    }
-
-    struct Check<'a>(&'a [&'a [u8]]);
-
-    impl<S: Simd> Operation<S> for Check<'_> {
-        type Output = (Vec<[u8; 32]>, Vec<[u8; 32]>);
-
-        fn portable(self, simd: S) -> Self::Output {
-            // Keep the chosen backend for both the batch and the multipart pair.
-            let mut out = vec![[0xa5; 32]; self.0.len()];
-            simd.execute(Many {
-                suffix: SHA3_SUFFIX,
-                inputs: self.0,
-                out: &mut out,
-            });
-
-            // Compare each complete pair with its two batch digests.
-            let (pairs, _) = self.0.as_chunks::<2>();
-            let (digests, _) = out.as_chunks::<2>();
-            for (&[left, right], expected) in pairs.iter().zip(digests) {
-                let (a, b) = left.split_at(left.len() / 3);
-                let mut pair = [[0; 32]; 2];
-                simd.execute(Pair {
-                    left: &[a, &[], b],
-                    right: &[right],
-                    out: &mut pair,
-                });
-                assert_eq!(&pair, expected);
-            }
-
-            // Use the same messages to check the original Keccak suffix on every backend.
-            let mut keccak = vec![[0xa5; 32]; self.0.len()];
-            simd.execute(Many {
-                suffix: KECCAK_SUFFIX,
-                inputs: self.0,
-                out: &mut keccak,
-            });
-            (out, keccak)
-        }
-    }
-
-    fn compare(messages: &[&[u8]]) {
-        // Compare the scalar result with the reference, then check every backend against it.
-        let sha3: Vec<_> = messages.iter().map(|m| reference(m)).collect();
-        let keccak: Vec<[u8; 32]> = messages
+    fn strategy_preserves_independent_messages() {
+        // Mix empty, aliased, short and multi-block messages in one batch.
+        let bytes: [u8; 4200] = array::from_fn(|i| (i % 251) as u8);
+        let mut messages: [&[u8]; 65] = array::from_fn(|i| &bytes[i..i + 72]);
+        messages[15] = &bytes[..4096];
+        messages[33] = &[];
+        let expected: Vec<_> = messages
             .iter()
-            .map(|m| Keccak256::digest(m).into())
+            .map(|m| Digest(sha3::Sha3_256::digest(m).into()))
             .collect();
-        let expected = (sha3, keccak);
-        assert_eq!(test_dispatch(Check(messages)), expected);
-        check_consistent(|| Check(messages));
 
-        // Check the selected hardware profile and the public output order.
-        let mut out = vec![[0xa5; 32]; messages.len()];
-        hash_many(messages, &mut out);
-        assert_eq!(out, expected.0);
-        keccak256_many(messages, &mut out);
-        assert_eq!(out, expected.1);
-        assert_eq!(dispatch(Check(messages)), expected);
+        // The caller can split the batch at any message boundary.
+        let parts = [&bytes[..135], &[], &bytes[135..4096]];
+        explore(|strategy| {
+            assert_eq!(Sha3_256::hash_across(&parts, strategy), expected[15]);
+            assert_eq!(
+                Sha3_256::hash_pair(&parts, &[], strategy),
+                (expected[15], expected[33])
+            );
+            assert_eq!(Sha3_256::hash_many(&messages, strategy), expected);
+            assert!(Sha3_256::hash_many::<&[u8]>(&[], strategy).is_empty());
+        });
     }
 
-    #[test]
-    fn independent_messages_and_partial_groups() {
-        // Overlapping inputs exercise unaligned loads on either side of the rate boundary.
-        let data: [u8; 640] = array::from_fn(|i| (i % 251) as u8);
-        for len in [0, 1, 32, 135, 136, 137, 272, 511] {
-            let messages: [&[u8]; 17] = array::from_fn(|i| &data[i..i + len]);
-            for count in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17] {
-                compare(&messages[..count]);
-            }
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use super::*;
+        use commonware_codec::conformance::CodecConformance;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<Digest>,
         }
-
-        // Some lanes finish early, others have more full blocks after the shared prefix.
-        let lengths = [136, 137, 271, 272, 409, 511, 138, 543, 1, 0, 8, 136, 272];
-        compare(&lengths.map(|n| &data[..n]));
-    }
-
-    #[test]
-    #[should_panic(expected = "each message requires one digest")]
-    fn output_count_must_match() {
-        hash_many(&[b"abc"], &mut []);
     }
 }

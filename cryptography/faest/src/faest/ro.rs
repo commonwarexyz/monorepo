@@ -4,10 +4,10 @@
 //! the shared `Keccak-f[1600]` permutation. Armv9 overlaps two vector lanes with a scalar state.
 
 use super::params::{IV_SIZE, MAX_LAMBDA_BYTES, N_MASK, N_MASK_BYTES};
-use commonware_cryptography::hash::find_counter;
-use commonware_cryptography_keccak::{
+use commonware_cryptography_keccak::native::{
     self as keccak, SHAKE128, SHAKE256, Shake, WORDS as KECCAK_WORDS,
 };
+use commonware_cryptography_traits::hash::find_counter;
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
 pub(crate) use h1::shake_h1_batch;
 use zeroize::Zeroize;

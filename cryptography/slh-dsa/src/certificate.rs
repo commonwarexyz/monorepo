@@ -1,22 +1,26 @@
 //! SLH-DSA signatures for the [`individual`] certificate scheme.
 
 use crate::Signature;
-use commonware_cryptography::certificate::individual;
+#[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
-pub use commonware_cryptography::impl_certificate_individual;
+pub use commonware_cryptography_legacy::impl_certificate_individual;
+use commonware_cryptography_traits::certificate::individual;
+#[cfg(not(any(test, feature = "mocks")))]
+#[doc(hidden)]
+pub use commonware_cryptography_traits::impl_certificate_individual;
 
 /// An [`individual::Certificate`] of SLH-DSA signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
 
 /// Generates a protocol-specific SLH-DSA `Scheme` and its constructors. Enabling the `mocks`
-/// feature of `commonware-cryptography` also generates a test `fixture`.
+/// feature also generates a test `fixture`.
 ///
 /// - `$subject` names the signed subject. Use `'a` and `D` for the lifetime and digest type of
 ///   `Scheme::Subject<'a, D>`.
 /// - `$namespace` implements [`Namespace`] for the protocol.
 /// - `$faults` supplies the [`Faults`](commonware_utils::Faults) model for quorum calculations.
 ///
-/// [`Namespace`]: commonware_cryptography::certificate::Namespace
+/// [`Namespace`]: commonware_cryptography_traits::certificate::Namespace
 #[macro_export]
 macro_rules! impl_certificate_slh_dsa {
     ($subject:ty, $namespace:ty, $faults:ty) => {
@@ -39,7 +43,7 @@ mod tests {
     mod blake3_128f {
         use crate::SlhDsaBlake3_128f;
 
-        commonware_cryptography::certificate::individual::certificate_tests!(
+        commonware_cryptography_legacy::certificate::individual::certificate_tests!(
             impl_certificate_slh_dsa,
             crate::PrivateKey<SlhDsaBlake3_128f>,
             SlhDsaBlake3_128f
@@ -49,7 +53,7 @@ mod tests {
     mod sha2_128f {
         use crate::SlhDsaSha2_128f;
 
-        commonware_cryptography::certificate::individual::certificate_tests!(
+        commonware_cryptography_legacy::certificate::individual::certificate_tests!(
             impl_certificate_slh_dsa,
             crate::PrivateKey<SlhDsaSha2_128f>,
             SlhDsaSha2_128f

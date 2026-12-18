@@ -11,8 +11,8 @@
 //! On Armv9 a group of three uses a vector pair and one scalar state. Matrix expansion can use that
 //! scalar state to absorb a block of the public key.
 
-use commonware_cryptography_keccak::{self as keccak, WORDS};
-pub use commonware_cryptography_keccak::{SHAKE128, SHAKE256, Shake};
+use commonware_cryptography_keccak::native::{self as keccak, WORDS};
+pub use commonware_cryptography_keccak::native::{SHAKE128, SHAKE256, Shake};
 use commonware_simd::{ArmV9, Operation, Simd};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 

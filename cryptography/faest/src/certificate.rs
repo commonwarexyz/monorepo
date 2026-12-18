@@ -1,9 +1,13 @@
 //! FAEST signatures for the [`individual`] certificate scheme.
 
 use crate::Signature;
-use commonware_cryptography::certificate::individual;
+#[cfg(any(test, feature = "mocks"))]
 #[doc(hidden)]
-pub use commonware_cryptography::impl_certificate_individual;
+pub use commonware_cryptography_legacy::impl_certificate_individual;
+use commonware_cryptography_traits::certificate::individual;
+#[cfg(not(any(test, feature = "mocks")))]
+#[doc(hidden)]
+pub use commonware_cryptography_traits::impl_certificate_individual;
 
 /// An [`individual::Certificate`] of FAEST signatures.
 pub type Certificate<V> = individual::Certificate<Signature<V>>;
@@ -16,7 +20,7 @@ pub type Certificate<V> = individual::Certificate<Signature<V>>;
 /// - `$namespace` implements [`Namespace`] for the protocol.
 /// - `$faults` supplies the [`Faults`](commonware_utils::Faults) model for quorum calculations.
 ///
-/// [`Namespace`]: commonware_cryptography::certificate::Namespace
+/// [`Namespace`]: commonware_cryptography_traits::certificate::Namespace
 #[macro_export]
 macro_rules! impl_certificate_faest {
     ($subject:ty, $namespace:ty, $faults:ty) => {
@@ -36,7 +40,7 @@ macro_rules! impl_certificate_faest {
 mod tests {
     use crate::FaestEm128f;
 
-    commonware_cryptography::certificate::individual::certificate_tests!(
+    commonware_cryptography_legacy::certificate::individual::certificate_tests!(
         impl_certificate_faest,
         crate::PrivateKey<FaestEm128f>,
         FaestEm128f

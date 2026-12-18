@@ -3,8 +3,8 @@
 //! harder case for the underlying MSM. Fixture generation is not timed.
 
 use commonware_allocator::mimalloc;
-use commonware_cryptography::{BatchEntry, BatchVerifier as _};
 use commonware_cryptography_curve25519::signing::{Signature, SigningKey, VerifyingKey};
+use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _};
 use commonware_math::algebra::Random;
 use commonware_parallel::{Rayon, Sequential, Strategy, rayon::ThreadPoolBuilder};
 use commonware_utils::{TestRng, test_rng};

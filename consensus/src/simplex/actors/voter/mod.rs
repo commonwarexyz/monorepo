@@ -86,8 +86,8 @@ mod tests {
         certificate::{Roster, Verifier as _, mocks::Fixture},
         ed25519::PublicKey,
         sha256::Digest as Sha256Digest,
+        wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2},
     };
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
     use commonware_macros::{select, test_collect_traces, test_traced};
     use commonware_p2p::{
         Channel, Receiver as _, Recipients,

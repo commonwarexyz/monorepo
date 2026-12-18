@@ -1,0 +1,56 @@
+[package]
+name = "commonware-cryptography-traits"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Shared traits and types for Commonware cryptography."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/traits"
+documentation = "https://docs.rs/commonware-cryptography-traits"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+bytes.workspace = true
+commonware-codec.workspace = true
+commonware-macros.workspace = true
+commonware-math.workspace = true
+commonware-parallel.workspace = true
+commonware-simd.workspace = true
+commonware-utils.workspace = true
+ctutils.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-math/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"std",
+]
+fuzz = [ "dep:arbitrary", "std" ]
+std = [
+	"bytes/std",
+	"commonware-codec/std",
+	"commonware-macros/std",
+	"commonware-math/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"commonware-utils/std",
+	"rand_chacha/std",
+	"thiserror/std",
+	"zeroize/std",
+]

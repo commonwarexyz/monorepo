@@ -7,5 +7,9 @@
 
 commonware_macros::stability_scope!(BETA {
     mod crc32c;
+    #[cfg(feature = "std")]
+    pub mod crc32;
+    #[cfg(feature = "std")]
+    pub use crc32::Crc32;
     pub use crc32c::{checksum, checksum_parts, extend};
 });

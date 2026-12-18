@@ -5,7 +5,7 @@ use super::{
     ADRS_LEN, Adrs, MAX_N, clear_rows,
     lanes::{self, chunks},
 };
-use commonware_cryptography::hash::LaneKernel;
+use commonware_cryptography_traits::hash::LaneKernel;
 
 /// Largest staged input in bytes, including the public seed and address.
 pub(super) const MAX_SIMD_INPUT: usize = 128;
@@ -24,12 +24,16 @@ pub(super) fn hash_many_equal(
         return;
     }
     let refs: [&[u8]; 16] = core::array::from_fn(|i| &inputs[i][..in_len]);
-    commonware_cryptography_blake3::hash_many_equal(&refs[..count], in_len, &mut outputs[..count]);
+    commonware_cryptography_blake3::native::hash_many_equal(
+        &refs[..count],
+        in_len,
+        &mut outputs[..count],
+    );
 }
 
 /// Advances `count <= 16` BLAKE3 WOTS+ chains by `steps` steps in parallel.
 ///
-/// For `n = 16`, delegates to `commonware_cryptography_blake3::hash_chains`. For `n = 24` or
+/// For `n = 16`, delegates to `commonware_cryptography_blake3::native::hash_chains`. For `n = 24` or
 /// `n = 32` (2 blocks per step), batches each step through `hash_many_equal`.
 #[inline]
 pub(super) fn f_chain_batch(
@@ -52,7 +56,7 @@ pub(super) fn f_chain_batch(
             core::array::from_fn(|i| *adrs_list[i].as_bytes());
         let mut vals16: [[u8; 16]; 16] =
             core::array::from_fn(|i| vals[i][..16].try_into().unwrap());
-        commonware_cryptography_blake3::hash_chains(
+        commonware_cryptography_blake3::native::hash_chains(
             prefix,
             &mut adrs_bytes[..count],
             &mut vals16[..count],
@@ -201,7 +205,7 @@ impl LaneKernel for Blake3Lanes<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography_blake3::{Hasher, hash};
+    use commonware_cryptography_blake3::native::{Hasher, hash};
     use commonware_invariants::minifuzz;
 
     /// Compare complete and partial input groups with independent BLAKE3 digests.

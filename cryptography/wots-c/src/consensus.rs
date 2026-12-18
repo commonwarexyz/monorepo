@@ -85,7 +85,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
     ReadExt, Write, varint::UInt,
 };
-use commonware_cryptography::{
+use commonware_cryptography_traits::{
     PublicKey as IdentityPublicKey, Secret, Signer as IdentitySigner,
     certificate::{
         AssemblyError, Attestation, Namespace, Scheme as CertificateScheme, Signers, Subject,
@@ -2682,11 +2682,12 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace>
 pub mod __private {
     #[cfg(not(feature = "std"))]
     pub use alloc::vec::Vec;
+    pub use commonware_cryptography_traits as traits;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
 }
 
-/// Generates a consensus WOTS+C [commonware_cryptography::certificate::Scheme] wrapper for a
+/// Generates a consensus WOTS+C [commonware_cryptography_traits::certificate::Scheme] wrapper for a
 /// protocol's `Subject`, `Namespace`, and `Faults`.
 #[macro_export]
 macro_rules! impl_certificate_wots_c {
@@ -2694,7 +2695,7 @@ macro_rules! impl_certificate_wots_c {
         /// Protocol-specific consensus WOTS+C signing and verification scheme.
         #[derive(Clone, Debug)]
         pub struct Scheme<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
         > {
@@ -2702,7 +2703,7 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
         > Scheme<P, V, E>
@@ -2761,10 +2762,10 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::UnboundedCodec for Scheme<P, V, E>
+        > $crate::consensus::__private::traits::certificate::UnboundedCodec for Scheme<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
                 $crate::consensus::Generic::<P, V, E, $namespace>::certificate_codec_config_unbounded()
@@ -2772,12 +2773,12 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Verifier for Scheme<P, V, E>
+        > $crate::consensus::__private::traits::certificate::Verifier for Scheme<P, V, E>
         {
-            type Subject<'a, D: commonware_cryptography::Digest> = $subject;
+            type Subject<'a, D: $crate::consensus::__private::traits::Digest> = $subject;
             type Faults = $faults;
             type Certificate = $crate::consensus::Certificate<V, E>;
 
@@ -2790,7 +2791,7 @@ macro_rules! impl_certificate_wots_c {
             ) -> bool
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                D: $crate::consensus::__private::traits::Digest,
             {
                 self.generic
                     .verify_certificate::<$faults>(subject, certificate, strategy)
@@ -2804,7 +2805,7 @@ macro_rules! impl_certificate_wots_c {
             ) -> $crate::consensus::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                D: $crate::consensus::__private::traits::Digest,
             {
                 self.generic.verify_certificates::<$faults, _, _>(
                     certificates.iter().cloned(), strategy,
@@ -2823,17 +2824,17 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Roster for Scheme<P, V, E>
+        > $crate::consensus::__private::traits::certificate::Roster for Scheme<P, V, E>
         {
             type Name = P;
 
-            fn me(&self) -> Option<commonware_cryptography::certificate::Membership> {
+            fn me(&self) -> Option<$crate::consensus::__private::traits::certificate::Membership> {
                 self.generic
                     .signer_index()
-                    .map(commonware_cryptography::certificate::Membership::Signer)
+                    .map($crate::consensus::__private::traits::certificate::Membership::Signer)
             }
 
             fn participants(&self) -> &commonware_utils::ordered::Set<Self::Name> {
@@ -2842,17 +2843,17 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Scheme for Scheme<P, V, E>
+        > $crate::consensus::__private::traits::certificate::Scheme for Scheme<P, V, E>
         {
             type Signature = $crate::consensus::VoteSignature<V, E>;
 
-            fn sign<D: commonware_cryptography::Digest>(
+            fn sign<D: $crate::consensus::__private::traits::Digest>(
                 &self,
                 subject: Self::Subject<'_, D>,
-            ) -> Option<commonware_cryptography::certificate::Attestation<Self>> {
+            ) -> Option<$crate::consensus::__private::traits::certificate::Attestation<Self>> {
                 self.generic.sign::<Self>(subject)
             }
 
@@ -2860,12 +2861,12 @@ macro_rules! impl_certificate_wots_c {
                 &self,
                 _rng: &mut R,
                 subject: Self::Subject<'_, D>,
-                attestation: &commonware_cryptography::certificate::Attestation<Self>,
+                attestation: &$crate::consensus::__private::traits::certificate::Attestation<Self>,
                 _strategy: &impl commonware_parallel::Strategy,
             ) -> bool
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                D: $crate::consensus::__private::traits::Digest,
             {
                 self.generic.verify_attestation::<Self>(subject, attestation)
             }
@@ -2876,11 +2877,11 @@ macro_rules! impl_certificate_wots_c {
                 subject: Self::Subject<'_, D>,
                 attestations: I,
                 strategy: &impl commonware_parallel::Strategy,
-            ) -> commonware_cryptography::certificate::Verification<Self>
+            ) -> $crate::consensus::__private::traits::certificate::Verification<Self>
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
-                I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                D: $crate::consensus::__private::traits::Digest,
+                I: IntoIterator<Item = $crate::consensus::__private::traits::certificate::Attestation<Self>>,
             {
                 self.generic
                     .verify_attestations::<Self, _, _>(rng, subject, attestations, strategy)
@@ -2895,14 +2896,14 @@ macro_rules! impl_certificate_wots_c {
                 strategy: &impl commonware_parallel::Strategy,
             ) -> Result<
                 Self::Certificate,
-                commonware_cryptography::certificate::Verification<Self>,
+                $crate::consensus::__private::traits::certificate::Verification<Self>,
             >
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
-                I: IntoIterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                D: $crate::consensus::__private::traits::Digest,
+                I: IntoIterator<Item = $crate::consensus::__private::traits::certificate::Attestation<Self>>,
                 I::IntoIter: ExactSizeIterator,
-                J: IntoIterator<Item = &'a commonware_cryptography::certificate::Attestation<Self>>,
+                J: IntoIterator<Item = &'a $crate::consensus::__private::traits::certificate::Attestation<Self>>,
             {
                 self.generic.optimistic_assemble::<Self, $faults, _, _, _>(
                     rng, subject, pending, verified, strategy,
@@ -2913,9 +2914,9 @@ macro_rules! impl_certificate_wots_c {
                 &self,
                 attestations: commonware_utils::iter::NonEmpty<I>,
                 _strategy: &impl commonware_parallel::Strategy,
-            ) -> Result<Self::Certificate, commonware_cryptography::certificate::AssemblyError>
+            ) -> Result<Self::Certificate, $crate::consensus::__private::traits::certificate::AssemblyError>
             where
-                I: Iterator<Item = commonware_cryptography::certificate::Attestation<Self>>,
+                I: Iterator<Item = $crate::consensus::__private::traits::certificate::Attestation<Self>>,
             {
                 self.generic.assemble::<Self, $faults, _>(attestations)
             }
@@ -2941,7 +2942,7 @@ macro_rules! impl_certificate_wots_c {
         /// [EpochSuperRoot]($crate::consensus::EpochSuperRoot).
         #[derive(Clone, Debug)]
         pub struct LightVerifier<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
         > {
@@ -2949,7 +2950,7 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
         > LightVerifier<P, V, E>
@@ -2996,9 +2997,9 @@ macro_rules! impl_certificate_wots_c {
 
             /// Verifies an unmodified [Certificate]($crate::consensus::Certificate) paired with a
             /// borrowed [CertificateProof]($crate::consensus::CertificateProof) without cloning.
-            pub fn verify_proof<D: commonware_cryptography::Digest>(
+            pub fn verify_proof<D: $crate::consensus::__private::traits::Digest>(
                 &self,
-                subject: <Self as commonware_cryptography::certificate::Verifier>::Subject<'_, D>,
+                subject: <Self as $crate::consensus::__private::traits::certificate::Verifier>::Subject<'_, D>,
                 certificate: &$crate::consensus::Certificate<V, E>,
                 proof: &$crate::consensus::CertificateProof<P, E>,
                 strategy: &impl commonware_parallel::Strategy,
@@ -3009,10 +3010,10 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::UnboundedCodec for LightVerifier<P, V, E>
+        > $crate::consensus::__private::traits::certificate::UnboundedCodec for LightVerifier<P, V, E>
         {
             fn certificate_codec_config_unbounded() -> usize {
                 u32::MAX as usize
@@ -3020,12 +3021,12 @@ macro_rules! impl_certificate_wots_c {
         }
 
         impl<
-            P: commonware_cryptography::PublicKey,
+            P: $crate::consensus::__private::traits::PublicKey,
             V: $crate::Variant,
             E: $crate::consensus::EpochConfig,
-        > commonware_cryptography::certificate::Verifier for LightVerifier<P, V, E>
+        > $crate::consensus::__private::traits::certificate::Verifier for LightVerifier<P, V, E>
         {
-            type Subject<'a, D: commonware_cryptography::Digest> = $subject;
+            type Subject<'a, D: $crate::consensus::__private::traits::Digest> = $subject;
             type Faults = $faults;
             type Certificate = $crate::consensus::LightCertificate<P, V, E>;
 
@@ -3038,7 +3039,7 @@ macro_rules! impl_certificate_wots_c {
             ) -> bool
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                D: $crate::consensus::__private::traits::Digest,
             {
                 self.generic.verify_certificate::<$faults>(
                     subject,
@@ -3056,7 +3057,7 @@ macro_rules! impl_certificate_wots_c {
             ) -> $crate::consensus::__private::Vec<bool>
             where
                 R: rand_core::CryptoRng,
-                D: commonware_cryptography::Digest,
+                D: $crate::consensus::__private::traits::Digest,
             {
                 self.generic.verify_certificates::<$faults, _, _>(
                     certificates
@@ -3089,12 +3090,11 @@ mod tests {
     };
     use bytes::Bytes;
     use commonware_codec::{Decode as _, Encode as _};
-    use commonware_cryptography::{
-        Digest, certificate::Verifier as _, ed25519, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography_legacy::{ed25519, sha256::Digest as Sha256Digest};
     use commonware_cryptography_slh_dsa::{
         PrivateKey as SlhKey, PublicKey as SlhPublicKey, SlhDsaBlake3_128f,
     };
+    use commonware_cryptography_traits::{Digest, certificate::Verifier as _};
     use commonware_math::algebra::Random as _;
     use commonware_parallel::{Sequential, mocks::explore};
     use commonware_utils::{N3f1, TestRng, non_empty};

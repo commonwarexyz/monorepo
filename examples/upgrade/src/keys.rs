@@ -20,8 +20,8 @@ use commonware_cryptography::{
     },
     certificate::{ConstantProvider, indexed},
     ed25519,
+    ml_kem::MlKem1024,
 };
-use commonware_cryptography_ml_kem::MlKem1024;
 use commonware_math::algebra::Random as _;
 use commonware_p2p::{Address, AddressedPeerSet};
 use commonware_stream::{

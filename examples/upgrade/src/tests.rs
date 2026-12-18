@@ -31,8 +31,8 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Committable as _, Digest as DigestTrait, Digestible as _,
     certificate::{Provider as _, indexed},
+    ml_kem::{MlKem768, MlKem1024},
 };
-use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Handle, Runner as _, Supervisor as _, deterministic};
 use commonware_stream::{cups, sake};

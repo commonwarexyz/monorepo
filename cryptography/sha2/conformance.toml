@@ -1,0 +1,7 @@
+["commonware_cryptography_sha2::sha256::platform::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "d65ced18cacd65769e8f9732131a06216e6600d5a115c4ed7483a8530813ddcd"
+
+["commonware_cryptography_sha2::sha512::platform::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "5116bc6ab4268daed166eb73f57b01fc00dc14836d2a4a79011023219a634302"

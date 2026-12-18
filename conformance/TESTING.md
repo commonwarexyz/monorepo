@@ -6,7 +6,7 @@ Conformance tests protect wire and storage formats by hashing deterministic outp
 
 ```bash
 just test-conformance
-just test-conformance -p commonware-codec -p commonware-cryptography
+just test-conformance -p commonware-codec -p commonware-cryptography-sha2
 ```
 
 Regenerate fixtures only after deliberately changing a format and verifying the result:

@@ -1,0 +1,3 @@
+["commonware_cryptography_blake3::platform::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "d01e3ef0dd81919abd3f149649940ae2e8cff6dc4aa9f927d544aece387b12d1"

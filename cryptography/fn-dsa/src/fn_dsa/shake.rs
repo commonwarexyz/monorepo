@@ -5,7 +5,7 @@
 //! SHA-3 and SHAKE over the shared `Keccak-f[1600]` permutation.
 
 use super::PRNG;
-use commonware_cryptography_keccak as keccak;
+use commonware_cryptography_keccak::native as keccak;
 use commonware_simd::dispatch;
 
 macro_rules! sha3_impl {

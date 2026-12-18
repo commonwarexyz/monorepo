@@ -34,7 +34,7 @@ use crate::{
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Copying, DecodeExt as _, Encode as _, RangeCfg, Read as _};
-use commonware_cryptography::{BatchEntry, BatchVerifier as _};
+use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _};
 use commonware_formatting::hex;
 use commonware_math::algebra::Random as _;
 #[cfg(not(test))]
@@ -285,7 +285,7 @@ impl KeyEncoding {
     fn run(self) {
         let Self(bytes) = self;
         let key = VerifyingKey::decode(Copying(&bytes));
-        let reference = commonware_cryptography::ed25519::PublicKey::decode(Copying(&bytes));
+        let reference = commonware_cryptography_legacy::ed25519::PublicKey::decode(Copying(&bytes));
         assert_eq!(key.is_ok(), reference.is_ok(), "key encoding: {self:?}");
         if let (Ok(key), Ok(reference)) = (key, reference) {
             assert_eq!(key.encode()[..], bytes, "key encoding: {self:?}");
@@ -823,7 +823,7 @@ mod tests {
     };
     use crate::{key_exchange::SecretKey, signing::SigningKey};
     use commonware_codec::{Copying, DecodeExt as _};
-    use commonware_cryptography::{BatchEntry, BatchVerifier as _};
+    use commonware_cryptography_traits::{BatchEntry, BatchVerifier as _};
     use commonware_parallel::{Sequential, Strategy, mocks::explore};
     use commonware_utils::test_rng;
 

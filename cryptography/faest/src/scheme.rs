@@ -11,7 +11,7 @@ use commonware_codec::{
     Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
     FixedSize, Read, ReadExt, Write, util::at_least,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography_traits::Secret;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span, sequence::FixedBytes, union_unique};
@@ -214,9 +214,9 @@ impl<V: Variant> PrivateKey<V> {
     }
 }
 
-impl<V: Variant> commonware_cryptography::PrivateKey for PrivateKey<V> {}
+impl<V: Variant> commonware_cryptography_traits::PrivateKey for PrivateKey<V> {}
 
-impl<V: Variant> commonware_cryptography::Signer for PrivateKey<V> {
+impl<V: Variant> commonware_cryptography_traits::Signer for PrivateKey<V> {
     type Signature = Signature<V>;
     type PublicKey = PublicKey<V>;
 
@@ -346,9 +346,9 @@ impl<V: Variant> From<PrivateKey<V>> for PublicKey<V> {
     }
 }
 
-impl<V: Variant> commonware_cryptography::PublicKey for PublicKey<V> {}
+impl<V: Variant> commonware_cryptography_traits::PublicKey for PublicKey<V> {}
 
-impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
+impl<V: Variant> commonware_cryptography_traits::Verifier for PublicKey<V> {
     type Signature = Signature<V>;
 
     fn verify(&self, namespace: &[u8], msg: &[u8], sig: &Self::Signature) -> bool {
@@ -433,7 +433,7 @@ pub struct Signature<V: Variant> {
     _variant: PhantomData<V>,
 }
 
-impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
+impl<V: Variant> commonware_cryptography_traits::Signature for Signature<V> {}
 
 impl<V: Variant> Write for Signature<V> {
     fn write(&self, buf: &mut impl BufMut) {
@@ -568,7 +568,7 @@ impl_fixed_array!(
 mod tests {
     use super::{private::SealedVariant, *};
     use commonware_codec::{DecodeExt, Encode};
-    use commonware_cryptography::{Signer as _, Verifier as _};
+    use commonware_cryptography_traits::{Signer as _, Verifier as _};
     use commonware_formatting::from_hex;
     use commonware_utils::test_rng;
     use std::{format, vec::Vec};

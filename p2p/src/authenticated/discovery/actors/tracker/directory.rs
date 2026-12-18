@@ -925,10 +925,9 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, Verifier as _, ed25519,
+        ChaCha20Poly1305, Signer, Verifier as _, ed25519, ml_dsa,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
-    use commonware_cryptography_ml_dsa as ml_dsa;
     use commonware_runtime::{Clock, IoBuf, Runner, Supervisor as _, deterministic};
     use commonware_stream::{
         SakeCups, SakeCupsSuite,

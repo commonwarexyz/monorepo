@@ -7,7 +7,7 @@
 //! randomness even if two variants share key bytes.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_faest::impl_certificate_faest;
+use commonware_cryptography::faest::impl_certificate_faest;
 use commonware_utils::N3f1;
 
 impl_certificate_faest!(Subject<'a, D>, Namespace, N3f1);

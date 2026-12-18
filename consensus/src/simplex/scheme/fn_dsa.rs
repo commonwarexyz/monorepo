@@ -12,7 +12,7 @@
 //! identical for a given key and subject.
 
 use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
+use commonware_cryptography::fn_dsa::impl_certificate_fn_dsa;
 use commonware_utils::N3f1;
 
 impl_certificate_fn_dsa!(Subject<'a, D>, Namespace, N3f1);

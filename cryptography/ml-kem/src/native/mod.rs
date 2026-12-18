@@ -97,7 +97,7 @@ pub use crate::scheme::native::{MlKem512, MlKem768, MlKem1024};
 use crate::scheme::{
     ENCAPSULATION_SEED_LENGTH, KEY_SEED_LENGTH, SHARED_SECRET_LENGTH, private::Backend,
 };
-use commonware_cryptography::Secret;
+use commonware_cryptography_traits::Secret;
 use commonware_simd::{Operation, Simd, dispatch};
 use core::marker::PhantomData;
 use kem::DecapsulationKey;

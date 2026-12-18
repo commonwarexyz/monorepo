@@ -1,5 +1,5 @@
-use commonware_cryptography::Signer as _;
 use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024, PrivateKey, Variant};
+use commonware_cryptography_traits::Signer as _;
 use commonware_math::algebra::Random;
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
