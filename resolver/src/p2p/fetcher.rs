@@ -10,7 +10,7 @@ use commonware_runtime::{
     },
 };
 use commonware_utils::{
-    Array, NonZeroDuration, PrioritySet, Span, SystemTimeExt,
+    Array, NonZeroDuration, PrioritySet, Span,
     sampling::{WeightedIndex, WithoutReplacement},
 };
 use rand::RngExt as _;
@@ -515,7 +515,7 @@ where
         // stops when its receiver closes.
         if failed_submission {
             let delay = self.retry_delay.max(MIN_FAILED_SUBMISSION_DELAY);
-            let retry = self.context.current().saturating_add_ext(delay);
+            let retry = self.context.current() + delay;
             next_deadline = Some(next_deadline.map_or(retry, |next| next.min(retry)));
         }
 
