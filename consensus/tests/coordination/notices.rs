@@ -12,7 +12,11 @@ use commonware_cryptography::{bls12381::primitives::variant::MinSig, sha256::Dig
 use commonware_p2p::{Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::Runner as _;
-use commonware_utils::{NZUsize, channel::ring, sequence::U64};
+use commonware_utils::{
+    NZUsize,
+    channel::{oneshot, ring},
+    sequence::U64,
+};
 use futures::{StreamExt as _, stream};
 use std::{
     convert::Infallible,
@@ -162,7 +166,7 @@ struct GatedArchive<'a> {
     archive: Archive,
     packets: ring::Sender<driver::Packet<PublicKey>>,
     next: std::vec::IntoIter<driver::Packet<PublicKey>>,
-    accepted: ring::Receiver<Height>,
+    accepted: ring::Receiver<(Height, oneshot::Sender<()>)>,
     notices: ring::Sender<Height>,
     writing: &'a AtomicU64,
     published: &'a AtomicBool,
@@ -189,11 +193,13 @@ impl driver::Archive<Scheme, Digest> for GatedArchive<'_> {
         self.writing.store(height.get(), Ordering::Release);
         // Hold the sync until the driver accepts the next proof.
         assert!(self.packets.send_lossy(self.next.next().unwrap()));
-        assert_eq!(self.accepted.recv().await, Some(height.next()));
+        let (accepted, release) = self.accepted.recv().await.unwrap();
+        assert_eq!(accepted, height.next());
         if height.get() == 2 {
             assert!(self.notices.send_lossy(Height::new(1)));
         }
         self.archive = self.archive.commit(proofs).await;
+        release.send(()).unwrap();
         Ok(self)
     }
 }
@@ -240,10 +246,16 @@ fn consecutive_writes_publish_progress_and_check_retired_execution() {
             archive,
             |height| {
                 let batch = writing.load(Ordering::Acquire);
-                if batch != 0 && height.get() == batch + 1 {
-                    assert!(accepted.send_lossy(height));
+                let accepted = &accepted;
+                async move {
+                    if batch != 0 && height.get() == batch + 1 {
+                        // The execution read needs the I/O slot held by the commit.
+                        let (release, wait) = oneshot::channel();
+                        assert!(accepted.send_lossy((height, release)));
+                        wait.await.unwrap();
+                    }
+                    (batch == 2 && height == Height::new(1)).then(|| digest(99))
                 }
-                ready((batch == 2 && height == Height::new(1)).then(|| digest(99)))
             },
             executed,
             |window| {
