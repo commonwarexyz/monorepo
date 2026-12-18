@@ -16,8 +16,8 @@
 //!    shards are available. Both participants and non-participants can
 //!    reconstruct blocks: participants receive their own indexed shard from
 //!    the leader, while non-participants reconstruct from shards gossiped
-//!    by participants. Participants gossip their validated shard to peers, omitting its
-//!    sender when the transport supports it.
+//!    by participants. Each participant relays its validated shard to all connected
+//!    peers except the peer that supplied it.
 //!
 //! The engine treats a node as a participant in an epoch when its roster for
 //! that epoch reports the node's membership through [`Roster::me`].
@@ -1346,11 +1346,10 @@ where
         {
             // Any participant may have supplied this shard, even when the leader
             // proposed a different commitment in the same round.
-            if let Ok(mut checked) = sender.check(Recipients::All) {
-                checked.try_exclude(&source);
-                if checked.send(shard, true).accepted() {
-                    debug!(?commitment, "relayed assigned shard");
-                }
+            if let Ok(checked) = sender.check(Recipients::AllBut(source))
+                && checked.send(shard, true).accepted()
+            {
+                debug!(?commitment, "relayed assigned shard");
             }
             self.notify_assigned_shard_verified_subscribers(commitment);
         }

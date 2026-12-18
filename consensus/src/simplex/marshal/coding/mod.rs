@@ -29,7 +29,7 @@
 //! 1. The application produces a block through [`Marshaled`], which encodes the payload and
 //!    obtains a [`crate::types::coding::Commitment`] describing the shard layout.
 //! 2. The proposer sends each other participant its assigned shard via [`shards::Engine`].
-//!    Each participant verifies its shard and relays it, skipping the sender where supported.
+//!    Each participant verifies its shard and relays it to every peer except the sender.
 //! 3. The actor ingests notarizations/finalizations from `simplex`, pulls reconstructed blocks
 //!    from the shard engine or backfills them through [`super::resolver`], and durably
 //!    persists the ordered data.

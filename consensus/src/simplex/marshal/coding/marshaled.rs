@@ -19,8 +19,8 @@
 //! proposes a new block, it is automatically erasure encoded and its shards are dispersed to active
 //! participants. When verifying a proposed block (the precondition for notarization), the wrapper
 //! ensures the commitment's context digest matches the consensus context and, when this node can
-//! sign, waits for validation of the shard assigned to it by the proposer. If that shard is valid,
-//! the assigned shard is relayed to all other participants to aid in block reconstruction.
+//! sign, waits for validation of its assigned shard. The node relays a valid assigned shard
+//! to all connected peers except the peer that supplied it.
 //!
 //! A participant may still reconstruct the full block from gossiped shards before its assigned shard
 //! arrives. That is sufficient for later certification and repair flows, but it is not treated as

@@ -371,10 +371,6 @@ impl<'a, S: Sender> CheckedSender for CheckedGlobalSender<'a, S> {
         self.inner.recipients()
     }
 
-    fn try_exclude(&mut self, peer: &Self::Name) -> bool {
-        self.inner.try_exclude(peer)
-    }
-
     fn send(self, message: impl Into<IoBufs> + Send, priority: bool) -> Unreliable<Feedback> {
         let subchannel = UInt(self.subchannel.expect("subchannel not set"));
         let mut message = message.into();
@@ -820,11 +816,11 @@ mod tests {
             assert_eq!(from, pk2);
             assert_eq!(bytes, payload);
 
-            // On a checked subchannel, exclude one peer and deliver to the other.
-            let mut checked = sub_tx2
-                .check(Recipients::Some(vec![pk1.clone(), pk(2)]))
-                .unwrap();
-            assert!(checked.try_exclude(&pk(2)));
+            // The subchannel forwards the exclusion to the underlying sender.
+            let excluded = sub_tx2.check(Recipients::AllBut(pk1.clone())).unwrap();
+            assert!(excluded.recipients().is_empty());
+            assert!(excluded.send(b"excluded", false).accepted());
+            let checked = sub_tx2.check(Recipients::AllBut(pk(2))).unwrap();
             assert_eq!(checked.recipients(), vec![pk1]);
             assert!(checked.send(payload.clone(), false).accepted());
             assert_eq!(sub_rx1.recv().await.unwrap(), (pk2, payload));

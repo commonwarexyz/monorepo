@@ -96,11 +96,6 @@ impl<'a, S: Sender, V: Encode> CheckedWrappedSender<'a, S, V> {
         self.sender.recipients()
     }
 
-    /// See [CheckedSender::try_exclude].
-    pub fn try_exclude(&mut self, peer: &S::Name) -> bool {
-        self.sender.try_exclude(peer)
-    }
-
     pub fn send(self, message: V, priority: bool) -> Unreliable<Feedback> {
         self.send_ref(&message, priority)
     }
