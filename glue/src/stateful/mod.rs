@@ -70,6 +70,11 @@
 //! * When marshal's pending acknowledgement window fills, record the newest retained block as
 //!   the sync target and acknowledge the retained blocks.
 //!
+//! Peers must keep enough history to serve the operations and proofs the joiner still needs.
+//! The joiner must eventually reach the latest recorded target before another update replaces
+//! it. Even when operation fetches keep up, a moving lower bound can supersede a required
+//! boundary proof before it arrives. See [`PruneConfig::retained_qmdb_blocks`].
+//!
 //! Once state sync converges at anchor `a`, the actor publishes that state for serving.
 //! It acknowledges retained blocks through `a` without running application hooks, then
 //! applies any remaining blocks in height order. It publishes this suffix when it starts

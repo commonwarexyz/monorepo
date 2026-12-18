@@ -3,7 +3,7 @@ use crate::{
     merkle::{Family, Location},
 };
 use commonware_utils::range::NonEmptyRange;
-use std::future::Future;
+use std::{future::Future, ops::Range};
 
 /// Journal of operations used by a [super::Database]
 pub trait Journal<F: Family>: Sized + Send {
@@ -45,6 +45,12 @@ pub trait Journal<F: Family>: Sized + Send {
     /// The size of the journal, including pruned operations.
     fn size(&self) -> Location<F>;
 
+    /// Read a range within the retained operations, in order.
+    fn read_range(
+        &self,
+        range: Range<Location<F>>,
+    ) -> impl Future<Output = Result<Vec<Self::Op>, Self::Error>> + Send;
+
     /// Append a non-empty batch of operations.
     fn append(self, ops: Vec<Self::Op>) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 }
@@ -83,6 +89,11 @@ where
 
     fn size(&self) -> Location<F> {
         Location::new(Contiguous::bounds(self).end)
+    }
+
+    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<V>, Self::Error> {
+        let positions: Vec<_> = (*range.start..*range.end).collect();
+        self.read_many(&positions).await
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -127,6 +138,11 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
+    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<A>, Self::Error> {
+        let positions: Vec<_> = (*range.start..*range.end).collect();
+        self.read_many(&positions).await
+    }
+
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
         let (journal, _) = self.append_many(Many::Flat(&ops)).await?;
         Ok(journal)
@@ -151,7 +167,7 @@ impl<F, E, Op> Journal<F> for Memory<F, E, Op>
 where
     F: Family,
     E: Send,
-    Op: Send + Sync,
+    Op: Clone + Send + Sync,
 {
     type Context = E;
     type Config = ();
@@ -187,6 +203,12 @@ where
 
     fn size(&self) -> Location<F> {
         self.start + self.ops.len() as u64
+    }
+
+    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<Op>, Self::Error> {
+        let start = usize::try_from(*range.start - *self.start).unwrap();
+        let end = usize::try_from(*range.end - *self.start).unwrap();
+        Ok(self.ops[start..end].to_vec())
     }
 
     async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -254,6 +276,13 @@ mod tests {
             // Appends extend the size.
             let journal = journal.append(vec![1, 2, 3]).await.unwrap();
             assert_eq!(journal.size(), 13);
+            assert_eq!(
+                journal
+                    .read_range(Location::new(11)..Location::new(13))
+                    .await
+                    .unwrap(),
+                [2, 3]
+            );
 
             // A resize within the retained ops drains the prefix.
             let journal = journal.resize(Location::new(12)).await.unwrap();

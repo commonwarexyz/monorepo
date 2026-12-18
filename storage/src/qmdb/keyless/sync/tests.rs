@@ -274,51 +274,61 @@ where
     });
 }
 
-/// A source wrapper that holds the first boundary response until released and panics on a
-/// second boundary request.
-struct DelayedBoundary<S> {
+/// Hold the first proof across a target update. After release, only operation
+/// requests should remain, including the one scheduled at the journal tip.
+struct DelayedProof<S: Source> {
     source: S,
     gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
+    pending: sync::Request<S::Family>,
 }
 
-impl<S: Source<Op: Send>> Source for DelayedBoundary<S> {
+impl<S: Source<Op: Send>> Source for DelayedProof<S> {
     type Family = S::Family;
     type Digest = S::Digest;
     type Op = S::Op;
     type Error = S::Error;
 
     async fn serve(&self, request: sync::Request<Self::Family>) -> sync::source::Result<Self> {
+        if request.start() == self.pending.start() {
+            assert_eq!(
+                request, self.pending,
+                "the request at the journal tip was replaced"
+            );
+        }
+
         let response = self.source.serve(request).await?;
-        if matches!(request, sync::Request::Boundary { .. }) {
-            let (requested, release) = self
-                .gate
-                .lock()
-                .take()
-                .expect("the unchanged boundary must not be fetched again");
+        let gate = self.gate.lock().take();
+        if let Some((requested, release)) = gate {
             requested.send(()).unwrap();
             release.await.unwrap();
+        } else {
+            assert!(
+                matches!(request, sync::Request::Operations { .. }),
+                "the journal already covers the new boundary"
+            );
         }
         Ok(response)
     }
 }
 
-/// A boundary response requested before a target update with an unchanged lower bound is
-/// applied without a second boundary request, and sync completes at a later target.
-pub(crate) fn test_target_updates_preserve_delayed_boundary<H: KeylessSyncTestHarness>()
-where
+/// A delayed proof verifies against its original root. The journal then
+/// supplies the prefix needed to advance the boundary without another boundary request.
+pub(crate) fn test_target_updates_preserve_delayed_boundary<H: KeylessSyncTestHarness>(
+    start: u64,
+    new_start: u64,
+) where
     OpOf<H>: Clone,
     Arc<DbOf<H>>: sync::SourceFor<DbOf<H>>,
     JournalOf<H>: Contiguous,
 {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
-        // Build three targets that share a lower bound above zero while their commit floors
-        // advance.
+        // The first two targets share a boundary. The third can advance it.
         let target_db = H::init_db(context.child("target")).await;
         let target_db = H::apply_ops_raising_floor(target_db, H::create_ops(20), None).await;
-        let target_db = H::prune(target_db, Location::new(5)).await;
-        let start = H::bounds(&target_db).start;
-        assert!(*start > 0);
+        let start = Location::new(start);
+        let target_db = H::prune(target_db, start).await;
+        assert_eq!(H::bounds(&target_db).start, start);
         let initial_target = sync::Target {
             root: H::ops_root(&target_db),
             range: non_empty_range!(start, H::bounds(&target_db).end),
@@ -333,10 +343,12 @@ where
             H::apply_ops_raising_floor(target_db, H::create_ops_seeded(10, 2), None).await;
         let final_target = sync::Target {
             root: H::ops_root(&target_db),
-            range: non_empty_range!(start, H::bounds(&target_db).end),
+            range: non_empty_range!(Location::new(new_start), H::bounds(&target_db).end),
         };
 
-        // Start sync with a source that holds the boundary response.
+        // Genesis starts with a full operation batch. A boundary proof carries one operation.
+        let first_end = start + if *start == 0 { 4 } else { 1 };
+        let tip = first_end + 4;
         let target_db = Arc::new(target_db);
         let (requested_tx, requested_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
@@ -345,9 +357,14 @@ where
             context: context.child("client"),
             db_config: H::config("delayed_boundary"),
             target: initial_target,
-            source: DelayedBoundary {
+            source: DelayedProof {
                 source: target_db.clone(),
                 gate: Mutex::new(Some((requested_tx, release_rx))),
+                pending: sync::Request::Operations {
+                    size: next_target.range.end(),
+                    start: tip,
+                    max_ops: NZU64!(4),
+                },
             },
             fetch_batch_size: NZU64!(4),
             max_outstanding_requests: NZUsize!(1),
@@ -358,12 +375,12 @@ where
         };
         let client: Engine<DbOf<H>, _> = Engine::new(config).await.unwrap();
 
-        // Hold a real boundary proof until the engine has processed the first update.
+        // Hold the first response until the engine has processed the first update.
         let client = {
             let mut step = pin!(client.step());
             select! {
                 requested = requested_rx => requested.unwrap(),
-                _ = step.as_mut() => panic!("the boundary response must remain pending"),
+                _ = step.as_mut() => panic!("the first response must remain pending"),
             }
             assert!(update_tx.send_lossy(next_target));
             match step.await.unwrap() {
@@ -372,7 +389,7 @@ where
             }
         };
 
-        // Release the boundary response requested against the first root.
+        // Release the proof requested against the first root.
         release_tx.send(()).unwrap();
         let client = match client.step().await.unwrap() {
             NextStep::Continue(client) => client,
@@ -380,16 +397,29 @@ where
         };
         assert_eq!(
             Contiguous::bounds(client.journal()).end,
-            *start + 1,
-            "the retained boundary response must apply"
+            *first_end,
+            "the retained response must apply"
         );
 
-        // The boundary is now verified and applied. Move to a later target before finishing.
+        // Fetch one batch and leave the next request outstanding.
+        //
+        // start      first reply    next batch    pending
+        //     5          [5, 6)        [6, 10)    [10, 14)
+        //     0          [0, 4)        [4,  8)    [ 8, 12)
+        let NextStep::Continue(client) = client.step().await.unwrap() else {
+            panic!("operations must remain for the final target update");
+        };
+        assert_eq!(Contiguous::bounds(client.journal()).end, *tip);
+
+        // Finish at the new root without replacing the pending request.
         assert!(update_tx.send_lossy(final_target.clone()));
         drop(update_tx);
         let synced = client.sync().await.unwrap();
         assert_eq!(H::ops_root(&synced), final_target.root);
-        assert_eq!(H::bounds(&synced), start..final_target.range.end());
+        assert_eq!(
+            H::bounds(&synced),
+            final_target.range.start()..final_target.range.end()
+        );
         H::destroy(synced).await;
         H::destroy(Arc::try_unwrap(target_db).unwrap_or_else(|_| panic!("single source"))).await;
     });
@@ -1342,9 +1372,17 @@ macro_rules! keyless_sync_tests {
             super::test_sync_full_range_with_floor_at_last_commit::<$harness>();
         }
 
+        #[rstest]
+        #[case::unchanged(5, 5)]
+        #[case::inside_journal(5, 8)]
+        #[case::at_journal_tip(5, 10)]
+        #[case::from_genesis(0, 8)]
         #[test_traced("WARN")]
-        fn test_target_updates_preserve_delayed_boundary() {
-            super::test_target_updates_preserve_delayed_boundary::<$harness>();
+        fn test_target_updates_preserve_delayed_boundary(
+            #[case] start: u64,
+            #[case] new_start: u64,
+        ) {
+            super::test_target_updates_preserve_delayed_boundary::<$harness>(start, new_start);
         }
 
         #[test_traced("WARN")]

@@ -71,10 +71,8 @@ pub struct PruneConfig {
     /// Finalized blocks' worth of operations to retain in QMDB beyond marshal's
     /// acknowledgement window plus one.
     ///
-    /// This value is generally safe to set to 0, as QMDB operations below the active range are only
-    /// needed to serve state sync requests for lagging peers. Some network topologies may benefit from
-    /// a non-zero value here to provide a larger buffer for serving state sync requests during periods
-    /// of instability.
+    /// Size this for the lag and request latency of joining peers. With too little history,
+    /// pruning can overtake a joiner before it fetches the operations and proofs it needs.
     pub retained_qmdb_blocks: usize,
 }
 
