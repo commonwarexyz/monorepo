@@ -252,7 +252,7 @@ if (root) {
   });
   svgEl(footerG, 'text', {
     x: 56, y: 342, 'text-anchor': 'start', fill: 'var(--green)', 'font-weight': 700, 'font-size': '11.5',
-  }, '4 honest voters cover all 8 pieces:');
+  }, '4 honest voters cover all 8 checks:');
   const pillSpec = [
     { x: 310, w: 30, b: BUNDLES[0] },
     { x: 346, w: 40, b: BUNDLES[1] },

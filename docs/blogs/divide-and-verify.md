@@ -19,10 +19,10 @@ As we migrate from elliptic-curve signatures to PQAI signatures, the cost of rep
 > What if we leverage the fault tolerance assumptions we already make in consensus to reduce the overhead of PQAI signature schemes?
 :::
 
-With *distributed verification*, we cut the communication from proposer $\to$ validator and verification time, <u>without changing how users sign</u>:
+With [*distributed verification*](TODO), we cut the communication from proposer $\to$ validator and verification time, <u>without changing how users sign</u>:
 
-- when $n=5f+1$, each validator receives **3,282 bytes** and verification is **2.5×** faster
-- when $n=3f+1$, each validator receives **5,365 bytes** and verification is **1.5×** faster
+- when $n=5f+1$, each validator receives **3,282 bytes** (**2.4×** smaller) and verification is **2.5×** faster
+- when $n=3f+1$, each validator receives **5,365 bytes** (**1.5×** smaller) and verification is **1.5×** faster
 
 ## Distributed Verification
 
@@ -138,7 +138,7 @@ Unsurprisingly, per-validator bandwidth can be reduced even further by designing
 
 For example, a [FAEST-EM-128s signature](https://faest.info/faest-spec-v3.0.pdf#page=15) is about 3.5 KB. With a distributed-verification variant built from hash functions and AES, the signer sends a larger signature (under 15 KB) to the proposer, while each validator downloads under **650 bytes**, less than the 666 bytes of a [Falcon-512 signature](https://falcon-sign.info/).
 
-More generally, in our paper, we extend the notion of distributed verification to proof systems and give two compilers for non-interactive zero-knowledge arguments.
+More generally, in [our paper](TODO), we extend the notion of distributed verification to proof systems and give two compilers for non-interactive zero-knowledge arguments.
 
 - **Public-coin protocols.** Our first compiler applies to constant-round public-coin protocols with special soundness and honest-verifier zero knowledge, including many MPC-in-the-head protocols.
 - **Interactive oracle proofs.** Our second compiler applies to public-coin IOPs with round-by-round knowledge soundness and honest-verifier zero knowledge.
