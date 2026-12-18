@@ -96,11 +96,9 @@ use crate::{Digest, bisect_ranges};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
-#[commonware_macros::stability(ALPHA)]
-use commonware_codec::varint::UInt;
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -894,12 +892,10 @@ where
 
 /// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
 /// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
-#[commonware_macros::stability(ALPHA)]
 pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
     Widen::widen(terms)
-        .checked_mul(signature_size)
-        .and_then(|bytes| bytes.checked_add(UInt::<u32>::MAX_ENCODE_SIZE))
-        .unwrap_or(usize::MAX)
+        .saturating_mul(signature_size)
+        .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
 }
 
 /// Returns the configuration that decodes a list of at most `terms` signatures.
@@ -1120,9 +1116,10 @@ impl Signers {
 
 /// Returns an upper bound on the encoded size of a certificate with a signer bitmap over at most
 /// `participants` participants and one `signature_size`-byte signature per signer.
+/// Saturates at [`usize::MAX`] if the bound is unrepresentable.
 pub(crate) fn max_individual_certificate_size(participants: u32, signature_size: usize) -> usize {
     Signers::max_encode_size(participants)
-        + max_items_size(Widen::widen(participants), signature_size)
+        .saturating_add(max_listed_size(participants, signature_size))
 }
 
 /// Builds [`Signers`] using the participant set as the valid signer-index range.
@@ -1435,8 +1432,19 @@ mod tests {
         let n: usize = Widen::widen(u32::MAX);
         assert_eq!(
             max_individual_certificate_size(u32::MAX, Signature::SIZE),
-            u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE + n * Signature::SIZE,
+            (u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE)
+                .saturating_add(n.saturating_mul(Signature::SIZE)),
         );
+    }
+
+    #[test]
+    fn individual_certificate_bound_saturates_on_overflow() {
+        assert_eq!(
+            max_individual_certificate_size(2, usize::MAX / 2 + 1),
+            usize::MAX
+        );
+        let signatures = usize::MAX - MAX_U32_VARINT_SIZE;
+        assert_eq!(max_individual_certificate_size(1, signatures), usize::MAX);
     }
 
     #[test]
