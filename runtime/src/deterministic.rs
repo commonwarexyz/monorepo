@@ -1838,6 +1838,7 @@ impl Context {
     /// Cloned contexts share one policy. A restarted host gets a fresh oracle.
     pub fn storage(&self) -> storage::Oracle {
         storage::Oracle {
+            gate: self.host.storage.inner().inner().sync_gate().clone(),
             config: self.host.fault_config().clone(),
             revoked: self.host.revoked.clone(),
         }
