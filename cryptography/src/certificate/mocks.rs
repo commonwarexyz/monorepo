@@ -280,16 +280,25 @@ where
         let Some(signature) = attestation.signature.get() else {
             return Self::invalid("attestation signature missing");
         };
-        let expected_subject = SignedSubject::new(subject, &self.namespace);
-        let signature = u64::from(signature);
+        self.matches_signature(attestation.signer, subject, signature)
+            || Self::invalid("attestation not found or subject mismatched")
+    }
+
+    fn matches_signature(
+        &self,
+        signer: Participant,
+        subject: impl Subject<Namespace = N>,
+        signature: &U64,
+    ) -> bool {
+        // Subject callbacks can consult this same ledger.
+        let expected = SignedSubject::new(subject, &self.namespace);
         let inner = self.shared.0.lock();
         inner
             .signatures
             .by_signer
-            .get(&attestation.signer)
-            .and_then(|entries| entries.by.get(&signature))
-            .is_some_and(|stored| stored == &expected_subject)
-            || Self::invalid("attestation not found or subject mismatched")
+            .get(&signer)
+            .and_then(|entries| entries.by.get(&u64::from(signature)))
+            .is_some_and(|stored| stored == &expected)
     }
 
     /// Verifies attestations one-by-one and returns verified attestations and invalid signers.
@@ -469,20 +478,12 @@ where
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
-        let inner = self.shared.0.lock();
         claims
             .iter()
             .map(|claim| {
                 stage_listed(&self.participants, claim, |signer, subject, signature| {
                     self.participants.key(signer).is_some()
-                        && inner
-                            .signatures
-                            .by_signer
-                            .get(&signer)
-                            .and_then(|entries| entries.by.get(&u64::from(signature)))
-                            .is_some_and(|stored| {
-                                stored == &SignedSubject::new(subject.clone(), &self.namespace)
-                            })
+                        && self.matches_signature(signer, subject.clone(), signature)
                 }) || Self::invalid("aggregate claim invalid")
             })
             .collect()
@@ -2007,6 +2008,7 @@ mod tests {
         #[derive(Clone, Debug)]
         pub struct TestSubject {
             message: Bytes,
+            verifier: Option<Scheme<PublicKey>>,
         }
 
         impl crate::certificate::Subject for TestSubject {
@@ -2017,6 +2019,10 @@ mod tests {
             }
 
             fn message(&self) -> Bytes {
+                if let Some(verifier) = &self.verifier {
+                    // A subject may consult the same ledger to encode a prior certificate.
+                    assert!(verifier.generic.shared.0.try_lock().is_some());
+                }
                 self.message.clone()
             }
         }
@@ -2026,7 +2032,30 @@ mod tests {
         fn subject(index: usize) -> TestSubject {
             TestSubject {
                 message: Bytes::from(format!("subject {index}")),
+                verifier: None,
             }
+        }
+
+        #[test]
+        fn aggregate_builds_messages_outside_the_ledger_lock() {
+            let mut rng = test_rng();
+            let fixture = fixture(&mut rng, b"mock-scheme", 4);
+            let vote = fixture.schemes[0].sign::<Sha256Digest>(subject(0)).unwrap();
+            let claim = Claim::Attestation {
+                subject: TestSubject {
+                    verifier: Some(fixture.verifier.clone()),
+                    ..subject(0)
+                },
+                attestation: &vote,
+            };
+            assert_eq!(
+                fixture.verifier.verify_aggregates::<_, Sha256Digest>(
+                    &mut rng,
+                    &[claim],
+                    &Sequential
+                ),
+                [true]
+            );
         }
 
         type Fixture<const ALLOW_INVALID: bool> =
