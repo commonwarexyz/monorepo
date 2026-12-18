@@ -70,6 +70,7 @@ commonware_macros::stability_scope!(BETA {
     pub use hostname::Hostname;
 
     pub mod bitmap;
+    pub mod bplus_tree;
     pub mod cache;
     pub mod handles;
     pub mod iter;

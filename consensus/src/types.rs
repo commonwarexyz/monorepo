@@ -1233,6 +1233,7 @@ mod tests {
     use commonware_codec::{DecodeExt, Encode, EncodeSize, FixedSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{Digest as DigestTrait, Digestible, Hasher};
+    use commonware_cryptography_crc::{Crc32, Digest as Crc32Digest};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::{Array, NZU16, NZU64, Span, test_rng};
@@ -2374,15 +2375,11 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_supports_short_digest_types() {
-        type CrcCommitment = Commitment<
-            TestBlock<commonware_cryptography::crc32::Digest>,
-            ReedSolomon<commonware_cryptography::Crc32>,
-            commonware_cryptography::Crc32,
-        >;
+        type CrcCommitment = Commitment<TestBlock<Crc32Digest>, ReedSolomon<Crc32>, Crc32>;
 
-        let block = commonware_cryptography::crc32::Digest::from(1);
-        let root = commonware_cryptography::crc32::Digest::from(2);
-        let context = commonware_cryptography::crc32::Digest::from(3);
+        let block = Crc32Digest::from(1);
+        let root = Crc32Digest::from(2);
+        let context = Crc32Digest::from(3);
         let config = CodingConfig {
             minimum_shards: NZU16!(1),
             extra_shards: NZU16!(1),
@@ -2401,27 +2398,23 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_rejects_non_zero_digest_padding() {
-        type CrcCommitment = Commitment<
-            TestBlock<commonware_cryptography::crc32::Digest>,
-            ReedSolomon<commonware_cryptography::Crc32>,
-            commonware_cryptography::Crc32,
-        >;
+        type CrcCommitment = Commitment<TestBlock<Crc32Digest>, ReedSolomon<Crc32>, Crc32>;
 
         let config = CodingConfig {
             minimum_shards: NZU16!(1),
             extra_shards: NZU16!(1),
         };
         let commitment = CrcCommitment::from((
-            commonware_cryptography::crc32::Digest::from(1),
-            commonware_cryptography::crc32::Digest::from(2),
-            commonware_cryptography::crc32::Digest::from(3),
+            Crc32Digest::from(1),
+            Crc32Digest::from(2),
+            Crc32Digest::from(3),
             config,
         ));
         let encoded = commitment.encode();
         for offset in [
-            commonware_cryptography::crc32::Digest::SIZE,
-            32 + commonware_cryptography::crc32::Digest::SIZE,
-            64 + commonware_cryptography::crc32::Digest::SIZE,
+            Crc32Digest::SIZE,
+            32 + Crc32Digest::SIZE,
+            64 + Crc32Digest::SIZE,
         ] {
             let mut malformed = encoded.to_vec();
             malformed[offset] = 1;

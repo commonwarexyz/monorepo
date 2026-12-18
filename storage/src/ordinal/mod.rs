@@ -144,7 +144,7 @@ mod tests {
     use super::*;
     use crate::utils::bits_for_indices;
     use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
-    use commonware_cryptography::Crc32;
+    use commonware_cryptography_crc::Crc32;
     use commonware_formatting::hex;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{

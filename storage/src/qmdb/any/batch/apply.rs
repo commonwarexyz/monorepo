@@ -1,6 +1,6 @@
 //! Apply merkleized batches to the journal, key index, and activity bitmap.
 
-use super::{DiffCursors, DiffEntry, DiffMerge, MerkleizedBatch};
+use super::{DiffEntry, MerkleizedBatch};
 use crate::{
     Context,
     index::Unordered as UnorderedIndex,
@@ -22,8 +22,7 @@ use commonware_parallel::Strategy;
 use commonware_utils::bitmap;
 use std::{iter, sync::Arc};
 
-/// Diff entries that [probe_index] looks up together before any of them is applied, whether they
-/// come from the diff itself or from its merge with pending ancestor diffs.
+/// Probe this many entries together before applying any of them.
 ///
 /// A chunk is long enough for the probe loop to keep several misses in flight and short enough
 /// that the lines the probe pulled in are still cached when the apply loop reaches them.
@@ -55,8 +54,8 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
     bitmap: &mut bitmap::Prunable<N>,
     key: &[u8],
     entry: &DiffEntry<F>,
-    old_loc: Option<Location<F>>,
 ) {
+    let old_loc = entry.parent_loc();
     match entry {
         DiffEntry::Active { loc, .. } => match old_loc {
             Some(old) => update_known_loc::<F, _>(index, key, old, *loc),
@@ -77,81 +76,36 @@ fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>
 }
 
 impl<F: Family, H: Hasher, U: update::Update, S: Strategy> MerkleizedBatch<F, H, U, S> {
-    /// Publish this batch's key-level changes to the in-memory key index and activity bitmap.
+    /// Each diff replaces the locations left by the previous one. The
+    /// retained ancestors run newest first, so replay the pending prefix
+    /// in reverse before the tip.
     ///
-    /// `index` and `bitmap` must hold the state already applied through the first `db_size`
-    /// operations, the last of which is the commit they currently end at. On return they reflect
-    /// `self.bounds.tip`.
+    /// ```text
+    /// chain       A -> B -> C -> D
+    /// database         ^
+    /// ancestors       [C, B, A]
+    /// replay           C -> D
+    /// ```
     fn apply_to_index<I: UnorderedIndex<Value = Location<F>>, const N: usize>(
         &self,
         index: &mut I,
         bitmap: &mut bitmap::Prunable<N>,
         db_size: u64,
+        pending: usize,
     ) {
         let tip = *self.bounds.tip.size;
         bitmap.extend_to(tip);
 
-        if self.ancestor_diffs.is_empty() {
-            // With no ancestors there is nothing to merge and no fixups to look up, so each chunk
-            // of the diff is probed and then applied.
-            for chunk in self.diff.chunks(PROBE_CHUNK) {
+        // The database already contains the remaining ancestors.
+        let diffs = self.ancestor_diffs[..pending]
+            .iter()
+            .rev()
+            .chain(iter::once(&self.diff));
+        for diff in diffs {
+            for chunk in diff.chunks(PROBE_CHUNK) {
                 probe_index(index, chunk.iter().map(|(key, _)| key));
                 for (key, entry) in chunk {
-                    apply_diff(index, bitmap, key.as_ref(), entry, entry.base_old_loc());
-                }
-            }
-        } else {
-            // Already-applied ancestors supply prior locations, and unapplied ones merge with this
-            // batch's diff. The database applies a chain oldest first and the list is newest first,
-            // so the unapplied ancestors are the ones at the front.
-            let split = self
-                .bounds
-                .ancestors
-                .partition_point(|ancestor| ancestor.size > db_size);
-            let (pending, applied) = self.ancestor_diffs.split_at(split);
-            let mut resolver = DiffCursors::new(applied.iter().map(|diff| diff.as_slice()));
-            let mut base_locs = self.ancestor_base_locs.iter().peekable();
-            let mut merge = DiffMerge::new(
-                iter::once(self.diff.as_slice()).chain(pending.iter().map(|diff| diff.as_slice())),
-            )
-            .map(|(key, entry)| {
-                // Merged keys ascend, so the boundary cursor only moves forward.
-                while base_locs
-                    .peek()
-                    .is_some_and(|(candidate, _)| candidate < key)
-                {
-                    base_locs.next();
-                }
-
-                // This entry replaces the key's current location in the index, which is, in order:
-                // - the newest write of an ancestor the database has applied, from `resolver`,
-                // - else the location saved in `ancestor_base_locs` if that ancestor was dropped,
-                // - else `base_old_loc`, where the key was when the chain began.
-                let old = resolver
-                    .resolve(key)
-                    .map(DiffEntry::loc)
-                    .or_else(|| {
-                        base_locs
-                            .next_if(|(candidate, _)| candidate == key)
-                            .map(|(_, loc)| *loc)
-                    })
-                    .unwrap_or_else(|| entry.base_old_loc());
-                (key, entry, old)
-            })
-            .fuse();
-
-            // Prior locations come from the diffs alone, so a chunk of merged entries is resolved
-            // and probed before any of it is applied, as the diff's chunks are above. The last
-            // chunk ends at its first empty slot.
-            let mut chunk = [None; PROBE_CHUNK];
-            loop {
-                chunk.fill_with(|| merge.next());
-                if chunk[0].is_none() {
-                    break;
-                }
-                probe_index(index, chunk.iter().flatten().map(|(key, _, _)| *key));
-                for &(key, entry, old) in chunk.iter().flatten() {
-                    apply_diff(index, bitmap, key.as_ref(), entry, old);
+                    apply_diff(index, bitmap, key.as_ref(), entry);
                 }
             }
         }
@@ -228,17 +182,18 @@ where
         let index_batch = Arc::clone(&batch);
         let mut bitmap = self.bitmap;
 
-        // The job's size class counts the diff entries it merges or scans. The strategy estimates
-        // cost per call site, so databases of different index types that share a strategy blend
-        // their per-entry costs into this one inline-or-offload decision.
+        // Size the job by the entries that still need to be published.
+        let pending = batch
+            .bounds
+            .ancestors
+            .partition_point(|state| state.size > db_size);
         let work_hint = batch.diff.len()
-            + batch
-                .ancestor_diffs
+            + batch.ancestor_diffs[..pending]
                 .iter()
                 .map(|diff| diff.len())
                 .sum::<usize>();
         let index_job = self.log.strategy().spawn(work_hint, move |_| {
-            index_batch.apply_to_index(&mut index, &mut bitmap, db_size);
+            index_batch.apply_to_index(&mut index, &mut bitmap, db_size, pending);
             (index, bitmap)
         });
         let log = self.log;
