@@ -1,15 +1,13 @@
 use crate::{
     simplex::{
         marshal::core::{Buffer, Variant},
+        scheme::{CertificateVerifier, is_transferable},
         types::{Finalization, Notarization},
     },
     types::{Epoch, Height, Round, View},
 };
 use commonware_codec::{CodecShared, Read};
-use commonware_cryptography::{
-    Digestible,
-    certificate::{ScopeCfg, Verifier},
-};
+use commonware_cryptography::{Digestible, certificate::ScopeCfg};
 use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
@@ -37,7 +35,8 @@ const CERTIFIED: &str = "certified";
 const NOTARIZATIONS: &str = "notarizations";
 const FINALIZATIONS: &str = "finalizations";
 
-/// Every archive [`Manager::init_epoch`] opens for an epoch.
+/// Every archive [`Manager::init_epoch`] can open for an epoch. It opens the notarizations archive
+/// only for a transferable scheme (see [`Manager::KEEPS_NOTARIZATIONS`]).
 pub(crate) const ARCHIVES: [&str; 5] =
     [VERIFIED, NOTARIZED, CERTIFIED, NOTARIZATIONS, FINALIZATIONS];
 
@@ -69,7 +68,7 @@ struct Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Verified blocks stored by view
     verified_blocks: BlockArchive<R, V>,
@@ -79,12 +78,14 @@ where
     ///
     /// Also includes uncertified ancestors fetched during optimistic verification.
     certified_blocks: BlockArchive<R, V>,
-    /// Notarizations stored by view
-    notarizations: prunable::Archive<
-        TwoCap,
-        R,
-        <V::Block as Digestible>::Digest,
-        Notarization<S, V::Commitment>,
+    /// Notarizations stored by view, if the scheme is transferable
+    notarizations: Option<
+        prunable::Archive<
+            TwoCap,
+            R,
+            <V::Block as Digestible>::Digest,
+            Notarization<S, V::Commitment>,
+        >,
     >,
     /// Finalizations stored by view
     finalizations: prunable::Archive<
@@ -99,7 +100,7 @@ impl<R, V, S> Cache<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
@@ -108,12 +109,20 @@ where
         (
             (self.verified_blocks, _),
             (self.notarized_blocks, _),
-            (self.notarizations, _),
+            self.notarizations,
             (self.finalizations, _),
         ) = futures::try_join!(
             self.verified_blocks.start_prune(min_view.get()),
             self.notarized_blocks.start_prune(min_view.get()),
-            self.notarizations.start_prune(min_view.get()),
+            async {
+                match self.notarizations {
+                    Some(archive) => archive
+                        .start_prune(min_view.get())
+                        .await
+                        .map(|(a, _)| Some(a)),
+                    None => Ok(None),
+                }
+            },
             self.finalizations.start_prune(min_view.get()),
         )
         .unwrap_or_else(|e| panic!("failed to prune archives: {e}"));
@@ -131,7 +140,7 @@ where
         self
     }
 
-    /// Destroy this epoch only after all four view archives have finished pruning.
+    /// Destroy this epoch only after all view archives have finished pruning.
     async fn destroy(self) {
         let Self {
             verified_blocks: vb,
@@ -146,16 +155,23 @@ where
         futures::try_join!(
             vb.wait_for_removals(),
             nb.wait_for_removals(),
-            nv.wait_for_removals(),
+            async {
+                if let Some(archive) = &nv {
+                    archive.wait_for_removals().await?;
+                }
+                Ok(())
+            },
             fv.wait_for_removals(),
         )
         .expect("view sections must be removed before epoch teardown");
 
-        // The manager raises the persisted floor only after all five destroys succeed.
+        // The manager raises the persisted floor only after it destroys all open archives.
         vb.destroy().await.expect("failed to destroy vb");
         nb.destroy().await.expect("failed to destroy nb");
         cb.destroy().await.expect("failed to destroy cb");
-        nv.destroy().await.expect("failed to destroy nv");
+        if let Some(nv) = nv {
+            nv.destroy().await.expect("failed to destroy nv");
+        }
         fv.destroy().await.expect("failed to destroy fv");
     }
 }
@@ -165,7 +181,7 @@ pub(crate) struct Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
     /// Context
     context: R,
@@ -194,8 +210,16 @@ impl<R, V, S> Manager<R, V, S>
 where
     R: Rng + Spawner + Metrics + Clock + Storage,
     V: Variant,
-    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    S: CertificateVerifier<V::Commitment, Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
+    /// Whether the epoch caches keep a notarizations archive, decided once from the scheme.
+    ///
+    /// Only a peer's request for a notarization by round reads the archive, and marshal answers
+    /// that request only for a transferable scheme. Otherwise the manager opens no partition for
+    /// the archive, [`Self::put_notarization`] and [`Self::start_sync_notarizations`] return a
+    /// ready handle, and [`Self::get_notarization`] returns `None`.
+    const KEEPS_NOTARIZATIONS: bool = is_transferable::<V::Commitment, S>();
+
     /// Initialize the cache manager and its metadata store.
     #[boxed]
     pub(crate) async fn init(
@@ -347,13 +371,22 @@ where
                 CERTIFIED,
                 self.block_codec_config.clone()
             ),
-            Self::init_archive(
-                &context,
-                &self.cfg,
-                epoch,
-                NOTARIZATIONS,
-                self.certificate_codec_config.clone(),
-            ),
+            async {
+                if Self::KEEPS_NOTARIZATIONS {
+                    Some(
+                        Self::init_archive(
+                            &context,
+                            &self.cfg,
+                            epoch,
+                            NOTARIZATIONS,
+                            self.certificate_codec_config.clone(),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                }
+            },
             Self::init_archive(
                 &context,
                 &self.cfg,
@@ -432,33 +465,13 @@ where
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
     ) -> (Self, Handle<()>) {
-        let view = round.view().get();
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                // Deduplicate against this view only: the same digest may legitimately
-                // be stored again at a later view (boundary re-proposal), and each view
-                // needs its own copy to survive per-view retention pruning.
-                let exists = match cache.verified_blocks.has_at(view, &digest).await {
-                    Ok(exists) => exists,
-                    Err(e) => panic!("failed to check verified blocks: {e}"),
-                };
                 let handle;
-                if exists {
-                    (cache.verified_blocks, handle) = Self::handle_start_result(
-                        cache.verified_blocks.start_sync().await,
-                        round,
-                        "verified",
-                    );
-                } else {
-                    let stored: V::StoredBlock = block.clone().into();
-                    let result = cache
-                        .verified_blocks
-                        .put_multi_start_sync(view, digest, &stored)
+                (cache.verified_blocks, handle) =
+                    Self::put_once_at_view(cache.verified_blocks, round, digest, block, "verified")
                         .await;
-                    (cache.verified_blocks, handle) =
-                        Self::handle_start_result(result, round, "verified");
-                }
                 (cache, handle)
             })
             .await;
@@ -466,7 +479,7 @@ where
     }
 
     /// Start a write to the height-indexed cache for a fetched block, certified or otherwise.
-    /// Only a new entry needs a sync receipt.
+    /// Returns whether the cache holds the block and a sync handle for a new write.
     ///
     /// A block whose epoch lies below the epoch floor is not stored, because that epoch has been
     /// pruned. A block whose epoch lies above the epoch ceiling is not stored, because storing the
@@ -478,12 +491,12 @@ where
         height: Height,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
-    ) -> (Self, Option<Handle<()>>) {
+    ) -> (Self, bool, Option<Handle<()>>) {
         // Startup checks each epoch from the floor to the ceiling for persisted archives, so an
         // epoch derived from a possibly unchecked height must not raise the ceiling.
         let (_, ceiling) = self.get_metadata();
         if epoch > ceiling {
-            return (self, None);
+            return (self, false, None);
         }
         let (cache, sync) = self
             .with_epoch(epoch, |mut cache| async move {
@@ -494,10 +507,10 @@ where
                     Err(e) => panic!("failed to check certified block: {e}"),
                 };
                 if exists {
+                    // The actor waits for each certified write before processing another delivery.
                     return (cache, None);
                 }
 
-                // The actor waits for this write before processing another delivery.
                 let stored: V::StoredBlock = block.clone().into();
                 let sync;
                 (cache.certified_blocks, sync) = cache
@@ -509,32 +522,64 @@ where
                 (cache, Some(sync))
             })
             .await;
-        (cache, sync.flatten())
+        (cache, sync.is_some(), sync.flatten())
     }
 
     /// Add a notarized block to the prunable archive and start syncing it.
+    ///
+    /// Some consensus engines can notarize multiple candidates in one view. Entries are
+    /// stored with multi-put semantics deduplicated by `(view, digest)`, so a second
+    /// candidate at the same view is persisted alongside the first and a duplicate put
+    /// returns the covering sync handle.
     pub(crate) async fn put_notarized(
         mut self,
         round: Round,
         digest: <V::Block as Digestible>::Digest,
         block: &V::Block,
     ) -> (Self, Handle<()>) {
-        let view = round.view().get();
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                let stored: V::StoredBlock = block.clone().into();
-                let result = cache
-                    .notarized_blocks
-                    .put_start_sync(view, digest, &stored)
-                    .await;
                 let handle;
-                (cache.notarized_blocks, handle) =
-                    Self::handle_start_result(result, round, "notarized");
+                (cache.notarized_blocks, handle) = Self::put_once_at_view(
+                    cache.notarized_blocks,
+                    round,
+                    digest,
+                    block,
+                    "notarized",
+                )
+                .await;
                 (cache, handle)
             })
             .await;
         (self, handle.unwrap_or_else(|| Handle::ready(Ok(()))))
+    }
+
+    /// Stores `block` under `digest` at the view of `round` in `archive` with multi-put
+    /// semantics, one copy for each `(view, digest)`, and starts syncing. If the archive holds
+    /// `digest` at this view already, the returned handle covers its earlier write.
+    ///
+    /// The cache stores a digest once per view. A boundary re-proposal needs its own copy in the
+    /// later view so pruning the earlier view cannot remove it.
+    async fn put_once_at_view(
+        archive: BlockArchive<R, V>,
+        round: Round,
+        digest: <V::Block as Digestible>::Digest,
+        block: &V::Block,
+        name: &'static str,
+    ) -> (BlockArchive<R, V>, Handle<()>) {
+        let view = round.view().get();
+        let exists = match archive.has_at(view, &digest).await {
+            Ok(exists) => exists,
+            Err(e) => panic!("failed to check {name} blocks: {e}"),
+        };
+        if exists {
+            Self::handle_start_result(archive.start_sync().await, round, name)
+        } else {
+            let stored: V::StoredBlock = block.clone().into();
+            let result = archive.put_multi_start_sync(view, digest, &stored).await;
+            Self::handle_start_result(result, round, name)
+        }
     }
 
     /// Returns a handle covering every write accepted by the round's verified-block
@@ -558,23 +603,31 @@ where
     /// archive before this call, including writes whose sync is still in flight.
     ///
     /// An absent epoch has nothing to observe (it never accepted a write or was
-    /// pruned below the epoch floor), so its handle resolves immediately.
+    /// pruned below the epoch floor), so its handle resolves immediately. The handle
+    /// also resolves immediately when the cache has no notarizations archive (see
+    /// [`Self::KEEPS_NOTARIZATIONS`]).
     pub(crate) async fn start_sync_notarizations(mut self, round: Round) -> (Self, Handle<()>) {
         let epoch = round.epoch();
         let Some(mut cache) = self.caches.remove(&epoch) else {
             return (self, Handle::ready(Ok(())));
         };
-        let handle;
-        (cache.notarizations, handle) = Self::handle_start_result(
-            cache.notarizations.start_sync().await,
-            round,
-            "notarization",
-        );
+        let handle = match cache.notarizations.take() {
+            Some(archive) => {
+                let (archive, handle) =
+                    Self::handle_start_result(archive.start_sync().await, round, "notarization");
+                cache.notarizations = Some(archive);
+                handle
+            }
+            None => Handle::ready(Ok(())),
+        };
         self.caches.insert(epoch, cache);
         (self, handle)
     }
 
     /// Add a notarization to the prunable archive and start syncing it.
+    ///
+    /// Without a notarizations archive (see [`Self::KEEPS_NOTARIZATIONS`]), this stores no
+    /// notarization and returns a ready handle.
     pub(crate) async fn put_notarization(
         mut self,
         round: Round,
@@ -585,13 +638,12 @@ where
         let handle;
         (self, handle) = self
             .with_epoch(round.epoch(), |mut cache| async move {
-                let result = cache
-                    .notarizations
-                    .put_start_sync(view, digest, notarization)
-                    .await;
-                let handle;
-                (cache.notarizations, handle) =
-                    Self::handle_start_result(result, round, "notarization");
+                let Some(archive) = cache.notarizations.take() else {
+                    return (cache, Handle::ready(Ok(())));
+                };
+                let result = archive.put_start_sync(view, digest, notarization).await;
+                let (archive, handle) = Self::handle_start_result(result, round, "notarization");
+                cache.notarizations = Some(archive);
                 (cache, handle)
             })
             .await;
@@ -655,6 +707,8 @@ where
     }
 
     /// Get a notarization from the prunable archive by round.
+    ///
+    /// Returns `None` without a notarizations archive (see [`Self::KEEPS_NOTARIZATIONS`]).
     pub(crate) async fn get_notarization(
         &self,
         round: Round,
@@ -662,6 +716,7 @@ where
         let cache = self.caches.get(&round.epoch())?;
         cache
             .notarizations
+            .as_ref()?
             .get(Identifier::Index(round.view().get()))
             .await
             .expect("failed to get notarization")
@@ -697,6 +752,20 @@ where
             .get(Identifier::Index(round.view().get()))
             .await
             .expect("failed to get verified block")
+    }
+
+    /// Returns every block that the notarized archive holds at `round`.
+    #[cfg(test)]
+    pub(crate) async fn notarized_at(&self, round: Round) -> Vec<V::StoredBlock> {
+        let Some(cache) = self.caches.get(&round.epoch()) else {
+            return Vec::new();
+        };
+        cache
+            .notarized_blocks
+            .get_all(round.view().get())
+            .await
+            .expect("failed to get notarized blocks")
+            .unwrap_or_default()
     }
 
     /// Get a finalization from the prunable archive by block digest.
@@ -761,7 +830,7 @@ where
         // Select both records while the actor still owns the cache.
         let cache = self.caches.get(&round.epoch())?;
         let view = round.view().get();
-        let (digest, proof) = cache.notarizations.prepare_read_by_index(view)?;
+        let (digest, proof) = cache.notarizations.as_ref()?.prepare_read_by_index(view)?;
         let (key, block) = cache
             .notarized_blocks
             .prepare_read_by_index(view)

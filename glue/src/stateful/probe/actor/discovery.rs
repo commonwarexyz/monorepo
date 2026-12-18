@@ -95,6 +95,9 @@ where
                 debug!("mailbox closed, shutting down");
                 return;
             } => match message {
+                // No reply of a non-transferable scheme verifies, so no floor can be selected.
+                // Dropping the response closes the subscription.
+                Message::Subscribe { .. } if !S::TRANSFERABLE => {}
                 Message::Subscribe { response } => match self.sample.floor() {
                     Some(floor) => {
                         response.send_lossy(floor.clone());
@@ -117,8 +120,9 @@ where
                 return;
             } => {
                 // Skip unawaited replies before decoding, so duplicates cost no certificate work
-                // and are never blocked.
-                if !self.sample.awaits(&peer) {
+                // and are never blocked. With a non-transferable scheme, skip every message
+                // because a receipt cannot verify and judging one would block its sender.
+                if !S::TRANSFERABLE || !self.sample.awaits(&peer) {
                     continue;
                 }
 

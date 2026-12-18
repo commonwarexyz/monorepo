@@ -11,8 +11,16 @@
 //! FN-DSA signing is deterministic. All targets use integer arithmetic to keep signature bytes
 //! identical for a given key and subject.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_fn_dsa::impl_certificate_fn_dsa;
-use commonware_utils::N3f1;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::Digest;
+use commonware_cryptography_fn_dsa::{Variant, impl_certificate_fn_dsa};
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_fn_dsa!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
+    const TRANSFERABLE: bool = true;
+}

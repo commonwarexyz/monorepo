@@ -5,9 +5,15 @@
 
 use crate::{
     Block, Heightable,
-    simplex::marshal::{
-        ancestry::BlockProvider,
-        core::{Buffer, CheckPayload, CommitmentFallback, ExpectedCommitment, Mailbox, Variant},
+    simplex::{
+        marshal::{
+            ancestry::BlockProvider,
+            core::{
+                Buffer, CheckPayload, CommitmentFallback, DigestFallback, ExpectedCommitment,
+                Mailbox, Variant,
+            },
+        },
+        scheme::{CertificateVerifier, is_transferable},
     },
     types::{Epoch, Round},
 };
@@ -157,6 +163,27 @@ where
 
     fn send(&self, _round: Round, block: Digested<B>, recipients: Recipients<N>) {
         self.broadcast(recipients, block);
+    }
+}
+
+impl<S, B, N> Mailbox<S, Standard<B>, N>
+where
+    S: CertificateVerifier<B::Digest>,
+    N: Array,
+    B: Block + Codec,
+{
+    // A buffer can notify digest and commitment waiters at different times.
+    // Only non-transferable recovery needs the commitment to fetch the block.
+    pub(super) fn subscribe_for_certification(
+        &self,
+        round: Round,
+        digest: B::Digest,
+    ) -> oneshot::Receiver<Digested<B>> {
+        if is_transferable::<B::Digest, S>() {
+            self.subscribe_by_digest(digest, DigestFallback::FetchByRound { round })
+        } else {
+            self.subscribe_by_commitment(digest, CommitmentFallback::FetchByRound { round })
+        }
     }
 }
 

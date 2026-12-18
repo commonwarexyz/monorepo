@@ -10,8 +10,17 @@
 //!
 //! The deterministic mode of FIPS 204 produces the same signature for a given key and subject.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_ml_dsa::impl_certificate_ml_dsa;
-use commonware_utils::N3f1;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::Digest;
+use commonware_cryptography_ml_dsa::{Variant, impl_certificate_ml_dsa};
+use commonware_utils::{Array, N3f1};
 
 impl_certificate_ml_dsa!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: Array, V: Variant> CertificateVerifier<D> for Scheme<N, V> {
+    #[commonware_macros::stability(ALPHA)]
+    const TRANSFERABLE: bool = true;
+}

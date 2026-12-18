@@ -62,9 +62,11 @@ where
 
     /// Subscribes to the floor.
     ///
-    /// The receiver resolves immediately if a floor has been selected. Otherwise, while the actor
-    /// is discovering, the subscription starts a request round if no other subscriber is waiting,
-    /// and the receiver resolves once a floor is selected.
+    /// The receiver resolves immediately if a floor has been selected. Otherwise, with a
+    /// transferable scheme, while the actor is discovering, the subscription starts a request round
+    /// if no other subscriber is waiting, and the receiver resolves once a floor is selected. With a
+    /// non-transferable scheme, every receiver closes without resolving, in discovery and in
+    /// service.
     ///
     /// Dropping the receiver cancels the subscription. If every subscriber is dropped before a
     /// floor is selected, discovery pauses until the next subscription. Once the actor serves peers
@@ -79,7 +81,8 @@ where
         rx
     }
 
-    /// Attaches a marshal from which the actor answers peers' requests.
+    /// Attaches a marshal for the service phase. With a transferable scheme, the actor answers
+    /// peer requests with the attached marshal's latest finalization, if available.
     ///
     /// The actor stops discovery once no subscriber awaits a floor: after a selected floor has been
     /// delivered, or after every pending subscriber has been dropped. If no floor was selected, it

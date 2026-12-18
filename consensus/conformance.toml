@@ -98,6 +98,10 @@ hash = "4ba1f5b5cbf271ae45313d8ac48b05c010166ca743334b9b8051a4a610c58fe7"
 n_cases = 65536
 hash = "01cc3b0d41d0ef29f02de2729d51b1b31bb96f00c6390e56aadd0fb5117cc7b1"
 
+["commonware_consensus::simplex::unsigned::verifier::tests::conformance::CodecConformance<Certificate>"]
+n_cases = 65536
+hash = "80080613bb372041b7945fb55814253b84a2a19cffcd8454097f4cb6e08a3795"
+
 ["commonware_consensus::types::tests::conformance::CodecConformance<Epoch>"]
 n_cases = 65536
 hash = "56ab85978136cb50f12ea89c8d25ce24451788172fe9d3d3c063f7ae6342d279"
