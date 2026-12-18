@@ -215,8 +215,11 @@ impl Reportable for NetFaultsReport {
 pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuzzInput) {
     let raw_bytes = input.inner.raw_bytes.clone();
     let controls = format!(
-        "{:?} clogs={:?} slow={:?}",
-        input.inner, input.clogs, input.slow
+        "{:?} {} clogs={:?} slow={:?}",
+        input.inner,
+        input.inner.pipeline(),
+        input.clogs,
+        input.slow,
     );
     runner::report_input(&controls, &raw_bytes, || {
         run_stateful_db_restarts_clog(input)
@@ -229,6 +232,12 @@ pub fn fuzz_stateful_cert_mock_restarts_db_clog(input: StatefulDbRestartsClogFuz
 /// A run is fully determined by its input.
 pub fn run_stateful_db_restarts_clog(input: StatefulDbRestartsClogFuzzInput) -> NetFaultsReport {
     input.run(run_stateful_db_restarts)
+}
+
+/// Whether a non-empty clog or slow plan is armed on this thread. When true,
+/// the run has no GST heal and stays safety-only under R8.
+pub(super) fn degraded() -> bool {
+    clog::armed() || slow::armed()
 }
 
 /// The context of the clogs a network about to start will carry, when this
@@ -542,18 +551,35 @@ mod tests {
     }
 
     /// Without plans, every adapter's run is the database-adapter target's run
-    /// on the same input: the hooks change nothing outside an armed run.
+    /// on the same input (both pruned and unpruned, including I16): the hooks
+    /// change nothing outside an armed run.
     #[test]
     fn a_run_without_plans_is_the_database_adapter_run() {
+        use crate::stateful::liveness::LivenessOutcome;
+
         for (index, database) in DatabaseKind::ALL.into_iter().enumerate() {
-            let inner = inner(database, 3, 2, index as u8);
-            let (report, _) = run(NetFaults {
-                inner: inner.clone(),
-                clogs: ClogPlan::default(),
-                slow: SlowPlan::default(),
-            });
-            assert_eq!(report.run, run_stateful_db_restarts(inner), "{report}");
-            assert_eq!((report.held, report.slowed), (0, 0), "{report}");
+            for prune_disabled in [false, true] {
+                let mut base = inner(database, 3, 2, index as u8);
+                if prune_disabled {
+                    base.prune = None;
+                }
+                let (report, _) = run(NetFaults {
+                    inner: base.clone(),
+                    clogs: ClogPlan::default(),
+                    slow: SlowPlan::default(),
+                });
+                assert_eq!(report.run, run_stateful_db_restarts(base), "{report}");
+                assert_eq!((report.held, report.slowed), (0, 0), "{report}");
+                if prune_disabled {
+                    assert!(
+                        matches!(
+                            report.run.liveness,
+                            LivenessOutcome::Checked { watched: 4, .. }
+                        ),
+                        "{report}"
+                    );
+                }
+            }
         }
     }
 
@@ -595,5 +621,30 @@ mod tests {
         assert_eq!(run(input.clone()), run(input));
         let input = decode(&bytes(24, 160));
         assert_eq!(run(input.clone()), run(input));
+    }
+
+    /// A clogged run stays safety-only under R8 even when pruning is disabled,
+    /// so a post-GST stall does not raise I16 and reports `DegradedNetwork`.
+    #[test]
+    fn degraded_network_skips_i16_even_with_prune_disabled() {
+        use crate::stateful::{
+            backend::plant::{self, Reported},
+            liveness::{LivenessOutcome, LivenessSkip},
+        };
+
+        let mut base = inner(DatabaseKind::Any, 2, 1, 3);
+        base.prune = None;
+        let input = NetFaults {
+            inner: base,
+            clogs: ClogPlan::new(vec![clog(1, Dir::Both, 0, 500)]),
+            slow: SlowPlan::default(),
+        };
+        let _planted = plant::report(Reported::StallAfterGst(0));
+        let report = run_stateful_db_restarts_clog(input);
+        assert_eq!(
+            report.run.liveness,
+            LivenessOutcome::Skipped(LivenessSkip::DegradedNetwork),
+            "{report}"
+        );
     }
 }

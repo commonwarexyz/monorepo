@@ -22,7 +22,8 @@ const TARGET: &str = "glue-stateful-db-restarts";
 /// libFuzzer entry point.
 pub fn fuzz_stateful_cert_mock_restarts_db(input: StatefulDbRestartsFuzzInput) {
     let raw_bytes = input.raw_bytes.clone();
-    runner::report(&raw_bytes, || run_stateful_db_restarts(input));
+    let controls = format!("{input:?} {}", input.pipeline());
+    runner::report_input(&controls, &raw_bytes, || run_stateful_db_restarts(input));
 }
 
 /// Run one restart schedule over the selected database backend and return
@@ -120,14 +121,36 @@ mod tests {
     }
 
     /// The `any` backend behind the boundary measures exactly what the
-    /// restart target measures for the same controls.
+    /// restart target measures for the same controls, both pruned and unpruned
+    /// (including pipeline configuration and I16 liveness).
     #[test]
     fn any_matches_the_restart_target() {
-        let controls = input(DatabaseKind::Any, 3, 2, 2, 21);
-        let direct = crate::stateful::run_stateful_restarts(controls.clone().into_controls().1);
-        let dispatched = run_stateful_db_restarts(controls);
-        assert_eq!(direct.outcome, dispatched.outcome);
-        assert_eq!(direct.counts, dispatched.counts);
+        use crate::stateful::liveness::LivenessOutcome;
+
+        let pruned = input(DatabaseKind::Any, 3, 2, 2, 21);
+        let unpruned = StatefulDbRestartsFuzzInput {
+            prune: None,
+            ..pruned.clone()
+        };
+        for controls in [pruned, unpruned] {
+            let unpruned_case = controls.prune.is_none();
+            let direct = crate::stateful::run_stateful_restarts(controls.clone().into_controls().1);
+            let dispatched = run_stateful_db_restarts(controls);
+            assert_eq!(
+                direct,
+                RunReport {
+                    target: direct.target,
+                    ..dispatched
+                },
+                "database-adapter `any` run diverged from restart target",
+            );
+            if unpruned_case {
+                assert!(
+                    matches!(direct.liveness, LivenessOutcome::Checked { watched: 4, .. }),
+                    "{direct}",
+                );
+            }
+        }
     }
 
     /// `current` runs the keyed workload against its canonical root while the

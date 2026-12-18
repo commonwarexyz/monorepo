@@ -407,6 +407,8 @@ mod standard {
 
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 pub(super) use coding::Coding;
+#[cfg(all(test, feature = "stateful-cert-mock-twins-coding"))]
+pub(super) use coding::RECORDS as CODING_RECORDS;
 #[cfg(feature = "stateful-cert-mock-twins-coding")]
 mod coding {
     //! The coding marshal: erasure-coded shards over the shard engine, wrapped
@@ -445,7 +447,7 @@ mod coding {
     };
 
     /// Commitment records the shard engine retains.
-    const RECORDS: NonZeroUsize = NZUsize!(16);
+    pub(in super::super) const RECORDS: NonZeroUsize = NZUsize!(16);
 
     impl Marshal for Coding {
         const NAME: &'static str = "coding";
