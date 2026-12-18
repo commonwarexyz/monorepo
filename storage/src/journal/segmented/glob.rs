@@ -28,7 +28,10 @@
 
 #[commonware_macros::stability(ALPHA)]
 use super::manager::stored_names;
-use super::manager::{Config as ManagerConfig, Manager, SectionSyncs, WriteFactory};
+use super::{
+    manager::{Config as ManagerConfig, Manager, SectionSyncs, WriteFactory},
+    value_cache::{Lease, ValueCache},
+};
 use crate::{
     Context,
     journal::{Error, frame},
@@ -36,7 +39,7 @@ use crate::{
 use bytes::Buf as _;
 #[commonware_macros::stability(ALPHA)]
 use bytes::Bytes;
-use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
+use commonware_codec::{Codec, CodecShared, Copying, FixedSize, Viewing};
 use commonware_cryptography_crc::{self as crc32, Crc32};
 #[cfg_attr(
     // Tests also need storage access to corrupt frames without the standalone reader API.
@@ -50,9 +53,10 @@ use commonware_runtime::{Blob, BufMut, Error as RError, Handle, ReadOptions, buf
 use std::{
     collections::{BTreeMap, BTreeSet},
     num::NonZeroUsize,
+    sync::Arc,
 };
 #[commonware_macros::stability(ALPHA)]
-use std::{iter, ops::Range, sync::Arc};
+use std::{iter, ops::Range};
 use zstd::zstd_safe::compress_bound;
 
 /// Physical overhead appended to every frame: the CRC32 of the frame's data.
@@ -77,9 +81,24 @@ pub struct Config<C> {
     pub write_buffer: NonZeroUsize,
 }
 
-/// Verify and decode one frame (see the module's format section). Retained codec fields share
-/// `frame`'s storage.
-fn decode<V: Codec>(mut frame: Viewing<'_>, compressed: bool, cfg: &V::Cfg) -> Result<V, Error> {
+/// How [decode] stores the byte fields a decoded value retains.
+#[derive(Clone, Copy)]
+enum Retained {
+    /// Share the frame's storage, without copying.
+    Shared,
+
+    /// Copy into allocations of their own, so the value keeps no more of the frame's storage
+    /// alive than it holds.
+    Copied,
+}
+
+/// Verify and decode one frame (see the module's format section).
+fn decode<V: Codec>(
+    mut frame: Viewing<'_>,
+    compressed: bool,
+    retained: Retained,
+    cfg: &V::Cfg,
+) -> Result<V, Error> {
     let data_len = frame
         .remaining()
         .checked_sub(CHECKSUM_SIZE)
@@ -93,10 +112,13 @@ fn decode<V: Codec>(mut frame: Viewing<'_>, compressed: bool, cfg: &V::Cfg) -> R
     }
     if compressed {
         let decompressed = frame::decompress(data.chunk())?;
-        V::decode_cfg(decompressed, cfg).map_err(Error::Codec)
-    } else {
-        V::decode_cfg(data, cfg).map_err(Error::Codec)
+        return V::decode_cfg(decompressed, cfg).map_err(Error::Codec);
     }
+    match retained {
+        Retained::Shared => V::decode_cfg(data, cfg),
+        Retained::Copied => V::decode_cfg(Copying(data.chunk()), cfg),
+    }
+    .map_err(Error::Codec)
 }
 
 /// Split `locations` into consecutive runs of byte-adjacent frames spanning at most `max_bytes`.
@@ -136,18 +158,26 @@ fn coalesced_runs(
 /// Drop all readers before reopening a retained section through [Recovery::init] to avoid
 /// [RError::BlobAlreadyOpen]. A removed section keeps its file descriptor and disk space until the
 /// last handle drops.
+///
+/// A reader captured from a glob with a [ValueCache] serves values from that cache and fills it
+/// after a miss, as [Glob::get] does. The glob's cached values stay until the glob and every such
+/// reader drop.
 pub struct Reader<B: Blob, V: Codec> {
     snapshot: Snapshot<B>,
+    section: u64,
     compressed: bool,
     codec_config: V::Cfg,
+    cache: Option<Arc<Lease<V>>>,
 }
 
 impl<B: Blob, V: Codec> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
             snapshot: self.snapshot.clone(),
+            section: self.section,
             compressed: self.compressed,
             codec_config: self.codec_config.clone(),
+            cache: self.cache.clone(),
         }
     }
 }
@@ -176,8 +206,10 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
         let (blob, size) = context.open(&cfg.partition, &name).await?;
         Ok(Self {
             snapshot: Snapshot::new(Arc::new(blob), size),
+            section,
             compressed: cfg.compression.is_some(),
             codec_config: cfg.codec_config,
+            cache: None,
         })
     }
 
@@ -196,23 +228,54 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
         Ok(())
     }
 
+    /// The options of this reader's reads, which leave nothing in the OS page cache when the glob
+    /// keeps a [ValueCache].
+    fn read_options(&self) -> ReadOptions {
+        if self.cache.is_some() {
+            ReadOptions::DONT_CACHE
+        } else {
+            ReadOptions::default()
+        }
+    }
+
     /// Read a value at the byte offset and frame size returned by [Glob::append].
     ///
-    /// Rejects ranges outside the captured extent before reading storage. Each read verifies
-    /// the frame's checksum and decodes using the glob's compression and codec configuration.
+    /// Rejects ranges outside the captured extent before reading storage or the glob's value
+    /// cache. Each read verifies the frame's checksum and decodes using the glob's compression and
+    /// codec configuration.
     pub async fn get(&self, offset: u64, size: u32) -> Result<V, Error> {
         self.check_range(offset, size)?;
+        if let Some(value) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.get(self.section, offset, size))
+        {
+            return Ok(value);
+        }
         let buf = self
             .snapshot
-            .read_at(offset, size as usize, ReadOptions::default())
+            .read_at(offset, size as usize, self.read_options())
             .await?
             .freeze()
             .coalesce();
-        decode(
+
+        // A cached value outlives the read, so it must not keep alive more of the read's buffer
+        // than it holds, such as the rest of an aligned direct read.
+        let retained = if self.cache.is_some() {
+            Retained::Copied
+        } else {
+            Retained::Shared
+        };
+        let value = decode(
             Viewing::new(&buf.into()),
             self.compressed,
+            retained,
             &self.codec_config,
-        )
+        )?;
+        if let Some(cache) = &self.cache {
+            cache.fill(self.section, offset, size, &value);
+        }
+        Ok(value)
     }
 
     /// Read values in the order supplied, combining byte-adjacent locations into one I/O.
@@ -243,7 +306,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
                 .map_err(|_| Error::SizeOverflow)?;
             let buf = self
                 .snapshot
-                .read_at(offset, len, ReadOptions::default())
+                .read_at(offset, len, self.read_options())
                 .await?
                 .freeze()
                 .coalesce();
@@ -253,6 +316,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
                 values.push(decode(
                     spans.split_to(size as usize),
                     self.compressed,
+                    Retained::Shared,
                     &self.codec_config,
                 )?);
             }
@@ -270,6 +334,10 @@ struct Inner<E: Context, V: Codec> {
 
     /// Codec configuration.
     codec_config: V::Cfg,
+
+    /// This journal's identity in the cache of its values, if it has one, shared with the readers
+    /// it captures.
+    cache: Option<Arc<Lease<V>>>,
 }
 
 impl<E: Context, V: CodecShared> Inner<E, V> {
@@ -287,6 +355,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             manager,
             compression: cfg.compression,
             codec_config: cfg.codec_config,
+            cache: None,
         })
     }
 
@@ -342,6 +411,12 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     /// offset of their first byte.
     async fn write_frames(&mut self, section: u64, frames: Vec<u8>) -> Result<u64, Error> {
         let writer = self.manager.get_or_create(section).await?;
+
+        // The value cache holds values in place of the OS page cache, including those of a
+        // section created after the cache was set.
+        if self.cache.is_some() {
+            writer.bypass_os_cache();
+        }
         let offset = writer.size();
         if offset.checked_add(frames.len() as u64).is_none() {
             return Err(Error::OffsetOverflow);
@@ -364,6 +439,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let mut frame = self.frame_buffer(&[value])?;
         let size = self.frame(value, &mut frame)?;
         let offset = self.write_frames(section, frame).await?;
+        if let Some(cache) = &self.cache {
+            cache.append(section, offset, size, value);
+        }
         Ok((offset, size))
     }
 
@@ -381,7 +459,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         // Record offsets relative to the batch until the writer assigns its starting offset.
         let mut frames = self.frame_buffer(&values)?;
         let mut locations = Vec::with_capacity(values.len());
-        for value in values {
+        for value in &values {
             let start = frames.len() as u64;
             locations.push((start, self.frame(value, &mut frames)?));
         }
@@ -390,6 +468,11 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
         let offset = self.write_frames(section, frames).await?;
         for (start, _) in &mut locations {
             *start += offset;
+        }
+        if let Some(cache) = &self.cache {
+            for (value, &(start, size)) in values.iter().zip(&locations) {
+                cache.append(section, start, size, value);
+            }
         }
         Ok(locations)
     }
@@ -400,15 +483,34 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             .manager
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
+        if let Some(value) = self
+            .cache
+            .as_ref()
+            .and_then(|cache| cache.get(section, offset, size))
+        {
+            return Ok(value);
+        }
 
         // Read via buffered writer (handles read-through for buffered data)
         let buf = writer.read_at(offset, size as usize).await?.coalesce();
 
-        decode(
+        // A cached value outlives the read, so it must not keep alive more of the read's buffer
+        // than it holds, such as the rest of the writer's buffer or of an aligned direct read.
+        let retained = if self.cache.is_some() {
+            Retained::Copied
+        } else {
+            Retained::Shared
+        };
+        let value = decode(
             Viewing::new(&buf.into()),
             self.compression.is_some(),
+            retained,
             &self.codec_config,
-        )
+        )?;
+        if let Some(cache) = &self.cache {
+            cache.fill(section, offset, size, &value);
+        }
+        Ok(value)
     }
 
     /// See [Recovery::verify].
@@ -445,8 +547,10 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             snapshot: writer
                 .try_snapshot()
                 .ok_or(Error::SectionNotFlushed(section))?,
+            section,
             compressed: self.compression.is_some(),
             codec_config: self.codec_config.clone(),
+            cache: self.cache.clone(),
         })
     }
 
@@ -500,6 +604,9 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     async fn prune(mut self: Box<Self>, min: u64) -> Result<(Box<Self>, bool), Error> {
         let (manager, pruned) = self.manager.prune(min).await?;
         self.manager = manager;
+        if pruned && let Some(cache) = &self.cache {
+            cache.prune(min);
+        }
         Ok((self, pruned))
     }
 
@@ -527,6 +634,15 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
     async fn remove_section(mut self: Box<Self>, section: u64) -> Result<(Box<Self>, bool), Error> {
         let (manager, removed) = self.manager.remove_section(section).await?;
         self.manager = manager;
+        if removed && let Some(cache) = &mut self.cache {
+            match Arc::get_mut(cache) {
+                Some(lease) => lease.remove_section(section),
+
+                // Readers still serve the removed section's values, which those of a recreated
+                // section would replace under the same keys. Leave the readers the old lease.
+                None => *cache = Arc::new(cache.cache().lease()),
+            }
+        }
         Ok((self, removed))
     }
 
@@ -539,8 +655,8 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 /// Simple section-based blob storage for values.
 ///
 /// Uses [`buffer::Write`](commonware_runtime::buffer::Write) for batching writes.
-/// Reads go directly to blobs without any caching (ideal for large values that
-/// shouldn't pollute a page cache).
+/// Reads go to blobs without a page cache, so large values do not pollute one. A [ValueCache] set
+/// with [Glob::set_value_cache] serves the values it holds.
 ///
 /// Mutating functions consume the glob and return it only on success: an error (or a dropped
 /// future) destroys the handle. Mutations on pruned sections fail with
@@ -585,9 +701,22 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     /// Read value at offset with known size (from index entry).
     ///
     /// The offset should be the byte offset returned by `append()`.
-    /// Reads directly from blob without any caching.
+    /// Served by the journal's value cache when it holds the value, and read from the blob
+    /// otherwise, in which case the cache takes the value in.
     pub async fn get(&self, section: u64, offset: u64, size: u32) -> Result<V, Error> {
         self.0.get(section, offset, size).await
+    }
+
+    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// The journal then asks the OS not to keep the values it writes or reads in the page cache.
+    /// Replaces any cache set before, dropping the values cached there once the readers captured
+    /// with it drop. Those readers keep using it. See [ValueCache] for the values it can hold.
+    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
+        self.0.cache = Some(Arc::new(cache.lease()));
+        for writer in self.0.manager.buffers_mut() {
+            writer.bypass_os_cache();
+        }
     }
 
     /// Capture an owned reader of all values currently appended to `section`.
@@ -606,8 +735,8 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
 
     /// Capture an owned reader of the current extent of `section` without I/O.
     ///
-    /// Returns [Error::SectionNotFlushed] if any values are still buffered. The reader reads
-    /// directly from the blob.
+    /// Returns [Error::SectionNotFlushed] if any values are still buffered. The reader reads from
+    /// the blob and the glob's value cache.
     pub(super) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         self.0.capture(section)
     }
@@ -669,7 +798,11 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
         min: u64,
         batch: &mut Vec<(String, Vec<u8>)>,
     ) -> Result<Self, Error> {
-        (self.0.manager, _) = self.0.manager.prune_into(min, Some(batch)).await?;
+        let pruned;
+        (self.0.manager, pruned) = self.0.manager.prune_into(min, Some(batch)).await?;
+        if pruned && let Some(cache) = &self.0.cache {
+            cache.prune(min);
+        }
         Ok(self)
     }
 
@@ -1493,6 +1626,193 @@ mod tests {
             assert_eq!(retrieved, value);
 
             glob.destroy().await.expect("Failed to destroy");
+        });
+    }
+
+    /// A journal with a value cache serves the values it appended or read without reading its
+    /// blobs, keeps its I/O out of the OS page cache, and drops a section's values once pruned.
+    #[test_traced]
+    fn test_value_cache_serves_appended_and_read_values() {
+        deterministic::Runner::default().start(|context| async move {
+            let (context, recordings) = RecordingContext::new(context);
+            let cache = ValueCache::new(NZUsize!(16));
+            let glob: Glob<_, [u8; 64]> = init_glob(context.child("storage"), test_cfg())
+                .await
+                .unwrap();
+            let (glob, old_offset, old_size) = glob.append(1, &[0; 64]).await.unwrap();
+            let mut glob = glob.sync_all().await.unwrap();
+            glob.set_value_cache(&cache);
+
+            // Writes to the open section and to a new one bypass the OS page cache.
+            recordings.clear();
+            let (glob, offset, size) = glob.append(1, &[1; 64]).await.unwrap();
+            let (glob, locations) = glob
+                .append_many(2, [[2; 64], [3; 64]].iter().collect())
+                .await
+                .unwrap();
+            let glob = glob.sync_all().await.unwrap();
+            let writes = recordings.snapshot().writes;
+            assert!(!writes.is_empty());
+            assert!(
+                writes
+                    .iter()
+                    .all(|options| options.contains(WriteOptions::DONT_CACHE))
+            );
+
+            recordings.clear();
+            assert_eq!(glob.get(1, offset, size).await.unwrap(), [1; 64]);
+            for (value, &(offset, size)) in [[2; 64], [3; 64]].iter().zip(&locations) {
+                assert_eq!(glob.get(2, offset, size).await.unwrap(), *value);
+            }
+            assert!(recordings.snapshot().reads.is_empty());
+
+            // A value appended before the cache was set is read once, then served by the cache.
+            assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
+            let stats = cache.stats();
+            assert_eq!((stats.hits, stats.filled_hits, stats.misses), (4, 1, 1));
+
+            // Pruning drops the pruned section's values and keeps the rest.
+            let (glob, _) = glob.prune(2).await.unwrap();
+            assert_eq!(cache.stats().entries, 2);
+            let (offset, size) = locations[0];
+            assert_eq!(glob.get(2, offset, size).await.unwrap(), [2; 64]);
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+
+            // A cached value is not served at a wrong size, which fails as it does uncached.
+            let (offset, size) = locations[1];
+            assert!(glob.get(2, offset, size - 1).await.is_err());
+            assert!(glob.get(2, offset, 0).await.is_err());
+            assert_eq!(glob.get(2, offset, size).await.unwrap(), [3; 64]);
+
+            // Removing a section drops its values.
+            let (glob, _, _) = glob.append(3, &[4; 64]).await.unwrap();
+            assert_eq!(cache.stats().entries, 3);
+            let (glob, removed) = glob.remove_section(3).await.unwrap();
+            assert!(removed);
+            assert_eq!(cache.stats().entries, 2);
+
+            // Destroying the journal drops the rest.
+            glob.destroy().await.unwrap();
+            assert_eq!(cache.stats().entries, 0);
+        });
+    }
+
+    #[test_traced]
+    fn test_value_cache_copies_values_read_after_a_miss() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                partition: "test-partition".into(),
+                compression: None,
+                codec_config: (..).into(),
+                write_buffer: NZUsize!(1024),
+            };
+            let glob: Glob<_, Bytes> = init_glob(context.child("storage"), cfg).await.unwrap();
+
+            // Without a cache, a value read from the buffered tip is a view of the tip buffer.
+            let value = Bytes::from(vec![7u8; 32]);
+            let (mut glob, offset, size) = glob.append(1, &value).await.unwrap();
+            let view = glob.get(1, offset, size).await.unwrap();
+
+            // With one, a value read after a miss holds a copy, so caching it keeps no buffer
+            // of the journal alive.
+            let cache = ValueCache::new(NZUsize!(4));
+            glob.set_value_cache(&cache);
+            let copy = glob.get(1, offset, size).await.unwrap();
+            assert_eq!(copy, value);
+            assert_ne!(copy.as_ptr(), view.as_ptr());
+            assert_eq!(cache.stats().filled, 1);
+
+            glob.destroy().await.unwrap();
+        });
+    }
+
+    /// A reader captured from a journal with a value cache serves the journal's cached values,
+    /// fills the cache after a miss without the OS page cache, and keeps the journal's values
+    /// until it drops. A reader captured before the cache is set reads without it. A section
+    /// recreated after a removal does not replace the values a reader of the removed one serves.
+    #[test_traced]
+    fn test_value_cache_shared_with_readers() {
+        deterministic::Runner::default().start(|context| async move {
+            let (context, recordings) = RecordingContext::new(context);
+            let cache = ValueCache::new(NZUsize!(16));
+            let glob: Glob<_, [u8; 64]> = init_glob(context.child("storage"), test_cfg())
+                .await
+                .unwrap();
+            let (glob, old_offset, old_size) = glob.append(1, &[0; 64]).await.unwrap();
+            let mut glob = glob.sync_all().await.unwrap();
+            let uncached = glob.capture(1).unwrap();
+            glob.set_value_cache(&cache);
+            let (glob, offset, size) = glob.append(1, &[1; 64]).await.unwrap();
+            let glob = glob.sync_all().await.unwrap();
+            let reader = glob.capture(1).unwrap();
+
+            // The reader serves the appended value from the cache, and reads the older one once,
+            // after which the journal serves it from the cache too.
+            recordings.clear();
+            assert_eq!(reader.get(offset, size).await.unwrap(), [1; 64]);
+            assert!(recordings.snapshot().reads.is_empty());
+            assert_eq!(reader.get(old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
+            let stats = cache.stats();
+            assert_eq!(
+                (stats.hits, stats.filled_hits, stats.misses, stats.filled),
+                (2, 1, 1, 1)
+            );
+
+            // The reader captured before the cache was set reads as before and leaves it alone.
+            recordings.clear();
+            assert_eq!(uncached.get(old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::default()]);
+            assert_eq!(cache.stats(), stats);
+
+            // The recreated section's first value takes the location of the removed one's, but
+            // each side keeps serving its own.
+            let (glob, removed) = glob.remove_section(1).await.unwrap();
+            assert!(removed);
+            let (glob, new_offset, new_size) = glob.append(1, &[2; 64]).await.unwrap();
+            assert_eq!((new_offset, new_size), (old_offset, old_size));
+            let glob = glob.sync_all().await.unwrap();
+            assert_eq!(reader.get(old_offset, old_size).await.unwrap(), [0; 64]);
+            assert_eq!(glob.get(1, old_offset, old_size).await.unwrap(), [2; 64]);
+
+            // Dropping the journal keeps its values until the reader drops too.
+            drop(glob);
+            assert_eq!(cache.stats().entries, 2);
+            assert_eq!(reader.get(offset, size).await.unwrap(), [1; 64]);
+            drop(reader);
+            assert_eq!(cache.stats().entries, 0);
+        });
+    }
+
+    /// Releasing sections drops their values from the cache, and the journal rejects a released
+    /// section even when a reader fills the cache with one of its values afterward.
+    #[test_traced]
+    fn test_value_cache_release_drops_values() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = ValueCache::new(NZUsize!(16));
+            let mut glob: Glob<_, [u8; 64]> = init_glob(context.child("storage"), test_cfg())
+                .await
+                .unwrap();
+            glob.set_value_cache(&cache);
+            let (glob, offset, size) = glob.append(1, &[1; 64]).await.unwrap();
+            let (glob, _, _) = glob.append(2, &[2; 64]).await.unwrap();
+            let glob = glob.sync_all().await.unwrap();
+            let reader = glob.capture(1).unwrap();
+            assert_eq!(cache.stats().entries, 2);
+
+            let mut batch = Vec::new();
+            let glob = glob.release(2, &mut batch).await.unwrap();
+            assert_eq!(cache.stats().entries, 1);
+
+            assert_eq!(reader.get(offset, size).await.unwrap(), [1; 64]);
+            assert_eq!(cache.stats().filled, 1);
+            assert!(matches!(
+                glob.get(1, offset, size).await,
+                Err(Error::AlreadyPrunedToSection(2))
+            ));
         });
     }
 

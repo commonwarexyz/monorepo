@@ -26,6 +26,7 @@ use commonware_cryptography::{
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
+    journal::segmented::value_cache::ValueCache,
     translator::Translator,
 };
 use std::{error::Error, future::Future};
@@ -341,6 +342,11 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// # Returns
     /// `Some(height)` if there are any stored blocks, or `None` if the store is empty.
     fn last_index(&self) -> Option<Height>;
+
+    /// Keep blocks stored or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// A store that cannot cache values ignores the cache.
+    fn set_value_cache(&mut self, _cache: &ValueCache<Self::Block>) {}
 }
 
 impl<E, S, C> CertificateReader for immutable::Reader<E, Finalization<S, C>>
@@ -512,6 +518,10 @@ where
     fn last_index(&self) -> Option<Height> {
         <Self as Archive>::last_index(self).map(Height::new)
     }
+
+    fn set_value_cache(&mut self, cache: &ValueCache<B>) {
+        Self::set_value_cache(self, cache);
+    }
 }
 
 impl<T, E, B, C, S> Certificates for prunable::Archive<T, E, B, Finalization<S, C>>
@@ -632,5 +642,9 @@ where
 
     fn last_index(&self) -> Option<Height> {
         <Self as Archive>::last_index(self).map(Height::new)
+    }
+
+    fn set_value_cache(&mut self, cache: &ValueCache<B>) {
+        Self::set_value_cache(self, cache);
     }
 }

@@ -155,6 +155,7 @@ mod tests {
     };
     use commonware_storage::{
         archive::{Archive as _, Identifier as ArchiveID, immutable, prunable},
+        journal::segmented::value_cache::ValueCache,
         translator::EightCap,
     };
     use commonware_utils::{
@@ -840,6 +841,92 @@ mod tests {
             )
             .await;
         synced.await.expect("seeded notarized block must sync");
+    }
+
+    // Verifies that an epoch opened after the block cache is set keeps its blocks in the cache.
+    #[test_traced("WARN")]
+    fn test_block_cache_covers_epochs_opened_later() {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|context| async move {
+            let mut cache = init_seed_cache(context.child("storage"), "block-cache").await;
+            let block_cache = ValueCache::new(NZUsize!(16));
+            cache.set_block_cache(&block_cache);
+
+            let block = make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100);
+            let (_cache, synced) = cache
+                .put_notarized(
+                    Round::new(Epoch::zero(), View::new(1)),
+                    block.digest(),
+                    &ready(block),
+                )
+                .await;
+            synced.await.expect("notarized block must sync");
+            assert_eq!(block_cache.stats().appended, 1);
+        });
+    }
+
+    // Verifies that a block cache set on the actor keeps the blocks it finalizes and serves reads
+    // of them.
+    #[test_traced("WARN")]
+    fn test_block_cache_keeps_finalized_blocks() {
+        const PARTITION_PREFIX: &str = "block-cache-finalized";
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (finalizations_by_height, finalized_blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PARTITION_PREFIX).await;
+            let (mut actor, mut mailbox, _) = Actor::init(
+                context.child("actor"),
+                finalizations_by_height,
+                finalized_blocks,
+                test_config(
+                    PARTITION_PREFIX,
+                    ConstantProvider::new(schemes[0].clone()),
+                    NZUsize!(1),
+                ),
+            )
+            .await;
+            let block_cache = ValueCache::new(NZUsize!(16));
+            actor.set_block_cache(&block_cache);
+            let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
+            let application = Application::<B>::default();
+            let buffer = RecordingBuffer::default();
+            let _actor_handle =
+                actor.start(application.clone(), buffer.clone(), (resolver_rx, resolver));
+
+            // Finalize a block the buffer serves.
+            let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let block = make_raw_block(genesis.digest(), Height::new(1), 100);
+            buffer.insert(block.clone());
+            let finalization = StandardHarness::make_finalization(
+                Proposal::new(round, View::zero(), block.digest()),
+                &schemes,
+                QUORUM,
+            );
+            StandardHarness::report_finalization(&mut mailbox, finalization).await;
+            while !application.blocks().contains_key(&Height::new(1)) {
+                reschedule().await;
+            }
+
+            // The block entered the cache when stored. Genesis was stored before the cache was
+            // set, so the read that dispatched it missed and filled the cache.
+            let stats = block_cache.stats();
+            assert_eq!(
+                (stats.appended, stats.filled, stats.hits, stats.misses),
+                (1, 1, 0, 1)
+            );
+
+            // The cache serves a read of the finalized block.
+            let stored = mailbox
+                .get_block(Height::new(1))
+                .await
+                .expect("finalized block stored");
+            assert_eq!(stored.digest(), block.digest());
+            let stats = block_cache.stats();
+            assert_eq!((stats.hits, stats.misses), (1, 1));
+        });
     }
 
     // Verifies that a validator whose finalized-blocks archive is missing

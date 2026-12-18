@@ -68,6 +68,12 @@ pub struct Write<B: Blob> {
 
     /// Durability state for plain writes and range-sync writes.
     sync_state: SyncState,
+
+    /// Options for every read this writer issues to the blob.
+    read_options: ReadOptions,
+
+    /// Options added to every write this writer issues to the blob.
+    write_options: WriteOptions,
 }
 
 impl<B: Blob> Write<Arc<B>> {
@@ -143,7 +149,16 @@ impl<B: Blob> Write<B> {
             buffer: Buffer::new(size, capacity.get()),
             // Existing blob contents may not be durable yet.
             sync_state: SyncState::Dirty,
+            read_options: ReadOptions::default(),
+            write_options: WriteOptions::default(),
         }
+    }
+
+    /// Ask the OS not to keep the bytes this writer reads from or writes to the blob from now on
+    /// in its page cache.
+    pub const fn bypass_os_cache(&mut self) {
+        self.read_options = ReadOptions::DONT_CACHE;
+        self.write_options = WriteOptions::DONT_CACHE;
     }
 
     /// Returns the current logical size of the blob including any buffered data.
@@ -202,7 +217,7 @@ impl<B: Blob> Write<B> {
     async fn read_blob(&self, offset: u64, len: usize) -> Result<IoBufs, Error> {
         Ok(self
             .blob
-            .read_at(offset, len, ReadOptions::default())
+            .read_at(offset, len, self.read_options)
             .await?
             .freeze())
     }
@@ -257,7 +272,7 @@ impl<B: Blob> Write<B> {
                 && let Some((old_buf, old_offset)) = self.buffer.take()
             {
                 self.sync_state
-                    .write_at(&self.blob, old_offset, old_buf, WriteOptions::default())
+                    .write_at(&self.blob, old_offset, old_buf, self.write_options)
                     .await?;
                 if self.buffer.merge(chunk, current_offset) {
                     bufs.advance(chunk_len);
@@ -272,7 +287,7 @@ impl<B: Blob> Write<B> {
             // below. Removing this inefficiency may not be worth the additional complexity.
             let direct = bufs.split_to(chunk_len);
             self.sync_state
-                .write_at(&self.blob, current_offset, direct, WriteOptions::default())
+                .write_at(&self.blob, current_offset, direct, self.write_options)
                 .await?;
             current_offset += chunk_len as u64;
 
@@ -294,7 +309,7 @@ impl<B: Blob> Write<B> {
         // This can only happen if the new size is greater than the current size.
         if let Some((buf, offset)) = self.buffer.resize(len) {
             self.sync_state
-                .write_at(&self.blob, offset, buf, WriteOptions::default())
+                .write_at(&self.blob, offset, buf, self.write_options)
                 .await?;
         }
 
@@ -322,7 +337,7 @@ impl<B: Blob> Write<B> {
         // Complete buffered writes before requesting their durability barrier.
         if let Some((buf, offset)) = self.buffer.take() {
             self.sync_state
-                .write_at(&self.blob, offset, buf, WriteOptions::default())
+                .write_at(&self.blob, offset, buf, self.write_options)
                 .await?;
         }
 
@@ -347,7 +362,12 @@ impl<B: Blob> Write<B> {
         bufs: impl Into<IoBufs> + Send,
     ) -> Result<(), Error> {
         self.sync_state
-            .write_at(&self.blob, offset, bufs, WriteOptions::SYNC)
+            .write_at(
+                &self.blob,
+                offset,
+                bufs,
+                self.write_options | WriteOptions::SYNC,
+            )
             .await
     }
 

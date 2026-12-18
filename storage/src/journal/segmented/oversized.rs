@@ -57,6 +57,7 @@ use super::{
         Recovery as FixedRecovery,
     },
     glob::{Config as GlobConfig, Glob, Reader, Recovery as GlobRecovery},
+    value_cache::ValueCache,
 };
 use crate::{
     Context,
@@ -747,6 +748,14 @@ impl<E: Context, I: Record, V: CodecShared> Oversized<E, I, V> {
     /// The offset should be the byte offset from `append()` or from the entry's `value_location()`.
     pub async fn get_value(&self, section: u64, offset: u64, size: u32) -> Result<V, Error> {
         self.values.get(section, offset, size).await
+    }
+
+    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
+    /// Replaces any cache set before, dropping the values cached there.
+    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
+        self.values.set_value_cache(cache);
     }
 
     /// Capture an owned reader of the values currently appended to `section`.
