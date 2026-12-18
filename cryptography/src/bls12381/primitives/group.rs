@@ -63,53 +63,6 @@ fn all_zero(bytes: &[u8]) -> Choice {
         .fold(Choice::TRUE, |acc, b| acc & b.ct_eq(&0u8))
 }
 
-/// Partial product of pairings that can be built in parallel and merged before one final
-/// exponentiation.
-#[derive(Default)]
-struct PairingProduct(Option<Pairing>);
-
-impl PairingProduct {
-    /// Multiplies `e(p1, p2)` into the product. blst handles one-sided infinity in
-    /// singleton Miller loops, but a shared loop can give a different result.
-    fn aggregate(&mut self, p1: &blst_p1_affine, p2: &blst_p2_affine) {
-        if p1 == &blst_p1_affine::default() || p2 == &blst_p2_affine::default() {
-            return;
-        }
-        self.0
-            .get_or_insert_with(|| Pairing::new(false, &[]))
-            .raw_aggregate(p2, p1);
-    }
-
-    /// Combines two partial products without final exponentiation.
-    fn merge(self, other: Self) -> Self {
-        let (mut left, mut right) = match (self.0, other.0) {
-            (Some(left), Some(right)) => (left, right),
-            (product, None) | (None, product) => return Self(product),
-        };
-        // A strategy can fold more pairs into a merged product. Commit any pending
-        // pairs each time blst consumes an accumulator. Empty commits are cheap.
-        left.commit();
-        right.commit();
-        assert_eq!(
-            left.merge(&right),
-            BLST_ERROR::BLST_SUCCESS,
-            "all raw pairing products share one configuration"
-        );
-        Self(Some(left))
-    }
-
-    /// Returns whether the product equals the identity.
-    fn verify(self) -> bool {
-        let Some(mut pairing) = self.0 else {
-            // The empty product is the identity. blst requires a nonempty accumulator.
-            return true;
-        };
-        pairing.commit();
-        // The signature is already paired with the negated generator.
-        pairing.finalverify(None)
-    }
-}
-
 /// The narrowest scalar window the tiled MSM offers the strategy.
 const MIN_WINDOW: usize = 2;
 
@@ -1116,31 +1069,25 @@ impl G1 {
 
     /// Checks that `sum_i e(p1[i], p2[i]) + e(t1, t2) == 0`.
     ///
-    /// `p1` and `p2` MUST have the same length. Pairs with either operand at infinity
-    /// contribute the identity and are skipped before blst batches the Miller loops.
+    /// `p1` and `p2` MUST have the same length.
     #[must_use]
-    pub(crate) fn multi_pairing_check(
-        p1: &[Self],
-        p2: &[G2],
-        t1: &Self,
-        t2: &G2,
-        strategy: &impl Strategy,
-    ) -> bool {
+    pub(crate) fn multi_pairing_check(p1: &[Self], p2: &[G2], t1: &Self, t2: &G2) -> bool {
         assert_eq!(p1.len(), p2.len());
-        let (p1_affine, p2_affine) =
-            strategy.join(|| Self::batch_to_affine(p1), || G2::batch_to_affine(p2));
-        let terminal = (t1.as_blst_p1_affine(), t2.as_blst_p2_affine());
-        strategy
-            .fold(
-                iter::once(terminal).chain(p1_affine.into_iter().zip(p2_affine)),
-                PairingProduct::default,
-                |mut product, (p1, p2)| {
-                    product.aggregate(&p1, &p2);
-                    product
-                },
-                PairingProduct::merge,
-            )
-            .verify()
+        // We deal with group elements directly, so there's no need for hashing,
+        // or a domain separation tag, hence `false`, `&[]`.
+        let mut pairing = Pairing::new(false, &[]);
+        let p1_affine = Self::batch_to_affine(p1);
+        let p2_affine = G2::batch_to_affine(p2);
+        for (p1, p2) in iter::once((&t1.as_blst_p1_affine(), &t2.as_blst_p2_affine()))
+            .chain(p1_affine.iter().zip(p2_affine.iter()))
+        {
+            pairing.raw_aggregate(p2, p1);
+        }
+
+        // These final two steps check that the sum of the pairings is equal to 0.
+        pairing.commit();
+        // Passing `None` here indicates that our target is 0.
+        pairing.finalverify(None)
     }
 
     fn msm_inner<'a>(
@@ -1567,17 +1514,10 @@ impl G2 {
 
     /// Checks that `sum_i e(p1[i], p2[i]) + e(t1, t2) == 0`.
     ///
-    /// `p1` and `p2` MUST have the same length. Pairs with either operand at infinity
-    /// contribute the identity and are skipped before blst batches the Miller loops.
+    /// `p1` and `p2` MUST have the same length.
     #[must_use]
-    pub(crate) fn multi_pairing_check(
-        p1: &[Self],
-        p2: &[G1],
-        t1: &Self,
-        t2: &G1,
-        strategy: &impl Strategy,
-    ) -> bool {
-        G1::multi_pairing_check(p2, p1, t2, t1, strategy)
+    pub(crate) fn multi_pairing_check(p1: &[Self], p2: &[G1], t1: &Self, t2: &G1) -> bool {
+        G1::multi_pairing_check(p2, p1, t2, t1)
     }
 
     fn msm_inner<'a>(
@@ -1966,39 +1906,6 @@ mod tests {
         convert::Infallible,
         num::NonZeroUsize,
     };
-
-    #[test]
-    fn neutral_pairing_products_are_empty() {
-        let g = G1::generator();
-        let h = G2::generator();
-        assert!(explore(|strategy| G1::multi_pairing_check(
-            &[G1::zero(), g],
-            &[h, G2::zero()],
-            &G1::zero(),
-            &h,
-            strategy
-        )));
-    }
-
-    #[test]
-    fn pairing_product_accepts_terms_after_a_merge() {
-        let g = G1::generator();
-        let h = G2::generator();
-        let p = g.as_blst_p1_affine();
-        let q = h.as_blst_p2_affine();
-
-        // A strategy can reduce two partial products, then fold another term into the result.
-        // Both terms pair g with h, so only the signature 2h covers the complete product.
-        for (signature, valid) in [(h, false), (h + &h, true)] {
-            let mut terminal = PairingProduct::default();
-            terminal.aggregate(&(-g).as_blst_p1_affine(), &signature.as_blst_p2_affine());
-            let mut first = PairingProduct::default();
-            first.aggregate(&p, &q);
-            let mut product = terminal.merge(first);
-            product.aggregate(&p, &q);
-            assert_eq!(product.verify(), valid);
-        }
-    }
 
     #[test]
     fn test_scalar_as_field() {

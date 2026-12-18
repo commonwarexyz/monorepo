@@ -416,7 +416,7 @@ where
             positions.push(position);
             offsets.push(entries.len());
         }
-        let invalid = bisect_ranges(positions.len(), false, |_, range| {
+        let invalid = bisect_ranges(positions.len(), |range| {
             K::PublicKey::verify_batch(
                 rng,
                 &entries[offsets[range.start]..offsets[range.end]],
@@ -2275,78 +2275,83 @@ macro_rules! certificate_tests {
             ));
         }
 
-        fn indexed_subject(index: usize) -> TestSubject {
-            TestSubject {
-                message: Bytes::from(format!("subject {index}")),
+        $crate::cfg_aggregator! {
+            mod aggregation {
+                use super::*;
+
+                fn indexed_subject(index: usize) -> TestSubject {
+                    TestSubject {
+                        message: Bytes::from(format!("subject {index}")),
+                    }
+                }
+
+                #[test]
+                fn test_aggregator_suite() {
+                    let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
+                    $crate::certificate::mocks::Suite {
+                        schemes: &schemes,
+                        verifier: &verifier,
+                        subject: indexed_subject,
+                    }
+                    .run();
+                }
+
+                /// A malformed listed signature fails its aggregate, whether or not its term is known.
+                #[test]
+                fn test_aggregate_rejects_malformed_listed_signature() {
+                    use $crate::certificate::{Aggregator, Claim, Term};
+
+                    let mut rng = test_rng();
+                    let (schemes, verifier) = setup_signers(&mut rng, 4);
+                    let attestations: Vec<_> = schemes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, scheme)| scheme.sign::<Sha256Digest>(indexed_subject(i)).unwrap())
+                        .collect();
+                    let mut terms: Vec<Term<'_, TestScheme, Sha256Digest>> = attestations
+                        .iter()
+                        .enumerate()
+                        .map(|(i, attestation)| Term {
+                            signer: attestation.signer,
+                            subject: indexed_subject(i),
+                            known: None,
+                        })
+                        .collect();
+                    let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
+                    let verify = |rng: &mut _,
+                                  terms: &[Term<'_, TestScheme, Sha256Digest>],
+                                  aggregate: &<TestScheme as Aggregator>::Aggregate| {
+                        verifier.verify_aggregates(rng, &[Claim::Aggregate { terms, aggregate }], &Sequential)
+                            [0]
+                    };
+                    assert!(verify(&mut rng, &terms, &aggregate));
+
+                    aggregate[1] = $crate::certificate::mocks::malformed::<TestScheme>();
+                    assert!(!verify(&mut rng, &terms, &aggregate));
+
+                    // Staging stops at the malformed second signature. The first entry
+                    // is decodable but wrong and must not leak into the next claim.
+                    let mut partial = aggregate.clone();
+                    partial[0] = attestations[1].signature.clone();
+                    let claims = [
+                        Claim::Aggregate {
+                            terms: &terms,
+                            aggregate: &partial,
+                        },
+                        Claim::Attestation {
+                            subject: indexed_subject(2),
+                            attestation: &attestations[2],
+                        },
+                    ];
+                    assert_eq!(
+                        verifier.verify_aggregates(&mut rng, &claims, &Sequential),
+                        [false, true]
+                    );
+
+                    terms[1].known = Some(&attestations[1]);
+                    assert!(!verify(&mut rng, &terms, &aggregate));
+                }
             }
-        }
-
-        #[test]
-        fn test_aggregator_suite() {
-            let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
-            $crate::certificate::mocks::Suite {
-                schemes: &schemes,
-                verifier: &verifier,
-                subject: indexed_subject,
-                unique: false,
-            }
-            .run();
-        }
-
-        /// A malformed listed signature fails its aggregate, whether or not its term is known.
-        #[test]
-        fn test_aggregate_rejects_malformed_listed_signature() {
-            use $crate::certificate::{Aggregator, Claim, Term};
-
-            let mut rng = test_rng();
-            let (schemes, verifier) = setup_signers(&mut rng, 4);
-            let attestations: Vec<_> = schemes
-                .iter()
-                .enumerate()
-                .map(|(i, scheme)| scheme.sign::<Sha256Digest>(indexed_subject(i)).unwrap())
-                .collect();
-            let mut terms: Vec<Term<'_, TestScheme, Sha256Digest>> = attestations
-                .iter()
-                .enumerate()
-                .map(|(i, attestation)| Term {
-                    signer: attestation.signer,
-                    subject: indexed_subject(i),
-                    known: None,
-                })
-                .collect();
-            let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
-            let verify = |rng: &mut _,
-                          terms: &[Term<'_, TestScheme, Sha256Digest>],
-                          aggregate: &<TestScheme as Aggregator>::Aggregate| {
-                verifier.verify_aggregates(rng, &[Claim::Aggregate { terms, aggregate }], &Sequential)
-                    [0]
-            };
-            assert!(verify(&mut rng, &terms, &aggregate));
-
-            aggregate[1] = $crate::certificate::mocks::malformed::<TestScheme>();
-            assert!(!verify(&mut rng, &terms, &aggregate));
-
-            // Staging stops at the malformed second signature. The first entry
-            // is decodable but wrong and must not leak into the next claim.
-            let mut partial = aggregate.clone();
-            partial[0] = attestations[1].signature.clone();
-            let claims = [
-                Claim::Aggregate {
-                    terms: &terms,
-                    aggregate: &partial,
-                },
-                Claim::Attestation {
-                    subject: indexed_subject(2),
-                    attestation: &attestations[2],
-                },
-            ];
-            assert_eq!(
-                verifier.verify_aggregates(&mut rng, &claims, &Sequential),
-                [false, true]
-            );
-
-            terms[1].known = Some(&attestations[1]);
-            assert!(!verify(&mut rng, &terms, &aggregate));
         }
     };
 }

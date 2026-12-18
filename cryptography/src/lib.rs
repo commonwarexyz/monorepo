@@ -273,8 +273,7 @@ commonware_macros::stability_scope!(BETA {
             F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync;
     }
 
-    /// Yields invalid leaf indices in ascending order. Skip the root check only when
-    /// this exact range already failed. A passing range needs no further checks.
+    /// Yields invalid leaf indices in ascending order. A passing range needs no further checks.
     ///
     /// ```text
     /// [0,4) fails
@@ -283,21 +282,17 @@ commonware_macros::stability_scope!(BETA {
     ///     +-- [2,3) passes
     ///     +-- [3,4) fails -> yield 3
     /// ```
-    ///
-    /// The root has index 1 and node `i` has children `2i` and `2i + 1` for segment tree lookups.
     fn bisect_ranges(
         len: usize,
-        root_invalid: bool,
-        mut holds: impl FnMut(usize, Range<usize>) -> bool,
+        mut holds: impl FnMut(Range<usize>) -> bool,
     ) -> impl Iterator<Item = usize> {
         let mut stack = Vec::new();
         if len > 0 {
-            stack.push((1, 0..len));
+            stack.push(0..len);
         }
         iter::from_fn(move || loop {
-            let (node, range) = stack.pop()?;
-            let known_invalid = root_invalid && node == 1;
-            if !known_invalid && holds(node, range.clone()) {
+            let range = stack.pop()?;
+            if holds(range.clone()) {
                 continue;
             }
             if range.len() == 1 {
@@ -305,8 +300,8 @@ commonware_macros::stability_scope!(BETA {
             }
             let mid = range.start + range.len() / 2;
             // Push right first so the entire left subtree is visited before its sibling.
-            stack.push((2 * node + 1, mid..range.end));
-            stack.push((2 * node, range.start..mid));
+            stack.push(mid..range.end);
+            stack.push(range.start..mid);
         })
     }
 

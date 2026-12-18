@@ -975,8 +975,6 @@ pub struct Suite<'s, S, T> {
     pub verifier: &'s S,
     /// Returns subject `i`. Distinct indices give distinct subjects, all signable together.
     pub subject: fn(usize) -> T,
-    /// Whether signatures are unique and aggregates subtract known attestations.
-    pub unique: bool,
 }
 
 #[commonware_macros::stability(ALPHA)]
@@ -1068,10 +1066,10 @@ where
         let single = self.aggregate(&attestations[1..2]);
         assert!(self.verify_one(&terms[1..2], &single));
 
-        // Additive aggregates do not depend on term order, while lists do.
+        // Signatures in a list follow term order.
         let mut reversed = terms.clone();
         reversed.reverse();
-        assert_eq!(self.verify_one(&reversed, &aggregate), self.unique);
+        assert!(!self.verify_one(&reversed, &aggregate));
     }
 
     /// A batch mixing valid and invalid attestations and aggregates returns each claim's verdict.
@@ -1192,10 +1190,7 @@ where
         // A known signature by the right signer over another subject never discharges the term.
         // Lists verify the listed signature instead, which is valid here.
         let other = self.sign(0, n + 1);
-        assert_eq!(
-            self.verify_one(&with_known(&terms, &[(0, &other)]), &aggregate),
-            !self.unique
-        );
+        assert!(self.verify_one(&with_known(&terms, &[(0, &other)]), &aggregate));
 
         // A forged signature in the aggregate fails whether its own term or another is known.
         let mut forged: Vec<_> = attestations.iter().collect();
@@ -1285,12 +1280,9 @@ where
             assert!(self.verify_one(&terms[..count], &decoded));
 
             // Lists bound their length by the number of terms.
-            if !self.unique {
-                assert!(
-                    S::Aggregate::decode_cfg(encoded, &S::aggregate_codec_config(bound - 1))
-                        .is_err()
-                );
-            }
+            assert!(
+                S::Aggregate::decode_cfg(encoded, &S::aggregate_codec_config(bound - 1)).is_err()
+            );
         }
     }
 
@@ -1340,6 +1332,7 @@ where
 }
 
 #[cfg(test)]
+#[commonware_macros::stability(ALPHA)]
 mod tests {
     use super::{Certificates, Shared, Signatures};
     use crate::{
@@ -1961,7 +1954,6 @@ mod tests {
         );
     }
 
-    #[commonware_macros::stability(ALPHA)]
     mod aggregator {
         use crate::{
             certificate::{
@@ -2049,7 +2041,6 @@ mod tests {
                 schemes: &fixture.schemes,
                 verifier: &fixture.verifier,
                 subject,
-                unique: false,
             }
             .run();
 
@@ -2065,7 +2056,6 @@ mod tests {
                 schemes: &fixture.schemes,
                 verifier: &member,
                 subject,
-                unique: false,
             }
             .run();
         }
