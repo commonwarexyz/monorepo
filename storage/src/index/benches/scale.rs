@@ -20,12 +20,9 @@
 //! A `batch=<size>` arg sets the `get_many` batch size (default [DEFAULT_BATCH]). Each batch's keys
 //! are sorted before the call, as a caller iterating sorted keys passes them.
 
+use common::DummyMetrics;
 use commonware_allocator::mimalloc;
 use commonware_bench::Inputs;
-use commonware_runtime::{
-    Metrics, Name, Supervisor,
-    telemetry::metrics::{Metric, Registered},
-};
 use commonware_storage::{
     index::{Unordered, ordered, partitioned, unordered},
     translator::{Cap, EightCap, FourCap},
@@ -36,6 +33,8 @@ use std::{
     hint::black_box,
     time::{Duration, Instant},
 };
+
+mod common;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
@@ -50,40 +49,6 @@ const DEFAULT_BATCH: usize = 10_000;
 
 // Fixed RNG seed so the insert and lookup phases generate the same key sequence.
 const SEED: u64 = 0;
-
-/// No-op metrics context. Mirrors the criterion benches' helper; duplicated because a separate
-/// `harness = false` target cannot share the criterion entry point's module.
-#[derive(Clone)]
-struct DummyMetrics;
-
-impl Supervisor for DummyMetrics {
-    fn child(&self, _: &'static str) -> Self {
-        Self
-    }
-
-    fn with_attribute(self, _: &'static str, _: impl std::fmt::Display) -> Self {
-        Self
-    }
-
-    fn name(&self) -> Name {
-        Name::default()
-    }
-}
-
-impl Metrics for DummyMetrics {
-    fn register<N: Into<String>, H: Into<String>, M: Metric>(
-        &self,
-        _: N,
-        _: H,
-        metric: M,
-    ) -> Registered<M> {
-        Registered::detached(metric)
-    }
-
-    fn encode(&self) -> String {
-        String::new()
-    }
-}
 
 /// Time three phases over the same `items` keys and compare their lookup sums.
 ///

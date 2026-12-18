@@ -153,6 +153,11 @@ harness = false
 path = "src/index/benches/scale.rs"
 
 [[bench]]
+name = "index_apply"
+harness = false
+path = "src/index/benches/apply.rs"
+
+[[bench]]
 name="journal"
 harness = false
 path = "src/journal/benches/bench.rs"

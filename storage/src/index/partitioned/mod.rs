@@ -32,11 +32,92 @@
 pub mod ordered;
 pub mod unordered;
 
-use crate::index::Unordered;
+use crate::index::{SortedUpdate, Unordered};
+use commonware_parallel::Strategy;
+use core::num::NonZeroUsize;
 
 // Because the prefix length has a max of 3, we can safely use a 4-byte int for the index type
 // used by prefix conversion.
 const INDEX_INT_SIZE: usize = 4;
+
+/// Apply `updates`, which are sorted by key, in the batches `strategy` chooses. Each batch is
+/// widened to whole partitions and receives the slots of exactly the partitions its updates fall
+/// in, so batches mutate disjoint slices of `partitions`.
+///
+/// `apply` receives a batch's slots, the partition index of its first slot, and its updates, each
+/// of which falls in one of those slots. Returns `apply`'s results in batch order.
+///
+/// # Panics
+///
+/// Panics if the partitions of `updates` are out of order.
+#[track_caller]
+fn apply_sorted_by_partition<const P: usize, Slot, V, S, R>(
+    partitions: &mut [Slot],
+    updates: &[SortedUpdate<'_, V>],
+    strategy: &S,
+    apply: impl Fn(&mut [Slot], usize, &[SortedUpdate<'_, V>]) -> R + Send + Sync,
+) -> Vec<R>
+where
+    Slot: Send,
+    V: Sync,
+    S: Strategy,
+    R: Send,
+{
+    let partition_of = |position: usize| partition_index_and_sub_key::<P>(updates[position].key).0;
+
+    // Move a cut past the rest of its partition.
+    let widen = |mut cut: usize| {
+        while cut > 0 && cut < updates.len() && partition_of(cut) == partition_of(cut - 1) {
+            cut += 1;
+        }
+        cut
+    };
+    strategy.run_batches(updates.len(), NonZeroUsize::MIN, 1, |batches| {
+        batches.map_collect_vec(
+            |ranges| {
+                let mut rest = partitions;
+                let mut base = 0;
+                let mut work = Vec::with_capacity(ranges.len());
+
+                // The ranges partition the input in order, so each batch starts where the
+                // previous one was widened to. A batch whose end the previous one passed is empty.
+                let mut lo = 0;
+                for range in ranges {
+                    let hi = widen(range.end.max(lo));
+                    if lo == hi {
+                        let empty: &mut [Slot] = &mut [];
+                        work.push((empty, base, &updates[lo..hi]));
+                        continue;
+                    }
+                    let first = partition_of(lo);
+                    let last = partition_of(hi - 1);
+                    assert!(
+                        first >= base && last >= first,
+                        "updates must be sorted by key"
+                    );
+                    let (_, tail) = core::mem::take(&mut rest).split_at_mut(first - base);
+                    let (slots, tail) = tail.split_at_mut(last + 1 - first);
+                    rest = tail;
+                    base = last + 1;
+                    work.push((slots, first, &updates[lo..hi]));
+                    lo = hi;
+                }
+                work
+            },
+            |(slots, offset, updates)| {
+                // A batch's first and last updates fall in its first and last slots, so updates in
+                // partition order between them stay within its slots.
+                let mut previous = offset;
+                for update in updates {
+                    let i = partition_index_and_sub_key::<P>(update.key).0;
+                    assert!(i >= previous, "updates must be sorted by key");
+                    previous = i;
+                }
+                apply(slots, offset, updates)
+            },
+        )
+    })
+}
 
 /// An index that can be built a contiguous range of partitions at a time, each range on its own
 /// task. A [Self::Range] is created empty by [Self::new_range], loaded with the keys of its
@@ -118,6 +199,96 @@ pub(crate) fn partition_index_and_sub_key<const P: usize>(key: &[u8]) -> (usize,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::index::apply_update;
+    use commonware_parallel::Sequential;
+    use commonware_utils::test_rng;
+    use rand::RngExt as _;
+    use std::collections::BTreeMap;
+
+    /// Out-of-order partitions inside a batch, which its first and last updates do not reveal, panic
+    /// before any update is applied.
+    #[test]
+    #[should_panic(expected = "updates must be sorted by key")]
+    fn test_apply_sorted_by_partition_rejects_unsorted_partitions() {
+        let mut slots = vec![0u8; 256];
+        let keys = [[1u8], [2], [1]];
+        let updates: Vec<SortedUpdate<'_, u64>> = keys
+            .iter()
+            .map(|key| SortedUpdate {
+                key,
+                old: None,
+                new: Some(0),
+            })
+            .collect();
+        apply_sorted_by_partition::<1, _, _, _, _>(&mut slots, &updates, &Sequential, |_, _, _| {
+            panic!("no update may be applied")
+        });
+    }
+
+    /// Apply random batches of inserts, replacements, and removals to `parallel` through
+    /// [Unordered::apply_sorted] on `strategy`, and to `serial` one update at a time, then check
+    /// that both hold the same values in the same order and count the same keys, items, and
+    /// prunes.
+    pub(super) fn assert_apply_sorted_matches_one_at_a_time<I: Unordered<Value = u64>>(
+        parallel: &mut I,
+        serial: &mut I,
+        strategy: &impl Strategy,
+    ) {
+        let mut rng = test_rng();
+        let mut live = BTreeMap::<[u8; 4], u64>::new();
+        let mut touched = Vec::new();
+        let mut next = 0u64;
+        for _ in 0..8 {
+            let existing: Vec<[u8; 4]> = live.keys().copied().collect();
+            let mut batch = BTreeMap::<[u8; 4], (Option<u64>, Option<u64>)>::new();
+            for _ in 0..rng.random_range(0..6000) {
+                if !existing.is_empty() && rng.random_bool(0.5) {
+                    let key = existing[rng.random_range(0..existing.len())];
+                    let new = rng.random_bool(0.8).then(|| {
+                        next += 1;
+                        next
+                    });
+                    batch.entry(key).or_insert((Some(live[&key]), new));
+                } else {
+                    // Crowding partition 0 lets a split's widened cuts pass whole batches, so an
+                    // empty batch can come before one that holds updates.
+                    let mut key: [u8; 4] = rng.random();
+                    if rng.random_bool(0.4) {
+                        key[0] = 0;
+                    }
+                    if !live.contains_key(&key) {
+                        next += 1;
+                        batch.entry(key).or_insert((None, Some(next)));
+                    }
+                }
+            }
+            let updates: Vec<SortedUpdate<'_, u64>> = batch
+                .iter()
+                .map(|(key, &(old, new))| SortedUpdate { key, old, new })
+                .collect();
+            parallel.apply_sorted(&updates, strategy);
+            for update in &updates {
+                apply_update(serial, update);
+            }
+            for (key, (_, new)) in batch {
+                match new {
+                    Some(new) => live.insert(key, new),
+                    None => live.remove(&key),
+                };
+                touched.push(key);
+            }
+        }
+        for key in &touched {
+            let values: Vec<u64> = parallel.get(key).copied().collect();
+            assert_eq!(values, serial.get(key).copied().collect::<Vec<_>>());
+            if let Some(value) = live.get(key) {
+                assert!(values.contains(value));
+            }
+        }
+        assert_eq!(parallel.keys(), serial.keys());
+        assert_eq!(parallel.items(), serial.items());
+        assert_eq!(parallel.pruned(), serial.pruned());
+    }
 
     /// A key shorter than the prefix lands in the partition of the key with zero bytes after it.
     #[test]
