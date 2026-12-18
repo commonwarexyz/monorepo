@@ -92,18 +92,18 @@ pub(crate) fn hash<'a, H: Hasher, const N: usize>(
     }
 }
 
-/// BLAKE3 and the two Keccak variants return arrays in digest byte order.
-pub(crate) fn hash_32<'a, H: Hasher, const N: usize>(
+/// Convert each kernel output from digest byte order into the algorithm's digest type.
+pub(crate) fn hash_bytes<'a, H: Hasher, const N: usize, const BYTES: usize>(
     buffer: &'a [u8],
     stride: usize,
     len: usize,
     out: &mut [H::Digest],
-    mut batch: impl FnMut(&[&'a [u8]], &mut [[u8; 32]]),
+    mut batch: impl FnMut(&[&'a [u8]], &mut [[u8; BYTES]]),
 ) where
-    H::Digest: From<[u8; 32]>,
+    H::Digest: From<[u8; BYTES]>,
 {
     hash::<H, N>(buffer, stride, len, out, |inputs, dst| {
-        let mut hashes = [[0; 32]; N];
+        let mut hashes = [[0; BYTES]; N];
         batch(inputs, &mut hashes[..dst.len()]);
         for (digest, hash) in dst.iter_mut().zip(&hashes) {
             *digest = (*hash).into();

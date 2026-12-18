@@ -236,11 +236,12 @@ impl<const RATE: usize> Shake<RATE> {
     #[inline(always)]
     pub(super) fn digest<const N: usize>(
         mut self,
+        suffix: u8,
         out: &mut [u8; N],
         permute: impl FnOnce(&mut [u64; WORDS]),
     ) {
         const { assert!(RATE + 2 * N == 8 * WORDS && N <= RATE) };
-        self.pad_block(SHA3_SUFFIX);
+        self.pad_block(suffix);
         permute(&mut self.state);
         copy_bytes(&self.state, 0, out);
     }
@@ -422,6 +423,7 @@ impl<const N: usize> Sha3<'_, N> {
             state.absorb(simd, part);
         }
         state.digest(
+            SHA3_SUFFIX,
             self.output,
             #[inline(always)]
             |a| simd.execute(Permute(a)),
