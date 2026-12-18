@@ -7,9 +7,9 @@
 //! Rather than read such a page again, a reader joins the read of it already in flight.
 //!
 //! A contiguous read copies the cached prefix first. If the rest fits on one page, it joins
-//! an in-flight read or fetches that page alone. A longer suffix is split into bounded batches.
-//! Within a batch, consecutive misses share one [Blob::read_at]. Gaps and explicit batches use
-//! [Blob::read_many] to fetch only unclaimed pages, even for a single range.
+//! an in-flight read or fetches that page alone. For a longer suffix, consecutive missing pages
+//! share one [Blob::read_at]. Gaps and explicit batches use [Blob::read_many] to fetch only
+//! the pages no reader has claimed, even when a batch contains just one range.
 //!
 //! The batch validates and caches each page as it arrives and delivers it to waiting readers.
 //! The read that started the batch receives every page and waits for the batch to end, so a
@@ -22,7 +22,7 @@
 //! its own batch reads as expected entries, and marks each page it joins expected as it arrives.
 //! Other readers join a warm's batch like any other, and take its error if it fails.
 //!
-//! For each batch a reader joins everything it needs before driving it, examining misses over a few
+//! A reader joins everything it needs before driving any of it, examining its misses over a few
 //! holds of the cache's write lock and registering its own batch only at the end of the last
 //! hold, so another reader that misses one of those pages in between starts its own read of it,
 //! and the page is read twice. A batch claims each page's selections under that lock, so a
@@ -164,10 +164,6 @@ impl Drop for PageFetchGuard<'_> {
 /// its whole scan. A page this read found unread before yielding may be read by another reader
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
-
-/// Bound both the per-page plan and the physical read, including checksums.
-const MAX_READ_PAGES: usize = 4096;
-const _: () = assert!(MAX_READ_PAGES as u64 * (u16::MAX as u64 + CHECKSUM_SIZE) <= i32::MAX as u64);
 
 /// The most pages or slots an eviction examines before it yields the cache's write lock to
 /// waiting threads. This keeps a large prune from blocking readers until it finishes.
@@ -1962,29 +1958,10 @@ impl PageLease {
         below.min(Widen::widen(len)) as usize
     }
 
-    /// Split a contiguous miss at page boundaries so each page belongs to one batch.
+    /// [CacheRef::read_after_miss] for this blob, read from `blob`. The bytes below the pruning
+    /// bound, whose pages are never cached, are read with [CacheRef::read_uncached] while the rest
+    /// are read through the cache.
     pub(super) async fn read_after_miss<B: Blob>(
-        &self,
-        blob: &Arc<B>,
-        mut buf: &mut UninitSlice,
-        mut offset: u64,
-    ) -> Result<(), Error> {
-        // Only the first batch can start partway through a page.
-        let page_size = self.cache_ref.page_size;
-        let span = MAX_READ_PAGES * usize::from(page_size.get());
-        let mut len = span - Cache::locate(page_size, offset).1;
-        while buf.len() > len {
-            let (batch, rest) = split_uninit_at_mut(buf, len);
-            self.read_batch(blob, batch, offset).await?;
-            offset += Widen::widen(len);
-            buf = rest;
-            len = span;
-        }
-        self.read_batch(blob, buf, offset).await
-    }
-
-    /// Read the prefix below the pruning bound directly and the rest through the cache.
-    async fn read_batch<B: Blob>(
         &self,
         blob: &Arc<B>,
         buf: &mut UninitSlice,
@@ -6671,56 +6648,6 @@ mod tests {
             assert_eq!(hits, 0);
             assert_eq!(buf, filled_bytes(&tail, 7, len));
             assert_eq!(recordings.snapshot().batches, [4]);
-        });
-    }
-
-    #[rstest]
-    #[test_traced]
-    fn test_view_read_into_bounds_contiguous_misses(#[values(false, true)] corrupt: bool) {
-        deterministic::Runner::default().start(|_| async move {
-            // Start inside the first page and finish inside the second batch.
-            let pages = MAX_READ_PAGES + 2;
-            let (blob, mut opens) = GatedBlob::new(pages);
-            if corrupt {
-                *blob.corrupt.lock() = Some(MAX_READ_PAGES);
-            }
-            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(1));
-            let lease = PageLease::new(cache.clone());
-            let view = full_view(&blob, &lease, pages as u64);
-            let mut bytes = vec![STALE; view.size as usize - 12];
-
-            // The first I/O must start before the cache plans the remaining pages.
-            let result = {
-                let mut read = pin!(view.read_into(&mut bytes, 7));
-                assert!(poll!(read.as_mut()).is_pending());
-                {
-                    let cache = cache.cache.read();
-                    let next = MAX_READ_PAGES as u64;
-                    assert!(
-                        cache
-                            .batches
-                            .find_unpublished(lease.id(), next - 1)
-                            .is_some()
-                    );
-                    assert!(cache.batches.find_unpublished(lease.id(), next).is_none());
-                }
-                open(&mut opens);
-                read.await
-            };
-
-            // The last batch must check its pages and fill the remainder of the buffer.
-            if corrupt {
-                assert!(matches!(result, Err(Error::InvalidChecksum)));
-            } else {
-                result.unwrap();
-                assert!(
-                    bytes
-                        .iter()
-                        .enumerate()
-                        .all(|(i, &b)| b == ((i + 7) / usize::from(PAGE_SIZE.get())) as u8)
-                );
-                assert_eq!(blob.reads.lock().len(), pages);
-            }
         });
     }
 
