@@ -1,12 +1,15 @@
 //! The run of the new target, its report and the triage switch.
 //!
 //! The run is the old target's Standard run of the scenario with three changes:
-//! every honest engine is built by [`spawn_engine`] with the values of the plan,
-//! the run ends when every honest engine has finalized the required containers or
-//! after [`MAX_SLEEP_DURATION`], whichever comes first, and neither end fails it; the
-//! quiet-run check (a check of progress) is not made. Every other safety check of
-//! the old target runs, with the plan's elector and view retention where they
-//! depend on a knob.
+//! every honest engine is built by [`spawn_engine`] with the values of the plan;
+//! scenarios with an active network fault follow the unified three-phase GST
+//! lifecycle in safety-only mode (lead-in on the baseline topology, fault phase
+//! until GST, heal back to the baseline topology, then a bounded recovery wait),
+//! while fault-free scenarios end once every non-withheld honest engine has
+//! finalized the required containers or after [`MAX_SLEEP_DURATION`], whichever
+//! comes first, and neither end fails the run; the quiet-run check (a check of
+//! progress) is not made. Every other safety check of the old target runs, with
+//! the plan's elector and view retention where they depend on a knob.
 
 use super::{
     input::FuzzInput,
@@ -17,12 +20,12 @@ use super::{
     table::{EngineKnobs, Knob, KnobPlan, LEADER_ORDER_SEED, LeaderOrder, Skip},
 };
 use crate::{
-    BASE_APP_LATENCY, SLOW_CERTIFIERS, SLOW_CERTIFY_LATENCY, configure_block_filter,
-    initial_network_partition, invariants, slow_pair, spawn_disrupter_with_relay,
+    BASE_APP_LATENCY, BlockCut, FaultSchedule, POST_HEAL_SAFETY_TAIL, SLOW_CERTIFIERS,
+    SLOW_CERTIFY_LATENCY, install_block_filter, invariants, slow_pair, spawn_disrupter_with_relay,
 };
 use commonware_actor::{Feedback, Unreliable};
 use commonware_consensus::{
-    Handoff, IndexSubscription, Monitor as _,
+    Handoff, IndexSubscription, Monitor,
     simplex::{
         ForwardPolicy, SkipBudget, SkipPolicy,
         elector::{Config as ElectorConfig, Elector as _, RoundRobin},
@@ -33,12 +36,12 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     BlockFilterChoice, CertifyChoice, EPOCH, EngineSettings, FuzzInput as Scenario,
     HarnessReporter, MAX_SLEEP_DURATION, PAGE_CACHE_SIZE, PAGE_SIZE, PublicKeyOf, ReporterWiring,
-    block_relay, bounded_fuzz_runtime_config, clog, continuation, default_link, network_faults,
-    setup_network,
+    block_relay, bounded_fuzz_runtime_config, continuation, default_link, fuzz_runtime_timeout,
+    network_faults, progress, setup_baseline_network,
     simplex::Simplex,
     simplex_audit::{Event, RecordedEvent, summaries},
-    spawn_filtered_validator_with_settings_in, spawn_network_fault_scheduler, state_bounds,
-    utils::{Action, Partition, apply_partition, link_peers},
+    spawn_filtered_validator_with_settings_in, state_bounds,
+    utils::{BaselineTopology, Partition},
 };
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use commonware_macros::select;
@@ -57,7 +60,7 @@ use std::{
     io::Write,
     num::NonZeroUsize,
     panic,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
 
@@ -614,6 +617,86 @@ fn returned(name: &'static str) {
     probe::note(|observation| observation.checks_returned.push(name));
 }
 
+/// Runtime timeout for a knob run: at least [`fuzz_runtime_timeout`] and, when
+/// the run has a [`FaultSchedule`], at least its latest GST plus the bounded
+/// post-heal wait ([`MAX_SLEEP_DURATION`]) and [`progress::DEADLINE_MARGIN`].
+fn knobs_runtime_timeout(required_containers: u64, schedule: Option<&FaultSchedule>) -> Duration {
+    let floor = fuzz_runtime_timeout(required_containers, 0);
+    match schedule {
+        Some(schedule) => {
+            let needed = schedule.latest_gst() + MAX_SLEEP_DURATION + progress::DEADLINE_MARGIN;
+            floor.max(needed)
+        }
+        None => floor,
+    }
+}
+
+/// Target view and optional skipped participant for [`wait_knobs_tail`]:
+/// under `DropRecipient`, raises the target above the withheld view and skips
+/// the withheld participant so the remaining honest engines can exit early.
+fn knobs_tail_wait<K>(
+    target: u64,
+    block_filter: BlockFilterChoice,
+    participants: &[K],
+) -> (u64, Option<&K>) {
+    match block_filter {
+        BlockFilterChoice::DropRecipient { view, target_idx } => (
+            target.max(view.get().saturating_add(2)),
+            participants.get(target_idx as usize),
+        ),
+        BlockFilterChoice::None => (target, None),
+    }
+}
+
+/// Bounded safety-only wait at the end of a knob run: waits until every
+/// non-withheld honest reporter has finalized `target` (raised above any
+/// withheld view for `DropRecipient`) or `cap` expires, whichever comes first.
+/// Neither end fails the run; unfinished finalizers are aborted when `cap`
+/// expires.
+async fn wait_knobs_tail<K, R>(
+    context: &deterministic::Context,
+    target: u64,
+    cap: Duration,
+    block_filter: BlockFilterChoice,
+    participants: &[K],
+    reporters: &mut [(K, R)],
+) where
+    K: Array,
+    R: Monitor<Index = View>,
+{
+    let (wait_target, withheld_target) = knobs_tail_wait(target, block_filter, participants);
+    let mut finalizers = Vec::new();
+    for (validator, reporter) in reporters.iter_mut() {
+        if withheld_target == Some(validator) {
+            continue;
+        }
+        let (mut latest, mut monitor): (View, IndexSubscription<View>) = reporter.subscribe().await;
+        finalizers.push(
+            context
+                .child("finalizer")
+                .with_attribute("public_key", validator)
+                .spawn(move |_| async move {
+                    while latest.get() < wait_target {
+                        latest = monitor.recv().await.expect("event missing");
+                    }
+                }),
+        );
+    }
+    if finalizers.is_empty() {
+        context.sleep(cap).await;
+        return;
+    }
+    let reached = select! {
+        _ = join_all(finalizers.iter_mut()) => true,
+        _ = context.sleep(cap) => false,
+    };
+    if !reached {
+        for handle in finalizers {
+            handle.abort();
+        }
+    }
+}
+
 /// The knob run of `input` with `plants`. Fills the record of the run as it goes and
 /// returns it.
 fn execute<P>(input: FuzzInput, plants: Vec<Plant<P>>, stage: Stage, record: bool) -> Observation
@@ -626,7 +709,12 @@ where
         scenario: mut input,
     } = input;
     let mut plants = Plants::new(plants);
-    let cfg = bounded_fuzz_runtime_config(input.runtime_tape(), input.required_containers, 0);
+    let schedule = crate::fault_schedule(&input, false);
+    let cfg = bounded_fuzz_runtime_config(input.runtime_tape(), input.required_containers, 0)
+        .with_timeout(Some(knobs_runtime_timeout(
+            input.required_containers,
+            schedule.as_ref(),
+        )));
     let executor = deterministic::Runner::new(cfg);
     executor.start(move |mut context| async move {
         if matches!(input.partition, Partition::Adaptive(_)) {
@@ -636,34 +724,27 @@ where
                 &mut context,
             ));
         }
-        let (mut oracle, participants, schemes, mut registrations) =
-            setup_network::<P>(&mut context, &input).await;
-        let initial_partition = initial_network_partition(&input.partition);
-        if initial_partition.is_some() {
-            apply_partition(
-                &oracle,
-                &participants,
-                initial_partition.as_ref(),
-                &default_link(),
-            )
-            .await;
-        }
-        if plants.isolate {
-            link_peers(&mut oracle, &participants, Action::Unlink, None).await;
-        }
+        let baseline = if plants.isolate {
+            BaselineTopology::from_edges([])
+        } else {
+            BaselineTopology::full_mesh(input.configuration.n as usize, &default_link())
+        };
+        let (oracle, participants, schemes, mut registrations) =
+            setup_baseline_network::<P>(&mut context, input.configuration, &baseline).await;
 
+        let healed = Arc::new(AtomicBool::new(false));
+        let cut = (!input.partition.is_connected()).then(BlockCut::default);
         let relay = Arc::new(block_relay::Relay::new());
         relay.set_certify_requires_block(matches!(
             input.block_filter,
             BlockFilterChoice::DropRecipient { .. }
         ));
-        // A knob run has no GST, so its filter never heals.
-        configure_block_filter::<P>(
+        install_block_filter::<P>(
             &relay,
             &participants,
-            &input.partition,
             input.block_filter,
-            Arc::default(),
+            cut.clone(),
+            healed.clone(),
         );
         let config = input.configuration;
         let term_length = P::effective_term_length(input.term_length);
@@ -762,39 +843,48 @@ where
             return;
         }
 
-        spawn_network_fault_scheduler::<P, _>(
+        let (target, cap) = if let Some(schedule) = schedule.as_ref() {
+            let phase = crate::start_fault_phase::<P, _>(
+                &context,
+                schedule,
+                &mut input,
+                &oracle,
+                &participants,
+                &baseline,
+                cut.as_ref(),
+                &mut reporters,
+            )
+            .await;
+            let heal = crate::end_fault_phase(
+                &context,
+                phase,
+                &oracle,
+                &participants,
+                &baseline,
+                &healed,
+                false,
+                input.required_containers,
+                &mut reporters,
+            )
+            .await;
+            let cap = if config.is_valid() {
+                MAX_SLEEP_DURATION
+            } else {
+                POST_HEAL_SAFETY_TAIL
+            };
+            (heal.target, cap)
+        } else {
+            (input.required_containers, MAX_SLEEP_DURATION)
+        };
+        wait_knobs_tail(
             &context,
-            &oracle,
+            target,
+            cap,
+            input.block_filter,
             &participants,
             &mut reporters,
-            input.partition.clone(),
-            input.required_containers,
-            initial_partition,
         )
         .await;
-        // The wait of the old target where it checks progress, bounded by the time it
-        // gives a run that it does not wait for. Neither end fails the run.
-        clog::settle().await;
-        let mut finalizers = Vec::new();
-        for (validator, reporter) in reporters.iter_mut() {
-            let required_containers = input.required_containers;
-            let (mut latest, mut monitor): (View, IndexSubscription<View>) =
-                reporter.subscribe().await;
-            finalizers.push(
-                context
-                    .child("finalizer")
-                    .with_attribute("public_key", validator)
-                    .spawn(move |_| async move {
-                        while latest.get() < required_containers {
-                            latest = monitor.recv().await.expect("event missing");
-                        }
-                    }),
-            );
-        }
-        select! {
-            _ = join_all(finalizers) => {},
-            _ = context.sleep(MAX_SLEEP_DURATION) => {},
-        }
 
         let ended_at = context
             .current()
@@ -1089,7 +1179,9 @@ pub fn start_only<P: Simplex<Elector = RoundRobin>>(input: FuzzInput) -> Observa
 mod tests {
     use super::*;
     use crate::knobs::{baseline_scenario, decode};
-    use commonware_consensus_fuzz_core::{SimplexCertificateMock, types::Finalization};
+    use commonware_consensus_fuzz_core::{
+        N4F0C4, N4F3C1, SimplexCertificateMock, fault_log, types::Finalization, utils::SetPartition,
+    };
     use commonware_utils::test_rng;
     use rand::{Rng as _, RngExt as _};
 
@@ -1545,5 +1637,274 @@ mod tests {
         assert!(triage.status.success());
         let defaults = describe(&input.with_default_plan());
         assert!(String::from_utf8_lossy(&triage.stdout).contains(&defaults));
+    }
+
+    fn fault_summary_of<T>(run: impl FnOnce() -> T) -> (T, fault_log::Summary) {
+        let _armed = fault_log::arm();
+        let result = run();
+        let summary = fault_log::take().expect("fault summary was armed");
+        (result, summary)
+    }
+
+    fn with_lead_in<R>(blocks: u64, run: impl FnOnce() -> R) -> R {
+        struct Restore(Option<u64>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::tests::LEAD_IN.set(self.0);
+            }
+        }
+        let _restore = Restore(crate::tests::LEAD_IN.replace(Some(blocks)));
+        run()
+    }
+
+    fn heal_event(summary: &fault_log::Summary) -> (Duration, Vec<u64>) {
+        summary
+            .events
+            .iter()
+            .find_map(|event| match event {
+                fault_log::Event::Heal { at, views, .. } => Some((*at, views.clone())),
+                _ => None,
+            })
+            .expect("summary contains a Heal event")
+    }
+
+    #[test]
+    fn knobs_runtime_timeout_covers_worst_case_gst_and_tail() {
+        let worst = FaultSchedule {
+            lead_in_blocks: crate::MAX_LEAD_IN_BLOCKS,
+            lead_in_timeout: crate::LEAD_IN_TIMEOUT,
+            fault_duration: crate::SIMPLEX_GST_MAX,
+        };
+        let needed = worst.latest_gst() + MAX_SLEEP_DURATION + progress::DEADLINE_MARGIN;
+        let timeout = knobs_runtime_timeout(1, Some(&worst));
+        assert!(
+            needed <= timeout,
+            "worst-case GST budget {needed:?} must fit within runtime timeout {timeout:?}"
+        );
+        let oversized = FaultSchedule {
+            lead_in_blocks: 1,
+            lead_in_timeout: Duration::from_secs(500),
+            fault_duration: Duration::from_secs(100),
+        };
+        let oversized_needed =
+            oversized.latest_gst() + MAX_SLEEP_DURATION + progress::DEADLINE_MARGIN;
+        assert_eq!(knobs_runtime_timeout(1, Some(&oversized)), oversized_needed);
+        assert_eq!(knobs_runtime_timeout(1, None), fuzz_runtime_timeout(1, 0));
+    }
+
+    #[test]
+    fn knobs_tail_wait_skips_withheld_recipient_and_raises_target() {
+        let participants = [10u32, 20, 30, 40];
+        assert_eq!(
+            knobs_tail_wait(5, BlockFilterChoice::None, &participants),
+            (5, None)
+        );
+        assert_eq!(
+            knobs_tail_wait(
+                5,
+                BlockFilterChoice::DropRecipient {
+                    view: View::new(10),
+                    target_idx: 2,
+                },
+                &participants,
+            ),
+            (12, Some(&30))
+        );
+        assert_eq!(
+            knobs_tail_wait(
+                10,
+                BlockFilterChoice::DropRecipient {
+                    view: View::new(2),
+                    target_idx: 1,
+                },
+                &participants,
+            ),
+            (10, Some(&20))
+        );
+        assert_eq!(
+            knobs_tail_wait(
+                5,
+                BlockFilterChoice::DropRecipient {
+                    view: View::new(u64::MAX),
+                    target_idx: 99,
+                },
+                &participants,
+            ),
+            (u64::MAX, None)
+        );
+    }
+
+    #[test]
+    fn static_partition_heals_at_gst_under_alternative_knobs() {
+        let mut scenario = baseline_scenario(Vec::new());
+        scenario.partition = Partition::Static(SetPartition::n4(5));
+        let schedule =
+            crate::fault_schedule(&scenario, false).expect("static cut has a fault schedule");
+        assert_eq!(schedule.lead_in_blocks, 0);
+        let input = FuzzInput {
+            plan: KnobPlan::of(&[Knob::ViewRetention]),
+            scenario,
+        };
+        let (observation, summary) = fault_summary_of(|| run_planted::<P>(input, Vec::new()));
+        assert_eq!(summary.cuts, 1, "{summary:?}");
+        assert_eq!(summary.heals, 1, "{summary:?}");
+        let (healed_at, pre_heal_views) = heal_event(&summary);
+        assert!(
+            healed_at >= schedule.fault_duration,
+            "healed at {healed_at:?} before fault_duration {:?}",
+            schedule.fault_duration
+        );
+        assert!(
+            pre_heal_views.iter().all(|&v| v == 0),
+            "expected no pre-heal finalizations under 2-vs-2 cut: {pre_heal_views:?}"
+        );
+        assert_eq!(observation.finalized.len(), 3);
+        assert_eq!(observation.checks_returned, CHECKS);
+        assert!(!observation.retention.is_empty());
+        assert!(
+            observation.retention.iter().all(|r| r.view_retention == 1),
+            "{:?}",
+            observation.retention
+        );
+    }
+
+    #[test]
+    fn degraded_all_honest_cluster_heals_at_gst() {
+        let mut scenario = baseline_scenario(Vec::new());
+        scenario.configuration = N4F0C4;
+        scenario.degraded_network = true;
+        assert!(scenario.degraded_links_active());
+        let schedule = crate::fault_schedule(&scenario, false)
+            .expect("degraded all-honest scenario has a fault schedule");
+        let input = FuzzInput {
+            plan: KnobPlan::of(&[Knob::FetchTimeout]),
+            scenario,
+        };
+        let (observation, summary) = fault_summary_of(|| run_planted::<P>(input, Vec::new()));
+        assert_eq!(summary.heals, 1, "{summary:?}");
+        let (healed_at, _) = heal_event(&summary);
+        assert!(
+            healed_at >= schedule.fault_duration,
+            "healed at {healed_at:?} before fault_duration {:?}",
+            schedule.fault_duration
+        );
+        assert_eq!(observation.engines.len(), 4);
+        assert_eq!(observation.checks_returned, CHECKS);
+    }
+
+    #[test]
+    fn aggressive_timer_plan_heals_and_runs_every_safety_check() {
+        let mut scenario = baseline_scenario(Vec::new());
+        scenario.partition = Partition::Static(SetPartition::n4(5));
+        let input = FuzzInput {
+            plan: KnobPlan::of(&[Knob::LeaderTimeout, Knob::CertificationGap]),
+            scenario,
+        };
+        let (observation, summary) = fault_summary_of(|| run_planted::<P>(input, Vec::new()));
+        assert_eq!(summary.cuts, 1, "{summary:?}");
+        assert_eq!(summary.heals, 1, "{summary:?}");
+        assert_eq!(observation.checks_returned, CHECKS);
+    }
+
+    #[test]
+    fn plant_isolate_stays_isolated_across_gst() {
+        let mut scenario = baseline_scenario(Vec::new());
+        scenario.partition = Partition::Static(SetPartition::n4(5));
+        let input = FuzzInput {
+            plan: KnobPlan::of(&[Knob::FetchTimeout]),
+            scenario,
+        };
+        let (isolated, summary) =
+            fault_summary_of(|| run_planted::<P>(input.clone(), vec![Plant::Isolate]));
+        assert_eq!(summary.heals, 1, "{summary:?}");
+        assert!(isolated.finalized.iter().all(|&f| f == 0), "{isolated:?}");
+        assert_eq!(isolated.checks_returned, CHECKS);
+
+        let text =
+            panic_text(|| run_planted::<P>(input, vec![Plant::Isolate, Plant::ProgressCheck]));
+        assert!(text.starts_with("no progress"), "{text}");
+    }
+
+    #[test]
+    fn fault_free_baseline_has_no_gst_transition() {
+        let input = baseline(KnobPlan::of(&[Knob::LeaderTimeout]));
+        assert_eq!(crate::fault_schedule(&input.scenario, false), None);
+        let (observation, summary) = fault_summary_of(|| run_planted::<P>(input, Vec::new()));
+        assert_eq!(summary.cuts, 0, "{summary:?}");
+        assert_eq!(summary.heals, 0, "{summary:?}");
+        assert_eq!(observation.checks_returned, CHECKS);
+    }
+
+    #[test]
+    fn invalid_configuration_heals_with_short_safety_tail() {
+        let mut scenario = baseline_scenario(Vec::new());
+        scenario.configuration = N4F3C1;
+        scenario.partition = Partition::Static(SetPartition::n4(5));
+        assert!(!scenario.configuration.is_valid());
+        let input = FuzzInput {
+            plan: KnobPlan::of(&[Knob::ViewRetention]),
+            scenario,
+        };
+        let (observation, summary) = fault_summary_of(|| run_planted::<P>(input, Vec::new()));
+        assert_eq!(summary.cuts, 1, "{summary:?}");
+        assert_eq!(summary.heals, 1, "{summary:?}");
+        let (healed_at, _) = heal_event(&summary);
+        let ended_at = observation.ended_at.expect("the run reached the checks");
+        assert!(
+            ended_at <= healed_at + POST_HEAL_SAFETY_TAIL + Duration::from_secs(1),
+            "healed at {healed_at:?}, ended at {ended_at:?}"
+        );
+        assert_eq!(observation.checks_returned, ["check_state_bounds"]);
+    }
+
+    #[test]
+    fn phased_knobs_runs_are_reproducible() {
+        let plan = KnobPlan::of(&[Knob::ViewRetention]);
+        let static_cut = {
+            let mut scenario = baseline_scenario(vec![0x11, 0x22, 0x33]);
+            scenario.partition = Partition::Static(SetPartition::n4(5));
+            FuzzInput { plan, scenario }
+        };
+        let adaptive_cut = {
+            let mut scenario = baseline_scenario(vec![0x44, 0x55, 0x66]);
+            scenario.partition = Partition::Adaptive(Vec::new());
+            FuzzInput { plan, scenario }
+        };
+        let degraded = {
+            let mut scenario = baseline_scenario(vec![0x77, 0x88, 0x99]);
+            scenario.degraded_network = true;
+            FuzzInput { plan, scenario }
+        };
+        let drop_with_cut = {
+            let mut scenario = baseline_scenario(vec![0xaa, 0xbb, 0xcc]);
+            scenario.partition = Partition::Static(SetPartition::n4(5));
+            scenario.block_filter = BlockFilterChoice::DropRecipient {
+                view: View::new(1),
+                target_idx: 1,
+            };
+            FuzzInput { plan, scenario }
+        };
+
+        for lead_in in [0, 2] {
+            with_lead_in(lead_in, || {
+                for (label, input) in [
+                    ("static cut", &static_cut),
+                    ("adaptive cut", &adaptive_cut),
+                    ("degraded", &degraded),
+                    ("drop recipient + cut", &drop_with_cut),
+                ] {
+                    let schedule = crate::fault_schedule(&input.scenario, false)
+                        .expect("faulted scenario has a schedule");
+                    assert_eq!(schedule.lead_in_blocks, lead_in, "{label}");
+                    let a = run_planted::<P>(input.clone(), Vec::new());
+                    let b = run_planted::<P>(input.clone(), Vec::new());
+                    assert_eq!(a, b, "{label} lead_in={lead_in}");
+                    assert!(
+                        a.transcript.is_some_and(|t| t.entries > 0),
+                        "{label} lead_in={lead_in}"
+                    );
+                }
+            });
+        }
     }
 }

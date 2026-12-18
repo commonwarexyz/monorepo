@@ -22,7 +22,7 @@ pub const BASELINE_MAX_BYTES: usize = 1;
 pub const SCENARIO_BYTES: usize = 256;
 
 /// The tag of the plan stream.
-pub(crate) const PLAN_TAG: u8 = 0x5a;
+pub(crate) const PLAN_TAG: u8 = 0x6d;
 
 /// The tag of the scenario stream.
 pub(crate) const SCENARIO_TAG: u8 = 0xc3;

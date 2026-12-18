@@ -262,6 +262,7 @@ The verification suite:
 | Post-GST liveness | `simplex/src/lib.rs`: `end_fault_phase` (target), `join_finalizers`, `post_gst_window` |
 | Shared runners | `simplex/src/lib.rs`: `standard_faults`, used by `run_standard_once_with` and `run_audited_standard_once_with` |
 | Compound | `simplex/src/compound.rs`: `prepare` (one barrier at the run's GST; clogs fitted to it) |
+| Knobs (SafetyOnly) | `simplex/src/knobs/runner.rs`: `execute`, `knobs_tail_wait`, `wait_knobs_tail`, `knobs_runtime_timeout`; design in `consensus/fuzz/experimental/specs/knobs-safety-only-gst.md` |
 | Marshal single-epoch headroom | `marshal/src/marshal/end_to_end/runner.rs`: phase-1 policy, height-17 wait, post-heal watch set, measured/unmeasured counters and saturated report |
 
 The timing of a Standard run with a network fault:
@@ -297,11 +298,23 @@ The timing of a Standard run with a network fault:
      budget does not count them.
    - `setup_degraded_network` still skips the edges of a cut it is given. No
      run gives it one while this restriction holds; a unit test covers it.
-3. **Only the Standard and audited Standard runners run the three phases,
-   together with the targets built on them and the Simplex compound target.**
+3. **Only the Standard, audited Standard and Knobs runners run the three
+   phases, together with the targets built on them and the Simplex compound
+   target.**
+   - Knobs (`simplex/src/knobs/runner.rs`, design in
+     `consensus/fuzz/experimental/specs/knobs-safety-only-gst.md`) runs the
+     three phases in `SafetyOnly` mode (`end_fault_phase` with
+     `liveness = false`, `HealMode::SafetyOnly`) with no progress verdict
+     (Knobs `R8`): after the heal, `wait_knobs_tail` waits for every
+     non-withheld honest reporter to reach `heal.target` (or above a withheld
+     view for `DropRecipient`), capped at `MAX_SLEEP_DURATION` (15 s) for
+     valid configurations so default `timeout_retry` (10 s) and
+     `TERM_STALL_TIMEOUT` (12 s) can fire after heal, and at
+     `POST_HEAL_SAFETY_TAIL` (3 s) for invalid configurations. Neither end
+     fails the run.
    - The other Simplex runners keep their own fault timing. These are Twins,
-     Ghost, Knobs, ByzzFuzz, Mallory, Chaos, Blackout, Flood, Rollback,
-     Evidence, Blame and Proposal Switch.
+     Ghost, ByzzFuzz, Mallory, Chaos, Blackout, Flood, Rollback, Evidence,
+     Blame and Proposal Switch.
    - Those that build their network with `setup_network` or
      `setup_network_with_keys` share the degradation predicate.
    - Ghost keeps `gst_of` and `reach_gst`, which heal over a full mesh.
