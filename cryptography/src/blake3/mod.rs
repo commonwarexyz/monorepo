@@ -2,7 +2,6 @@
 //!
 //! [Hasher::hash_across] lets the [Strategy] partition complete BLAKE3 chunks.
 //! The final batch also hashes any trailing bytes. This type uses the `blake3` crate.
-//! For Commonware's implementation, import `commonware_cryptography_blake3::Blake3`.
 //!
 //! # Example
 //! ```rust
