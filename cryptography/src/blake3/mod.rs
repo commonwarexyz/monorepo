@@ -223,7 +223,13 @@ impl Display for Digest {
 }
 
 impl crate::Digest for Digest {
+    type Raw = [u8; DIGEST_LENGTH];
+
     const EMPTY: Self = Self([0u8; DIGEST_LENGTH]);
+
+    fn raw(&self) -> &Self::Raw {
+        &self.0
+    }
 }
 
 impl Random for Digest {

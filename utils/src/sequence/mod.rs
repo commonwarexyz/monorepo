@@ -45,3 +45,22 @@ impl Span for i128 {}
 /// from an untrusted network connection. Once parsed, these types are assumed
 /// to be well-formed (which prevents duplicate validation).
 pub trait Array: Span + EncodeFixed + AsRef<[u8]> + Deref<Target = [u8]> {}
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl<const N: usize> Sealed for [u8; N] {}
+}
+
+/// A byte array whose length is part of its type: `[u8; N]` for some `N`.
+///
+/// No other type can implement this trait, so a value of a type bounded by it always holds
+/// exactly [Self::LEN] bytes.
+pub trait ByteArray: sealed::Sealed + AsRef<[u8]> + Copy {
+    /// The number of bytes in the array.
+    const LEN: usize;
+}
+
+impl<const N: usize> ByteArray for [u8; N] {
+    const LEN: usize = N;
+}

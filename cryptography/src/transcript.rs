@@ -551,9 +551,15 @@ impl Span for Summary {}
 impl Array for Summary {}
 
 impl crate::Digest for Summary {
+    type Raw = [u8; blake3::OUT_LEN];
+
     const EMPTY: Self = Self {
         hash: blake3::Hash::from_bytes([0u8; blake3::OUT_LEN]),
     };
+
+    fn raw(&self) -> &Self::Raw {
+        self.hash.as_bytes()
+    }
 }
 
 impl Random for Summary {

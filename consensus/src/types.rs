@@ -1115,12 +1115,18 @@ pub mod coding {
     }
 
     impl<B: Digestible, C: Scheme, H: Hasher> Digest for Commitment<B, C, H> {
+        type Raw = [u8; COMMITMENT_SIZE];
+
         /// The all-zero sentinel. Its config bytes are not a valid
         /// [`CodingConfig`], so accessors must not be called on it.
         const EMPTY: Self = {
             Self::assert_layout();
             Self([0u8; COMMITMENT_SIZE], PhantomData)
         };
+
+        fn raw(&self) -> &Self::Raw {
+            &self.0
+        }
     }
 
     impl<B: Digestible, C: Scheme, H: Hasher> Write for Commitment<B, C, H> {
@@ -2295,7 +2301,13 @@ mod tests {
         }
 
         impl commonware_cryptography::Digest for Digest {
+            type Raw = [u8; 31];
+
             const EMPTY: Self = Self([0u8; 31]);
+
+            fn raw(&self) -> &Self::Raw {
+                &self.0
+            }
         }
 
         impl Write for Digest {

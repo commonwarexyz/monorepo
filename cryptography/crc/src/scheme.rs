@@ -170,7 +170,13 @@ impl Display for Digest {
 }
 
 impl commonware_cryptography::Digest for Digest {
+    type Raw = [u8; SIZE];
+
     const EMPTY: Self = Self([0u8; SIZE]);
+
+    fn raw(&self) -> &Self::Raw {
+        &self.0
+    }
 }
 
 impl Random for Digest {
