@@ -501,13 +501,11 @@ mod tests {
     use super::*;
     use crate::multimmit::{
         machine::Change,
-        mocks::Bls,
+        mocks::FnDsa,
         types::{CodecConfig, PathLimits},
     };
     use commonware_codec::{Decode as _, Encode, varint::UInt};
-    use commonware_cryptography::{
-        bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::sha256::Digest as Sha256Digest;
     use commonware_runtime::{
         Blob as _, Runner, Supervisor as _, WriteOptions,
         buffer::paged::CacheRef,
@@ -515,20 +513,15 @@ mod tests {
     };
     use commonware_utils::{NZU16, NZUsize};
 
-    type TestRecord = JournalRecord<Bls<MinPk>, Sha256Digest>;
-    type TestJournal = SafetyJournal<DeterministicContext, Bls<MinPk>, Sha256Digest>;
+    type TestRecord = JournalRecord<FnDsa, Sha256Digest>;
+    type TestJournal = SafetyJournal<DeterministicContext, FnDsa, Sha256Digest>;
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
-        use arbitrary::Arbitrary;
         use commonware_conformance::Conformance;
-        use commonware_cryptography::bls12381::primitives::variant::{MinSig, Variant};
 
-        fn record<V: Variant>(seed: u64) -> JournalRecord<Bls<V>, Sha256Digest>
-        where
-            V::Signature: for<'a> Arbitrary<'a>,
-        {
+        fn record<V: Variant>(seed: u64) -> JournalRecord<FnDsa<V>, Sha256Digest> {
             let count = seed as usize % 4 + 1;
             let previous = Cursor::new(seed * 4);
             let events = (1..=count)
@@ -547,10 +540,7 @@ mod tests {
             }
         }
 
-        fn record_bytes<V: Variant>(seed: u64) -> Vec<u8>
-        where
-            V::Signature: for<'a> Arbitrary<'a>,
-        {
+        fn record_bytes<V: Variant>(seed: u64) -> Vec<u8> {
             let record = record::<V>(seed);
             let encoded = record.encode();
             let config = RecordCodecConfig {
@@ -563,7 +553,7 @@ mod tests {
                 max_events: 4,
             };
             assert_eq!(
-                <JournalRecord<Bls<V>, Sha256Digest> as commonware_codec::Decode>::decode_cfg(
+                <JournalRecord<FnDsa<V>, Sha256Digest> as commonware_codec::Decode>::decode_cfg(
                     encoded.clone(),
                     &config,
                 )
@@ -577,7 +567,7 @@ mod tests {
         fn generated_records_cover_every_nonempty_batch_length() {
             let mut lengths = 0u8;
             for seed in 0..128 {
-                let record = record::<MinPk>(seed);
+                let record = record::<FnDsa512>(seed);
                 lengths |= 1 << (record.events().len() - 1);
                 let mut previous = record.previous();
                 for event in record.events() {
@@ -588,24 +578,25 @@ mod tests {
             assert_eq!(lengths, 0b1111);
         }
 
-        struct JournalRecordMinPkConformance;
-        struct JournalRecordMinSigConformance;
+        use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024, Variant};
+        struct JournalRecordFnDsa512Conformance;
+        struct JournalRecordFnDsa1024Conformance;
 
-        impl Conformance for JournalRecordMinPkConformance {
+        impl Conformance for JournalRecordFnDsa512Conformance {
             async fn commit(seed: u64) -> Vec<u8> {
-                record_bytes::<MinPk>(seed)
+                record_bytes::<FnDsa512>(seed)
             }
         }
 
-        impl Conformance for JournalRecordMinSigConformance {
+        impl Conformance for JournalRecordFnDsa1024Conformance {
             async fn commit(seed: u64) -> Vec<u8> {
-                record_bytes::<MinSig>(seed)
+                record_bytes::<FnDsa1024>(seed)
             }
         }
 
         commonware_conformance::conformance_tests! {
-            JournalRecordMinPkConformance => 128,
-            JournalRecordMinSigConformance => 128,
+            JournalRecordFnDsa512Conformance => 128,
+            JournalRecordFnDsa1024Conformance => 128,
         }
     }
 
@@ -618,7 +609,7 @@ mod tests {
         )
     }
 
-    fn event(epoch: Epoch, cursor: u64, generation: u64) -> DomainEvent<Bls<MinPk>, Sha256Digest> {
+    fn event(epoch: Epoch, cursor: u64, generation: u64) -> DomainEvent<FnDsa, Sha256Digest> {
         DomainEvent::new(
             epoch,
             Cursor::new(cursor),
@@ -631,7 +622,7 @@ mod tests {
         barrier: u64,
         previous: u64,
         generation: u64,
-    ) -> PersistJob<Bls<MinPk>, Sha256Digest> {
+    ) -> PersistJob<FnDsa, Sha256Digest> {
         PersistJob::new(
             BatchId::new(barrier),
             Generation::new(generation),

@@ -35,14 +35,13 @@ All consensus data is persisted to disk in the `--storage-dir` directory. If you
 
 ## Key Material
 
-This example runs Multimmit's BLS12-381 multisig suite (`multimmit::scheme::bls12381`, with the
-`MinSig` variant over Ed25519 identities): one roster of BLS12-381 ordinary keys, each with a
-proof of possession, plus two independent BLS12-381 threshold sharings, one for data availability
-and one for nullification. Vote and leader certificates aggregate the multi-signatures of their
-distinct messages. This example derives all of it deterministically from the participant list with
-the suite's trusted dealer (`bls12381::Scheme::deal`), so every node computes the same committee
-with no setup. A real
-deployment runs a distributed key generation instead and never shares private material.
+Each participant uses one FN-DSA-512 signing key for votes, blocks, data availability, and
+nullifications. Each role signs under its own namespace. Certificates list the signatures in
+signer order. The network uses separate Ed25519 identities.
+
+Every node derives the entire committee's keys from the same seed so the example can run
+without a key exchange. In a deployment, each participant keeps its own signing key private
+and registers its public key alongside its network identity.
 
 ## Payloads
 

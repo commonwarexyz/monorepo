@@ -318,10 +318,8 @@ pub(crate) struct Inbox<P: Array, S: Scheme, D: Digest> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::mocks::Bls;
-    use commonware_cryptography::{
-        bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as Sha256Digest,
-    };
+    use crate::multimmit::mocks::FnDsa;
+    use commonware_cryptography::{ed25519, sha256::Digest as Sha256Digest};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 
     #[test]
@@ -329,7 +327,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let engine = context.child("engine");
             let voter_context = engine.child("voter");
-            let (_mailbox, _inbox) = Mailbox::<ed25519::PublicKey, Bls<MinPk>, Sha256Digest>::new(
+            let (_mailbox, _inbox) = Mailbox::<ed25519::PublicKey, FnDsa, Sha256Digest>::new(
                 &voter_context,
                 &engine,
                 NonZeroUsize::MIN,

@@ -1135,7 +1135,7 @@ mod tests {
         Epochable as _,
         multimmit::{
             config::{Role, Tuning},
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa, keys},
             types::{Attestation, BlockRef, ChainId, PathLimits},
         },
         types::Height,
@@ -1159,25 +1159,13 @@ mod tests {
     use commonware_codec::{Copying, Decode, DecodeExt, Encode};
     #[cfg(feature = "arbitrary")]
     use commonware_conformance::Conformance;
+    use commonware_cryptography::{Hasher, Sha256, sha256::Digest as Sha256Digest};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
     #[cfg(feature = "arbitrary")]
-    use commonware_cryptography::bls12381::primitives::ops::aggregate;
-    #[cfg(feature = "arbitrary")]
-    use commonware_cryptography::bls12381::primitives::variant::{MinPk, Variant};
-    use commonware_cryptography::{
-        Hasher, Sha256,
-        bls12381::{
-            certificate::threshold::Certificate as ThresholdCertificate,
-            primitives::{
-                group::{Private, Scalar},
-                ops::sign_message,
-                variant::MinSig,
-            },
-        },
-        sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography_fn_dsa::{FnDsa512, Variant};
     #[cfg(feature = "arbitrary")]
     use std::num::NonZeroUsize;
-    type Event = DomainEvent<Bls<MinSig>, Sha256Digest>;
+    type Event = DomainEvent<FnDsa<FnDsa1024>, Sha256Digest>;
     #[cfg(feature = "arbitrary")]
     type ConformanceArtifact<S> = Arc<Artifact<S, Sha256Digest>>;
 
@@ -1206,7 +1194,7 @@ mod tests {
         }
     }
 
-    fn context(change: Change<Bls<MinSig>, Sha256Digest>) -> Event {
+    fn context(change: Change<FnDsa<FnDsa1024>, Sha256Digest>) -> Event {
         Event::new(Epoch::new(7), Cursor(3), change)
     }
 
@@ -1218,22 +1206,17 @@ mod tests {
         )
     }
 
-    fn proof(view: u64) -> Arc<Artifact<Bls<MinSig>, Sha256Digest>> {
-        let private = Private::new(Scalar::from_u64(view + 1));
+    fn proof(view: u64) -> Arc<Artifact<FnDsa<FnDsa1024>, Sha256Digest>> {
         Arc::new(Artifact::Nullification(
             Nullification::new(
                 Round::new(Epoch::new(7), View::new(view)),
-                ThresholdCertificate::new(sign_message::<MinSig>(
-                    &private,
-                    b"_COMMONWARE_CONSENSUS_MULTIMMIT_DURABILITY_CODEC_TEST_CERTIFICATE",
-                    &view.to_be_bytes(),
-                )),
+                keys::certificate(view, 2),
             )
             .unwrap(),
         ))
     }
 
-    fn entry(view: u64) -> OutboxEntry<Bls<MinSig>, Sha256Digest> {
+    fn entry(view: u64) -> OutboxEntry<FnDsa<FnDsa1024>, Sha256Digest> {
         OutboxEntry::new(
             Publication::broadcast(proof(view)),
             vec![Discharge::new(
@@ -1313,15 +1296,10 @@ mod tests {
                     digest(&seed.to_be_bytes()),
                 )
                 .unwrap();
-                let private = Private::new(Scalar::from_u64(seed as u64 + 1));
-                let signature = sign_message::<MinSig>(
-                    &private,
-                    b"_COMMONWARE_CONSENSUS_MULTIMMIT_DURABILITY_CODEC_TEST_ATTESTATION",
-                    &seed.to_be_bytes(),
-                );
+                let signature = keys::signature(u64::from(seed));
                 SignRequest::DaVote(Arc::new(SignedTransactionBlock::new(
                     header,
-                    Attestation::<Bls<MinSig>> {
+                    Attestation::<FnDsa<FnDsa1024>> {
                         signer: Participant::new(seed),
                         signature: signature.into(),
                     },
@@ -1341,9 +1319,9 @@ mod tests {
 
     #[test]
     fn profile_bounds_admit_a_full_da_vote_run_batch() {
-        let committee = Committee::<Bls<MinSig>>::builder(7, 1).build();
+        let committee = Committee::<FnDsa<FnDsa1024>>::builder(7, 1).build();
         let profile: Profile<Sha256Digest> =
-            Profile::new::<Bls<MinSig>>(committee.config, Role::Observer, Tuning::default())
+            Profile::new::<FnDsa<FnDsa1024>>(committee.config, Role::Observer, Tuning::default())
                 .unwrap();
         let chains = profile.codec().chains();
         let config = DomainEventCodecConfig::from_profile(&profile);
@@ -1360,15 +1338,10 @@ mod tests {
                     digest(&seed.to_be_bytes()),
                 )
                 .unwrap();
-                let private = Private::new(Scalar::from_u64(seed as u64 + 1));
-                let signature = sign_message::<MinSig>(
-                    &private,
-                    b"_COMMONWARE_CONSENSUS_MULTIMMIT_DURABILITY_CODEC_TEST_ATTESTATION",
-                    &seed.to_be_bytes(),
-                );
+                let signature = keys::signature(seed as u64);
                 SignRequest::DaVote(Arc::new(SignedTransactionBlock::new(
                     header,
-                    Attestation::<Bls<MinSig>> {
+                    Attestation::<FnDsa<FnDsa1024>> {
                         signer: Participant::new((seed % chains) as u32),
                         signature: signature.into(),
                     },
@@ -1465,10 +1438,10 @@ mod tests {
                 Err(Error::InvalidEnum(version)) if version == unsupported
             ));
 
-            let mut snapshot = snapshot::<Bls<MinSig>>(9).encode().to_vec();
+            let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9).encode().to_vec();
             snapshot[0] = unsupported;
             assert!(matches!(
-                Snapshot::<Bls<MinSig>, Sha256Digest>::decode_cfg(
+                Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
                     snapshot,
                     &snapshot_config()
                 ),
@@ -1483,7 +1456,7 @@ mod tests {
 
         let mut genesis = Copying(&[0u8]);
         assert_eq!(
-            ProposalParent::<Arc<Vqc<Bls<MinSig>, Sha256Digest>>>::read_cfg(
+            ProposalParent::<Arc<Vqc<FnDsa<FnDsa1024>, Sha256Digest>>>::read_cfg(
                 &mut genesis,
                 &protocol,
             )
@@ -1493,7 +1466,7 @@ mod tests {
 
         let mut exact_without_certificate = Copying(&[1u8]);
         assert!(matches!(
-            ProposalParent::<Arc<Vqc<Bls<MinSig>, Sha256Digest>>>::read_cfg(
+            ProposalParent::<Arc<Vqc<FnDsa<FnDsa1024>, Sha256Digest>>>::read_cfg(
                 &mut exact_without_certificate,
                 &protocol,
             ),
@@ -1502,7 +1475,7 @@ mod tests {
 
         let mut unknown = Copying(&[2u8]);
         assert!(matches!(
-            ProposalParent::<Arc<Vqc<Bls<MinSig>, Sha256Digest>>>::read_cfg(
+            ProposalParent::<Arc<Vqc<FnDsa<FnDsa1024>, Sha256Digest>>>::read_cfg(
                 &mut unknown,
                 &protocol,
             ),
@@ -1589,7 +1562,7 @@ mod tests {
         }
         let next = changes.len() as u8;
         assert!(matches!(
-            Change::<Bls<MinSig>, Sha256Digest>::decode_cfg(Copying(&[next]), &config(4)),
+            Change::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(Copying(&[next]), &config(4)),
             Err(Error::InvalidEnum(tag)) if tag == next
         ));
 
@@ -1601,13 +1574,13 @@ mod tests {
             let encoded = effect.encode();
             assert_eq!(usize::from(encoded[0]), tag);
             assert_eq!(
-                DurableEffect::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &config(4))
+                DurableEffect::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &config(4))
                     .unwrap(),
                 effect
             );
         }
         assert!(matches!(
-            DurableEffect::<Bls<MinSig>, Sha256Digest>::decode_cfg(Copying(&[2]), &config(4)),
+            DurableEffect::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(Copying(&[2]), &config(4)),
             Err(Error::InvalidEnum(2))
         ));
 
@@ -1623,19 +1596,20 @@ mod tests {
             let encoded = publication.encode();
             assert_eq!(encoded[0], tag);
             assert_eq!(
-                Publication::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &config(4)).unwrap(),
+                Publication::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &config(4))
+                    .unwrap(),
                 publication
             );
         }
         assert!(matches!(
-            Publication::<Bls<MinSig>, Sha256Digest>::decode_cfg(Copying(&[3]), &config(4)),
+            Publication::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(Copying(&[3]), &config(4)),
             Err(Error::InvalidEnum(3))
         ));
     }
 
     #[test]
     fn snapshot_round_trips_every_state_field() {
-        let mut snapshot = snapshot::<Bls<MinSig>>(9);
+        let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9);
         snapshot.state.outbox.insert(EffectId(3), entry(3));
         snapshot
             .state
@@ -1665,37 +1639,40 @@ mod tests {
         let discharge = entry.discharges()[0];
         let overfull = OutboxEntry::new(entry.publication().clone(), vec![discharge, discharge]);
         assert!(matches!(
-            OutboxEntry::<Bls<MinSig>, Sha256Digest>::decode_cfg(overfull.encode(), &config(4)),
+            OutboxEntry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
+                overfull.encode(),
+                &config(4)
+            ),
             Err(Error::InvalidLength(2))
         ));
     }
 
     #[test]
     fn snapshot_bounds_reservations_and_publications_together() {
-        let mut snapshot = snapshot::<Bls<MinSig>>(9);
+        let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9);
         snapshot.state.outbox.insert(EffectId(1), entry(3));
         let mut config = snapshot_config();
         config.max_outbox = 1;
 
         assert!(matches!(
-            Snapshot::<Bls<MinSig>, Sha256Digest>::decode_cfg(snapshot.encode(), &config),
+            Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(snapshot.encode(), &config),
             Err(Error::InvalidLength(1))
         ));
     }
 
     #[test]
     fn snapshot_rejects_trailing_bytes() {
-        let mut encoded = snapshot::<Bls<MinSig>>(9).encode().to_vec();
+        let mut encoded = snapshot::<FnDsa<FnDsa1024>>(9).encode().to_vec();
         encoded.push(0);
         assert!(matches!(
-            Snapshot::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &snapshot_config()),
+            Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &snapshot_config()),
             Err(Error::ExtraData(1))
         ));
     }
 
     #[test]
     fn snapshot_rejects_unsorted_maps() {
-        let mut snapshot = snapshot::<Bls<MinSig>>(9);
+        let mut snapshot = snapshot::<FnDsa<FnDsa1024>>(9);
         let state = &mut snapshot.state;
         state.exits.insert(View::new(1), proof(1));
         state.exits.insert(View::new(2), proof(2));
@@ -1708,7 +1685,7 @@ mod tests {
         swapped.extend_from_slice(&encoded[second..]);
         swapped.extend_from_slice(&encoded[first..second]);
         assert!(matches!(
-            Snapshot::<Bls<MinSig>, Sha256Digest>::decode_cfg(swapped, &snapshot_config()),
+            Snapshot::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(swapped, &snapshot_config()),
             Err(Error::Invalid(_, "Keys must ascend"))
         ));
     }
@@ -1721,7 +1698,7 @@ mod tests {
             encoded.extend(publication);
             encoded.push(0);
             assert!(matches!(
-                DurableEffect::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &config(4)),
+                DurableEffect::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &config(4)),
                 Err(Error::InvalidLength(0))
             ));
         }
@@ -1733,10 +1710,10 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_artifact<V: Variant>(seed: u64, arm: u64) -> Arc<Artifact<Bls<V>, Sha256Digest>>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_artifact<V: Variant>(
+        seed: u64,
+        arm: u64,
+    ) -> Arc<Artifact<FnDsa<V>, Sha256Digest>> {
         Arc::new(match arm % 10 {
             0 => Artifact::TransactionBlock(generated(seed)),
             1 => Artifact::DaVote(generated(seed)),
@@ -1753,10 +1730,9 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_parent<V: Variant>(seed: u64) -> ProposalParent<Arc<Vqc<Bls<V>, Sha256Digest>>>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_parent<V: Variant>(
+        seed: u64,
+    ) -> ProposalParent<Arc<Vqc<FnDsa<V>, Sha256Digest>>> {
         if seed.is_multiple_of(2) {
             ProposalParent::Genesis
         } else {
@@ -1765,10 +1741,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_sign_request<V: Variant>(seed: u64) -> SignRequest<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_sign_request<V: Variant>(seed: u64) -> SignRequest<FnDsa<V>, Sha256Digest> {
         match seed % 6 {
             0 => SignRequest::TransactionBlock(generated(seed)),
             1 => SignRequest::DaVote(Arc::new(generated(seed))),
@@ -1789,19 +1762,18 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_timeout_artifacts<V: Variant>(seed: u64) -> ArtifactBatch<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_timeout_artifacts<V: Variant>(
+        seed: u64,
+    ) -> ArtifactBatch<FnDsa<V>, Sha256Digest> {
         let round = Round::new(Epoch::new(7), View::new(seed % 128 + 1));
         let signer = Participant::new((seed % 6) as u32);
         vec![
             Arc::new(Artifact::NoVote(
                 NoVote::new(
                     round,
-                    Attestation::<Bls<V>> {
+                    Attestation::<FnDsa<V>> {
                         signer,
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 )
                 .unwrap(),
@@ -1809,9 +1781,9 @@ mod tests {
             Arc::new(Artifact::Nullify(
                 Nullify::new(
                     round,
-                    NullifyAttestation::<Bls<V>> {
+                    NullifyAttestation::<FnDsa<V>> {
                         signer,
-                        signature: generated::<V::Signature>(seed.wrapping_add(1)).into(),
+                        signature: keys::signature::<V>(seed.wrapping_add(1)).into(),
                     },
                 )
                 .unwrap(),
@@ -1824,10 +1796,7 @@ mod tests {
     fn conformance_outbox_effect<V: Variant>(
         seed: u64,
         lane: u64,
-    ) -> DurableEffect<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    ) -> DurableEffect<FnDsa<V>, Sha256Digest> {
         match lane {
             0..=5 => DurableEffect::sign(conformance_sign_request(lane)),
             6 => {
@@ -1871,10 +1840,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    impl<V: Variant> DomainEvent<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    impl<V: Variant> DomainEvent<FnDsa<V>, Sha256Digest> {
         pub(crate) fn conformance(seed: u64, cursor: Cursor) -> Self {
             let lane = seed / 8 % 13;
             let retired = || vec![EffectId(lane + 1), EffectId(lane + 2)];
@@ -1991,7 +1957,7 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     fn conformance_leader<V: Variant>(
         profile: &Profile<Sha256Digest>,
-    ) -> LeaderBlock<Bls<V>, Sha256Digest> {
+    ) -> LeaderBlock<FnDsa<V>, Sha256Digest> {
         let protocol = profile.protocol();
         let round = Round::new(protocol.epoch(), View::new(1));
         let proposals = protocol
@@ -2023,10 +1989,7 @@ mod tests {
     fn conformance_finality_pair<V: Variant>(
         seed: u64,
         profile: &Profile<Sha256Digest>,
-    ) -> (ConformanceArtifact<Bls<V>>, ConformanceArtifact<Bls<V>>)
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    ) -> (ConformanceArtifact<FnDsa<V>>, ConformanceArtifact<FnDsa<V>>) {
         let leader = conformance_leader(profile);
         let protocol = profile.codec();
         let vote = VoteBody::for_leader(
@@ -2046,7 +2009,7 @@ mod tests {
         let lqc = Lqc::new(
             leader,
             tally,
-            generated::<aggregate::Signature<V>>(seed).into(),
+            vec![keys::signature(seed).into(); protocol.view_quorum()],
             protocol,
         )
         .unwrap();
@@ -2070,10 +2033,7 @@ mod tests {
     fn conformance_publication<V: Variant>(
         seed: u64,
         profile: &Profile<Sha256Digest>,
-    ) -> Publication<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    ) -> Publication<FnDsa<V>, Sha256Digest> {
         let signer = match profile.role() {
             Role::Validator(signer) => signer,
             Role::Observer => Participant::new(0),
@@ -2083,9 +2043,9 @@ mod tests {
                 let header = conformance_header(seed, ChainId::new(0));
                 let artifact = Arc::new(Artifact::TransactionBlock(SignedTransactionBlock::new(
                     header,
-                    Attestation::<Bls<V>> {
+                    Attestation::<FnDsa<V>> {
                         signer,
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 )));
                 Publication::broadcast(artifact)
@@ -2099,7 +2059,7 @@ mod tests {
                 let header = conformance_header(seed, chain);
                 let artifact = Arc::new(Artifact::DaCertificate(DaCertificate::new(
                     header,
-                    ThresholdCertificate::new(generated::<V::Signature>(seed)),
+                    keys::certificate(seed, 6),
                 )));
                 Publication::broadcast(artifact)
             }
@@ -2107,7 +2067,7 @@ mod tests {
                 let artifact = Arc::new(Artifact::Nullification(
                     Nullification::new(
                         Round::new(Epoch::new(7), View::new(1)),
-                        ThresholdCertificate::new(generated::<V::Signature>(seed)),
+                        keys::certificate(seed, 6),
                     )
                     .unwrap(),
                 ));
@@ -2119,9 +2079,9 @@ mod tests {
                     Arc::new(Artifact::NoVote(
                         NoVote::new(
                             round,
-                            Attestation::<Bls<V>> {
+                            Attestation::<FnDsa<V>> {
                                 signer,
-                                signature: generated::<V::Signature>(seed).into(),
+                                signature: keys::signature::<V>(seed).into(),
                             },
                         )
                         .unwrap(),
@@ -2129,9 +2089,9 @@ mod tests {
                     Arc::new(Artifact::Nullify(
                         Nullify::new(
                             round,
-                            NullifyAttestation::<Bls<V>> {
+                            NullifyAttestation::<FnDsa<V>> {
                                 signer,
-                                signature: generated::<V::Signature>(seed.wrapping_add(1)).into(),
+                                signature: keys::signature::<V>(seed.wrapping_add(1)).into(),
                             },
                         )
                         .unwrap(),
@@ -2144,9 +2104,9 @@ mod tests {
                 let block = conformance_leader(profile);
                 let signed = Arc::new(SignedLeaderBlock::new(
                     block,
-                    Attestation::<Bls<V>> {
+                    Attestation::<FnDsa<V>> {
                         signer,
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 ));
                 Publication::Propose(ProposalPublication::new(
@@ -2159,9 +2119,9 @@ mod tests {
                 let header = conformance_header(seed, ChainId::new(0));
                 let artifact = Arc::new(Artifact::DaVote(DaVote::new(
                     header,
-                    DaAttestation::<Bls<V>> {
+                    DaAttestation::<FnDsa<V>> {
                         signer,
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 )));
                 Publication::Send(Arc::from([SendRequest::new(Participant::new(0), artifact)]))
@@ -2173,12 +2133,10 @@ mod tests {
                     let header = conformance_header(seed.wrapping_add(u64::from(item)), chain);
                     let artifact = Arc::new(Artifact::DaVote(DaVote::new(
                         header,
-                        DaAttestation::<Bls<V>> {
+                        DaAttestation::<FnDsa<V>> {
                             signer,
-                            signature: generated::<V::Signature>(
-                                seed.wrapping_add(u64::from(item)),
-                            )
-                            .into(),
+                            signature: keys::signature::<V>(seed.wrapping_add(u64::from(item)))
+                                .into(),
                         },
                     )));
                     requests.push(SendRequest::new(Participant::new(item), artifact));
@@ -2192,10 +2150,7 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     fn conformance_snapshot<V: Variant>(
         seed: u64,
-    ) -> (Profile<Sha256Digest>, Snapshot<Bls<V>, Sha256Digest>)
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    ) -> (Profile<Sha256Digest>, Snapshot<FnDsa<V>, Sha256Digest>) {
         let lane = seed % 7;
         // Every publication lane binds its author. Only the transaction-block and nullification
         // lanes carry an artifact an observer may broadcast; the timeout, proposal, DA-certificate,
@@ -2259,14 +2214,10 @@ mod tests {
         }
 
         let proof = Arc::new(Artifact::Nullification(
-            Nullification::new(
-                round,
-                ThresholdCertificate::new(generated(seed.wrapping_add(2))),
-            )
-            .unwrap(),
+            Nullification::new(round, keys::certificate(seed.wrapping_add(2), 6)).unwrap(),
         ));
         let publication = conformance_publication(seed, &profile);
-        let discharges = Machine::<Sha256, Bls<V>>::new(profile.clone())
+        let discharges = Machine::<Sha256, FnDsa<V>>::new(profile.clone())
             .discharges(&publication)
             .unwrap();
         state
@@ -2296,9 +2247,9 @@ mod tests {
             let block = conformance_leader(&profile);
             let artifact = Arc::new(Artifact::LeaderBlock(SignedLeaderBlock::new(
                 block,
-                Attestation::<Bls<V>> {
+                Attestation::<FnDsa<V>> {
                     signer: Participant::new(1),
-                    signature: generated::<V::Signature>(seed).into(),
+                    signature: keys::signature::<V>(seed).into(),
                 },
             )));
             state.local.insert(artifact.id::<Sha256>(), artifact);
@@ -2310,10 +2261,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_snapshot_bytes<V: Variant>(seed: u64) -> Vec<u8>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_snapshot_bytes<V: Variant>(seed: u64) -> Vec<u8> {
         let (profile, snapshot) = conformance_snapshot::<V>(seed);
         let encoded = snapshot.encode();
         let decoded =
@@ -2324,7 +2272,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    const fn artifact_arm<V: Variant>(artifact: &Artifact<Bls<V>, Sha256Digest>) -> u16 {
+    const fn artifact_arm<V: Variant>(artifact: &Artifact<FnDsa<V>, Sha256Digest>) -> u16 {
         1 << match artifact {
             Artifact::TransactionBlock(_) => 0,
             Artifact::DaVote(_) => 1,
@@ -2340,7 +2288,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    const fn sign_request_arm<V: Variant>(request: &SignRequest<Bls<V>, Sha256Digest>) -> u8 {
+    const fn sign_request_arm<V: Variant>(request: &SignRequest<FnDsa<V>, Sha256Digest>) -> u8 {
         1 << match request {
             SignRequest::TransactionBlock(_) => 0,
             SignRequest::DaVote(_) => 1,
@@ -2352,7 +2300,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn publication_arm<V: Variant>(publication: &Publication<Bls<V>, Sha256Digest>) -> u8 {
+    fn publication_arm<V: Variant>(publication: &Publication<FnDsa<V>, Sha256Digest>) -> u8 {
         match publication {
             Publication::Broadcast(artifacts) if artifacts.len() == 1 => 1 << 2,
             Publication::Broadcast(_) => 1 << 3,
@@ -2363,7 +2311,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn sign_arms<V: Variant>(effect: &SignEffect<Bls<V>, Sha256Digest>, requests: &mut u8) -> u8 {
+    fn sign_arms<V: Variant>(effect: &SignEffect<FnDsa<V>, Sha256Digest>, requests: &mut u8) -> u8 {
         for request in effect.requests() {
             *requests |= sign_request_arm(request);
         }
@@ -2376,7 +2324,7 @@ mod tests {
 
     #[cfg(feature = "arbitrary")]
     fn effect_arms<V: Variant>(
-        effect: &DurableEffect<Bls<V>, Sha256Digest>,
+        effect: &DurableEffect<FnDsa<V>, Sha256Digest>,
         requests: &mut u8,
     ) -> u8 {
         match effect {
@@ -2395,9 +2343,7 @@ mod tests {
         let mut view_certificates = 0u16;
         let mut forwarded = 0u16;
         for seed in 0..128 {
-            match DomainEvent::<Bls<MinPk>, Sha256Digest>::conformance(seed, Cursor(seed + 1))
-                .change()
-            {
+            match DomainEvent::<FnDsa, Sha256Digest>::conformance(seed, Cursor(seed + 1)).change() {
                 Change::GenerationAdvanced(_) => changes |= 1 << 0,
                 Change::OutboxQueued { effect, .. } => {
                     changes |= 1 << 1;
@@ -2442,7 +2388,7 @@ mod tests {
         let mut publication_discharges = 0u8;
         let mut state_owners = 0u8;
         for seed in 0..128 {
-            let (profile, snapshot) = conformance_snapshot::<MinPk>(seed);
+            let (profile, snapshot) = conformance_snapshot::<FnDsa512>(seed);
             roles |= match snapshot.role {
                 Role::Observer => 1,
                 Role::Validator(_) => 1 << 1,
@@ -2498,21 +2444,21 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    struct SnapshotMinPkConformance;
+    struct SnapshotFnDsa512Conformance;
     #[cfg(feature = "arbitrary")]
-    struct SnapshotMinSigConformance;
+    struct SnapshotFnDsa1024Conformance;
 
     #[cfg(feature = "arbitrary")]
-    impl Conformance for SnapshotMinPkConformance {
+    impl Conformance for SnapshotFnDsa512Conformance {
         async fn commit(seed: u64) -> Vec<u8> {
-            conformance_snapshot_bytes::<MinPk>(seed)
+            conformance_snapshot_bytes::<FnDsa512>(seed)
         }
     }
 
     #[cfg(feature = "arbitrary")]
-    impl Conformance for SnapshotMinSigConformance {
+    impl Conformance for SnapshotFnDsa1024Conformance {
         async fn commit(seed: u64) -> Vec<u8> {
-            conformance_snapshot_bytes::<MinSig>(seed)
+            conformance_snapshot_bytes::<FnDsa1024>(seed)
         }
     }
 
@@ -2533,14 +2479,9 @@ mod tests {
         .unwrap();
         let signed = SignedTransactionBlock::new(
             header.clone(),
-            Attestation::<Bls<MinSig>> {
+            Attestation::<FnDsa<FnDsa1024>> {
                 signer: Participant::new(0),
-                signature: sign_message::<MinSig>(
-                    &Private::new(Scalar::from_u64(3)),
-                    b"_COMMONWARE_CONSENSUS_MULTIMMIT_CODEC_TEST",
-                    b"block",
-                )
-                .into(),
+                signature: keys::signature(3).into(),
             },
         );
         let carry = OrdinaryCarry {
@@ -2566,30 +2507,37 @@ mod tests {
         let encoded = carry.encode();
         assert_eq!(encoded.len(), carry.encode_size());
         let decoded =
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg).unwrap();
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded.clone(), &cfg)
+                .unwrap();
         assert_eq!(decoded, carry);
 
         // Tightened carry_chains rejects > carry_chains.
         let mut tight_chains = cfg;
         tight_chains.carry_chains = 1;
         assert!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &tight_chains)
-                .is_err()
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
+                encoded.clone(),
+                &tight_chains
+            )
+            .is_err()
         );
 
         // Tightened carry_horizon rejects > carry_horizon.
         let mut tight_horizon = cfg;
         tight_horizon.carry_horizon = 1;
         assert!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded.clone(), &tight_horizon)
-                .is_err()
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
+                encoded.clone(),
+                &tight_horizon
+            )
+            .is_err()
         );
 
         // Tightened carry_produced rejects > carry_produced.
         let mut tight_produced = cfg;
         tight_produced.carry_produced = 1;
         assert!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(
                 encoded.clone(),
                 &tight_produced
             )
@@ -2599,38 +2547,36 @@ mod tests {
         // Zeroed bounds (observer / open-ended / opening) reject non-empty carry and accept empty.
         let zero_cfg = snapshot_config();
         assert!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(encoded, &zero_cfg).is_err()
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(encoded, &zero_cfg)
+                .is_err()
         );
-        let empty = OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::default();
+        let empty = OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::default();
         assert_eq!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(empty.encode(), &zero_cfg)
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(empty.encode(), &zero_cfg)
                 .unwrap(),
             empty
         );
 
         // Empty inner height map for a chain is rejected (1..=carry_horizon).
-        let empty_chain = OrdinaryCarry::<Bls<MinSig>, Sha256Digest> {
+        let empty_chain = OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest> {
             choices: BTreeMap::from([(ChainId::new(0), BTreeMap::new())]),
             produced: BTreeMap::new(),
         };
         assert!(
-            OrdinaryCarry::<Bls<MinSig>, Sha256Digest>::decode_cfg(empty_chain.encode(), &cfg)
+            OrdinaryCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode_cfg(empty_chain.encode(), &cfg)
                 .is_err()
         );
 
         // Invalid ProducedCarry enum tag is rejected.
         let bad_tag = bytes::Bytes::from_static(&[2]);
         assert!(matches!(
-            ProducedCarry::<Bls<MinSig>, Sha256Digest>::decode(bad_tag),
+            ProducedCarry::<FnDsa<FnDsa1024>, Sha256Digest>::decode(bad_tag),
             Err(Error::InvalidEnum(2))
         ));
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_carry<V: Variant>(seed: u64) -> OrdinaryCarry<Bls<V>, Sha256Digest>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_carry<V: Variant>(seed: u64) -> OrdinaryCarry<FnDsa<V>, Sha256Digest> {
         let mut carry = OrdinaryCarry::default();
         if !seed.is_multiple_of(5) {
             let chains = (seed % 3 + 1) as u32;
@@ -2662,9 +2608,9 @@ mod tests {
                 let header = conformance_header(seed, ChainId::new(0));
                 let signed = SignedTransactionBlock::new(
                     header.clone(),
-                    Attestation::<Bls<V>> {
+                    Attestation::<FnDsa<V>> {
                         signer: Participant::new(0),
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 );
                 carry
@@ -2692,9 +2638,9 @@ mod tests {
                 .unwrap();
                 let signed = SignedTransactionBlock::new(
                     native,
-                    Attestation::<Bls<V>> {
+                    Attestation::<FnDsa<V>> {
                         signer: Participant::new(0),
-                        signature: generated::<V::Signature>(seed).into(),
+                        signature: keys::signature::<V>(seed).into(),
                     },
                 );
                 carry
@@ -2710,10 +2656,7 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    fn conformance_carry_bytes<V: Variant>(seed: u64) -> Vec<u8>
-    where
-        V::Signature: for<'a> Arbitrary<'a>,
-    {
+    fn conformance_carry_bytes<V: Variant>(seed: u64) -> Vec<u8> {
         let carry = conformance_carry::<V>(seed);
         let encoded = carry.encode();
         let decoded =
@@ -2728,7 +2671,7 @@ mod tests {
         let mut produced_arms = 0u8;
         let mut choice_states = 0u8;
         for seed in 0..128 {
-            let carry = conformance_carry::<MinPk>(seed);
+            let carry = conformance_carry::<FnDsa512>(seed);
             choice_states |= if carry.choices.is_empty() { 1 } else { 1 << 1 };
             for entry in carry.produced.values() {
                 produced_arms |= match entry {
@@ -2745,29 +2688,29 @@ mod tests {
     }
 
     #[cfg(feature = "arbitrary")]
-    struct OrdinaryCarryMinPkConformance;
+    struct OrdinaryCarryFnDsa512Conformance;
     #[cfg(feature = "arbitrary")]
-    struct OrdinaryCarryMinSigConformance;
+    struct OrdinaryCarryFnDsa1024Conformance;
 
     #[cfg(feature = "arbitrary")]
-    impl Conformance for OrdinaryCarryMinPkConformance {
+    impl Conformance for OrdinaryCarryFnDsa512Conformance {
         async fn commit(seed: u64) -> Vec<u8> {
-            conformance_carry_bytes::<MinPk>(seed)
+            conformance_carry_bytes::<FnDsa512>(seed)
         }
     }
 
     #[cfg(feature = "arbitrary")]
-    impl Conformance for OrdinaryCarryMinSigConformance {
+    impl Conformance for OrdinaryCarryFnDsa1024Conformance {
         async fn commit(seed: u64) -> Vec<u8> {
-            conformance_carry_bytes::<MinSig>(seed)
+            conformance_carry_bytes::<FnDsa1024>(seed)
         }
     }
 
     #[cfg(feature = "arbitrary")]
     commonware_conformance::conformance_tests! {
-        SnapshotMinPkConformance => 128,
-        SnapshotMinSigConformance => 128,
-        OrdinaryCarryMinPkConformance => 128,
-        OrdinaryCarryMinSigConformance => 128,
+        SnapshotFnDsa512Conformance => 128,
+        SnapshotFnDsa1024Conformance => 128,
+        OrdinaryCarryFnDsa512Conformance => 128,
+        OrdinaryCarryFnDsa1024Conformance => 128,
     }
 }

@@ -33,7 +33,7 @@ use crate::{
             },
             view::ViewTimer,
         },
-        mocks::{Bls, Committee},
+        mocks::{Committee, FnDsa},
         storage::{JournalConfig, JournalRecord},
         types::{
             Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, LeaderBlock,
@@ -44,7 +44,7 @@ use crate::{
     types::{Height, Participant, Round, View, ViewDelta},
 };
 use commonware_codec::{Decode as _, Encode as _, EncodeSize as _};
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_parallel::Sequential;
 use commonware_runtime::buffer::paged::{self, CacheRef};
 use commonware_utils::{NZUsize, test_rng};
@@ -58,14 +58,13 @@ use std::{
 fn publication_signature_references_cover_every_shape() {
     let machine = Machine::new(Harness::validator(0).participants(6).profile());
     let view = View::new(1);
-    let own: Arc<Artifact<Bls<MinPk>, Digest>> =
-        Arc::new(Artifact::NoVote(no_vote(&machine, view, 0)));
-    let foreign: Arc<Artifact<Bls<MinPk>, Digest>> =
+    let own: Arc<Artifact<FnDsa, Digest>> = Arc::new(Artifact::NoVote(no_vote(&machine, view, 0)));
+    let foreign: Arc<Artifact<FnDsa, Digest>> =
         Arc::new(Artifact::NoVote(no_vote(&machine, view, 1)));
-    let aggregate: Arc<Artifact<Bls<MinPk>, Digest>> = Arc::new(Artifact::Nullification(
+    let aggregate: Arc<Artifact<FnDsa, Digest>> = Arc::new(Artifact::Nullification(
         symbolic_nullification(&machine, view, 7),
     ));
-    let publications = |artifact: Arc<Artifact<Bls<MinPk>, Digest>>| {
+    let publications = |artifact: Arc<Artifact<FnDsa, Digest>>| {
         [
             ("Broadcast", Publication::broadcast(Arc::clone(&artifact))),
             (
@@ -300,7 +299,7 @@ fn durable_broadcast_replays_with_stable_id() {
         Some(&Publication::broadcast(Arc::new(artifact.clone())))
     );
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(Harness::observer().profile(), before).unwrap();
+        Machine::<Sha256, FnDsa>::restore(Harness::observer().profile(), before).unwrap();
     for event in job.events() {
         restored.replay(event.clone()).unwrap();
     }
@@ -332,7 +331,7 @@ fn durable_broadcast_replays_with_stable_id() {
 
     assert!(restored.live_snapshot_for_test().outbox().contains_key(&id));
 
-    let mut restarted = Machine::<Sha256, Bls<MinPk>>::restore(
+    let mut restarted = Machine::<Sha256, FnDsa>::restore(
         Harness::observer().profile(),
         restored.live_snapshot_for_test(),
     )
@@ -374,7 +373,7 @@ fn replayed_durable_prefix_advances_the_acknowledged_cursor() {
         .unwrap();
     let job = reserved.persist_job();
 
-    let mut replayed = Machine::<Sha256, Bls<MinPk>>::restore(profile, before).unwrap();
+    let mut replayed = Machine::<Sha256, FnDsa>::restore(profile, before).unwrap();
     for event in job.events() {
         replayed.replay(event.clone()).unwrap();
     }
@@ -409,21 +408,20 @@ fn restore_rejects_mismatched_publication_obligation_rows() {
     let with_discharge =
         |until| OutboxEntry::new(publication.clone(), vec![Discharge::new(0, until)]);
     let mut wrong_family =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), canonical.clone()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), canonical.clone()).unwrap();
     wrong_family.durable.state.outbox.insert(
         effect,
         with_discharge(DischargeKind::ExitReplacedAfter { view: View::new(1) }),
     );
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             wrong_family.live_snapshot_for_test()
         )),
         SnapshotReason::Obligation
     );
 
-    let mut wrong_object =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), canonical).unwrap();
+    let mut wrong_object = Machine::<Sha256, FnDsa>::restore(profile.clone(), canonical).unwrap();
     wrong_object.durable.state.outbox.insert(
         effect,
         with_discharge(DischargeKind::BlockCertifiedAtLeast {
@@ -432,7 +430,7 @@ fn restore_rejects_mismatched_publication_obligation_rows() {
         }),
     );
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile,
             wrong_object.live_snapshot_for_test()
         )),
@@ -790,7 +788,7 @@ fn forwarding_requires_both_enqueue_and_local_signature_coverage() {
         let forwarded = machine.verify(&observed, true, Until::CursorAdvance);
         let directive = forwarded.persist_directive();
         assert!(directive.job.previous() >= signature.last_cursor());
-        let contains_proof = |job: &DurableJob<Bls<MinPk>, Digest>| {
+        let contains_proof = |job: &DurableJob<FnDsa, Digest>| {
             job.request()
                 .broadcast_one()
                 .is_some_and(|artifact| artifact.as_ref() == &proof)
@@ -931,7 +929,7 @@ fn generation_ack_reissues_only_recovered_publications() {
     let current = staged.persist_job();
     assert!(current.last_cursor() > generation.last_cursor());
     let replayed = restored.persist(&generation, Until::Step);
-    let proposals = |step: &crate::multimmit::machine::input::Step<Bls<MinPk>, Digest>| {
+    let proposals = |step: &crate::multimmit::machine::input::Step<FnDsa, Digest>| {
         step.capabilities()
             .iter()
             .filter_map(durable_job)
@@ -1083,7 +1081,7 @@ fn observer_cannot_reserve_signing() {
 
 #[test]
 fn replay_rejects_forwarding_an_artifact_that_is_not_an_exit_certificate() {
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(Harness::observer().profile());
+    let machine = Machine::<Sha256, FnDsa>::new(Harness::observer().profile());
     let snapshot = machine.live_snapshot_for_test();
     let mut restored = Machine::restore(Harness::observer().profile(), snapshot).unwrap();
     let cursor = Cursor::zero().next().unwrap();
@@ -1108,10 +1106,9 @@ fn replay_rejects_forwarding_an_artifact_that_is_not_an_exit_certificate() {
 fn replay_rejects_unauthorized_local_da_certificates() {
     for role in [Role::Observer, Role::Validator(Participant::new(0))] {
         let profile = Harness::builder(role).participants(6).profile();
-        let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+        let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
         let mut restored =
-            Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test())
-                .unwrap();
+            Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
         let epoch = restored.profile().protocol().epoch();
         let genesis = restored.profile().protocol().genesis().tips()[1];
         let header = TransactionBlockHeader::new(
@@ -1144,9 +1141,9 @@ fn replay_rejects_unauthorized_local_da_certificates() {
 #[test]
 fn replay_rejects_a_certificate_for_a_chain_outside_the_epoch() {
     let profile = Harness::observer().profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let epoch = restored.profile().protocol().epoch();
     let chains = restored.profile().codec().chains();
     let header = TransactionBlockHeader::new(
@@ -1178,7 +1175,7 @@ fn replay_rejects_a_certificate_for_a_chain_outside_the_epoch() {
 fn snapshot_bounds_every_reserved_da_vote_by_its_safety_height() {
     let role = Role::Validator(Participant::new(0));
     let profile = Harness::builder(role).participants(6).profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let epoch = machine.profile().protocol().epoch();
     let genesis = machine.profile().protocol().genesis().tips()[1];
     let first = TransactionBlockHeader::new(
@@ -1216,18 +1213,18 @@ fn snapshot_bounds_every_reserved_da_vote_by_its_safety_height() {
 
     // The later vote in the run is above the chain's durable safety height.
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             snapshot(1)
         )),
         SnapshotReason::Effect
     );
-    Machine::<Sha256, Bls<MinPk>>::restore(profile, snapshot(2)).unwrap();
+    Machine::<Sha256, FnDsa>::restore(profile, snapshot(2)).unwrap();
 }
 
 #[test]
 fn observer_replay_rejects_queued_signing_authority() {
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(Harness::observer().profile());
+    let machine = Machine::<Sha256, FnDsa>::new(Harness::observer().profile());
     let snapshot = machine.live_snapshot_for_test();
     let mut restored = Machine::restore(Harness::observer().profile(), snapshot).unwrap();
     let proposed = leader(&restored, 1);
@@ -1254,7 +1251,7 @@ fn observer_replay_rejects_queued_signing_authority() {
 #[test]
 fn replay_requires_view_advance_proof_to_be_retained_and_forwarded() {
     let profile = Harness::observer().participants(6).profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let proof =
         Artifact::Nullification(symbolic_nullification(&restored, View::new(1), 0)).id::<Sha256>();
@@ -1299,7 +1296,7 @@ fn replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor() {
         },
     );
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
 
     assert_eq!(
         transition_reason(restored.replay(floor)),
@@ -1353,7 +1350,7 @@ fn replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor() {
     let alternate_id = alternate.id::<Sha256>();
     assert_ne!(alternate_id, anchor_id);
 
-    let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(
+    let mut restored = Machine::<Sha256, FnDsa>::restore(
         machine.profile().clone(),
         machine.live_snapshot_for_test(),
     )
@@ -1398,11 +1395,8 @@ fn replay_requires_the_views_first_vqc_forwarding_before_a_current_lqc_floor() {
             .map(|artifact| artifact.id::<Sha256>()),
         Some(anchor_id),
     );
-    Machine::<Sha256, Bls<MinPk>>::restore(
-        machine.profile().clone(),
-        restored.live_snapshot_for_test(),
-    )
-    .unwrap();
+    Machine::<Sha256, FnDsa>::restore(machine.profile().clone(), restored.live_snapshot_for_test())
+        .unwrap();
 }
 
 #[test]
@@ -1415,7 +1409,7 @@ fn proposal_may_repeat_its_exact_parent_after_forwarding() {
     let parent = view_one_vqc(&machine);
     let request = proposal_request_with_parent(&machine, View::new(2), parent.clone());
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
 
     let forwarding_cursor = Cursor::zero().next().unwrap();
     restored
@@ -1468,11 +1462,9 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
             assert_ne!(alternate.id::<Sha256>(), parent.id::<Sha256>());
             alternate
         };
-        let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(
-            profile.clone(),
-            machine.live_snapshot_for_test(),
-        )
-        .unwrap();
+        let mut restored =
+            Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
+                .unwrap();
 
         let forwarding_cursor = Cursor::zero().next().unwrap();
         restored
@@ -1517,8 +1509,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
         )));
 
         // A snapshot retains the proof, but retired forwarding provenance is volatile.
-        let mut recovered =
-            Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), snapshot).unwrap();
+        let mut recovered = Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot).unwrap();
         recovered.step(Input::RecoveryComplete).unwrap();
         let recovered_request = recovered
             .views
@@ -1543,7 +1534,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
                 },
             ))
             .unwrap();
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), restored.live_snapshot_for_test())
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), restored.live_snapshot_for_test())
             .unwrap();
         let signed_cursor = proposal_cursor.next().unwrap();
         let publication = EffectId::from_cursor(signed_cursor);
@@ -1565,8 +1556,7 @@ fn proposal_parent_forwarding_provenance_survives_retirement() {
         );
         assert!(restored.durable.state.local.contains_key(&parent_id));
         let recovered =
-            Machine::<Sha256, Bls<MinPk>>::restore(profile, restored.live_snapshot_for_test())
-                .unwrap();
+            Machine::<Sha256, FnDsa>::restore(profile, restored.live_snapshot_for_test()).unwrap();
         assert_eq!(recovered.durable.effect_ids, restored.durable.effect_ids);
         assert_eq!(
             recovered.durable.artifact_references,
@@ -1585,7 +1575,7 @@ fn replay_bounds_forwarded_certificate_outbox_growth() {
         .participants(6)
         .resources(limits)
         .profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let first = Arc::new(Artifact::Nullification(symbolic_nullification(
         &restored,
@@ -1637,7 +1627,7 @@ fn replay_accepts_reordered_future_exit_forwarding() {
         .participants(6)
         .resources(limits)
         .profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let mut cursor = Cursor::zero();
 
@@ -1732,15 +1722,14 @@ fn successor_forwarding_reuses_retired_artifact_capacity() {
     assert_eq!(machine.durable.state.outbox.len(), 8);
     assert_eq!(machine.durable.artifact_references.len(), 8);
 
-    let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), acknowledged).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile.clone(), acknowledged).unwrap();
     for event in forwarding.events().iter().cloned() {
         restored.replay(event).unwrap();
     }
     assert!(restored.durable.state.nullification_forwarded(View::new(2)));
     assert_eq!(restored.durable.state.outbox.len(), 8);
     assert_eq!(restored.durable.artifact_references.len(), 8);
-    Machine::<Sha256, Bls<MinPk>>::restore(profile, restored.live_snapshot_for_test()).unwrap();
+    Machine::<Sha256, FnDsa>::restore(profile, restored.live_snapshot_for_test()).unwrap();
 }
 
 #[test]
@@ -1753,7 +1742,7 @@ fn replay_bounds_locally_created_view_certificates() {
         .participants(6)
         .resources(limits)
         .profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let mut cursor = Cursor::zero();
     for view in 1..=9 {
@@ -1794,7 +1783,7 @@ fn replay_bounds_locally_created_view_certificates() {
 fn checkpoint_cut_retained_artifacts_list_each_holder_and_dedupe_by_id() {
     let mut machine = Machine::new(Harness::validator(0).participants(6).profile());
     let view = View::new(2);
-    let nullification: Arc<Artifact<Bls<MinPk>, Digest>> = Arc::new(Artifact::Nullification(
+    let nullification: Arc<Artifact<FnDsa, Digest>> = Arc::new(Artifact::Nullification(
         symbolic_nullification(&machine, view, 0),
     ));
     // The same certificate is both forwarded and the view's exit proof, held by separate
@@ -1840,7 +1829,7 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
         .participants(6)
         .resources(limits)
         .profile();
-    let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     let mut restored = Machine::restore(profile.clone(), machine.live_snapshot_for_test()).unwrap();
     let mut forwarded_cursor = Cursor::zero();
     for view in 2..=9 {
@@ -1894,7 +1883,7 @@ fn replay_and_restore_count_signing_reservations_with_retained_artifacts() {
         applied,
     );
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(profile, snapshot)),
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot)),
         SnapshotReason::Bounds
     );
 }
@@ -1913,7 +1902,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         round: Round::new(epoch, view),
     };
 
-    let queued = |cursor: Cursor, request: &SignRequest<Bls<MinPk>, Digest>| {
+    let queued = |cursor: Cursor, request: &SignRequest<FnDsa, Digest>| {
         DomainEvent::new(
             epoch,
             cursor,
@@ -1925,7 +1914,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
     };
     let first = Cursor::zero().next().unwrap();
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), machine.live_snapshot_for_test())
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
             .unwrap();
     restored.replay(queued(first, &vote_request)).unwrap();
     restored
@@ -1933,7 +1922,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         .unwrap();
 
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), machine.live_snapshot_for_test())
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
             .unwrap();
     restored.replay(queued(first, &nullify_request)).unwrap();
     assert_eq!(
@@ -1941,8 +1930,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         TransitionReason::ViewState
     );
 
-    let snapshot = |reserved: &[&SignRequest<Bls<MinPk>, Digest>],
-                    local: &[Artifact<Bls<MinPk>, Digest>]| {
+    let snapshot = |reserved: &[&SignRequest<FnDsa, Digest>], local: &[Artifact<FnDsa, Digest>]| {
         let mut applied = machine.durable.state.clone();
         for request in reserved {
             applied.cursor = applied.cursor.next().unwrap();
@@ -1959,7 +1947,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         Snapshot::new(epoch, role, applied)
     };
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             snapshot(&[&nullify_request, &vote_request], &[])
         )),
@@ -1969,22 +1957,22 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
     // Every durable form of vote-then-nullify restores, whatever map order observes it in.
     let local_vote = Artifact::Vote(vote);
     let local_nullify = Artifact::Nullify(nullify(&machine, view, signer.get()));
-    Machine::<Sha256, Bls<MinPk>>::restore(
+    Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
         snapshot(&[&vote_request, &nullify_request], &[]),
     )
     .unwrap();
-    Machine::<Sha256, Bls<MinPk>>::restore(
+    Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
         snapshot(&[&nullify_request], core::slice::from_ref(&local_vote)),
     )
     .unwrap();
-    Machine::<Sha256, Bls<MinPk>>::restore(
+    Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
         snapshot(&[&vote_request], core::slice::from_ref(&local_nullify)),
     )
     .unwrap();
-    Machine::<Sha256, Bls<MinPk>>::restore(
+    Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
         snapshot(&[], &[local_vote.clone(), local_nullify.clone()]),
     )
@@ -2002,7 +1990,7 @@ fn replay_rejects_a_vote_after_a_local_nullify() {
         .insert(view, Arc::clone(&exit));
     exited.exits.insert(view, exit);
     exited.view = view.next();
-    Machine::<Sha256, Bls<MinPk>>::restore(profile, Snapshot::new(epoch, role, exited)).unwrap();
+    Machine::<Sha256, FnDsa>::restore(profile, Snapshot::new(epoch, role, exited)).unwrap();
 }
 
 #[test]
@@ -2039,10 +2027,7 @@ fn recovered_timeout_publication_requires_the_exact_artifact_pair() {
             applied,
         );
         assert_eq!(
-            snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
-                profile.clone(),
-                snapshot
-            )),
+            snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot)),
             SnapshotReason::Effect
         );
     }
@@ -2057,10 +2042,10 @@ fn observer_fixture() -> (Profile<Digest>, TestMachine) {
 /// Restores `state` as an observer snapshot and returns the snapshot check it fails.
 fn observer_restore_reason(
     profile: Profile<Digest>,
-    state: DurableState<Bls<MinPk>, Digest>,
+    state: DurableState<FnDsa, Digest>,
 ) -> SnapshotReason {
     let snapshot = Snapshot::new(profile.protocol().epoch(), Role::Observer, state);
-    snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(profile, snapshot))
+    snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot))
 }
 
 #[test]
@@ -2141,10 +2126,9 @@ fn snapshot_rejects_a_proposal_anchor_that_is_not_a_vqc() {
 
 #[test]
 fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
-    let committee = Committee::<Bls<MinPk>>::builder(7, 6).build();
+    let committee = Committee::<FnDsa>::builder(7, 6).build();
     let profile =
-        Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, Tuning::default())
-            .unwrap();
+        Profile::new::<FnDsa>(committee.config.clone(), Role::Observer, Tuning::default()).unwrap();
     let certificate = committee.lqc(View::new(1));
     let mut state = TestMachine::new(profile.clone()).durable.state;
     state.view = View::new(3);
@@ -2157,10 +2141,9 @@ fn snapshot_checks_the_signing_floor_against_the_proposal_anchor() {
     let restore = |state| {
         let snapshot = Snapshot::new(profile.protocol().epoch(), Role::Observer, state);
         let config = SnapshotCodecConfig::from_profile(&profile);
-        let decoded =
-            Snapshot::<Bls<MinPk>, Digest>::decode_cfg(snapshot.encode(), &config).unwrap();
+        let decoded = Snapshot::<FnDsa, Digest>::decode_cfg(snapshot.encode(), &config).unwrap();
         assert_eq!(snapshot, decoded);
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), decoded)
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), decoded)
     };
     restore(state.clone()).unwrap();
 
@@ -2263,9 +2246,9 @@ fn snapshot_written_under_a_larger_retention_restores_and_compacts_on_exit() {
 /// emission order and appending its events to `journal`. Returns every other capability.
 fn drive_journaled(
     machine: &mut TestMachine,
-    capabilities: Vec<Capability<Bls<MinPk>, Digest>>,
-    journal: &mut Vec<DomainEvent<Bls<MinPk>, Digest>>,
-) -> Vec<Capability<Bls<MinPk>, Digest>> {
+    capabilities: Vec<Capability<FnDsa, Digest>>,
+    journal: &mut Vec<DomainEvent<FnDsa, Digest>>,
+) -> Vec<Capability<FnDsa, Digest>> {
     let mut sink = PersistSink::default();
     let emitted = machine.drain(&mut sink, capabilities, Until::Step);
     journal.extend(sink.events);
@@ -2273,7 +2256,7 @@ fn drive_journaled(
 }
 
 /// Returns the timer `effects` armed for `view`.
-fn view_timer(effects: &[Capability<Bls<MinPk>, Digest>], view: View) -> ViewTimer {
+fn view_timer(effects: &[Capability<FnDsa, Digest>], view: View) -> ViewTimer {
     effects
         .iter()
         .rev()
@@ -2288,9 +2271,9 @@ fn view_timer(effects: &[Capability<Bls<MinPk>, Digest>], view: View) -> ViewTim
 
 /// Returns the timeout signing choice `effects` released for `view`, if any.
 fn timeout_job(
-    effects: &[Capability<Bls<MinPk>, Digest>],
+    effects: &[Capability<FnDsa, Digest>],
     view: View,
-) -> Option<DurableJob<Bls<MinPk>, Digest>> {
+) -> Option<DurableJob<FnDsa, Digest>> {
     effects.iter().find_map(|effect| {
         durable_job(effect)
             .filter(|job| {
@@ -2307,11 +2290,11 @@ fn timeout_job(
 /// Completes the timeout signing choice `job` for `view` with `signer`'s no-vote and nullify.
 fn sign_timeout(
     machine: &mut TestMachine,
-    job: &DurableJob<Bls<MinPk>, Digest>,
+    job: &DurableJob<FnDsa, Digest>,
     view: View,
     signer: u32,
-    journal: &mut Vec<DomainEvent<Bls<MinPk>, Digest>>,
-) -> Vec<Capability<Bls<MinPk>, Digest>> {
+    journal: &mut Vec<DomainEvent<FnDsa, Digest>>,
+) -> Vec<Capability<FnDsa, Digest>> {
     let artifacts = vec![
         Arc::new(Artifact::NoVote(no_vote(machine, view, signer))),
         Arc::new(Artifact::Nullify(nullify(machine, view, signer))),
@@ -2330,8 +2313,8 @@ fn sign_timeout(
 fn exit_view_by_vqc(
     machine: &mut TestMachine,
     view: View,
-    journal: &mut Vec<DomainEvent<Bls<MinPk>, Digest>>,
-) -> Vec<Capability<Bls<MinPk>, Digest>> {
+    journal: &mut Vec<DomainEvent<FnDsa, Digest>>,
+) -> Vec<Capability<FnDsa, Digest>> {
     let proposed = leader(machine, view.get());
     let messages = view_messages(machine, &proposed, &[0, 2, 3, 4, 5], &[]);
     let certificate = vqc(machine, proposed, &messages);
@@ -2482,7 +2465,7 @@ fn validator_publishing_every_timeout_restores_under_a_smaller_retention() {
 
     // A retention of 8 keeps more own messages outstanding than a retention of 2 would hold.
     assert_eq!(machine.retired_view(), View::new(4));
-    let lowered_steady_state = Machine::<Sha256, Bls<MinPk>>::new(lowered.clone())
+    let lowered_steady_state = Machine::<Sha256, FnDsa>::new(lowered.clone())
         .obligation_family_bounds()
         .own_messages;
     assert!(own_message_discharges(&machine) > lowered_steady_state);
@@ -2566,7 +2549,7 @@ fn replay_bounds_a_view_advance_floor_between_the_retired_and_exited_views() {
         (View::new(4), false),
     ] {
         let mut restored =
-            Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), base.clone()).unwrap();
+            Machine::<Sha256, FnDsa>::restore(profile.clone(), base.clone()).unwrap();
         for event in &journal[..position] {
             restored.replay(event.clone()).unwrap();
         }
@@ -2607,13 +2590,13 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     valid.exits.insert(View::new(1), proof);
     let snapshot =
         |state| Snapshot::new(machine.profile().protocol().epoch(), Role::Observer, state);
-    Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), snapshot(valid.clone())).unwrap();
+    Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot(valid.clone())).unwrap();
 
     let mut zero = valid.clone();
     zero.view = View::zero();
     zero.exits.clear();
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             snapshot(zero)
         )),
@@ -2623,7 +2606,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     let mut missing = valid.clone();
     missing.view = View::new(3);
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             snapshot(missing)
         )),
@@ -2633,7 +2616,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
     let mut sparse = valid.clone();
     sparse.exits.clear();
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(
             profile.clone(),
             snapshot(sparse)
         )),
@@ -2650,10 +2633,7 @@ fn snapshot_requires_contiguous_completed_view_exits() {
         .insert(View::new(2), Arc::clone(&future_proof));
     valid.exits.insert(View::new(2), future_proof);
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(
-            profile,
-            snapshot(valid)
-        )),
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot(valid))),
         SnapshotReason::View
     );
 }
@@ -2873,7 +2853,7 @@ fn own_message_duties_from_the_retired_view_through_the_current_one_fit_their_fa
         .participants(6)
         .retention(ViewDelta::new(1))
         .profile();
-    let mut machine = Machine::<Sha256, Bls<MinPk>>::new(profile);
+    let mut machine = Machine::<Sha256, FnDsa>::new(profile);
     machine.durable.state.view = View::new(3);
     machine.durable.state.retired_view = View::new(1);
     let duties = (1..=3)
@@ -2985,7 +2965,7 @@ fn oversized_leader(
     profile: &Profile<Digest>,
     view: View,
     tag: &[u8],
-) -> LeaderBlock<Bls<MinPk>, Digest> {
+) -> LeaderBlock<FnDsa, Digest> {
     let protocol = profile.protocol();
     let codec = protocol.codec_config();
     let payloads_per_chain = MAX_BATCH_BYTES / (codec.chains() * 32) + 8;
@@ -3040,7 +3020,7 @@ fn oversized_profile(role: Role) -> Profile<Digest> {
 fn stage_oversized_barriers(
     machine: &mut TestMachine,
     count: usize,
-) -> VecDeque<PersistJob<Bls<MinPk>, Digest>> {
+) -> VecDeque<PersistJob<FnDsa, Digest>> {
     let mut emitted = VecDeque::new();
     for index in 0..count {
         let block = oversized_leader(

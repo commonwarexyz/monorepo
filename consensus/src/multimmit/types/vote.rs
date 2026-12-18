@@ -766,13 +766,14 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::Bls,
+            mocks::FnDsa,
             types::{Anchor, BlockRef, CertificateId, ChainId, ChainProposal, PathLimits},
         },
         types::Height,
     };
     use commonware_codec::{Decode, Encode};
-    use commonware_cryptography::{Hasher, Sha256, bls12381::primitives::variant::MinSig, sha256};
+    use commonware_cryptography::{Hasher, Sha256, sha256};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
 
     fn digest(label: &[u8]) -> sha256::Digest {
         Sha256::hash(&[label])
@@ -782,7 +783,7 @@ mod tests {
         CodecConfig::new(2, 2, PathLimits::new(2, 1)).unwrap()
     }
 
-    fn leader() -> LeaderBlock<Bls<MinSig>, sha256::Digest> {
+    fn leader() -> LeaderBlock<FnDsa<FnDsa1024>, sha256::Digest> {
         let limits = codec_config();
         let proposals = [2usize, 1]
             .into_iter()
@@ -974,7 +975,7 @@ mod tests {
         let proposals = (0..limits.chains())
             .map(|index| {
                 let chain = ChainId::new(index as u32);
-                ChainProposal::<Bls<MinSig>, _>::new(
+                ChainProposal::<FnDsa<FnDsa1024>, _>::new(
                     chain,
                     Anchor::Tip(BlockRef::new(
                         chain,

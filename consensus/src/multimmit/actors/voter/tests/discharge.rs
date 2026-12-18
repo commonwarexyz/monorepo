@@ -19,7 +19,7 @@ use crate::{
                 fixtures::{BarrierCut, DischargeFamily},
             },
         },
-        mocks::{Bls, MockApplication},
+        mocks::{FnDsa, MockApplication},
         testing::expect_before,
         types::{Artifact, ChainId, TransactionBlockHeader, ViewProof},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
@@ -27,9 +27,7 @@ use crate::{
     types::{Height, Participant, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::{
@@ -93,7 +91,7 @@ fn successor_barrier_retains_installs_then_retires() {
             let certificate = da_certificate(&node.committee, &header);
             data_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(
+                node.envelope(DataMessage::<FnDsa, Sha256Digest>::DaCertificate(
                     certificate,
                 ))
                 .encode(),
@@ -199,7 +197,7 @@ struct PreparedActorDischarge {
 
 async fn wait_for_publication_ack(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     publication: EffectId,
 ) -> BarrierAck {
     let deadline = context.current() + Duration::from_secs(2);
@@ -223,7 +221,7 @@ async fn wait_for_publication_ack(
 
 async fn wait_for_later_ack(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     cursor: Cursor,
 ) {
     let deadline = context.current() + Duration::from_secs(2);
@@ -246,7 +244,7 @@ async fn wait_for_later_ack(
 
 async fn wait_for_retirement_ack(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     predecessor: EffectId,
 ) -> BarrierAck {
     let deadline = context.current() + Duration::from_secs(2);
@@ -296,7 +294,7 @@ async fn prepare_actor_discharge(
     context: &DeterministicContext,
     node: &Node,
     application: &MockApplication,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     family: DischargeFamily,
 ) -> PreparedActorDischarge {
     match family {
@@ -347,7 +345,7 @@ async fn prepare_actor_discharge(
             let certificate = da_certificate(&node.committee, &header);
             data_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(
+                node.envelope(DataMessage::<FnDsa, Sha256Digest>::DaCertificate(
                     certificate,
                 ))
                 .encode(),
@@ -385,7 +383,7 @@ async fn prepare_actor_discharge(
                 .expect("the producer signs its height-two block");
             data_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(DataMessage::<Bls<MinPk>, Sha256Digest>::Block(next_block))
+                node.envelope(DataMessage::<FnDsa, Sha256Digest>::Block(next_block))
                     .encode(),
                 false,
             );
@@ -407,11 +405,9 @@ async fn prepare_actor_discharge(
             let view = View::new(1);
             certificates_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(
-                    CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                        node.committee.nullification(view),
-                    ),
-                )
+                node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                    node.committee.nullification(view),
+                ))
                 .encode(),
                 true,
             );
@@ -441,7 +437,7 @@ async fn prepare_actor_discharge(
                 )
                 .await
                 .expect("network stays up");
-                let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
@@ -477,7 +473,7 @@ async fn submit_actor_discharge_successor(node: &Node, successor: &ActorDischarg
             let certificate = da_certificate(&node.committee, header);
             data_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(
+                node.envelope(DataMessage::<FnDsa, Sha256Digest>::DaCertificate(
                     certificate,
                 ))
                 .encode(),
@@ -488,11 +484,9 @@ async fn submit_actor_discharge_successor(node: &Node, successor: &ActorDischarg
             let (mut certificates_tx, _) = node.peer(2, 2).await;
             certificates_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(
-                    CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                        node.committee.nullification(*view),
-                    ),
-                )
+                node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                    node.committee.nullification(*view),
+                ))
                 .encode(),
                 true,
             );
@@ -511,7 +505,7 @@ async fn submit_actor_discharge_successor(node: &Node, successor: &ActorDischarg
 
 /// Returns whether `effect` publishes `successor`.
 fn publishes_successor(
-    effect: &DurableEffect<Bls<MinPk>, Sha256Digest>,
+    effect: &DurableEffect<FnDsa, Sha256Digest>,
     successor: &ActorDischargeSuccessor,
 ) -> bool {
     match successor {
@@ -539,7 +533,7 @@ const fn published_before_ack(successor: &ActorDischargeSuccessor) -> bool {
 
 async fn wait_for_successor_publication(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     successor: &ActorDischargeSuccessor,
 ) -> Option<EffectId> {
     if matches!(successor, ActorDischargeSuccessor::FinalityFloor(_)) {
@@ -557,7 +551,7 @@ async fn wait_for_successor_publication(
 /// Asserts that `successor` stays unpublished while the barrier recording it is unacknowledged.
 async fn assert_successor_withheld(
     context: &DeterministicContext,
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     successor: &ActorDischargeSuccessor,
 ) {
     // Give an early release the time it would take to reach egress.
@@ -575,7 +569,7 @@ async fn assert_successor_withheld(
 }
 
 fn assert_pre_ack_publications(
-    hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+    hooks: &TestHooks<FnDsa, Sha256Digest>,
     predecessor: EffectId,
     successor: Option<EffectId>,
 ) {
@@ -680,11 +674,9 @@ fn resolver_retention_obeys_its_signature_exposure_boundary() {
         let first_view = View::new(1);
         certificates_tx.send(
             Recipients::One(node.me.clone()),
-            node.envelope(
-                CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                    node.committee.nullification(first_view),
-                ),
-            )
+            node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                node.committee.nullification(first_view),
+            ))
             .encode(),
             true,
         );

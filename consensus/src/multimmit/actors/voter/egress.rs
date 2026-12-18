@@ -410,16 +410,14 @@ mod tests {
     use crate::{
         multimmit::{
             machine::{Cursor, ProposalPublication},
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa},
             types::{ChainId, ViewMessage},
             wire::{ConsensusMessage, Envelope, EnvelopeConfig},
         },
         types::{Epoch, Participant, View},
     };
     use commonware_codec::Decode as _;
-    use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_parallel::Sequential;
     use commonware_utils::{TestRng, test_rng};
     use rand::RngExt as _;
@@ -448,24 +446,21 @@ mod tests {
 
     /// Decodes a framed proposal back into the artifacts it carries, in observation order.
     fn proposal_artifacts(
-        committee: &Committee<Bls<MinPk>>,
+        committee: &Committee<FnDsa>,
         egress: &Egress<(), Sha256Digest>,
-        publication: &ProposalPublication<Bls<MinPk>, Sha256Digest>,
-    ) -> Vec<Artifact<Bls<MinPk>, Sha256Digest>> {
+        publication: &ProposalPublication<FnDsa, Sha256Digest>,
+    ) -> Vec<Artifact<FnDsa, Sha256Digest>> {
         let transmission = egress.frame_proposal(publication);
         let config = EnvelopeConfig {
             max_frame_bytes: usize::MAX,
             epoch: egress.epoch,
             payload: committee.codec(),
         };
-        Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-            transmission.bytes,
-            &config,
-        )
-        .expect("the proposal frame decodes")
-        .into_payload()
-        .into_artifacts()
-        .collect()
+        Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(transmission.bytes, &config)
+            .expect("the proposal frame decodes")
+            .into_payload()
+            .into_artifacts()
+            .collect()
     }
 
     const fn limits() -> EgressConfig {
@@ -929,7 +924,7 @@ mod tests {
 
     #[test]
     fn transaction_block_retries_canonical_header_digest() {
-        let committee = Committee::<Bls<MinPk>>::builder(80, 6).build();
+        let committee = Committee::<FnDsa>::builder(80, 6).build();
         let block = committee.signed_block(ChainId::new(0), Sha256::hash(&[b"application body"]));
         let header_digest = block.header().digest::<Sha256>();
         assert_ne!(header_digest, block.header().body_digest());
@@ -983,7 +978,7 @@ mod tests {
 
     #[test]
     fn previously_broadcast_parent_is_omitted_from_proposal() {
-        let committee = Committee::<Bls<MinPk>>::builder(71, 6).build();
+        let committee = Committee::<FnDsa>::builder(71, 6).build();
         let parent = committee.vqc(View::new(1));
         let block = committee.leader_block_with_parent(View::new(2), &parent);
         let publication = ProposalPublication::new(
@@ -1000,7 +995,7 @@ mod tests {
 
     #[test]
     fn unbroadcast_parent_is_attached_to_proposal() {
-        let committee = Committee::<Bls<MinPk>>::builder(72, 6).build();
+        let committee = Committee::<FnDsa>::builder(72, 6).build();
         let parent = committee.vqc(View::new(1));
         let block = committee.leader_block_with_parent(View::new(2), &parent);
         let publication = ProposalPublication::new(
@@ -1020,7 +1015,7 @@ mod tests {
 
     #[test]
     fn updated_broadcast_parent_is_attached_to_proposal() {
-        let committee = Committee::<Bls<MinPk>>::builder(73, 6).build();
+        let committee = Committee::<FnDsa>::builder(73, 6).build();
         let leader = committee.leader_block(View::new(1));
         let first = committee.vqc(View::new(1));
         let messages = [0, 1, 2, 3, 5]
@@ -1057,7 +1052,7 @@ mod tests {
 
     #[test]
     fn recovered_proposal_reuses_the_durable_parent_choice() {
-        let committee = Committee::<Bls<MinPk>>::builder(74, 6).build();
+        let committee = Committee::<FnDsa>::builder(74, 6).build();
         let parent = committee.vqc(View::new(1));
         let block = committee.leader_block_with_parent(View::new(2), &parent);
         let publication = ProposalPublication::new(

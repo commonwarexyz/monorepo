@@ -362,13 +362,13 @@ where
 mod tests {
     use super::*;
     use crate::{
-        multimmit::{machine::Generation, mocks::Bls},
+        multimmit::{machine::Generation, mocks::FnDsa},
         types::Height,
     };
     use commonware_actor::mailbox::Policy as _;
-    use commonware_cryptography::{bls12381::primitives::variant::MinPk, sha256::Digest as D};
+    use commonware_cryptography::sha256::Digest as D;
 
-    fn offer(chain: u32, through: u64) -> ChainUpdate<Bls<MinPk>, D> {
+    fn offer(chain: u32, through: u64) -> ChainUpdate<FnDsa, D> {
         ChainUpdate::DaVoteReady(DaVotesOffer {
             generation: Generation::new(1),
             chain: ChainId::new(chain),

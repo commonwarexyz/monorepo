@@ -215,9 +215,9 @@ mod tests {
             testing::fixtures::Harness,
             tests::fixtures::{leader, view_vote},
         },
-        mocks::Bls,
+        mocks::FnDsa,
     };
-    use commonware_cryptography::{Hasher, Sha256, bls12381::primitives::variant::MinPk};
+    use commonware_cryptography::{Hasher, Sha256};
 
     #[test]
     fn slot_transition_table_is_exhaustive() {
@@ -338,14 +338,14 @@ mod tests {
         let (machine, _) = Harness::observer().participants(6).start();
         let body = view_vote(&machine, &leader(&machine, 1), 0).body().clone();
 
-        let mut voted_first = ViewSlotSnapshot::<Bls<MinPk>, _>::default();
+        let mut voted_first = ViewSlotSnapshot::<FnDsa, _>::default();
         assert!(voted_first.can_vote());
         assert_eq!(voted_first.apply(SlotInput::Vote(body.clone())), Ok(true));
         assert!(!voted_first.can_vote());
         assert_eq!(voted_first.apply(SlotInput::Nullify), Ok(true));
         assert!(voted_first.has_voted() && voted_first.nullified() && voted_first.stable());
 
-        let mut nullified_first = ViewSlotSnapshot::<Bls<MinPk>, _>::default();
+        let mut nullified_first = ViewSlotSnapshot::<FnDsa, _>::default();
         assert_eq!(nullified_first.apply(SlotInput::Nullify), Ok(true));
         assert_eq!(
             nullified_first.apply(SlotInput::Vote(body)),

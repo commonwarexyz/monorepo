@@ -2,7 +2,7 @@
 //! Rebuild the local contribution from the public vote transcript, independently
 //! of the reducer's artifact cache and release policy.
 
-use super::{Bls, DaVote, Digest, MinPk, Replica, SignatureSlot, sign, threshold_share};
+use super::{DaVote, Digest, FnDsa, Replica, SignatureSlot, role_attestation, sign};
 use crate::{
     Viewable as _,
     multimmit::{
@@ -15,7 +15,7 @@ use crate::{
 use commonware_cryptography::Sha256;
 
 impl Replica {
-    pub(super) fn check_reports(&mut self, activities: &[Activity<Bls<MinPk>, Digest>]) {
+    pub(super) fn check_reports(&mut self, activities: &[Activity<FnDsa, Digest>]) {
         for activity in activities {
             match activity {
                 Activity::ProtocolAccepted { artifact, .. } => self.expose(artifact),
@@ -32,7 +32,7 @@ impl Replica {
         }
     }
 
-    pub(super) fn check_forward(&mut self, artifact: &Artifact<Bls<MinPk>, Digest>) {
+    pub(super) fn check_forward(&mut self, artifact: &Artifact<FnDsa, Digest>) {
         let Artifact::DaCertificate(certificate) = artifact else {
             panic!("only unplaced certificates use direct forwarding")
         };
@@ -46,11 +46,11 @@ impl Replica {
             "producer bypassed durable publication"
         );
 
-        // Threshold certificates hide the participants. Check any matching share
-        // this replica contributed, without assuming the replica had to sign.
+        // Symbolic certificates carry placeholder signatures. Check any matching
+        // share this replica contributed without assuming it had to sign.
         let share = Artifact::DaVote(DaVote::new(
             certificate.header().clone(),
-            threshold_share(local.get()),
+            role_attestation(local.get()),
         ));
         let id = share.id::<Sha256>();
         let oracle = &self.signature_oracle;
@@ -64,7 +64,7 @@ impl Replica {
         }
     }
 
-    pub(super) fn expose(&mut self, artifact: &Artifact<Bls<MinPk>, Digest>) {
+    pub(super) fn expose(&mut self, artifact: &Artifact<FnDsa, Digest>) {
         let profile = self.driver.runner.profile();
         let Role::Validator(local) = profile.role() else {
             unreachable!("World drives validators")
@@ -118,7 +118,7 @@ impl Replica {
         self.check_signature(local, &sign(&contribution, usize::from(local)));
     }
 
-    fn check_certificate(&self, certificate: &DaCertificate<Bls<MinPk>, Digest>) {
+    fn check_certificate(&self, certificate: &DaCertificate<FnDsa, Digest>) {
         let header = certificate.header();
         let durable = self.driver.acknowledged_cursor;
         assert!(
@@ -139,7 +139,7 @@ impl Replica {
         );
     }
 
-    fn check_signature(&mut self, local: Participant, artifact: &Artifact<Bls<MinPk>, Digest>) {
+    fn check_signature(&mut self, local: Participant, artifact: &Artifact<FnDsa, Digest>) {
         let slot = match artifact {
             Artifact::TransactionBlock(block) => {
                 SignatureSlot::TransactionBlock(block.header().chain(), block.header().height())

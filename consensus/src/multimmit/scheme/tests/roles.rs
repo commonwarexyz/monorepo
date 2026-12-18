@@ -1,9 +1,7 @@
 //! Role and subject-kind separation: a signature of one role or subject kind never verifies as
 //! another.
 //!
-//! Every suite here uses one signature type for all three roles, and one certificate type for
-//! both threshold roles, so every cross-role substitution is expressible. Ed25519 signs every
-//! role with one key, so only namespaces separate its roles.
+//! FN-DSA signs every role with one key, so only namespaces separate its roles.
 
 use super::*;
 
@@ -109,7 +107,7 @@ where
         }
     }
 
-    // Threshold certificates of one role never verify as the other's, even when the same
+    // Certificates of one role never verify as the other's, even when the same
     // participants signed.
     let certificate = fixture.da_certificate(&header);
     let nullification = fixture.nullification(round);
@@ -155,11 +153,8 @@ where
 
 #[test]
 fn signatures_never_verify_across_roles_or_kinds_for_every_suite() {
-    // Swapping certificates across roles needs one certificate type for both, so the suites with
-    // aggregate DA certificates are left out.
-    signatures_never_verify_across_roles_or_kinds::<Bls<MinPk>>();
-    signatures_never_verify_across_roles_or_kinds::<Bls<MinSig>>();
-    signatures_never_verify_across_roles_or_kinds::<Ed25519>();
+    signatures_never_verify_across_roles_or_kinds::<FnDsa>();
+    signatures_never_verify_across_roles_or_kinds::<FnDsa<FnDsa1024>>();
     signatures_never_verify_across_roles_or_kinds::<Mock>();
 }
 

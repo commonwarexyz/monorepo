@@ -399,10 +399,9 @@ impl<S: Fixture> Committee<S> {
 mod tests {
     use super::Committee;
     use crate::{
-        multimmit::{config::LeaderSchedule, mocks::Bls},
+        multimmit::{config::LeaderSchedule, mocks::FnDsa},
         types::{Attributable as _, Participant, View},
     };
-    use commonware_cryptography::bls12381::primitives::variant::MinPk;
 
     #[test]
     fn leader_block_follows_the_configured_schedule() {
@@ -412,7 +411,7 @@ mod tests {
             participants as usize,
         )
         .unwrap();
-        let committee = Committee::<Bls<MinPk>>::builder(78, participants)
+        let committee = Committee::<FnDsa>::builder(78, participants)
             .leaders(reversed)
             .build();
         for view in (1..=u64::from(participants)).map(View::new) {

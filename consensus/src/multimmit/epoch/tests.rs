@@ -22,11 +22,10 @@ use crate::{
             handoff::{Delivery, Handoff},
         },
         mocks::{
-            Bls, Committee, Fixture, FnDsa, RecordingReporter,
+            Committee, Fixture, FnDsa, RecordingReporter,
             cluster::{Cluster, ClusterOptions, LaunchSpec, Plane},
             keys::digest,
         },
-        scheme::bls12381::Aggregate,
         types::{
             Activity, BlockRef, ChainId, ClosingReport, ClosingReportConfig, DaCertificate,
             DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, PaymentReport, Position,
@@ -37,8 +36,8 @@ use crate::{
 };
 use bytes::Bytes;
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
-use commonware_cryptography_fn_dsa::FnDsa512;
+use commonware_cryptography::{Sha256, sha256::Digest as D};
+use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024};
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _,
@@ -48,8 +47,8 @@ use commonware_runtime::{
 use commonware_utils::{NZUsize, TestRng, test_rng};
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 
-type Old = Bls<MinPk, Aggregate>;
-type Next = FnDsa<FnDsa512>;
+type Old = FnDsa;
+type Next = FnDsa<FnDsa1024>;
 type Header = TransactionBlockHeader<D>;
 
 fn bind_limits<S: Fixture>(
@@ -138,7 +137,7 @@ pub(crate) fn close<S: Fixture>(c: &Committee<S>, supporters: usize) -> Arc<Cand
         .unwrap()
 }
 
-/// A signed two-payment ending whose producer leaves before the BLS epoch.
+/// A signed two-payment ending whose producer leaves before the next epoch.
 pub(crate) fn departed_payments() -> Arc<Candidate<D>> {
     close(&committee::<Next>(8), 3)
 }

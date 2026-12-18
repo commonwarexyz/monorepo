@@ -328,7 +328,7 @@ pub(crate) mod fuzz {
     use crate::{
         multimmit::{
             fuzz::ByteSchedule,
-            mocks::Bls,
+            mocks::FnDsa,
             types::{
                 BlockRef, ChainId, CodecConfig, PathLimits, TipRecord, TransactionBlock,
                 TransactionBlockHeader,
@@ -340,9 +340,7 @@ pub(crate) mod fuzz {
     use commonware_codec::{
         Buf, Codec, Copying, Decode as _, EncodeSize, Error, RangeCfg, Read, Write,
     };
-    use commonware_cryptography::{
-        Digestible, Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D,
-    };
+    use commonware_cryptography::{Digestible, Hasher as _, Sha256, sha256::Digest as D};
     use core::{fmt::Debug, num::NonZeroU16};
     use std::sync::Arc;
 
@@ -384,7 +382,7 @@ pub(crate) mod fuzz {
         let config = CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap();
         roundtrip::<Key<D>>(input, &());
         roundtrip::<Records<D>>(input, &config);
-        roundtrip::<Proof<Bls<MinPk>, D>>(input, &config);
+        roundtrip::<Proof<FnDsa, D>>(input, &config);
         if let Ok(Records::Records(records)) = Records::<D>::decode_cfg(Copying(input), &config) {
             // A walk asks for the newest record's commitment; records that do not chain from it
             // are rejected, and accepted ones keep their linkage.
@@ -695,13 +693,13 @@ mod tests {
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
-        use crate::multimmit::{mocks::Bls, types::arbitrary_codec_config};
+        use crate::multimmit::{mocks::FnDsa, types::arbitrary_codec_config};
         use arbitrary::{Arbitrary, Unstructured};
         use commonware_codec::conformance::{CodecConformance, generate_value};
         use commonware_conformance::Conformance;
-        use commonware_cryptography::bls12381::primitives::variant::MinSig;
+        use commonware_cryptography_fn_dsa::FnDsa1024;
 
-        type TestProof = Proof<Bls<MinSig>, D>;
+        type TestProof = Proof<FnDsa<FnDsa1024>, D>;
 
         impl<'a> Arbitrary<'a> for Records<D> {
             fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {

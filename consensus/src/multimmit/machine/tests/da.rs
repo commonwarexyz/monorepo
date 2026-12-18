@@ -5,8 +5,8 @@ use super::fixtures::{
     authenticate_block, complete_custody, da_run_headers, digest, drain_da_choices, durable_effect,
     durable_job, frontier_chain, genesis_tip_history, leader, lqc, observe, offer_eligible,
     plane_eligible_run, poll_seed, produce_own_header, queued_effect_id, reserved_da_runs,
-    route_blocks, sign_job, sign_request, stage_eligible, start_profile, symbolic_da_certificate,
-    symbolic_nullification, threshold_share, validate_block,
+    role_attestation, route_blocks, sign_job, sign_request, stage_eligible, start_profile,
+    symbolic_da_certificate, symbolic_nullification, validate_block,
 };
 use crate::{
     Epochable,
@@ -34,7 +34,7 @@ use crate::{
             },
             verification::{Verdict, VerificationCompletion},
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Activity, Anchor, Artifact, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
             LeaderBlock, Position, SignedLeaderBlock, SignedTransactionBlock,
@@ -44,7 +44,7 @@ use crate::{
     types::{Height, Participant, Round, View},
 };
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
 use std::sync::Arc;
@@ -53,7 +53,7 @@ use std::sync::Arc;
 fn da_choices_below_a_newer_certificate_still_endorse_proposed_positions() {
     // Pipelining depth 2: the retained window below the certified floor is two heights.
     let profile = Harness::validator(0).participants(6).profile();
-    let mut chain = ChainState::<Bls<MinPk>, Digest>::new(&profile);
+    let mut chain = ChainState::<FnDsa, Digest>::new(&profile);
     let protocol = profile.protocol();
     let genesis = protocol.genesis().tips()[0];
     let mut parent = genesis.digest();
@@ -140,7 +140,7 @@ fn da_certificate_atomically_replaces_the_block_and_vote_publications() {
     )));
     let vote = Arc::new(Artifact::DaVote(DaVote::new(
         header.clone(),
-        threshold_share(0),
+        role_attestation(0),
     )));
     let block_step = machine
         .reserve_test_effect(DurableEffect::broadcast(block))
@@ -229,7 +229,7 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
     .unwrap();
     let vote = Arc::new(Artifact::DaVote(DaVote::new(
         header.clone(),
-        threshold_share(3),
+        role_attestation(3),
     )));
     let vote_step = machine
         .reserve_test_effect(DurableEffect::Publish(Publication::Send(Arc::from([
@@ -280,14 +280,14 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
     // A checkpoint must restore the evidence, even before any peer can
     // resend it. Closing votes and proposal anchors both need the certificate.
     let snapshot = machine.live_snapshot_for_test();
-    let recovered = Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), snapshot).unwrap();
+    let recovered = Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot).unwrap();
     let (_, tip) = recovered.chain.da.chains[1]
         .certified
         .last_key_value()
         .unwrap();
     assert!(tip.certificate.is_some());
 
-    let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(profile, checkpoint).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile, checkpoint).unwrap();
     for event in replacement_job.events() {
         restored.replay(event.clone()).unwrap();
     }
@@ -309,7 +309,7 @@ fn remote_da_certificate_retires_vote_without_rebroadcast_and_replays() {
 }
 
 /// Returns every durable certificate record `activities` reports, as `(chain, height, released)`.
-fn recorded(activities: &[Activity<Bls<MinPk>, Digest>]) -> Vec<(u32, u64, u64)> {
+fn recorded(activities: &[Activity<FnDsa, Digest>]) -> Vec<(u32, u64, u64)> {
     activities
         .iter()
         .filter_map(|activity| match activity {
@@ -333,7 +333,7 @@ fn durable_da_certificates_release_what_the_engine_no_longer_verifies() {
         .producers(vec![Participant::new(1), Participant::new(4)])
         .profile();
     // Starting reports every chain's record, which releases nothing at genesis.
-    let starting = Machine::<Sha256, Bls<MinPk>>::new(profile.clone())
+    let starting = Machine::<Sha256, FnDsa>::new(profile.clone())
         .step(Input::Start)
         .unwrap();
     assert_eq!(recorded(starting.activities()), vec![(0, 0, 0), (1, 0, 0)]);
@@ -367,7 +367,7 @@ fn durable_da_certificates_release_what_the_engine_no_longer_verifies() {
 
     // A restart reports each chain's newest durable record again.
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     assert_eq!(
         recorded(recovery.activities()),
@@ -446,7 +446,7 @@ fn delayed_da_vote_signing_completion_retires_after_certification() {
         Height::new(1)
     );
 
-    let vote = Artifact::DaVote(DaVote::new(header, threshold_share(0)));
+    let vote = Artifact::DaVote(DaVote::new(header, role_attestation(0)));
     let vote_id = vote.id::<Sha256>();
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -547,7 +547,7 @@ fn certified_items_in_mixed_da_batches_do_not_exhaust_live_obligations() {
                 batch
                     .into_iter()
                     .map(|header| {
-                        Arc::new(Artifact::DaVote(DaVote::new(header, threshold_share(0))))
+                        Arc::new(Artifact::DaVote(DaVote::new(header, role_attestation(0))))
                     })
                     .collect(),
             )))
@@ -564,7 +564,7 @@ fn certified_items_in_mixed_da_batches_do_not_exhaust_live_obligations() {
             let certified = machine.verify(&verification, true, Until::CursorAdvance);
             machine.persist(&certified.persist_job(), Until::CursorAdvance);
         }
-        Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), machine.live_snapshot_for_test())
+        Machine::<Sha256, FnDsa>::restore(profile.clone(), machine.live_snapshot_for_test())
             .expect("partially certified batches remain recoverable");
     }
 
@@ -717,7 +717,7 @@ fn higher_da_certificate_replacement_replays_atomically() {
     assert!(matches!(artifact.as_ref(), Artifact::DaCertificate(actual)
         if actual == &third_certificate));
 
-    let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(profile, checkpoint).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile, checkpoint).unwrap();
     for event in replacement_job.events() {
         restored.replay(event.clone()).unwrap();
     }
@@ -799,7 +799,7 @@ fn da_vote_choice_is_durable_and_sent_only_to_the_producer() {
         "the acknowledgement must not release the signing request a second time"
     );
 
-    let vote = Artifact::DaVote(DaVote::new(header.clone(), threshold_share(3)));
+    let vote = Artifact::DaVote(DaVote::new(header.clone(), role_attestation(3)));
     let vote_id = vote.id::<Sha256>();
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -842,8 +842,8 @@ fn producer_subset_snapshots_restore_for_every_validator_role() {
             .participants(6)
             .producers(producers.clone())
             .profile();
-        let machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test())
+        let machine = Machine::<Sha256, FnDsa>::new(profile.clone());
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test())
             .expect("K<n snapshot restores");
     }
 }
@@ -1110,9 +1110,7 @@ fn da_vote_batch_stops_at_the_per_chain_run_limit() {
     for event in capped.events() {
         let encoded = event.encode();
         assert!(encoded.len() <= config.max_encoded_size());
-        // Fixture signatures are the identity, which decoding rejects, so compare encodings.
-        let decoded =
-            DomainEvent::<Bls<MinPk>, Digest>::decode_cfg(encoded.clone(), &config).unwrap();
+        let decoded = DomainEvent::<FnDsa, Digest>::decode_cfg(encoded.clone(), &config).unwrap();
         assert_eq!(decoded.encode(), encoded);
     }
 
@@ -1165,7 +1163,7 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
                 .map(|header| {
                     Arc::new(Artifact::DaVote(DaVote::new(
                         header.clone(),
-                        threshold_share(0),
+                        role_attestation(0),
                     )))
                 })
                 .collect(),
@@ -1180,9 +1178,9 @@ fn wide_da_vote_publication_survives_the_snapshot_codec() {
 
     let snapshot = machine.live_snapshot_for_test();
     let config = SnapshotCodecConfig::from_profile(&profile);
-    let decoded = Snapshot::<Bls<MinPk>, Digest>::decode_cfg(snapshot.encode(), &config)
+    let decoded = Snapshot::<FnDsa, Digest>::decode_cfg(snapshot.encode(), &config)
         .expect("a wide directed publication stays decodable");
-    Machine::<Sha256, Bls<MinPk>>::restore(profile, decoded)
+    Machine::<Sha256, FnDsa>::restore(profile, decoded)
         .expect("recovery restores the wide publication");
 }
 
@@ -1531,7 +1529,7 @@ fn producer_recovers_the_canonical_da_quorum_and_retains_the_certificate() {
         }
             if matches!(artifact.as_ref(), Artifact::DaCertificate(actual) if actual == &certificate)
     ));
-    let broadcasts = |effect: &Capability<Bls<MinPk>, Digest>| {
+    let broadcasts = |effect: &Capability<FnDsa, Digest>| {
         matches!(durable_effect(effect).and_then(EffectExt::broadcast_one), Some(artifact)
             if matches!(artifact.as_ref(), Artifact::DaCertificate(actual) if actual == &certificate))
     };
@@ -1539,7 +1537,7 @@ fn producer_recovers_the_canonical_da_quorum_and_retains_the_certificate() {
         !recovered.has(broadcasts),
         "staging must not release the certificate before its record is durable"
     );
-    let reports = |activity: &&Activity<Bls<MinPk>, Digest>| {
+    let reports = |activity: &&Activity<FnDsa, Digest>| {
         matches!(activity, Activity::ProtocolAccepted { artifact, .. }
             if matches!(artifact.as_ref(), Artifact::DaCertificate(actual) if actual == &certificate))
     };
@@ -1630,7 +1628,7 @@ fn recovery_reissues_the_exact_durable_da_vote() {
     let reserved = validate_block(&mut machine, header.clone(), 1);
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
-    let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(
+    let mut restored = Machine::<Sha256, FnDsa>::restore(
         Harness::builder(role).participants(6).profile(),
         machine.live_snapshot_for_test(),
     )
@@ -1765,13 +1763,10 @@ fn attested_headers_restart_an_in_flight_proposal_pass() {
     let signer = LeaderSchedule::round_robin(participants)
         .unwrap()
         .leader(view);
-    let profile: Profile<Digest> = Profile::new::<Bls<MinPk>>(
+    let profile: Profile<Digest> = Profile::new::<FnDsa>(
         TestConfig::new(participants).depth(2).build(),
         Role::Validator(signer),
-        Tuning {
-            max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-            ..Tuning::default()
-        },
+        Tuning::default(),
     )
     .unwrap();
     let drive_to_completion = |machine: &mut TestMachine, restart_range: Option<(usize, usize)>| {
@@ -2032,7 +2027,7 @@ fn a_certified_base_allows_voting_for_its_child_after_a_gap() {
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
     assert_eq!(
@@ -2169,7 +2164,7 @@ fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
     // Before any real vote arrives, a forger attributes a vote for a header the producer never
     // signed to every other signer. None of them takes a signer's slot.
     for signer in 1..6 {
-        let forged = Artifact::DaVote(DaVote::new(fake.clone(), threshold_share(signer)));
+        let forged = Artifact::DaVote(DaVote::new(fake.clone(), role_attestation(signer)));
         let step = machine.step(cohort::<Sha256, _>(vec![forged])).unwrap();
         assert!(matches!(
             step.status(),
@@ -2181,7 +2176,7 @@ fn forged_fake_header_votes_cannot_squat_honest_da_votes() {
     // Every real vote still enters and reaches the DA recovery task.
     let quorum = machine.profile().codec().da_quorum() as u32;
     for signer in 1..=quorum {
-        let vote = DaVote::new(header.clone(), threshold_share(signer));
+        let vote = DaVote::new(header.clone(), role_attestation(signer));
         let verification = observe(&mut machine, Artifact::DaVote(vote.clone()));
         let verified = machine.verify(&verification, true, Until::CursorAdvance);
         assert!(

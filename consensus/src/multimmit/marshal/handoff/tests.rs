@@ -5,8 +5,7 @@ use crate::{
             PriorParticipation,
             tests::{configure, payment_committee},
         },
-        mocks::{Bls, Committee, keys::digest},
-        scheme::bls12381::Aggregate,
+        mocks::{Committee, FnDsa, keys::digest},
         types::{
             Anchor, ChainId, ChainProposal, ClosingReport, Context as BlockContext, DigestedLeader,
             Extension, LeaderBlock, Lqc, PaymentReport, Position, ReportBase, TipRecord, VoteBody,
@@ -16,13 +15,13 @@ use crate::{
     types::{Round, View},
 };
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as D};
+use commonware_cryptography::{Sha256, sha256::Digest as D};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Runner as _, Storage as _, Supervisor as _, deterministic};
 use commonware_utils::test_rng;
 use std::collections::BTreeMap;
 
-type S = Bls<MinPk, Aggregate>;
+type S = FnDsa;
 type Headers = BTreeMap<BlockRef<D>, TransactionBlockHeader<D>>;
 
 pub(in crate::multimmit::marshal) fn make_quorum(

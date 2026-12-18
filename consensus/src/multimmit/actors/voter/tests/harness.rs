@@ -17,7 +17,7 @@ use crate::{
         engine::{ActorLimits, Overrides, derive_profile, wire_actors},
         machine::{DurableEffect, EffectId, Inspection, testing::EffectExt},
         mocks::{
-            Bls, Committee, Fixture, MockApplication, RecordingBlocker, RecordingRelay,
+            Committee, Fixture, FnDsa, MockApplication, RecordingBlocker, RecordingRelay,
             RecordingReporter,
             cluster::{QUOTA, start_network},
         },
@@ -34,8 +34,7 @@ use crate::{
 use commonware_actor::mailbox;
 use commonware_codec::Decode as _;
 use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, ed25519::PublicKey as Ed25519PublicKey,
-    sha256::Digest as Sha256Digest,
+    Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::select;
 use commonware_p2p::{
@@ -55,7 +54,7 @@ use std::{collections::BTreeMap, num::NonZeroUsize, time::Duration};
 
 pub(super) type TestRelay = RecordingRelay<Sha256Digest, Ed25519PublicKey>;
 
-pub(super) type TestReporter = RecordingReporter<Bls<MinPk>, Sha256Digest>;
+pub(super) type TestReporter = RecordingReporter<FnDsa, Sha256Digest>;
 
 /// A resolve request the scripted resolver forwarded to the test.
 pub(super) struct Requested(pub(super) ResolveRequest);
@@ -84,7 +83,7 @@ pub(super) fn assert_test_roots(recorder: &SpanRecorder) {
 }
 
 /// The application doubles, voter hooks, and storage syncs one test node runs with.
-pub(super) struct Attachments<S: Fixture = Bls<MinPk>> {
+pub(super) struct Attachments<S: Fixture = FnDsa> {
     /// The automaton the voter builds and verifies with.
     pub(super) application: MockApplication,
     /// The relay the voter announces staged blocks to.
@@ -112,9 +111,9 @@ impl<S: Fixture> Default for Attachments<S> {
 }
 
 pub(super) fn da_certificate(
-    committee: &Committee<Bls<MinPk>>,
+    committee: &Committee<FnDsa>,
     header: &TransactionBlockHeader<Sha256Digest>,
-) -> DaCertificate<Bls<MinPk>, Sha256Digest> {
+) -> DaCertificate<FnDsa, Sha256Digest> {
     let votes = (0..committee.codec().da_quorum())
         .map(|signer| committee.da_vote(Participant::from_usize(signer), header.clone()))
         .collect::<Vec<_>>();
@@ -131,8 +130,8 @@ pub(super) fn tuning() -> Tuning {
     }
 }
 
-pub(super) fn profile(committee: &Committee<Bls<MinPk>>, role: Role) -> Profile<Sha256Digest> {
-    Profile::new::<Bls<MinPk>>(committee.config.clone(), role, tuning()).unwrap()
+pub(super) fn profile(committee: &Committee<FnDsa>, role: Role) -> Profile<Sha256Digest> {
+    Profile::new::<FnDsa>(committee.config.clone(), role, tuning()).unwrap()
 }
 
 /// The voter policy test nodes run with: fast publication retries, no heartbeat or early
@@ -163,7 +162,7 @@ type LimitsOverride = Box<dyn FnOnce(&mut ActorLimits)>;
 /// A node runs the ingress, verifier, and voter actors of an engine with the test's hooks. Its
 /// resolver is scripted unless [`Self::production_resolver`] is set: the scripted resolver
 /// forwards every resolve request to [`Node::resolver`] and serves nothing.
-pub(super) struct NodeBuilder<S: Fixture = Bls<MinPk>> {
+pub(super) struct NodeBuilder<S: Fixture = FnDsa> {
     seed: u64,
     role: Role,
     instance: &'static str,
@@ -444,7 +443,7 @@ impl<S: Fixture> NodeBuilder<S> {
 }
 
 /// One attached node: its committee, network identity, and running actors.
-pub(super) struct Node<S: Fixture = Bls<MinPk>> {
+pub(super) struct Node<S: Fixture = FnDsa> {
     pub(super) committee: Committee<S>,
     pub(super) blocker: RecordingBlocker,
     voter: Mailbox<Ed25519PublicKey, S, Sha256Digest>,
@@ -549,18 +548,17 @@ pub(super) async fn next_block<S: Fixture>(
     }
 }
 
-pub(super) type DurableLedger =
-    BTreeMap<EffectId, Vec<TestDurableAttempt<Bls<MinPk>, Sha256Digest>>>;
+pub(super) type DurableLedger = BTreeMap<EffectId, Vec<TestDurableAttempt<FnDsa, Sha256Digest>>>;
 
 #[derive(Default)]
 pub(super) struct ExposureLedger {
     pub(super) blocks:
-        BTreeMap<(ChainId, Height, Participant), SignedTransactionBlock<Bls<MinPk>, Sha256Digest>>,
-    votes: BTreeMap<(ChainId, Height, Participant), DaVote<Bls<MinPk>, Sha256Digest>>,
+        BTreeMap<(ChainId, Height, Participant), SignedTransactionBlock<FnDsa, Sha256Digest>>,
+    votes: BTreeMap<(ChainId, Height, Participant), DaVote<FnDsa, Sha256Digest>>,
 }
 
 impl ExposureLedger {
-    pub(super) fn record(&mut self, node: &Node, message: DataMessage<Bls<MinPk>, Sha256Digest>) {
+    pub(super) fn record(&mut self, node: &Node, message: DataMessage<FnDsa, Sha256Digest>) {
         match message {
             DataMessage::Block(block) => {
                 assert!(node.committee.verifier.verify_transaction_block(
@@ -603,7 +601,7 @@ impl ExposureLedger {
         chain: ChainId,
         height: Height,
         signer: Participant,
-    ) -> Option<&SignedTransactionBlock<Bls<MinPk>, Sha256Digest>> {
+    ) -> Option<&SignedTransactionBlock<FnDsa, Sha256Digest>> {
         self.blocks.get(&(chain, height, signer))
     }
 }
@@ -616,13 +614,13 @@ pub(super) async fn wait_for_slot_block(
     chain: ChainId,
     height: Height,
     signer: Participant,
-) -> SignedTransactionBlock<Bls<MinPk>, Sha256Digest> {
+) -> SignedTransactionBlock<FnDsa, Sha256Digest> {
     let deadline = context.current() + Duration::from_secs(1);
     loop {
         select! {
             result = receiver.recv() => {
                 let (_, bytes) = result.expect("network stays up");
-                let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
@@ -687,7 +685,7 @@ pub(super) async fn wait_for_da_certificate(
         select! {
             result = receiver.recv() => {
                 let (_, bytes) = result.expect("network stays up");
-                let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )

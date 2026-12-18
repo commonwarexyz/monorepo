@@ -4,9 +4,9 @@ use super::fixtures::{
     Harness, TestConfig, TestMachine, active_machine, attestation, digest, durable_effect,
     enqueue_due_batch_controls, genesis_tip_history, leader, leader_artifact,
     leader_extending_view_one_vqc, lqc, no_vote, observe, offer_eligible,
-    proposal_request_with_parent, queued_effect_id, record_protocol_acceptances, route_blocks,
-    sign_job, sign_request, start_profile, symbolic_da_certificate, symbolic_nullification,
-    threshold_share, validate_block, view_messages, view_one_vqc, view_vote, vqc,
+    proposal_request_with_parent, queued_effect_id, record_protocol_acceptances, role_attestation,
+    route_blocks, sign_job, sign_request, start_profile, symbolic_da_certificate,
+    symbolic_nullification, validate_block, view_messages, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -30,7 +30,7 @@ use crate::{
             view::ViewState,
             vote_body::{VoteBodyProgress, VoteBuild, VoteBuildStats, VoteBuilds},
         },
-        mocks::Bls,
+        mocks::{FnDsa, keys},
         types::{
             Activity, Anchor, Artifact, BlockRef, CertificateId, ChainId, ChainProposal,
             ConflictingVote, DaVote, DigestedLeader, Extension, LeaderBlock, Position,
@@ -42,12 +42,7 @@ use crate::{
     types::{Attributable, Height, Participant, Round, View, ViewDelta},
 };
 use commonware_codec::types::lazy::Lazy;
-use commonware_cryptography::{
-    Sha256,
-    bls12381::primitives::{ops::aggregate, variant::MinPk},
-    certificate::Signers,
-    sha256::Digest,
-};
+use commonware_cryptography::{Sha256, certificate::Signers, sha256::Digest};
 use core::num::NonZeroUsize;
 use std::{sync::Arc, time::Duration};
 
@@ -85,7 +80,7 @@ fn a_skipped_view_must_be_nullified_even_after_retirement() {
     // its live records, so the rule must still reject a gap over a view that exited with a V-QC.
     let profile = Harness::validator(3).participants(6).profile();
     let (machine, _) = start_profile(profile.clone());
-    let mut views = ViewState::<Bls<MinPk>, Digest>::new::<Sha256>(&profile);
+    let mut views = ViewState::<FnDsa, Digest>::new::<Sha256>(&profile);
 
     // Adjacent views leave no gap.
     assert!(views.gap_is_nullified(View::new(1), View::new(2)));
@@ -181,7 +176,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
         )
         .unwrap(),
         Vec::new(),
-        Lazy::from(aggregate::Signature::<MinPk>::zero()),
+        vec![Lazy::from(keys::signature(0)); config.participants()],
         config,
     )
     .unwrap();
@@ -216,7 +211,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
         tally,
         Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
         conflicting,
-        Lazy::from(aggregate::Signature::<MinPk>::zero()),
+        vec![Lazy::from(keys::signature(0)); config.view_quorum()],
         config,
     )
     .unwrap();
@@ -309,7 +304,7 @@ fn a_proposal_after_retention_recovers_the_exact_lost_parent() {
             <= proposer
                 .profile()
                 .codec()
-                .encoded_bounds::<Bls<MinPk>, Digest>()
+                .encoded_bounds::<FnDsa, Digest>()
                 .unwrap()
                 .max_consensus_frame_bytes()
     );
@@ -378,7 +373,7 @@ fn proposal_frontier_survives_retention_and_restart() {
     );
 
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     let recovered = restored.persist(&recovery.persist_job(), Until::CursorAdvance);
     assert!(recovered.has(|effect| {
@@ -709,7 +704,7 @@ fn unpaced_and_non_leading_validators_arm_no_pace_timer() {
             .participants(6)
             .min_view_duration(Duration::from_millis(100)),
     ] {
-        let mut machine = Machine::<Sha256, Bls<MinPk>>::new(harness.profile());
+        let mut machine = Machine::<Sha256, FnDsa>::new(harness.profile());
         let start = machine.step(Input::Start).unwrap();
         assert!(!start.has(|effect| matches!(effect, Capability::Timer(TimerCommand::Pace(_)))));
     }
@@ -722,16 +717,13 @@ fn oversized_proposal_pass_resumes_at_item_boundaries() {
     let signer = LeaderSchedule::round_robin(participants)
         .unwrap()
         .leader(view);
-    let profile: Profile<Digest> = Profile::new::<Bls<MinPk>>(
+    let profile: Profile<Digest> = Profile::new::<FnDsa>(
         TestConfig::new(participants).depth(2).build(),
         Role::Validator(signer),
-        Tuning {
-            max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-            ..Tuning::default()
-        },
+        Tuning::default(),
     )
     .unwrap();
-    let mut machine = Machine::<Sha256, Bls<MinPk>>::new(profile.clone());
+    let mut machine = Machine::<Sha256, FnDsa>::new(profile.clone());
     machine.step(Input::Start).unwrap();
 
     let quantum = 16;
@@ -852,13 +844,10 @@ fn maximum_verified_batch_resumes_at_real_item_boundaries() {
 #[test]
 fn maximum_signed_batch_preempts_without_partial_exposure() {
     let batch_items = scheduler::CORE_BUDGET as usize;
-    let profile: Profile<Digest> = Profile::new::<Bls<MinPk>>(
+    let profile: Profile<Digest> = Profile::new::<FnDsa>(
         TestConfig::new(batch_items).depth(1).build(),
         Role::Validator(Participant::new(0)),
-        Tuning {
-            max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-            ..Tuning::default()
-        },
+        Tuning::default(),
     )
     .unwrap();
     let (mut machine, mut started) = start_profile(profile);
@@ -886,7 +875,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
             attestation(chain as u32),
         ));
         requests.push(SignRequest::DaVote(block));
-        artifacts.push(Artifact::DaVote(DaVote::new(header, threshold_share(0))));
+        artifacts.push(Artifact::DaVote(DaVote::new(header, role_attestation(0))));
     }
     let expected = artifacts
         .iter()
@@ -1032,7 +1021,7 @@ fn maximum_signed_batch_preempts_without_partial_exposure() {
 
 #[test]
 fn signed_valid_proposal_durably_selects_direct_vote() {
-    let mut machine = Machine::<Sha256, Bls<MinPk>>::new(Harness::validator(0).profile());
+    let mut machine = Machine::<Sha256, FnDsa>::new(Harness::validator(0).profile());
     let start = machine.step(Input::Start).unwrap();
     let started = machine.persist(&start.persist_job(), Until::CursorAdvance);
     // The signing request releases with the step that stages the choice; its barrier still has
@@ -1271,7 +1260,7 @@ fn voting_machine() -> TestMachine {
 fn drive_view_one_vote(
     machine: &mut TestMachine,
     budget: usize,
-) -> Option<SignRequest<Bls<MinPk>, Digest>> {
+) -> Option<SignRequest<FnDsa, Digest>> {
     let profile = machine.profile().clone();
     machine
         .views
@@ -1431,7 +1420,7 @@ fn proposal_accepts_exact_tip_history_and_rejects_an_incorrect_commitment() {
     }
 }
 
-fn gap_job(effects: &[Capability<Bls<MinPk>, Digest>], view: View) -> ResolutionJob {
+fn gap_job(effects: &[Capability<FnDsa, Digest>], view: View) -> ResolutionJob {
     let job = effects
         .find(|effect| match effect {
             Capability::Resolver(ResolverCommand::Resolve(job)) if job.view() == view => Some(*job),
@@ -1578,7 +1567,7 @@ fn pending_proposal_equivocation_blocks_direct_vote() {
 }
 
 /// Returns every signing request `step` durably queues.
-fn queued_sign_requests(step: &Step<Bls<MinPk>, Digest>) -> Vec<SignRequest<Bls<MinPk>, Digest>> {
+fn queued_sign_requests(step: &Step<FnDsa, Digest>) -> Vec<SignRequest<FnDsa, Digest>> {
     let mut requests = Vec::new();
     for effect in step.capabilities() {
         let Capability::Journal(PersistDirective { job, .. }) = effect else {
@@ -1599,9 +1588,9 @@ fn queued_sign_requests(step: &Step<Bls<MinPk>, Digest>) -> Vec<SignRequest<Bls<
 /// Returns a leader block that conflicts with `block` in the same view.
 fn conflicting_leader(
     machine: &TestMachine,
-    block: &LeaderBlock<Bls<MinPk>, Digest>,
+    block: &LeaderBlock<FnDsa, Digest>,
     payload: &[u8],
-) -> LeaderBlock<Bls<MinPk>, Digest> {
+) -> LeaderBlock<FnDsa, Digest> {
     let protocol = machine.profile().protocol();
     let mut proposals = block.proposals().to_vec();
     proposals[0] = ChainProposal::new(

@@ -240,24 +240,22 @@ mod tests {
     use super::*;
     use crate::multimmit::{
         machine::{Generation, Issued, JobId, Observation, VerificationTicket},
-        mocks::{Bls, Committee},
+        mocks::{Committee, FnDsa},
         types::ChainId,
     };
-    use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use std::cell::Cell;
 
-    type Vote = DaVote<Bls<MinPk>, Sha256Digest>;
+    type Vote = DaVote<FnDsa, Sha256Digest>;
 
-    fn committee() -> Committee<Bls<MinPk>> {
+    fn committee() -> Committee<FnDsa> {
         Committee::builder(11, 6).build()
     }
 
     /// Returns `signer`'s share for a height-one header on chain zero committing to `label`.
-    fn share(committee: &Committee<Bls<MinPk>>, signer: u32, label: &[u8]) -> Vote {
+    fn share(committee: &Committee<FnDsa>, signer: u32, label: &[u8]) -> Vote {
         committee.da_vote(
             Participant::new(signer),
             committee.transaction_header(ChainId::new(0), Sha256::hash(&[label])),
@@ -265,7 +263,7 @@ mod tests {
     }
 
     /// Returns a job over `shares`, each item knowing the shares paired with it.
-    fn job(shares: Vec<(Vote, Vec<Vote>)>) -> VerifyJob<Bls<MinPk>, Sha256Digest> {
+    fn job(shares: Vec<(Vote, Vec<Vote>)>) -> VerifyJob<FnDsa, Sha256Digest> {
         let job = JobId::new(1);
         let items = shares
             .into_iter()
@@ -287,7 +285,7 @@ mod tests {
         VerifyJob::new(Issued::new(job, Generation::new(0)), items)
     }
 
-    fn equivocators(job: &VerifyJob<Bls<MinPk>, Sha256Digest>) -> Vec<Option<Participant>> {
+    fn equivocators(job: &VerifyJob<FnDsa, Sha256Digest>) -> Vec<Option<Participant>> {
         let committee = committee();
         let mut completion =
             verify::<Sha256, _, _>(job, &mut test_rng(), &committee.verifier, &Sequential);

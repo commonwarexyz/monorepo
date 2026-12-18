@@ -348,16 +348,15 @@ mod tests {
 
     mod conformance {
         use super::*;
-        use crate::multimmit::mocks::Bls;
+        use crate::multimmit::mocks::FnDsa;
         use commonware_codec::{
             Decode as _, Encode as _,
             conformance::{CodecConformance, generate_value},
         };
-        use commonware_cryptography::{
-            bls12381::primitives::variant::MinSig, sha256::Digest as Sha256Digest,
-        };
+        use commonware_cryptography::sha256::Digest as Sha256Digest;
+        use commonware_cryptography_fn_dsa::FnDsa1024;
 
-        type TestFloor = Floor<Bls<MinSig>, Sha256Digest>;
+        type TestFloor = Floor<FnDsa<FnDsa1024>, Sha256Digest>;
 
         #[test]
         fn floors_round_trip_and_reject_invalid_frontiers() {

@@ -939,21 +939,19 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::Bls,
+            mocks::FnDsa,
             types::{ChainId, PathLimits},
         },
         types::Height,
     };
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{
         Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize};
 
     type D = Sha256Digest;
-    type TestProofs = Proofs<deterministic::Context, Bls<MinPk>, D>;
+    type TestProofs = Proofs<deterministic::Context, FnDsa, D>;
 
     fn base() -> D {
         Sha256::hash(&[b"base"])
@@ -1173,7 +1171,7 @@ mod tests {
         connected
     }
 
-    async fn read(proofs: &mut TestProofs, stored: Stored) -> Part<Bls<MinPk>, D> {
+    async fn read(proofs: &mut TestProofs, stored: Stored) -> Part<FnDsa, D> {
         let reader = match proofs.access(stored) {
             Access::Ready(reader) => reader,
             Access::Open(job) => {
@@ -1356,9 +1354,9 @@ mod tests {
             Decode as _, DecodeExt as _, Encode as _, conformance::generate_value,
         };
         use commonware_conformance::Conformance;
-        use commonware_cryptography::bls12381::primitives::variant::MinSig;
+        use commonware_cryptography_fn_dsa::FnDsa1024;
 
-        type TestPart = Part<Bls<MinSig>, Sha256Digest>;
+        type TestPart = Part<FnDsa<FnDsa1024>, Sha256Digest>;
 
         impl<'a> Arbitrary<'a> for Row<Sha256Digest> {
             fn arbitrary(u: &mut Unstructured<'a>) -> arbitrary::Result<Self> {

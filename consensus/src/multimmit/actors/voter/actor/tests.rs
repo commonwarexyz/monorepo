@@ -37,8 +37,8 @@ use crate::{
             ResolverCommand, SendRequest, SigningCompletion, TimerCommand, VerificationItem,
             VerificationTicket, VerifyJob,
         },
-        mocks::{Bls, Committee, Fixture, MockApplication, RecordingRelay, RecordingReporter},
-        scheme::{Error as SchemeError, bls12381::Aggregate},
+        mocks::{Committee, Fixture, FnDsa, MockApplication, RecordingRelay, RecordingReporter},
+        scheme::Error as SchemeError,
         storage::{Recovered, RecoveryConfig, recover},
         types::{Artifact, ChainId, PathLimits, TransactionBlockHeader, ViewProof},
         wire::Plane,
@@ -47,10 +47,7 @@ use crate::{
 };
 use commonware_actor::{Feedback, Unreliable, mailbox};
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
-    sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     CheckedSender, LimitedSender, Recipients, Sender,
@@ -89,7 +86,7 @@ use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*, regi
 #[test]
 fn observed_batches_merge_ready_cohorts_within_pool_bounds() {
     deterministic::Runner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(81, 6).build();
+        let committee = Committee::<FnDsa>::builder(81, 6).build();
         let critical = Artifact::LeaderBlock(committee.leader_block(View::new(1)));
         let bulk = Artifact::TransactionBlock(
             committee.signed_block(ChainId::new(0), Sha256::hash(&[b"coalesced body"])),
@@ -185,7 +182,7 @@ fn observed_batches_merge_ready_cohorts_within_pool_bounds() {
 #[test]
 fn observed_batches_keep_parent_proposal_groups_atomic() {
     deterministic::Runner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(82, 6).build();
+        let committee = Committee::<FnDsa>::builder(82, 6).build();
         let parent = committee.vqc(View::new(1));
         let proposal = committee.leader_block_with_parent(View::new(2), &parent);
         let pair = vec![Artifact::Vqc(parent), Artifact::LeaderBlock(proposal)];
@@ -707,10 +704,10 @@ fn certificate_control_preserves_job_identity_and_discards_late_replies() {
 }
 
 fn verification_job(
-    committee: &Committee<Bls<MinPk>>,
+    committee: &Committee<FnDsa>,
     generation: Generation,
     sequence: u64,
-) -> VerifyJob<Bls<MinPk>, Sha256Digest> {
+) -> VerifyJob<FnDsa, Sha256Digest> {
     let artifact = Artifact::Nullification(committee.nullification(View::new(4)));
     let job_id = JobId::new(sequence);
     let ticket = VerificationTicket::new(
@@ -905,7 +902,7 @@ async fn wait_for_durable_barriers(context: &deterministic::Context, expected: u
     );
 }
 
-type TestTypes<S = Bls<MinPk>> = (
+type TestTypes<S = FnDsa> = (
     deterministic::Context,
     Sha256,
     ed25519::PublicKey,
@@ -939,16 +936,16 @@ const VIEW_COHORT_ITEMS: NonZeroUsize = NonZeroUsize::new(4).unwrap();
 
 type ReadyDriver = Live<TestTypes, InertSender<ed25519::PublicKey>>;
 
-struct ReadyFixture<F = persistence::Durable<Bls<MinPk>, Sha256Digest>> {
+struct ReadyFixture<F = persistence::Durable<FnDsa, Sha256Digest>> {
     driver: ReadyDriver,
     first: F,
     context: deterministic::Context,
-    committee: Committee<Bls<MinPk>>,
+    committee: Committee<FnDsa>,
     persistence_task: Handle<()>,
-    endpoints: Endpoints<ed25519::PublicKey, Bls<MinPk>, Sha256Digest>,
-    resolver_rx: mailbox::Receiver<resolver::Message<Bls<MinPk>, Sha256Digest>>,
-    verifier_rx: mailbox::Receiver<verifier::Message<Bls<MinPk>, Sha256Digest>>,
-    held_signing: Option<DurableJob<Bls<MinPk>, Sha256Digest>>,
+    endpoints: Endpoints<ed25519::PublicKey, FnDsa, Sha256Digest>,
+    resolver_rx: mailbox::Receiver<resolver::Message<FnDsa, Sha256Digest>>,
+    verifier_rx: mailbox::Receiver<verifier::Message<FnDsa, Sha256Digest>>,
+    held_signing: Option<DurableJob<FnDsa, Sha256Digest>>,
 }
 
 impl ReadyFixture {
@@ -971,17 +968,17 @@ impl ReadyFixture {
 }
 
 struct Startup<'a> {
-    committee: &'a Committee<Bls<MinPk>>,
+    committee: &'a Committee<FnDsa>,
     hold_signing: bool,
-    held_signing: Option<DurableJob<Bls<MinPk>, Sha256Digest>>,
+    held_signing: Option<DurableJob<FnDsa, Sha256Digest>>,
 }
 
 impl Startup<'_> {
     /// Run private work and return the real barriers for the journal actor.
     fn collect(
         &mut self,
-        machine: &mut CoreState<Sha256, Bls<MinPk>>,
-    ) -> Vec<PersistJob<Bls<MinPk>, Sha256Digest>> {
+        machine: &mut CoreState<Sha256, FnDsa>,
+    ) -> Vec<PersistJob<FnDsa, Sha256Digest>> {
         let mut jobs = Vec::new();
         loop {
             let capabilities = match machine.next_action(|_| {}).unwrap() {
@@ -1047,14 +1044,14 @@ impl Startup<'_> {
 
 async fn open_ready_journal(
     context: &deterministic::Context,
-    committee: &Committee<Bls<MinPk>>,
+    committee: &Committee<FnDsa>,
 ) -> (
-    CoreState<Sha256, Bls<MinPk>>,
-    persistence::Mailbox<Sha256, Bls<MinPk>>,
-    mailbox::Receiver<Output<Bls<MinPk>, Sha256Digest>>,
+    CoreState<Sha256, FnDsa>,
+    persistence::Mailbox<Sha256, FnDsa>,
+    mailbox::Receiver<Output<FnDsa, Sha256Digest>>,
     Handle<()>,
 ) {
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         committee.config.clone(),
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -1106,7 +1103,7 @@ async fn open_ready_journal(
 /// Run each assertion with the first durable response held and all mailboxes alive.
 fn with_ready_journal(hold_signing: bool, check: impl AsyncFnOnce(ReadyFixture)) {
     deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(87, 6).build();
+        let committee = Committee::<FnDsa>::builder(87, 6).build();
         let (mut machine, journal, mut persisted, persistence_task) =
             open_ready_journal(&context, &committee).await;
         let mut setup = Startup {
@@ -1254,7 +1251,7 @@ fn a_validator_recovers_only_its_own_chain_with_payment_chains() {
     deterministic::Runner::default().start(|context| async move {
         let mut limits = vec![PathLimits::new(2, 1); 6];
         limits[3] = PathLimits::new(0, 0);
-        let committee = Committee::<Bls<MinPk, Aggregate>>::builder(88, 6)
+        let committee = Committee::<FnDsa>::builder(88, 6)
             .chain_limits(limits)
             .payments(true)
             .build();
@@ -1262,14 +1259,14 @@ fn a_validator_recovers_only_its_own_chain_with_payment_chains() {
         let metrics_context = context.child("metrics");
         let metrics = Metrics::new(&metrics_context, committee.identities.len());
         let scheme = Arc::new(committee.signers[0].clone());
-        let profile = Profile::new::<Bls<MinPk, Aggregate>>(
+        let profile = Profile::new::<FnDsa>(
             committee.config.clone(),
             Role::Validator(Participant::new(0)),
             Tuning::default(),
         )
         .unwrap();
         let validator_context = context.child("validator");
-        let mut validator = ChainTasks::<TestTypes<Bls<MinPk, Aggregate>>>::new(
+        let mut validator = ChainTasks::<TestTypes<FnDsa>>::new(
             &validator_context,
             &profile,
             &scheme,
@@ -1469,7 +1466,7 @@ fn every_da_vote_goes_to_its_producer_alone() {
         let (pipelined, payment) = (ChainId::new(2), ChainId::new(3));
         let mut limits = vec![PathLimits::new(2, 1); 6];
         limits[payment.get() as usize] = PathLimits::new(0, 0);
-        let committee = Committee::<Bls<MinPk, Aggregate>>::builder(89, 6)
+        let committee = Committee::<FnDsa>::builder(89, 6)
             .chain_limits(limits)
             .payments(true)
             .build();
@@ -1522,13 +1519,13 @@ fn every_da_vote_goes_to_its_producer_alone() {
 #[test]
 fn chain_tasks_follow_the_role() {
     deterministic::Runner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(87, 6).build();
+        let committee = Committee::<FnDsa>::builder(87, 6).build();
         let metrics_context = context.child("metrics");
         let metrics = Metrics::new(&metrics_context, committee.identities.len());
         let scheme = Arc::new(committee.signers[0].clone());
         let mailbox_size = NonZeroUsize::new(4).unwrap();
         let profile = |role: Role| {
-            Profile::new::<Bls<MinPk>>(committee.config.clone(), role, Tuning::default()).unwrap()
+            Profile::new::<FnDsa>(committee.config.clone(), role, Tuning::default()).unwrap()
         };
         let tasks = |label: &'static str, profile: &Profile<Sha256Digest>| {
             let child_context = context.child(label);

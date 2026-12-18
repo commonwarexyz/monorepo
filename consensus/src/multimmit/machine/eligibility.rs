@@ -623,7 +623,7 @@ mod tests {
     use crate::{
         multimmit::{
             machine::testing::fixtures::CountingHasher,
-            mocks::Bls,
+            mocks::{FnDsa, keys},
             types::{
                 Attestation, BlockRef, ChainId, SignedTransactionBlock, TransactionBlockHeader,
             },
@@ -631,13 +631,7 @@ mod tests {
         types::{Epoch, Height, Participant},
     };
     use commonware_codec::types::lazy::Lazy;
-    use commonware_cryptography::{
-        Hasher, Sha256,
-        bls12381::primitives::variant::{MinPk, Variant},
-        certificate,
-        sha256::Digest,
-    };
-    use commonware_math::algebra::Additive as _;
+    use commonware_cryptography::{Hasher, Sha256, certificate, sha256::Digest};
     use commonware_utils::test_rng;
     use rand::TryRng as _;
     use std::sync::Arc;
@@ -651,10 +645,10 @@ mod tests {
         Sha256::hash(&[bytes])
     }
 
-    fn attestation() -> Attestation<Bls<MinPk>> {
+    fn attestation() -> Attestation<FnDsa> {
         certificate::Attestation {
             signer: Participant::new(0),
-            signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
+            signature: Lazy::from(keys::signature(0)),
         }
     }
 
@@ -676,7 +670,7 @@ mod tests {
 
     fn block(
         header: &TransactionBlockHeader<Digest>,
-    ) -> Arc<SignedTransactionBlock<Bls<MinPk>, Digest>> {
+    ) -> Arc<SignedTransactionBlock<FnDsa, Digest>> {
         Arc::new(SignedTransactionBlock::new(header.clone(), attestation()))
     }
 
@@ -688,7 +682,7 @@ mod tests {
         BlockRef::new(ChainId::new(chain), Height::new(0), hash(b"chain genesis"))
     }
 
-    fn eligibility(anchor: BlockRef<Digest>) -> ChainEligibility<Bls<MinPk>, Digest> {
+    fn eligibility(anchor: BlockRef<Digest>) -> ChainEligibility<FnDsa, Digest> {
         ChainEligibility::new(
             anchor.chain(),
             PIPELINE,
@@ -700,7 +694,7 @@ mod tests {
     }
 
     fn observe(
-        v: &mut ChainEligibility<Bls<MinPk>, Digest>,
+        v: &mut ChainEligibility<FnDsa, Digest>,
         order: u32,
         header: &TransactionBlockHeader<Digest>,
         custodied: bool,
@@ -714,8 +708,8 @@ mod tests {
     }
 
     fn complete(
-        v: &mut ChainEligibility<Bls<MinPk>, Digest>,
-        job: &ValidationJob<Bls<MinPk>, Digest>,
+        v: &mut ChainEligibility<FnDsa, Digest>,
+        job: &ValidationJob<FnDsa, Digest>,
         validity: BlockValidity,
     ) -> Option<BlockValidity> {
         v.complete_validation(ValidationCompletion::new(job.issued(), validity))
@@ -746,13 +740,13 @@ mod tests {
             .collect()
     }
 
-    fn validate_all(v: &mut ChainEligibility<Bls<MinPk>, Digest>) {
+    fn validate_all(v: &mut ChainEligibility<FnDsa, Digest>) {
         while let Some(job) = v.ready_validation() {
             complete(v, &job, BlockValidity::Valid);
         }
     }
 
-    fn heights(headers: &[Arc<SignedTransactionBlock<Bls<MinPk>, Digest>>]) -> Vec<Height> {
+    fn heights(headers: &[Arc<SignedTransactionBlock<FnDsa, Digest>>]) -> Vec<Height> {
         headers
             .iter()
             .map(|block| block.header().height())
@@ -875,7 +869,7 @@ mod tests {
     #[test]
     fn in_flight_validations_are_bounded_and_resume_on_release() {
         let a = anchor(1);
-        let mut v = ChainEligibility::<Bls<MinPk>, Digest>::new(
+        let mut v = ChainEligibility::<FnDsa, Digest>::new(
             a.chain(),
             PIPELINE,
             1,

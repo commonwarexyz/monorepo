@@ -1,6 +1,6 @@
 //! Property tests over generated fault schedules.
 
-use super::fixtures::{Harness, active_machine, digest, symbolic_nullification, threshold_share};
+use super::fixtures::{Harness, active_machine, digest, role_attestation, symbolic_nullification};
 use crate::{
     Epochable as _,
     multimmit::{
@@ -35,7 +35,7 @@ fn send_batch_assigns_stable_distinct_vote_obligation_ids() {
                 digest(b"batched vote obligation"),
             )
             .unwrap();
-            let vote = Arc::new(Artifact::DaVote(DaVote::new(header, threshold_share(0))));
+            let vote = Arc::new(Artifact::DaVote(DaVote::new(header, role_attestation(0))));
             let requests = (0..count)
                 .map(|_| SendRequest::new(Participant::new(0), Arc::clone(&vote)))
                 .collect::<Vec<_>>();

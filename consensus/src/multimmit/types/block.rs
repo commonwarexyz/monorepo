@@ -1139,11 +1139,7 @@ impl<S: Scheme, D: Digest> LeaderBlock<S, D> {
         ])?;
         let payload = if codec.closing_view().is_some() {
             // A closing record replaces the usual proposal vector.
-            let frozen = checked_sum(&[
-                D::SIZE,
-                encoded_vec(chains, checked_sum(&[D::SIZE, MAX_U64_VARINT_SIZE, 5])?)?,
-                encoded_vec(chains, MAX_U64_VARINT_SIZE)?,
-            ])?;
+            let frozen = TipRecord::<D>::max_encode_size(codec)?;
             proposals.max(frozen)
         } else {
             proposals
@@ -1352,11 +1348,12 @@ impl<S: Scheme, D: Digest> EncodeSize for SignedLeaderBlock<S, D> {
 mod tests {
     use super::*;
     use crate::multimmit::{
-        mocks::{Bls, MockBody},
+        mocks::{FnDsa, MockBody},
         types::PathLimits,
     };
     use commonware_codec::{Decode, DecodeExt, Encode};
-    use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinSig, sha256};
+    use commonware_cryptography::{Sha256, sha256};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
 
     fn digest(label: &[u8]) -> sha256::Digest {
         Sha256::hash(&[label])
@@ -1366,7 +1363,7 @@ mod tests {
         CodecConfig::new(2, 2, PathLimits::new(2, 1)).unwrap()
     }
 
-    fn proposal(chain: u32, payloads: usize) -> ChainProposal<Bls<MinSig>, sha256::Digest> {
+    fn proposal(chain: u32, payloads: usize) -> ChainProposal<FnDsa<FnDsa1024>, sha256::Digest> {
         let chain = ChainId::new(chain);
         let anchor = Anchor::Tip(BlockRef::new(chain, Height::zero(), digest(b"anchor")));
         let payloads = (0..payloads)
@@ -1562,8 +1559,11 @@ mod tests {
     #[test]
     fn chain_proposal_checks_chain_and_pipeline_depth() {
         let chain = ChainId::new(0);
-        let anchor =
-            Anchor::<Bls<MinSig>, _>::Tip(BlockRef::new(chain, Height::zero(), digest(b"anchor")));
+        let anchor = Anchor::<FnDsa<FnDsa1024>, _>::Tip(BlockRef::new(
+            chain,
+            Height::zero(),
+            digest(b"anchor"),
+        ));
 
         assert_eq!(
             ChainProposal::new(ChainId::new(1), anchor.clone(), Vec::new(), 2).unwrap_err(),
@@ -1574,7 +1574,7 @@ mod tests {
             Error::ProposalLength
         );
 
-        let overflow = Anchor::<Bls<MinSig>, _>::Tip(BlockRef::new(
+        let overflow = Anchor::<FnDsa<FnDsa1024>, _>::Tip(BlockRef::new(
             chain,
             Height::new(u64::MAX),
             digest(b"overflow"),
@@ -1591,7 +1591,13 @@ mod tests {
         let round = Round::new(Epoch::new(7), View::new(1));
         let parent = CertificateId::new(digest(b"parent"));
         let build = |proposals| {
-            LeaderBlock::<Bls<MinSig>, _>::new(round, parent, digest(b"history"), proposals, limits)
+            LeaderBlock::<FnDsa<FnDsa1024>, _>::new(
+                round,
+                parent,
+                digest(b"history"),
+                proposals,
+                limits,
+            )
         };
 
         assert_eq!(build(vec![proposal(0, 1)]).unwrap_err(), Error::ChainCount);
@@ -1620,7 +1626,7 @@ mod tests {
         .unwrap();
 
         let decoded =
-            LeaderBlock::<Bls<MinSig>, sha256::Digest>::decode_cfg(leader.encode(), &limits)
+            LeaderBlock::<FnDsa<FnDsa1024>, sha256::Digest>::decode_cfg(leader.encode(), &limits)
                 .unwrap();
         assert_eq!(decoded, leader);
     }

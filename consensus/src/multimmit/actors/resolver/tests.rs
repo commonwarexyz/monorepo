@@ -12,7 +12,7 @@ use crate::{
         actors::voter::{Inbox, Mailbox as VoterMailbox, Message as VoterMessage},
         machine::{CertificateJob, Generation, ResolutionJob, ViewRequirement},
         mocks::{
-            Bls, Committee, Mock, RecordingBlocker,
+            Committee, FnDsa, Mock, RecordingBlocker,
             cluster::{QUOTA, link_all, start_network},
         },
         testing::{SpanRecorder, expect_before, expect_within, metric_total},
@@ -29,8 +29,7 @@ use commonware_codec::{
     Copying, Decode as _, Encode as _, RangeCfg, Read as _, ReadExt as _, Write as _,
 };
 use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk,
-    ed25519::PublicKey as Ed25519PublicKey, sha256::Digest,
+    Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest,
 };
 use commonware_macros::select;
 use commonware_p2p::{CheckedSender, LimitedSender, Receiver as _, Recipients, Sender as _};
@@ -97,14 +96,14 @@ impl CodecGate {
     }
 }
 
-fn committee() -> Committee<Bls<MinPk>> {
+fn committee() -> Committee<FnDsa> {
     Committee::builder(7, 6).build()
 }
 
 fn resolver_response(
     request: impl AsRef<[u8]>,
     requested: View,
-    proof: ViewProof<Bls<MinPk>, Digest>,
+    proof: ViewProof<FnDsa, Digest>,
 ) -> Bytes {
     let mut request = Copying(request.as_ref());
     let id = u64::read(&mut request).expect("resolver request id");
@@ -189,7 +188,7 @@ fn resolver_responses_are_prioritized() {
             inner: local_sender,
             priorities: Arc::clone(&priorities),
         };
-        let (actor, _endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+        let (actor, _endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
                 scheme: committee.signers[0].clone(),
@@ -200,7 +199,7 @@ fn resolver_responses_are_prioritized() {
             },
         );
         let voter_context = context.child("voter");
-        let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+        let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
@@ -236,7 +235,7 @@ fn serve_overflow_does_not_retain_queries() {
             context.child("serve_queries"),
             NonZeroUsize::MIN,
         );
-        let server = Mailbox::<Bls<MinPk>, Digest>::new(control, queries).server();
+        let server = Mailbox::<FnDsa, Digest>::new(control, queries).server();
         let mut first = server.serve(View::zero());
         let overflow = server.serve(View::zero());
         assert!(
@@ -324,7 +323,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                 .register(3, QUOTA)
                 .await
                 .expect("resolver network registered");
-            let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+            let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
                 context.child("resolver"),
                 Config {
                     scheme: committee.signers[0].clone(),
@@ -341,7 +340,7 @@ fn local_cache_materialization_keeps_request_trace_parent_and_root_until_cancel(
                     resolutions: mut voter_receiver,
                     ..
                 },
-            ) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+            ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
                 &voter_context,
                 &context,
                 NonZeroUsize::new(8).unwrap(),
@@ -446,7 +445,7 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
             let strategy = mocks::Explorer::parallel(
                 &Rayon::new(ThreadPoolBuilder::new(NonZeroUsize::new(2).unwrap())).unwrap(),
             );
-            let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+            let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
                 context.child("resolver"),
                 Config {
                     scheme: committee.signers[0].clone(),
@@ -457,7 +456,7 @@ fn uncached_peer_encodes_share_a_bound_without_blocking_cached_service() {
                 },
             );
             let voter_context = context.child("voter");
-            let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+            let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
                 &voter_context,
                 &context,
                 NonZeroUsize::MIN,
@@ -564,7 +563,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
         };
         gate.wait_started(2);
         let blocker = RecordingBlocker::default();
-        let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+        let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
                 scheme: committee.signers[0].clone(),
@@ -581,7 +580,7 @@ fn stalled_codec_worker_keeps_control_and_queries_live() {
                 resolutions: mut voter_receiver,
                 ..
             },
-        ) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+        ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
@@ -685,7 +684,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
             .await
             .expect("correct resolver network registered");
         let blocker = RecordingBlocker::default();
-        let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+        let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
                 scheme: committee.signers[0].clone(),
@@ -702,7 +701,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
                 resolutions: mut voter_receiver,
                 ..
             },
-        ) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+        ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
@@ -742,7 +741,7 @@ fn check_peer_retry(requirement: ViewRequirement) {
             .await
             .expect("malicious peer receives request");
         assert_eq!(sender, local);
-        let wrong: ViewProof<Bls<MinPk>, Digest> =
+        let wrong: ViewProof<FnDsa, Digest> =
             ViewProof::Nullification(Box::new(committee.nullification(requested.next())));
         let _ = malicious_sender.send(
             Recipients::One(local.clone()),
@@ -986,11 +985,12 @@ fn panicked_decode_is_an_invalid_response() {
     ];
     for strategy in strategies {
         let (response, _verdict) = oneshot::channel();
-        let (_, completion) = futures::executor::block_on(
-            decode_delivery::<_, Bls<MinPk>, Digest>(strategy, Span::none(), response, || {
-                panic!("malformed proof")
-            }),
-        );
+        let (_, completion) = futures::executor::block_on(decode_delivery::<_, FnDsa, Digest>(
+            strategy,
+            Span::none(),
+            response,
+            || panic!("malformed proof"),
+        ));
         assert!(
             matches!(completion, CodecCompletion::Decoded { proofs: None, .. }),
             "a panicked decode must complete without proofs"
@@ -1017,7 +1017,7 @@ fn resolver_value_response(request: impl AsRef<[u8]>, key: ResolverKey, value: B
 
 /// Returns a height-`height` header on `chain`; DA certificates do not check parent links.
 fn header_at(
-    committee: &Committee<Bls<MinPk>>,
+    committee: &Committee<FnDsa>,
     chain: ChainId,
     height: u64,
 ) -> TransactionBlockHeader<Digest> {
@@ -1056,7 +1056,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
             .await
             .expect("correct resolver network registered");
         let blocker = RecordingBlocker::default();
-        let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+        let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
                 scheme: committee.signers[0].clone(),
@@ -1073,7 +1073,7 @@ fn a_fetched_certificate_must_lie_above_the_requested_height() {
                 resolutions: mut voter_receiver,
                 ..
             },
-        ) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+        ) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
@@ -1149,7 +1149,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
             .register(3, QUOTA)
             .await
             .expect("peer resolver network registered");
-        let (actor, endpoints): (Actor<_, Sha256, _, Bls<MinPk>, _, _>, _) = Actor::new(
+        let (actor, endpoints): (Actor<_, Sha256, _, FnDsa, _, _>, _) = Actor::new(
             context.child("resolver"),
             Config {
                 scheme: committee.signers[0].clone(),
@@ -1160,7 +1160,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
             },
         );
         let voter_context = context.child("voter");
-        let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, Bls<MinPk>, Digest>::new(
+        let (voter, _inbox) = VoterMailbox::<Ed25519PublicKey, FnDsa, Digest>::new(
             &voter_context,
             &context,
             NonZeroUsize::new(8).unwrap(),
@@ -1204,7 +1204,7 @@ fn a_retained_certificate_is_served_only_above_the_requested_height() {
         assert_eq!(u8::read(&mut response).unwrap(), 1);
         let value = Bytes::read_cfg(&mut response, &RangeCfg::from(..)).unwrap();
         assert_eq!(
-            DaCertificate::<Bls<MinPk>, Digest>::decode_cfg(value, &committee.codec()).unwrap(),
+            DaCertificate::<FnDsa, Digest>::decode_cfg(value, &committee.codec()).unwrap(),
             retained
         );
 

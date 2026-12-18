@@ -674,10 +674,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::{actors::util::reliable_policy, mocks::Bls};
-    use commonware_cryptography::{
-        bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as Sha256Digest,
-    };
+    use crate::multimmit::{actors::util::reliable_policy, mocks::FnDsa};
+    use commonware_cryptography::{ed25519, sha256::Digest as Sha256Digest};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
     use futures::task::{ArcWake, waker};
     use std::{
@@ -688,7 +686,7 @@ mod tests {
         },
     };
 
-    type Event = RuntimeEvent<ed25519::PublicKey, Bls<MinPk>, Sha256Digest>;
+    type Event = RuntimeEvent<ed25519::PublicKey, FnDsa, Sha256Digest>;
 
     #[derive(Debug, PartialEq, Eq)]
     struct Item(u8);

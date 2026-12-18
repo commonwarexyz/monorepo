@@ -506,15 +506,13 @@ mod tests {
     use crate::{
         multimmit::{
             algebra::{FinalTips, PoolExtractor},
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa},
             types::{ChainId, DigestedLeader, Extension, Position, VoteBody},
         },
         types::View,
     };
     use arbitrary::Unstructured;
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use commonware_invariants::minifuzz;
     use commonware_parallel::Sequential;
     use commonware_utils::{Participant, test_rng};
@@ -893,7 +891,7 @@ mod tests {
 
     #[test]
     fn final_sweep_continues_after_branch_settlement() {
-        let committee = Committee::<Bls<MinPk>>::builder(17, 6).build();
+        let committee = Committee::<FnDsa>::builder(17, 6).build();
         let codec = committee.codec();
         let signed = committee.leader_block(View::new(1));
         let leader = signed.block();
@@ -920,9 +918,9 @@ mod tests {
             .verifier
             .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader.clone(), &votes[..5], &Sequential)
             .unwrap();
-        let certified = FinalTips::from_lqc::<Sha256, Bls<MinPk>>(&lqc, codec).unwrap();
+        let certified = FinalTips::from_lqc::<Sha256, FnDsa>(&lqc, codec).unwrap();
         assert_eq!(certified.settled(ChainId::new(0)), Some(false));
-        let fact = SweepFact::from_lqc::<Sha256, Bls<MinPk>>(&lqc, codec).unwrap();
+        let fact = SweepFact::from_lqc::<Sha256, FnDsa>(&lqc, codec).unwrap();
         assert!(
             coordinates(
                 FinalSweep::new(
@@ -938,14 +936,10 @@ mod tests {
             .is_empty()
         );
         for (size, expected) in [(5, vec![]), (6, vec![(1, 1)])] {
-            let mut pool = PoolExtractor::new::<Sha256, Bls<MinPk>>(leader, codec).unwrap();
+            let mut pool = PoolExtractor::new::<Sha256, FnDsa>(leader, codec).unwrap();
             for (signer, vote) in votes[..size].iter().enumerate() {
-                pool.insert::<Sha256, Bls<MinPk>>(
-                    leader,
-                    Participant::new(signer as u32),
-                    vote.body(),
-                )
-                .unwrap();
+                pool.insert::<Sha256, FnDsa>(leader, Participant::new(signer as u32), vote.body())
+                    .unwrap();
             }
             let tips = pool.final_tips().unwrap();
             assert_eq!(tips.settled(ChainId::new(0)), Some(size == 6));
@@ -969,10 +963,10 @@ mod tests {
 
     #[test]
     fn final_sweep_reuses_authenticated_lqc_algebra() {
-        let committee = Committee::<Bls<MinPk>>::builder(17, 6).build();
+        let committee = Committee::<FnDsa>::builder(17, 6).build();
         let lqc = committee.lqc(View::new(1));
         let genesis = committee.config.genesis().tips().to_vec();
-        let fact = SweepFact::from_lqc::<Sha256, Bls<MinPk>>(&lqc, committee.codec()).unwrap();
+        let fact = SweepFact::from_lqc::<Sha256, FnDsa>(&lqc, committee.codec()).unwrap();
         assert_eq!(fact.tips().len(), committee.codec().chains());
         let sweep = FinalSweep::new(
             &genesis,

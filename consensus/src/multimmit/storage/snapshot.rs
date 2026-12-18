@@ -91,11 +91,9 @@ mod tests {
     use crate::multimmit::{
         config::{Profile, Role, Tuning},
         machine::{CoreState, Cursor},
-        mocks::{Bls, Committee},
+        mocks::{Committee, FnDsa},
     };
-    use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{
         Blob as _, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
         deterministic,
@@ -107,10 +105,10 @@ mod tests {
 
     const PARTITION: &str = "multimmit-checkpoints";
 
-    type TestSnapshot = Snapshot<Bls<MinPk>, Sha256Digest>;
+    type TestSnapshot = Snapshot<FnDsa, Sha256Digest>;
 
     /// Returns the cursor of the snapshot `store` holds, or zero when it is empty.
-    fn covered<E: StorageContext>(store: &SnapshotStore<E, Bls<MinPk>, Sha256Digest>) -> Cursor {
+    fn covered<E: StorageContext>(store: &SnapshotStore<E, FnDsa, Sha256Digest>) -> Cursor {
         store
             .inner
             .get(&U64::new(SNAPSHOT_KEY))
@@ -126,12 +124,11 @@ mod tests {
 
     fn fixture() -> Fixture {
         let epoch = Epoch::new(7);
-        let committee = Committee::<Bls<MinPk>>::builder(7, 1).build();
+        let committee = Committee::<FnDsa>::builder(7, 1).build();
         let profile: Profile<Sha256Digest> =
-            Profile::new::<Bls<MinPk>>(committee.config, Role::Observer, Tuning::default())
-                .unwrap();
+            Profile::new::<FnDsa>(committee.config, Role::Observer, Tuning::default()).unwrap();
         let codec = SnapshotCodecConfig::from_profile(&profile);
-        let snapshot = CoreState::<Sha256, Bls<MinPk>>::fresh(profile)
+        let snapshot = CoreState::<Sha256, FnDsa>::fresh(profile)
             .unwrap()
             .machine()
             .live_snapshot_for_test();
@@ -150,7 +147,7 @@ mod tests {
     fn opens_empty() {
         let fixture = fixture();
         deterministic::Runner::default().start(|context| async move {
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("open"),
                 PARTITION.into(),
                 fixture.codec,
@@ -168,7 +165,7 @@ mod tests {
     fn stores_and_reopens_exact_snapshot() {
         let fixture = fixture();
         deterministic::Runner::default().start(|context| async move {
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("open"),
                 PARTITION.into(),
                 fixture.codec,
@@ -182,7 +179,7 @@ mod tests {
             assert_eq!(covered(&store), fixture.first.cursor());
             drop(store);
 
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("reopen"),
                 PARTITION.into(),
                 fixture.codec,
@@ -199,7 +196,7 @@ mod tests {
     fn replaces_snapshot() {
         let fixture = fixture();
         deterministic::Runner::default().start(|context| async move {
-            let (store, _) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("open"),
                 PARTITION.into(),
                 fixture.codec,
@@ -211,7 +208,7 @@ mod tests {
             let store = store.store(fixture.replacement.clone()).await.unwrap();
             drop(store);
 
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("reopen"),
                 PARTITION.into(),
                 fixture.codec,
@@ -228,7 +225,7 @@ mod tests {
     fn rejects_snapshot_from_another_epoch() {
         let fixture = fixture();
         deterministic::Runner::default().start(|context| async move {
-            let (store, _) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("open"),
                 PARTITION.into(),
                 fixture.codec,
@@ -239,7 +236,7 @@ mod tests {
             let store = store.store(fixture.first).await.unwrap();
             drop(store);
 
-            let result = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let result = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("wrong_epoch"),
                 PARTITION.into(),
                 fixture.codec,
@@ -258,7 +255,7 @@ mod tests {
     fn checksum_mismatch_recovers_previous_snapshot() {
         let fixture = fixture();
         deterministic::Runner::default().start(|context| async move {
-            let (store, _) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("open"),
                 PARTITION.into(),
                 fixture.codec,
@@ -277,7 +274,7 @@ mod tests {
                 .unwrap();
             drop(current);
 
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("reopen"),
                 PARTITION.into(),
                 fixture.codec,
@@ -299,7 +296,7 @@ mod tests {
                 inner: context.child("open"),
                 faults: faults.clone(),
             };
-            let (store, _) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 storage,
                 PARTITION.into(),
                 fixture.codec,
@@ -318,7 +315,7 @@ mod tests {
                 inner: context.child("reopen"),
                 faults,
             };
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 storage,
                 PARTITION.into(),
                 fixture.codec,
@@ -347,7 +344,7 @@ mod tests {
                     inner: context.child("open"),
                     pending: pending.clone(),
                 };
-                let (store, _) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+                let (store, _) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                     storage,
                     PARTITION.into(),
                     codec,
@@ -370,7 +367,7 @@ mod tests {
         let completed_replacement = replacement.clone();
         let (_, checkpoint) =
             deterministic::Runner::from(checkpoint).start_and_recover(|context| async move {
-                let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+                let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                     context.child("recover_old"),
                     PARTITION.into(),
                     codec,
@@ -385,7 +382,7 @@ mod tests {
             });
 
         deterministic::Runner::from(checkpoint).start(|context| async move {
-            let (store, snapshot) = SnapshotStore::<_, Bls<MinPk>, Sha256Digest>::open(
+            let (store, snapshot) = SnapshotStore::<_, FnDsa, Sha256Digest>::open(
                 context.child("recover_new"),
                 PARTITION.into(),
                 codec,

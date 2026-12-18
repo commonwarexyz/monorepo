@@ -5,18 +5,13 @@ use super::*;
 use crate::multimmit::{
     config::{LeaderSchedule, Parameters},
     marshal::{self, Config as MarshalConfig, OpenError as MarshalOpenError, ordering_commitment},
-    mocks::{Ed25519, MockBody},
-    scheme::bls12381::{self, Threshold},
+    mocks::{FnDsa, MockBody},
     types::{CertificateId, TransactionBlock},
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::{
-    bls12381::primitives::variant::{MinPk, MinSig},
-    ed25519,
-};
+use commonware_cryptography::ed25519;
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_p2p::simulated;
-use commonware_utils::ordered::Set;
 
 fn ordinary_committee<S: Fixture>(
     epoch: u64,
@@ -541,44 +536,6 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
     );
     assert!(!resumed.matches_committee(&other_keys));
 
-    // Distinct suite IDs across BLS roles/variants, Ed25519, and FN-DSA parameter sets.
-    let ids = Set::try_from(c.identities.clone()).unwrap();
-    let thresh = bls12381::Scheme::<ed25519::PublicKey, MinPk, Threshold>::deal(
-        &mut TestRng::new(8),
-        resumed.parameters(),
-        &ids,
-    )
-    .unwrap();
-    assert!(!resumed.matches_committee(&thresh.verifier));
-    let cert_verifier =
-        bls12381::Scheme::<ed25519::PublicKey, MinPk, Threshold>::certificate_verifier(
-            resumed.parameters(),
-            thresh.roster.clone(),
-            *thresh.da.public(),
-            *thresh.nullification.public(),
-        )
-        .unwrap();
-    assert_eq!(
-        thresh.signers[0].suite_keys_commitment(),
-        thresh.verifier.suite_keys_commitment()
-    );
-    assert_eq!(
-        thresh.verifier.suite_keys_commitment(),
-        cert_verifier.suite_keys_commitment()
-    );
-
-    let minsig = bls12381::Scheme::<ed25519::PublicKey, MinSig, Aggregate>::deal(
-        &mut TestRng::new(8),
-        resumed.parameters(),
-        &ids,
-    )
-    .unwrap();
-    assert!(!resumed.matches_committee(&minsig.verifier));
-
-    let ed_verifier =
-        crate::multimmit::scheme::ed25519::Scheme::verifier(resumed.parameters(), ids).unwrap();
-    assert!(!resumed.matches_committee(&ed_verifier));
-
     let f512 = ordinary_committee::<FnDsa<FnDsa512>>(12, 6, vec![Participant::new(0)]);
     let mut f1024 = ordinary_committee::<FnDsa<FnDsa1024>>(12, 6, vec![Participant::new(0)]);
     copy_roster(&mut f1024, &f512, 6);
@@ -593,11 +550,6 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
             .unwrap()
             .matches_scheme(&f1024.verifier)
     );
-
-    let ed = ordinary_committee::<Ed25519>(13, 6, vec![Participant::new(0)]);
-    let cp_ed = Checkpoint::from_active(&ed.config, &ed.verifier).unwrap();
-    assert!(cp_ed.matches_scheme(&ed.verifier));
-    assert!(!cp_ed.matches_scheme(&c.verifier));
 }
 
 #[test]

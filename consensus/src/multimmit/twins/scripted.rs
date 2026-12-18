@@ -40,10 +40,10 @@ struct ReorderedDelivery {
 
 #[derive(Default)]
 struct InclusionEvents {
-    blocks: Vec<(usize, SignedTransactionBlock<Bls<MinPk>, Sha256Digest>)>,
-    da_votes: Vec<(usize, DaVote<Bls<MinPk>, Sha256Digest>)>,
-    proposals: Vec<(usize, SignedLeaderBlock<Bls<MinPk>, Sha256Digest>)>,
-    votes: Vec<(usize, Vote<Bls<MinPk>, Sha256Digest>)>,
+    blocks: Vec<(usize, SignedTransactionBlock<FnDsa, Sha256Digest>)>,
+    da_votes: Vec<(usize, DaVote<FnDsa, Sha256Digest>)>,
+    proposals: Vec<(usize, SignedLeaderBlock<FnDsa, Sha256Digest>)>,
+    votes: Vec<(usize, Vote<FnDsa, Sha256Digest>)>,
 }
 
 #[derive(Clone)]
@@ -51,11 +51,11 @@ struct InclusionTrace {
     events: Arc<Mutex<InclusionEvents>>,
     epoch: Epoch,
     codec: CodecConfig,
-    verifier: Generic<Bls<MinPk>>,
+    verifier: Generic<FnDsa>,
 }
 
 impl InclusionTrace {
-    fn new(fixture: &Committee<Bls<MinPk>>) -> Self {
+    fn new(fixture: &Committee<FnDsa>) -> Self {
         Self {
             events: Arc::new(Mutex::new(InclusionEvents::default())),
             epoch: fixture.config.epoch(),
@@ -76,10 +76,10 @@ impl InclusionTrace {
     }
 
     fn record_data(&self, source: usize, bytes: &[u8]) -> bool {
-        let Some(bounds) = self.codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>() else {
+        let Some(bounds) = self.codec.encoded_bounds::<FnDsa, Sha256Digest>() else {
             return false;
         };
-        let Ok(envelope) = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let Ok(envelope) = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
             Copying(bytes),
             &EnvelopeConfig {
                 max_frame_bytes: bounds.max_data_frame_bytes(),
@@ -114,10 +114,10 @@ impl InclusionTrace {
     }
 
     fn record_consensus(&self, source: usize, bytes: &[u8]) {
-        let Some(bounds) = self.codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>() else {
+        let Some(bounds) = self.codec.encoded_bounds::<FnDsa, Sha256Digest>() else {
             return;
         };
-        let Ok(envelope) = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let Ok(envelope) = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             Copying(bytes),
             &EnvelopeConfig {
                 max_frame_bytes: bounds.max_consensus_frame_bytes(),
@@ -153,10 +153,7 @@ impl InclusionTrace {
         }
     }
 
-    fn block_from(
-        &self,
-        source: usize,
-    ) -> Option<SignedTransactionBlock<Bls<MinPk>, Sha256Digest>> {
+    fn block_from(&self, source: usize) -> Option<SignedTransactionBlock<FnDsa, Sha256Digest>> {
         self.events
             .lock()
             .blocks
@@ -179,7 +176,7 @@ impl InclusionTrace {
         voters
     }
 
-    fn votes_for(&self, leader: Sha256Digest) -> Vec<(usize, Vote<Bls<MinPk>, Sha256Digest>)> {
+    fn votes_for(&self, leader: Sha256Digest) -> Vec<(usize, Vote<FnDsa, Sha256Digest>)> {
         let mut votes = BTreeMap::new();
         for (source, vote) in &self.events.lock().votes {
             if vote.body().leader() == leader {
@@ -189,7 +186,7 @@ impl InclusionTrace {
         votes.into_iter().collect()
     }
 
-    fn proposal_at(&self, view: View) -> Option<SignedLeaderBlock<Bls<MinPk>, Sha256Digest>> {
+    fn proposal_at(&self, view: View) -> Option<SignedLeaderBlock<FnDsa, Sha256Digest>> {
         self.events
             .lock()
             .proposals
@@ -296,7 +293,7 @@ struct DeliveryPlan {
     fair_view: View,
     epoch: Epoch,
     codec: CodecConfig,
-    verifier: Generic<Bls<MinPk>>,
+    verifier: Generic<FnDsa>,
 }
 
 impl DeliveryPlan {
@@ -516,11 +513,7 @@ fn assert_selective_disclosure(
 }
 
 /// Asserts that both halves built conflicting headers at one producer-chain position.
-fn assert_producer_equivocation(
-    slots: &TwinSlots,
-    cluster: &Cluster<Bls<MinPk>>,
-    byzantine: usize,
-) {
+fn assert_producer_equivocation(slots: &TwinSlots, cluster: &Cluster<FnDsa>, byzantine: usize) {
     assert!(
         slots.has_producer_equivocation(cluster, byzantine),
         "both halves built conflicting headers at one producer-chain position"
@@ -565,7 +558,7 @@ fn placement_scenario(participants: usize) -> Scenario {
 }
 
 async fn launch_traced_honest(
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     honest: &[usize],
     trace: &InclusionTrace,
 ) {
@@ -585,7 +578,7 @@ async fn launch_traced_honest(
             let forwarder = move |origin: SplitOrigin,
                                   recipients: &Recipients<ed25519::PublicKey>,
                                   message: &IoBuf| {
-                if message_view::<Bls<MinPk>>(plane, message.as_ref(), trace.epoch, trace.codec)
+                if message_view::<FnDsa>(plane, message.as_ref(), trace.epoch, trace.codec)
                     .is_some_and(|view| view > CENSORSHIP_DEADLINE_VIEW)
                 {
                     return None;
@@ -617,9 +610,9 @@ async fn launch_traced_honest(
 }
 
 fn censorship_proposal(
-    fixture: &Committee<Bls<MinPk>>,
+    fixture: &Committee<FnDsa>,
     junk: Option<Sha256Digest>,
-) -> SignedLeaderBlock<Bls<MinPk>, Sha256Digest> {
+) -> SignedLeaderBlock<FnDsa, Sha256Digest> {
     let view = CENSORSHIP_VIEW;
     let codec = fixture.codec();
     let genesis = fixture.config.genesis();
@@ -659,7 +652,7 @@ fn send_consensus(
     sender: &mut NetworkSender,
     recipients: Vec<ed25519::PublicKey>,
     epoch: Epoch,
-    message: ConsensusMessage<Bls<MinPk>, Sha256Digest>,
+    message: ConsensusMessage<FnDsa, Sha256Digest>,
 ) {
     let frame = IoBuf::from(Envelope::new(epoch, message).encode());
     assert_eq!(
@@ -670,8 +663,8 @@ fn send_consensus(
 }
 
 fn vote_counts_for(
-    vote: &Vote<Bls<MinPk>, Sha256Digest>,
-    leader: &SignedLeaderBlock<Bls<MinPk>, Sha256Digest>,
+    vote: &Vote<FnDsa, Sha256Digest>,
+    leader: &SignedLeaderBlock<FnDsa, Sha256Digest>,
     target: &TransactionBlockHeader<Sha256Digest>,
 ) -> bool {
     let chain = target.chain().get() as usize;
@@ -692,7 +685,7 @@ fn vote_counts_for(
 }
 
 fn proposal_extends(
-    proposal: &SignedLeaderBlock<Bls<MinPk>, Sha256Digest>,
+    proposal: &SignedLeaderBlock<FnDsa, Sha256Digest>,
     target: &TransactionBlockHeader<Sha256Digest>,
 ) -> bool {
     let chain = target.chain().get() as usize;
@@ -709,7 +702,7 @@ fn proposal_extends(
 
 async fn launch_scripted_honest(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     honest: &[usize],
     scripted_node: usize,
     plan: &DeliveryPlan,
@@ -767,7 +760,7 @@ async fn launch_scripted_honest(
 
 async fn wait_twin_equivocation(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     twins: &TwinSlots,
     byzantine: usize,
 ) {
@@ -803,7 +796,7 @@ async fn run_placement_case(
     let participants = participants as usize;
     let scenario = placement_scenario(participants);
     assert_eq!(scenario.rounds().len(), ROUNDS);
-    let mut cluster = Cluster::<Bls<MinPk>>::new(
+    let mut cluster = Cluster::<FnDsa>::new(
         context,
         ClusterOptions {
             leaders: Some(schedule_for(&scenario, participants)),
@@ -897,11 +890,7 @@ fn run_f2_placement_shard(shard: usize) {
     }
 }
 
-async fn require_fair_suffix_progress(
-    cluster: &mut Cluster<Bls<MinPk>>,
-    honest: &[usize],
-    height: u64,
-) {
+async fn require_fair_suffix_progress(cluster: &mut Cluster<FnDsa>, honest: &[usize], height: u64) {
     cluster.produce_once();
     cluster
         .wait_produced(honest, height, Duration::from_secs(60))
@@ -915,7 +904,7 @@ async fn require_fair_suffix_progress(
 
 async fn rotate_byzantine_peer(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     honest: &[usize],
     attacker: &mut NetworkSender,
     target: &ed25519::PublicKey,
@@ -1040,7 +1029,7 @@ async fn cancel_pending_recv(
 fn scripted_receiver_survives_cancelled_receives() {
     let executor = deterministic::Runner::default();
     executor.start(|context| async move {
-        let fixture = Committee::<Bls<MinPk>>::builder(979, PARTICIPANTS).build();
+        let fixture = Committee::<FnDsa>::builder(979, PARTICIPANTS).build();
         let source = fixture.identities[1].clone();
         let signer = Participant::new(1);
         let script = DeliveryScript::default();
@@ -1053,7 +1042,7 @@ fn scripted_receiver_survives_cancelled_receives() {
             codec: fixture.codec(),
             verifier: fixture.verifier.clone(),
         };
-        let frame = |payload: ConsensusMessage<Bls<MinPk>, Sha256Digest>| {
+        let frame = |payload: ConsensusMessage<FnDsa, Sha256Digest>| {
             IoBuf::from(Envelope::new(fixture.config.epoch(), payload).encode())
         };
         let held = frame(ConsensusMessage::NoVote(
@@ -1098,11 +1087,11 @@ fn scripted_receiver_survives_cancelled_receives() {
 /// honest engine is still in the view the Byzantine leader will censor.
 async fn disseminate_target(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     trace: &InclusionTrace,
     honest: &[usize],
     producer: usize,
-) -> SignedTransactionBlock<Bls<MinPk>, Sha256Digest> {
+) -> SignedTransactionBlock<FnDsa, Sha256Digest> {
     cluster.app(producer).permit_builds(1);
     let mut target = None;
     for _ in 0..80 {
@@ -1136,10 +1125,10 @@ async fn disseminate_target(
 /// Returns the censoring leader's two conflicting proposals, each carrying junk on `producer`'s
 /// chain in place of `target`.
 fn equivocating_proposals(
-    fixture: &Committee<Bls<MinPk>>,
+    fixture: &Committee<FnDsa>,
     producer: usize,
     target: &TransactionBlockHeader<Sha256Digest>,
-) -> [SignedLeaderBlock<Bls<MinPk>, Sha256Digest>; 2] {
+) -> [SignedLeaderBlock<FnDsa, Sha256Digest>; 2] {
     let junk = [
         Sha256::hash(&[b"primary junk"]),
         Sha256::hash(&[b"secondary junk"]),
@@ -1170,7 +1159,7 @@ async fn collect_votes(
     trace: &InclusionTrace,
     leader: Sha256Digest,
     voters: &[usize],
-) -> Vec<(usize, Vote<Bls<MinPk>, Sha256Digest>)> {
+) -> Vec<(usize, Vote<FnDsa, Sha256Digest>)> {
     let mut supporting = Vec::new();
     for _ in 0..80 {
         context.sleep(Duration::from_millis(5)).await;
@@ -1190,7 +1179,7 @@ async fn collect_votes(
 /// and returns their inspections.
 async fn wait_deadline_finality(
     context: &deterministic::Context,
-    cluster: &mut Cluster<Bls<MinPk>>,
+    cluster: &mut Cluster<FnDsa>,
     honest: &[usize],
 ) -> Vec<Inspection<Sha256Digest>> {
     for _ in 0..600 {
@@ -1223,7 +1212,7 @@ fn well_disseminated_block_survives_byzantine_leader_censorship() {
         let honest = (0..PARTICIPANTS as usize)
             .filter(|participant| *participant != BYZANTINE)
             .collect::<Vec<_>>();
-        let mut cluster = Cluster::<Bls<MinPk>>::new(
+        let mut cluster = Cluster::<FnDsa>::new(
             &context,
             ClusterOptions {
                 production: Duration::from_millis(10),
@@ -1431,7 +1420,7 @@ fn scripted_delivery_and_peer_rotation_recover_to_fairness() {
         let scripted_node = honest[0];
         let source_node = honest[1];
         let script = DeliveryScript::default();
-        let mut cluster = Cluster::<Bls<MinPk>>::new(
+        let mut cluster = Cluster::<FnDsa>::new(
             &context,
             ClusterOptions {
                 leaders: Some(schedule_for(&scenario, PARTICIPANTS as usize)),
@@ -1503,7 +1492,7 @@ fn twin_halves_equivocate_without_extra_weight() {
     let executor = deterministic::Runner::timed(Duration::from_secs(900));
     executor.start(|context| async move {
         let byzantine = PARTICIPANTS as usize - 1;
-        let mut cluster = Cluster::<Bls<MinPk>>::new(
+        let mut cluster = Cluster::<FnDsa>::new(
             &context,
             ClusterOptions::new(950, PARTICIPANTS),
         )

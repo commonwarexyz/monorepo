@@ -874,16 +874,13 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::Bls,
+            mocks::FnDsa,
             types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
         },
         types::{Epoch, Height},
     };
-    use commonware_cryptography::{
-        Sha256,
-        bls12381::primitives::variant::{MinPk, MinSig},
-        sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
     use std::sync::Arc;
 
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_PROFILE_TEST";
@@ -930,7 +927,7 @@ mod tests {
     }
 
     fn profile(participants: u32, view_retention: u64) -> Result<Profile<Sha256Digest>, Error> {
-        Profile::new::<Bls<MinPk>>(
+        Profile::new::<FnDsa>(
             protocol(participants),
             Role::Observer,
             tuning(view_retention),
@@ -994,7 +991,7 @@ mod tests {
                 for pipeline_depth in [1, 2, 32, 48, covered, covered + 1, 2048] {
                     let limits = PathLimits::new(u32::try_from(pipeline_depth).unwrap(), 0);
                     // Deep pipelines carry large leader blocks.
-                    let profile = Profile::new::<Bls<MinPk>>(
+                    let profile = Profile::new::<FnDsa>(
                         protocol_with_limits(participants, limits),
                         Role::Observer,
                         Tuning {
@@ -1034,7 +1031,7 @@ mod tests {
                     let protocol =
                         Protocol::from_parameters(Arc::new(parameters), base.genesis().clone())
                             .unwrap();
-                    let profile = Profile::new::<Bls<MinPk>>(
+                    let profile = Profile::new::<FnDsa>(
                         protocol.clone(),
                         Role::Observer,
                         tuning(view_retention),
@@ -1080,15 +1077,15 @@ mod tests {
 
     #[test]
     fn production_profiles_enforce_the_exact_artifact_byte_bound_for_both_variants() {
-        assert_artifact_byte_limit::<Bls<MinPk>>();
-        assert_artifact_byte_limit::<Bls<MinSig>>();
+        assert_artifact_byte_limit::<FnDsa>();
+        assert_artifact_byte_limit::<FnDsa<FnDsa1024>>();
     }
 
     #[test]
     fn explicit_test_limits_allow_an_undersized_artifact_byte_bound() {
         let protocol = protocol(6);
         let tuning = tuning(64);
-        let derived = Profile::new::<Bls<MinPk>>(protocol.clone(), Role::Observer, tuning)
+        let derived = Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning)
             .unwrap()
             .resources();
         let resources = ResourceLimits {
@@ -1104,7 +1101,7 @@ mod tests {
     fn explicit_test_limits_cover_pinned_and_live_finality_partitions() {
         let protocol = protocol(6);
         let tuning = tuning(2);
-        let derived = Profile::new::<Bls<MinPk>>(protocol.clone(), Role::Observer, tuning)
+        let derived = Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning)
             .unwrap()
             .resources();
         let pinned = 3 + derived.max_future_view_distance() as usize;
@@ -1123,7 +1120,7 @@ mod tests {
     #[test]
     fn unrepresentable_required_capacities_are_overflow_errors() {
         let protocol = protocol(6);
-        let derived = Profile::new::<Bls<MinPk>>(protocol.clone(), Role::Observer, tuning(64))
+        let derived = Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning(64))
             .unwrap()
             .resources();
 
@@ -1206,7 +1203,7 @@ mod tests {
 
     #[test]
     fn tuning_is_carried_through_verbatim() {
-        let profile = Profile::new::<Bls<MinPk>>(
+        let profile = Profile::new::<FnDsa>(
             protocol(6),
             Role::Observer,
             Tuning {
@@ -1243,7 +1240,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, tuning).unwrap_err(),
+                Profile::new::<FnDsa>(protocol(6), Role::Observer, tuning).unwrap_err(),
                 expected
             );
         }
@@ -1259,18 +1256,14 @@ mod tests {
         };
         for accepted in [None, Some(Duration::ZERO), Some(Duration::from_millis(499))] {
             let profile =
-                Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_minimum(accepted))
+                Profile::new::<FnDsa>(protocol(6), Role::Observer, with_minimum(accepted))
                     .expect("a minimum below the view timeout is valid");
             assert_eq!(profile.tuning().min_view_duration, accepted);
         }
         for rejected in [view_timeout, Duration::from_secs(1)] {
             assert_eq!(
-                Profile::new::<Bls<MinPk>>(
-                    protocol(6),
-                    Role::Observer,
-                    with_minimum(Some(rejected))
-                )
-                .unwrap_err(),
+                Profile::new::<FnDsa>(protocol(6), Role::Observer, with_minimum(Some(rejected)))
+                    .unwrap_err(),
                 Error::MinViewDurationTooLong {
                     view_timeout,
                     actual: rejected,
@@ -1285,9 +1278,9 @@ mod tests {
             let protocol = protocol_with_limits(participants, limits);
             let required = protocol
                 .codec_config()
-                .max_artifact_bytes::<Bls<MinPk>, Sha256Digest>()
+                .max_artifact_bytes::<FnDsa, Sha256Digest>()
                 .unwrap();
-            let profile = Profile::new::<Bls<MinPk>>(protocol, Role::Observer, tuning(64)).unwrap();
+            let profile = Profile::new::<FnDsa>(protocol, Role::Observer, tuning(64)).unwrap();
             assert_eq!(
                 profile.resources().max_artifact_bytes(),
                 required.max(MIN_ARTIFACT_BYTES).get(),
@@ -1299,7 +1292,7 @@ mod tests {
         assert!(
             small
                 .codec_config()
-                .max_artifact_bytes::<Bls<MinPk>, Sha256Digest>()
+                .max_artifact_bytes::<FnDsa, Sha256Digest>()
                 .unwrap()
                 < MIN_ARTIFACT_BYTES
         );
@@ -1307,7 +1300,7 @@ mod tests {
         assert!(
             large
                 .codec_config()
-                .max_artifact_bytes::<Bls<MinPk>, Sha256Digest>()
+                .max_artifact_bytes::<FnDsa, Sha256Digest>()
                 .unwrap()
                 > MIN_ARTIFACT_BYTES
         );
@@ -1320,16 +1313,16 @@ mod tests {
             ..tuning(64)
         };
         let Err(Error::ArtifactByteLimitTooLarge { max, actual }) =
-            Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_limit(usize::MAX))
+            Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(usize::MAX))
         else {
             panic!("an overflowing artifact byte limit was accepted");
         };
         assert_eq!(actual, usize::MAX);
-        let profile = Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_limit(max))
+        let profile = Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(max))
             .expect("the largest supported limit is accepted");
         assert_eq!(profile.resources().max_artifact_bytes(), max);
         assert!(matches!(
-            Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_limit(max + 1)),
+            Profile::new::<FnDsa>(protocol(6), Role::Observer, with_limit(max + 1)),
             Err(Error::ArtifactByteLimitTooLarge { .. })
         ));
     }
@@ -1338,7 +1331,7 @@ mod tests {
     fn an_artifact_byte_limit_that_overflows_the_resolver_lane_is_rejected() {
         let protocol = protocol(6);
         let tuning = tuning(64);
-        let derived = Profile::new::<Bls<MinPk>>(protocol.clone(), Role::Observer, tuning)
+        let derived = Profile::new::<FnDsa>(protocol.clone(), Role::Observer, tuning)
             .unwrap()
             .resources();
         // The resolver lane holds one artifact per dependency waiter, so this many waiters make
@@ -1364,13 +1357,12 @@ mod tests {
         };
         for accepted in [None, Some(Duration::from_millis(1_001))] {
             assert!(
-                Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_skip(accepted))
-                    .is_ok()
+                Profile::new::<FnDsa>(protocol(6), Role::Observer, with_skip(accepted)).is_ok()
             );
         }
         for rejected in [Duration::ZERO, view_timeout, Duration::from_secs(1)] {
             let error =
-                Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, with_skip(Some(rejected)))
+                Profile::new::<FnDsa>(protocol(6), Role::Observer, with_skip(Some(rejected)))
                     .unwrap_err();
             assert_eq!(
                 error,
@@ -1385,7 +1377,7 @@ mod tests {
             );
         }
         let resolved = |tuning| {
-            Profile::new::<Bls<MinPk>>(protocol(6), Role::Observer, tuning)
+            Profile::new::<FnDsa>(protocol(6), Role::Observer, tuning)
                 .unwrap()
                 .tuning()
                 .skip_timeout
@@ -1428,7 +1420,7 @@ mod tests {
     fn validator_must_be_a_committee_member() {
         let outside = Role::Validator(Participant::new(6));
         assert!(matches!(
-            Profile::new::<Bls<MinPk>>(protocol(6), outside, tuning(64)),
+            Profile::new::<FnDsa>(protocol(6), outside, tuning(64)),
             Err(Error::ValidatorOutOfRange(participant)) if participant == Participant::new(6)
         ));
     }

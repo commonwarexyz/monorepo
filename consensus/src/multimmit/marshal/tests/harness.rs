@@ -10,10 +10,10 @@ use crate::{
             ServiceHandle, Update, open,
         },
         mocks::{
-            Bls, Committee, Fixture,
+            Committee, Fixture, FnDsa,
             cluster::{BOUNDED_QUOTA, link_all, start_network},
         },
-        scheme::{Generic, bls12381},
+        scheme::Generic,
         types::{
             Activity, Anchor, Artifact, BlockRef, ChainId, ChainProposal, DigestedLeader,
             Extension, FinalityId, LeaderBlock, Lqc, LqcProof, PathLimits, Position, TipRecord,
@@ -25,10 +25,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_actor::Feedback;
 use commonware_broadcast::buffered;
-use commonware_cryptography::{
-    Digestible as _, Sha256, bls12381::primitives::variant::MinPk, ed25519,
-    sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Digestible as _, Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_p2p::simulated;
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::{self, Producer};
@@ -55,7 +52,7 @@ const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_V2_TEST";
 
 pub(super) use crate::multimmit::mocks::MockBody as TestBody;
 pub(super) type D = Sha256Digest;
-pub(super) type S = Bls<MinPk, bls12381::Aggregate>;
+pub(super) type S = FnDsa;
 pub(super) type TestBlock = TransactionBlock<Sha256, TestBody>;
 pub(super) type TestMailbox<C = S> = Mailbox<Sha256, C, TestBody>;
 

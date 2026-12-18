@@ -10,7 +10,7 @@ use crate::{
         },
         config::Role,
         machine::{CoreState, Input, Inspection},
-        mocks::{Bls, Committee, MockApplication, cluster::start_network},
+        mocks::{Committee, FnDsa, MockApplication, cluster::start_network},
         storage::{RecoveryConfig, partitions, recover},
         testing::{expect_before, expect_within},
         types::{Artifact, ViewMessage},
@@ -20,9 +20,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
@@ -72,7 +70,7 @@ fn attached_observer_matches_the_synchronous_core() {
         }
 
         // Drive the synchronous Core over the identical cohort.
-        let committee = Committee::<Bls<MinPk>>::builder(45, 6).build();
+        let committee = Committee::<FnDsa>::builder(45, 6).build();
         let mut core = CoreState::fresh(profile(&committee, Role::Observer)).unwrap();
         core.enqueue(Input::Start).unwrap();
         let mut driver = CoreDriver::new(&committee.verifier);
@@ -121,7 +119,7 @@ enum ParentCase {
 fn broadcast_parent_proposal(case: ParentCase) {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
         let seed = 79;
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
         let proposal_view = View::new(if matches!(case, ParentCase::Live) { 2 } else { 3 });
         let participant = committee.config.leader(proposal_view);
@@ -130,7 +128,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
         application.pause_building();
         let mut node = NodeBuilder::new(seed, role, "updated_parent")
             .network(
-                Committee::<Bls<MinPk>>::builder(seed, 6).build(),
+                Committee::<FnDsa>::builder(seed, 6).build(),
                 oracle,
                 participant.get() as usize,
             )
@@ -181,7 +179,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
@@ -223,7 +221,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
             certificate_tx.send(
                 Recipients::One(node.me.clone()),
                 node.envelope(
-                    CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
+                    CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
                         committee.nullification(View::new(2)),
                     ),
                 )
@@ -238,7 +236,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
                 result = certificate_rx.recv() => {
                     let (_, bytes) = result.expect("network stays up");
                     let envelope =
-                        Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                        Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                             bytes,
                             &node.envelope_cfg(node.committee.codec()),
                         )
@@ -252,7 +250,7 @@ fn broadcast_parent_proposal(case: ParentCase) {
                 },
                 () = context.sleep_until(deadline) => panic!("the proposal for view {proposal_view} never arrived"),
             };
-            let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
@@ -560,7 +558,7 @@ fn repeated_pre_ack_recovery_crashes_keep_the_suffix_bounded() {
     }
 
     DeterministicRunner::from(checkpoint).start(move |context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(SEED, 6).build();
+        let committee = Committee::<FnDsa>::builder(SEED, 6).build();
         let mut store_context = context.child("bounded_recovery_stores");
         let recovered = Box::pin(recover::<_, Sha256, _, _, _>(
             &mut store_context,

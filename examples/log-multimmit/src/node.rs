@@ -11,10 +11,10 @@ use crate::{
 };
 use commonware_consensus::{
     Reporters,
-    multimmit::{self, Engine, Planes, marshal::Limits},
+    multimmit::{self, Engine, Planes, types::CodecConfig},
     types::Participant,
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, ed25519};
+use commonware_cryptography::{ChaCha20Poly1305, Sha256, ed25519, sha256::Digest};
 use commonware_macros::select;
 use commonware_p2p::{
     Manager as _,
@@ -87,19 +87,18 @@ const MESSAGE_ENVELOPE_BYTES: usize = 1_024;
 /// Smallest network message bound, whatever the body size.
 const MIN_MESSAGE_BYTES: usize = 1024 * 1024;
 
-/// Returns the network message bound for blocks of `max_block_size`.
-fn max_message_size(max_block_size: usize) -> u32 {
-    u32::try_from(
-        Limits::for_block_bytes(
-            NonZeroUsize::new(max_block_size).expect("encoded blocks are non-empty"),
-        )
-        .max_response_bytes
+/// Discovery uses one message limit for consensus and resolver channels.
+fn max_message_size(codec: CodecConfig, max_block_size: usize) -> u32 {
+    let frame = codec
+        .max_frame_bytes::<committee::Suite, Digest>()
+        .expect("consensus frame fits in memory");
+    let response = marshal::response_limits(codec, max_block_size).max_response_bytes;
+    frame
+        .max(response)
         .get()
         .checked_add(MESSAGE_ENVELOPE_BYTES)
-        .expect("resolver response and transport envelope must fit in memory")
-        .max(MIN_MESSAGE_BYTES),
-    )
-    .expect("resolver response and transport envelope must fit in the network codec")
+        .and_then(|bytes| u32::try_from(bytes.max(MIN_MESSAGE_BYTES)).ok())
+        .expect("network message and framing must fit in the network codec")
 }
 
 /// How the node reports progress once consensus is running.
@@ -188,7 +187,7 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
         SocketAddr::new(config.network.public_ip, port),
         bootstrappers,
         max_peers_per_set,
-        max_message_size(max_block_size),
+        max_message_size(committee.codec(), max_block_size),
         MAILBOX_SIZE,
     );
     let (mut network, mut oracle) = discovery::Network::new(context.child("network"), p2p);
@@ -314,12 +313,29 @@ pub async fn run(context: tokio::Context, config: RunConfig) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use commonware_consensus::multimmit::types::PathLimits;
+
+    #[test]
+    fn fifty_producers_can_send_a_proposal_with_fresh_certificates() {
+        let codec = CodecConfig::new(50, 50, PathLimits::new(4, 1)).unwrap();
+        let block = Body::max_block_size(1_024);
+        // The proposal and its attached V-QC may each carry 50 DA certificates.
+        let limit = max_message_size(codec, block);
+        assert!(limit >= 3_482_690);
+        let proof = codec.max_proof_bytes::<committee::Suite, Digest>().unwrap();
+        assert!(marshal::response_limits(codec, block).max_response_bytes >= proof);
+        assert!(limit as usize >= proof.get() + MESSAGE_ENVELOPE_BYTES);
+    }
 
     #[test]
     fn network_messages_fit_backfill_responses() {
-        assert_eq!(max_message_size(Body::max_block_size(1_024)), 1_048_576);
+        let codec = CodecConfig::new(6, 6, PathLimits::new(4, 1)).unwrap();
         assert_eq!(
-            max_message_size(Body::max_block_size(1024 * 1024)),
+            max_message_size(codec, Body::max_block_size(1_024)),
+            1_048_576
+        );
+        assert_eq!(
+            max_message_size(codec, Body::max_block_size(1024 * 1024)),
             16_779_888
         );
     }

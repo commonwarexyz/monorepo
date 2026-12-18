@@ -133,7 +133,7 @@ one schedule to grow without limit.
   plane. Accepted frames must encode canonically and fail under a one-byte-short cap.
 - `multimmit_marshal_wire` checks raw keys, proofs and responses. It also generates linked
   block and record ranges, keeps the original head and substitutes another valid element.
-- `multimmit_engine_minpk` and `multimmit_engine_minsig` share one byte-driven harness over six
+- `multimmit_engine_fn_dsa_512` and `multimmit_engine_fn_dsa_1024` share one byte-driven harness over six
   production engines. At most sixteen actions schedule bounded reloads and persistent,
   independently healable simulated-network faults around a committee-wide same-storage reopen.
   Recovery can also be interrupted while application custody verification is pending. The

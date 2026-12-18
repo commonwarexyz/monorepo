@@ -26,7 +26,7 @@ use crate::{
         Planes,
         config::LeaderSchedule,
         mocks::{
-            Bls, Fixture,
+            Fixture, FnDsa,
             cluster::{Cluster, ClusterOptions, LaunchSpec},
         },
         scheme::Generic,
@@ -37,9 +37,7 @@ use crate::{
     types::{Epoch, Participant, TermLength, View},
 };
 use commonware_codec::{Copying, Decode as _};
-use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
 use commonware_p2p::{
     Recipients,
@@ -378,7 +376,7 @@ struct TwinSlots {
 }
 
 impl TwinSlots {
-    fn has_producer_equivocation(&self, cluster: &Cluster<Bls<MinPk>>, byzantine: usize) -> bool {
+    fn has_producer_equivocation(&self, cluster: &Cluster<FnDsa>, byzantine: usize) -> bool {
         let blocks = self.producer_blocks.lock();
         let transmitted = blocks.iter().any(|(left_origin, left)| {
             *left_origin == SplitOrigin::Primary

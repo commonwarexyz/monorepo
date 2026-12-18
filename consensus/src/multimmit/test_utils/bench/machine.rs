@@ -16,11 +16,11 @@ use crate::{
                 VerifyJobExt as _,
                 fixtures::{
                     CountingHasher, TestConfig, attestation, genesis_leader, genesis_tip_history,
-                    marked_digest, symbolic_vqc, threshold_share, unsigned_da_certificate,
+                    marked_digest, role_attestation, symbolic_vqc, unsigned_da_certificate,
                 },
             },
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, Artifact, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
             LeaderBlock, Position, SignedLeaderBlock, SignedTransactionBlock,
@@ -29,7 +29,7 @@ use crate::{
     },
     types::{Height, Participant, View},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_utils::{Faults as _, N5f1};
 use core::fmt;
 use std::{
@@ -44,7 +44,7 @@ const PIPELINE_DEPTH: u32 = 64;
 /// Committee size of the obligation-discharge fixture.
 const DISCHARGE_PARTICIPANTS: usize = 6;
 
-fn empty_leader(protocol: &Protocol<Digest>) -> SignedLeaderBlock<Bls<MinPk>, Digest> {
+fn empty_leader(protocol: &Protocol<Digest>) -> SignedLeaderBlock<FnDsa, Digest> {
     let view = View::new(1);
     SignedLeaderBlock::new(
         genesis_leader(protocol, view),
@@ -55,9 +55,7 @@ fn empty_leader(protocol: &Protocol<Digest>) -> SignedLeaderBlock<Bls<MinPk>, Di
 fn drain_validator(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
-    mut signed: impl FnMut(
-        SigningCompletion<Bls<MinPk>, Digest>,
-    ) -> Option<SigningCompletion<Bls<MinPk>, Digest>>,
+    mut signed: impl FnMut(SigningCompletion<FnDsa, Digest>) -> Option<SigningCompletion<FnDsa, Digest>>,
 ) {
     let mut effects: VecDeque<_> = effects.into_iter().collect();
     loop {
@@ -90,7 +88,7 @@ fn drain_validator(
                             job.issued(),
                             vec![Arc::new(Artifact::DaVote(DaVote::new(
                                 request.header().clone(),
-                                threshold_share(0),
+                                role_attestation(0),
                             )))],
                         );
                         let Some(completion) = signed(completion) else {
@@ -125,10 +123,9 @@ fn add_vote_obligation(machine: &mut fabric::BenchMachine, header: TransactionBl
     drain_validator(machine, effects, Some);
 }
 
-fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<Bls<MinPk>, Digest>)
-{
+fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<FnDsa, Digest>) {
     let protocol = fabric::protocol(DISCHARGE_PARTICIPANTS, PIPELINE_DEPTH);
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         protocol.clone(),
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -161,7 +158,7 @@ fn local_sign_completion_fixture() -> (fabric::BenchMachine, SigningCompletion<B
 fn next_persist(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
-) -> PersistJob<Bls<MinPk>, Digest> {
+) -> PersistJob<FnDsa, Digest> {
     let mut effects: VecDeque<_> = effects.into_iter().collect();
     loop {
         while let Some(effect) = effects.pop_front() {
@@ -192,14 +189,14 @@ fn next_persist(
 
 struct DischargeFixture {
     profile: Profile<Digest>,
-    snapshot: Snapshot<Bls<MinPk>, Digest>,
-    certificate: Artifact<Bls<MinPk>, Digest>,
+    snapshot: Snapshot<FnDsa, Digest>,
+    certificate: Artifact<FnDsa, Digest>,
     retired: EffectId,
 }
 
 fn discharge_fixture(obligations: usize) -> DischargeFixture {
     let protocol = fabric::protocol(DISCHARGE_PARTICIPANTS, PIPELINE_DEPTH);
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         protocol.clone(),
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -255,11 +252,7 @@ fn discharge_fixture(obligations: usize) -> DischargeFixture {
 
 fn stage_discharge(
     fixture: &DischargeFixture,
-) -> (
-    fabric::BenchMachine,
-    Capabilities<Bls<MinPk>, Digest>,
-    Duration,
-) {
+) -> (fabric::BenchMachine, Capabilities<FnDsa, Digest>, Duration) {
     let mut machine = Machine::restore(fixture.profile.clone(), fixture.snapshot.clone()).unwrap();
     let recovery = machine.step(Input::RecoveryComplete).unwrap();
     drain_validator(&mut machine, recovery.into_capabilities(), Some);
@@ -411,12 +404,12 @@ impl fmt::Display for MachineScenario {
 /// Hot-path machine operations, each prepared to run once, whose allocations a test counts.
 pub struct HotPathOperations {
     duplicate_machine: fabric::BenchMachine,
-    duplicate_input: Option<Input<Bls<MinPk>, Digest>>,
+    duplicate_input: Option<Input<FnDsa, Digest>>,
     sign_machine: fabric::BenchMachine,
-    sign_completion: Option<SigningCompletion<Bls<MinPk>, Digest>>,
+    sign_completion: Option<SigningCompletion<FnDsa, Digest>>,
     release_machine: fabric::BenchMachine,
     release_acknowledgement: Option<BarrierAck>,
-    reference_effect: DurableEffect<Bls<MinPk>, Digest>,
+    reference_effect: DurableEffect<FnDsa, Digest>,
 }
 
 impl HotPathOperations {
@@ -829,7 +822,7 @@ fn run_vqc_completion(payloads: u32, extensions: u32) -> Duration {
 fn drain_to_aggregation(
     machine: &mut fabric::BenchMachine,
     effects: fabric::BenchCapabilities,
-) -> Option<VqcAggregateJob<Bls<MinPk>, Digest>> {
+) -> Option<VqcAggregateJob<FnDsa, Digest>> {
     let mut aggregation = None;
     let mut effects: VecDeque<_> = effects.into_iter().collect();
     loop {

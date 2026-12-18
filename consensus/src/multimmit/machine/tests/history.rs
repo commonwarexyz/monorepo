@@ -13,20 +13,20 @@ use crate::{
             input::{Input, ObservationStatus, StepStatus},
             testing::{CapabilitiesExt as _, Drive, Driver, SymbolicPersistence, Until, cohort},
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{Activity, Artifact, LeaderBlock, SignedLeaderBlock},
     },
     types::{View, ViewDelta},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 
-type TestActivity = Activity<Bls<MinPk>, Digest>;
-type TestArtifact = Artifact<Bls<MinPk>, Digest>;
-type TestLeader = LeaderBlock<Bls<MinPk>, Digest>;
+type TestActivity = Activity<FnDsa, Digest>;
+type TestArtifact = Artifact<FnDsa, Digest>;
+type TestLeader = LeaderBlock<FnDsa, Digest>;
 
 /// Observes, verifies, and settles `artifact`, returning every activity the machine reported.
 pub(super) fn admit(
-    machine: &mut impl Drive<Bls<MinPk>, Digest>,
+    machine: &mut impl Drive<FnDsa, Digest>,
     artifact: TestArtifact,
 ) -> Vec<TestActivity> {
     let observed = machine.submit(cohort::<Sha256, _>(vec![artifact])).unwrap();

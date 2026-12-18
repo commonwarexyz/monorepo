@@ -10,7 +10,7 @@ use crate::{
         config::Role,
         engine::{Config as EngineConfig, Engine, Planes},
         mocks::{
-            Bls, Committee, MockApplication,
+            Committee, FnDsa, MockApplication,
             cluster::{QUOTA, start_network},
         },
         testing::{expect_before, expect_within},
@@ -21,9 +21,7 @@ use crate::{
 };
 use commonware_actor::Feedback;
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _, utils::mocks::NoopBlocker};
 use commonware_parallel::Sequential;
@@ -39,7 +37,7 @@ use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
 fn mutable_journal_sync_failure_stops_production_engine() {
     let seed = 82;
     DeterministicRunner::timed(Duration::from_secs(10)).start(move |context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let me = committee.identities[0].clone();
         let oracle = start_network(&context, committee.identities.clone(), 1024 * 1024).await;
         let control = oracle.control(me);
@@ -243,7 +241,7 @@ fn closed_relay_does_not_withhold_consensus_transmissions() {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
@@ -344,7 +342,7 @@ fn publication_retries_until_semantic_supersession() {
         let certificate = da_certificate(&node.committee, &header);
         data_tx.send(
             Recipients::One(node.me.clone()),
-            node.envelope(DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(
+            node.envelope(DataMessage::<FnDsa, Sha256Digest>::DaCertificate(
                 certificate,
             ))
             .encode(),
@@ -362,7 +360,7 @@ fn publication_retries_until_semantic_supersession() {
                 result = settled_rx.recv() => {
                     let (_, bytes) = result.expect("network stays up");
                     let envelope =
-                        Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                        Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                             bytes,
                             &node.envelope_cfg(node.committee.codec()),
                         )
@@ -496,7 +494,7 @@ fn reporter_feedback_does_not_block_remote_block_admission() {
         // The producer receives an attributed DA share from participant zero.
         loop {
             let (_, bytes) = peer_data_rx.recv().await.expect("network stays up");
-            let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )

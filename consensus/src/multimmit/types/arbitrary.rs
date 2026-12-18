@@ -7,29 +7,20 @@
 use super::*;
 use crate::{
     multimmit::{
-        scheme::{
-            AggregateOf, DaCertificateOf, NullificationOf, Scheme, bls12381,
-            ed25519 as ed25519_suite,
-        },
+        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa},
         types::{CodecConfig, PathLimits},
     },
     types::{Epoch, Height, Round, View},
 };
 use ::arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
-use commonware_codec::types::lazy::Lazy;
+use commonware_codec::{DecodeExt as _, FixedSize as _, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher, Sha256,
-    bls12381::{
-        certificate::threshold,
-        primitives::{
-            ops::aggregate,
-            variant::{MinSig, Variant},
-        },
-    },
     certificate::{self, Signers},
     ed25519,
     sha256::Digest as Sha256Digest,
 };
+use commonware_cryptography_fn_dsa::{FnDsa512, Signature, Variant};
 use commonware_utils::{Array, Participant};
 use core::num::NonZeroUsize;
 
@@ -56,62 +47,28 @@ pub trait ArbitraryScheme: Scheme {
     fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>>;
 }
 
-fn arbitrary_attestation<R>(
+fn arbitrary_signature<V: Variant>(u: &mut Unstructured<'_>) -> ArbitraryResult<Signature<V>> {
+    let mut bytes = vec![0; Signature::<V>::SIZE];
+    u.fill_buffer(&mut bytes)?;
+    Ok(Signature::decode(bytes).expect("signature has fixed width"))
+}
+
+fn arbitrary_attestation<R, V: Variant>(
     u: &mut Unstructured<'_>,
 ) -> ArbitraryResult<certificate::Attestation<R>>
 where
-    R: certificate::Scheme,
-    R::Signature: for<'a> Arbitrary<'a>,
+    R: certificate::Scheme<Signature = Signature<V>>,
 {
     Ok(certificate::Attestation {
         signer: u.arbitrary()?,
-        signature: Lazy::from(u.arbitrary::<R::Signature>()?),
+        signature: Lazy::from(arbitrary_signature(u)?),
     })
 }
 
-macro_rules! impl_arbitrary_bls12381 {
-    ($suite:ident) => {
-        impl<P, V> ArbitraryScheme for $suite::Scheme<P, V, $suite::Threshold>
-        where
-            P: Array,
-            V: Variant,
-            V::Signature: for<'a> Arbitrary<'a>,
-        {
-            fn attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<Attestation<Self>> {
-                arbitrary_attestation(u)
-            }
-
-            fn da_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<DaAttestation<Self>> {
-                arbitrary_attestation(u)
-            }
-
-            fn nullify_attestation(
-                u: &mut Unstructured<'_>,
-            ) -> ArbitraryResult<NullifyAttestation<Self>> {
-                arbitrary_attestation(u)
-            }
-
-            fn da_certificate(u: &mut Unstructured<'_>) -> ArbitraryResult<DaCertificateOf<Self>> {
-                u.arbitrary::<threshold::Certificate<V>>()
-            }
-
-            fn nullification(u: &mut Unstructured<'_>) -> ArbitraryResult<NullificationOf<Self>> {
-                u.arbitrary::<threshold::Certificate<V>>()
-            }
-
-            fn aggregate(u: &mut Unstructured<'_>, _: usize) -> ArbitraryResult<AggregateOf<Self>> {
-                Ok(Lazy::from(u.arbitrary::<aggregate::Signature<V>>()?))
-            }
-        }
-    };
-}
-
-impl_arbitrary_bls12381!(bls12381);
-
-/// Generates an Ed25519 certificate whose signers fit the fixed codec profile.
-fn arbitrary_listed_certificate(
+/// Generates an FN-DSA certificate whose signers fit the fixed codec profile.
+fn arbitrary_listed_certificate<V: Variant>(
     u: &mut Unstructured<'_>,
-) -> ArbitraryResult<ed25519::certificate::Certificate> {
+) -> ArbitraryResult<certificate::individual::Certificate<Signature<V>>> {
     let mut indices = Vec::new();
     for index in 0..PARTICIPANTS {
         if u.arbitrary()? {
@@ -124,15 +81,15 @@ fn arbitrary_listed_certificate(
     }
     let signatures = indices
         .iter()
-        .map(|_| Ok(Lazy::from(u.arbitrary::<ed25519::Signature>()?)))
+        .map(|_| Ok(Lazy::from(arbitrary_signature(u)?)))
         .collect::<ArbitraryResult<_>>()?;
-    Ok(ed25519::certificate::Certificate::new(
+    Ok(certificate::individual::Certificate::new(
         signers(PARTICIPANTS, indices),
         signatures,
     ))
 }
 
-impl ArbitraryScheme for ed25519_suite::Scheme {
+impl<P: Array, V: Variant> ArbitraryScheme for fn_dsa::Scheme<P, V> {
     fn attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<Attestation<Self>> {
         arbitrary_attestation(u)
     }
@@ -155,7 +112,7 @@ impl ArbitraryScheme for ed25519_suite::Scheme {
 
     fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>> {
         (0..terms)
-            .map(|_| Ok(Lazy::from(u.arbitrary::<ed25519::Signature>()?)))
+            .map(|_| Ok(Lazy::from(arbitrary_signature(u)?)))
             .collect()
     }
 }
@@ -679,11 +636,11 @@ impl<'a> Arbitrary<'a> for Tally<Sha256Digest> {
     fn arbitrary(u: &mut Unstructured<'a>) -> ArbitraryResult<Self> {
         let config = codec_config();
         let leader = arbitrary_leader_block::<
-            bls12381::Scheme<ed25519::PublicKey, MinSig>,
+            fn_dsa::Scheme<ed25519::PublicKey, FnDsa512>,
             Sha256Digest,
         >(u)?;
         let signer_count = u.int_in_range(1..=config.participants())?;
-        arbitrary_tally_for::<bls12381::Scheme<ed25519::PublicKey, MinSig>, Sha256Digest, Sha256>(
+        arbitrary_tally_for::<fn_dsa::Scheme<ed25519::PublicKey, FnDsa512>, Sha256Digest, Sha256>(
             u,
             &leader,
             signer_count,

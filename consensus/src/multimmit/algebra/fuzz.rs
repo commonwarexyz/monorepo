@@ -4,7 +4,7 @@ use super::{FinalTips, PoolExtractor, VqcExtraction, reference::ReferenceOrderin
 use crate::{
     multimmit::{
         fuzz::ByteSchedule,
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, BlockRef, CertificateId, ChainId, ChainProposal, CodecConfig, DigestedLeader,
             Extension, LeaderBlock, PathLimits, Position, VoteBody,
@@ -12,9 +12,8 @@ use crate::{
     },
     types::{Epoch, Height, Participant, Round, View},
 };
-use commonware_cryptography::{
-    Hasher, Sha256, bls12381::primitives::variant::MinSig, sha256::Digest,
-};
+use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 
 /// Checks extraction after every sticky insertion against materialized ancestry and vote counts.
 pub(crate) fn exercise(input: &[u8]) {
@@ -58,7 +57,7 @@ pub(crate) fn exercise(input: &[u8]) {
                 .unwrap()
             })
             .collect();
-        let leader = LeaderBlock::<Bls<MinSig>, Digest>::new(
+        let leader = LeaderBlock::<FnDsa<FnDsa1024>, Digest>::new(
             Round::new(Epoch::new(7), View::new(view as u64)),
             CertificateId::new(Sha256::hash(&[b"parent"])),
             Sha256::hash(&[b"history"]),
@@ -111,7 +110,7 @@ pub(crate) fn exercise(input: &[u8]) {
         }
         let mut retained = Vec::new();
         let mut settled = vec![None; chains];
-        let mut pool = PoolExtractor::new::<Sha256, Bls<MinSig>>(&leader, config).unwrap();
+        let mut pool = PoolExtractor::new::<Sha256, FnDsa<FnDsa1024>>(&leader, config).unwrap();
         for signer in signers {
             let signer = Participant::new(signer as u32);
             let choice = next();
@@ -122,7 +121,7 @@ pub(crate) fn exercise(input: &[u8]) {
             }]
             .clone();
             assert!(
-                pool.insert::<Sha256, Bls<MinSig>>(&leader, signer, &body)
+                pool.insert::<Sha256, FnDsa<FnDsa1024>>(&leader, signer, &body)
                     .unwrap()
             );
             retained.push((signer, body));
@@ -130,7 +129,7 @@ pub(crate) fn exercise(input: &[u8]) {
             let before = pool.final_tips();
             assert!(
                 !pool
-                    .insert::<Sha256, Bls<MinSig>>(
+                    .insert::<Sha256, FnDsa<FnDsa1024>>(
                         &leader,
                         signer,
                         &templates[next() % templates.len()]
@@ -146,7 +145,7 @@ pub(crate) fn exercise(input: &[u8]) {
                     .all(|(vote, (signer, _))| vote.signer == *signer)
             );
             if retained.len() > 2 * faults {
-                let (actual, _) = VqcExtraction::from_votes::<Sha256, Bls<MinSig>>(
+                let (actual, _) = VqcExtraction::from_votes::<Sha256, FnDsa<FnDsa1024>>(
                     DigestedLeader::new::<Sha256>(&leader),
                     retained.iter().map(|(signer, body)| (*signer, body)),
                     config,
@@ -161,7 +160,7 @@ pub(crate) fn exercise(input: &[u8]) {
             }
             let expected = reference.final_tips(&materialized, config);
             let incremental = pool.final_tips().unwrap();
-            let batch = FinalTips::from_pool::<Sha256, Bls<MinSig>, _>(
+            let batch = FinalTips::from_pool::<Sha256, FnDsa<FnDsa1024>, _>(
                 &leader,
                 retained.iter().rev().map(|(signer, body)| (*signer, body)),
                 config,

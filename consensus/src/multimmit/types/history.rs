@@ -1,6 +1,10 @@
 //! Authenticated safe-tip history.
 
-use super::{BlockRef, CodecConfig, EpochGenesis, Error, ensure_canonical_chains};
+use super::{
+    BlockRef, CodecConfig, EpochGenesis, Error,
+    bounds::{MAX_U64_VARINT_SIZE, checked_sum, encoded_vec},
+    ensure_canonical_chains,
+};
 use crate::types::Height;
 use bytes::BufMut;
 use commonware_codec::{
@@ -28,6 +32,16 @@ pub struct TipRecord<D: Digest> {
 }
 
 impl<D: Digest> TipRecord<D> {
+    /// Maximum size of a frozen record or a record accompanying a Marshal proof.
+    pub(super) fn max_encode_size(codec: CodecConfig) -> Option<usize> {
+        let chains = codec.chains();
+        checked_sum(&[
+            D::SIZE,
+            encoded_vec(chains, checked_sum(&[D::SIZE, MAX_U64_VARINT_SIZE, 5])?)?,
+            encoded_vec(chains, MAX_U64_VARINT_SIZE)?,
+        ])
+    }
+
     /// Creates a history record extending `parent` with one safe tip and one proposed tip height
     /// per producer chain.
     pub fn new(parent: D, tips: Vec<BlockRef<D>>, proposed: Vec<Height>) -> Result<Self, Error> {

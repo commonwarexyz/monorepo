@@ -10,7 +10,7 @@ use super::{
 use crate::{
     multimmit::{
         machine::testing::{Drive as _, SymbolicPersistence, Until},
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Activity, Artifact, CertificateId, DigestedLeader, Extension, FinalityId, LeaderBlock,
             Placement, Position, SignedLeaderBlock, Vote, VoteBody,
@@ -18,16 +18,16 @@ use crate::{
     },
     types::{Height, View, ViewDelta},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 
-type TestActivity = Activity<Bls<MinPk>, Digest>;
+type TestActivity = Activity<FnDsa, Digest>;
 
 /// A vote for `proposed` that extends chain 0 by one block above its proposed tip.
 fn extending_vote(
     machine: &TestMachine,
-    proposed: &LeaderBlock<Bls<MinPk>, Digest>,
+    proposed: &LeaderBlock<FnDsa, Digest>,
     signer: u32,
-) -> Vote<Bls<MinPk>, Digest> {
+) -> Vote<FnDsa, Digest> {
     let codec = machine.profile().codec();
     let mut extensions = vec![Extension::empty(); codec.chains()];
     extensions[0] = Extension::new(vec![digest(b"extension")], 1).unwrap();

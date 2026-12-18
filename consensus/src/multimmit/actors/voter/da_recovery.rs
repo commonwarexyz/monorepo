@@ -948,27 +948,23 @@ mod tests {
     use crate::{
         multimmit::{
             config::Protocol,
-            mocks::Bls,
-            scheme::{Generic, bls12381::Aggregate},
+            mocks::{FnDsa, keys},
+            scheme::Generic,
             types::{CertificateId, DaAttestation, EpochGenesis, PathLimits},
         },
         types::{Epoch, Participant},
     };
     use commonware_codec::types::lazy::Lazy;
     use commonware_cryptography::{
-        Sha256, Signer as _,
-        bls12381::primitives::variant::{MinPk, Variant},
-        ed25519::PrivateKey as Ed25519PrivateKey,
-        sha256::Digest,
+        Sha256, Signer as _, ed25519::PrivateKey as Ed25519PrivateKey, sha256::Digest,
     };
-    use commonware_math::algebra::Additive as _;
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Runner as _, Supervisor as _,
         deterministic::Runner,
         telemetry::metrics::{MetricsExt as _, histogram},
     };
-    use commonware_utils::{TestRng, ordered::Set, test_rng};
+    use commonware_utils::{TestRng, test_rng};
     use rand::TryRng as _;
     use std::num::NonZeroUsize;
 
@@ -1002,18 +998,18 @@ mod tests {
         .unwrap()
     }
 
-    /// Builds signer schemes and a verifier over one deterministic threshold sharing.
-    fn fixture() -> (Vec<Generic<Bls<MinPk>>>, Generic<Bls<MinPk>>) {
+    /// Builds signer schemes and a verifier for one deterministic committee.
+    fn fixture() -> (Vec<Generic<FnDsa>>, Generic<FnDsa>) {
         let protocol = config();
-        let identities = Set::try_from(
-            (0..PARTICIPANTS)
-                .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100).public_key())
-                .collect::<Vec<_>>(),
+        let mut keys = (0..PARTICIPANTS)
+            .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100))
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|key| key.public_key());
+        <FnDsa as crate::multimmit::mocks::Fixture>::committee(
+            &mut TestRng::new(7),
+            protocol.parameters(),
+            &keys,
         )
-        .unwrap();
-        let dealt =
-            Bls::<MinPk>::deal(&mut TestRng::new(7), protocol.parameters(), &identities).unwrap();
-        (dealt.signers, dealt.verifier)
     }
 
     fn own_header() -> TransactionBlockHeader<Digest> {
@@ -1042,7 +1038,7 @@ mod tests {
             let (updates, mut update_rx) =
                 mailbox::new(context.child("updates"), NonZeroUsize::new(64).unwrap());
             let verify = Arc::clone(&scheme);
-            let (actor, mut da) = Actor::<_, Sha256, Bls<MinPk>, _>::new(
+            let (actor, mut da) = Actor::<_, Sha256, FnDsa, _>::new(
                 context.child("da"),
                 Config {
                     scheme,
@@ -1084,7 +1080,7 @@ mod tests {
     }
 
     /// The suite with aggregate DA certificates.
-    type Payments = Bls<MinPk, Aggregate>;
+    type Payments = FnDsa;
 
     /// Builds signers and a verifier with aggregate DA certificates for an epoch with payments.
     fn payment_fixture() -> (Vec<Generic<Payments>>, Generic<Payments>) {
@@ -1098,15 +1094,15 @@ mod tests {
                 .unwrap()
                 .with_payments(true),
         );
-        let identities = Set::try_from(
-            (0..PARTICIPANTS)
-                .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100).public_key())
-                .collect::<Vec<_>>(),
+        let mut keys = (0..PARTICIPANTS)
+            .map(|index| Ed25519PrivateKey::from_seed(u64::from(index) + 100))
+            .collect::<Vec<_>>();
+        keys.sort_by_key(|key| key.public_key());
+        <FnDsa as crate::multimmit::mocks::Fixture>::committee(
+            &mut TestRng::new(7),
+            &parameters,
+            &keys,
         )
-        .unwrap();
-        let dealt =
-            Bls::<MinPk, Aggregate>::deal(&mut TestRng::new(7), &parameters, &identities).unwrap();
-        (dealt.signers, dealt.verifier)
     }
 
     /// A payment chain's producer keeps pooling the shares of a header it certified after the
@@ -1123,7 +1119,7 @@ mod tests {
             let (updates, mut update_rx) =
                 mailbox::new(context.child("updates"), NonZeroUsize::new(64).unwrap());
             let verify = Arc::clone(&scheme);
-            let (actor, mut da) = Actor::<_, Sha256, Bls<MinPk, Aggregate>, _>::new(
+            let (actor, mut da) = Actor::<_, Sha256, FnDsa, _>::new(
                 context.child("da"),
                 Config {
                     scheme,
@@ -1216,11 +1212,8 @@ mod tests {
         let header = own_header();
         let share = |signer: usize| Arc::new(signers[signer].sign_da_vote(header.clone()).unwrap());
         for window in [0, 1] {
-            let mut state = RecoveryState::<Bls<MinPk>, Digest>::new(
-                Generation::new(0),
-                Height::zero(),
-                window,
-            );
+            let mut state =
+                RecoveryState::<FnDsa, Digest>::new(Generation::new(0), Height::zero(), window);
             let Some(Pooled::Certificate(digest)) =
                 state.pool::<Sha256>(ChainId::new(0), &share(0))
             else {
@@ -1248,8 +1241,7 @@ mod tests {
         }
 
         // A header the task did not certify, such as one certified elsewhere, forms no receipt.
-        let mut state =
-            RecoveryState::<Bls<MinPk>, Digest>::new(Generation::new(0), Height::zero(), 2);
+        let mut state = RecoveryState::<FnDsa, Digest>::new(Generation::new(0), Height::zero(), 2);
         state.pool::<Sha256>(ChainId::new(0), &share(0));
         assert!(state.settle(header.height()));
         assert!(state.receipts.by_header.is_empty());
@@ -1289,7 +1281,7 @@ mod tests {
             let (updates, mut update_rx) =
                 mailbox::new(context.child("updates"), NonZeroUsize::new(64).unwrap());
             let verify = Arc::clone(&scheme);
-            let (actor, mut da) = Actor::<_, Sha256, Bls<MinPk>, _>::new(
+            let (actor, mut da) = Actor::<_, Sha256, FnDsa, _>::new(
                 context.child("da"),
                 Config {
                     scheme,
@@ -1361,7 +1353,7 @@ mod tests {
         });
     }
 
-    fn share(height: u64, fork: u8, signer: u32) -> DaCommand<Bls<MinPk>, Digest> {
+    fn share(height: u64, fork: u8, signer: u32) -> DaCommand<FnDsa, Digest> {
         let header = TransactionBlockHeader::new(
             Epoch::new(9),
             ChainId::new(0),
@@ -1372,21 +1364,21 @@ mod tests {
         .unwrap();
         DaCommand::Observe(Arc::new(DaVote::new(
             header,
-            DaAttestation::<Bls<MinPk>> {
+            DaAttestation::<FnDsa> {
                 signer: Participant::new(signer),
-                signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
+                signature: Lazy::from(keys::signature(0)),
             },
         )))
     }
 
-    fn anchor(height: u64) -> DaCommand<Bls<MinPk>, Digest> {
+    fn anchor(height: u64) -> DaCommand<FnDsa, Digest> {
         DaCommand::Anchor {
             height: Height::new(height),
             settled: Height::new(height),
         }
     }
 
-    fn reconfigure(generation: u64, certified: u64) -> DaCommand<Bls<MinPk>, Digest> {
+    fn reconfigure(generation: u64, certified: u64) -> DaCommand<FnDsa, Digest> {
         DaCommand::Reconfigure(Reconfiguration {
             generation: Generation::new(generation),
             certified: Height::new(certified),
@@ -1402,7 +1394,7 @@ mod tests {
         Settled,
     }
 
-    fn drain_all(overflow: &mut DaOverflow<Bls<MinPk>, Digest>) -> Vec<Delivered> {
+    fn drain_all(overflow: &mut DaOverflow<FnDsa, Digest>) -> Vec<Delivered> {
         let mut delivered = Vec::new();
         overflow.drain(|command| {
             delivered.push(match command {
@@ -1427,7 +1419,7 @@ mod tests {
         signers: BTreeMap<Digest, BTreeSet<Participant>>,
     }
 
-    fn pools(state: &RecoveryState<Bls<MinPk>, Digest>) -> Pools {
+    fn pools(state: &RecoveryState<FnDsa, Digest>) -> Pools {
         Pools {
             generation: state.generation.get(),
             certified: state.certified_through.get(),
@@ -1440,15 +1432,12 @@ mod tests {
         }
     }
 
-    fn fresh_state() -> RecoveryState<Bls<MinPk>, Digest> {
+    fn fresh_state() -> RecoveryState<FnDsa, Digest> {
         RecoveryState::new(Generation::new(0), Height::zero(), 0)
     }
 
     /// Applies `command` through the state transitions the running task calls.
-    fn apply(
-        state: &mut RecoveryState<Bls<MinPk>, Digest>,
-        command: DaCommand<Bls<MinPk>, Digest>,
-    ) {
+    fn apply(state: &mut RecoveryState<FnDsa, Digest>, command: DaCommand<FnDsa, Digest>) {
         match command {
             DaCommand::Observe(share) => {
                 state.pool::<Sha256>(ChainId::new(0), &share);

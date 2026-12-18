@@ -597,18 +597,13 @@ mod tests {
     use crate::{
         multimmit::{
             machine::Observation,
-            mocks::{Bls, MockApplication},
+            mocks::{FnDsa, MockApplication, keys},
             types::{ArtifactId, Attestation, SignedTransactionBlock, TransactionBlockHeader},
         },
         types::{Epoch, Participant},
     };
     use commonware_codec::types::lazy::Lazy;
-    use commonware_cryptography::{
-        Sha256,
-        bls12381::primitives::variant::{MinPk, Variant},
-        sha256::Digest as Sha256Digest,
-    };
-    use commonware_math::algebra::Additive as _;
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{
         Runner as _, Supervisor as _, deterministic,
         telemetry::metrics::{MetricsExt as _, histogram},
@@ -617,8 +612,8 @@ mod tests {
     use rand::TryRng as _;
     use std::sync::Arc;
 
-    type Command = ChainPlaneCommand<Bls<MinPk>, Sha256Digest>;
-    type Overflowed = PlaneOverflow<Bls<MinPk>, Sha256Digest>;
+    type Command = ChainPlaneCommand<FnDsa, Sha256Digest>;
+    type Overflowed = PlaneOverflow<FnDsa, Sha256Digest>;
 
     const CHAIN: ChainId = ChainId::new(0);
     const PIPELINE: u64 = 4;
@@ -645,9 +640,9 @@ mod tests {
             observation: Observation::new(0, index),
             block: Arc::new(SignedTransactionBlock::new(
                 header,
-                Attestation::<Bls<MinPk>> {
+                Attestation::<FnDsa> {
                     signer: Participant::new(0),
-                    signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
+                    signature: Lazy::from(keys::signature(0)),
                 },
             )),
             custodied: false,
@@ -683,7 +678,7 @@ mod tests {
     }
 
     /// Applies `command` to `eligibility` exactly as the running plane does.
-    fn apply(eligibility: &mut ChainEligibility<Bls<MinPk>, Sha256Digest>, command: Command) {
+    fn apply(eligibility: &mut ChainEligibility<FnDsa, Sha256Digest>, command: Command) {
         match command {
             ChainPlaneCommand::Validator(ValidatorCommand::Observe(observed)) => eligibility
                 .observe::<Sha256>(
@@ -705,7 +700,7 @@ mod tests {
         }
     }
 
-    fn eligibility() -> ChainEligibility<Bls<MinPk>, Sha256Digest> {
+    fn eligibility() -> ChainEligibility<FnDsa, Sha256Digest> {
         ChainEligibility::new(
             CHAIN,
             PIPELINE,
@@ -951,7 +946,7 @@ mod tests {
         let mut stalled = eligibility();
         // Applies the command to the reference plane and sends an identical copy.
         let send = |queue: &mut Queue,
-                    expected: &mut ChainEligibility<Bls<MinPk>, Sha256Digest>,
+                    expected: &mut ChainEligibility<FnDsa, Sha256Digest>,
                     command: &dyn Fn() -> Command| {
             apply(expected, command());
             queue.send(command());
@@ -988,7 +983,7 @@ mod tests {
             let (updates, _) = mailbox::new(context.child("updates"), capacity);
             let application = MockApplication::builder().verify_result(None).build();
             let log = application.log();
-            let (actor, _commands) = Actor::<_, Sha256, _, Bls<MinPk>>::new(
+            let (actor, _commands) = Actor::<_, Sha256, _, FnDsa>::new(
                 context.child("plane"),
                 Config {
                     chain: CHAIN,

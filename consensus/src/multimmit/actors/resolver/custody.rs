@@ -159,12 +159,12 @@ impl<S: Scheme, D: Digest, T: Borrow<ViewProof<S, D>>> Custody<S, D, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::mocks::{Bls, Committee};
-    use commonware_cryptography::{bls12381::primitives::variant::MinPk, sha256::Digest as Sha256};
+    use crate::multimmit::mocks::{Committee, FnDsa};
+    use commonware_cryptography::sha256::Digest as Sha256;
 
-    type TestCustody = Custody<Bls<MinPk>, Sha256, ViewProof<Bls<MinPk>, Sha256>>;
+    type TestCustody = Custody<FnDsa, Sha256, ViewProof<FnDsa, Sha256>>;
 
-    fn committee() -> Committee<Bls<MinPk>> {
+    fn committee() -> Committee<FnDsa> {
         Committee::builder(7, 6).build()
     }
 

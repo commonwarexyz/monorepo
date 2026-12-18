@@ -4,34 +4,22 @@ use crate::config::RunConfig;
 use commonware_consensus::{
     multimmit::{
         config::{Parameters, Protocol, Tuning},
-        scheme::{Generic, bls12381},
+        scheme::{Generic, fn_dsa},
         types::{BlockRef, CertificateId, ChainId, CodecConfig, EpochGenesis, PathLimits},
     },
     types::{Epoch, Height, Participant, ViewDelta},
 };
-use commonware_cryptography::{
-    Hasher as _, Sha256, Signer as _, bls12381::primitives::variant::MinSig, ed25519,
-    sha256::Digest,
-};
-use commonware_utils::{TestRng, ordered::Set};
+use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519, sha256::Digest};
+use commonware_cryptography_fn_dsa::{FnDsa512, PrivateKey};
+use commonware_math::algebra::Random as _;
+use commonware_utils::{TestRng, TryFromIterator as _, ordered::BiMap};
 use std::{sync::Arc, time::Duration};
-
-/// The DA role: aggregate DA certificates that count their signers with the `payments` feature, so
-/// payment chains' producers can form receipts, and threshold certificates otherwise.
-#[cfg(feature = "payments")]
-pub type DaRole = bls12381::Aggregate;
-/// The DA role: aggregate DA certificates that count their signers with the `payments` feature, so
-/// payment chains' producers can form receipts, and threshold certificates otherwise.
-#[cfg(not(feature = "payments"))]
-pub type DaRole = bls12381::Threshold;
 
 /// Whether chains with zero pipeline depth and extension bound are payment chains.
 pub const PAYMENTS: bool = cfg!(feature = "payments");
 
-/// The signing suite this example runs: the BLS12-381 multisig suite over Ed25519 identities, with
-/// multi-signature votes, a threshold nullification certificate, and DA certificates of the
-/// [`DaRole`].
-pub type Suite = bls12381::Scheme<ed25519::PublicKey, MinSig, DaRole>;
+/// Each network identity registers a separate FN-DSA-512 key for consensus.
+pub type Suite = fn_dsa::Scheme<ed25519::PublicKey, FnDsa512>;
 
 /// Signature namespace for this example's consensus deployment.
 const CONSENSUS_NAMESPACE: &[u8] = b"_COMMONWARE_LOG_MULTIMMIT_CONSENSUS";
@@ -92,19 +80,34 @@ impl Committee {
         .with_payments(PAYMENTS);
         let config = Protocol::from_parameters(Arc::new(parameters), genesis)
             .expect("validated committee configuration");
-        // A deterministic generator is what lets every node derive the same keys from the seed.
-        let dealt = Suite::deal(
-            &mut TestRng::new(seed),
-            config.parameters(),
-            &Set::try_from(identities.clone()).expect("identities are unique"),
+
+        // Derive the signing keys in the same identity order on every node.
+        let mut rng = TestRng::new(seed);
+        let signing_keys = (0..participants)
+            .map(|_| PrivateKey::<FnDsa512>::random(&mut rng))
+            .collect::<Vec<_>>();
+        let roster = BiMap::try_from_iter(
+            identities
+                .iter()
+                .cloned()
+                .zip(signing_keys.iter().map(|key| key.public_key())),
         )
-        .expect("dealt key material matches the configuration");
+        .expect("committee keys are unique");
+        let signers = signing_keys
+            .into_iter()
+            .map(|key| {
+                Suite::signer(config.parameters(), roster.clone(), key)
+                    .expect("each signing key belongs to the committee")
+            })
+            .collect();
+        let verifier = Suite::verifier(config.parameters(), roster)
+            .expect("the roster matches the epoch configuration");
         Self {
             config,
             identities,
             network_keys,
-            signers: dealt.signers,
-            verifier: dealt.verifier,
+            signers,
+            verifier,
         }
     }
 

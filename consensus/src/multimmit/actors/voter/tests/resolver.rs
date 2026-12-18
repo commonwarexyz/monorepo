@@ -7,16 +7,14 @@ use crate::{
         actors::resolver::ResolveRequest,
         config::Role,
         machine::ViewRequirement,
-        mocks::{Bls, Committee, cluster::start_network},
+        mocks::{Committee, FnDsa, cluster::start_network},
         types::{Artifact, Nullification, ViewMessage, ViewProof, Vote, Vqc},
         wire::{CertificateMessage, ConsensusMessage, Envelope},
     },
     types::{Attributable as _, Participant, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as D,
-};
+use commonware_cryptography::{Sha256, ed25519, sha256::Digest as D};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver, Recipients, Sender as _, simulated::Link};
 use commonware_parallel::Sequential;
@@ -27,7 +25,7 @@ use commonware_runtime::{
 use commonware_utils::{NZDuration, probability, test_rng};
 use std::time::Duration;
 
-type Suite = Bls<MinPk>;
+type Suite = FnDsa;
 
 /// Three votes designate a proposal, while the two abstainers and one faulty voter
 /// can also nullify the same view. The recovering validator is outside both sets.

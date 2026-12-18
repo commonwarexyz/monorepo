@@ -14,7 +14,7 @@
 //! - Quorums: a certificate assembles only from the role's quorum of distinct signers whose
 //!   recorded attestations share one subject, and the ledger reports a DA certificate's signers,
 //!   so payment-chain receipts can count them.
-//! - Aggregates: as with [`ed25519`](crate::multimmit::scheme::ed25519), V-QC and L-QC aggregates
+//! - Aggregates: as with [`fn_dsa`](crate::multimmit::scheme::fn_dsa), V-QC and L-QC aggregates
 //!   list one signature per term, and a term's known attestation stands in only for a listed
 //!   signature equal to it byte for byte, so a forged or mismatched known attestation fails its
 //!   item.
@@ -23,8 +23,8 @@
 //!
 //! - Encoded sizes: every signature and certificate encodes in 8 bytes, so sizes, codec bounds,
 //!   and the limits derived from them differ from every real suite.
-//! - Certificate uniqueness: as with Ed25519, certificates over one subject from different signer
-//!   sets differ, unlike the threshold certificates of the BLS12-381 suites.
+//! - Certificate uniqueness: as with FN-DSA, certificates over one subject from different signer
+//!   sets differ.
 //! - Keys: there are no key pairs or registration proofs, so roster checks never run.
 //! - Cryptographic cost: verification is a ledger lookup, and batches verify item by item.
 //! - Persistence: ledgers live in memory, so artifacts another process stored never verify.
@@ -141,15 +141,13 @@ impl crate::multimmit::scheme::Scheme for Scheme {
     type Ordinary = ordinary::Scheme<ed25519::PublicKey>;
     type Da = da::Scheme<ed25519::PublicKey>;
     type Nullify = nullify::Scheme<ed25519::PublicKey>;
-    type DaVerifier = Self::Da;
-    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(_: usize) {}
 
     fn nullification_config(_: usize) {}
 
-    fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        da?.certificate_signers(certificate)
+    fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        da.certificate_signers(certificate)
             .map(|signers| signers.count())
     }
 

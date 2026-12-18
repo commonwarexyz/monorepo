@@ -14,7 +14,7 @@ use crate::{
         config::{Error as ConfigError, LeaderSchedule, Profile, Role, Tuning},
         machine::{DischargeKind, Inspection},
         mocks::{
-            Bls, Committee, MockApplication, NoopReporter,
+            Committee, FnDsa, MockApplication, NoopReporter,
             cluster::{QUOTA, link_all, start_network},
         },
         storage::{OpenError, Recovered, RecoveryConfig, partitions, recover},
@@ -24,9 +24,7 @@ use crate::{
     types::{Height, Participant, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, ed25519, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
     Receiver as _, Recipients, Sender as _,
@@ -77,12 +75,12 @@ fn tuning() -> Tuning {
     }
 }
 
-fn profile(committee: &Committee<Bls<MinPk>>, role: Role) -> Profile<Sha256Digest> {
-    Profile::new::<Bls<MinPk>>(committee.config.clone(), role, tuning()).unwrap()
+fn profile(committee: &Committee<FnDsa>, role: Role) -> Profile<Sha256Digest> {
+    Profile::new::<FnDsa>(committee.config.clone(), role, tuning()).unwrap()
 }
 
 /// The suite these tests run on.
-type Suite = Bls<MinPk>;
+type Suite = FnDsa;
 
 fn config(
     committee: &Committee<Suite>,
@@ -161,7 +159,7 @@ fn assert_same_durable_prefix(
 #[test]
 fn skip_timeout_follows_the_tuning() {
     DeterministicRunner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(944, 6).build();
+        let committee = Committee::<FnDsa>::builder(944, 6).build();
         // Unset, the window is five view timeouts of the tuning it belongs to.
         for (label, skip_timeout, expected) in [
             ("default", None, Duration::from_millis(2500)),
@@ -191,7 +189,7 @@ fn skip_timeout_follows_the_tuning() {
 #[case(Duration::from_secs(1))]
 fn skip_timeout_rejects_windows_below_the_retry_ceiling(#[case] window: Duration) {
     DeterministicRunner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(944, 6).build();
+        let committee = Committee::<FnDsa>::builder(944, 6).build();
         let mut config = config(&committee, 0, "skip_timeout");
         config.tuning.skip_timeout = Some(window);
         let Err(error) = Engine::open(context.child("engine"), config).await else {
@@ -211,9 +209,9 @@ fn skip_timeout_rejects_windows_below_the_retry_ceiling(#[case] window: Duration
 
 #[test]
 fn voter_limits_are_nonzero_and_overflow_safe() {
-    let committee = Committee::<Bls<MinPk>>::builder(77, 6).build();
+    let committee = Committee::<FnDsa>::builder(77, 6).build();
     for view_timeout in [Duration::from_nanos(1), Duration::MAX] {
-        let profile: Profile<Sha256Digest> = Profile::new::<Bls<MinPk>>(
+        let profile: Profile<Sha256Digest> = Profile::new::<FnDsa>(
             committee.config.clone(),
             Role::Observer,
             Tuning {
@@ -269,7 +267,7 @@ fn inflight_application_covers_each_producer_pipeline() {
             20,
         ),
     ] {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, participants)
+        let committee = Committee::<FnDsa>::builder(seed, participants)
             .namespace(namespace)
             .producers((0..producers).map(Participant::new).collect())
             .build();
@@ -285,17 +283,14 @@ fn inflight_application_covers_each_producer_pipeline() {
 #[test]
 fn inflight_application_does_not_exceed_retained_artifact_capacity() {
     let producers = (0..100).map(Participant::new).collect();
-    let committee = Committee::<Bls<MinPk>>::builder(89, 100)
+    let committee = Committee::<FnDsa>::builder(89, 100)
         .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_APPLICATION_ARTIFACT_CAP_TEST")
         .producers(producers)
         .limits(PathLimits::new(800, 1))
         .build();
-    let tuning = Tuning {
-        max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-        ..Tuning::default()
-    };
+    let tuning = Tuning::default();
     let derived: Profile<Sha256Digest> =
-        Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, tuning).unwrap();
+        Profile::new::<FnDsa>(committee.config.clone(), Role::Observer, tuning).unwrap();
     let uncapped = derived
         .codec()
         .chains()
@@ -342,7 +337,7 @@ fn readiness_wait_survives_cancellation_and_remembers_failure() {
 #[test_traced]
 fn open_spawns_no_task_until_start() {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(79, 6).build();
+        let committee = Committee::<FnDsa>::builder(79, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         let planes = register_planes(&oracle, &committee.identities[0]).await;
         let engine_context = context.child("split");
@@ -370,7 +365,7 @@ fn open_spawns_no_task_until_start() {
 #[test_traced]
 fn ready_reports_an_engine_stopped_before_readiness() {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(80, 6).build();
+        let committee = Committee::<FnDsa>::builder(80, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         let planes = register_planes(&oracle, &committee.identities[0]).await;
         let config = config(&committee, 0, "stopped_before_ready");
@@ -387,7 +382,7 @@ fn ready_reports_an_engine_stopped_before_readiness() {
 #[test_traced]
 fn maximum_timer_durations_do_not_overflow_actor_deadlines() {
     DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(78, 6).build();
+        let committee = Committee::<FnDsa>::builder(78, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         let planes = register_planes(&oracle, &committee.identities[0]).await;
         let mut config = config(&committee, 0, "maximum_timer_durations");
@@ -403,7 +398,7 @@ fn maximum_timer_durations_do_not_overflow_actor_deadlines() {
     });
 }
 
-fn proof_covers_view(proof: &ViewProof<Bls<MinPk>, Sha256Digest>, requested: View) -> bool {
+fn proof_covers_view(proof: &ViewProof<FnDsa, Sha256Digest>, requested: View) -> bool {
     match proof {
         ViewProof::Nullification(_) | ViewProof::Vqc(_) => proof.view() == requested,
         ViewProof::Lqc(_) => proof.view() >= requested,
@@ -411,7 +406,7 @@ fn proof_covers_view(proof: &ViewProof<Bls<MinPk>, Sha256Digest>, requested: Vie
 }
 
 /// Returns whether `proofs` serves a proof that crosses `view`.
-async fn serves_view(proofs: &resolver::Server<Bls<MinPk>, Sha256Digest>, view: View) -> bool {
+async fn serves_view(proofs: &resolver::Server<FnDsa, Sha256Digest>, view: View) -> bool {
     proofs
         .serve(view)
         .await
@@ -425,7 +420,7 @@ fn engine_derives_the_protocol_from_the_scheme() {
     let limits = PathLimits::new(2, 1);
     let reversed =
         LeaderSchedule::from_order((0..6).rev().map(Participant::new).collect(), 6).unwrap();
-    let committee = Committee::<Bls<MinPk>>::builder(76, 6)
+    let committee = Committee::<FnDsa>::builder(76, 6)
         .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_ENGINE_PROTOCOL_TEST")
         .producers(vec![Participant::new(4), Participant::new(1)])
         .limits(limits)
@@ -446,7 +441,7 @@ fn engine_derives_the_protocol_from_the_scheme() {
 
 #[test]
 fn engine_derives_the_role_from_the_scheme() {
-    let committee = Committee::<Bls<MinPk>>::builder(77, 6).build();
+    let committee = Committee::<FnDsa>::builder(77, 6).build();
     DeterministicRunner::default().start(|_| async move {
         let mut config = config(&committee, 2, "role");
         let validator: Profile<Sha256Digest> = derive_profile(&config).unwrap();
@@ -461,8 +456,8 @@ fn engine_derives_the_role_from_the_scheme() {
 #[test]
 fn invalid_configurations_fail_before_touching_storage() {
     DeterministicRunner::default().start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(78, 6).build();
-        let other = Committee::<Bls<MinPk>>::builder(79, 6).build();
+        let committee = Committee::<FnDsa>::builder(78, 6).build();
+        let other = Committee::<FnDsa>::builder(79, 6).build();
         for label in ["prefix", "small_artifact", "large_artifact", "genesis"] {
             let mut invalid = config(&committee, 0, label);
             match label {
@@ -512,13 +507,13 @@ fn invalid_configurations_fail_before_touching_storage() {
 fn an_unset_artifact_byte_limit_resolves_to_the_codec_bound_or_one_mebibyte() {
     DeterministicRunner::default().start(|_| async move {
         for (participants, limits) in [(6, PathLimits::new(2, 1)), (200, PathLimits::new(8, 8))] {
-            let committee = Committee::<Bls<MinPk>>::builder(81, participants)
+            let committee = Committee::<FnDsa>::builder(81, participants)
                 .limits(limits)
                 .build();
             let config = config(&committee, 0, "resolved");
             let required = committee
                 .codec()
-                .max_artifact_bytes::<Bls<MinPk>, Sha256Digest>()
+                .max_artifact_bytes::<FnDsa, Sha256Digest>()
                 .unwrap()
                 .get();
             let profile: Profile<Sha256Digest> = derive_profile(&config).unwrap();
@@ -534,7 +529,7 @@ fn an_unset_artifact_byte_limit_resolves_to_the_codec_bound_or_one_mebibyte() {
 /// An engine the tests started, with the handle that reads the proofs it serves.
 struct Launched {
     running: Running<Sha256Digest>,
-    proofs: resolver::Server<Bls<MinPk>, Sha256Digest>,
+    proofs: resolver::Server<FnDsa, Sha256Digest>,
 }
 
 /// How a test launches validator zero's engine.
@@ -566,7 +561,7 @@ impl<'a> LaunchOptions<'a> {
 async fn launch(
     context: &deterministic::Context,
     oracle: &Oracle<ed25519::PublicKey, deterministic::Context>,
-    committee: Committee<Bls<MinPk>>,
+    committee: Committee<FnDsa>,
     options: LaunchOptions<'_>,
 ) -> Launched {
     let LaunchOptions {
@@ -600,7 +595,7 @@ async fn produce_one_block(
     seed: u64,
     prefix: &str,
 ) -> Inspection<Sha256Digest> {
-    let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+    let committee = Committee::<FnDsa>::builder(seed, 6).build();
     let oracle = start_network(context, committee.identities.clone(), 4 * 1024 * 1024).await;
     link_all(&oracle, &committee.identities).await;
     let application = MockApplication::new();
@@ -639,13 +634,13 @@ async fn produce_one_block(
 /// Recovers validator zero's durable state as `Engine::open` does, without starting actors.
 async fn recover_validator(
     context: &deterministic::Context,
-    committee: &Committee<Bls<MinPk>>,
+    committee: &Committee<FnDsa>,
     label: &'static str,
     partition_prefix: &str,
     page_cache: CacheRef,
     checkpoint_interval: NonZeroU64,
     application: &MockApplication,
-) -> Result<Recovered<deterministic::Context, Sha256, Bls<MinPk>>, OpenError> {
+) -> Result<Recovered<deterministic::Context, Sha256, FnDsa>, OpenError> {
     let profile = profile(committee, Role::Validator(Participant::new(0)));
     let inflight_application = inflight_application(&profile);
     let mut store_context = context.child(label);
@@ -674,7 +669,7 @@ fn recovery_checks_custody_before_compacting_the_suffix() {
     });
 
     DeterministicRunner::from(checkpoint).start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let page_cache = || CacheRef::new(paged::page_size(4_096), NZUsize!(8));
 
         // Compaction is due, but the application no longer holds a recovered payload.
@@ -740,7 +735,7 @@ fn recovery_verification_precedes_actor_construction_and_dependent_effects() {
 
     let runner = DeterministicRunner::from(checkpoint);
     runner.start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let oracle = start_network(&context, committee.identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &committee.identities).await;
         let recovered = recover_validator(
@@ -831,7 +826,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
     let prefix = "typed_obligation_restart";
     let runner = DeterministicRunner::timed(Duration::from_secs(120));
     let ((first, second), checkpoint) = runner.start_and_recover(|context| async move {
-        let fixture = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let fixture = Committee::<FnDsa>::builder(seed, 6).build();
         let oracle = start_network(&context, fixture.identities.clone(), 4 * 1024 * 1024).await;
         link_all(&oracle, &fixture.identities).await;
 
@@ -846,11 +841,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
         let application = MockApplication::new();
         application.pause_building();
         application.permit_builds(2);
-        let mut engine_config = config(
-            &Committee::<Bls<MinPk>>::builder(seed, 6).build(),
-            0,
-            prefix,
-        );
+        let mut engine_config = config(&Committee::<FnDsa>::builder(seed, 6).build(), 0, prefix);
         engine_config.automaton = application.clone();
         engine_config.relay = application;
         engine_config.page_cache = CacheRef::new(paged::page_size(physical_page_size), NZUsize!(2));
@@ -871,7 +862,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             select! {
                 result = data_rx.recv() => {
                     let (_, bytes) = result.expect("network remains connected");
-                    let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                    let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                         bytes,
                         &EnvelopeConfig {
                             max_frame_bytes: usize::MAX,
@@ -914,7 +905,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             Recipients::One(fixture.identities[0].clone()),
             Envelope::new(
                 fixture.config.epoch(),
-                DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(certificate),
+                DataMessage::<FnDsa, Sha256Digest>::DaCertificate(certificate),
             )
             .encode(),
             false,
@@ -923,7 +914,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
             Recipients::One(fixture.identities[0].clone()),
             Envelope::new(
                 fixture.config.epoch(),
-                CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
+                CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
                     fixture.nullification(View::new(1)),
                 ),
             )
@@ -990,7 +981,7 @@ fn engine_restart_preserves_every_active_publication_family(#[case] physical_pag
     });
 
     DeterministicRunner::from(checkpoint).start(move |context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
         let recovered = recover_validator(
             &context,
             &committee,

@@ -8,7 +8,7 @@ use crate::{
     multimmit::{
         actors::voter::{VoterLimits, actor::TestHooks, persistence::TestGates},
         config::Role,
-        mocks::{Bls, Committee, MockApplication},
+        mocks::{Committee, FnDsa, MockApplication},
         storage::partitions,
         testing::{expect_before, expect_within},
         types::{Activity, Artifact, ChainId, Context},
@@ -17,9 +17,7 @@ use crate::{
     types::{Participant, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::{select, test_collect_traces, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::{
@@ -151,13 +149,13 @@ fn checkpoint_roll_and_prune_keep_control_live() {
         // Certify every produced block through the real peer/ingress path. Each certificate
         // reopens the bounded producer window, so authority-producing work remains continuously
         // available until the checkpoint fence deliberately pauses its admission.
-        let feeder_committee = Committee::<Bls<MinPk>>::builder(SEED, 6).build();
+        let feeder_committee = Committee::<FnDsa>::builder(SEED, 6).build();
         let feeder_me = node.me.clone();
         let feeder = context
             .child("checkpoint_feeder")
             .spawn(move |_| async move {
                 while let Ok((_, bytes)) = data_rx.recv().await {
-                    let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                    let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                         bytes,
                         &EnvelopeConfig {
                             max_frame_bytes: usize::MAX,
@@ -175,7 +173,7 @@ fn checkpoint_roll_and_prune_keep_control_live() {
                         Recipients::One(feeder_me.clone()),
                         Envelope::new(
                             feeder_committee.config.epoch(),
-                            DataMessage::<Bls<MinPk>, Sha256Digest>::DaCertificate(certificate),
+                            DataMessage::<FnDsa, Sha256Digest>::DaCertificate(certificate),
                         )
                         .encode(),
                         false,
@@ -380,11 +378,9 @@ fn delayed_custody_failure_is_recorded_once_on_its_original_root(traces: TraceSt
         let (mut certificates, _) = node.peer(1, 2).await;
         certificates.send(
             Recipients::One(node.me.clone()),
-            node.envelope(
-                CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                    node.committee.nullification(View::new(1)),
-                ),
-            )
+            node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                node.committee.nullification(View::new(1)),
+            ))
             .encode(),
             true,
         );
@@ -522,7 +518,7 @@ fn verified_block_signing_reaches_wire_without_application_correlation() {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )

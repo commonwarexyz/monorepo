@@ -3,7 +3,7 @@
 use super::tips::deeper;
 use crate::{
     multimmit::{
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, BlockRef, ChainId, CodecConfig, LeaderBlock, Position, TransactionBlockHeader,
             VoteBody,
@@ -11,7 +11,8 @@ use crate::{
     },
     types::{Height, Participant},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinSig, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn reference_child_support<'a>(
@@ -50,7 +51,7 @@ pub(super) struct ReferenceOrdering {
 
 impl ReferenceOrdering {
     pub(super) fn new(
-        leader: &LeaderBlock<Bls<MinSig>, Digest>,
+        leader: &LeaderBlock<FnDsa<FnDsa1024>, Digest>,
         parent_tips: &[BlockRef<Digest>],
     ) -> Self {
         assert_eq!(leader.proposals().len(), parent_tips.len());
@@ -83,7 +84,7 @@ impl ReferenceOrdering {
 
     pub(super) fn materialize(
         &mut self,
-        leader: &LeaderBlock<Bls<MinSig>, Digest>,
+        leader: &LeaderBlock<FnDsa<FnDsa1024>, Digest>,
         votes: &[(Participant, VoteBody<Digest>)],
     ) -> Vec<ReferenceVote> {
         votes
@@ -219,7 +220,7 @@ impl ReferenceOrdering {
     }
 
     pub(super) fn child(
-        leader: &LeaderBlock<Bls<MinSig>, Digest>,
+        leader: &LeaderBlock<FnDsa<FnDsa1024>, Digest>,
         parent: BlockRef<Digest>,
         payload: Digest,
     ) -> BlockRef<Digest> {
