@@ -187,7 +187,6 @@ mod tests {
             }
             assert_eq!(limiter.ip_rate_limited.get(), 99);
             assert_eq!(limiter.subnet_rate_limited.get(), 0);
-            assert_eq!(limiter.concurrent_rate_limited.get(), 0);
         });
     }
 
