@@ -7,10 +7,26 @@
 //! The AArch64 backends exist only when NEON is enabled at compile time. Targets without
 //! it cannot enable NEON per function or name vector registers, so they fall back to the
 //! portable scalar backend instead of failing to build.
+//!
+//! On `wasm32` with `simd128` enabled at compile time, `NativeWasmSimd128` implements
+//! the common instructions with 128-bit `v128` vectors and executes the portable
+//! operation path. Its constructor checks nothing because the type exists only in
+//! those builds.
 
 #[cfg(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED,
+        ))
+    )
 ))]
 mod partial;
 
@@ -77,6 +93,11 @@ pub use x86_v3::NativeX86V3;
 mod arm_v9;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use arm_v9::NativeArmV9;
+
+commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
+    mod wasm_simd128;
+    pub use wasm_simd128::NativeWasmSimd128;
+});
 
 #[cfg(any(test, feature = "fuzz"))]
 commonware_macros::stability_mod!(ALPHA, pub(crate) mod fuzz);

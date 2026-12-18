@@ -262,6 +262,8 @@ fn execute_child<S: Simd, O: Operation<S>>(simd: S, child: O) -> O::Output {
     simd.execute(child)
 }
 
+// On targets without runtime-detected backends the body is a constant.
+#[allow(clippy::missing_const_for_fn)]
 fn expected_backend() -> (Path, usize) {
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if crate::native::NativeX86V4C::new().is_some() {
@@ -278,6 +280,9 @@ fn expected_backend() -> (Path, usize) {
     #[cfg(target_arch = "aarch64")]
     if crate::native::NativeNeon::new().is_some() {
         return (Path::Neon, 2);
+    }
+    if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+        return (Path::Portable, 2);
     }
     SCALAR
 }
@@ -300,12 +305,30 @@ fn x86_v3(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     })
 }
 
+/// Check WebAssembly SIMD128 directly. Dispatch selects it but runs the portable
+/// path, which skips instruction checks.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn wasm_simd128(plan: Plan, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
+    use crate::native::NativeWasmSimd128;
+    // EmulatedNeon shares the 128-bit common-instruction semantics, and these checks
+    // do not call execute.
+    NativeWasmSimd128::new().execute(|simd: NativeWasmSimd128| match plan {
+        #[cfg(not(miri))]
+        Plan::Common => differential::common(simd, EmulatedNeon, u),
+        // WebAssembly SIMD128 has no additional instructions.
+        #[cfg(not(miri))]
+        Plan::Profile => Ok(()),
+        plan => memory(plan, simd, EmulatedNeon, u),
+    })
+}
+
 impl Plan {
     /// Runs the selected check on the dispatched backend.
     ///
     /// Instruction checks compare the selected native backend with its emulator. The
-    /// portable path skips them without consuming input. A separate check covers
-    /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c.
+    /// portable path skips them without consuming input. Separate checks cover
+    /// x86-64-v3 whenever it is available, even if dispatch selects x86v4c, and
+    /// WebAssembly SIMD128, which dispatch runs on the portable path.
     pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         match self {
             Self::Execute => {
@@ -329,6 +352,8 @@ impl Plan {
                 dispatch(Instructions(plan, &mut *u))?;
                 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                 x86_v3(plan, u)?;
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                wasm_simd128(plan, u)?;
             }
         }
         Ok(())
@@ -360,7 +385,12 @@ memory_test!(test_load, Load);
 memory_test!(test_store, Store);
 memory_test!(test_splat, Splat);
 memory_test!(test_add, Add);
-memory_test!(test_short_memory, ShortMemory);
+
+#[cfg_attr(not(panic = "unwind"), ignore)]
+#[test]
+fn test_short_memory() {
+    test_native(Plan::ShortMemory);
+}
 
 #[cfg(not(miri))]
 #[test]
@@ -390,6 +420,7 @@ fn test_selected_profile() {
             "x86_v4c" => (Path::X86V4C, 8),
             "neon" => (Path::Neon, 2),
             "arm_v9" => (Path::ArmV9, 2),
+            "wasm_simd128" => (Path::Portable, 2),
             _ => panic!("unknown expected SIMD backend: {expected}"),
         };
         assert_eq!(selected, backend, "unexpected SIMD dispatch backend");

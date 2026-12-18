@@ -1,5 +1,8 @@
-//! Runtime backend selection at the outer operation boundary.
+//! Backend selection at the outer operation boundary.
 
+commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
+    use crate::native::NativeWasmSimd128;
+});
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::native::{NativeArmV9, NativeNeon};
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -40,7 +43,7 @@ where
 }
 
 macro_rules! dispatch {
-    ($($native:ident),* $(,)?) => {
+    (@fn [$($mode:tt)*] ($($native:ident),*)) => {
         /// Executes an operation using the best available backend.
         ///
         /// The operation must implement each candidate backend with the same output type.
@@ -49,17 +52,21 @@ macro_rules! dispatch {
         /// Dispatch tries the backends from left to right.
         ///
         /// ```text
-        /// x86-64    x86v4c -> x86-64-v3 -> scalar
-        /// AArch64   Armv9  -> NEON      -> scalar
-        /// other                           scalar
+        /// x86-64              x86v4c -> x86-64-v3 -> scalar
+        /// AArch64             Armv9  -> NEON      -> scalar
+        /// wasm32 (+simd128)   SIMD128
+        /// other                                      scalar
         /// ```
         ///
         /// The x86-64-v3 backend runs [`Operation::portable`] with 256-bit vectors.
         /// It requires AVX2, SSE4.2, and PCLMULQDQ.
         ///
-        /// With `std`, dispatch checks CPU features at runtime. Otherwise it uses the
-        /// features enabled at compile time. Child operations that use the same token
-        /// run on the same backend.
+        /// On `wasm32`, a build with `simd128` always selects the WebAssembly SIMD128
+        /// backend, which runs [`Operation::portable`] with 128-bit vectors.
+        ///
+        /// With `std`, x86-64 and AArch64 check CPU features at runtime. Otherwise they
+        /// use the features enabled at compile time. Child operations that use the same
+        /// token run on the same backend.
         ///
         /// # Examples
         ///
@@ -87,22 +94,35 @@ macro_rules! dispatch {
             O: Operation<EmulatedScalar, Output = R>
                 $(+ Operation<$native, Output = R>)*,
         {
-            $(
-                // Cache both outcomes so later calls can skip the individual feature checks.
-                #[cfg(feature = "std")]
-                let token = {
-                    static TOKEN: std::sync::OnceLock<Option<$native>> = std::sync::OnceLock::new();
-                    *TOKEN.get_or_init($native::new)
-                };
-                #[cfg(not(feature = "std"))]
-                let token = $native::new();
-
-                if let Some(simd) = token {
-                    return simd.execute(operation);
-                }
-            )*
-            EmulatedScalar.execute(operation)
+            dispatch!(@body $($mode)*, operation)
         }
+    };
+    // The body receives `operation` from `@fn` so it names the function parameter.
+    (@body compile_time $native:ident, $operation:ident) => {
+        $native::new().execute($operation)
+    };
+    (@body runtime [$($native:ident),*], $operation:ident) => {{
+        $(
+            // Cache both outcomes so later calls can skip the individual feature checks.
+            #[cfg(feature = "std")]
+            let token = {
+                static TOKEN: std::sync::OnceLock<Option<$native>> = std::sync::OnceLock::new();
+                *TOKEN.get_or_init($native::new)
+            };
+            #[cfg(not(feature = "std"))]
+            let token = $native::new();
+
+            if let Some(simd) = token {
+                return simd.execute($operation);
+            }
+        )*
+        EmulatedScalar.execute($operation)
+    }};
+    (compile_time $native:ident) => {
+        dispatch!(@fn [compile_time $native] ($native));
+    };
+    ($($native:ident),* $(,)?) => {
+        dispatch!(@fn [runtime [$($native),*]] ($($native),*));
     };
 }
 
@@ -110,8 +130,22 @@ macro_rules! dispatch {
 dispatch!(NativeX86V4C, NativeX86V3);
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 dispatch!(NativeArmV9, NativeNeon);
+commonware_macros::stability_scope!(ALPHA, cfg(all(target_arch = "wasm32", target_feature = "simd128")) {
+    dispatch!(compile_time NativeWasmSimd128);
+});
 #[cfg(not(any(
     all(target_arch = "x86_64", target_feature = "sse2"),
-    all(target_arch = "aarch64", target_feature = "neon")
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(any(
+            commonware_stability_BETA,
+            commonware_stability_GAMMA,
+            commonware_stability_DELTA,
+            commonware_stability_EPSILON,
+            commonware_stability_RESERVED,
+        ))
+    )
 )))]
 dispatch!();
