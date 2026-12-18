@@ -2365,6 +2365,8 @@ version = "2026.11.0"
 dependencies = [
  "arbitrary",
  "bytes",
+ "commonware-allocator",
+ "commonware-bench",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
@@ -2378,6 +2380,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-simd",
  "commonware-utils",
+ "criterion",
  "rand_core 0.10.1",
  "rstest",
  "zeroize",

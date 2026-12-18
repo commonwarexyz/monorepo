@@ -68,6 +68,7 @@ extern crate alloc;
     commonware_stability_RESERVED
 )))] // ALPHA
 pub mod certificate;
+commonware_macros::stability_mod!(ALPHA, pub mod distributed);
 commonware_macros::stability_mod!(ALPHA, mod scheme);
 commonware_macros::stability_mod!(ALPHA, mod slh_dsa);
 

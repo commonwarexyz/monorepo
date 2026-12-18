@@ -193,11 +193,33 @@ impl ParamSpec {
     }
 
     pub(crate) const fn sig_len(&self) -> usize {
-        let fors = self.k * (1 + self.a) * self.n;
-        let ht = self.d * (self.wots_len() + self.h_prime) * self.n;
-        self.n + fors + ht
+        self.n + self.fors_len() + self.d * self.xmss_len()
+    }
+
+    /// Length of the FORS signature in bytes.
+    pub(crate) const fn fors_len(&self) -> usize {
+        self.k * (1 + self.a) * self.n
+    }
+
+    /// Length of one XMSS signature (WOTS+ signature and authentication path) in bytes.
+    pub(crate) const fn xmss_len(&self) -> usize {
+        (self.wots_len() + self.h_prime) * self.n
+    }
+
+    /// Byte range of part `j` of a signature: the FORS signature for `j = 0` and the XMSS
+    /// signature at hypertree layer `j - 1` for `1 <= j <= d`.
+    pub(crate) const fn part_range(&self, j: usize) -> core::ops::Range<usize> {
+        if j == 0 {
+            self.n..self.n + self.fors_len()
+        } else {
+            let start = self.n + self.fors_len() + (j - 1) * self.xmss_len();
+            start..start + self.xmss_len()
+        }
     }
 }
+
+/// Maximum number of hypertree layers `d` across all parameter sets (128f and 192f = 22).
+pub(crate) const MAX_D: usize = 22;
 
 /// Tree dimensions for the 128s profile across all hash families.
 pub(crate) const SPEC_128S: ParamSpec = ParamSpec {
@@ -852,23 +874,36 @@ pub(crate) fn sign_internal<H: HashSuite>(
     sig
 }
 
-/// FIPS 205 Algorithm 20: `slh_verify_internal` over `prefix || msg`.
-pub(crate) fn verify_internal<H: HashSuite>(
+/// The FORS digest and hypertree path that `H_msg` selects for one signature.
+pub(crate) struct Selection {
+    digest: [u8; MAX_M],
+    ka_bytes: usize,
+    idx_tree: u64,
+    idx_leaf: u32,
+}
+
+impl Selection {
+    /// Returns the tree and leaf index of the XMSS signature at hypertree `layer`.
+    fn layer(&self, spec: &ParamSpec, layer: usize) -> (u64, u32) {
+        let leaf_mask = (1u64 << spec.h_prime) - 1;
+        let (mut idx_tree, mut idx_leaf) = (self.idx_tree, self.idx_leaf);
+        for _ in 0..layer {
+            idx_leaf = (idx_tree & leaf_mask) as u32;
+            idx_tree >>= spec.h_prime;
+        }
+        (idx_tree, idx_leaf)
+    }
+}
+
+/// Recomputes `H_msg(R, PK.seed, PK.root, prefix || msg)` and the indices it selects.
+pub(crate) fn select<H: HashSuite>(
+    r: &[u8],
     pk_seed: &[u8],
     pk_root: &[u8],
     prefix: &[u8],
     msg: &[u8],
-    sig: &[u8],
     spec: &ParamSpec,
-) -> bool {
-    if sig.len() != spec.sig_len() {
-        return false;
-    }
-
-    // Recompute the message digest to select the leaves and authentication paths.
-    let ctx = H::context(pk_seed, spec.n);
-    let r = &sig[..spec.n];
-
+) -> Selection {
     let mut digest = [0u8; MAX_M];
     H::h_msg(
         r,
@@ -879,57 +914,106 @@ pub(crate) fn verify_internal<H: HashSuite>(
         spec.n,
         &mut digest[..spec.m],
     );
-    let (ka_bytes, mut idx_tree, mut idx_leaf) = split_digest(&digest[..spec.m], spec);
+    let (ka_bytes, idx_tree, idx_leaf) = split_digest(&digest[..spec.m], spec);
+    Selection {
+        digest,
+        ka_bytes,
+        idx_tree,
+        idx_leaf,
+    }
+}
 
-    // Recover the FORS public key from the first signature section after R.
-    let fors_len = spec.k * (1 + spec.a) * spec.n;
+/// Recovers the FORS public key `r_0` from the FORS signature at the selected key pair.
+pub(crate) fn fors_root<H: HashSuite>(
+    ctx: &H::Context,
+    sel: &Selection,
+    sig_fors: &[u8],
+    spec: &ParamSpec,
+    out: &mut [u8; MAX_N],
+) {
     let mut adrs = Adrs::default();
-    adrs.set_tree_address(idx_tree);
+    adrs.set_tree_address(sel.idx_tree);
     adrs.set_type_and_clear(ADRS_FORS_TREE);
-    adrs.set_key_pair_address(idx_leaf);
+    adrs.set_key_pair_address(sel.idx_leaf);
+    fors_pk_from_sig::<H>(ctx, sig_fors, &sel.digest[..sel.ka_bytes], &adrs, spec, out);
+}
 
-    let mut node = [0u8; MAX_N];
-    fors_pk_from_sig::<H>(
-        &ctx,
-        &sig[spec.n..spec.n + fors_len],
-        &digest[..ka_bytes],
-        &adrs,
-        spec,
-        &mut node,
+/// One iteration of FIPS 205 Algorithm 13: recovers the root at hypertree `layer` from the XMSS
+/// signature `sig_xmss` on `node`, the root recovered one step below.
+pub(crate) fn xmss_root<H: HashSuite>(
+    ctx: &H::Context,
+    sel: &Selection,
+    layer: usize,
+    node: &[u8],
+    sig_xmss: &[u8],
+    spec: &ParamSpec,
+    out: &mut [u8; MAX_N],
+) {
+    let (idx_tree, idx_leaf) = sel.layer(spec, layer);
+    let mut layer_adrs = Adrs::default();
+    layer_adrs.set_layer_address(layer as u32);
+    layer_adrs.set_tree_address(idx_tree);
+    xmss_pk_from_sig::<H>(
+        ctx,
+        idx_leaf,
+        sig_xmss,
+        &node[..spec.n],
+        &layer_adrs,
+        spec.h_prime,
+        spec.n,
+        out,
     );
+}
 
-    // Use each recovered XMSS root as the message for the next layer.
-    let xmss_sig_len = (spec.wots_len() + spec.h_prime) * spec.n;
-    let leaf_mask = (1u64 << spec.h_prime) - 1;
-    let mut off = spec.n + fors_len;
-    let mut next_node = [0u8; MAX_N];
-
-    for layer in 0..spec.d {
-        let mut layer_adrs = Adrs::default();
-        layer_adrs.set_layer_address(layer as u32);
-        layer_adrs.set_tree_address(idx_tree);
-
-        xmss_pk_from_sig::<H>(
-            &ctx,
-            idx_leaf,
-            &sig[off..off + xmss_sig_len],
-            &node[..spec.n],
-            &layer_adrs,
-            spec.h_prime,
-            spec.n,
-            &mut next_node,
-        );
-        node = next_node;
-        off += xmss_sig_len;
-
-        if layer + 1 < spec.d {
-            idx_leaf = (idx_tree & leaf_mask) as u32;
-            idx_tree >>= spec.h_prime;
-        }
+/// FIPS 205 Algorithm 20 without the final comparison: writes the FORS public key `r_0` and the
+/// XMSS roots `r_1..=r_d` into `roots[..=d]`. Returns `false` if the signature length is wrong.
+pub(crate) fn trace_internal<H: HashSuite>(
+    pk_seed: &[u8],
+    pk_root: &[u8],
+    prefix: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    spec: &ParamSpec,
+    roots: &mut [[u8; MAX_N]],
+) -> bool {
+    if sig.len() != spec.sig_len() || roots.len() <= spec.d {
+        return false;
     }
 
+    // Recompute the message digest to select the leaves and authentication paths.
+    let ctx = H::context(pk_seed, spec.n);
+    let sel = select::<H>(&sig[..spec.n], pk_seed, pk_root, prefix, msg, spec);
+
+    // Recover the FORS public key, then use each recovered root as the next layer's message.
+    fors_root::<H>(&ctx, &sel, &sig[spec.part_range(0)], spec, &mut roots[0]);
+    for layer in 0..spec.d {
+        let (below, above) = roots.split_at_mut(layer + 1);
+        xmss_root::<H>(
+            &ctx,
+            &sel,
+            layer,
+            &below[layer][..spec.n],
+            &sig[spec.part_range(layer + 1)],
+            spec,
+            &mut above[0],
+        );
+    }
+    true
+}
+
+/// FIPS 205 Algorithm 20: `slh_verify_internal` over `prefix || msg`.
+pub(crate) fn verify_internal<H: HashSuite>(
+    pk_seed: &[u8],
+    pk_root: &[u8],
+    prefix: &[u8],
+    msg: &[u8],
+    sig: &[u8],
+    spec: &ParamSpec,
+) -> bool {
     // The final root must match the one in the public key.
-    node[..spec.n] == pk_root[..spec.n]
+    let mut roots = [[0u8; MAX_N]; MAX_D + 1];
+    trace_internal::<H>(pk_seed, pk_root, prefix, msg, sig, spec, &mut roots)
+        && roots[spec.d][..spec.n] == pk_root[..spec.n]
 }
 
 /// FIPS 205 Section 10.2.1 pure SLH-DSA deterministic signing with `context` (`len <= 255`).
