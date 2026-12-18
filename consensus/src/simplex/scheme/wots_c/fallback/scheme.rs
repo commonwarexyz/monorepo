@@ -4,6 +4,7 @@ use super::{
     Certificate, Fallback, Part, Policy, Proof, Route, key_commitment, namespace, proof::quorum,
 };
 use crate::{
+    Viewable,
     simplex::{
         scheme::{Namespace, wots_c::Scheme as Wots},
         types::Subject,
@@ -13,9 +14,8 @@ use crate::{
 use commonware_cryptography::{
     Digest, PublicKey, Signer,
     certificate::{
-        AssemblyError, Attestation, Membership, Prepared, Reservation, Roster,
-        Scheme as CertificateScheme, UnboundedCodec, Verification, Verifier, individual,
-        verify_then_assemble,
+        AssemblyError, Attestation, Membership, Roster, Scheme as CertificateScheme,
+        UnboundedCodec, Verification, Verifier, individual, verify_then_assemble,
     },
 };
 use commonware_cryptography_slh_dsa::{PrivateKey, SlhDsaSha2_128s};
@@ -49,7 +49,7 @@ pub struct Scheme<
     policy: Policy,
     pub(super) wots: Wots<P, V, E>,
     pub(super) fallback: Arc<Fallback<P, K>>,
-    pub(super) signer: Option<SharedSigner<P, V, E>>,
+    pub(super) assigned: Option<SharedSigner<P, V, E>>,
 }
 
 impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E, K> {
@@ -80,8 +80,7 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
     /// The next counter slot, including after exhaustion. Fixed schedules and
     /// verification-only instances have no signing counter.
     pub fn next_slot(&self) -> Option<u64> {
-        let signer = self.signer.as_ref()?;
-        (self.policy == Policy::Counter).then(|| u64::from(signer.lock().next_slot()))
+        self.wots.next_slot()
     }
 
     fn new(
@@ -99,23 +98,46 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> Scheme<P, V, E
         let ns = namespace::<V, E>(base, epoch, policy, &key_commitment(&keys));
         let fallback_ns = union_unique(&ns, b"fallback");
 
-        // Only the slot signer owns the tree. The counter scheme is verification-only.
-        let (signer, fallback) = if let Some((tree, key)) = local {
-            let signer = SlotSigner::new(&ns, &roots, tree)?;
-            let fallback = Fallback::signer(&fallback_ns, keys, key)?;
-            if fallback.me()?.signer()? != signer.index() {
+        // The policy gives exactly one signer ownership of the tree.
+        let (wots, assigned, fallback) = if let Some((tree, key)) = local {
+            if tree.max_slots() != E::SLOTS {
                 return None;
             }
-            (Some(Arc::new(Mutex::new(signer))), fallback)
+            let fallback = Fallback::signer(&fallback_ns, keys, key)?;
+            let index = fallback.me()?.signer()?;
+            match policy {
+                Policy::Assigned => {
+                    let signer = SlotSigner::new(&ns, &roots, tree)?;
+                    if signer.index() != index {
+                        return None;
+                    }
+                    (
+                        Wots::verifier(&ns, roots),
+                        Some(Arc::new(Mutex::new(signer))),
+                        fallback,
+                    )
+                }
+                Policy::Counter => {
+                    let wots = Wots::signer(&ns, roots, tree)?;
+                    if wots.me()?.signer()? != index {
+                        return None;
+                    }
+                    (wots, None, fallback)
+                }
+            }
         } else {
-            (None, Fallback::verifier(&fallback_ns, keys))
+            (
+                Wots::verifier(&ns, roots),
+                None,
+                Fallback::verifier(&fallback_ns, keys),
+            )
         };
         Some(Self {
             epoch,
             policy,
-            wots: Wots::verifier(&ns, roots),
+            wots,
             fallback: Arc::new(fallback),
-            signer,
+            assigned,
         })
     }
 }
@@ -217,90 +239,70 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
 {
     type Signature = Proof<VoteSignature<V, E>, K::Signature>;
 
-    const RESERVES_SLOTS: bool = true;
-
     fn is_stateful(&self) -> bool {
-        self.signer.is_some()
+        self.assigned.is_some() || self.wots.is_stateful()
     }
 
-    fn prepare_signing<D: Digest>(
+    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+        let Proof::Wots(vote) = signature else {
+            return None;
+        };
+
+        // Only a counter needs to pin a journal section after its view retires.
+        if let Some(signer) = &self.assigned {
+            signer.lock().mark_spent(vote.slot);
+            return None;
+        }
+        self.wots.recover_signature(vote)
+    }
+
+    fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
+        self.sign_at(subject, subject.view().get())
+    }
+
+    fn sign_at<D: Digest>(
         &self,
         subject: Subject<'_, D>,
         position: u64,
-    ) -> Option<Prepared<Self>> {
+    ) -> Option<Attestation<Self>> {
         let route = Route::new::<E, _>(self.policy, self.epoch, subject)?;
-        let mut signer = self.signer.as_ref()?.lock();
-        let counter = match self.policy {
-            Policy::ByView => None,
-            Policy::Counter => Some(signer.next_slot()),
-        };
 
-        // Never let an optimistic subject spend a key still needed for an
-        // earlier timeout. Only a signed view beyond the window admits fallback.
+        // A spent fixed slot rules out a second signature for either decision.
+        if self.policy == Policy::Assigned
+            && let Some(slot) = route.assigned
+        {
+            let mut signer = self.assigned.as_ref()?.lock();
+            return Some(Attestation {
+                signer: signer.index(),
+                signature: Proof::Wots(signer.sign(slot, subject)?).into(),
+            });
+        }
+
+        // An optimistic vote beyond the window must leave a key for the current timeout.
         //
         //   current   subject   slots left   key
         //      8          9         1        fallback
         //      8          8         1        last WOTS+C key
         //      9          9         1        last WOTS+C key
-        if route.accepts_fallback()
-            && (self.policy == Policy::ByView
-                || position <= (E::SLOTS / 2) as u64
-                || counter.is_some_and(|slot| slot as usize >= E::SLOTS))
+        if self.policy == Policy::Counter
+            && (!route.accepts_fallback() || position > (E::SLOTS / 2) as u64)
+            && let Some(att) = self.wots.sign(subject)
         {
-            drop(signer);
-            let att = self.fallback.sign(subject)?;
-            return Some(Prepared::Signed(Attestation {
+            return Some(Attestation {
                 signer: att.signer,
-                signature: Proof::Fallback(att.signature.get()?.clone()).into(),
-            }));
+                signature: Proof::Wots(att.signature.get()?.clone()).into(),
+            });
         }
 
-        // Reserve exactly this choice. A failed reservation never selects another key.
-        let slot = route.reserved_slot(counter)?;
-        let commitment = signer.reserve(slot, subject, None)?;
-        Some(Prepared::Reserved(Reservation {
-            counter,
-            commitment,
-        }))
-    }
-
-    fn restore_reservation<D: Digest>(
-        &self,
-        subject: Subject<'_, D>,
-        reservation: Reservation,
-    ) -> bool {
-        let Some(slot) = Route::new::<E, _>(self.policy, self.epoch, subject)
-            .and_then(|r| r.reserved_slot(reservation.counter))
-        else {
-            return false;
-        };
-        self.signer.as_ref().is_some_and(|s| {
-            s.lock()
-                .reserve(slot, subject, Some(reservation.commitment))
-                .is_some()
-        })
-    }
-
-    fn sign_reserved<D: Digest>(
-        &self,
-        subject: Subject<'_, D>,
-        reservation: Reservation,
-    ) -> Option<Attestation<Self>> {
-        let slot = Route::new::<E, _>(self.policy, self.epoch, subject)?
-            .reserved_slot(reservation.counter)?;
-        let signer = self.signer.as_ref()?.lock();
+        // Exhaustion alone never authorizes fallback for an earlier subject.
+        if !route.accepts_fallback() {
+            return None;
+        }
+        let att = self.fallback.sign(subject)?;
         Some(Attestation {
-            signer: signer.index(),
-            signature: Proof::Wots(signer.sign(slot, subject, reservation.commitment)?).into(),
+            signer: att.signer,
+            signature: Proof::Fallback(att.signature.get()?.clone()).into(),
         })
-    }
-
-    fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
-        // A direct call has no outstanding earlier view to protect.
-        match self.prepare_signing(subject, u64::MAX)? {
-            Prepared::Signed(att) => Some(att),
-            Prepared::Reserved(reservation) => self.sign_reserved(subject, reservation),
-        }
     }
 
     fn verify_attestation<R: CryptoRng, D: Digest>(

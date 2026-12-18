@@ -587,13 +587,13 @@
 //! [scheme::wots_c::Scheme] spends the next slot on each signing attempt. Skipped
 //! views cost no keys, but an exhausted signer cannot vote. [scheme::wots_c::fallback]
 //! permits a stateless key after the last two-vote view. Counter signers can
-//! keep using spare keys. Fixed slots switch the entire committee together.
+//! keep using spare keys. Assigned slots switch the entire committee together.
 //!
 //! ```text
 //! signed view v      1          2           ...     SLOTS / 2     later
-//! fixed Notarize     0          2                   SLOTS - 2     fallback
-//! fixed other vote   1          3                   SLOTS - 1     fallback
-//! counter            next slot throughout the window              either key
+//! Assigned Notarize  0          2                   SLOTS - 2     fallback
+//! Assigned other     1          3                   SLOTS - 1     fallback
+//! Counter            next slot throughout the window              either key
 //! ```
 //!
 //! ### [scheme::bls12381_threshold]
@@ -657,12 +657,12 @@
 //! ```
 //!
 //! The voter caches the current view's signed timeout vote and entry proof for retries.
-//! Replay restores the original signed bytes. For a reserved key, the journal
-//! stores the subject, signing commitment and any counter needed to reproduce the vote.
+//! Replay restores both without signing again. Past views keep the voting decision for safety.
 //!
 //! ```text
-//! reserved key     reserve -> append choice -> sync -> sign -> publish
-//! other votes      sign    -> append vote   -> sync -------> publish
+//! sign -> append vote -> sync -> publish
+//!                         |
+//!                         +--> restart -> retry the same signed vote
 //! ```
 //!
 //! Ancestry checks use only round metadata. The voter keeps one recent notarization and reads

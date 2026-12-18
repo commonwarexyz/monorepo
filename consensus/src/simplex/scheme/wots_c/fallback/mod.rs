@@ -2,12 +2,12 @@
 //!
 //! ```text
 //! TreeLayout<2, 3>     view 1      ...    view 8       view 9 and later
-//! ByView   Notarize    slot 0             slot 14      fallback
+//! Assigned Notarize    slot 0             slot 14      fallback
 //!          other vote  slot 1             slot 15      fallback
 //! Counter  any vote    next slot          next slot    next slot or fallback
 //! ```
 //!
-//! [Policy::ByView] fixes the key for each vote. [Policy::Counter] saves
+//! [Policy::Assigned] fixes the key for each vote. [Policy::Counter] saves
 //! keys across skipped views. Once fallback is eligible, a counter quorum can
 //! contain both kinds of signature. A peer can check the view but cannot tell
 //! how many one-time keys another signer has spent. An optimistic vote beyond
@@ -24,10 +24,10 @@
 //! and the signer index. Size network messages for a full fallback certificate
 //! with `simplex::max_payload_size`.
 //!
-//! Simplex persists each WOTS+C choice before using its key. On restart,
-//! open a fresh signer with the same tree and replay the journal. Direct
-//! users must call [commonware_cryptography::certificate::Scheme::prepare_signing]
-//! with their current view and restore retained choices before reserving new keys.
+//! Simplex syncs each signed vote before publication. On restart, open a fresh signer
+//! with the same tree and replay the journal. Direct callers should use
+//! [commonware_cryptography::certificate::Scheme::sign_at] when voting ahead and
+//! recover the retained signatures before signing again.
 
 mod light;
 mod proof;
@@ -118,8 +118,8 @@ fn namespace<V: Variant, E: EpochConfig>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Policy {
-    /// Reserve two slots per view. Skipped views leave their keys unused.
-    ByView = 0,
+    /// The protocol assigns two slots per view. Skipped views leave their keys unused.
+    Assigned = 0,
     /// Spend a key per vote. After the window, accept either key type.
     Counter = 1,
 }
@@ -159,13 +159,5 @@ impl Route {
 
     const fn accepts_fallback(self) -> bool {
         self.assigned.is_none()
-    }
-
-    const fn reserved_slot(self, counter: Option<u32>) -> Option<u32> {
-        match (self.policy, counter) {
-            (Policy::ByView, None) => self.assigned,
-            (Policy::Counter, Some(slot)) => Some(slot),
-            _ => None,
-        }
     }
 }

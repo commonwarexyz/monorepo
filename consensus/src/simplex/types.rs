@@ -9,7 +9,7 @@ use bytes::BufMut;
 use commonware_codec::{Buf, EncodeSize, Error, FixedSize, MaxEncodeSize, Read, ReadExt, Write};
 use commonware_cryptography::{
     Digest,
-    certificate::{AssemblyError, Attestation, Reservation, Scheme, ScopeCfg, Verifier},
+    certificate::{AssemblyError, Attestation, Scheme, ScopeCfg, Verifier},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{Array, iter::NonEmpty, max, non_empty};
@@ -511,104 +511,6 @@ where
     }
 }
 
-/// Exact input to a vote that must be durable before its one-time key is used.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum VoteIntent<D: Digest> {
-    /// Reserve a vote for this proposal.
-    Notarize(Proposal<D>),
-    /// Reserve a timeout for this round.
-    Nullify(Round),
-    /// Reserve a final vote for this proposal.
-    Finalize(Proposal<D>),
-}
-
-impl<D: Digest> VoteIntent<D> {
-    /// The round whose journal section must retain this decision.
-    pub const fn round(&self) -> Round {
-        match self {
-            Self::Notarize(p) | Self::Finalize(p) => p.round,
-            Self::Nullify(r) => *r,
-        }
-    }
-
-    /// Borrows the exact input to the signing scheme.
-    pub const fn subject(&self) -> Subject<'_, D> {
-        match self {
-            Self::Notarize(proposal) => Subject::Notarize { proposal },
-            Self::Nullify(round) => Subject::Nullify { round: *round },
-            Self::Finalize(proposal) => Subject::Finalize { proposal },
-        }
-    }
-
-    /// Pairs a decision with its attestation after the journal barrier.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_attestation<S: Scheme>(self, attestation: Attestation<S>) -> Vote<S, D> {
-        match self {
-            Self::Notarize(proposal) => Vote::Notarize(Notarize {
-                proposal,
-                attestation,
-            }),
-            Self::Nullify(round) => Vote::Nullify(Nullify { round, attestation }),
-            Self::Finalize(proposal) => Vote::Finalize(Finalize {
-                proposal,
-                attestation,
-            }),
-        }
-    }
-}
-
-impl<D: Digest> Write for VoteIntent<D> {
-    fn write(&self, buf: &mut impl BufMut) {
-        match self {
-            Self::Notarize(p) => {
-                0u8.write(buf);
-                p.write(buf);
-            }
-            Self::Nullify(r) => {
-                1u8.write(buf);
-                r.write(buf);
-            }
-            Self::Finalize(p) => {
-                2u8.write(buf);
-                p.write(buf);
-            }
-        }
-    }
-}
-
-impl<D: Digest> EncodeSize for VoteIntent<D> {
-    fn encode_size(&self) -> usize {
-        1 + match self {
-            Self::Notarize(p) | Self::Finalize(p) => p.encode_size(),
-            Self::Nullify(r) => r.encode_size(),
-        }
-    }
-}
-
-impl<D: Digest> Read for VoteIntent<D> {
-    type Cfg = ();
-
-    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        match u8::read(buf)? {
-            0 => Proposal::read(buf).map(Self::Notarize),
-            1 => Round::read(buf).map(Self::Nullify),
-            2 => Proposal::read(buf).map(Self::Finalize),
-            _ => Err(Error::Invalid("simplex::VoteIntent", "unknown phase")),
-        }
-    }
-}
-
-#[cfg(feature = "arbitrary")]
-impl<D: Digest + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> for VoteIntent<D> {
-    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        match u.int_in_range(0..=2)? {
-            0 => u.arbitrary().map(Self::Notarize),
-            1 => u.arbitrary().map(Self::Nullify),
-            _ => u.arbitrary().map(Self::Finalize),
-        }
-    }
-}
-
 /// Artifact represents all consensus artifacts (votes and certificates) for storage.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Artifact<S: Scheme, D: Digest> {
@@ -626,8 +528,6 @@ pub enum Artifact<S: Scheme, D: Digest> {
     Finalize(Finalize<S, D>),
     /// A recovered certificate for a finalization.
     Finalization(Finalization<S, D>),
-    /// A durable voting decision and its signer-specific commitment.
-    Intent(VoteIntent<D>, Reservation),
 }
 
 impl<S: Scheme, D: Digest> Write for Artifact<S, D> {
@@ -662,12 +562,6 @@ impl<S: Scheme, D: Digest> Write for Artifact<S, D> {
                 6u8.write(writer);
                 v.write(writer);
             }
-            Self::Intent(intent, reservation) => {
-                7u8.write(writer);
-                intent.write(writer);
-                reservation.counter.write(writer);
-                reservation.commitment.write(writer);
-            }
         }
     }
 }
@@ -682,11 +576,6 @@ impl<S: Scheme, D: Digest> EncodeSize for Artifact<S, D> {
             Self::Nullification(v) => v.encode_size(),
             Self::Finalize(v) => v.encode_size(),
             Self::Finalization(v) => v.encode_size(),
-            Self::Intent(intent, reservation) => {
-                intent.encode_size()
-                    + reservation.counter.encode_size()
-                    + reservation.commitment.encode_size()
-            }
         }
     }
 }
@@ -726,13 +615,6 @@ impl<S: Scheme<Certificate: Read<Cfg: ScopeCfg<Epoch>>>, D: Digest> Read for Art
                 let v = Finalization::read_cfg(reader, cfg)?;
                 Ok(Self::Finalization(v))
             }
-            7 => Ok(Self::Intent(
-                VoteIntent::read(reader)?,
-                Reservation {
-                    counter: Option::<u32>::read(reader)?,
-                    commitment: <[u8; 32]>::read(reader)?,
-                },
-            )),
             _ => Err(Error::Invalid(
                 "consensus::simplex::Artifact",
                 "Invalid type",
@@ -751,7 +633,6 @@ impl<S: Scheme, D: Digest> Epochable for Artifact<S, D> {
             Self::Nullification(v) => v.epoch(),
             Self::Finalize(v) => v.epoch(),
             Self::Finalization(v) => v.epoch(),
-            Self::Intent(intent, _) => intent.round().epoch(),
         }
     }
 }
@@ -766,7 +647,6 @@ impl<S: Scheme, D: Digest> Viewable for Artifact<S, D> {
             Self::Nullification(v) => v.view(),
             Self::Finalize(v) => v.view(),
             Self::Finalization(v) => v.view(),
-            Self::Intent(intent, _) => intent.round().view(),
         }
     }
 }
@@ -799,8 +679,7 @@ where
     D: for<'a> arbitrary::Arbitrary<'a>,
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let last = if S::RESERVES_SLOTS { 7 } else { 6 };
-        let tag = u.int_in_range(0..=last)?;
+        let tag = u.int_in_range(0..=6)?;
         match tag {
             0 => {
                 let v = Notarize::arbitrary(u)?;
@@ -831,13 +710,6 @@ where
                 let v = Finalization::arbitrary(u)?;
                 Ok(Self::Finalization(v))
             }
-            7 => Ok(Self::Intent(
-                VoteIntent::arbitrary(u)?,
-                Reservation {
-                    counter: u.arbitrary()?,
-                    commitment: u.arbitrary()?,
-                },
-            )),
             _ => unreachable!(),
         }
     }
@@ -943,9 +815,20 @@ impl<S: Scheme, D: Digest> Notarize<S, D> {
     where
         S: scheme::Scheme<D>,
     {
-        let attestation = scheme.sign::<D>(Subject::Notarize {
-            proposal: &proposal,
-        })?;
+        Self::sign_at(scheme, proposal.view(), proposal)
+    }
+
+    /// The voter can be in an earlier view than the proposal it signs.
+    pub(super) fn sign_at(scheme: &S, current: View, proposal: Proposal<D>) -> Option<Self>
+    where
+        S: scheme::Scheme<D>,
+    {
+        let attestation = scheme.sign_at::<D>(
+            Subject::Notarize {
+                proposal: &proposal,
+            },
+            current.get(),
+        )?;
 
         Some(Self {
             proposal,
@@ -1516,9 +1399,20 @@ impl<S: Scheme, D: Digest> Finalize<S, D> {
     where
         S: scheme::Scheme<D>,
     {
-        let attestation = scheme.sign::<D>(Subject::Finalize {
-            proposal: &proposal,
-        })?;
+        Self::sign_at(scheme, proposal.view(), proposal)
+    }
+
+    /// The voter can be in an earlier view than the proposal it signs.
+    pub(super) fn sign_at(scheme: &S, current: View, proposal: Proposal<D>) -> Option<Self>
+    where
+        S: scheme::Scheme<D>,
+    {
+        let attestation = scheme.sign_at::<D>(
+            Subject::Finalize {
+                proposal: &proposal,
+            },
+            current.get(),
+        )?;
 
         Some(Self {
             proposal,
@@ -3623,7 +3517,6 @@ mod tests {
             CodecConformance<Vote<Scheme, Sha256Digest>>,
             CodecConformance<Certificate<Scheme, Sha256Digest>>,
             CodecConformance<Artifact<Scheme, Sha256Digest>>,
-            CodecConformance<VoteIntent<Sha256Digest>>,
             CodecConformance<Proposal<Sha256Digest>>,
             CodecConformance<Notarize<Scheme, Sha256Digest>>,
             CodecConformance<Notarization<Scheme, Sha256Digest>>,
