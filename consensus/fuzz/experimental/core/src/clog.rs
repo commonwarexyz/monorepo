@@ -2634,9 +2634,8 @@ mod tests {
             (from, payload.as_ref()[0])
         };
         let three = |feed: &mpsc::UnboundedSender<Message<Key>>| {
-            for from in 0..3 {
-                feed.send((keys[from].clone(), IoBuf::from(vec![0])))
-                    .unwrap();
+            for key in &keys[..3] {
+                feed.send((key.clone(), IoBuf::from(vec![0]))).unwrap();
             }
         };
 

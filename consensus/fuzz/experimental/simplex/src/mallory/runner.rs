@@ -510,7 +510,7 @@ async fn restart<P: Simplex>(
     //     disconnects the OLD receivers the crashed incarnation's pumps still hold
     //     (they then stop), and hands back fresh raw channels.
     let mut fresh = commonware_consensus_fuzz_core::utils::register(
-        &context,
+        context,
         oracle,
         std::slice::from_ref(&validator),
     )

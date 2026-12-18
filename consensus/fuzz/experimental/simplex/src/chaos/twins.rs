@@ -521,7 +521,7 @@ async fn restart_honest<P: Simplex>(
     check_durable_restart(mv, reporter.inner(), context).await;
     let validator = mv.validator().clone();
     let mut fresh = commonware_consensus_fuzz_core::utils::register(
-        &context,
+        context,
         oracle,
         std::slice::from_ref(&validator),
     )

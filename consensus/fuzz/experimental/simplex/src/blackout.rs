@@ -1289,7 +1289,7 @@ async fn restart_amnesiac<P: Simplex>(
     abort_tasks(mv).await;
     let validator = mv.validator().clone();
     let mut fresh = commonware_consensus_fuzz_core::utils::register(
-        &context,
+        context,
         oracle,
         std::slice::from_ref(&validator),
     )

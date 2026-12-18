@@ -330,7 +330,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
 
     let validator = mv.validator().clone();
     let mut fresh = commonware_consensus_fuzz_core::utils::register(
-        &context,
+        context,
         oracle,
         std::slice::from_ref(&validator),
     )
