@@ -48,19 +48,20 @@ impl<N: Array> PeerList<N> {
 ///
 /// # Accounting
 ///
-/// When the wrapped sender accepts a message, [`LimitedSender::try_send`] charges one cell per
-/// distinct recipient and returns the charged peers. Each peer appears once, even if listed
-/// multiple times. This includes offline peers. Unaccepted sends cost nothing.
+/// When the wrapped sender accepts a message, [`LimitedSender::try_send`] charges one cell
+/// per distinct recipient, including offline peers. It returns each charged peer once.
+/// Unaccepted sends cost nothing.
 ///
 /// # Clones
 ///
-/// Clones share a rate limiter. A send holds the same lock across the quota check, submission and
+/// Clones share a rate limiter. A send holds one lock across the quota check, submission and
 /// charge so two clones cannot spend the same cell.
 ///
-/// The wrapped sender must return without blocking. It can drop the current payload or an earlier
-/// one under the lock. Neither its send method nor a payload destructor may call into any
-/// [`LimitedSender`] or [`crate::Sender`], directly or indirectly, or wait for a send to finish. A
-/// clone would wait for the same lock, and two senders could each wait for the other's lock.
+/// The wrapped sender must return without blocking. It can drop the current payload or an
+/// earlier one while `LimitedSender::try_send` holds the lock. Neither the wrapped sender's
+/// send method nor a payload destructor may call any [`LimitedSender`] or [`crate::Sender`],
+/// directly or indirectly, or wait for a send to finish. A clone would wait for the same lock.
+/// Two senders could each wait for the other's lock.
 pub struct LimitedSender<E, S>
 where
     E: Clock,
@@ -70,7 +71,7 @@ where
     state: Arc<Mutex<State<S::Name, E>>>,
 }
 
-// Smallest number of tracked peers at which an accepted send prunes the rate limiter
+// Minimum number of tracked peers for pruning after an accepted send
 const MIN_PRUNE_AT: usize = 64;
 
 struct State<N: Array, E: Clock> {
@@ -80,16 +81,15 @@ struct State<N: Array, E: Clock> {
     peers: PeerList<N>,
     // Version of peers at the last read
     peers_version: u64,
-    // Number of tracked peers at which an accepted send next prunes the rate limiter
+    // Prune after an accepted send if the limiter tracks at least this many peers
     prune_at: usize,
 }
 
 impl<N: Array, E: Clock> State<N, E> {
-    /// Returns the unique `recipients` that are not currently rate-limited, without charging
-    /// them.
+    /// Returns each recipient with available quota once, without charging it.
     ///
-    /// If _all_ recipients are rate-limited, returns the earliest instant at which all recipients
-    /// will be available.
+    /// If the recipient list is nonempty and all peers are over quota, returns the latest
+    /// retry time among them.
     fn available(&mut self, recipients: Recipients<N>) -> Result<Recipients<N>, SystemTime> {
         let (allowed, max_retry) = match recipients {
             Recipients::One(peer) => {
@@ -118,7 +118,7 @@ impl<N: Array, E: Clock> State<N, E> {
     /// Charges each of `peers` for one message.
     fn charge(&mut self, peers: &[N]) {
         for peer in peers {
-            // The caller has held the lock since it found the peer available, so its quota remains
+            // The caller still holds the lock, so no clone could spend this cell after the check
             let charged = self.rate_limit.check_key(peer);
             debug_assert!(charged.is_ok(), "available recipient must have quota");
         }
@@ -172,8 +172,7 @@ where
     E: Clock,
     S: UnlimitedSender,
 {
-    /// Create a new [`LimitedSender`] with the given sender, [`Quota`], and [`PeerList`] for
-    /// [`Recipients::All`].
+    /// Wraps `sender` with a per-peer [`Quota`] and a shared [`PeerList`] for [`Recipients::All`].
     pub fn new(sender: S, quota: Quota, clock: E, peers: PeerList<S::Name>) -> Self {
         let (peers_version, _) = peers.get();
         let state = Arc::new(Mutex::new(State {
@@ -211,8 +210,7 @@ where
         message: impl Into<IoBufs> + Send,
         priority: bool,
     ) -> Result<Vec<S::Name>, SendError> {
-        // Convert the message before taking the lock shared by all clones, as the conversion may
-        // run arbitrary code
+        // Convert before locking because the conversion can run arbitrary code
         let message = message.into();
 
         // Hold the lock across availability check, send, and charge so no clone can spend a
@@ -250,8 +248,8 @@ pub(crate) fn unique<N: Array>(mut peers: Vec<N>) -> Vec<N> {
     peers
 }
 
-/// Filters unique peers by rate limit without charging them, returning the peers that pass and
-/// the latest retry time among those that don't.
+/// Checks distinct peers without charging them. Returns the peers with quota and the latest
+/// retry time among the rest, if any.
 fn filter_rate_limited<'a, K, C>(
     peers: impl Iterator<Item = &'a K>,
     rate_limit: &mut KeyedRateLimiter<K, C>,
@@ -379,7 +377,7 @@ mod tests {
                 .try_send(Recipients::One(peer.clone()), IoBuf::from(b"first"), false)
                 .unwrap();
 
-            // Second send should fail (rate limited)
+            // The second send exceeds the peer's quota
             let result = limited.try_send(Recipients::One(peer), IoBuf::from(b"second"), false);
             assert!(matches!(result, Err(SendError::Limited(_))));
         });
@@ -448,7 +446,7 @@ mod tests {
             let peer1 = key(1);
             let peer2 = key(2);
 
-            // Rate limit both peers, the second one later
+            // Exhaust the peers' quotas at different times
             limited
                 .try_send(
                     Recipients::One(peer1.clone()),
@@ -465,7 +463,7 @@ mod tests {
                 )
                 .unwrap();
 
-            // The retry time is when the last peer has quota again, in either order
+            // The retry time must be the later refill, regardless of recipient order
             let retry = context.current() + Duration::from_secs(1);
             for recipients in [vec![peer1.clone(), peer2.clone()], vec![peer2, peer1]] {
                 assert_eq!(
@@ -484,7 +482,7 @@ mod tests {
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
-            // Empty recipients pass through and are submitted as an empty set
+            // The sender still submits a message with an empty recipient list
             assert_eq!(
                 limited.try_send(Recipients::Some(Vec::new()), IoBuf::from(b"empty"), false),
                 Ok(Vec::new())
@@ -502,7 +500,6 @@ mod tests {
             let mut limited =
                 LimitedSender::new(sender.clone(), quota_per_second(10), context, peers);
 
-            // The list is empty
             assert_eq!(
                 limited.try_send(Recipients::All, IoBuf::from(b"empty"), false),
                 Ok(Vec::new())
@@ -751,7 +748,7 @@ mod tests {
                 peers.clone(),
             );
 
-            // stale fully replenishes before spent uses its quota
+            // Let `stale` refill before using the only cell for `spent`
             limited
                 .try_send(Recipients::One(stale.clone()), IoBuf::from(b"hello"), false)
                 .unwrap();
@@ -764,7 +761,7 @@ mod tests {
             limited.available(Recipients::All).unwrap();
             assert_eq!(limited.state.lock().rate_limit.len(), 2);
 
-            // A membership update prunes the replenished peer and retains the spent one
+            // Reading the updated list prunes `stale` but keeps `spent`
             peers.set(vec![stale, spent.clone()]);
             limited.available(Recipients::All).unwrap();
             assert_eq!(limited.state.lock().rate_limit.len(), 1);
@@ -792,8 +789,8 @@ mod tests {
                         .try_send(Recipients::One(peer), IoBuf::from(b"hello"), false)
                         .unwrap();
 
-                    // The pass at 128 peers kept them all, so the next pass runs at 256 peers and
-                    // removes the first round
+                    // Pruning at 128 kept every peer. The next pass runs at 256 and removes
+                    // the first 128 peers, whose quotas have refilled
                     if round == 1 && i == 0 {
                         assert_eq!(limited.state.lock().rate_limit.len(), 129);
                     }

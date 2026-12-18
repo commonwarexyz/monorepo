@@ -124,9 +124,9 @@ stability_scope!(BETA {
     /// Error returned when [`Sender::try_send`] does not submit a message.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
-        /// The submission has at least one recipient and every recipient is rate-limited. A sender
-        /// that routes messages can replace the recipients, and the limit applies to the ones it
-        /// chose. The time is the latest retry time among them.
+        /// The submission has at least one recipient and all are over quota. The time is the
+        /// latest retry time among them. If the sender reroutes the message, the limit applies
+        /// to the recipients it selects.
         #[error("all recipients are rate-limited (latest retry time {0:?})")]
         Limited(SystemTime),
         /// The sender declined the submission.
@@ -146,15 +146,14 @@ stability_scope!(BETA {
         ///
         /// # Rate Limiting
         ///
-        /// A rate-limited sender skips recipients that are over quota and submits the message to
-        /// the others. An accepted submission charges each of its recipients one message. A
-        /// submission that is not accepted charges nothing.
+        /// A rate-limited sender skips peers over quota. It charges each remaining peer for one
+        /// message only if it accepts the submission.
         ///
         /// # Payload Destructors
         ///
-        /// An implementation can drop the payload of `message`, or of an earlier submission, while
-        /// it holds a lock. A payload destructor must not call into any sender, directly or
-        /// indirectly, and must not wait for a send to finish.
+        /// A sender can drop this payload or an earlier one while holding a lock. A payload
+        /// destructor must not call any sender, directly or indirectly, or wait for a send to
+        /// finish.
         ///
         /// # Offline Recipients
         ///
@@ -169,15 +168,14 @@ stability_scope!(BETA {
         ///
         /// # Returns
         ///
-        /// The distinct recipients of the submission if it was accepted (see
-        /// [`Feedback::accepted`]). The list can have fewer or different recipients than
-        /// `recipients`: a sender skips rate-limited recipients, and a sender that routes messages
-        /// can replace them. The list is empty if the submission had no recipients. Acceptance
-        /// does not guarantee that a recipient will receive the message.
+        /// On acceptance (see [`Feedback::accepted`]), returns each recipient once. The list can
+        /// differ from `recipients` because a sender can skip peers over quota or route the
+        /// message to other peers. An accepted submission with no recipients returns an empty
+        /// list. Acceptance does not guarantee delivery.
         ///
-        /// [`SendError::Limited`] if the submission has at least one recipient and every recipient
-        /// is rate-limited, and [`SendError::Rejected`] or [`SendError::Closed`] if the sender did
-        /// not accept the submission.
+        /// Returns [`SendError::Limited`] if the submission has at least one recipient and all
+        /// are over quota. Returns [`SendError::Rejected`] if the sender declines the submission
+        /// or [`SendError::Closed`] if the sender has closed.
         fn try_send(
             &mut self,
             recipients: Recipients<Self::Name>,
@@ -185,8 +183,7 @@ stability_scope!(BETA {
             priority: bool,
         ) -> Result<Vec<Self::Name>, SendError>;
 
-        /// Sends a message like [`Sender::try_send`] and returns the recipients of the accepted
-        /// submission, or an empty list if nothing was submitted.
+        /// Returns the recipients from [`Sender::try_send`] or an empty list on error.
         fn send(
             &mut self,
             recipients: Recipients<Self::Name>,

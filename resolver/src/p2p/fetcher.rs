@@ -34,8 +34,7 @@ enum Waiter {
     Ready,
     /// Scan no earlier than the deadline.
     Until(SystemTime),
-    /// The last scan found no time at which another scan can succeed. Stay idle until an
-    /// external change makes the fetcher [Waiter::Ready].
+    /// No deadline can wake the fetcher. Wait for an external change to set [Waiter::Ready].
     Parked,
 }
 
@@ -196,9 +195,9 @@ pub struct Config<N: Array> {
 /// The first attempt samples in proportion to throughput scores. After `r` unresolved requests,
 /// sampling uses those weights with probability `4 / (r + 4)` and is uniform otherwise. When a
 /// send fails or the selected peer is rate-limited, the fetcher tries another eligible peer until
-/// the request is sent or every eligible peer has been tried. One call to `fetch` tries each peer
-/// at most once, for all due keys together. A later call can pick the same peer again. Local send
-/// failures and rate limits do not change scores or advance the retry count.
+/// the request is sent or every eligible peer has been tried. Each call to `fetch` tries each
+/// peer at most once across all due keys. A later call can try the same peers
+/// again. Local send failures and rate limits do not change scores or advance the retry count.
 ///
 /// # Targets
 ///
@@ -381,18 +380,18 @@ where
 
     /// Attempts to send a fetch request for a pending key.
     ///
-    /// Tries due keys in priority order until a send succeeds. For each key, tries eligible peers
-    /// in selection order. On success, the key moves from pending to active. On failure, the key
-    /// remains pending for retry.
+    /// Tries due keys in priority order until a send succeeds. For each key, tries
+    /// eligible peers in selection order. On success, the key moves from pending
+    /// to active. On failure, the key remains pending for retry.
     ///
-    /// Across all due keys, this call draws and tries each eligible peer at most once. A failed
-    /// submission excludes the peer for the rest of the scan. If the sender rejects or redirects
-    /// requests by content, later keys may never reach that peer.
+    /// Across all due keys, the fetcher tries each eligible peer at most once per scan.
+    /// A failed submission excludes the peer for the rest of the scan. If the sender rejects
+    /// or redirects requests based on their contents, later requests may never reach that peer.
     ///
     /// If no submission includes its selected peer, the fetcher schedules the next scan for the
-    /// earliest future key deadline, quota refill or retry deadline. Rejections cost no quota, so
-    /// failed submissions set a retry deadline after the longer of `retry_delay` and 1ms. The queue
-    /// waits for an external change if there is no deadline.
+    /// earliest future key deadline, quota refill or retry deadline. Rejected and closed
+    /// submissions cost no quota, so a failed submission sets a retry deadline after the longer
+    /// of `retry_delay` and 1 ms. With no deadline, the fetcher waits for an external change.
     pub fn fetch<NetS: Sender<Name = N>>(
         &mut self,
         sender: &mut WrappedSender<NetS, wire::Message<Key>>,
@@ -430,9 +429,9 @@ where
             // Mark that an eligible peer was found
             self.requests_created.inc(Status::Success);
 
-            // Select only from the eligible peers that this call has not tried, and skip the key
-            // when none is left. Every index in `tried` has positive weight, and each selection
-            // restores the shared index when it ends, so comparing counts is exact.
+            // Skip the key if this scan has tried every eligible peer. For the full set, it
+            // suffices to compare counts. Every index in `tried` has positive weight, and each
+            // selection restores the shared index when it ends.
             let candidates = match candidates {
                 pool if tried.is_empty() => pool,
                 Candidates::All if tried.len() == self.participants.weights.positive() => continue,
@@ -457,7 +456,7 @@ where
             while let Some(index) = selection.next(&mut self.context, retries) {
                 let peer = self.participants.peers[index].0.clone();
 
-                // Attempt send; an accepted send spends quota
+                // Only an accepted send spends quota
                 let id = self.request_id.unwrap_or_else(|| self.context.next_u64());
                 self.request_id = Some(id.wrapping_add(1));
                 let message = wire::Message {
@@ -470,7 +469,7 @@ where
                     self.priority_requests,
                 );
                 if let Err(SendError::Limited(not_until)) = result {
-                    // Peer is rate-limited, so track earliest retry time
+                    // Keep the earliest refill time across peers
                     tried.insert(index);
                     next_deadline =
                         Some(next_deadline.map_or(not_until, |next| next.min(not_until)));
@@ -546,8 +545,7 @@ where
             .checked_add(1)
             .expect("pending sequence must not overflow");
 
-        // An earlier scan may have parked the fetcher or set a later deadline, and this key can
-        // be servable sooner.
+        // An earlier scan may have parked the fetcher or set a deadline later than this key's.
         self.waiter = Waiter::Ready;
         self.pending.put(
             key,
@@ -582,12 +580,11 @@ where
         self.add_pending(key, true, deadline);
     }
 
-    /// Returns the time at which the next scan of the pending queue is due. Returns `None` if
-    /// the queue is empty or the fetcher is parked.
+    /// Returns the next scan time, or `None` if the queue is empty or the fetcher is parked.
     ///
-    /// When no scan has set a wake time, this is the deadline of the first pending key. Fresh
-    /// keys come first, so after the clock steps back, a fresh key that is not yet due delays a
-    /// due retry until that key is due.
+    /// If no scan has set a wake time, use the first pending key's deadline. Fresh keys come
+    /// first, so a backward clock step can delay a retry that is already due until the first
+    /// fresh key reaches its deadline.
     pub fn get_pending_deadline(&self) -> Option<SystemTime> {
         // Pending may be emptied by cancel/retain
         if self.pending.is_empty() {
@@ -1778,8 +1775,8 @@ mod tests {
         });
     }
 
-    /// A scan skips a fresh key that is not yet due, as after the clock steps back, and continues
-    /// to a due retry.
+    /// After a backward clock step, a fresh key can be due later than a retry. The scan must
+    /// skip the fresh key and reach the retry.
     #[test]
     fn test_scan_continues_past_future_fresh_key() {
         Runner::default().start(|context| async move {
@@ -1791,8 +1788,8 @@ mod tests {
             fetcher.add_retry(MockKey(1));
             context.sleep(fetcher.retry_delay).await;
 
-            // Key 0 is fresh and due, so a scan is due, but its only target is not a peer. Key 2
-            // is fresh and not yet due. Both come before key 1.
+            // Fresh keys 0 and 2 precede the retry. Key 0 is due but its only target is outside
+            // the peer set. Key 2 is not due yet.
             fetcher.add_targets(MockKey(0), [PrivateKey::from_seed(2).public_key()]);
             fetcher.add_ready(MockKey(0));
             let later = context.current() + fetcher.retry_delay;
@@ -2132,9 +2129,9 @@ mod tests {
         }
     }
 
-    /// Rejected submissions do not spend quota, so with no retry delay a failed scan waits for the
-    /// minimum delay instead of polling at once. An accepted send does spend quota, and the next
-    /// request waits for the refill.
+    /// With zero retry delay, a rejected send leaves the quota intact and the fetcher waits
+    /// for the minimum delay. An accepted send uses the only cell, so the next request
+    /// waits for a refill.
     #[test]
     fn test_zero_retry_delay_charges_quota_only_for_accepted_sends() {
         Runner::timed(Duration::from_secs(3)).start(|context| async move {
@@ -2151,7 +2148,7 @@ mod tests {
             ));
             assert_eq!(fetcher.request_id, None);
 
-            // Each failed scan leaves the key pending and wakes after 1 ms, not at once
+            // Each failed scan leaves the key pending and schedules another scan in 1 ms
             fetcher.add_ready(MockKey(1));
             fetcher.fetch(&mut sender);
             assert_eq!(fetcher.len_pending(), 1);
@@ -2220,8 +2217,8 @@ mod tests {
                 let (id, peer) = send_next(&mut fetcher, &mut sender);
                 assert_eq!(fetcher.pop_missing(id, &peer), Some(MockKey(99)));
 
-                // Neither candidate can complete this scan: one is rate-limited and the other
-                // rejects submission. The retry should use the earlier of the two deadlines.
+                // One peer is over quota and the sender rejects the other request. The first
+                // deadline to expire should wake the fetcher.
                 accept.store(false, Ordering::SeqCst);
                 fetcher.add_targets(MockKey(1), [limited_peer, rejecting_peer]);
                 fetcher.add_ready(MockKey(1));
@@ -3339,7 +3336,7 @@ mod tests {
         }
     }
 
-    /// An accepted submission that does not include the selected peer is a failed submission.
+    /// The resolver treats an accepted send as a failure if it omits the selected peer.
     #[test]
     fn test_accepted_submission_without_selected_peer_fails() {
         Runner::default().start(|context| async move {

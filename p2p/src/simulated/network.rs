@@ -545,7 +545,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                     .with_attribute("channel", channel)
                     .with_attribute("peer", &name);
 
-                // The initial list is available even to a caller woken by the reply.
+                // Populate the list first so the caller can send as soon as it wakes.
                 let peers = self.connected_peers(&name);
                 let (sender, guard) = Sender::new(
                     name.clone(),
@@ -566,8 +566,8 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
                 let receiver = Receiver { receiver, capacity };
 
                 // Replacement revokes the previous sender even when the new reply is
-                // canceled. Install the list before the next command, unless the caller
-                // canceled before the reply and so holds no sender.
+                // canceled. If the reply succeeds, install the list before the next command.
+                // Otherwise the caller has no new sender.
                 match result.send((sender, receiver)) {
                     Ok(()) => {
                         peer.connected.get_or_insert(peers);
@@ -717,7 +717,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
 
     /// Peers used when expanding [`Recipients::All`] for a sender.
     ///
-    /// These come from tracked peer sets and are not a liveness signal.
+    /// The list comes from tracked peer sets. Membership does not imply a live connection.
     fn connected_peers_for(&self, sender: &N) -> Vec<N> {
         self.peers
             .get(sender)
@@ -1090,8 +1090,7 @@ impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::Sender for SplitSender<N, 
             return Err(SendError::Rejected);
         };
 
-        // SplitForwarder does not enforce any relationship between the original recipients and
-        // the forwarded recipients, so rate limit only the forwarded recipients.
+        // SplitForwarder can replace every recipient. Apply rate limits to the peers it selects.
         self.inner
             .limited_sender
             .try_send(forwarded, message, priority)
@@ -1962,7 +1961,7 @@ mod tests {
         });
     }
 
-    /// A split sender only charges the rate limit of the recipients its forwarder selects.
+    /// A split sender charges only the recipients its forwarder selects.
     #[test]
     fn test_split_sender_charges_forwarded_recipients() {
         let executor = deterministic::Runner::default();
@@ -2049,8 +2048,8 @@ mod tests {
                 .available(Recipients::One(peer_a.clone()))
                 .unwrap_err();
 
-            // The forwarded recipient is rate limited even if the original recipient is not, and
-            // the send reports the forwarded recipient's retry time
+            // The forwarder replaces peer_b with peer_a, so the send reports peer_a's retry time
+            // even though peer_b still has quota
             assert_eq!(
                 twin_primary_sender.try_send(Recipients::One(peer_b.clone()), b"limited", false),
                 Err(SendError::Limited(retry))
