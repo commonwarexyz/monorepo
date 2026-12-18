@@ -6593,8 +6593,8 @@ mod tests {
 
     // The sync failure surfaces when `verified` awaits the durable-sync handle, which
     // applies the fatal policy: panic rather than resolve a recoverable verdict.
+    #[commonware_macros::should_abort(expected = "failed to sync verified")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "failed to sync verified")]
     fn test_mailbox_verified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -6701,8 +6701,8 @@ mod tests {
 
     // Twin of `test_mailbox_verified_sync_failure_panics` for the certify barrier:
     // `certified` awaits the composed block + notarization sync handle.
+    #[commonware_macros::should_abort(expected = "failed to sync certified")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "failed to sync certified")]
     fn test_mailbox_certified_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -6755,8 +6755,8 @@ mod tests {
     // A notarization's durable sync is observed by the actor's sync pool rather than
     // a consensus caller. The fatal policy must still apply: a sync failure panics
     // the actor instead of being silently swallowed.
+    #[commonware_macros::should_abort(expected = "failed to sync notarization")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "failed to sync notarization")]
     fn test_notarization_sync_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -6816,8 +6816,8 @@ mod tests {
 
     // Archive read failures are fatal to the actor: a digest lookup whose read
     // fails panics, and `None` is reserved for a block the archive does not hold.
+    #[commonware_macros::should_abort(expected = "failed to get block")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "failed to get block")]
     fn test_get_info_by_digest_read_failure_panics() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -7670,8 +7670,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "floor finalization must verify")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_start_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -7703,8 +7703,8 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(expected = "floor finalization must verify")]
     #[test_traced("WARN")]
-    #[should_panic(expected = "floor finalization must verify")]
     fn test_standard_set_floor_rejects_invalid_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -10348,8 +10348,10 @@ mod tests {
         });
     }
 
+    #[commonware_macros::should_abort(
+        expected = "stored genesis block does not match configured anchor"
+    )]
     #[test_traced("WARN")]
-    #[should_panic(expected = "stored genesis block does not match configured anchor")]
     fn test_standard_restart_rejects_mismatched_genesis_anchor() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
@@ -11972,11 +11974,7 @@ mod tests {
         #[case] error: commonware_runtime::Error,
         #[values(true, false)] floor: bool,
     ) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Keep each certificate in its own section so it has its own recovery marker.
             let Fixture { schemes, .. } =
@@ -12004,7 +12002,11 @@ mod tests {
                 Actor::init(context.child("actor"), certificates, blocks, config).await;
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
-            let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
+            let actor = actor.start_observed(
+                application.clone(),
+                None::<RecordingBuffer>,
+                (resolver_rx, resolver),
+            );
 
             // Only section 1 has proven data when the covering sync starts.
             //
@@ -12055,11 +12057,18 @@ mod tests {
             assert!(mailbox.get_info(Identifier::Latest).await.is_none());
 
             // Only an actual storage failure should panic the actor.
-            let result = actor.await;
+            let result = actor.await.unwrap();
             assert_eq!(pending.completions(), 4);
             assert!(!application.blocks().contains_key(&Height::new(2)));
             if fatal {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
+                harness::assert_sync_failure(
+                    result,
+                    if floor {
+                        "finalizations sync must succeed: write failed"
+                    } else {
+                        "failed to sync finalizations at (0, 2): write failed"
+                    },
+                );
             } else {
                 result.expect("an interrupted sync must stop cleanly");
             }
@@ -12073,7 +12082,12 @@ mod tests {
         context: &mut deterministic::Context,
         buffer: RecordingBuffer,
         finalized: PendingSyncs,
-    ) -> (Vec<S>, PendingSyncs, Mailbox<S, Standard<B>>, Handle<()>) {
+    ) -> (
+        Vec<S>,
+        PendingSyncs,
+        Mailbox<S, Standard<B>>,
+        Handle<std::thread::Result<()>>,
+    ) {
         // Cache and finalization writes can complete independently.
         let Fixture { schemes, .. } =
             bls12381_threshold_vrf::fixture::<V, _>(context, NAMESPACE, NUM_VALIDATORS);
@@ -12103,7 +12117,11 @@ mod tests {
         let (actor, mailbox, _) =
             drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config)).await;
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
-        let actor = actor.start(Application::<B>::default(), buffer, (resolver_rx, resolver));
+        let actor = actor.start_observed(
+            Application::<B>::default(),
+            Some(buffer),
+            (resolver_rx, resolver),
+        );
         drive_pending_syncs(&pending, async {
             while mailbox.get_processed().await != Some(Processed::Block(Height::zero())) {
                 reschedule().await;
@@ -12118,11 +12136,7 @@ mod tests {
     /// Only the second has a block, whose failure must reach the actor.
     #[rstest]
     fn test_overlapping_notarization_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Keep an unrelated finalized archive write parked through shutdown.
             let buffer = RecordingBuffer::default();
@@ -12168,11 +12182,11 @@ mod tests {
             data.release.send(Ok(())).unwrap();
 
             // Both reports must respect shutdown. Only a real error is fatal.
-            let result = actor.await;
+            let result = actor.await.unwrap();
             if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "a duplicate report must surface its block write failure"
+                harness::assert_sync_failure(
+                    result,
+                    "failed to sync notarized at (0, 2): write failed",
                 );
             } else {
                 result.expect("interrupted certificate must stop cleanly");
@@ -12183,11 +12197,7 @@ mod tests {
     /// A stalled certificate must not delay a ready failure on a later report.
     #[test]
     fn test_notarization_failure_while_first_companion_is_held() {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Only the first report has a local block.
             let buffer = RecordingBuffer::default();
@@ -12218,7 +12228,7 @@ mod tests {
 
             // Both results are ready before the actor polls either report.
             select! {
-                result = actor => assert!(matches!(result, Err(commonware_runtime::Error::Exited))),
+                result = actor => harness::assert_sync_failure(result.unwrap(), "failed to sync notarization at (0, 2): write failed"),
                 _ = context.sleep(Duration::from_secs(1)) => {
                     panic!("the second failure must surface while the first write is pending")
                 },
@@ -12230,11 +12240,7 @@ mod tests {
     /// can stop after the notarization write failed but before the handler returns.
     #[rstest]
     fn test_notarization_failure_during_floor_shutdown(#[values(true, false)] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Request a floor whose block is missing.
             let buffer = RecordingBuffer::default();
@@ -12267,11 +12273,11 @@ mod tests {
             // Lose the floor receipt and check the result of the accepted write.
             drop(next_pending_sync(&finalized).release);
             release_next_pending_syncs(&finalized, 1);
-            let result = actor.await;
+            let result = actor.await.unwrap();
             if failed {
-                assert!(
-                    matches!(result, Err(commonware_runtime::Error::Exited)),
-                    "floor interruption must preserve the notarization error"
+                harness::assert_sync_failure(
+                    result,
+                    "failed to sync notarization at (0, 1): io error: injected sync failure",
                 );
                 assert!(
                     context.current() < earliest_block_sync,
@@ -12291,11 +12297,7 @@ mod tests {
     #[case::block_synced(true, false)]
     #[case::block_failed(true, true)]
     fn test_cache_marker_shutdown(#[case] with_block: bool, #[case] failed: bool) {
-        let runner = deterministic::Runner::new(
-            deterministic::Config::new()
-                .with_catch_panics(true)
-                .with_timeout(Some(Duration::from_secs(15))),
-        );
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
         runner.start(|mut context| async move {
             // Settle view 1 so the next sync starts its recovery marker.
             let buffer = RecordingBuffer::default();
@@ -12342,9 +12344,12 @@ mod tests {
             }
 
             // Shutdown alone is clean. Losing the other write is fatal.
-            let result = actor.await;
+            let result = actor.await.unwrap();
             if failed {
-                assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
+                harness::assert_sync_failure(
+                    result,
+                    "failed to sync notarized at (0, 1): io error: injected sync failure",
+                );
             } else {
                 result.expect("interrupted cache must stop cleanly");
             }
@@ -12355,7 +12360,7 @@ mod tests {
     #[rstest]
     #[case::closed(commonware_runtime::Error::Closed)]
     #[case::aborted(commonware_runtime::Error::Aborted)]
-    #[should_panic(expected = "failed to sync certified")]
+    #[test_attr(commonware_macros::should_abort(expected = "failed to sync certified"))]
     fn test_certified_reports_block_failure_during_shutdown(
         #[case] error: commonware_runtime::Error,
     ) {

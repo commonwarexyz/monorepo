@@ -1958,8 +1958,7 @@ mod tests {
 
     #[test]
     fn test_tasks_join() {
-        let config = deterministic::Config::default().with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             // Every task's output is returned.
             let tasks = Tasks(FuturesUnordered::new());
             for output in 0..3 {
@@ -1975,7 +1974,7 @@ mod tests {
             outputs.sort_unstable();
             assert_eq!(outputs, [0, 1, 2]);
 
-            // A task that fails ends the join, even while one spawned before it never finishes
+            // A cancelled task ends the join, even while one spawned before it never finishes
             // on its own. That task has ended by the time the join returns.
             let held = Arc::new(());
             let tasks = Tasks(FuturesUnordered::new());
@@ -1986,15 +1985,14 @@ mod tests {
                     let _stuck = stuck;
                     pending::<()>().await;
                 }));
-            tasks.0.push(context.child("failed").spawn(|_| async move {
-                reschedule().await;
-                panic!("task failed");
-            }));
+            let cancelled = context.child("cancelled").spawn(|_| pending::<()>());
+            cancelled.abort();
+            tasks.0.push(cancelled);
             let result = context
                 .timeout(Duration::from_secs(1), tasks.join())
                 .await
                 .expect("join waited on a task");
-            assert!(matches!(result, Err(RuntimeError::Exited)));
+            assert!(matches!(result, Err(RuntimeError::Closed)));
             assert_eq!(Arc::strong_count(&held), 1);
         });
     }

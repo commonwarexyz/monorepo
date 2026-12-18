@@ -5,7 +5,7 @@
 //! - [`select!`] - Biased async select over multiple futures (requires `std` feature)
 //! - [`select_loop!`] - Continuous select loop with shutdown handling (requires `std` feature)
 //! - [`stability`], [`stability_mod!`], [`stability_scope!`] - API stability annotations
-//! - [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
+//! - `should_abort`, [`test_async`], [`test_traced`], [`test_collect_traces`] - Test utilities
 //! - [`test_group`] - Nextest filter group annotations
 
 #![doc(
@@ -250,6 +250,21 @@ pub use commonware_macros_impl::select;
 /// ```
 #[cfg(feature = "std")]
 pub use commonware_macros_impl::select_loop;
+/// Run a synchronous test in a child process and require it to abort.
+///
+/// On Unix, the child must terminate with `SIGABRT` within two minutes. If
+/// `expected` is set, its text must occur in the child's standard error.
+/// A normal test panic, a return, or a timeout fails the test. Miri skips it.
+///
+/// ```ignore
+/// #[commonware_macros::should_abort(expected = "unrecoverable")]
+/// fn fatal_error() {
+///     eprintln!("unrecoverable");
+///     std::process::abort();
+/// }
+/// ```
+#[cfg(all(feature = "std", unix))]
+pub use commonware_macros_impl::should_abort;
 /// Marks an item with a stability level.
 ///
 /// When building with `RUSTFLAGS="--cfg commonware_stability_X"`, items with stability
@@ -352,6 +367,11 @@ pub use commonware_macros_impl::stability_mod;
 /// limitation ([rust-lang/rust#52234](https://github.com/rust-lang/rust/issues/52234)).
 /// Use manual cfg attributes instead. See [`stability`] for details.
 pub use commonware_macros_impl::stability_scope;
+
+#[cfg(all(feature = "std", unix))]
+mod abort;
+#[cfg(all(feature = "std", unix))]
+pub use abort::assert_aborts;
 /// Run a test function asynchronously.
 ///
 /// This macro is powered by the [futures](https://docs.rs/futures) crate

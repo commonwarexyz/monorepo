@@ -4,7 +4,7 @@ use super::{
     Context,
     tracing::{Config, export},
 };
-use crate::{Metrics as _, Spawner, Supervisor as _};
+use crate::{Metrics as _, Spawner, Supervisor as _, utils::guard};
 use axum::{
     Extension, Router,
     body::Body,
@@ -100,16 +100,7 @@ pub fn init(context: Context, logs: Logs, metrics: Option<SocketAddr>, traces: O
             // Create a router for the metrics server
             let shared = Arc::new(context);
             let app = Router::new()
-                .route(
-                    "/metrics",
-                    get(|Extension(ctx): Extension<Arc<Context>>| async move {
-                        Response::builder()
-                            .status(StatusCode::OK)
-                            .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
-                            .body(Body::from(ctx.encode()))
-                            .expect("Failed to create response")
-                    }),
-                )
+                .route("/metrics", get(metrics_response))
                 .layer(Extension(shared));
 
             // Serve the metrics over HTTP.
@@ -119,6 +110,52 @@ pub fn init(context: Context, logs: Logs, metrics: Option<SocketAddr>, traces: O
             serve(listener, app.into_make_service())
                 .await
                 .expect("Could not serve metrics");
+        });
+    }
+}
+
+// Axum serves the request in its own Tokio task, outside our guarded spawner.
+async fn metrics_response(Extension(ctx): Extension<Arc<Context>>) -> Response<Body> {
+    guard::run(|| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+            .body(Body::from(ctx.encode()))
+            .expect("Failed to create response")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Runner as _,
+        telemetry::metrics::{EncodeMetric, MetricEncoder, MetricType},
+        tokio::Runner,
+    };
+
+    #[derive(Debug)]
+    struct FailedMetric;
+
+    impl EncodeMetric for FailedMetric {
+        fn encode(&self, _: MetricEncoder<'_>) -> std::fmt::Result {
+            panic!("metric encoder failed");
+        }
+
+        fn metric_type(&self) -> MetricType {
+            MetricType::Counter
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn metric_panic_aborts_in_axum_task() {
+        guard::tests::assert_aborts("metrics", "metric encoder failed", || {
+            Runner::default().start(|ctx| async move {
+                let _metric = ctx.register("failed", "Panicking metric", FailedMetric);
+                // Match Axum's untracked connection task.
+                let _ = tokio::spawn(metrics_response(Extension(Arc::new(ctx)))).await;
+            });
         });
     }
 }

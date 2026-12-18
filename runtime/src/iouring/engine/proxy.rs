@@ -48,7 +48,7 @@ use super::{
     request::{Request, RequestOutput, SyncRequest},
     waiter::{Observer, WaiterId},
 };
-use crate::{Error, iouring::panics::Panics};
+use crate::Error;
 use commonware_utils::channel::oneshot;
 use std::{
     cell::RefCell,
@@ -60,7 +60,6 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    thread,
     time::Instant,
 };
 
@@ -182,7 +181,7 @@ pub struct Ticket {
     /// share and is written at most once.
     id: OnceLock<WaiterId>,
     /// Set once by whichever releases the request first: its operation, when
-    /// dropped or when a contained panic ends its poll, or the end of the root
+    /// dropped, or the end of the root
     /// that handed it over, after which the operation reports closure.
     released: AtomicBool,
 }
@@ -377,14 +376,9 @@ pub fn sync(request: SyncRequest, sender: oneshot::Sender<Result<(), Error>>) {
 /// polls it, since it can never poll the request on the worker that performs
 /// its I/O.
 ///
-/// Dropping it releases the request unless its observation has ended. The
-/// channel, not a worker, holds the waker of the operation's last poll until
-/// the next poll or the drop. A drop usually destroys that waker at once,
-/// rather than deferring the destruction as a worker with a ring does, and a
-/// panic of its destructor then fails the task that drops the operation, unless
-/// that task is already unwinding. If the blocking I/O worker is sending the
-/// result meanwhile, it can destroy the waker instead, once its send ends, and
-/// a panic of the destructor then fails the blocking I/O worker and the runner.
+/// Dropping it releases the request before destroying the receiver. Either
+/// the dropping thread or a concurrent sender can destroy the last registered
+/// waker, so neither may hold a worker borrow.
 pub struct Proxied(
     /// What the operation keeps until its observation ends.
     Option<Handoff>,
@@ -448,24 +442,7 @@ impl Proxied {
             return Poll::Ready(Err(Error::Closed));
         }
 
-        // The channel's poll can destroy the waker of an earlier poll, when it
-        // installs a different waker or when it completes. On a thread that is
-        // already unwinding, a panic of that waker's destructor would abort the
-        // process, so the poll is contained there, and a contained panic
-        // releases the operation.
-        let receiver = &mut handoff.receiver;
-        let polled = if thread::panicking() {
-            Panics::contain(|| Pin::new(&mut *receiver).poll(cx))
-        } else {
-            Some(Pin::new(receiver).poll(cx))
-        };
-
-        let Some(polled) = polled else {
-            self.release();
-            return Poll::Ready(Err(Error::Closed));
-        };
-
-        let result = std::task::ready!(polled);
+        let result = std::task::ready!(Pin::new(&mut handoff.receiver).poll(cx));
 
         // The root can end on its own thread while this poll is inside the
         // channel. The worker completes requests until it applies that release,
@@ -479,7 +456,7 @@ impl Proxied {
 
         // The observation ends with the result, without a release.
         let handoff = self.0.take().expect("the handoff stays until the result");
-        dispose(handoff.receiver);
+        drop(handoff.receiver);
         Poll::Ready(result)
     }
 
@@ -503,25 +480,13 @@ impl Proxied {
             let _ = mailbox.send(Message::release(ticket));
         }
 
-        dispose(receiver);
+        drop(receiver);
     }
 }
 
 impl Drop for Proxied {
     fn drop(&mut self) {
         self.release();
-    }
-}
-
-/// Destroy `receiver`, usually with the waker of the operation's last pending
-/// poll that it holds. On a thread that is already unwinding, as a panicking
-/// task's is when it drops its pending operations, a panic of that waker's
-/// destructor would abort the process, so it is contained.
-fn dispose(receiver: oneshot::Receiver<Result<RequestOutput, Error>>) {
-    if thread::panicking() {
-        Panics::contain(|| drop(receiver));
-    } else {
-        drop(receiver);
     }
 }
 
@@ -779,7 +744,7 @@ pub(crate) mod tests {
         let dir = env::temp_dir().join(format!(
             "commonware_proxy_close_test_{}_{:?}",
             process::id(),
-            thread::current().id()
+            std::thread::current().id()
         ));
 
         let hold = Hold::acquire(&dir).unwrap();

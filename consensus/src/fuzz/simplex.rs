@@ -52,7 +52,6 @@ use schemes::{
 use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
-    panic,
     sync::Arc,
     time::Duration,
 };
@@ -840,17 +839,8 @@ impl Scheme {
 }
 
 fn run_simulation<P: Simplex>(input: FuzzInput, mode: Mode) {
-    let raw_bytes = input.raw_bytes.clone();
-    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| match mode {
+    match mode {
         Mode::Standard => run::<P>(input),
         Mode::Twin => run_with_twin_mutator::<P>(input),
-    }));
-
-    match run_result {
-        Ok(()) => {}
-        Err(payload) => {
-            println!("Panicked with raw_bytes: {:?}", raw_bytes);
-            panic::resume_unwind(payload);
-        }
     }
 }

@@ -531,14 +531,56 @@ where
         Buf: Buffer<V, Name = N>,
     {
         let mut actor = Box::new(self);
-        spawn_cell!(actor.context, async move {
-            // Callers wait for their own verification and certification writes. Keep the
-            // actor's remaining receipts here so a stopped worker cannot hide a write failure.
-            let mut syncs = SyncPool::new();
-            if let Err(interrupted) = actor.run(application, buffer, resolver, &mut syncs).await {
-                interrupted.finish(syncs).await;
-            }
-        })
+        spawn_cell!(
+            actor.context,
+            actor.run_until_stopped(application, buffer, resolver)
+        )
+    }
+
+    async fn run_until_stopped<R, Buf>(
+        self: Box<Self>,
+        application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        buffer: Buf,
+        resolver: (handler::Receiver<V::Commitment>, R),
+    ) where
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
+    {
+        // Callers wait for their own verification and certification writes. Keep the
+        // actor's remaining receipts here so a stopped worker cannot hide a write failure.
+        let mut syncs = SyncPool::new();
+        if let Err(interrupted) = self.run(application, buffer, resolver, &mut syncs).await {
+            interrupted.finish(syncs).await;
+        }
+    }
+
+    /// Let failure-injection tests check what the actor delivered before it stopped.
+    #[cfg(test)]
+    pub(crate) fn start_observed<R, Buf>(
+        self,
+        application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        buffer: Option<Buf>,
+        resolver: (handler::Receiver<V::Commitment>, R),
+    ) -> Handle<std::thread::Result<()>>
+    where
+        R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
+        Buf: Buffer<V, Name = N>,
+    {
+        let mut actor = Box::new(self);
+        spawn_cell!(
+            actor.context,
+            std::panic::AssertUnwindSafe(async move {
+                match buffer {
+                    Some(buffer) => actor.run_until_stopped(application, buffer, resolver).await,
+                    None => {
+                        actor
+                            .run_until_stopped(application, NoBuffer::<N>::new(), resolver)
+                            .await
+                    }
+                }
+            })
+            .catch_unwind()
+        )
     }
 
     /// Like [`Self::start`], without a broadcast buffer.

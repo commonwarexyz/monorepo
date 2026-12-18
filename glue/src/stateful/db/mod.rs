@@ -2220,8 +2220,7 @@ mod tests {
 
         /// A consuming apply that storage refuses, here with `StaleBatch` for a sibling of the
         /// applied batch, panics instead of surfacing as a recoverable `Stale`.
-        #[test]
-        #[should_panic(expected = "database apply failed")]
+        #[commonware_macros::should_abort(expected = "database apply failed")]
         fn refused_apply_panics_instead_of_going_stale() {
             deterministic::Runner::default().start(|context| async move {
                 let config = any_fixed_config("db");
@@ -3676,8 +3675,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "database apply failed (index 1, type commonware_glue::stateful::db::tests::FailingApplyDb)"
     )]
     fn tuple_apply_panic_identifies_failing_database() {
@@ -3691,8 +3689,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "snapshot capture must succeed (index 1, type commonware_glue::stateful::db::tests::FailingSnapshotDb)"
     )]
     fn tuple_snapshot_panic_identifies_failing_database() {
@@ -3702,8 +3699,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "database sync failed (index 1, type commonware_glue::stateful::db::tests::TestDb)"
     )]
     fn barrier_panics_on_flush_failure() {

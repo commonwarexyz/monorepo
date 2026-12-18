@@ -469,7 +469,7 @@ mod tests {
         mocks::{DelayedSyncContext, PendingSyncs, next_pending_sync},
     };
     use commonware_utils::{Acknowledgement, NZUsize, acknowledgement::Exact, channel::oneshot};
-    use futures::poll;
+    use futures::{FutureExt as _, poll};
     use std::{
         collections::VecDeque,
         num::NonZeroUsize,
@@ -937,10 +937,7 @@ mod tests {
     /// cancelled and completion is not recorded.
     #[rstest::rstest]
     fn stopping_during_handoff_flush_cancels_ack(#[values(false, true)] failed: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let harness = TestHarness::new(context.child("harness")).await;
             let control = FlushControl::default();
             let artifact = artifact(anchor(7, 9), TestDb::gated(control.clone()));
@@ -949,13 +946,14 @@ mod tests {
             let sync_done = harness.syncing.metrics.sync_done.clone();
             let syncing = harness.syncing;
             let transition = context.child("transition").spawn(move |_| {
-                syncing.transition(
+                std::panic::AssertUnwindSafe(syncing.transition(
                     artifact,
                     Some(FinalizedHandoff::Apply(
                         digested(TestBlock::child(&TestBlock::new(7, 9), 10)),
                         acknowledgement,
                     )),
-                )
+                ))
+                .catch_unwind()
             });
 
             // Make shutdown and any storage failure visible in the same poll.
@@ -964,9 +962,14 @@ mod tests {
             assert!(poll!(&mut stop).is_pending());
             if failed {
                 held.send(Err(RuntimeError::WriteFailed)).unwrap();
-                assert!(matches!(transition.await, Err(RuntimeError::Exited)));
+            }
+            let result = transition.await.expect("the handoff task must finish");
+            if failed {
+                let failure = result.expect_err("the flush must fail");
+                let message = failure.downcast_ref::<String>().unwrap();
+                assert!(message.contains("database sync failed"), "{message}");
             } else {
-                transition.await.expect("the handoff must end on stop");
+                result.expect("the handoff must end on stop");
             }
             assert!(
                 waiter.await.is_err(),

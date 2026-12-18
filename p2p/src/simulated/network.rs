@@ -1614,8 +1614,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "peer set too large: 3 > 2")]
+    #[commonware_macros::should_abort(expected = "peer set too large: 3 > 2")]
     fn test_max_peers_per_set_rejects_primary_secondary_union() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -1670,8 +1669,7 @@ mod tests {
     }
 
     /// A set tracked through a peer's own manager counts the peer even when the set omits it.
-    #[test]
-    #[should_panic(expected = "peer set too large: 3 > 2")]
+    #[commonware_macros::should_abort(expected = "peer set too large: 3 > 2")]
     fn test_max_peers_per_set_counts_omitted_owner() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {

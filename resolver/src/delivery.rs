@@ -760,8 +760,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "response")]
+    #[commonware_macros::should_abort(expected = "response")]
     fn test_redeliver_requires_cached_response() {
         let runner = Runner::default();
         runner.start(|_| async move {

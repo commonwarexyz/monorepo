@@ -253,8 +253,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "load target must be empty")]
+    #[commonware_macros::should_abort(expected = "load target must be empty")]
     fn test_range_load_into_loaded_partition_panics() {
         deterministic::Runner::default().start(|context| async move {
             let index = new_index(context);
