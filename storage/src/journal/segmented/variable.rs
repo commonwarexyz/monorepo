@@ -531,6 +531,8 @@ impl<E: Storage + Metrics, V: CodecShared> Journal<E, V> {
         })
     }
 
+    /// Pin a section without I/O. A snapshot can copy the partial tail only
+    /// after the writer has flushed every full page.
     fn capture(manager: &Manager<E, LiveFactory>, section: u64) -> Result<Sealed<E::Blob>, Error> {
         manager
             .get(section)?

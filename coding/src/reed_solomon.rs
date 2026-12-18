@@ -2210,6 +2210,7 @@ mod tests {
                     .unwrap();
 
                 // A single full-width encode must produce the identical recovery buffer.
+                assert_eq!(striped_recovery.len(), m * shard_len);
                 let mut encoder = Encoder::new(k, m, shard_len).unwrap();
                 for original in &originals {
                     encoder.add_original_shard(original).unwrap();
