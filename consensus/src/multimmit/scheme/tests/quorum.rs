@@ -210,7 +210,7 @@ fn bls12381_runs_payment_epochs_only_with_aggregate_da() {
             assert_eq!(
                 bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Aggregate>::verifier(
                     parameters,
-                    dealt.roster.clone(),
+                    dealt.roster,
                     wrong.sharing,
                 )
                 .unwrap_err(),
