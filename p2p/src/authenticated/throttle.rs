@@ -32,8 +32,8 @@ impl<E: Clock> Throttle<E> {
         admit(&mut self.limiter, &self.received, &self.limited).await;
     }
 
-    /// Records a received message under `received` and waits until the rate limiter admits it,
-    /// charging throttling to `limited`.
+    /// Increments `received` for each message. If the message exceeds the quota, increments
+    /// `limited` and waits until the rate limiter admits it.
     pub(crate) async fn receive_as(&mut self, received: &Counter, limited: &Counter) {
         admit(&mut self.limiter, received, limited).await;
     }

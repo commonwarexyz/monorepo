@@ -85,8 +85,8 @@ impl<E: Spawner + Clock + CryptoRng + Metrics, N: Array> Actor<E, N> {
             rate_limited,
         );
 
-        // A burst of two admits two pings that a delay brings together. Refilling one cell per half
-        // of the ping interval brings the second cell back while the peer sends once per interval.
+        // A delay can make two pings arrive together. Refill twice per ping interval
+        // so the quota recovers its spare cell even if the peer sends once per interval.
         let half = (self.ping_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let ping_rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(ping_rate, self.context.child("ping_rate_limiter"));
@@ -651,9 +651,8 @@ mod tests {
         });
     }
 
-    /// Checks that the receiver admits two pings without a wait and holds a third, with the data
-    /// behind it, until the next cell. The quota allows a burst of two and refills one cell every
-    /// 15 seconds.
+    /// Checks that two pings pass immediately. The quota refills one cell every 15 seconds,
+    /// so the third ping and the data behind it wait for the first refill.
     #[test]
     fn test_ping_quota_admits_a_burst_of_two() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
@@ -685,7 +684,7 @@ mod tests {
                 inbound_tx.send(frame.encode().into()).unwrap();
             };
 
-            // Two pings take both cells, so the data behind them does not wait.
+            // Both pings fit in the burst, so neither delays the data.
             let start = context.current();
             ping();
             ping();

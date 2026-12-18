@@ -152,9 +152,8 @@ where
             self.send_batch_size,
         );
 
-        // A burst of two admits two messages that a delay brings together. Refilling one cell per
-        // half of the gossip interval brings the second cell back while the peer sends once per
-        // interval.
+        // A delay can make two messages arrive together. Refill twice per gossip interval
+        // so the quota recovers its spare cell even if the peer sends once per interval.
         let half = (self.gossip_bit_vec_frequency / 2).max(SYSTEM_TIME_PRECISION);
         let rate = Quota::with_period(half).unwrap().allow_burst(NZU32!(2));
         let limiter = RateLimiter::new(rate, self.context.child("bit_vec_rate_limiter"));
@@ -1791,9 +1790,8 @@ mod tests {
         });
     }
 
-    /// Checks that `Peers` and `NamedPeers` share one quota and that a throttled `NamedPeers`
-    /// message is counted as rate limited under its own label rather than under the label of
-    /// `Peers`.
+    /// Checks that `Peers` and `NamedPeers` share a quota but the receiver counts rate-limited
+    /// `NamedPeers` messages under their own label.
     #[test]
     fn test_named_peers_rate_limited_under_own_label() {
         deterministic::Runner::timed(Duration::from_secs(120)).start(|context| async move {
@@ -1823,8 +1821,7 @@ mod tests {
             send(&mut remote, types::Payload::Greeting(greeting.clone())).await;
             assert_keyed(&keyed(&mut tracker).await, &greeting);
 
-            // Two `Peers` messages take both cells of the shared burst, so the `NamedPeers`
-            // message waits for the limiter.
+            // Two `Peers` messages use both cells, so `NamedPeers` must wait for a refill.
             for _ in 0..2 {
                 send(&mut remote, types::Payload::Peers(Vec::new())).await;
             }
