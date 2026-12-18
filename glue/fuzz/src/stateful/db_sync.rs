@@ -2,7 +2,7 @@
 //! [`DatabaseSet`] with no consensus above it.
 //!
 //! A serving set applies a tape-driven history and stands in for the peers
-//! a syncing node would fetch from: a [`Shared`] database is itself a
+//! a syncing node would fetch from: each published database snapshot is a
 //! [`Source`]. A fresh set of the same shape then runs
 //! [`StateSyncSet::sync`] against it through a [`Peer`] wrapper that
 //! interleaves honest answers with delayed ones and with answers served from
@@ -55,7 +55,8 @@ use super::{
 };
 use commonware_consensus::types::{Epoch, Height, Round, View};
 use commonware_glue::stateful::db::{
-    Anchor, DatabaseSet, Shared, StateSyncDb, StateSyncSet, SyncEngineConfig, TipUpdate,
+    Anchor, DatabaseSet, ManagedDb, Single as Database, StateSyncDb, StateSyncSet,
+    SyncEngineConfig, TipUpdate,
 };
 use commonware_macros::select;
 use commonware_runtime::{
@@ -346,7 +347,7 @@ where
 }
 
 /// One shape of database set the driver can run.
-trait Shape: 'static {
+trait Shape: Sized + 'static {
     /// Label this shape reports under.
     const NAME: &'static str;
 
@@ -384,10 +385,44 @@ trait Shape: 'static {
     /// Peers over the serving and divergent sets.
     fn peers(
         context: &Runtime,
-        serving: &Self::Set,
-        divergent: &Self::Set,
+        serving: &Arc<Mutex<Snapshots<Self>>>,
+        divergent: &Arc<Mutex<Snapshots<Self>>>,
         policy: &Policy,
     ) -> Self::Sources;
+}
+
+/// Snapshots of a set, replaced together after each finalization.
+type Snapshots<S> = <<S as Shape>::Set as DatabaseSet<Runtime>>::Snapshots;
+
+/// One member of the latest published snapshot set.
+struct SnapshotSource<S, M> {
+    snapshots: Arc<Mutex<S>>,
+    member: fn(&S) -> M,
+}
+
+impl<S, M> Clone for SnapshotSource<S, M> {
+    fn clone(&self) -> Self {
+        Self {
+            snapshots: self.snapshots.clone(),
+            member: self.member,
+        }
+    }
+}
+
+impl<S, M> Source for SnapshotSource<S, M>
+where
+    S: Send + Sync,
+    M: Source,
+{
+    type Family = M::Family;
+    type Op = M::Op;
+    type Digest = M::Digest;
+    type Error = M::Error;
+
+    async fn serve(&self, request: Request<Self::Family>) -> source::Result<Self> {
+        let snapshot = (self.member)(&self.snapshots.lock());
+        snapshot.serve(request).await
+    }
 }
 
 /// A single database of backend `B`.
@@ -396,12 +431,20 @@ struct Single<B>(PhantomData<B>);
 impl<B> Shape for Single<B>
 where
     B: Backend,
-    B::Db: StateSyncDb<Runtime, Peer<Shared<B::Db>>>,
+    B::Db: StateSyncDb<
+            Runtime,
+            Peer<
+                SnapshotSource<
+                    <B::Db as ManagedDb<Runtime>>::Snapshot,
+                    <B::Db as ManagedDb<Runtime>>::Snapshot,
+                >,
+            >,
+        >,
 {
     const NAME: &'static str = B::NAME;
     const READS_BACK: bool = B::READS_BACK;
-    type Set = Shared<B::Db>;
-    type Sources = Peer<Shared<B::Db>>;
+    type Set = Database<B::Db>;
+    type Sources = Peer<SnapshotSource<Snapshots<Self>, <B::Db as ManagedDb<Runtime>>::Snapshot>>;
 
     fn config(prefix: &str, page_cache: CacheRef) -> <Self::Set as DatabaseSet<Runtime>>::Config {
         B::config(prefix, page_cache)
@@ -412,7 +455,9 @@ where
         bump: u64,
         batches: <Self::Set as DatabaseSet<Runtime>>::Unmerkleized,
     ) -> <Self::Set as DatabaseSet<Runtime>>::Merkleized {
-        B::execute(transition.with_bump(bump), batches).await
+        B::execute(transition.with_bump(bump), batches)
+            .await
+            .expect("serial execution must succeed")
     }
 
     fn targets(
@@ -422,27 +467,36 @@ where
     }
 
     async fn roots(set: &Self::Set) -> Vec<Digest> {
-        vec![B::canonical_root(&*set.read().await)]
+        vec![B::canonical_root(
+            &*set.reader().read().await.expect("database writer is live"),
+        )]
     }
 
     async fn read_back(set: &Self::Set, plan: &FoldPlan) -> Vec<StateFold> {
         if !B::READS_BACK {
             return Vec::new();
         }
-        let db = set.read().await;
+        let reader = set.reader();
+        let db = reader.read().await.expect("database writer is live");
         B::read_back(&db, plan).await.into_iter().collect()
     }
 
     fn peers(
         context: &Runtime,
-        serving: &Self::Set,
-        divergent: &Self::Set,
+        serving: &Arc<Mutex<Snapshots<Self>>>,
+        divergent: &Arc<Mutex<Snapshots<Self>>>,
         policy: &Policy,
     ) -> Self::Sources {
         Peer::new(
             context.child("peer"),
-            serving.clone(),
-            divergent.clone(),
+            SnapshotSource {
+                snapshots: serving.clone(),
+                member: Clone::clone,
+            },
+            SnapshotSource {
+                snapshots: divergent.clone(),
+                member: Clone::clone,
+            },
             policy.clone(),
         )
     }
@@ -456,8 +510,8 @@ macro_rules! tuple_shape {
         impl Shape for $name {
             const NAME: &'static str = $label;
             const READS_BACK: bool = $($B::READS_BACK ||)+ false;
-            type Set = ($(Shared<<$B as Backend>::Db>,)+);
-            type Sources = ($(Peer<Shared<<$B as Backend>::Db>>,)+);
+            type Set = ($(Database<<$B as Backend>::Db>,)+);
+            type Sources = ($(Peer<SnapshotSource<Snapshots<Self>, <<$B as Backend>::Db as ManagedDb<Runtime>>::Snapshot>>,)+);
 
             fn config(
                 prefix: &str,
@@ -471,7 +525,7 @@ macro_rules! tuple_shape {
                 bump: u64,
                 batches: <Self::Set as DatabaseSet<Runtime>>::Unmerkleized,
             ) -> <Self::Set as DatabaseSet<Runtime>>::Merkleized {
-                ($($B::execute(transition.with_bump(bump), batches.$idx).await,)+)
+                ($($B::execute(transition.with_bump(bump), batches.$idx).await.expect("serial execution must succeed"),)+)
             }
 
             fn targets(
@@ -481,7 +535,7 @@ macro_rules! tuple_shape {
             }
 
             async fn roots(set: &Self::Set) -> Vec<Digest> {
-                vec![$($B::canonical_root(&*set.$idx.read().await),)+]
+                vec![$($B::canonical_root(&*set.$idx.reader().read().await.expect("database writer is live")),)+]
             }
 
             async fn read_back(set: &Self::Set, plan: &FoldPlan) -> Vec<StateFold> {
@@ -490,7 +544,8 @@ macro_rules! tuple_shape {
                     return folds;
                 }
                 $(if $B::READS_BACK {
-                    let db = set.$idx.read().await;
+                    let reader = set.$idx.reader();
+                    let db = reader.read().await.expect("database writer is live");
                     folds.extend($B::read_back(&db, plan).await);
                 })+
                 folds
@@ -498,14 +553,14 @@ macro_rules! tuple_shape {
 
             fn peers(
                 context: &Runtime,
-                serving: &Self::Set,
-                divergent: &Self::Set,
+                serving: &Arc<Mutex<Snapshots<Self>>>,
+                divergent: &Arc<Mutex<Snapshots<Self>>>,
                 policy: &Policy,
             ) -> Self::Sources {
                 ($(Peer::new(
                     context.child(concat!("peer_", stringify!($idx))),
-                    serving.$idx.clone(),
-                    divergent.$idx.clone(),
+                    SnapshotSource { snapshots: serving.clone(), member: |snapshots| snapshots.$idx.clone() },
+                    SnapshotSource { snapshots: divergent.clone(), member: |snapshots| snapshots.$idx.clone() },
                     policy.clone(),
                 ),)+)
             }
@@ -535,6 +590,8 @@ struct History<S: Shape> {
     serving: S::Set,
     divergent: S::Set,
     heights: Vec<Served<S>>,
+    serving_snapshots: Arc<Mutex<Snapshots<S>>>,
+    divergent_snapshots: Arc<Mutex<Snapshots<S>>>,
 }
 
 impl<S: Shape> History<S> {
@@ -550,26 +607,30 @@ impl<S: Shape> History<S> {
 
     /// Apply the next height to both sets, make it durable on the serving
     /// set, and record what the serving set reached.
-    async fn advance(&mut self) {
+    async fn advance(mut self) -> Self {
         let height = self.heights.len() as u64 + 1;
         let transition = Self::transition(height);
 
-        let batches = self.divergent.new_batches().await;
+        let batches = S::Set::new_batches(&self.divergent.readers())
+            .await
+            .expect("database writer is live");
         let merkleized = S::execute(&transition, DIVERGENT_BUMP, batches).await;
-        self.divergent.apply(merkleized).await;
-        assert!(
-            self.divergent.finalize().await.durable().await,
-            "divergent set must be durable"
-        );
+        self.divergent = self.divergent.apply(merkleized).await;
+        let (divergent, snapshots, barrier) = self.divergent.finalize().await;
+        self.divergent = divergent;
+        *self.divergent_snapshots.lock() = snapshots;
+        assert!(barrier.durable().await, "divergent set must be durable");
 
-        let batches = self.serving.new_batches().await;
+        let batches = S::Set::new_batches(&self.serving.readers())
+            .await
+            .expect("database writer is live");
         let merkleized = S::execute(&transition, SERVED_BUMP, batches).await;
         let targets = S::targets(&merkleized);
-        self.serving.apply(merkleized).await;
-        assert!(
-            self.serving.finalize().await.durable().await,
-            "serving set must be durable"
-        );
+        self.serving = self.serving.apply(merkleized).await;
+        let (serving, snapshots, barrier) = self.serving.finalize().await;
+        self.serving = serving;
+        *self.serving_snapshots.lock() = snapshots;
+        assert!(barrier.durable().await, "serving set must be durable");
         assert!(
             self.serving.committed_targets().await == targets,
             "applied targets must be the committed targets"
@@ -585,6 +646,7 @@ impl<S: Shape> History<S> {
             targets,
             roots: S::roots(&self.serving).await,
         });
+        self
     }
 
     fn at(&self, height: Height) -> &Served<S> {
@@ -796,23 +858,29 @@ async fn run<S: Shape>(
     };
 
     // The serving set and its divergent twin apply the pre-sync history.
+    let serving = S::Set::init(
+        context.child("serving"),
+        S::config("serving", page_cache.clone()),
+        None,
+    )
+    .await;
+    let (serving, serving_snapshots) = serving.snapshot().await;
+    let divergent = S::Set::init(
+        context.child("divergent"),
+        S::config("divergent", page_cache.clone()),
+        None,
+    )
+    .await;
+    let (divergent, divergent_snapshots) = divergent.snapshot().await;
     let mut history = History::<S> {
-        serving: S::Set::init(
-            context.child("serving"),
-            S::config("serving", page_cache.clone()),
-            None,
-        )
-        .await,
-        divergent: S::Set::init(
-            context.child("divergent"),
-            S::config("divergent", page_cache.clone()),
-            None,
-        )
-        .await,
+        serving,
+        divergent,
         heights: Vec::new(),
+        serving_snapshots: Arc::new(Mutex::new(serving_snapshots)),
+        divergent_snapshots: Arc::new(Mutex::new(divergent_snapshots)),
     };
     for _ in 0..input.served_heights {
-        history.advance().await;
+        history = history.advance().await;
     }
     let served = history.heights.len();
     let start = history.tip();
@@ -823,13 +891,18 @@ async fn run<S: Shape>(
     // served during the sync is announced before the sync starts, so every
     // run with a moving tip retargets at least once; the rest arrive live.
     let policy = Policy::new(&mut rng, input.peer.divergent, input.peer.delayed);
-    let sources = S::peers(&context, &history.serving, &history.divergent, &policy);
+    let sources = S::peers(
+        &context,
+        &history.serving_snapshots,
+        &history.divergent_snapshots,
+        &policy,
+    );
     let (tip_tx, tip_rx) = ring::channel(NZUsize!(usize::from(input.sync.update_channel_size)));
     let mut tip_updates = 0;
     let mut extra = input.extra_heights;
     if extra > 0 {
         extra -= 1;
-        history.advance().await;
+        history = history.advance().await;
         let tip = history.tip();
         assert!(tip_tx.send_lossy(TipUpdate::new(tip.anchor, tip.targets.clone())));
         tip_updates += 1;
@@ -860,7 +933,7 @@ async fn run<S: Shape>(
     for remaining in (0..extra).rev() {
         let mut sample = [0u8; 2];
         rng.fill(&mut sample[..]);
-        history.advance().await;
+        history = history.advance().await;
         let tip = history.tip();
         if sample[1] % 8 == 3 && history.heights.len() > 1 {
             let stale = history.at(Height::new(history.heights.len() as u64 - 1));
@@ -953,8 +1026,9 @@ async fn run<S: Shape>(
     .await;
 
     // Pruning to the anchor keeps the anchor's state.
-    assert!(synced.finalize().await.durable().await);
-    synced.prune(&reached.targets).await;
+    let (synced, _, barrier) = synced.finalize().await;
+    assert!(barrier.durable().await);
+    let synced = synced.prune(&reached.targets).await;
     let reached = history.at(anchor.height);
     assert!(
         synced.committed_targets().await == reached.targets,
@@ -979,7 +1053,7 @@ async fn run<S: Shape>(
     // recovers that checkpoint and discards the later heights, and reproduces
     // the history again.
     for _ in 0..input.post_heights {
-        history.advance().await;
+        history = history.advance().await;
     }
     let mut report = DbSyncReport {
         target: TARGET,
@@ -1017,14 +1091,15 @@ async fn run<S: Shape>(
     // writes in flight, so a torn plan tears them.
     let above = history.heights.len() as u64 - anchor.height.get();
     let newest = history.heights.len();
-    report.first_pass = replay::<S>(
-        &synced,
+    let (synced, first_pass) = replay::<S>(
+        synced,
         &history.heights,
         anchor.height,
         newest,
         &mut report.read_backs,
     )
     .await;
+    report.first_pass = first_pass;
     report.reproduced = report.first_pass;
     if above == 0 {
         report.reproduced += reopen_at_anchor::<S>(
@@ -1070,16 +1145,19 @@ async fn run<S: Shape>(
     )
     .await;
     plan.arm(&crash_context);
-    report.reproduced += replay::<S>(
-        &synced,
+    let (synced, reproduced) = replay::<S>(
+        synced,
         &history.heights[..before.get() as usize],
         anchor.height,
         newest,
         &mut report.read_backs,
     )
     .await;
+    report.reproduced += reproduced;
     let served = history.at(at);
-    let batches = synced.new_batches().await;
+    let batches = S::Set::new_batches(&synced.readers())
+        .await
+        .expect("database writer is live");
     let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
     assert!(
         S::targets(&merkleized) == served.targets,
@@ -1089,15 +1167,17 @@ async fn run<S: Shape>(
     // The plan's wait is at most one sync's suspension, so a crash after the
     // finalization starts lands while syncs it started may be in flight; the
     // set reopens at the height before, which also holds if they completed.
-    synced.apply(merkleized).await;
-    let barrier = if finalizing {
-        Some(synced.finalize().await)
+    let synced = synced.apply(merkleized).await;
+    let (synced, barrier) = if finalizing {
+        let (synced, _, barrier) = synced.finalize().await;
+        (synced, Some(barrier))
     } else {
-        None
+        (synced, None)
     };
     plan.wait(&context).await;
     let waiting = yielding_sync::waiting();
     drop(barrier);
+    drop(synced);
     let History { heights, .. } = history;
     Phase::Crash(DbSyncCarry {
         heights,
@@ -1157,14 +1237,15 @@ async fn recover<S: Shape>(
         &mut report.read_backs,
     )
     .await;
-    report.reproduced += replay::<S>(
-        &synced,
+    let (synced, reproduced) = replay::<S>(
+        synced,
         &heights,
         durable,
         heights.len(),
         &mut report.read_backs,
     )
     .await;
+    report.reproduced += reproduced;
     report.reproduced += reopen_at_anchor::<S>(
         context,
         page_cache,
@@ -1215,39 +1296,45 @@ async fn reopen_at_anchor<S: Shape>(
         read_backs,
     )
     .await;
-    replay::<S>(&synced, heights, anchor, heights.len(), read_backs).await
+    replay::<S>(synced, heights, anchor, heights.len(), read_backs)
+        .await
+        .1
 }
 
 /// Re-execute the served `heights` above `from` on `set`, requiring every
 /// height to reproduce the serving set's targets and roots and to pass the
 /// read-back of I14, with no height key above it through `newest`. Returns
-/// the heights re-executed, and adds the read-backs judged to `read_backs`.
+/// the set and heights re-executed, and adds the read-backs judged to `read_backs`.
 async fn replay<S: Shape>(
-    set: &S::Set,
+    mut set: S::Set,
     heights: &[Served<S>],
     from: Height,
     newest: usize,
     read_backs: &mut Option<usize>,
-) -> usize {
+) -> (S::Set, usize) {
     let mut reproduced = 0;
     for served in &heights[from.get() as usize..] {
-        let batches = set.new_batches().await;
+        let batches = S::Set::new_batches(&set.readers())
+            .await
+            .expect("database writer is live");
         let merkleized = S::execute(&served.transition, SERVED_BUMP, batches).await;
         assert!(
             S::targets(&merkleized) == served.targets,
             "I11 violated: re-executing height {} on the synced set produced targets the serving set did not",
             served.transition.height.get(),
         );
-        set.apply(merkleized).await;
-        assert!(set.finalize().await.durable().await);
+        set = set.apply(merkleized).await;
+        let (next, _, barrier) = set.finalize().await;
+        set = next;
+        assert!(barrier.durable().await);
         assert_eq!(
-            S::roots(set).await,
+            S::roots(&set).await,
             served.roots,
             "I11 violated: re-executing height {} on the synced set produced roots the serving set did not",
             served.transition.height.get(),
         );
         read_back::<S>(
-            set,
+            &set,
             served.transition.height,
             newest,
             "after re-executing a height",
@@ -1256,7 +1343,7 @@ async fn replay<S: Shape>(
         .await;
         reproduced += 1;
     }
-    reproduced
+    (set, reproduced)
 }
 
 /// I14: every database of `set` whose state is read back holds its closed

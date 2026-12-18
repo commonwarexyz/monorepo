@@ -1446,6 +1446,11 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_restart_during_view_prune() {
+        harness::restart_during_view_prune::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_restart_restores_reported_finalization_after_interrupted_sync() {
         harness::restart_restores_reported_finalization_after_interrupted_sync::<CodingHarness>();
     }

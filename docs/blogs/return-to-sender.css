@@ -1,0 +1,246 @@
+.rts-widget {
+  margin: 22px 0 6px;
+  border: 1px solid #d6d6d6;
+  border-radius: 3px;
+  background: #fafafa;
+  overflow: hidden;
+}
+
+.rts-widget-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  background: #f2f2f2;
+  border-bottom: 1px solid #e2e2e2;
+  font-size: 0.85em;
+}
+
+.rts-widget-title {
+  font-weight: bold;
+  color: #111;
+}
+
+.rts-widget-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+
+.rts-widget button.rts-btn {
+  font-family: monospace;
+  font-size: 11px;
+  padding: 3px 8px;
+  margin: 0;
+  border: 1px solid #c6c6c6;
+  border-radius: 2px;
+  background: #fff;
+  color: #222;
+  cursor: pointer;
+}
+
+.rts-widget button.rts-btn:hover {
+  border-color: #2424d4;
+  color: #2424d4;
+}
+
+.rts-widget button.rts-btn.active {
+  background: #2424d4;
+  border-color: #2424d4;
+  color: #fff;
+}
+
+.rts-widget button.rts-btn.primary {
+  background: #111;
+  border-color: #111;
+  color: #fff;
+}
+
+.rts-widget-body {
+  padding: 12px;
+  background: #fff;
+}
+
+.rts-anim-svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  cursor: pointer;
+}
+
+#rts-fig1-svg {
+  aspect-ratio: 760 / 250;
+}
+
+#rts-fig2-svg {
+  aspect-ratio: 760 / 326;
+}
+
+#rts-fig1-pause,
+#rts-fig2-pause,
+#rts-bf-pause {
+  min-width: 52px;
+  text-align: center;
+}
+
+.rts-widget-note {
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #555;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rts-widget-note > span:first-child {
+  display: block;
+  min-height: 4.35em;
+}
+
+.rts-widget-note > span:last-child {
+  font-size: 10.8px;
+  color: #777;
+}
+
+.rts-bf-halves {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+
+.rts-bf-half {
+  border: 1px solid #d6d6d6;
+  border-radius: 3px;
+  padding: 8px;
+  background: #fafafa;
+  transition: border-color 0.15s, background-color 0.15s;
+}
+
+.rts-bf-half.chosen {
+  border-color: #2424d4;
+  background: #f4f5ff;
+}
+
+.rts-bf-half.empty-thp {
+  border-color: #0e8f3e;
+  background: #f2faf5;
+}
+
+.rts-bf-half-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 11px;
+  margin-bottom: 6px;
+}
+
+.rts-bf-grid {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 3px;
+}
+
+.rts-widget button.rts-bf-cell {
+  height: 22px;
+  padding: 0;
+  margin: 0;
+  border: 1px solid #d4d4d4;
+  border-radius: 2px;
+  background: #fff;
+  color: #777;
+  font-family: monospace;
+  font-size: 9.5px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.rts-widget button.rts-bf-cell:hover {
+  border-color: #2424d4;
+}
+
+.rts-widget button.rts-bf-cell.used {
+  background: #222;
+  border-color: #222;
+  color: #fff;
+}
+
+.rts-widget button.rts-bf-cell.next-pick {
+  background: #dcf3e3;
+  border-color: #0e8f3e;
+  color: #0b6e2f;
+  font-weight: bold;
+}
+
+.rts-widget button.rts-bf-cell.claimed {
+  background: #2424d4;
+  border-color: #2424d4;
+  color: #fff;
+  font-weight: bold;
+}
+
+.rts-noscript {
+  margin: 0;
+  padding: 8px 10px;
+  border-left: 2px solid #2424d4;
+  color: #555;
+  font-size: 0.9em;
+}
+
+.image-container img {
+  display: block;
+  width: 100%;
+  height: auto;
+  margin: 0 0 6px;
+}
+
+/* Syntax-highlighted Rust block (Pandoc static tokens + @pierre/highlights enhancement) */
+div.sourceCode {
+  margin: 16px 0;
+  border: 1px solid #d6d6d6;
+  border-radius: 3px;
+  background: #fafafa;
+  overflow-x: auto;
+}
+
+div.sourceCode pre,
+div.sourceCode pre.highlights {
+  margin: 0;
+  padding: 12px 14px;
+  background: #fafafa !important;
+  font-family: monospace;
+  font-size: 0.88em;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+div.sourceCode code {
+  background: transparent;
+  padding: 0;
+}
+
+/* Static Pandoc Rust token fallback (visible immediately before/without CDN) */
+code.sourceCode span.kw { color: #2424d4; font-weight: bold; }
+code.sourceCode span.dt { color: #0e8f3e; }
+code.sourceCode span.pp { color: #6f42c1; }
+code.sourceCode span.at { color: #b45f06; }
+code.sourceCode span.dv { color: #b45f06; }
+code.sourceCode span.co { color: #6a737d; font-style: italic; }
+code.sourceCode span.st { color: #0e8f3e; }
+code.sourceCode span.op { color: #444; }
+
+@media (max-width: 640px) {
+  .rts-bf-halves {
+    grid-template-columns: 1fr;
+  }
+  .rts-widget-note > span:first-child {
+    min-height: 6.2em;
+  }
+}

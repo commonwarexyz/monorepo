@@ -1,8 +1,8 @@
 //! The state that one worker thread owns, and its access from that thread.
 //!
-//! [`Local`] holds a worker's pool seat, if any, its io_uring driver, mailbox,
-//! [`WorkerTimers`], [`ServiceClock`], deferred batch, root wake flag and
-//! closing flag. [`Scope`] installs the worker's handle for access through
+//! [`Local`] holds a worker's pool seat, if any, its io_uring driver, if any,
+//! mailbox, [`WorkerTimers`], [`ServiceClock`], deferred batch, root wake flag
+//! and closing flag. [`Scope`] installs the worker's handle for access through
 //! [`Local::current`] and [`Local::with_current`]. The worker in [runtime]
 //! drives it through its methods. Callbacks run and callers clone wakers
 //! outside local borrows. Deferred wakes, waker drops and retired owners
@@ -15,6 +15,9 @@
 //! [`Local::begin_closing`], [`Local::close_io`] and [`Local::take_driver`].
 //! [`RootWaker`] marks the root ready here on its own worker and through the
 //! mailbox elsewhere.
+//!
+//! A blocking worker has no driver (see [`Local::ringless`]), so a turn
+//! and shutdown find no I/O to service, close or wait for there.
 //!
 //! [runtime]: crate::iouring::runtime
 
@@ -49,9 +52,11 @@ pub enum Role {
     /// Pool worker at this index, polling ordinary tasks. Worker zero runs on
     /// the thread calling [`crate::Runner::start`] and shuts the runner down.
     Pool(u32),
-    /// A worker with a thread and io_uring ring of its own, started for one
-    /// dedicated or blocking task that it polls as its root.
-    Dedicated,
+    /// A solo worker: a worker without a seat that polls only its root.
+    /// Dedicated workers, blocking workers and the blocking I/O worker are solo
+    /// workers, and the role does not tell them apart. Only a blocking worker
+    /// has no driver (see [`Local::ringless`]).
+    Solo,
 }
 
 impl Role {
@@ -68,7 +73,7 @@ impl Role {
 }
 
 /// A pool worker's seat in the pool: its index, the task set whose tasks it
-/// polls, its run queue, and the pool itself. Dedicated workers have no seat.
+/// polls, its run queue, and the pool itself. Solo workers have no seat.
 struct Seat {
     /// Index of this worker in the pool, as in [`Role::Pool`].
     index: u32,
@@ -88,11 +93,11 @@ struct Seat {
 /// [`Self::with_current`]. They release each borrow before running user code,
 /// including waker methods and destructors.
 pub struct Local {
-    /// This worker's seat, or `None` on a dedicated worker, which polls only
-    /// its root.
+    /// This worker's seat, or `None` on a solo worker, which polls only its
+    /// root.
     seat: Option<Seat>,
     /// The io_uring ring's owner, taken only after kernel retirement so it can
-    /// be dropped unborrowed.
+    /// be dropped unborrowed, and absent on a worker without a ring.
     driver: Option<Driver>,
     /// This worker's end of its sleep timers: the timers, their cached bound,
     /// the registrations of sleeps dropped here, and the rescue pacing.
@@ -121,15 +126,18 @@ impl Local {
     /// the task set whose tasks it polls. It uses the mailbox and timers the
     /// pool created for it and takes the owner's end of its run queue. It
     /// panics if its index is out of range, if `parker` is not the parker the
-    /// pool created for it, or if that end was already taken. A dedicated
-    /// worker passes no seat, creates a mailbox for its word and its own
-    /// timers, and has no run queue. An I/O error at startup returns before the
-    /// run queue's owner is taken.
+    /// pool created for it, or if that end was already taken. A pool worker
+    /// passes no `mailbox`. A solo worker passes no seat, creates its own
+    /// timers, and has no run queue. It uses `mailbox` if one is given, which
+    /// only the blocking I/O worker does, and otherwise creates a mailbox for
+    /// its word. It panics if `mailbox` does not notify `parker`. An I/O error
+    /// at startup returns before the run queue's owner is taken.
     pub fn new(
         parker: &Parker,
         ring_size: NonZeroU32,
         storage_depth: NonZeroU32,
         seat: Option<(u32, Arc<Pool>, NonZeroU64)>,
+        mailbox: Option<Arc<Mailbox>>,
     ) -> std::io::Result<Self> {
         let (mailbox, timers) = match &seat {
             Some((index, pool, _)) => {
@@ -140,11 +148,16 @@ impl Local {
                 );
                 (mailbox, pool.timers()[*index as usize].clone())
             }
-            None => (
-                Arc::new(Mailbox::new(parker.unparker())),
-                Arc::new(Timers::new(Instant::now())),
-            ),
+            None => {
+                let mailbox = mailbox.unwrap_or_else(|| Arc::new(Mailbox::new(parker.unparker())));
+                assert!(
+                    mailbox.unparker.unparks(parker),
+                    "a solo worker's mailbox must notify its parker"
+                );
+                (mailbox, Arc::new(Timers::new(Instant::now())))
+            }
         };
+
         let now = Instant::now();
         let driver = Driver::new(ring_size, storage_depth, parker.unparker(), now)?;
 
@@ -166,6 +179,23 @@ impl Local {
             mailbox,
             deferred: Deferred::default(),
         })
+    }
+
+    /// Construct the state of a solo worker without a ring, which waits
+    /// through `parker`, creates a mailbox for its word and its own timers,
+    /// and has no I/O of its own. A blocking worker is one.
+    pub fn ringless(parker: &Parker) -> Self {
+        let now = Instant::now();
+        Self {
+            seat: None,
+            driver: None,
+            timers: WorkerTimers::new(Arc::new(Timers::new(now)), now),
+            closing: false,
+            clock: ServiceClock::new(now),
+            root_ready: true,
+            mailbox: Arc::new(Mailbox::new(parker.unparker())),
+            deferred: Deferred::default(),
+        }
     }
 
     /// Return the worker installed on this thread, including during cleanup.
@@ -231,11 +261,11 @@ impl Local {
     pub const fn role(&self) -> Role {
         match &self.seat {
             Some(seat) => Role::Pool(seat.index),
-            None => Role::Dedicated,
+            None => Role::Solo,
         }
     }
 
-    /// This pool worker's run queue. Panics on a dedicated worker.
+    /// This pool worker's run queue. Panics on a solo worker.
     #[inline]
     pub const fn ready(&self) -> &Ready {
         &self
@@ -245,7 +275,7 @@ impl Local {
             .ready
     }
 
-    /// This pool worker's run queue, mutably. Panics on a dedicated worker.
+    /// This pool worker's run queue, mutably. Panics on a solo worker.
     #[inline]
     pub const fn ready_mut(&mut self) -> &mut Ready {
         &mut self
@@ -261,6 +291,13 @@ impl Local {
     #[inline]
     pub const fn is_closing(&self) -> bool {
         self.closing
+    }
+
+    /// Whether this worker has an io_uring driver: it has a ring, and cleanup
+    /// has not taken the driver yet.
+    #[inline]
+    pub const fn has_driver(&self) -> bool {
+        self.driver.is_some()
     }
 
     /// This worker's mailbox, which it owns through kernel retirement.
@@ -283,16 +320,22 @@ impl Local {
     /// ownership even when the SQ is full. The worker must not be closing.
     #[inline]
     pub fn admit(&mut self, request: Request, observer: Observer) -> WaiterId {
+        let (driver, now, deferred) = self.engine();
+        driver.admit(request, observer, now, deferred)
+    }
+
+    /// This worker's driver, current service time, and deferred callback batch.
+    /// The worker must have a driver.
+    #[inline]
+    pub const fn engine(&mut self) -> (&mut Driver, Instant, &mut Deferred) {
         let Self {
             driver,
             deferred,
             clock,
             ..
         } = self;
-        driver
-            .as_mut()
-            .unwrap()
-            .admit(request, observer, clock.now(), deferred)
+
+        (driver.as_mut().unwrap(), clock.now(), deferred)
     }
 
     /// Consume the retained result of the operation `id`, or check whether its
@@ -342,11 +385,15 @@ impl Local {
     /// pending-operations gauge. Completed results waiting for their callers do
     /// not count.
     const fn pending_requests(&self) -> usize {
-        self.driver.as_ref().unwrap().len()
+        match &self.driver {
+            Some(driver) => driver.len(),
+            None => 0,
+        }
     }
 
     /// Whether task polling or callbacks prevent the worker from parking. A
     /// pool worker also has the pool's global queue to take from.
+    #[inline]
     pub fn is_ready(&self) -> bool {
         let seat = self.seat.as_ref();
         seat.is_some_and(|seat| !seat.ready.is_empty())
@@ -394,7 +441,7 @@ impl Local {
     /// before parking.
     pub fn next_deadline(&self) -> Option<Instant> {
         [
-            self.driver.as_ref().unwrap().next_deadline(),
+            self.driver.as_ref().and_then(Driver::next_deadline),
             self.timers.next_deadline(),
         ]
         .into_iter()
@@ -412,12 +459,13 @@ impl Local {
         self.next_deadline()
     }
 
-    /// Service the io_uring ring and timers using one time sample, collecting
-    /// callbacks, then count the requests the driver still tracks. Timer
-    /// service first removes the registrations of sleeps dropped or completed
-    /// early on this worker since the last pass, then expires due ones. A pool
-    /// worker that is not closing also expires its peers' overdue timers, at
-    /// most once per [`RESCUE_INTERVAL`](super::timers::RESCUE_INTERVAL).
+    /// Service the io_uring ring, if any, and timers using one time sample,
+    /// collecting callbacks, then count the requests the driver still tracks.
+    /// Timer service first removes the registrations of sleeps dropped or
+    /// completed early on this worker since the last pass, then expires due
+    /// ones. A pool worker that is not closing also expires its peers' overdue
+    /// timers, at most once per
+    /// [`RESCUE_INTERVAL`](super::timers::RESCUE_INTERVAL).
     pub fn service(&mut self, defer_kernel_service: bool) -> Service {
         // First polls of sleeps compare their deadlines with this time until
         // the next pass or idle wait.
@@ -431,14 +479,14 @@ impl Local {
             deferred,
             ..
         } = self;
-        let result = driver
-            .as_mut()
-            .unwrap()
-            .service(now, defer_kernel_service, deferred);
-        let kernel_deferred = result.expect("io_uring driver service failed");
+
+        let kernel_deferred = driver.as_mut().is_some_and(|driver| {
+            let result = driver.service(now, defer_kernel_service, deferred);
+            result.expect("io_uring driver service failed")
+        });
 
         // A pool worker caps its fires at its run queue's room, clamped to at
-        // least one, and a dedicated worker, which has none, at a full budget.
+        // least one, and a solo worker, which has none, at a full budget.
         let pass = timers.service(
             now,
             || seat.as_ref().map_or(usize::MAX, |seat| seat.ready.room()),
@@ -447,8 +495,7 @@ impl Local {
 
         // Both backlog checks are conservative. An early deadline bound or a
         // stale cancellation ID can keep the flag set.
-        let driver = driver.as_ref().unwrap();
-        let behind = pass.behind || driver.is_behind(now);
+        let behind = pass.behind || driver.as_ref().is_some_and(|driver| driver.is_behind(now));
 
         // A peer stalled in a long poll cannot serve its own timers. A closing
         // worker runs no more tasks, so it leaves them to the others.
@@ -485,6 +532,10 @@ impl Local {
                 driver.as_mut().unwrap().forward(id, sender, deferred);
             }
             Message::Cancel(id) => self.orphan(id),
+            Message::Proxy(message) => {
+                let (driver, now, deferred) = self.engine();
+                message.apply(driver, now, deferred);
+            }
         }
     }
 
@@ -511,7 +562,10 @@ impl Local {
     /// Whether the driver has unfinished requests.
     #[inline]
     pub const fn has_requests(&self) -> bool {
-        !self.driver.as_ref().unwrap().is_empty()
+        match &self.driver {
+            Some(driver) => !driver.is_empty(),
+            None => false,
+        }
     }
 
     /// What a turn finds once its messages and callbacks have run.
@@ -520,7 +574,10 @@ impl Local {
         Snapshot {
             ready: self.is_ready() || self.timers.has_dropped(),
             needs_kernel: self.has_requests(),
-            pending_submissions: self.driver.as_ref().unwrap().has_pending_submissions(),
+            pending_submissions: self
+                .driver
+                .as_ref()
+                .is_some_and(Driver::has_pending_submissions),
         }
     }
 
@@ -554,7 +611,10 @@ impl Local {
             deferred,
             ..
         } = self;
-        driver.as_mut().unwrap().close(deferred);
+
+        if let Some(driver) = driver {
+            driver.close(deferred);
+        }
 
         // Registrations queued by sleeps dropped here before the worker
         // began closing leave first, so closure wakes no dropped sleep's
@@ -775,15 +835,9 @@ mod tests {
     use super::*;
 
     impl Local {
-        /// The io_uring ring's owner. Panics once it was taken.
+        /// The io_uring ring's owner. Panics without one.
         pub const fn driver(&self) -> &Driver {
             self.driver.as_ref().unwrap()
-        }
-
-        /// Whether the io_uring ring's owner is still here, not yet taken after
-        /// kernel retirement.
-        pub const fn has_driver(&self) -> bool {
-            self.driver.is_some()
         }
 
         /// This worker's end of its sleep timers.
@@ -796,7 +850,7 @@ mod tests {
             &mut self.timers
         }
 
-        /// The pool this pool worker serves. Panics on a dedicated worker.
+        /// The pool this pool worker serves. Panics on a solo worker.
         pub fn pool(&self) -> &Pool {
             &self
                 .seat

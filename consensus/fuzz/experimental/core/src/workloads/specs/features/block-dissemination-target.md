@@ -15,4 +15,4 @@ The last case is where verdict reuse can happen: a node holds a verdict for one 
 - The target runs every fault of its basic target (R11). The one exception is in [late-delivery-runs.md](late-delivery-runs.md).
 - Which runs check progress is in [liveness.md](liveness.md).
 - The names of the target and of its input, and what the input decides, are a matter of the design: [../design/README.md](../design/README.md).
-- A test shows that its inputs reach two blocks of one round that differ in validity, each verified by an honest node (R24).
+- Fuzzing and coverage measure reachability of two blocks of one round that differ in validity, each verified by an honest node (R24).

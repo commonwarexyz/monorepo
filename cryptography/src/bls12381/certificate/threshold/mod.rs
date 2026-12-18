@@ -246,7 +246,7 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
 
         Some(Attestation {
             signer: share.index,
-            signature: signature.into(),
+            signature: Lazy::encoded(signature),
         })
     }
 
@@ -539,7 +539,7 @@ impl<V: Variant> Certificate<V> {
     /// Creates a new certificate from a recovered signature.
     pub fn new(signature: V::Signature) -> Self {
         Self {
-            signature: Lazy::from(signature),
+            signature: Lazy::encoded(signature),
         }
     }
 

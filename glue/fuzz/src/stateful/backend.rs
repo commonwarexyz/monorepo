@@ -41,9 +41,12 @@ use commonware_codec::{
 };
 use commonware_consensus::types::{Height, View};
 use commonware_cryptography::{Hasher, Sha256};
-use commonware_glue::stateful::db::{
-    ManagedDb, Merkleized as _, Reader, Shared, StateSyncDb, Unmerkleized as _,
-    p2p as qmdb_resolver,
+use commonware_glue::stateful::{
+    ExecutionError,
+    db::{
+        ManagedDb, Merkleized as _, Reader, Single, StateSyncDb, Unmerkleized as _,
+        p2p as qmdb_resolver,
+    },
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{BufMut, buffer::paged::CacheRef, deterministic};
@@ -97,8 +100,7 @@ const WITNESS_SECTION_ITEMS: NonZeroU64 = NZU64!(7);
 pub(super) type Runtime = YieldingSyncContext<deterministic::Context>;
 
 /// The resolver mailbox the stateful actor hands a backend's database.
-pub(super) type Resolver<B> =
-    qmdb_resolver::Mailbox<<B as Backend>::Db, mmr::Family, <B as Backend>::Op, Digest>;
+pub(super) type Resolver<B> = qmdb_resolver::Mailbox<mmr::Family, <B as Backend>::Op, Digest>;
 
 /// Unmerkleized batches handed to the application.
 pub(super) type Batches<B> = <<B as Backend>::Db as ManagedDb<Runtime>>::Unmerkleized;
@@ -113,7 +115,7 @@ pub(super) type SyncTarget<B> = <<B as Backend>::Db as ManagedDb<Runtime>>::Sync
 pub(super) type Config<B> = <<B as Backend>::Db as ManagedDb<Runtime>>::Config;
 
 /// The single-database set every node manages.
-pub(super) type Databases<B> = Shared<<B as Backend>::Db>;
+pub(super) type Databases<B> = Single<<B as Backend>::Db>;
 
 /// Read-only database handles handed to `finalized`.
 pub(super) type Readers<B> = Reader<<B as Backend>::Db>;
@@ -268,8 +270,16 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     type Op: Codec<Cfg = ()> + FixedSize + Send + Sync + Clone + 'static;
 
     /// The concrete database.
-    type Db: StateSyncDb<Runtime, Resolver<Self>>
-        + Source<
+    type Db: StateSyncDb<
+            Runtime,
+            Resolver<Self>,
+            Snapshot: Source<
+                Family = mmr::Family,
+                Digest = Digest,
+                Op = Self::Op,
+                Error = qmdb::Error<mmr::Family>,
+            >,
+        > + Source<
             Family = mmr::Family,
             Digest = Digest,
             Op = Self::Op,
@@ -287,7 +297,7 @@ pub(super) trait Backend: Clone + Send + Sync + 'static {
     fn execute(
         transition: Transition,
         batches: Batches<Self>,
-    ) -> impl Future<Output = MerkleizedBatches<Self>> + Send;
+    ) -> impl Future<Output = Result<MerkleizedBatches<Self>, ExecutionError>> + Send;
 
     /// The commitment a merkleized batch produces.
     fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment;
@@ -375,7 +385,7 @@ macro_rules! keyed_state {
         async fn execute(
             transition: Transition,
             mut batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
+        ) -> Result<MerkleizedBatches<Self>, ExecutionError> {
             let height = transition.height.get();
             #[allow(unused_mut)]
             let (mut bump, mut record, mut credit, mut pool) =
@@ -394,13 +404,14 @@ macro_rules! keyed_state {
                 Some(plant::Workload::ValueAbove(_)) | None => {}
             }
             let read = async |batches: &Batches<Self>, key: Digest| {
-                batches
-                    .get(&key)
-                    .await
-                    .expect("keyed read must succeed")
-                    .map_or(0, |value| digest_to_u64(&value))
+                Ok::<_, ExecutionError>(
+                    batches
+                        .get(&key)
+                        .await?
+                        .map_or(0, |value| digest_to_u64(&value)),
+                )
             };
-            let counter = read(&batches, counter_key()).await;
+            let counter = read(&batches, counter_key()).await?;
             batches = batches.write(
                 counter_key(),
                 Some(u64_to_digest(counter.wrapping_add(bump))),
@@ -415,8 +426,10 @@ macro_rules! keyed_state {
                 }
             } else {
                 let (from, to, amount) = transfer(height);
-                let debited = read(&batches, account_key(from)).await.wrapping_sub(amount);
-                let credited = read(&batches, account_key(to)).await.wrapping_add(amount);
+                let debited = read(&batches, account_key(from))
+                    .await?
+                    .wrapping_sub(amount);
+                let credited = read(&batches, account_key(to)).await?.wrapping_add(amount);
                 batches = batches.write(account_key(from), Some(u64_to_digest(debited)));
                 if credit {
                     batches = batches.write(account_key(to), Some(u64_to_digest(credited)));
@@ -425,7 +438,7 @@ macro_rules! keyed_state {
             if let Some((slot, value)) = pool {
                 batches = batches.write(pool_key(slot), value.map(u64_to_digest));
             }
-            batches.merkleize().await.expect("merkleize must succeed")
+            batches.merkleize().await.map_err(Into::into)
         }
 
         const READS_BACK: bool = true;
@@ -1543,12 +1556,12 @@ mod immutable_backend {
         async fn execute(
             transition: Transition,
             batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
+        ) -> Result<MerkleizedBatches<Self>, ExecutionError> {
             batches
                 .set(transition.fresh_key(), transition.value())
                 .merkleize()
                 .await
-                .expect("merkleize must succeed")
+                .map_err(Into::into)
         }
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
@@ -1644,12 +1657,12 @@ mod immutable_backend {
         async fn execute(
             transition: Transition,
             batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
+        ) -> Result<MerkleizedBatches<Self>, ExecutionError> {
             batches
                 .set(transition.fresh_key(), transition.value())
                 .merkleize()
                 .await
-                .expect("merkleize must succeed")
+                .map_err(Into::into)
         }
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
@@ -1709,12 +1722,12 @@ mod keyless_backend {
         async fn execute(
             transition: Transition,
             batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
+        ) -> Result<MerkleizedBatches<Self>, ExecutionError> {
             batches
                 .append(transition.value())
                 .merkleize()
                 .await
-                .expect("merkleize must succeed")
+                .map_err(Into::into)
         }
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
@@ -1805,12 +1818,12 @@ mod keyless_backend {
         async fn execute(
             transition: Transition,
             batches: Batches<Self>,
-        ) -> MerkleizedBatches<Self> {
+        ) -> Result<MerkleizedBatches<Self>, ExecutionError> {
             batches
                 .append(transition.value())
                 .merkleize()
                 .await
-                .expect("merkleize must succeed")
+                .map_err(Into::into)
         }
 
         fn commitment(merkleized: &MerkleizedBatches<Self>) -> StateCommitment {
@@ -1854,7 +1867,13 @@ mod tests {
         context: &deterministic::Context,
     ) -> (StateCommitment, Digest, bool) {
         let (databases, commitment, matches) = applied_block::<B>(context, "backend-test").await;
-        let root = B::canonical_root(&*databases.read().await);
+        let root = B::canonical_root(
+            &*databases
+                .reader()
+                .read()
+                .await
+                .expect("database writer is live"),
+        );
         (commitment, root, matches)
     }
 
@@ -1872,7 +1891,9 @@ mod tests {
             None,
         )
         .await;
-        let batches = databases.new_batches().await;
+        let batches = Databases::<B>::new_batches(&databases.reader())
+            .await
+            .expect("database writer is live");
         let merkleized = B::execute(
             Transition {
                 view: View::new(1),
@@ -1882,11 +1903,12 @@ mod tests {
             },
             batches,
         )
-        .await;
+        .await
+        .expect("serial execution must succeed");
         let commitment = B::commitment(&merkleized);
         let matches =
             Databases::<B>::matches_sync_targets(&merkleized, &B::sync_target(&commitment));
-        databases.apply(merkleized).await;
+        let databases = databases.apply(merkleized).await;
         (databases, commitment, matches)
     }
 
@@ -1899,11 +1921,12 @@ mod tests {
         heights: u64,
         plan: impl Fn(u64) -> FoldPlan,
     ) -> Vec<Option<StateFold>> {
-        let databases = fresh::<B>(context, prefix).await;
+        let mut databases = fresh::<B>(context, prefix).await;
         let mut folds = Vec::new();
         for height in 1..=heights {
-            apply_height::<B>(&databases, height).await;
-            let db = databases.read().await;
+            databases = apply_height::<B>(databases, height).await;
+            let reader = databases.reader();
+            let db = reader.read().await.expect("database writer is live");
             folds.push(B::read_back(&db, &plan(height)).await);
         }
         folds
@@ -1922,8 +1945,10 @@ mod tests {
 
     /// Execute `height` under the correct bump and apply it, through the
     /// batch, merkleize, and apply path the stateful actor drives.
-    async fn apply_height<B: Backend>(databases: &Databases<B>, height: u64) {
-        let batches = databases.new_batches().await;
+    async fn apply_height<B: Backend>(databases: Databases<B>, height: u64) -> Databases<B> {
+        let batches = Databases::<B>::new_batches(&databases.reader())
+            .await
+            .expect("database writer is live");
         let merkleized = B::execute(
             Transition {
                 view: View::new(height),
@@ -1933,8 +1958,9 @@ mod tests {
             },
             batches,
         )
-        .await;
-        databases.apply(merkleized).await;
+        .await
+        .expect("serial execution must succeed");
+        databases.apply(merkleized).await
     }
 
     /// The departure of the first read-back that departs, which must be the
@@ -2169,19 +2195,21 @@ mod tests {
                     context: &deterministic::Context,
                     at: u64,
                 ) -> Databases<B> {
-                    let databases = fresh::<B>(context, "prove").await;
+                    let mut databases = fresh::<B>(context, "prove").await;
                     for height in 1..=at {
-                        apply_height::<B>(&databases, height).await;
+                        databases = apply_height::<B>(databases, height).await;
                     }
                     databases
                 }
                 let at = planted.height();
                 let plan = FoldPlan::new(at, at, true);
                 let databases = proved::<Any>(&context, at).await;
-                let db = databases.read().await;
+                let reader = databases.reader();
+                let db = reader.read().await.expect("database writer is live");
                 assert_eq!(any_backend::prove(&db, &plan).await, Err(any));
                 let databases = proved::<Current>(&context, at).await;
-                let db = databases.read().await;
+                let reader = databases.reader();
+                let db = reader.read().await.expect("database writer is live");
                 assert_eq!(current_backend::prove(&db, &plan).await, Err(current));
             });
         }
@@ -2398,6 +2426,80 @@ mod tests {
                 assert_eq!(commitment.sync_root, root, "{}", B::NAME);
             }
             check::<Any>(&context).await;
+            check::<ImmutableStandard>(&context).await;
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessStandard>(&context).await;
+            check::<KeylessCompact>(&context).await;
+        });
+    }
+
+    /// Losing the writer is a closed execution, including for append-only batches.
+    #[test]
+    fn execution_reports_a_closed_database() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                let databases = fresh::<B>(context, "closed-execution").await;
+                let batches = Databases::<B>::new_batches(&databases.reader())
+                    .await
+                    .unwrap();
+                drop(databases);
+                let result = B::execute(
+                    Transition {
+                        view: View::new(1),
+                        parent: Digest::EMPTY,
+                        height: Height::new(1),
+                        bump: 1,
+                    },
+                    batches,
+                )
+                .await;
+                assert!(matches!(result, Err(ExecutionError::Closed)), "{}", B::NAME);
+            }
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
+            check::<ImmutableStandard>(&context).await;
+            check::<ImmutableCompact>(&context).await;
+            check::<KeylessStandard>(&context).await;
+            check::<KeylessCompact>(&context).await;
+        });
+    }
+
+    /// A competing apply invalidates a batch without turning it into an application panic.
+    #[test]
+    fn execution_reports_a_discarded_branch() {
+        deterministic::Runner::default().start(|context| async move {
+            async fn check<B: Backend>(context: &deterministic::Context) {
+                let databases = fresh::<B>(context, "stale-execution").await;
+                let transition = Transition {
+                    view: View::new(1),
+                    parent: Digest::EMPTY,
+                    height: Height::new(1),
+                    bump: 1,
+                };
+                let batches = Databases::<B>::new_batches(&databases.reader())
+                    .await
+                    .unwrap();
+                let first = B::execute(transition.clone(), batches).await.unwrap();
+                let child = Databases::<B>::fork_batches(&first);
+                let batches = Databases::<B>::new_batches(&databases.reader())
+                    .await
+                    .unwrap();
+                let competing = B::execute(transition.with_bump(2), batches).await.unwrap();
+                let _databases = databases.apply(competing).await;
+                let result = B::execute(
+                    Transition {
+                        view: View::new(2),
+                        parent: B::commitment(&first).root,
+                        height: Height::new(2),
+                        bump: 1,
+                    },
+                    child,
+                )
+                .await;
+                assert!(matches!(result, Err(ExecutionError::Stale)), "{}", B::NAME);
+            }
+            check::<Any>(&context).await;
+            check::<Current>(&context).await;
             check::<ImmutableStandard>(&context).await;
             check::<ImmutableCompact>(&context).await;
             check::<KeylessStandard>(&context).await;

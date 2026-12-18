@@ -340,7 +340,7 @@ jobs:
         os: *os
         flags:
           - &runtime-external "--features commonware-runtime/external"
-          - &bcmalloc-api "--features commonware-allocator/bcmalloc-metrics,commonware-allocator/bcmalloc-allocator-api"
+          - &mailloc-api "--features commonware-allocator/mailloc-metrics,commonware-allocator/mailloc-allocator-api"
         include:
           - package: commonware-runtime
             flags: *runtime-external
@@ -349,16 +349,16 @@ jobs:
           # binary installs one allocator, so the other's metrics stay unregistered.
           - os: ubuntu-latest
             package: commonware-runtime
-            flags: "--features commonware-runtime/mimalloc,commonware-runtime/bcmalloc"
+            flags: "--features commonware-runtime/mimalloc,commonware-runtime/mailloc"
           # The block-count regression test only reaches the 16-bit limit with
           # the largest slice.
           - os: ubuntu-latest
             package: commonware-allocator
             flags: "--features commonware-allocator/large-objects-4mb"
-          # bcmalloc's metrics and Allocator implementations only compile with
+          # mailloc's metrics and Allocator implementations only compile with
           # their features, which the workspace test build leaves off.
           - package: commonware-allocator
-            flags: *bcmalloc-api
+            flags: *mailloc-api
           # Ice Lake-SP has SHA-NI, AVX-512, IFMA, VNNI, GFNI, VAES, and VPCLMULQDQ. SDE emulates
           # AVX-512 slowly on runners without it, so the SDE rows split their tests in two.
           - os: ubuntu-latest
@@ -658,7 +658,7 @@ jobs:
     - name: Check for unmarked public items
       run: just unstable-public
 
-  Bcmalloc:
+  Mailloc:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -678,16 +678,16 @@ jobs:
       with:
         tool: just@1.43.0
     - name: Check that the benchmark tables and figure match benchmarks.json
-      run: just -f allocator/justfile bcmalloc-bench-check
+      run: just -f allocator/justfile mailloc-bench-check
     - name: Check that the benchmarks build with every allocator
-      run: just -f allocator/justfile bcmalloc-bench-build
+      run: just -f allocator/justfile mailloc-bench-build
     - name: Check the C++ operators of the C library
-      run: just -f allocator/justfile bcmalloc-cabi-cxx
+      run: just -f allocator/justfile mailloc-cabi-cxx
 
   Tests-Gate:
     name: "Fast-Tests"
     runs-on: ubuntu-slim
-    needs: [Tests, Tests-Subset, Stability, Unstable-Public, Bcmalloc]
+    needs: [Tests, Tests-Subset, Stability, Unstable-Public, Mailloc]
     if: always()
     steps:
       - name: Check test results
@@ -708,8 +708,8 @@ jobs:
             echo "Unstable-Public check failed"
             exit 1
           fi
-          if [ "${{ needs.Bcmalloc.result }}" != "success" ]; then
-            echo "Bcmalloc checks failed"
+          if [ "${{ needs.Mailloc.result }}" != "success" ]; then
+            echo "Mailloc checks failed"
             exit 1
           fi
           echo "All tests passed!"
@@ -989,12 +989,12 @@ jobs:
         # partitions that fix the tokio-console feature on or off and
         # enumerate the powerset of the remaining features. tokio-console
         # changes tokio's features, so each partition builds one tokio
-        # variant. commonware-allocator's mimalloc and bcmalloc features
+        # variant. commonware-allocator's mimalloc and mailloc features
         # configure separate modules, so it is also checked apart, in one
         # partition per module with the other module's features off. The union
         # of the partitions is the full workspace powerset (`just hack check`)
         # less combinations of the two allocator modules. The `Allocator`
-        # trait behind bcmalloc-allocator-api needs Rust 1.100, above the
+        # trait behind mailloc-allocator-api needs Rust 1.100, above the
         # workspace minimum, so the msrv build skips that feature.
         # commonware-glue-fuzz features only enable fuzz targets, so
         # their powerset adds nothing and outgrows the job timeout; it is
@@ -1005,10 +1005,10 @@ jobs:
           - name: runtime-1
             args: -p commonware-runtime --exclude-features tokio-console
           - name: allocator-mimalloc
-            args: -p commonware-allocator --exclude-features bcmalloc,bcmalloc-allocator-api,bcmalloc-metrics,fuzz,loom
-          - name: allocator-bcmalloc
+            args: -p commonware-allocator --exclude-features mailloc,mailloc-allocator-api,mailloc-metrics,fuzz,loom
+          - name: allocator-mailloc
             args: -p commonware-allocator --exclude-features default,mimalloc,large-objects-1mb,large-objects-2mb,large-objects-4mb,local-dynamic-tls
-            msrv-args: ",bcmalloc-allocator-api"
+            msrv-args: ",mailloc-allocator-api"
           - name: rest-1
             args: --workspace --exclude commonware-runtime --exclude commonware-allocator --exclude commonware-glue-fuzz --partition 1/2
           - name: rest-2

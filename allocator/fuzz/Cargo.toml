@@ -20,29 +20,29 @@ libfuzzer-sys.workspace = true
 rand_core.workspace = true
 
 [[bin]]
-name = "bcmalloc_chunk_ops"
-path = "fuzz_targets/bcmalloc_chunk_ops.rs"
+name = "mailloc_chunk_ops"
+path = "fuzz_targets/mailloc_chunk_ops.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "bcmalloc_global_ops"
-path = "fuzz_targets/bcmalloc_global_ops.rs"
+name = "mailloc_global_ops"
+path = "fuzz_targets/mailloc_global_ops.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "bcmalloc_heap_ops"
-path = "fuzz_targets/bcmalloc_heap_ops.rs"
+name = "mailloc_heap_ops"
+path = "fuzz_targets/mailloc_heap_ops.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "bcmalloc_region_ops"
-path = "fuzz_targets/bcmalloc_region_ops.rs"
+name = "mailloc_region_ops"
+path = "fuzz_targets/mailloc_region_ops.rs"
 test = false
 doc = false
 bench = false

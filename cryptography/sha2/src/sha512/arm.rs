@@ -2,11 +2,16 @@
 
 use super::compress::{K, REVERSE};
 use commonware_simd::ArmV9;
-use core::{array, hint::black_box};
+use core::hint::black_box;
 
 #[inline(always)]
 pub(super) fn load<S: ArmV9>(simd: S, state: &[u64; 8]) -> [S::U64; 4] {
-    array::from_fn(|i| simd.u64_load(&state[i * 2..]))
+    [
+        simd.u64_load(&state[0..]),
+        simd.u64_load(&state[2..]),
+        simd.u64_load(&state[4..]),
+        simd.u64_load(&state[6..]),
+    ]
 }
 
 #[inline(always)]

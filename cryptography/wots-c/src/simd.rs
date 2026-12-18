@@ -201,16 +201,13 @@ impl Grind<'_> {
             |first, count| {
                 let out = hash(first, count);
                 let mut any = zero;
-                let diffs: [S::U32; SLOTS] = array::from_fn(
-                    #[inline(always)]
-                    |slot| {
-                        let start = slot * stride;
-                        let diff =
-                            simd_digit_diff(simd, &out[start..start + words], self.w, target);
-                        any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
-                        diff
-                    },
-                );
+                let mut diffs = [simd.u32_splat(0); SLOTS];
+                for (slot, dst) in diffs.iter_mut().enumerate() {
+                    let start = slot * stride;
+                    let diff = simd_digit_diff(simd, &out[start..start + words], self.w, target);
+                    any = simd.u8_or(any, simd_u16_zero_mask(simd, diff, hi_ff, zero));
+                    *dst = diff;
+                }
                 if !simd.u8_any(any) {
                     return None;
                 }
@@ -256,17 +253,30 @@ impl Grind<'_> {
         &self,
         simd: S,
     ) -> (u32, [u8; MAX_N]) {
+        const LANE_OFFSETS: [u32; MAX_U32_LANES] = {
+            let mut offsets = [0; MAX_U32_LANES];
+            let mut i = 0;
+            while i < MAX_U32_LANES {
+                offsets[i] = i as u32;
+                i += 1;
+            }
+            offsets
+        };
+
         // The salt occupies the end of the keyed block. Only its last word varies.
-        let key = self.base_key.as_chunks::<4>().0;
-        let key = array::from_fn(|i| simd.u32_splat(u32::from_le_bytes(key[i])));
+        let zero = simd.u32_splat(0);
+        let mut key = [zero; 8];
+        for (word, bytes) in key.iter_mut().zip(self.base_key.as_chunks::<4>().0) {
+            *word = simd.u32_splat(u32::from_le_bytes(*bytes));
+        }
         let kernel = KeyedBlocks::<S, WORDS>::new(simd, [key]);
-        let mut tail = [simd.u32_splat(0); WORDS];
+        let mut tail = [zero; WORDS];
         for (word, bytes) in tail.iter_mut().zip(self.salt_prefix.as_chunks::<4>().0) {
             *word = simd.u32_splat(u32::from_le_bytes(*bytes));
         }
 
         // One block number identifies all candidate slots in a lane.
-        let offsets = simd.u32_load(&array::from_fn::<_, MAX_U32_LANES, _>(|i| i as u32));
+        let offsets = simd.u32_load(&LANE_OFFSETS);
         self.search::<S, SLOTS, 16>(
             simd,
             S::U32_LANES * SLOTS,
@@ -322,6 +332,7 @@ struct Blake3ChainsOp<'a> {
 }
 
 /// A group keeps its nodes and step counts in the same lanes until all jobs finish.
+#[derive(Clone, Copy)]
 struct WordGroup<S: Simd> {
     nodes: [S::U32; 8],
     position: S::U32,
@@ -364,6 +375,7 @@ fn table_writer<S: Simd>(
     table: &mut Option<(&mut [u32], usize)>,
     first: usize,
 ) -> impl FnMut(usize, usize, usize, &[S::U32]) {
+    #[inline(always)]
     move |group, step, active, row| {
         if let Some((dst, stride)) = table {
             let start = step * row.len() * *stride + first + group * S::U32_LANES;
@@ -387,42 +399,49 @@ fn word_chains<S: Simd, const GROUPS: usize, const BIG_ENDIAN: bool, K>(
     let zero = simd.u32_splat(0);
     let one = simd.u32_splat(1);
     let mut keys = [[zero; 8]; GROUPS];
-    let mut groups: [WordGroup<S>; GROUPS] = array::from_fn(
-        #[inline(always)]
-        |g| {
-            let mut nodes = [[0; MAX_U32_LANES]; 8];
-            let mut key = [[0; MAX_U32_LANES]; 8];
-            let mut positions = [0; MAX_U32_LANES];
-            let mut remaining = [0; MAX_U32_LANES];
-            for (lane, job) in jobs[g].iter().enumerate() {
-                for (row, &bytes) in key.iter_mut().zip(job.key.as_chunks::<4>().0) {
-                    row[lane] = if BIG_ENDIAN {
-                        u32::from_be_bytes(bytes)
-                    } else {
-                        u32::from_le_bytes(bytes)
-                    };
-                }
-                for (row, &bytes) in nodes[..words].iter_mut().zip(job.val.as_chunks::<4>().0) {
-                    row[lane] = if BIG_ENDIAN {
-                        u32::from_be_bytes(bytes)
-                    } else {
-                        u32::from_le_bytes(bytes)
-                    };
-                }
-                positions[lane] = job.start_pos;
-                remaining[lane] = job.steps;
+    let mut groups = [WordGroup {
+        nodes: [zero; 8],
+        position: zero,
+        remaining: zero,
+    }; GROUPS];
+    for g in 0..GROUPS {
+        let mut nodes = [[0; MAX_U32_LANES]; 8];
+        let mut key = [[0; MAX_U32_LANES]; 8];
+        let mut positions = [0; MAX_U32_LANES];
+        let mut remaining = [0; MAX_U32_LANES];
+        for (lane, job) in jobs[g].iter().enumerate() {
+            for (row, &bytes) in key.iter_mut().zip(job.key.as_chunks::<4>().0) {
+                row[lane] = if BIG_ENDIAN {
+                    u32::from_be_bytes(bytes)
+                } else {
+                    u32::from_le_bytes(bytes)
+                };
             }
-            keys[g] = key.map(|row| simd.u32_load(&row));
-            let values = nodes.map(|row| simd.u32_load(&row));
-            nodes.fill([0; MAX_U32_LANES]);
-            zeroize::optimization_barrier(&nodes);
-            WordGroup {
-                nodes: values,
-                position: simd.u32_load(&positions),
-                remaining: simd.u32_load(&remaining),
+            for (row, &bytes) in nodes[..words].iter_mut().zip(job.val.as_chunks::<4>().0) {
+                row[lane] = if BIG_ENDIAN {
+                    u32::from_be_bytes(bytes)
+                } else {
+                    u32::from_le_bytes(bytes)
+                };
             }
-        },
-    );
+            positions[lane] = job.start_pos;
+            remaining[lane] = job.steps;
+        }
+        for (dst, row) in keys[g].iter_mut().zip(&key) {
+            *dst = simd.u32_load(row);
+        }
+        let mut values = [zero; 8];
+        for (dst, row) in values.iter_mut().zip(&nodes) {
+            *dst = simd.u32_load(row);
+        }
+        nodes.fill([0; MAX_U32_LANES]);
+        zeroize::optimization_barrier(&nodes);
+        groups[g] = WordGroup {
+            nodes: values,
+            position: simd.u32_load(&positions),
+            remaining: simd.u32_load(&remaining),
+        };
+    }
 
     // Bind the cached compression state to this batch's keys.
     let kernel = prepare(keys);
@@ -452,7 +471,10 @@ fn word_chains<S: Simd, const GROUPS: usize, const BIG_ENDIAN: bool, K>(
         |groups, step| {
             for (g, group) in groups.iter().enumerate() {
                 if BIG_ENDIAN {
-                    let row = group.nodes.map(|word| swap_bytes(simd, word));
+                    let mut row = [zero; 8];
+                    for (dst, &word) in row[..words].iter_mut().zip(&group.nodes[..words]) {
+                        *dst = swap_bytes(simd, word);
+                    }
                     record(g, step as usize, jobs[g].len(), &row[..words]);
                 } else {
                     record(g, step as usize, jobs[g].len(), &group.nodes[..words]);
@@ -499,15 +521,18 @@ fn blake3_groups<S: Simd, const WORDS: usize, const GROUPS: usize>(
         |keys| KeyedBlocks::<S, WORDS, GROUPS>::new(simd, keys),
         #[inline(always)]
         |kernel, groups| {
-            let tails = array::from_fn(
-                #[inline(always)]
-                |i| {
-                    let mut tail = [groups[i].position; WORDS];
-                    tail[..WORDS - 1].copy_from_slice(&groups[i].nodes[..WORDS - 1]);
-                    tail
-                },
-            );
-            kernel.hash(&tails).map(|out| out[..8].try_into().unwrap())
+            let zero = simd.u32_splat(0);
+            let mut tails = [[zero; WORDS]; GROUPS];
+            for (tail, group) in tails.iter_mut().zip(groups) {
+                tail[..WORDS - 1].copy_from_slice(&group.nodes[..WORDS - 1]);
+                tail[WORDS - 1] = group.position;
+            }
+            let hashes = kernel.hash(&tails);
+            let mut out = [[zero; 8]; GROUPS];
+            for (dst, hash) in out.iter_mut().zip(hashes) {
+                dst.copy_from_slice(&hash[..8]);
+            }
+            out
         },
         record,
     );
@@ -773,8 +798,13 @@ where
     #[inline(always)]
     fn step(&mut self) {
         let simd = self.simd;
-        let input =
-            array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&self.blocks[s][4 * q..])));
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut input = [[zero; 4]; L];
+        for (dst, block) in input.iter_mut().zip(&self.blocks) {
+            for (q, word) in dst.iter_mut().enumerate() {
+                *word = simd.u32x4_load(&block[4 * q..]);
+            }
+        }
         let out = (self.compress)(&self.mids, input);
 
         // Retain the position and padding after the truncated digest.
@@ -871,8 +901,13 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
                 for (lane, block) in blocks[..count].iter_mut().enumerate() {
                     block[op.n / 4 - 1] = (first + lane as u32).swap_bytes();
                 }
-                let input =
-                    array::from_fn(|s| array::from_fn(|q| simd.u32x4_load(&blocks[s][4 * q..])));
+                let zero = simd.u32x4_load(&[0; 4]);
+                let mut input = [[zero; 4]; 4];
+                for (dst, block) in input.iter_mut().zip(&blocks) {
+                    for (q, word) in dst.iter_mut().enumerate() {
+                        *word = simd.u32x4_load(&block[4 * q..]);
+                    }
+                }
                 let states = sha256::compress_neon(simd, &[mid; 4], input);
 
                 // Transpose each half of the state into one candidate per lane.
@@ -884,7 +919,12 @@ impl<S: Simd> Operation<S> for Sha256GrindOp<'_> {
                 //     A3 B3 C3 D3         D0 D1 D2 D3
                 let mut out = [simd.u32_splat(0); 8];
                 for half in 0..2 {
-                    let [a, b, c, d] = states.map(|state| state[half]);
+                    let [a, b, c, d] = [
+                        states[0][half],
+                        states[1][half],
+                        states[2][half],
+                        states[3][half],
+                    ];
                     let ab = [simd.u32x4_zip_lo(a, b), simd.u32x4_zip_hi(a, b)];
                     let cd = [simd.u32x4_zip_lo(c, d), simd.u32x4_zip_hi(c, d)];
                     for i in 0..2 {
@@ -935,13 +975,20 @@ impl Sha256GrindOp<'_> {
     ) -> (u32, [u8; MAX_N]) {
         // Absorb the common key block before varying the salt.
         let op = self.0;
-        let iv = sha256::IV.map(|w| simd.u32_splat(w));
-        let mut key = [simd.u32_splat(0); 16];
+        let zero = simd.u32_splat(0);
+        let mut iv = [zero; 8];
+        for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
+            *dst = simd.u32_splat(w);
+        }
+        let mut key = [zero; 16];
         for (word, bytes) in key.iter_mut().zip(op.base_key.as_chunks::<4>().0) {
             *word = simd.u32_splat(u32::from_be_bytes(*bytes));
         }
         let mid = compress(&iv, key);
-        let mut block = op.sha256_block().map(|w| simd.u32_splat(w));
+        let mut block = [zero; 16];
+        for (dst, w) in block.iter_mut().zip(op.sha256_block()) {
+            *dst = simd.u32_splat(w);
+        }
 
         // Load a consecutive counter in each active lane.
         op.search::<S, 1, 8>(
@@ -1060,8 +1107,11 @@ impl Sha256ChainsOp<'_> {
     ) {
         // The first block contains the key. The second ends in a position and SHA-256 padding.
         let words = self.n / 4;
-        let iv = sha256::IV.map(|w| simd.u32_splat(w));
         let zero = simd.u32_splat(0);
+        let mut iv = [zero; 8];
+        for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
+            *dst = simd.u32_splat(w);
+        }
         for (i, jobs) in self.jobs.chunks_mut(S::U32_LANES).enumerate() {
             word_chains::<_, 1, true, _>(
                 simd,
@@ -1125,23 +1175,16 @@ impl Sha3Block {
         }
         out
     }
-}
-
-impl<S: Simd> Operation<S> for &Sha3Block {
-    type Output = [Sha3Words; 4];
 
     #[inline(always)]
-    fn portable(self, simd: S) -> Self::Output {
+    fn permute_portable<S: Simd>(&self, simd: S) -> [Sha3Words; 4] {
         let mut state = self.vectors(simd);
         keccak::permute_many(simd, &mut state);
-        Sha3Block::digest(simd, &state)
+        Self::digest(simd, &state)
     }
 
     #[inline(always)]
-    fn arm_v9(self, simd: S) -> Self::Output
-    where
-        S: ArmV9,
-    {
+    fn permute_arm_v9<S: ArmV9>(&self, simd: S) -> [Sha3Words; 4] {
         // The third lane follows the two vector lanes in each row.
         let mut state = self.vectors(simd);
         let mut extra = [0; keccak::WORDS];
@@ -1151,7 +1194,7 @@ impl<S: Simd> Operation<S> for &Sha3Block {
         keccak::permute_hybrid(simd, &mut state, &mut extra);
 
         // Preserve lane order so grinding chooses the smallest matching counter.
-        let mut digest = Sha3Block::digest(simd, &state);
+        let mut digest = Self::digest(simd, &state);
         for (row, word) in digest.iter_mut().zip(extra) {
             row[S::U64_LANES] = word;
         }
@@ -1159,35 +1202,18 @@ impl<S: Simd> Operation<S> for &Sha3Block {
     }
 }
 
-struct Sha3Width;
-
-impl<S: Simd> Operation<S> for Sha3Width {
-    type Output = usize;
-
-    #[inline(always)]
-    fn portable(self, _: S) -> usize {
-        S::U64_LANES
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _: S) -> usize
-    where
-        S: ArmV9,
-    {
-        S::U64_LANES + 1
-    }
-}
-
 pub(crate) struct Sha3GrindOp<'a>(pub(crate) Grind<'a>);
 
-impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
-    type Output = (u32, [u8; MAX_N]);
-
+impl Sha3GrindOp<'_> {
     #[inline(always)]
-    fn portable(self, simd: S) -> Self::Output {
+    fn run<S: Simd>(
+        self,
+        simd: S,
+        lanes: usize,
+        permute: impl Fn(&Sha3Block) -> [Sha3Words; 4],
+    ) -> (u32, [u8; MAX_N]) {
         // The counter occupies the top half of the last salt word.
         let op = self.0;
-        let lanes = simd.execute(Sha3Width);
         let in_len = 32 + op.n;
         let mut base = [0u8; SHA3_RATE];
         base[..32].copy_from_slice(op.base_key);
@@ -1210,7 +1236,7 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
                 for (lane, slot) in block.0[ctr_word][..count].iter_mut().enumerate() {
                     *slot = low | (u64::from(first + lane as u32) << 32);
                 }
-                let digest = simd.execute(&block);
+                let digest = permute(&block);
 
                 // Split each Keccak word into consecutive low and high digit words.
                 let mut out = [simd.u32_splat(0); 8];
@@ -1230,18 +1256,42 @@ impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
     }
 }
 
+impl<S: Simd> Operation<S> for Sha3GrindOp<'_> {
+    type Output = (u32, [u8; MAX_N]);
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        self.run(
+            simd,
+            S::U64_LANES,
+            #[inline(always)]
+            |block| block.permute_portable(simd),
+        )
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        self.run(
+            simd,
+            S::U64_LANES + 1,
+            #[inline(always)]
+            |block| block.permute_arm_v9(simd),
+        )
+    }
+}
+
 struct Sha3ChainsOp<'a> {
     jobs: &'a mut [ChainJob],
     n: usize,
     table: Option<(&'a mut [u32], usize)>,
 }
 
-impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
-    type Output = ();
-
+impl Sha3ChainsOp<'_> {
     #[inline(always)]
-    fn portable(mut self, simd: S) {
-        let lanes = simd.execute(Sha3Width);
+    fn run(mut self, lanes: usize, permute: impl Fn(&Sha3Block) -> [Sha3Words; 4]) {
         let words = self.n / 8;
         let pos = 4 + words;
         for (group, jobs) in self.jobs.chunks_mut(lanes).enumerate() {
@@ -1266,7 +1316,7 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
                     for (lane, job) in jobs.iter().enumerate() {
                         block.0[pos][lane] = u64::from(job.start_pos + step) | (0x06 << 32);
                     }
-                    let digest = simd.execute(&*block);
+                    let digest = permute(block);
                     for (lane, job) in jobs.iter().enumerate() {
                         if all_active || step < job.steps {
                             for (row, word) in block.0[4..pos].iter_mut().zip(&digest) {
@@ -1302,6 +1352,31 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 }
 
+impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        self.run(
+            S::U64_LANES,
+            #[inline(always)]
+            |block| block.permute_portable(simd),
+        );
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        self.run(
+            S::U64_LANES + 1,
+            #[inline(always)]
+            |block| block.permute_arm_v9(simd),
+        );
+    }
+}
+
 pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
     grouped_chains(jobs, table, |jobs, table| {
         dispatch(Sha3ChainsOp { jobs, n, table })
@@ -1311,11 +1386,9 @@ pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        scheme::{Blake3, Sha3, Sha256, private::HashSuite as _},
-    };
+    use crate::scheme::{Blake3, Sha3, Sha256, private::HashSuite as _};
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
     use sha3::Sha3_256;
 
@@ -1474,7 +1547,7 @@ mod tests {
     impl RunGrind<'_> {
         fn check_first_match(&self) {
             // Pair the selected counter with the scalar hash for this suite.
-            let (counter, digest) = backends::run!(self);
+            let (counter, digest) = check_dispatch(self);
             let hash = match self.kind {
                 0 => Blake3::salt_hash,
                 1 => Sha256::salt_hash,
@@ -1543,7 +1616,7 @@ mod tests {
             // Exercise batches that share a key and batches drawn from different keys.
             for same_key in [false, true] {
                 let init = make_jobs(20, n, same_key);
-                let (got_vals, _) = backends::run!(&RunBlake3Chains {
+                let (got_vals, _) = check_dispatch(&RunBlake3Chains {
                     jobs: &init,
                     n,
                     with_table: false,
@@ -1576,7 +1649,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunBlake3Chains {
+            check_dispatch(&RunBlake3Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1599,7 +1672,7 @@ mod tests {
         // Exercise one full pair of 16-lane groups and a second batch with three trailing jobs.
         for count in [32usize, 35usize] {
             let init = make_jobs(count, 16, true);
-            let (got_vals, _) = backends::run!(&RunBlake3Chains {
+            let (got_vals, _) = check_dispatch(&RunBlake3Chains {
                 jobs: &init,
                 n: 16,
                 with_table: false,
@@ -1622,7 +1695,7 @@ mod tests {
             j.start_pos = 0;
             j.steps = 5;
         }
-        backends::run!(&RunBlake3Chains {
+        check_dispatch(&RunBlake3Chains {
             jobs: &tbl32,
             n: 16,
             with_table: true,
@@ -1678,7 +1751,7 @@ mod tests {
             for (i, job) in jobs.iter_mut().enumerate() {
                 job.steps = (i % 6) as u32;
             }
-            backends::run!(&RunMixedTable(&jobs));
+            check_dispatch(&RunMixedTable(&jobs));
         }
 
         // Compare both tables and both sets of tips with the scalar chains.
@@ -1722,7 +1795,7 @@ mod tests {
         }
         let ja: [ChainJob; 16] = ja_vec.try_into().unwrap();
         let jb: [ChainJob; 16] = jb_vec.try_into().unwrap();
-        let (out_a, out_b, _, _) = backends::run!(&RunTwoKeys { ja: &ja, jb: &jb });
+        let (out_a, out_b, _, _) = check_dispatch(&RunTwoKeys { ja: &ja, jb: &jb });
         for i in 0..16 {
             for (orig, got) in [(&ja[i], &out_a[i]), (&jb[i], &out_b[i])] {
                 let mut cur = orig.val;
@@ -1750,7 +1823,7 @@ mod tests {
         ] {
             // Compare chains of unequal lengths with independent scalar steps.
             let init = make_jobs(20, n, false);
-            let (got_vals, _) = backends::run!(&RunSha256Chains {
+            let (got_vals, _) = check_dispatch(&RunSha256Chains {
                 jobs: &init,
                 n,
                 with_table: false,
@@ -1774,7 +1847,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunSha256Chains {
+            check_dispatch(&RunSha256Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1782,13 +1855,13 @@ mod tests {
 
             // Short batches exercise SHA-NI on x86, including an idle final stream.
             for len in 1..=5 {
-                backends::run!(&RunSha256Chains {
+                check_dispatch(&RunSha256Chains {
                     jobs: &init[..len],
                     n,
                     with_table: false,
                 });
             }
-            backends::run!(&RunSha256Chains {
+            check_dispatch(&RunSha256Chains {
                 jobs: &tbl_jobs[..3],
                 n,
                 with_table: true,
@@ -1821,7 +1894,7 @@ mod tests {
         ] {
             // Compare chains of unequal lengths with independent scalar steps.
             let init = make_jobs(12, n, false);
-            let (got_vals, _) = backends::run!(&RunSha3Chains {
+            let (got_vals, _) = check_dispatch(&RunSha3Chains {
                 jobs: &init,
                 n,
                 with_table: false,
@@ -1845,7 +1918,7 @@ mod tests {
                 j.start_pos = 0;
                 j.steps = 5;
             }
-            backends::run!(&RunSha3Chains {
+            check_dispatch(&RunSha3Chains {
                 jobs: &tbl_jobs,
                 n,
                 with_table: true,
@@ -1893,17 +1966,17 @@ mod tests {
                 }
 
                 // Run all three hash families on the same initial jobs.
-                let (b3_vals, _) = backends::run!(&RunBlake3Chains {
+                let (b3_vals, _) = check_dispatch(&RunBlake3Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,
                 });
-                let (s2_vals, _) = backends::run!(&RunSha256Chains {
+                let (s2_vals, _) = check_dispatch(&RunSha256Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,
                 });
-                let (s3_vals, _) = backends::run!(&RunSha3Chains {
+                let (s3_vals, _) = check_dispatch(&RunSha3Chains {
                     jobs: &jobs,
                     n,
                     with_table: false,

@@ -19,48 +19,15 @@ use super::{
 use commonware_cryptography::hash::LaneKernel;
 use commonware_cryptography_keccak::{self as keccak, WORDS};
 use commonware_simd::{ArmV9, Operation, Simd, dispatch};
-use core::marker::PhantomData;
 
 /// Largest vector group of 64-bit Keccak lanes.
 const MAX_U64_LANES: usize = 8;
 
-/// Most scalar lanes a [Permute] implementation adds to the vector lanes.
-const MAX_SCALAR_LANES: usize = 1;
-
-/// A `Keccak-f[1600]` implementation for backend `S`, permuting the vector state `a` and
-/// [Self::SCALAR_LANES] scalar states `scalar` side by side.
-trait Permute<S: Simd> {
-    /// Additional states permuted in scalar registers alongside the vector group.
-    const SCALAR_LANES: usize;
-
-    fn permute(simd: S, a: &mut [S::U64; WORDS], scalar: &mut [[u64; WORDS]; MAX_SCALAR_LANES]);
-}
-
-struct Portable;
-struct Arm;
-
-impl<S: Simd> Permute<S> for Portable {
-    const SCALAR_LANES: usize = 0;
-
-    #[inline(always)]
-    fn permute(simd: S, a: &mut [S::U64; WORDS], _: &mut [[u64; WORDS]; MAX_SCALAR_LANES]) {
-        keccak::permute_many(simd, a);
-    }
-}
-
-impl<S: ArmV9> Permute<S> for Arm {
-    const SCALAR_LANES: usize = 1;
-
-    #[inline(always)]
-    fn permute(simd: S, a: &mut [S::U64; WORDS], scalar: &mut [[u64; WORDS]; MAX_SCALAR_LANES]) {
-        keccak::permute_hybrid(simd, a, &mut scalar[0]);
-    }
-}
-
 /// One job uses `MW` message words and returns `NW = n / 8` words. Scalar jobs follow the vector
 /// lanes.
-struct ShakeLanes<'a, S: Simd, P, const NW: usize, const MW: usize> {
+struct ShakeLanes<'a, S: Simd, F, const NW: usize, const MW: usize, const SCALAR_LANES: usize> {
     simd: S,
+    permute: F,
     pk_seed: [S::U64; NW],
     pk_words: [u64; NW],
     adrs: &'a [Adrs],
@@ -69,15 +36,16 @@ struct ShakeLanes<'a, S: Simd, P, const NW: usize, const MW: usize> {
     adrs_words: [[u64; MAX_U64_LANES]; 4],
     msg_words: [[u64; MAX_U64_LANES]; MW],
     hash: [u32; MAX_U64_LANES],
-    permute: PhantomData<P>,
 }
 
-impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
-    for ShakeLanes<'_, S, P, NW, MW>
+impl<S: Simd, F, const NW: usize, const MW: usize, const SCALAR_LANES: usize> LaneKernel
+    for ShakeLanes<'_, S, F, NW, MW, SCALAR_LANES>
+where
+    F: Fn(S, &mut [S::U64; WORDS], &mut [[u64; WORDS]; SCALAR_LANES]),
 {
     #[inline(always)]
     fn lanes(&self) -> usize {
-        S::U64_LANES + P::SCALAR_LANES
+        S::U64_LANES + SCALAR_LANES
     }
 
     #[inline(always)]
@@ -135,8 +103,8 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
 
         // Use the same padding positions for the optional scalar state.
         let first = S::U64_LANES;
-        let mut scalar = [[0u64; WORDS]; MAX_SCALAR_LANES];
-        for (k, s) in scalar.iter_mut().enumerate().take(P::SCALAR_LANES) {
+        let mut scalar = [[0u64; WORDS]; SCALAR_LANES];
+        for (k, s) in scalar.iter_mut().enumerate() {
             s[..NW].copy_from_slice(&self.pk_words);
             for (dst, words) in s[NW..NW + 4].iter_mut().zip(&self.adrs_words) {
                 *dst = words[first + k];
@@ -149,10 +117,10 @@ impl<S: Simd, P: Permute<S>, const NW: usize, const MW: usize> LaneKernel
         }
 
         // Feed each truncated output back into its own lane.
-        P::permute(simd, &mut a, &mut scalar);
+        (self.permute)(simd, &mut a, &mut scalar);
         for (w, words) in self.msg_words.iter_mut().enumerate().take(NW) {
             simd.u64_store(a[w], words);
-            for (k, s) in scalar.iter().enumerate().take(P::SCALAR_LANES) {
+            for (k, s) in scalar.iter().enumerate() {
                 words[first + k] = s[w];
             }
         }
@@ -168,10 +136,14 @@ struct ShakeJobs<'a> {
 
 impl ShakeJobs<'_> {
     #[inline(always)]
-    fn run<S: Simd, P: Permute<S>>(self, simd: S) {
+    fn run<S: Simd, const SCALAR_LANES: usize>(
+        self,
+        simd: S,
+        permute: impl Fn(S, &mut [S::U64; WORDS], &mut [[u64; WORDS]; SCALAR_LANES]),
+    ) {
         macro_rules! go {
             ($nw:literal, $mw:literal) => {
-                self.kernel::<S, P, $nw, $mw>(simd)
+                self.kernel::<S, _, $nw, $mw, SCALAR_LANES>(simd, permute)
             };
         }
         match (self.pk_seed.len(), self.msgs.is_pairs()) {
@@ -186,14 +158,29 @@ impl ShakeJobs<'_> {
     }
 
     #[inline(always)]
-    fn kernel<S: Simd, P: Permute<S>, const NW: usize, const MW: usize>(self, simd: S) {
-        debug_assert!(S::U64_LANES + P::SCALAR_LANES <= MAX_U64_LANES);
-        let pk_words: [u64; NW] = core::array::from_fn(|w| {
-            u64::from_le_bytes(self.pk_seed[8 * w..8 * w + 8].try_into().unwrap())
-        });
-        let mut kernel = ShakeLanes::<S, P, NW, MW> {
+    fn kernel<S: Simd, F, const NW: usize, const MW: usize, const SCALAR_LANES: usize>(
+        self,
+        simd: S,
+        permute: F,
+    ) where
+        F: Fn(S, &mut [S::U64; WORDS], &mut [[u64; WORDS]; SCALAR_LANES]),
+    {
+        debug_assert!(S::U64_LANES + SCALAR_LANES <= MAX_U64_LANES);
+        let mut pk_words = [0; NW];
+        let mut pk_seed = [simd.u64_splat(0); NW];
+        for ((dst_word, dst_vec), chunk) in pk_words
+            .iter_mut()
+            .zip(&mut pk_seed)
+            .zip(self.pk_seed.as_chunks::<8>().0)
+        {
+            let word = u64::from_le_bytes(*chunk);
+            *dst_word = word;
+            *dst_vec = simd.u64_splat(word);
+        }
+        let mut kernel = ShakeLanes::<S, F, NW, MW, SCALAR_LANES> {
             simd,
-            pk_seed: pk_words.map(|w| simd.u64_splat(w)),
+            permute,
+            pk_seed,
             pk_words,
             adrs: self.adrs,
             steps: self.steps,
@@ -201,7 +188,6 @@ impl ShakeJobs<'_> {
             adrs_words: [[0; MAX_U64_LANES]; 4],
             msg_words: [[0; MAX_U64_LANES]; MW],
             hash: [0; MAX_U64_LANES],
-            permute: PhantomData,
         };
         lanes::run(&mut kernel, self.steps);
         clear_rows(&mut kernel.msg_words);
@@ -213,7 +199,11 @@ impl<S: Simd> Operation<S> for ShakeJobs<'_> {
 
     #[inline(always)]
     fn portable(self, simd: S) {
-        self.run::<S, Portable>(simd);
+        self.run::<S, 0>(
+            simd,
+            #[inline(always)]
+            |simd, a, _| keccak::permute_many(simd, a),
+        );
     }
 
     #[inline(always)]
@@ -221,7 +211,11 @@ impl<S: Simd> Operation<S> for ShakeJobs<'_> {
     where
         S: ArmV9,
     {
-        self.run::<S, Arm>(simd);
+        self.run::<S, 1>(
+            simd,
+            #[inline(always)]
+            |simd, a, scalar| keccak::permute_hybrid(simd, a, &mut scalar[0]),
+        );
     }
 }
 
@@ -244,11 +238,9 @@ pub(super) fn hash_jobs(pk_seed: &[u8], adrs: &[Adrs], steps: &[u8], msgs: Msgs<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        slh_dsa::{ADRS_LEN, MAX_N},
-    };
+    use crate::slh_dsa::{ADRS_LEN, MAX_N};
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use core::array;
 
     struct RunJobs {
@@ -315,7 +307,7 @@ mod tests {
     fn check_jobs(job: &RunJobs) {
         // Check each backend against a separate SHAKE256 computation for each job.
         let n = job.pk_seed.len();
-        let got = backends::run!(job);
+        let got = check_dispatch(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
             assert_eq!(
                 got[..n],

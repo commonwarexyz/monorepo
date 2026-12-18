@@ -21,12 +21,18 @@ use std::{
 /// removal reports its result to every holder, however often it is polled, peeked, or cloned.
 #[derive(Clone)]
 #[must_use = "dropping a removal discards its batch's result"]
-pub struct Removal(Shared<BoxFuture<'static, Result<(), Error>>>);
+pub struct Removal(
+    // None represents immediate success without allocating a shared future.
+    Option<Shared<BoxFuture<'static, Result<(), Error>>>>,
+);
 
 impl Removal {
     /// A removal that has already finished with `result`.
     pub fn ready(result: Result<(), Error>) -> Self {
-        Self(Shared::new(futures::future::ready(result).boxed()))
+        match result {
+            Ok(()) => Self(None),
+            Err(error) => Self::submitted(futures::future::ready(Err(error))),
+        }
     }
 
     /// The completion of a batch, reported by `completion`.
@@ -35,16 +41,16 @@ impl Removal {
     /// action from it. This is meant for [crate::Storage] implementations. The type does not
     /// check it, and a `completion` that never resolves stalls every batch that follows it.
     pub fn submitted(completion: impl Future<Output = Result<(), Error>> + Send + 'static) -> Self {
-        Self(Shared::new(completion.boxed()))
+        Self(Some(Shared::new(completion.boxed())))
     }
 
-    /// The result, if the removal has finished, without waiting. Returns `None` while another
-    /// holder is polling the completion, even if the removal has just finished.
+    /// The result, if available without waiting. While another holder polls the shared
+    /// future, this can return `None` even if the removal has just finished.
     pub fn peek(&self) -> Option<Result<(), Error>> {
-        // The completion records its result only when polled, so poll a clone once without
+        // The shared future records its result only when polled, so poll a clone once without
         // waiting. A holder that finds the completion busy meanwhile is woken again when this
         // poll ends, so it never depends on this clone polling a second time.
-        self.0.clone().now_or_never()
+        self.clone().now_or_never()
     }
 }
 
@@ -52,7 +58,9 @@ impl Future for Removal {
     type Output = Result<(), Error>;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.0.poll_unpin(cx)
+        self.0
+            .as_mut()
+            .map_or(Poll::Ready(Ok(())), |completion| completion.poll_unpin(cx))
     }
 }
 
@@ -170,11 +178,12 @@ mod tests {
 
     #[test]
     fn test_ready_is_finished() {
-        let removal = Removal::ready(Err(Error::Closed));
-        assert!(matches!(removal.peek(), Some(Err(Error::Closed))));
-        assert!(matches!(
-            futures::executor::block_on(removal),
-            Err(Error::Closed)
-        ));
+        for expected in [Ok(()), Err(Error::Closed)] {
+            let mut removal = Removal::ready(expected.clone());
+            assert!(same(&removal.peek().unwrap(), &expected));
+            assert!(same(&block_on(&mut removal), &expected));
+            assert!(same(&block_on(removal.clone()), &expected));
+            assert!(same(&block_on(removal), &expected));
+        }
     }
 }

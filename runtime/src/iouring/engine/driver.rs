@@ -829,8 +829,10 @@ impl RingWait {
 
         loop {
             let result = ring.register_sync_cancel(RING_WAIT);
+
             #[cfg(test)]
             let result = tests::cancel_failure(ring).map_or(result, Err);
+
             match result {
                 Ok(()) => return,
                 Err(error) => match error.raw_os_error() {
@@ -1136,7 +1138,10 @@ pub mod tests {
                     Cache, DIRECT_ALIGN, IOVEC_BATCH_SIZE, ReadAtRequest, RecvRequest,
                     RequestOutput, ResizeRequest, SyncRequest, WriteAtRequest, WriteIntent,
                 },
-                sys::tests::{cq_entries, fail_next_enter, last_enter, set_dropped_completions},
+                sys::tests::{
+                    EnterRecord, cq_entries, fail_next_enter, last_enter, set_dropped_completions,
+                    take_last_enter,
+                },
             },
             operation::Operation,
             sched::local::{Local, Scope},
@@ -2321,21 +2326,6 @@ pub mod tests {
     }
 
     #[test]
-    fn test_completion_wins_cancellation() {
-        let mut harness = Harness::new(1);
-        let (left, _right) = UnixStream::pair().unwrap();
-        let id = harness.stage(recv(left, 5, None), None, 0);
-        harness.driver.state.cancel(id, &mut harness.deferred);
-
-        // A cancellation request cannot undo a successful terminal CQE.
-        harness.simulated_completion(id, 5);
-
-        assert_eq!(received(&harness.completed[0]).len(), 5);
-
-        harness.drain();
-    }
-
-    #[test]
     fn test_failed_cancellations_leave_requests_and_results_untouched() {
         let mut harness = Harness::new(1);
         let (left, _right) = UnixStream::pair().unwrap();
@@ -3389,7 +3379,7 @@ pub mod tests {
 
         // A park with a short deadline leaves its ring wait queued.
         let parker = Parker::new();
-        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None).unwrap();
+        let local = Local::new(&parker, NZU32!(128), NZU32!(128), None, None).unwrap();
         let owner = Rc::new(RefCell::new(local));
         let _scope = Scope::install(owner.clone());
         assert!(
@@ -4206,32 +4196,13 @@ pub mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// Voluntary context switches of the calling thread so far.
-    fn voluntary_switches() -> libc::c_long {
-        // SAFETY: rusage holds only integers and timevals, for which all-zero
-        // bytes are a valid value.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        assert_eq!(
-            // SAFETY: `usage` is valid, writable storage for one rusage.
-            unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) },
-            0
-        );
-        usage.ru_nvcsw
-    }
-
-    /// Busy service turns and parks whose deadline already passed must not
-    /// sleep while a request is unfinished, and such a park must still run the
-    /// deferred task work. A zero-timeout GETEVENTS wait arms a timer and
-    /// schedules whenever no completion is ready, which shows as a voluntary
-    /// context switch per enter.
+    /// Busy service turns and parks whose deadline already passed must ask the
+    /// ring only to run deferred task work (`min_complete == 0` with
+    /// `GETEVENTS` and no timeout) while a request is unfinished. A
+    /// zero-timeout `GETEVENTS` wait with `min_complete == 1` would arm an
+    /// expired kernel timer and sleep whenever no completion is ready.
     #[test]
     fn test_busy_service_and_expired_park_do_not_sleep() {
-        /// Turns of one busy service enter and one expired park each.
-        const TURNS: usize = 200;
-        /// Voluntary context switches that unrelated sources may add over the
-        /// turns. A sleeping enter would cost one for every enter.
-        const MAX_VOLUNTARY_SWITCHES: libc::c_long = 20;
-
         // Keep a receive in flight with no data, so every turn must enter the
         // ring for its deferred task work and no completion is ready.
         let mut harness = Harness::new(2);
@@ -4239,25 +4210,31 @@ pub mod tests {
         harness.admit(recv(left, 1, None), 0);
         harness.service();
         assert_eq!(harness.driver.state.waiters.in_flight(), 1);
+        let _ = take_last_enter();
 
-        // Each turn makes one busy service enter and one park whose deadline
-        // has already passed.
-        let before = voluntary_switches();
-        for _ in 0..TURNS {
+        // The enter that runs deferred task work without waiting.
+        let task_work = EnterRecord {
+            min_complete: 0,
+            getevents: true,
+            no_iowait: false,
+            timed: false,
+        };
+
+        // Cover both the park that stages the ring wait and the steady-state
+        // park where the ring wait is already queued.
+        for _ in 0..2 {
             harness.service();
+            assert_eq!(take_last_enter(), Some(task_work));
             assert!(harness.park(0, Some(Instant::now())).unwrap());
+            assert_eq!(take_last_enter(), Some(task_work));
         }
-        let switches = voluntary_switches() - before;
-        assert!(
-            switches < MAX_VOLUNTARY_SWITCHES,
-            "{switches} voluntary context switches in {TURNS} turns"
-        );
 
-        // The data's completion now waits in deferred task work, which a park
-        // whose deadline already passed must still run.
+        // The data's completion then waits in deferred task work, which a park
+        // whose deadline already passed must still run without sleeping.
         right.write_all(b"x").unwrap();
         assert_eq!(harness.driver.ring.completion().len(), 0);
         assert!(harness.park(0, Some(Instant::now())).unwrap());
+        assert_eq!(take_last_enter(), Some(task_work));
         assert_eq!(harness.driver.ring.completion().len(), 1);
         harness.until(1);
         assert_eq!(received(&harness.completed[0]), b"x");

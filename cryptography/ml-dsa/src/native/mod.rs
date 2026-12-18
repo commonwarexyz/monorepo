@@ -102,9 +102,6 @@ pub(crate) mod poly;
 pub(crate) mod round;
 pub(crate) mod sample;
 
-#[cfg(any(test, feature = "fuzz"))]
-mod backends;
-
 // The variants name `Native` as their backend, so it must be public, and the private module keeps
 // it out of the API.
 mod implementation {

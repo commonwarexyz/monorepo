@@ -42,7 +42,7 @@ use commonware_consensus::{
     types::{Epoch, Height, Round, View},
 };
 use commonware_cryptography::{Digest as _, Digestible, Hasher, Sha256};
-use commonware_glue::stateful::{Application, Finality, Input, Proposed};
+use commonware_glue::stateful::{Application, ExecutionError, Finality, Input, Proposed};
 use commonware_runtime::{BufMut, Clock as _};
 use commonware_utils::FuzzRng;
 use futures::StreamExt;
@@ -254,9 +254,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, Runtime>> {
+    ) -> Result<Option<Proposed<Self, Runtime>>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let parent = ancestry.next().await?;
+        let Some(parent) = ancestry.next().await else {
+            return Ok(None);
+        };
         let height = Height::new(parent.height().get() + 1);
         let merkleized = B::execute(
             Transition {
@@ -267,10 +269,10 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             },
             batches,
         )
-        .await;
+        .await?;
         let commitment = B::commitment(&merkleized);
         let block = Block::committing(context.1, parent.inner().digest(), height, commitment);
-        Some(Proposed { block, merkleized })
+        Ok(Some(Proposed { block, merkleized }))
     }
 
     /// Executes the block and accepts it only if its commitment matches the
@@ -282,9 +284,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         _finality: Finality,
-    ) -> Option<MerkleizedBatches<B>> {
+    ) -> Result<Option<MerkleizedBatches<B>>, ExecutionError> {
         let mut ancestry = Box::pin(ancestry);
-        let tip = ancestry.next().await?;
+        let Some(tip) = ancestry.next().await else {
+            return Ok(None);
+        };
         let merkleized = B::execute(
             Transition {
                 view: tip.inner().context.round.view(),
@@ -294,14 +298,14 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             },
             batches,
         )
-        .await;
+        .await?;
         let accepted = B::commitment(&merkleized) == tip.inner().commitment;
         let recorded = accepted;
         #[cfg(test)]
         let recorded = super::backend::plant::verdict(recorded);
         self.observations
             .record_verdict(tip.inner().digest(), recorded);
-        accepted.then_some(merkleized)
+        Ok(accepted.then_some(merkleized))
     }
 
     async fn capture(
@@ -341,7 +345,10 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             )
         });
         let (root, oldest_retained, fold) = {
-            let db = readers.read().await;
+            let db = readers
+                .read()
+                .await
+                .expect("database writer is live during finalization");
             let fold = match &plan {
                 Some(plan) => B::read_back(&db, plan).await,
                 None => None,
@@ -488,12 +495,14 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         input: Input<Self::Input, Self::Provider>,
-    ) -> Option<Proposed<Self, Runtime>> {
+    ) -> Result<Option<Proposed<Self, Runtime>>, ExecutionError> {
         match self.schedule.at(context.1.round.view()) {
-            Fault::DeclineProposal => None,
+            Fault::DeclineProposal => Ok(None),
             Fault::DivergentProposal => {
                 let mut ancestry = Box::pin(ancestry);
-                let parent = ancestry.next().await?;
+                let Some(parent) = ancestry.next().await else {
+                    return Ok(None);
+                };
                 let height = Height::new(parent.height().get() + 1);
                 let merkleized = B::execute(
                     Transition {
@@ -504,21 +513,21 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
                     },
                     batches,
                 )
-                .await;
+                .await?;
                 let commitment = B::commitment(&merkleized);
                 let block =
                     Block::committing(context.1, parent.inner().digest(), height, commitment);
-                Some(Proposed { block, merkleized })
+                Ok(Some(Proposed { block, merkleized }))
             }
             _ => {
                 let proposed = self
                     .inner
                     .propose(context, ancestry, batches, input)
                     .await?;
-                Some(Proposed {
+                Ok(proposed.map(|proposed| Proposed {
                     block: proposed.block,
                     merkleized: proposed.merkleized,
-                })
+                }))
             }
         }
     }
@@ -529,11 +538,11 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
         ancestry: impl Ancestry<Self::Block>,
         batches: Batches<B>,
         finality: Finality,
-    ) -> Option<MerkleizedBatches<B>> {
+    ) -> Result<Option<MerkleizedBatches<B>>, ExecutionError> {
         // A finalized block must produce its state, so faults apply to candidates only.
         if finality == Finality::Candidate {
             match self.schedule.at(context.1.round.view()) {
-                Fault::RejectVerification => return None,
+                Fault::RejectVerification => return Ok(None),
                 Fault::AbstainVerification => {
                     context
                         .0

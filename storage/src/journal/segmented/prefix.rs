@@ -16,6 +16,11 @@ pub(crate) struct PrunedPrefix {
 }
 
 impl PrunedPrefix {
+    /// A retired record can follow a live one even when the contiguous prefix is empty.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.end == 0 && self.pending.is_empty()
+    }
+
     pub(crate) const fn end(&self) -> u64 {
         self.end
     }

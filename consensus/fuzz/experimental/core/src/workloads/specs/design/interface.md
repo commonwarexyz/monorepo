@@ -38,7 +38,7 @@ The kinds of a Byzantine operation are `Valid`, `WrongReadSet`, `Stale` (the rea
 
 **The marshal side** (`end_to_end/ring.rs`) provides the input of each workload target, the ring application, the hook at delivery, and one entry for each workload target of R17. The input is the input of the basic target, read from the fuzzer's bytes whole, plus a ring stream that gives the ring size and the kinds of the Byzantine blocks that the input fixes.
 
-**The labels.** The workload counts its events in the two stores of the core (choice 26). A test reads them; no decision of a run does. The first four are in the store of `core/src/reach.rs`, the last two in the store of `core/src/byzantine.rs`.
+**The labels.** The workload counts its events in the two stores of the core (choice 26). Tests and diagnostics read them; no decision of a run does. The first four are in the store of `core/src/reach.rs`, the last two in the store of `core/src/byzantine.rs`.
 
 | Label | Event |
 |---|---|
@@ -47,7 +47,7 @@ The kinds of a Byzantine operation are `Valid`, `WrongReadSet`, `Stale` (the rea
 | `workload_refused_at_certify` | an honest node refused a block at certify because the block is not valid |
 | `workload_floor_applied` | the ledger of a node that started from a floor applied an operation above its floor |
 | `ring_forged_invalid` | the Byzantine identity built a block that is not valid |
-| `ring_split_validity` | the Byzantine identity sent two blocks of one round that differ in validity |
+| `ring_split_validity` | honest nodes verified two Byzantine blocks of one round that differ in validity |
 
 ## What the workload prints
 

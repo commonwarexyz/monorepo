@@ -41,10 +41,21 @@ pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
 
         fn portable(self, simd: S) -> Self::Output {
             // Broadcast the common block and read one copy of the resulting state.
-            let (words, _) = self.0.as_chunks::<4>();
-            let block = core::array::from_fn(|i| simd.u32_splat(u32::from_be_bytes(words[i])));
-            sha256::compress_many(simd, &sha256::IV.map(|w| simd.u32_splat(w)), block)
-                .map(|word| simd.u64_extract::<0>(simd.u32_as_u64(word)) as u32)
+            let zero = simd.u32_splat(0);
+            let mut block = [zero; 16];
+            for (dst, chunk) in block.iter_mut().zip(self.0.as_chunks::<4>().0) {
+                *dst = simd.u32_splat(u32::from_be_bytes(*chunk));
+            }
+            let mut iv = [zero; 8];
+            for (dst, &w) in iv.iter_mut().zip(&sha256::IV) {
+                *dst = simd.u32_splat(w);
+            }
+            let state = sha256::compress_many(simd, &iv, block);
+            let mut out = [0; 8];
+            for (dst, word) in out.iter_mut().zip(state) {
+                *dst = simd.u64_extract::<0>(simd.u32_as_u64(word)) as u32;
+            }
+            out
         }
     }
 
@@ -112,9 +123,13 @@ where
     #[inline(always)]
     fn step(&mut self) {
         let simd = self.simd;
+        let zero = simd.u32_splat(0);
         let hash = simd.u32_load(&self.hash);
-        let m: [S::U32; MW] = core::array::from_fn(|i| simd.u32_load(&self.msg[i]));
-        let mut w = [simd.u32_splat(0); 16];
+        let mut m = [zero; MW];
+        for (dst, words) in m.iter_mut().zip(&self.msg) {
+            *dst = simd.u32_load(words);
+        }
+        let mut w = [zero; 16];
         for (dst, words) in w.iter_mut().zip(&self.head) {
             *dst = simd.u32_load(words);
         }
@@ -179,9 +194,13 @@ impl<S: Neon, const NB: usize, const MB: usize> LaneKernel for BlockLanes<'_, S,
     #[inline(always)]
     fn step(&mut self) {
         let simd = self.simd;
-        let w = core::array::from_fn(|l| {
-            core::array::from_fn(|i| simd.u32x4_load_be(&self.block[l][16 * i..]))
-        });
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut w = [[zero; 4]; HW_LANES];
+        for (dst, block) in w.iter_mut().zip(&self.block) {
+            for (i, word) in dst.iter_mut().enumerate() {
+                *word = simd.u32x4_load_be(&block[16 * i..]);
+            }
+        }
         let state = sha256::compress_neon(simd, &[self.mid; HW_LANES], w);
 
         // The output replaces the message, keeping the padding after it.
@@ -211,13 +230,17 @@ impl Sha256Jobs<'_> {
         simd: S,
         compress: impl Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
     ) {
+        let mut mid = [simd.u32_splat(0); 8];
+        for (dst, &w) in mid.iter_mut().zip(self.mid) {
+            *dst = simd.u32_splat(w);
+        }
         macro_rules! go {
             ($nw:literal, $mw:literal) => {{
                 debug_assert!(S::U32_LANES <= MAX_LANES);
                 let mut kernel = WordLanes::<S, _, $nw, $mw> {
                     compress,
                     simd,
-                    mid: self.mid.map(|w| simd.u32_splat(w)),
+                    mid,
                     adrs: self.adrs,
                     steps: self.steps,
                     msgs: self.msgs,
@@ -324,11 +347,9 @@ pub(super) fn hash_jobs(mid: &[u32; 8], n: usize, adrs: &[Adrs], steps: &[u8], m
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        backends,
-        slh_dsa::{ADRS_LEN, MAX_N},
-    };
+    use crate::slh_dsa::{ADRS_LEN, MAX_N};
     use commonware_invariants::minifuzz;
+    use commonware_simd::check_dispatch;
     use core::array;
 
     struct RunJobs {
@@ -399,7 +420,7 @@ mod tests {
 
     fn check_jobs(job: &RunJobs) {
         let n = job.pk_seed.len();
-        let got = backends::run!(job);
+        let got = check_dispatch(job);
         for (j, got) in got.iter().enumerate().take(job.adrs.len()) {
             assert_eq!(
                 got[..n],

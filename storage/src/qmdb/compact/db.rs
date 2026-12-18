@@ -5,7 +5,7 @@ use super::{
     witness::{self, Rebuilt, StoredWitness, VerifiedWitness, Witness},
 };
 use crate::{
-    Context, SyncCompletion,
+    Context,
     journal::{
         authenticated::BackingRecovery as _,
         contiguous::{Contiguous, variable},
@@ -20,8 +20,7 @@ use crate::{
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Error as RError, Handle};
-use futures::FutureExt as _;
+use commonware_runtime::{Error as RError, Handle, SyncCompletion};
 use std::sync::{Arc, Weak};
 
 type MerkleizedParent<F, H, O, S> = Arc<MerkleizedBatch<F, H, O, S>>;
@@ -87,9 +86,6 @@ where
         let Some(pending) = &self.pending_sync else {
             return Ok(());
         };
-        if let Some(result) = pending.peek() {
-            return result.clone();
-        }
         pending.clone().await
     }
 }
@@ -502,11 +498,12 @@ where
         // dropped handle's failure observable by the next durability operation.
         let handle;
         (open.journal, handle) = open.journal.start_sync().await?;
-        let completion: SyncCompletion = handle.boxed().shared();
+        let completion = handle.share_sync();
         open.tip_state = TipState::Committed;
-        open.pending_sync = Some(completion.clone());
+        let handle = completion.handle();
+        open.pending_sync = Some(completion);
         self.storage = Storage::Open(open);
-        Ok((self, Handle::from_future(completion)))
+        Ok((self, handle))
     }
 
     /// Durably persist the current db state to disk. This is faster than [`Self::sync`] but
@@ -594,7 +591,6 @@ where
     /// # Errors
     ///
     /// Returns an error if the capture fails, which consumes the db.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn snapshot(mut self) -> Result<(Self, Snapshot<F, E, O, H, S>), Error<F>> {
         let journal = match self.storage {
             Storage::Open(mut open) => {
@@ -1004,7 +1000,6 @@ where
 /// It serves the db's state at capture and every older state the witness journal retained then,
 /// while the db keeps applying and pruning. A snapshot captured while a compact-sync import is
 /// pending serves only the imported state.
-#[commonware_macros::stability(ALPHA)]
 pub struct Snapshot<F, E, O, H, S: Strategy>
 where
     F: Family,
@@ -1025,7 +1020,6 @@ where
     codec_cfg: O::Cfg,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, O, H, S> Source for Snapshot<F, E, O, H, S>
 where
     F: Family,
@@ -1092,6 +1086,7 @@ pub(crate) mod tests {
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, Probability, probability, sequence::VecU64};
     use core::future::Future;
+    use futures::FutureExt as _;
     use std::num::{NonZeroU16, NonZeroUsize};
 
     fn assert_send<T: Send>(_: T) {}

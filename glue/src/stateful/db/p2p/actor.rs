@@ -1,15 +1,14 @@
 //! Resolver service actor for QMDB sync over P2P.
 
 use super::{Mailbox, handler, mailbox, metrics::Metrics as ResolverMetrics};
-use crate::stateful::db::Shared;
+use crate::stateful::db::Subscriber as SnapshotSubscriber;
 use commonware_actor::mailbox as actor_mailbox;
 use commonware_codec::{Codec, Decode, Encode, Read};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Provider, Receiver, Sender};
 use commonware_resolver::{Delivery, Fetch, Resolver, p2p};
 use commonware_runtime::{
-    Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
-    telemetry::metrics::{GaugeExt, status},
+    Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::metrics::status,
 };
 use commonware_storage::{
     merkle::Family,
@@ -27,32 +26,27 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     time::Duration,
 };
-use tracing::info;
 
-type Op<DB> = <Shared<DB> as Source>::Op;
-type DatabaseRoot<DB> = <Shared<DB> as Source>::Digest;
-type SyncMailbox<F, DB> = Mailbox<DB, F, Op<DB>, DatabaseRoot<DB>>;
-type SyncMessage<F, DB> = mailbox::Message<DB, F, Op<DB>, DatabaseRoot<DB>>;
-type Subscriber<F, DB> = handler::Subscriber<Response<F, Op<DB>, DatabaseRoot<DB>>>;
+type Op<M> = <M as Source>::Op;
+type SnapshotRoot<M> = <M as Source>::Digest;
+type SyncMailbox<F, M> = Mailbox<F, Op<M>, SnapshotRoot<M>>;
+type SyncMessage<F, M> = mailbox::Message<F, Op<M>, SnapshotRoot<M>>;
+type Subscriber<F, M> = handler::Subscriber<Response<F, Op<M>, SnapshotRoot<M>>>;
 
 /// Configuration for [`Actor`].
-pub struct Config<N, D, B, DB>
+pub struct Config<N, D, B, M>
 where
     N: Array,
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
-    Shared<DB>: Source,
-    Op<DB>: Read,
+    M: Source,
+    Op<M>: Read,
 {
     /// Provider for the current peer set.
     pub peer_provider: D,
 
     /// Blocker used when peers send invalid data.
     pub blocker: B,
-
-    /// Database to serve peer requests from, if already open ([`Mailbox::attach_database`] can
-    /// attach one later).
-    pub database: Option<Shared<DB>>,
 
     /// Configuration for decoding operations in peer responses.
     ///
@@ -61,7 +55,7 @@ where
     /// responses, which blocks that peer, so sync from it never completes. Use `()` for
     /// operations that need no configuration. For variable-size operations, use the same size
     /// limits when computing the [network payload bound](super::max_payload_size).
-    pub operation_codec_config: <Op<DB> as Read>::Cfg,
+    pub operation_codec_config: <Op<M> as Read>::Cfg,
 
     /// Capacity of resolver mailboxes.
     pub mailbox_size: NonZeroUsize,
@@ -76,11 +70,12 @@ where
     /// Zero permits immediate retries, subject to the sender's rate limit.
     pub fetch_retry_delay: Duration,
 
-    /// Largest `max_ops` served in a peer's operations request. Larger requests go unanswered.
+    /// Largest `max_ops` served in a peer's operations request. Larger requests get an error
+    /// response.
     ///
     /// Peers fetching from this node must keep their `fetch_batch_size` (see
     /// [`SyncEngineConfig`](crate::stateful::db::SyncEngineConfig)) at or below this value, or
-    /// their requests never complete. Use the same value across the network.
+    /// this node rejects their oversized operations requests. Boundary requests have no such limit.
     pub max_serve_ops: NonZeroU64,
 
     /// Whether fetch requests are sent with network priority.
@@ -90,54 +85,57 @@ where
     pub priority_responses: bool,
 }
 
-/// A QMDB state sync resolver that fetches from peers and serves them from a local database.
+/// A QMDB state sync resolver that fetches from peers and serves them from published snapshots.
 ///
 /// See the [module docs](super) for the fetch and serve contract.
-pub struct Actor<E, N, D, B, F, DB>
+pub struct Actor<E, N, D, B, F, S, M>
 where
     E: Clock + Spawner + Rng + Metrics,
     N: Array,
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
     F: Family,
-    DB: Send + Sync + 'static,
-    Shared<DB>: Source<Family = F>,
-    Op<DB>: Codec + Send + Clone + 'static,
+    S: Send + Sync + 'static,
+    M: Source<Family = F> + Clone + 'static,
+    Op<M>: Codec + Send + Clone + 'static,
 {
     context: ContextCell<E>,
-    config: Config<N, D, B, DB>,
-    mailbox_rx: actor_mailbox::Receiver<SyncMessage<F, DB>>,
+    config: Config<N, D, B, M>,
+    subscriber: SnapshotSubscriber<S, M>,
+    mailbox_rx: actor_mailbox::Receiver<SyncMessage<F, M>>,
     metrics: ResolverMetrics,
     next_id: u64,
-    /// Outstanding database reads for peers.
+    /// Outstanding snapshot reads for peers.
     serves: FuturesPool<'static, ()>,
     /// Outstanding fanout verdicts and subscriber cancellations.
     work: FuturesPool<'static, ()>,
 }
 
-impl<E, N, D, B, F, DB> Actor<E, N, D, B, F, DB>
+impl<E, N, D, B, F, S, M> Actor<E, N, D, B, F, S, M>
 where
     E: Clock + Spawner + Rng + Metrics,
     N: Array,
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
     F: Family,
-    DB: Send + Sync + 'static,
-    Shared<DB>: Source<Family = F>,
-    Op<DB>: Codec + Send + Clone + 'static,
+    S: Send + Sync + 'static,
+    M: Source<Family = F> + Clone + 'static,
+    Op<M>: Codec + Send + Clone + 'static,
 {
     /// Creates the actor and its mailbox.
-    pub fn new(context: E, cfg: Config<N, D, B, DB>) -> (Self, SyncMailbox<F, DB>) {
+    pub fn new(
+        context: E,
+        cfg: Config<N, D, B, M>,
+        subscriber: SnapshotSubscriber<S, M>,
+    ) -> (Self, SyncMailbox<F, M>) {
         let metrics = ResolverMetrics::new(&context);
-        let _ = metrics
-            .has_database
-            .try_set(i64::from(cfg.database.is_some()));
         let (mailbox_tx, mailbox_rx) =
             actor_mailbox::new(context.child("mailbox"), cfg.mailbox_size);
         let mailbox = Mailbox::new(mailbox_tx);
         let actor = Self {
             context: ContextCell::new(context),
             config: cfg,
+            subscriber,
             mailbox_rx,
             metrics,
             next_id: 0,
@@ -192,7 +190,7 @@ where
             _ = &mut resolver_task => {
                 return;
             },
-            // Drive verdicts and subscription retirement independently of database reads.
+            // Drive verdicts and subscription retirement independently of snapshot reads.
             _ = self.work.next_completed() => {},
             _ = self.serves.next_completed() => {},
             Some(message) = mailbox_message else continue => {
@@ -215,18 +213,12 @@ where
         }
     }
 
-    /// Processes database attachments and fetch requests.
-    fn handle_mailbox_message<R>(&mut self, resolver: &mut R, message: SyncMessage<F, DB>)
+    /// Processes fetch requests.
+    fn handle_mailbox_message<R>(&mut self, resolver: &mut R, message: SyncMessage<F, M>)
     where
-        R: Resolver<Key = Request<F>, Subscriber = Subscriber<F, DB>>,
+        R: Resolver<Key = Request<F>, Subscriber = Subscriber<F, M>>,
     {
         match message {
-            mailbox::Message::AttachDatabase(db) => {
-                // Active reads keep the database handle they started with.
-                let replacing_existing = self.config.database.replace(db).is_some();
-                info!(replacing_existing, "attached resolver database");
-                let _ = self.metrics.has_database.try_set(1i64);
-            }
             mailbox::Message::GetOperations { request, response } => {
                 if response.is_closed() {
                     return;
@@ -263,7 +255,7 @@ where
     /// [module docs](super)).
     fn handle_deliver(
         &mut self,
-        delivery: Delivery<Request<F>, Subscriber<F, DB>>,
+        delivery: Delivery<Request<F>, Subscriber<F, M>>,
         value: bytes::Bytes,
         feedback_tx: oneshot::Sender<bool>,
     ) {
@@ -281,7 +273,7 @@ where
             key.max_ops().get() as usize,
             self.config.operation_codec_config.clone(),
         );
-        let response = match Response::<F, Op<DB>, DatabaseRoot<DB>>::decode_cfg(value, &cfg) {
+        let response = match Response::<F, Op<M>, SnapshotRoot<M>>::decode_cfg(value, &cfg) {
             Ok(response)
                 if matches!(
                     (&key, &response),
@@ -337,25 +329,33 @@ where
         });
     }
 
-    /// Serves a peer's request from the attached database.
+    /// Serves a peer's request from the latest published snapshot.
     fn handle_produce(&mut self, key: Request<F>, response_tx: oneshot::Sender<bytes::Bytes>) {
-        let Some(database) = &self.config.database else {
-            self.metrics.serve_requests.inc(status::Status::Dropped);
-            return;
-        };
         if let Request::Operations { max_ops, .. } = key
             && max_ops > self.config.max_serve_ops
         {
             self.metrics.serve_requests.inc(status::Status::Dropped);
             return;
         }
-        let database = database.clone();
+        let Some((source, retry)) = self.subscriber.for_serve() else {
+            self.metrics.serve_requests.inc(status::Status::Dropped);
+            return;
+        };
         let serve_requests = self.metrics.serve_requests.clone();
 
         self.serves.push(async move {
-            let result = database.serve(key).await;
+            // A moving lower bound can cancel the peer's next network attempt.
+            // Retry once at publication. Release both the snapshot and any read
+            // resources the error owns before waiting for its replacement.
+            let mut result = source.serve(key).await.ok();
+            drop(source);
+            if result.is_none()
+                && let Some(next) = retry.await
+            {
+                result = next.serve(key).await.ok();
+            }
 
-            let Ok((response, _feedback)) = result else {
+            let Some((response, _feedback)) = result else {
                 serve_requests.inc(status::Status::Failure);
                 return;
             };
@@ -369,10 +369,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stateful::db::p2p::max_payload_size;
+    use crate::stateful::db::{Publisher, p2p::max_payload_size};
     use bytes::Bytes;
     use commonware_actor::Feedback;
     use commonware_codec::{FixedSize as _, MaxEncodeSize as _, RangeCfg, util::max_items_size};
+    use commonware_consensus::types::Height;
     use commonware_cryptography::{Hasher as _, Sha256, Signer as _, ed25519, sha256};
     use commonware_macros::select;
     use commonware_p2p::{
@@ -391,7 +392,7 @@ mod tests {
             contiguous::{fixed::Config as FixedLogConfig, variable::Config as VariableLogConfig},
         },
         mmr::{self, Location, Proof},
-        qmdb::{any::unordered::fixed, immutable::variable, sync},
+        qmdb::{any::unordered::fixed, immutable::variable, keyless, sync},
         translator::TwoCap,
     };
     use commonware_utils::{
@@ -400,7 +401,7 @@ mod tests {
         ordered::Set,
         probability,
         sequence::FixedBytes,
-        sync::Mutex,
+        sync::{AsyncMutex, Mutex, OwnedAsyncMutexGuard, TracedAsyncRwLock},
     };
     use futures::FutureExt as _;
     use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -430,7 +431,56 @@ mod tests {
         TwoCap,
         Sequential,
     >;
-    type TestOp = <Shared<TestDb> as Source>::Op;
+
+    /// Signals when a serve starts and lets the test pause storage calls while the actor runs.
+    struct GatedSource<DB = TestDb> {
+        db: Arc<TracedAsyncRwLock<DB>>,
+        entered: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+    }
+
+    impl<DB> Clone for GatedSource<DB> {
+        fn clone(&self) -> Self {
+            Self {
+                db: self.db.clone(),
+                entered: self.entered.clone(),
+            }
+        }
+    }
+
+    impl<DB> GatedSource<DB> {
+        fn new(label: &'static str, db: DB) -> Self {
+            Self {
+                db: Arc::new(TracedAsyncRwLock::new(label, db)),
+                entered: Arc::default(),
+            }
+        }
+
+        /// Resolves when the next serve enters this source.
+        fn next_serve(&self) -> oneshot::Receiver<()> {
+            let (entered, receiver) = oneshot::channel();
+            *self.entered.lock() = Some(entered);
+            receiver
+        }
+    }
+
+    impl<DB> Source for GatedSource<DB>
+    where
+        DB: Source,
+    {
+        type Family = DB::Family;
+        type Digest = DB::Digest;
+        type Op = DB::Op;
+        type Error = DB::Error;
+
+        async fn serve(&self, request: Request<DB::Family>) -> sync::source::Result<Self> {
+            if let Some(entered) = self.entered.lock().take() {
+                entered.send_lossy(());
+            }
+            self.db.serve(request).await
+        }
+    }
+
+    type TestOp = <GatedSource as Source>::Op;
 
     type TestBlocker = NoopBlocker<ed25519::PublicKey>;
     type TestActor = Actor<
@@ -439,26 +489,38 @@ mod tests {
         DummyProvider,
         TestBlocker,
         mmr::Family,
-        TestDb,
+        GatedSource,
+        GatedSource,
     >;
 
     type TestResponse = Response<mmr::Family, TestOp, sha256::Digest>;
     type TestSubscriber = handler::Subscriber<TestResponse>;
 
-    struct FeedbackSource(Mutex<Option<(TestResponse, sync::Feedback<TestResponse>)>>);
+    struct FeedbackSource {
+        response: Mutex<Option<(TestResponse, sync::Feedback<TestResponse>)>>,
+        buffer: Arc<AsyncMutex<()>>,
+    }
+
+    /// Failed reads keep the shared buffer checked out until the error is dropped.
+    #[derive(Debug, thiserror::Error)]
+    #[error("snapshot cannot answer the request")]
+    struct Miss {
+        _buffer: OwnedAsyncMutexGuard<()>,
+    }
 
     impl Source for FeedbackSource {
         type Family = mmr::Family;
         type Digest = sha256::Digest;
         type Op = TestOp;
-        type Error = sync::ServeError<mmr::Family>;
+        type Error = Miss;
 
         async fn serve(&self, _request: Request<mmr::Family>) -> sync::source::Result<Self> {
+            let buffer = self.buffer.clone().lock_owned().await;
             let (response, feedback) = self
-                .0
+                .response
                 .lock()
                 .take()
-                .ok_or(sync::ServeError::MissingSource)?;
+                .ok_or(Miss { _buffer: buffer })?;
             Ok((response, Some(feedback)))
         }
     }
@@ -545,17 +607,14 @@ mod tests {
         }
     }
 
-    fn test_config<DB>(
-        database: Option<Shared<DB>>,
-    ) -> Config<ed25519::PublicKey, DummyProvider, TestBlocker, DB>
+    fn test_config<M>() -> Config<ed25519::PublicKey, DummyProvider, TestBlocker, M>
     where
-        Shared<DB>: Source,
-        Op<DB>: Read<Cfg = ()>,
+        M: Source,
+        Op<M>: Read<Cfg = ()>,
     {
         Config {
             peer_provider: DummyProvider,
             blocker: NoopBlocker::default(),
-            database,
             operation_codec_config: (),
             mailbox_size: NZUsize!(16),
             me: None,
@@ -565,6 +624,20 @@ mod tests {
             priority_requests: false,
             priority_responses: false,
         }
+    }
+
+    fn test_actor(
+        context: deterministic::Context,
+        database: Option<GatedSource>,
+        config: Config<ed25519::PublicKey, DummyProvider, TestBlocker, GatedSource>,
+    ) -> (Publisher<GatedSource>, TestActor, LiveMailbox) {
+        let publication_context = context.child("publication");
+        let (mut publisher, subscriber) = Publisher::new(&publication_context);
+        if let Some(database) = database {
+            publisher.publish(Height::zero(), database);
+        }
+        let (actor, mailbox) = TestActor::new(context, config, subscriber);
+        (publisher, actor, mailbox)
     }
 
     fn test_request_at(size: Location) -> Request<mmr::Family> {
@@ -598,15 +671,15 @@ mod tests {
         }
     }
 
-    async fn init_db(context: deterministic::Context, suffix: &str) -> Shared<TestDb> {
+    async fn init_db(context: deterministic::Context, suffix: &str) -> GatedSource {
         let db = TestDb::init(context.child("db"), db_config(suffix), None)
             .await
             .expect("db init should succeed");
-        Shared::new("test", db)
+        GatedSource::new("test", db)
     }
 
     /// Create a database with one applied update.
-    async fn init_seeded_db(context: deterministic::Context, suffix: &str) -> Shared<TestDb> {
+    async fn init_seeded_db(context: deterministic::Context, suffix: &str) -> GatedSource {
         let db = TestDb::init(context.child("db"), db_config(suffix), None)
             .await
             .expect("db init should succeed");
@@ -619,9 +692,10 @@ mod tests {
             .await
             .expect("batch should merkleize");
         let db = db.apply_batch(batch).await.expect("batch should apply");
-        Shared::new("test", db)
+        GatedSource::new("test", db)
     }
 
+    type LiveMailbox = SyncMailbox<mmr::Family, GatedSource>;
     type VariableKey = FixedBytes<32>;
     type VariableDb = variable::Db<
         mmr::Family,
@@ -704,12 +778,13 @@ mod tests {
     /// Two connected resolver services with distinct databases, indexed by peer.
     struct LivePair<DB>
     where
-        Shared<DB>: Source<Family = mmr::Family>,
+        GatedSource<DB>: Source<Family = mmr::Family>,
     {
         /// Databases served by each peer.
-        databases: [Shared<DB>; 2],
+        databases: [GatedSource<DB>; 2],
+        publishers: [Publisher<GatedSource<DB>>; 2],
         /// Mailboxes for requesting data from peers.
-        mailboxes: [SyncMailbox<mmr::Family, DB>; 2],
+        mailboxes: [SyncMailbox<mmr::Family, GatedSource<DB>>; 2],
         /// Actor counters used to observe admission and cancellation.
         metrics: [ResolverMetrics; 2],
         /// Actor handles used to verify that shutdown releases their child tasks.
@@ -727,8 +802,8 @@ mod tests {
             init_db(context.child("database_1"), &format!("{prefix}-1")).await,
         ];
         assert_eq!(
-            databases[0].read().await.root(),
-            databases[1].read().await.root()
+            databases[0].db.read().await.root(),
+            databases[1].db.read().await.root()
         );
         spawn_connected_pair(context, databases, (), TestOp::SIZE).await
     }
@@ -737,18 +812,20 @@ mod tests {
     /// one-second progress checks.
     async fn spawn_connected_pair<DB>(
         context: &deterministic::Context,
-        databases: [Shared<DB>; 2],
-        operation_codec_config: <Op<DB> as Read>::Cfg,
+        databases: [GatedSource<DB>; 2],
+        operation_codec_config: <Op<GatedSource<DB>> as Read>::Cfg,
         max_operation_size: usize,
     ) -> LivePair<DB>
     where
         DB: Send + Sync + 'static,
-        Shared<DB>: Source<Family = mmr::Family>,
-        Op<DB>: Codec + Send + Clone + 'static,
+        GatedSource<DB>: Source<Family = mmr::Family>,
+        Op<GatedSource<DB>>: Codec + Send + Clone + 'static,
     {
         let max_serve_ops = NZU64!(16);
-        let payload =
-            max_payload_size::<mmr::Family, DatabaseRoot<DB>>(max_serve_ops, max_operation_size);
+        let payload = max_payload_size::<mmr::Family, SnapshotRoot<GatedSource<DB>>>(
+            max_serve_ops,
+            max_operation_size,
+        );
         // Reliable links isolate actor scheduling and database availability from packet loss.
         let peers = [1, 2].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
         let (network, oracle) = Network::new_with_peers(
@@ -780,6 +857,7 @@ mod tests {
             .unwrap();
 
         // Start both actors and retain their task handles for cleanup.
+        let mut publishers = Vec::new();
         let mut mailboxes = Vec::new();
         let mut metrics = Vec::new();
         let mut handles = Vec::new();
@@ -789,12 +867,19 @@ mod tests {
                 .register(0, Quota::per_second(NZU32!(100)))
                 .await
                 .unwrap();
-            let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, DB>::new(
+            let publication_context = context.child(if index == 0 {
+                "publication_0"
+            } else {
+                "publication_1"
+            });
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(Height::zero(), databases[index].clone());
+            publishers.push(publisher);
+            let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, _, _>::new(
                 context.child(if index == 0 { "actor_0" } else { "actor_1" }),
                 Config {
                     peer_provider: manager.clone(),
                     blocker: control,
-                    database: Some(databases[index].clone()),
                     operation_codec_config: operation_codec_config.clone(),
                     mailbox_size: NZUsize!(16),
                     me: Some(peer.clone()),
@@ -804,6 +889,7 @@ mod tests {
                     priority_requests: false,
                     priority_responses: false,
                 },
+                subscriber,
             );
             metrics.push(actor.metrics.clone());
             mailboxes.push(mailbox);
@@ -812,6 +898,7 @@ mod tests {
 
         LivePair {
             databases,
+            publishers: publishers.try_into().ok().unwrap(),
             mailboxes: mailboxes.try_into().ok().unwrap(),
             metrics: metrics.try_into().ok().unwrap(),
             handles,
@@ -884,7 +971,7 @@ mod tests {
     }
 
     /// Obtain the response directly from its database for comparison with the P2P result.
-    async fn expected_payload(db: &Shared<TestDb>, request: Request<mmr::Family>) -> Bytes {
+    async fn expected_payload(db: &GatedSource, request: Request<mmr::Family>) -> Bytes {
         db.serve(request).await.unwrap().0.encode()
     }
 
@@ -919,11 +1006,159 @@ mod tests {
     }
 
     #[test]
-    fn produce_denied_before_attach() {
+    fn captured_snapshot_survives_append_prune_and_publisher_close() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context.child("actor"), test_config(None));
+            // Commit one update.
+            let cfg = db_config("captured_snapshot");
+            let mut db = TestDb::init(context.child("initial"), cfg, None)
+                .await
+                .unwrap();
+            let key = Sha256::hash(&[b"key"]);
+            let first = db
+                .new_batch()
+                .write(key, Some(Sha256::hash(&[b"first"])))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            db = db.apply_batch(first).await.unwrap();
+            db = db.commit().await.unwrap();
 
-            // An unattached actor must release the peer request without waiting for a database.
+            // Capture applied data before durability, then queue reads without polling them.
+            let batch = db
+                .new_batch()
+                .write(key, Some(Sha256::hash(&[b"applied"])))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            db = db.apply_batch(batch).await.unwrap();
+            let (next, snapshot) = db.snapshot().await.unwrap();
+            db = next;
+            let snapshot = Arc::new(snapshot);
+            let size = db.bounds().end;
+            let requests = [
+                Request::Operations {
+                    size,
+                    start: db.sync_boundary(),
+                    max_ops: NZU64!(16),
+                },
+                Request::Boundary {
+                    size,
+                    start: db.sync_boundary(),
+                },
+            ];
+            let mut expected = Vec::new();
+            for request in requests {
+                expected.push(snapshot.serve(request).await.unwrap().0.encode());
+            }
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(Height::zero(), snapshot);
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+            let responses = requests.map(|request| {
+                let (response, receiver) = oneshot::channel();
+                actor.handle_produce(request, response);
+                receiver
+            });
+
+            // Append and prune past the captured state, then publish a replacement and close
+            // the publisher.
+            for value in 0u64..32 {
+                let batch = db
+                    .new_batch()
+                    .write(key, Some(Sha256::hash(&[&value.to_be_bytes()])))
+                    .merkleize(&db)
+                    .await
+                    .unwrap();
+                db = db.apply_batch(batch).await.unwrap();
+            }
+            db = db.commit().await.unwrap();
+            let boundary = db.sync_boundary();
+            assert!(boundary > size);
+            db = db.prune(boundary).await.unwrap();
+            let (_db, replacement) = db.snapshot().await.unwrap();
+            publisher.publish(Height::new(1), Arc::new(replacement));
+            drop(publisher);
+
+            // A new request declines, and the queued reads serve the captured state.
+            let (response, declined) = oneshot::channel();
+            actor.handle_produce(requests[0], response);
+            assert!(declined.await.is_err());
+            for _ in 0..2 {
+                actor.serves.next_completed().await;
+            }
+            for (response, expected) in responses.into_iter().zip(expected) {
+                assert_eq!(response.await.unwrap(), expected);
+            }
+        });
+    }
+
+    /// A compact target can move before the client's retry timer fires. The original
+    /// boundary request must be able to use the publication that catches up to it.
+    #[test]
+    fn compact_boundary_waits_for_the_applied_tip() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Hold publication at the bootstrap witness while applying a new commit.
+            let config = keyless::fixed::CompactConfig {
+                strategy: Sequential,
+                witness: VariableLogConfig {
+                    partition: "compact-boundary".into(),
+                    items_per_section: NZU64!(4),
+                    compression: None,
+                    codec_config: (),
+                    page_cache: CacheRef::new(NZU16!(101), NZUsize!(11)),
+                    write_buffer: NZUsize!(1024),
+                    replay_buffer: NZUsize!(1024),
+                },
+            };
+            let db = keyless::fixed::CompactDb::<mmr::Family, _, sha256::Digest, Sha256, _>::init(
+                context.child("db"),
+                config,
+                None,
+            )
+            .await
+            .unwrap();
+            let (db, initial) = db.snapshot().await.unwrap();
+            let publication_context = context.child("publisher");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(Height::zero(), Arc::new(initial));
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+            let batch = db
+                .new_batch()
+                .append(Sha256::hash(&[b"value"]))
+                .merkleize(&db)
+                .await
+                .unwrap();
+            publisher.begin_apply();
+            let db = db.apply_batch(batch).await.unwrap();
+
+            // Make the only attempt for this target before the barrier starts.
+            let size = db.size();
+            let request = Request::Boundary {
+                size,
+                start: size - 1,
+            };
+            let expected = db.serve(request).await.unwrap().0.encode();
+            let (sender, receiver) = oneshot::channel();
+            actor.handle_produce(request, sender);
+            assert!(actor.serves.next_completed().now_or_never().is_none());
+
+            // The same request receives the proof without another network round trip.
+            let (_db, snapshot) = db.snapshot().await.unwrap();
+            publisher.publish(Height::new(1), Arc::new(snapshot));
+            actor.serves.next_completed().await;
+            assert_eq!(receiver.await.unwrap(), expected);
+        });
+    }
+
+    #[test]
+    fn produce_denied_before_publication() {
+        deterministic::Runner::default().start(|context| async move {
+            let (_publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), None, test_config());
+
+            // An unpublished actor must release the peer request without waiting for a database.
             let (response_tx, response_rx) = oneshot::channel();
             actor.handle_produce(test_request_at(Location::new(1)), response_tx);
             assert!(response_rx.await.is_err());
@@ -931,14 +1166,15 @@ mod tests {
     }
 
     #[test]
-    fn same_request_served_after_attach() {
+    fn same_request_served_after_publication() {
         deterministic::Runner::default().start(|context| async move {
-            // Attaching a database makes an initially unavailable actor able to serve.
-            let (mut actor, _mailbox) = TestActor::new(context.child("actor"), test_config(None));
-            let db = init_db(context.child("resolver_db"), "resolver-after-attach").await;
-            let size = db.read().await.bounds().end;
-            let mut resolver = RecordingResolver::default();
-            actor.handle_mailbox_message(&mut resolver, mailbox::Message::AttachDatabase(db));
+            // Publishing a source makes an initially unavailable actor able to serve.
+            let (_publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), None, test_config());
+            let db = init_db(context.child("resolver_db"), "resolver-after-publication").await;
+            let size = db.db.read().await.bounds().end;
+            let mut publisher = _publisher;
+            publisher.publish(Height::zero(), db);
 
             // Drive the queued read to completion and check that the peer receives encoded data.
             let (response_tx, response_rx) = oneshot::channel();
@@ -947,46 +1183,162 @@ mod tests {
 
             let payload = response_rx
                 .await
-                .expect("response should be available after attach");
+                .expect("publication must release the waiting request");
             assert!(!payload.is_empty());
         });
     }
 
-    #[test]
-    fn produce_drops_source_feedback_without_judging() {
+    #[rstest::rstest]
+    #[case::hit(false)]
+    #[case::retry(true)]
+    fn produce_drops_source_feedback_without_judging(#[case] retry: bool) {
         deterministic::Runner::default().start(|context| async move {
+            // Two publications can share a reusable read buffer.
             let db = init_seeded_db(context.child("resolver_db"), "produce-feedback").await;
-            let request = test_request_at(db.read().await.bounds().end);
+            let request = test_request_at(db.db.read().await.bounds().end);
             let (response, _) = db.serve(request).await.unwrap();
             let expected = response.encode();
             let (verdict, verdict_rx) = oneshot::channel();
             let (_, candidates) = mpsc::channel(1);
-            let source = FeedbackSource(Mutex::new(Some((
-                response,
-                sync::Feedback::new(verdict, candidates),
-            ))));
-            let (mut actor, _mailbox) = Actor::new(
-                context.child("actor"),
-                test_config(Some(Shared::new("feedback_source", source))),
-            );
+            let source = Arc::new(FeedbackSource {
+                response: Mutex::new(Some((response, sync::Feedback::new(verdict, candidates)))),
+                buffer: Arc::default(),
+            });
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            if retry {
+                let initial = FeedbackSource {
+                    response: Mutex::new(None),
+                    buffer: source.buffer.clone(),
+                };
+                publisher.publish(Height::zero(), Arc::new(initial));
+                publisher.begin_apply();
+            } else {
+                publisher.publish(Height::zero(), source.clone());
+            }
 
+            // A miss must release the buffer before waiting for the next publication.
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
             let (response_tx, response_rx) = oneshot::channel();
             actor.handle_produce(request, response_tx);
+            if retry {
+                assert!(actor.serves.next_completed().now_or_never().is_none());
+                assert!(
+                    source.buffer.try_lock().is_ok(),
+                    "a failed read must release the buffer before retrying",
+                );
+                publisher.publish(Height::new(1), source);
+            }
+
+            // A server forwards the proof without judging its own response.
             actor.serves.next_completed().await;
             assert_eq!(response_rx.await.unwrap(), expected);
             assert!(verdict_rx.await.is_err());
         });
     }
 
+    /// A source that holds a snapshot, signals when its first serve starts, and never finishes
+    /// a serve.
+    struct StalledSource<T> {
+        _snapshot: T,
+        started: Mutex<Option<oneshot::Sender<()>>>,
+    }
+
+    impl<T: Send + Sync> Source for StalledSource<T> {
+        type Family = mmr::Family;
+        type Digest = sha256::Digest;
+        type Op = TestOp;
+        type Error = sync::ServeError<mmr::Family>;
+
+        async fn serve(&self, _request: Request<mmr::Family>) -> sync::source::Result<Self> {
+            if let Some(started) = self.started.lock().take() {
+                started.send_lossy(());
+            }
+            future::pending().await
+        }
+    }
+
+    /// Stopping the actor drops its in-flight serves, so their snapshots stop holding the
+    /// database's storage open.
+    #[test]
+    fn stopping_releases_in_flight_snapshots() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = db_config("stopped_serve");
+            let db = TestDb::init(context.child("db"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let (db, snapshot) = db.snapshot().await.unwrap();
+            drop(db);
+
+            // Queue a serve of a stalled source that holds the only snapshot.
+            let (started_tx, started) = oneshot::channel();
+            let publication_context = context.child("publication");
+            let (mut publisher, subscriber) = Publisher::new(&publication_context);
+            publisher.publish(
+                Height::zero(),
+                Arc::new(StalledSource {
+                    _snapshot: snapshot,
+                    started: Mutex::new(Some(started_tx)),
+                }),
+            );
+            let (mut actor, _mailbox) =
+                Actor::new(context.child("actor"), test_config(), subscriber);
+            let (response_tx, response_rx) = oneshot::channel();
+            actor.handle_produce(test_request_at(Location::new(1)), response_tx);
+            drop(publisher);
+
+            // Only the serve holds the snapshot, and it keeps the storage open.
+            let Err(err) = TestDb::init(context.child("blocked"), cfg.clone(), None).await else {
+                panic!("reopen must fail while a serve holds a snapshot");
+            };
+            assert!(
+                format!("{err:?}").contains("BlobAlreadyOpen"),
+                "the snapshot must keep the blob open: {err:?}"
+            );
+
+            // Start the actor on a simulated network and wait for the serve to run.
+            let peer = ed25519::PrivateKey::from_seed(1).public_key();
+            let (network, oracle) = Network::new_with_peers(
+                context.child("network"),
+                commonware_p2p::simulated::Config {
+                    max_size: 1 << 16,
+                    max_peers_per_set: NZUsize!(1),
+                    disconnect_on_block: true,
+                    tracked_peer_sets: NZUsize!(1),
+                },
+                [peer.clone()],
+            )
+            .await;
+            network.start();
+            let net = oracle
+                .control(peer)
+                .register(0, Quota::per_second(NZU32!(100)))
+                .await
+                .unwrap();
+            let handle = actor.start(net);
+            started.await.expect("the serve must start");
+
+            // Stopping the actor drops the serve, so the reopen succeeds.
+            handle.abort();
+            let _ = handle.await;
+            assert!(response_rx.await.is_err());
+            TestDb::init(context.child("reopened"), cfg, None)
+                .await
+                .unwrap();
+        });
+    }
+
     #[test]
     fn produce_rejects_request_above_max_serve_ops() {
         deterministic::Runner::default().start(|context| async move {
-            // Attach a usable database so the configured request bound is the only rejection cause.
-            let (mut actor, _mailbox) = TestActor::new(context.child("actor"), test_config(None));
+            // Publish a usable source so the configured request bound is the only rejection cause.
+            let (_publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), None, test_config());
             let db = init_db(context.child("resolver_db"), "resolver-unbounded-max-ops").await;
-            let size = db.read().await.bounds().end;
-            let mut resolver = RecordingResolver::default();
-            actor.handle_mailbox_message(&mut resolver, mailbox::Message::AttachDatabase(db));
+            let size = db.db.read().await.bounds().end;
+            let mut publisher = _publisher;
+            publisher.publish(Height::zero(), db);
 
             // Oversized requests must release their response channel before starting a read.
             let request = Request::Operations {
@@ -1004,7 +1356,7 @@ mod tests {
     #[test]
     fn get_operations_registers_each_caller_and_cancels_exact_ids() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
 
@@ -1051,7 +1403,7 @@ mod tests {
     #[test]
     fn completed_request_cleanup_preserves_new_subscriber() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let mut fetch = Box::pin(mailbox.serve(request));
@@ -1095,7 +1447,7 @@ mod tests {
     #[test]
     fn canceled_mailbox_request_is_skipped_before_registration() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let mut fetch = Box::pin(mailbox.serve(request));
@@ -1149,7 +1501,8 @@ mod tests {
                     priority_responses: false,
                 },
             );
-            let (mut actor, mailbox) = TestActor::new(context.child("actor"), test_config(None));
+            let (_publisher, mut actor, mailbox) =
+                test_actor(context.child("actor"), None, test_config());
             let request = test_request_at(Location::new(1));
 
             // Queue the fetch and its exact cancellation before the resolver starts.
@@ -1194,7 +1547,7 @@ mod tests {
     #[test]
     fn partial_caller_cancellation_preserves_live_subscriber() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let (canceled, canceled_rx) = mpsc::channel(1);
@@ -1233,7 +1586,7 @@ mod tests {
     #[test]
     fn request_id_exhaustion_precedes_submission() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let (existing, _existing_rx) = mpsc::channel(1);
@@ -1267,7 +1620,7 @@ mod tests {
     #[test]
     fn malformed_or_mismatched_delivery_preserves_waiting_caller() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = Request::Boundary {
                 size: Location::new(1),
@@ -1302,7 +1655,7 @@ mod tests {
     #[test]
     fn cancel_reopens_with_new_id_and_stale_delivery_cannot_drain_it() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let (old, old_rx) = mpsc::channel(1);
@@ -1363,7 +1716,7 @@ mod tests {
     #[test]
     fn delivery_without_live_recipient_is_unjudged() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let (response, receiver) = mpsc::channel(1);
@@ -1390,7 +1743,7 @@ mod tests {
         #[case] first_to_reject: usize,
     ) {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let (mut actor, mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let mut first = Box::pin(mailbox.serve(request));
@@ -1467,7 +1820,7 @@ mod tests {
     #[test]
     fn abandoned_fanout_is_unjudged_and_retracts_every_subscriber() {
         deterministic::Runner::default().start(|context| async move {
-            let (mut actor, _mailbox) = TestActor::new(context, test_config(None));
+            let (_publisher, mut actor, _mailbox) = test_actor(context, None, test_config());
             let mut resolver = RecordingResolver::default();
             let request = test_request_at(Location::new(1));
             let mut receivers = Vec::new();
@@ -1497,7 +1850,7 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             // Distinct response sizes identify the request each reply belongs to.
             let db = init_seeded_db(context.child("resolver_db"), "concurrent-serves").await;
-            let size = db.read().await.bounds().end;
+            let size = db.db.read().await.bounds().end;
             let requests = [
                 test_request_at(size),
                 Request::Operations {
@@ -1512,10 +1865,11 @@ mod tests {
             assert_ne!(expected[0], expected[1]);
 
             // Block both reads so the second request arrives while the first is still pending.
-            let mut config = test_config(Some(db.clone()));
+            let mut config = test_config();
             config.mailbox_size = NZUsize!(1);
-            let (slot, database) = db.write().await;
-            let (mut actor, _mailbox) = TestActor::new(context.child("actor"), config);
+            let guard = db.db.write().await;
+            let (_publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), Some(db.clone()), config);
             let mut responses = requests.map(|request| {
                 let (response, receiver) = oneshot::channel();
                 actor.handle_produce(request, response);
@@ -1530,7 +1884,7 @@ mod tests {
             });
 
             // Restore database access before asserting, then finish both outstanding reads.
-            slot.put(database);
+            drop(guard);
             assert!(reads_pending);
             assert!(
                 replies_pending,
@@ -1550,11 +1904,11 @@ mod tests {
     fn failed_serve_does_not_block_another_request() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let db = init_seeded_db(context.child("resolver_db"), "failed-serve").await;
-            let size = db.read().await.bounds().end;
+            let size = db.db.read().await.bounds().end;
             let request = test_request_at(size);
             let expected = expected_payload(&db, request).await;
-            let (mut actor, _mailbox) =
-                TestActor::new(context.child("actor"), test_config(Some(db)));
+            let (_publisher, mut actor, _mailbox) =
+                test_actor(context.child("actor"), Some(db), test_config());
 
             // Queue an unavailable history beside a request the database can serve.
             let (failed_tx, failed_rx) = oneshot::channel();
@@ -1578,8 +1932,8 @@ mod tests {
             // Distinct request types keep the two reads from being coalesced.
             const PREFIX: &str = "concurrent_serves_live";
             let pair_context = context.child(PREFIX);
-            let pair = spawn_live_pair(&pair_context, PREFIX).await;
-            let size = pair.databases[0].read().await.bounds().end;
+            let mut pair = spawn_live_pair(&pair_context, PREFIX).await;
+            let size = pair.databases[0].db.read().await.bounds().end;
             let request_1 = test_request_at(size);
             let request_2 = Request::Boundary {
                 size,
@@ -1589,14 +1943,16 @@ mod tests {
             let expected_2 = expected_payload(&pair.databases[1], request_2).await;
             let peer_expected = expected_payload(&pair.databases[1], request_1).await;
 
-            // Keep one peer's database unavailable while the other peer requests its data.
-            let (slot, database) = pair.databases[0].write().await;
+            // Keep one peer's database unavailable while the other peer requests its data, until
+            // that request enters the blocked source.
+            let guard = pair.databases[0].db.write().await;
+            let entered = pair.databases[0].next_serve();
             let blocked_1 = pair.mailboxes[1].serve(request_1);
             futures::pin_mut!(blocked_1);
-            assert!(futures::poll!(blocked_1.as_mut()).is_pending());
-            wait_for_fetches(&context, &pair.metrics[1], 1).await;
-            context.sleep(Duration::from_millis(5)).await;
-            assert!(blocked_1.as_mut().now_or_never().is_none());
+            select! {
+                _ = blocked_1.as_mut() => panic!("the serve must wait for the blocked source"),
+                entered = entered => entered.expect("the serve must enter the blocked source"),
+            }
 
             // The busy actor must still fetch data from the other peer.
             let (response, feedback) = select! {
@@ -1608,8 +1964,8 @@ mod tests {
             assert_operations_response(&response, request_1, &peer_expected);
             feedback.unwrap().accept();
 
-            // A newly attached database can serve a second request while the first read waits.
-            pair.mailboxes[0].attach_database(pair.databases[1].clone());
+            // A newly published source can serve a second request while the first read waits.
+            pair.publishers[0].publish(Height::zero(), pair.databases[1].clone());
             let response_2 = select! {
                 result = pair.mailboxes[1].serve(request_2) => Some(result),
                 _ = context.sleep(Duration::from_secs(1)) => None,
@@ -1617,7 +1973,7 @@ mod tests {
             let first_pending = blocked_1.as_mut().now_or_never().is_none();
 
             // Restore access before asserting. The first read must use its original database.
-            slot.put(database);
+            drop(guard);
             let (response_2, feedback) = response_2
                 .expect("a pending read blocked another serve")
                 .unwrap();
@@ -1642,7 +1998,7 @@ mod tests {
             const PREFIX: &str = "coalesced_same_key_live";
             let pair_context = context.child(PREFIX);
             let pair = spawn_live_pair(&pair_context, PREFIX).await;
-            let size = pair.databases[1].read().await.bounds().end;
+            let size = pair.databases[1].db.read().await.bounds().end;
             let request = test_request_at(size);
             let expected = expected_payload(&pair.databases[1], request).await;
 
@@ -1669,7 +2025,7 @@ mod tests {
             const PREFIX: &str = "pending_feedback_live";
             let pair_context = context.child(PREFIX);
             let pair = spawn_live_pair(&pair_context, PREFIX).await;
-            let size = pair.databases[0].read().await.bounds().end;
+            let size = pair.databases[0].db.read().await.bounds().end;
             let request = test_request_at(size);
             let boundary = Request::Boundary {
                 size,
@@ -1711,12 +2067,12 @@ mod tests {
             let feedback = feedback.unwrap();
 
             // Shutdown must release both a held receipt and a fetch waiting on peer storage.
-            let (slot, database) = pair.databases[1].write().await;
+            let guard = pair.databases[1].db.write().await;
             let mut waiting = Box::pin(pair.mailboxes[0].serve(boundary));
             assert!(futures::poll!(waiting.as_mut()).is_pending());
             wait_for_fetches(&context, &pair.metrics[0], 4).await;
             shutdown_actors(&context, PREFIX, pair.handles).await;
-            slot.put(database);
+            drop(guard);
             assert!(waiting.await.is_err());
             assert!(feedback.reject().await.is_none());
         });
@@ -1729,7 +2085,7 @@ mod tests {
                 let prefix = if accept { "late_accept" } else { "late_cancel" };
                 let pair_context = context.child(prefix);
                 let pair = spawn_live_pair(&pair_context, prefix).await;
-                let size = pair.databases[1].read().await.bounds().end;
+                let size = pair.databases[1].db.read().await.bounds().end;
                 let request = test_request_at(size);
                 let expected = expected_payload(&pair.databases[1], request).await;
                 let (_, first) = pair.mailboxes[0].serve(request).await.unwrap();
@@ -1750,7 +2106,7 @@ mod tests {
 
                 // With the peer database locked, only the resolver's cached bytes can finish
                 // the late call. Restore the database before asserting the bounded result.
-                let (slot, database) = pair.databases[1].write().await;
+                let guard = pair.databases[1].db.write().await;
                 if accept {
                     first.unwrap().accept();
                 } else {
@@ -1760,7 +2116,7 @@ mod tests {
                     result = late => Some(result),
                     _ = context.sleep(Duration::from_secs(1)) => None,
                 };
-                slot.put(database);
+                drop(guard);
                 let (response, feedback) = result
                     .expect("late subscriber did not receive the cached response")
                     .unwrap();
@@ -1777,8 +2133,14 @@ mod tests {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             const PREFIX: &str = "multiple_batches_live";
             let pair_context = context.child(PREFIX);
-            let pair = spawn_live_pair(&pair_context, PREFIX).await;
-            let (slot, database) = pair.databases[1].write().await;
+            let client = init_db(pair_context.child("client"), "multiple-batches-client").await;
+            let database = TestDb::init(
+                pair_context.child("source"),
+                db_config("multiple-batches-source"),
+                None,
+            )
+            .await
+            .unwrap();
             let mut batch = database.new_batch();
             for index in 0u64..16 {
                 let key = Sha256::hash(&[b"key", &index.to_be_bytes()]);
@@ -1792,7 +2154,13 @@ mod tests {
                 root: database.root(),
                 range: bounds.clone().try_into().unwrap(),
             };
-            slot.put(database);
+            let pair = spawn_connected_pair(
+                &pair_context,
+                [client, GatedSource::new("source", database)],
+                (),
+                TestOp::SIZE,
+            )
+            .await;
 
             // Small fetch and apply batches exercise repeated source polling between journal
             // writes, with several candidate responses allowed to wait in parallel.
@@ -1886,7 +2254,10 @@ mod tests {
             .await;
             let pair = spawn_connected_pair(
                 &pair_context,
-                [Shared::new("client", client), Shared::new("source", source)],
+                [
+                    GatedSource::new("client", client),
+                    GatedSource::new("source", source),
+                ],
                 variable_codec_config(MAX_VALUE_SIZE),
                 max_variable_operation_size(MAX_VALUE_SIZE),
             )
@@ -1954,7 +2325,10 @@ mod tests {
             .await;
             let pair = spawn_connected_pair(
                 &pair_context,
-                [Shared::new("client", client), Shared::new("source", source)],
+                [
+                    GatedSource::new("client", client),
+                    GatedSource::new("source", source),
+                ],
                 variable_codec_config(MAX_VALUE_SIZE),
                 max_variable_operation_size(MAX_VALUE_SIZE + 1),
             )
@@ -2027,8 +2401,8 @@ mod tests {
             let bad_db = init_seeded_db(test_context.child("bad_db"), "f7-bad").await;
             let good_db = init_seeded_db(test_context.child("good_db"), "f7-good").await;
             let target = {
-                let bad_db = bad_db.read().await;
-                let good_db = good_db.read().await;
+                let bad_db = bad_db.db.read().await;
+                let good_db = good_db.db.read().await;
                 assert_eq!(bad_db.bounds(), good_db.bounds());
                 assert_ne!(bad_db.root(), good_db.root());
                 sync::Target {
@@ -2039,6 +2413,7 @@ mod tests {
 
             let mut manager = oracle.manager();
             let mut handles = Vec::new();
+            let mut publishers = Vec::new();
             for (label, peer, database) in [
                 ("actor_0", bad.clone(), bad_db),
                 ("actor_1", good.clone(), good_db),
@@ -2048,12 +2423,15 @@ mod tests {
                     .register(0, Quota::per_second(NZU32!(1_000)))
                     .await
                     .unwrap();
-                let (actor, _mailbox) = Actor::<_, _, _, _, mmr::Family, TestDb>::new(
+                let publication_context = test_context.child(label).child("publication");
+                let (mut publisher, subscriber) = Publisher::new(&publication_context);
+                publisher.publish(Height::zero(), database);
+                publishers.push(publisher);
+                let (actor, _mailbox) = Actor::<_, _, _, _, mmr::Family, _, _>::new(
                     test_context.child(label),
                     Config {
                         peer_provider: manager.clone(),
                         blocker: control,
-                        database: Some(database),
                         operation_codec_config: (),
                         mailbox_size: NZUsize!(16),
                         me: Some(peer),
@@ -2063,6 +2441,7 @@ mod tests {
                         priority_requests: false,
                         priority_responses: false,
                     },
+                    subscriber,
                 );
                 handles.push(actor.start(net));
             }
@@ -2073,12 +2452,13 @@ mod tests {
                 .register(0, Quota::per_second(NZU32!(1_000)))
                 .await
                 .unwrap();
-            let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, TestDb>::new(
+            let publication_context = test_context.child("client_publication");
+            let (_publisher, subscriber) = Publisher::<GatedSource>::new(&publication_context);
+            let (actor, mailbox) = Actor::<_, _, _, _, mmr::Family, _, _>::new(
                 test_context.child("actor_2"),
                 Config {
                     peer_provider: manager.clone(),
                     blocker: control,
-                    database: None,
                     operation_codec_config: (),
                     mailbox_size: NZUsize!(16),
                     me: Some(client.clone()),
@@ -2088,6 +2468,7 @@ mod tests {
                     priority_requests: false,
                     priority_responses: false,
                 },
+                subscriber,
             );
             let metrics = actor.metrics.clone();
             handles.push(actor.start(net));
