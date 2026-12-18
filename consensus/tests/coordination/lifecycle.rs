@@ -516,7 +516,7 @@ fn recover_from_only_holder(last: u64) {
         .await
         .unwrap();
         // D takes the first turn. A must get the next one. With two
-        // gaps, the second round must request height 1 from both A and D.
+        // gaps, the driver must also try D again even if the cursors coincide.
         let peers = &committee.participants[..];
         assert_eq!(&outbound.requests[..4], peers);
         let expected = if last == 1 { &peers[..1] } else { peers };
@@ -791,6 +791,11 @@ fn accepting_a_proof_releases_the_queued_turn_before_a_slow_execution_read() {
 
 #[test]
 fn a_refused_request_keeps_its_turn_for_the_next_peer() {
+    retry_after_refusal(false);
+    retry_after_refusal(true);
+}
+
+fn retry_after_refusal(expires: bool) {
     runner().start(|mut context| async move {
         let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
         let cap = budget(&context);
@@ -806,9 +811,16 @@ fn a_refused_request_keeps_its_turn_for_the_next_peer() {
             &committee.verifier,
         );
         let mut rng = context.child("client");
+        let retry = stream::once(async {
+            commonware_runtime::utils::reschedule().await;
+            Packet::Retry
+        });
+        let packets = stream::iter([Packet::Retry])
+            .chain(retry.take(usize::from(expires)))
+            .chain(stream::iter([Packet::Closed]));
         let mut drive = Box::pin(
             Exchange {
-                packets: stream::iter([Packet::Retry, Packet::Closed]),
+                packets,
                 outbound: &mut client,
                 strategy: Sequential,
             }
@@ -824,6 +836,9 @@ fn a_refused_request_keeps_its_turn_for_the_next_peer() {
         assert!(futures::poll!(&mut drive).is_pending());
 
         // Queue another exchange while the first send is in flight.
+        if expires {
+            context.sleep(Duration::from_millis(30)).await;
+        }
         let (mut waiter, _) = link(&context, cap, None, 15);
         let mut waiting = History::new(
             EPOCH,
@@ -832,22 +847,30 @@ fn a_refused_request_keeps_its_turn_for_the_next_peer() {
             &committee.verifier,
         );
         let store = archive(&context, 1).await;
-        let mut other = std::pin::pin!(
+        let mut waiter_rng = context.child("waiter");
+        let mut other = Box::pin(
             Exchange {
                 packets: stream::iter([Packet::Retry]).chain(stream::pending()),
                 outbound: &mut waiter,
                 strategy: Sequential,
             }
             .drive(
-                &mut context,
+                &mut waiter_rng,
                 &mut waiting,
                 store,
                 |_| ready(None),
                 stream::pending(),
-                |_| false
-            )
+                |_| false,
+            ),
         );
         assert!(futures::poll!(&mut other).is_pending());
+        if expires {
+            // The client's lease expired, but the waiter still has its turn.
+            // The next retry must start with the untried second peer.
+            context.sleep(Duration::from_millis(30)).await;
+            assert!(futures::poll!(&mut drive).is_pending());
+            drop(other);
+        }
         assert!(matches!(
             drive.await,
             Err(commonware_consensus::aggregation::driver::Error::Closed)
