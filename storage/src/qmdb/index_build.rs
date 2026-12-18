@@ -241,8 +241,17 @@ struct Record {
 }
 
 impl Record {
-    /// Bits of a record's address that hold its offset in its block. The rest hold the block.
-    const OFFSET_BITS: u32 = 40;
+    /// A record too large for the offset range starts at byte zero in its own block.
+    ///
+    /// ```text
+    /// | block (32 bits) | byte offset (32 bits) |
+    /// ```
+    #[cfg(not(test))]
+    const OFFSET_BITS: u32 = u32::BITS;
+
+    // Exercise the offset limit with a key that fits in a small test log.
+    #[cfg(test)]
+    const OFFSET_BITS: u32 = u16::BITS;
 
     /// The address of the record at `offset` in the bucket's `block`th block.
     fn at(block: usize, offset: usize) -> u64 {
@@ -614,10 +623,9 @@ impl<R> Buckets<R> {
         self.spare.lock().push(staged);
     }
 
-    /// Move the records in `stage`, whole records, into `bucket`, leaving `stage` empty. As many
-    /// leading records as fit whole fill the room left in the bucket's last block, and the rest
-    /// start a new block.
+    /// Move whole records from `stage` into `bucket`, filling the last block first.
     fn append(&self, bucket: usize, stage: &mut Stage) {
+        // Fill the last block without splitting a record.
         let (min, max) = core::mem::replace(&mut stage.prefixes, (u64::MAX, 0));
         let mut bucket = self.buckets[bucket].lock();
         let records = &mut bucket.records;
@@ -629,10 +637,16 @@ impl<R> Buckets<R> {
             block.extend_from_slice(fits);
             rest = more;
         }
-        if !rest.is_empty() {
-            let mut block = Vec::with_capacity(BLOCK_BYTES.max(rest.len()));
-            block.extend_from_slice(rest);
+
+        // Give an oversized record its own block. Distribution can move it ahead of
+        // smaller records whose new offsets would no longer fit in a sort address.
+        while !rest.is_empty() {
+            let capacity = BLOCK_BYTES.max(self.layout.key_span(rest, 0).end);
+            let (fits, more) = rest.split_at(self.layout.fitting(rest, capacity));
+            let mut block = Vec::with_capacity(capacity);
+            block.extend_from_slice(fits);
             records.blocks.push(block);
+            rest = more;
         }
         stage.records.clear();
     }
@@ -1741,6 +1755,19 @@ mod tests {
     }
 
     #[test]
+    fn test_build_oversized_record_after_short_key() {
+        // The first key and its two-byte header leave one byte free. The next two records
+        // flush together. Within one block, distribution would move the long record ahead
+        // of the short one and push the short record past the offset limit.
+        check_builds(vec![
+            TestOp::Update(vec![2; BLOCK_BYTES - 3]),
+            TestOp::Update(vec![0; 32]),
+            TestOp::Update(vec![1; 1 << Record::OFFSET_BITS]),
+            TestOp::Commit,
+        ]);
+    }
+
+    #[test]
     fn test_build_key_lengths() {
         // Keys from empty to longer than a one-byte length holds, many of them prefixes of
         // others. Half crowd into a few partitions, which one bucket holds. The rest are short and
@@ -1773,10 +1800,8 @@ mod tests {
 
     #[test]
     fn test_bucket_blocks_hold_whole_records() {
-        // Appends fill the room left in a bucket's last block with as many leading records as fit
-        // whole and start another block with the rest, and a batch larger than a block starts one
-        // of its own size. The blocks give back every record in the order it was appended, each
-        // within one block, and the bucket keeps the smallest and largest key prefix.
+        // Each block holds whole records in append order. The bucket keeps the smallest
+        // and largest key prefix across all blocks.
         let layout = Layout {
             partition_of: |_| 0,
             per_bucket: 1,
