@@ -58,6 +58,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
+commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-invariants.workspace = true
 
 [[test]]
@@ -340,6 +341,14 @@ required-features = ["base"]
 [[bin]]
 name = "exp_simplex_cert_mock_blackout"
 path = "fuzz_targets/exp_simplex_cert_mock_blackout.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
+name = "exp_simplex_wots_c_blackout"
+path = "fuzz_targets/exp_simplex_wots_c_blackout.rs"
 test = false
 doc = false
 bench = false

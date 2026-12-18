@@ -160,3 +160,31 @@ path = "fuzz_targets/simplex_fn_dsa_twin.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "simplex_wots_c"
+path = "fuzz_targets/simplex_wots_c.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_wots_c_twin"
+path = "fuzz_targets/simplex_wots_c_twin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_slh_dsa"
+path = "fuzz_targets/simplex_slh_dsa.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_slh_dsa_twin"
+path = "fuzz_targets/simplex_slh_dsa_twin.rs"
+test = false
+doc = false
+bench = false
