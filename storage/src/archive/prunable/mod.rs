@@ -133,13 +133,16 @@
 //!
 //! All reads (by index or key) first read the index entry from the index journal to get the
 //! value location (offset and size), then read the value from the value blob. The index journal
-//! uses a page cache for caching, so hot entries are served from memory. Values are read directly
-//! from disk without caching to avoid polluting the page cache with large values.
+//! uses a page cache for caching, so hot entries are served from memory. Values are read from disk
+//! without the page cache to avoid polluting it with large values. An archive given a
+//! [ValueCache](crate::journal::segmented::value_cache::ValueCache) with
+//! [Archive::set_value_cache] serves the values it holds from memory.
 //!
 //! # Reading While Writing
 //!
 //! Use [Archive::reader] to read by index while the owner writes. The [Reader] sees flushed entries
 //! as soon as the archive publishes them. Reads of the same cold index page can share one fetch.
+//! Readers and prepared reads share the archive's value cache.
 //!
 //! [Archive::prepare_read_by_key] and [Archive::prepare_read_by_index] select a record without
 //! starting I/O. The returned future can read it even if the owner prunes it before the first poll.

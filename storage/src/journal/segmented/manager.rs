@@ -380,6 +380,11 @@ impl<E: Storage + Metrics, F: BufferFactory<E::Blob>> Manager<E, F> {
         Ok(self.blobs.get(&section))
     }
 
+    /// Get mutable references to the open section buffers.
+    pub fn buffers_mut(&mut self) -> impl Iterator<Item = &mut F::Buffer> {
+        self.blobs.values_mut()
+    }
+
     /// Get a mutable reference to a blob, creating it if it doesn't exist.
     pub async fn get_or_create(&mut self, section: u64) -> Result<&mut F::Buffer, Error> {
         self.prune_guard(section)?;

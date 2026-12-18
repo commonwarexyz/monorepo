@@ -2,7 +2,7 @@ use crate::{
     Context,
     archive::{Error, Identifier, immutable::Config},
     freezer::{self, Checkpoint, Cursor, Freezer},
-    journal::segmented::glob,
+    journal::segmented::{glob, value_cache::ValueCache},
     metadata::{self, Metadata},
     ordinal::{self, Ordinal},
     view::{Latest, Publisher},
@@ -529,6 +529,15 @@ impl<E: Context, K: Array, V: CodecShared> Archive<E, K, V> {
             gets: self.0.gets.metric().clone(),
             has: self.0.has.metric().clone(),
         }
+    }
+
+    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
+    /// Replaces any cache set before, dropping the values cached there. [Self::reader] may read
+    /// values flushed before the cache is set without it.
+    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
+        self.0.freezer.set_value_cache(cache);
     }
 }
 
