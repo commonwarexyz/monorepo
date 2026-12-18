@@ -26,8 +26,8 @@
 //! [`catch_unwind`](std::panic::catch_unwind).
 //!
 //! With `panic = "unwind"`, a task can catch a panic around isolated application work whose
-//! state it can safely discard. Return a `Result` to report the failure. Awaiting a [`Handle`]
-//! only receives the task's result. It cannot catch a panic in the spawned task.
+//! state it can safely discard. Return a `Result` to report the failure. A catch around
+//! awaiting a [`Handle`] cannot intercept a panic in the spawned task.
 //!
 //! - **Tokio and io_uring** abort the process if a panic escapes construction, polling or
 //!   destruction of the root or an admitted task. This covers synchronous task factories,
@@ -35,10 +35,11 @@
 //!   shutdown, and results the runtime cannot deliver. The same rule applies to ordinary,
 //!   blocking and dedicated tasks, even if their handles were dropped. An unwind escaping
 //!   a Commonware worker or its internal jobs also aborts the process.
-//! - **Deterministic** lets an uncaught root or child panic unwind out of the run. A test
-//!   can use `#[should_panic]` or catch around the whole run. The failed run produces no
-//!   checkpoint and cannot be resumed. Use `Host::crash` and `Host::restart` to simulate
-//!   one host failing while its peers continue.
+//! - **Deterministic** lets an uncaught panic unwind out of the run by default. With
+//!   [`with_catch_panics(true)`](deterministic::Config::with_catch_panics), a panic
+//!   while polling a spawned task resolves its handle with [`Error::Exited`] and the
+//!   simulation continues. A root panic always fails the run. A failed run produces
+//!   no checkpoint.
 //!
 //! These guarantees apply where Commonware calls the task or job. They exclude raw
 //! `tokio::spawn` tasks, independent executors, and values already delivered to callers.
@@ -211,6 +212,9 @@ stability_scope!(BETA {
     /// Errors that can occur when interacting with the runtime.
     #[derive(Error, Debug, Clone)]
     pub enum Error {
+        /// A simulation caught a panic while polling a spawned task.
+        #[error("exited")]
+        Exited,
         /// The resource is closed. Network and storage operations return this
         /// error when the runtime revokes the local handle.
         #[error("closed")]

@@ -25,7 +25,7 @@ use tokio::task::coop::{Unconstrained, unconstrained};
 ///
 /// Handles returned by [`crate::Spawner::spawn`] abort the spawned task. Completion handles only
 /// stop waiting when aborted, resolving to [`Error::Aborted`], and do not cancel the underlying
-/// work. A spawned task's panic is never delivered through its handle.
+/// work. A simulation configured to catch task panics reports them as [`Error::Exited`].
 /// See the [panic policy](crate#panics).
 pub struct Handle<T>
 where
@@ -43,7 +43,7 @@ where
     T: Send + 'static,
 {
     Task {
-        receiver: oneshot::Receiver<T>,
+        receiver: oneshot::Receiver<Result<T, Error>>,
         abort_handle: AbortHandle,
         metric: MetricHandle,
     },
@@ -181,6 +181,20 @@ where
     where
         F: Future<Output = T> + Send + 'static,
     {
+        Self::init_with(create, metric, tree, Ok)
+    }
+
+    /// Convert the task's output to its handle result after the future has been dropped.
+    #[inline(always)]
+    pub(crate) fn init_with<F>(
+        create: impl FnOnce() -> F,
+        metric: MetricHandle,
+        tree: Arc<Tree>,
+        finish: impl FnOnce(F::Output) -> Result<T, Error>,
+    ) -> (impl Future<Output = ()>, Self)
+    where
+        F: Future + Send + 'static,
+    {
         // Cover synchronous construction as well as cancellation before the first poll.
         let guard = TaskGuard {
             tree,
@@ -218,7 +232,7 @@ where
             let result = Abortable::task(cell, abort_registration).await;
 
             if let Ok(output) = result {
-                let _ = sender.send(output);
+                let _ = sender.send(finish(output));
             }
         };
 
@@ -514,7 +528,7 @@ where
         match &mut self.state {
             HandleState::Task { receiver, .. } => Pin::new(receiver)
                 .poll(cx)
-                .map(|result| result.map_err(|_| Error::Closed)),
+                .map(|result| result.unwrap_or(Err(Error::Closed))),
             HandleState::Completion { future, .. } => Pin::new(future)
                 .poll(cx)
                 .map(|result| result.unwrap_or(Err(Error::Aborted))),

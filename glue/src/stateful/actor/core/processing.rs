@@ -2906,17 +2906,30 @@ mod tests {
         });
     }
 
-    /// The application runs in a child task. Its panic must fail the whole run.
-    #[test]
-    #[should_panic(expected = "injected build panic")]
-    fn application_build_panic_fails_run() {
-        deterministic::Runner::default().start(|context| async move {
+    /// A caught child panic still takes down the actor if the caller leaves before
+    /// the actor observes the completed task.
+    #[rstest::rstest]
+    #[case::retained(false, false)]
+    #[case::left(true, false)]
+    #[case::last_sender(true, true)]
+    fn caller_drop_does_not_hide_completed_build_panic(
+        #[case] cancelled: bool,
+        #[case] close: bool,
+    ) {
+        let runner =
+            deterministic::Runner::new(deterministic::Config::new().with_catch_panics(true));
+        runner.start(|context| async move {
+            let (started, entered) = oneshot::channel();
+            let started = Mutex::new(Some(started));
             let app = TestApp::default().with_build_hook(move || {
+                started.lock().take().unwrap().send(()).unwrap();
                 panic!("injected build panic");
             });
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "build-failure", app, test_databases()).await;
 
+            // Stop polling the actor as soon as the child has panicked.
+            let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
             let genesis = TestBlock::new(0, 0);
             let mut proposal = Box::pin(mailbox.propose(
                 (
@@ -2927,7 +2940,23 @@ mod tests {
                 (),
             ));
             assert!(poll!(&mut proposal).is_pending());
-            processing.run().await;
+            select! {
+                _ = entered => {},
+                _ = &mut actor => panic!("build must start before the actor exits"),
+            }
+            assert_eq!(application_tasks(&context), (1, 0));
+
+            // The actor must surface the completed failure whichever caller remains.
+            if cancelled {
+                drop(proposal);
+                if close {
+                    drop(mailbox);
+                }
+            }
+            assert!(
+                matches!(poll!(&mut actor), Poll::Ready(Err(_))),
+                "actor must surface a completed application panic"
+            );
         });
     }
 
@@ -5578,41 +5607,35 @@ mod tests {
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
     fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
-        let mut observed = None;
-        let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let observed = &mut observed;
-            deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-                // Park the actor with a live barrier and no messages.
-                let (mut mailbox, control, _subscriber, _marshal, actor) =
-                    spawn_processing(&context, "flush-race", None).await;
-                let one = TestBlock::new(1, 1);
-                let (ack, receipt) = Exact::handle();
-                let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
-                let flush = control.next_flush().await;
+        let config = deterministic::Config::new()
+            .with_timeout(Some(Duration::from_secs(10)))
+            .with_catch_panics(true);
+        deterministic::Runner::new(config).start(|context| async move {
+            // Park the actor with a live barrier and no messages.
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "flush-race", None).await;
+            let one = TestBlock::new(1, 1);
+            let (ack, receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
+            let flush = control.next_flush().await;
 
-                // Schedule both events before the actor runs again.
-                let mut shutdown = std::pin::pin!(context.child("stop").stop(0, None));
-                let (next, _receipt) = Exact::handle();
-                if stop {
-                    assert!(poll!(&mut shutdown).is_pending());
-                } else if report {
-                    let _ =
-                        mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
-                } else {
-                    drop(mailbox);
-                }
-                flush.send(Err(RuntimeError::WriteFailed)).unwrap();
+            // Schedule both events before the actor runs again.
+            let mut shutdown = std::pin::pin!(context.child("stop").stop(0, None));
+            let (next, _receipt) = Exact::handle();
+            if stop {
+                assert!(poll!(&mut shutdown).is_pending());
+            } else if report {
+                let _ = mailbox.report(Update::Block(digested(TestBlock::child(&one, 2)), next));
+            } else {
+                drop(mailbox);
+            }
+            flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
-                *observed = Some((control, receipt));
-                let _ = actor.await;
-            });
-        }))
-        .expect_err("a ready flush failure must fail the run");
-        let message = failure.downcast_ref::<String>().unwrap();
-        assert!(message.contains("database sync failed"), "{message}");
-        let (control, receipt) = observed.unwrap();
-        assert_eq!(control.applied.load(Ordering::Relaxed), 1);
-        assert!(receipt.now_or_never().unwrap().is_err());
+            // No further mutation or acknowledgement may pass the failure.
+            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            assert_eq!(control.applied.load(Ordering::Relaxed), 1);
+            assert!(receipt.await.is_err());
+        });
     }
 
     /// A flush can spend the last task budget unit between two ready writes.

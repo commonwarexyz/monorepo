@@ -7,22 +7,15 @@ use super::{
     tracker::FinalizationUpdate,
 };
 use commonware_p2p::simulated::{Link, Oracle};
-use commonware_runtime::{AbortOnDrop, Handle, Spawner as _, Supervisor as _, deterministic};
-use commonware_utils::{channel::mpsc, sync::Mutex};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    net::Ipv6Addr,
-    sync::Arc,
-};
+use commonware_runtime::{Handle, Supervisor as _, deterministic};
+use commonware_utils::channel::mpsc;
+use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 /// Manages running validators and their engines.
 ///
 /// Handles starting, crashing, and restarting individual nodes.
 pub struct Team<D: EngineDefinition> {
-    /// Isolated storage and supervision for sync-failure scenarios.
-    isolation: Option<Isolation<D::Name>>,
-
     /// Engine definition shared by every validator init and restart.
     definition: D,
 
@@ -39,82 +32,16 @@ pub struct Team<D: EngineDefinition> {
     restart_counts: BTreeMap<D::Name, u32>,
 }
 
-struct Isolation<N> {
-    world: deterministic::World,
-    hosts: BTreeMap<N, deterministic::Host>,
-    watchers: BTreeMap<N, AbortOnDrop<()>>,
-    faults: Arc<Mutex<Faults<N>>>,
-}
-
-// A property check can suspend the plan while a schedule changes the fault
-// policy or a watcher crashes a validator. Both must take effect immediately.
-struct Faults<N> {
-    config: deterministic::FaultConfig,
-    live: BTreeMap<N, (u32, deterministic::storage::Oracle)>,
-    crashes: u64,
-}
-
 impl<D: EngineDefinition> Team<D> {
     /// Create a new team with the given participants.
     pub const fn new(definition: D, participants: Vec<D::Name>) -> Self {
         Self {
-            isolation: None,
             definition,
             participants,
             handles: BTreeMap::new(),
             states: BTreeMap::new(),
             restart_counts: BTreeMap::new(),
         }
-    }
-
-    pub(super) fn isolate(
-        &mut self,
-        world: deterministic::World,
-        config: deterministic::FaultConfig,
-    ) {
-        self.isolation = Some(Isolation {
-            world,
-            hosts: BTreeMap::new(),
-            watchers: BTreeMap::new(),
-            faults: Arc::new(Mutex::new(Faults {
-                config,
-                live: BTreeMap::new(),
-                crashes: 0,
-            })),
-        });
-    }
-
-    pub(super) fn fault_updater(
-        &self,
-        ctx: &deterministic::Context,
-    ) -> impl Fn(deterministic::FaultConfig) + Send + 'static + use<D> {
-        let faults = self.isolation.as_ref().map(|i| i.faults.clone());
-        let shared = ctx.storage();
-        move |config| {
-            let Some(faults) = &faults else {
-                shared.set_config(config);
-                return;
-            };
-            let mut faults = faults.lock();
-            for (_, storage) in faults.live.values() {
-                storage.set_config(config.clone());
-            }
-            faults.config = config;
-        }
-    }
-
-    pub(super) fn sync_crashes(&self) -> u64 {
-        self.isolation
-            .as_ref()
-            .map_or(0, |i| i.faults.lock().crashes)
-    }
-
-    fn active(&self, name: &D::Name) -> bool {
-        self.handles.contains_key(name)
-            && self
-                .isolation
-                .as_ref()
-                .is_none_or(|i| i.faults.lock().live.contains_key(name))
     }
 
     /// Start a single validator. Registers channels, calls init, start.
@@ -139,29 +66,10 @@ impl<D: EngineDefinition> Team<D> {
             .iter()
             .position(|p| p == &name)
             .expect("participant not found");
-        let validator_ctx = if let Some(isolation) = &mut self.isolation {
-            isolation.watchers.remove(&name);
-            isolation.faults.lock().live.remove(&name);
-            let host = if let Some(host) = isolation.hosts.get(&name) {
-                host.restart()
-            } else {
-                let ip = Ipv6Addr::from(index as u128 + 1);
-                let host = isolation.world.host(ip.into());
-                let context = host.context();
-                isolation.hosts.insert(name.clone(), host);
-                context
-            };
-            // The controller awaits initialization inline. Arm sync failures
-            // only once it can service a crash notification.
-            let mut faults = isolation.faults.lock().config.clone();
-            faults.sync_rate = None;
-            host.storage().set_config(faults);
-            host.child("validator")
-        } else {
-            ctx.child("validator")
-        }
-        .with_attribute("index", index)
-        .with_attribute("restart", *restart_count);
+        let validator_ctx = ctx
+            .child("validator")
+            .with_attribute("index", index)
+            .with_attribute("restart", *restart_count);
         *restart_count += 1;
 
         // Register channels
@@ -176,7 +84,6 @@ impl<D: EngineDefinition> Team<D> {
             channels.push(pair);
         }
 
-        let storage = validator_ctx.storage();
         // Init engine
         let (engine, state) = self
             .definition
@@ -191,40 +98,6 @@ impl<D: EngineDefinition> Team<D> {
                 monitor,
             })
             .await;
-
-        if let Some(isolation) = &mut self.isolation {
-            let host = isolation.hosts[&name].clone();
-            let fault = storage.park_on_sync_failure();
-            let incarnation = *restart_count;
-            let faults = isolation.faults.clone();
-            {
-                let mut state = faults.lock();
-                storage.set_config(state.config.clone());
-                state.live.insert(name.clone(), (incarnation, storage));
-            }
-            let validator = name.clone();
-            // A property may be awaiting a reply from the stalled validator.
-            // Crash from an independent task and publish membership and count
-            // together, before any observer can take another snapshot.
-            let watcher = ctx.child("sync_failure").spawn(move |_| async move {
-                if fault.await.is_err() {
-                    return;
-                }
-                {
-                    let mut state = faults.lock();
-                    if !matches!(state.live.get(&validator), Some((n, _)) if *n == incarnation) {
-                        return;
-                    }
-                    state.live.remove(&validator);
-                    state.crashes += 1;
-                }
-                host.crash();
-                info!(target: "simulator", ?validator, "sync failure crashed validator");
-            });
-            isolation
-                .watchers
-                .insert(name.clone(), watcher.abort_on_drop());
-        }
 
         // Start engine
         let handle = D::start(engine);
@@ -266,20 +139,12 @@ impl<D: EngineDefinition> Team<D> {
         }
     }
 
-    /// Crash the validator host when isolated, otherwise abort its task handle.
+    /// Crash a validator by aborting its task handle.
     ///
     /// Returns `true` if the validator was running and is now crashed.
     pub fn crash(&mut self, name: &D::Name) -> bool {
         self.handles.remove(name).is_some_and(|handle| {
-            if let Some(isolation) = &mut self.isolation {
-                isolation.watchers.remove(name);
-                if isolation.faults.lock().live.remove(name).is_none() {
-                    return false;
-                }
-                isolation.hosts[name].crash();
-            } else {
-                handle.abort();
-            }
+            handle.abort();
             info!(target: "simulator", ?name, "crashed validator");
             true
         })
@@ -302,22 +167,18 @@ impl<D: EngineDefinition> Team<D> {
     pub fn active_states(&self) -> Vec<&D::State> {
         self.handles
             .keys()
-            .filter_map(|name| self.active_state(name))
+            .filter_map(|name| self.states.get(name))
             .collect()
     }
 
     /// Get the names of all currently active validators.
     pub fn active_names(&self) -> Vec<D::Name> {
-        self.handles
-            .keys()
-            .filter(|name| self.active(name))
-            .cloned()
-            .collect()
+        self.handles.keys().cloned().collect()
     }
 
     /// Get a validator's inspectable state if it is currently active.
     pub fn active_state(&self, name: &D::Name) -> Option<&D::State> {
-        if !self.active(name) {
+        if !self.handles.contains_key(name) {
             return None;
         }
         self.states.get(name)

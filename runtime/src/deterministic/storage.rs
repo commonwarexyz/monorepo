@@ -1,8 +1,7 @@
 //! Storage fault controls for one host incarnation.
 
 use super::{FaultConfig, ResizeConfig, Revocation, WriteConfig};
-use crate::storage::faulty::SyncGate;
-use commonware_utils::{Probability, channel::oneshot, sync::RwLock};
+use commonware_utils::{Probability, sync::RwLock};
 use std::sync::Arc;
 
 /// Controls fault injection and mutation ordering for one host.
@@ -12,7 +11,6 @@ use std::sync::Arc;
 /// the host restarts. Get a new oracle from [super::Context::storage].
 #[derive(Clone)]
 pub struct Oracle {
-    pub(super) gate: Arc<SyncGate>,
     pub(super) config: Arc<RwLock<FaultConfig>>,
     pub(super) revoked: Arc<Revocation>,
 }
@@ -47,24 +45,6 @@ impl Oracle {
     /// Set write failures and crash retention for newly issued writes.
     pub fn set_write_faults(&self, faults: Option<WriteConfig>) {
         self.change(|c| c.write_rate = faults);
-    }
-
-    /// Park operations that encounter an injected sync failure and notify the
-    /// controller on the first one. This covers `sync`, `start_sync` and the
-    /// sync phase of a durable write. Other failures still return errors.
-    ///
-    /// Run the workload on the affected host. A controller on a different host
-    /// can await the receiver and crash the affected host to cancel its tasks.
-    /// A parked future polled elsewhere must be cancelled separately. A durable
-    /// write that settles after its caller is dropped still triggers notification.
-    /// The gate lasts for this incarnation, even if the receiver is dropped.
-    /// A restart creates a fresh, unarmed gate.
-    ///
-    /// # Panics
-    ///
-    /// Panics if this incarnation is already armed.
-    pub fn park_on_sync_failure(&self) -> oneshot::Receiver<()> {
-        self.gate.arm()
     }
 
     /// Set the failure rate for both `sync` and `start_sync`.

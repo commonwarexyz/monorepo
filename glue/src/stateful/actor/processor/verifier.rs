@@ -23,13 +23,14 @@ use commonware_cryptography::{Digested, Digestible, certificate::Verifier as Cer
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Spawner,
+    Clock, Error, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
 use commonware_utils::Array;
-use futures::StreamExt;
+use futures::{FutureExt as _, StreamExt};
 use std::{
     future::{Future, pending, poll_fn},
+    panic::{AssertUnwindSafe, resume_unwind},
     pin::pin,
     sync::Arc,
 };
@@ -344,7 +345,8 @@ where
         };
 
         // The task handle delivers its result only after cleanup. Record fatal errors
-        // before dropping the call so cancellation cannot hide them.
+        // before dropping the call and keep the clone outside the panic boundary.
+        const PANIC: &str = "application panicked while building a proposal";
         let mut call = context.child("application").spawn(move |task| {
             let mut app = app;
             let context = (task.with_attribute("round", round), consensus_context);
@@ -355,15 +357,26 @@ where
                     }
                     result
                 };
-                if handoff {
-                    let call = pin!(app.prepare(context, ancestry, batches, input));
-                    record(call.await)
-                } else {
-                    let call = pin!(app.propose(context, ancestry, batches, input));
-                    record(
-                        call.await
-                            .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
-                    )
+                let invoke = async {
+                    if handoff {
+                        let call = pin!(app.prepare(context, ancestry, batches, input));
+                        record(call.await)
+                    } else {
+                        let call = pin!(app.propose(context, ancestry, batches, input));
+                        record(
+                            call.await
+                                .map(|proposed| proposed.map_or(Handoff::Wait, Handoff::Vote)),
+                        )
+                    }
+                };
+
+                // Preserve the runtime's panic policy as well as the actor's exit check.
+                match AssertUnwindSafe(invoke).catch_unwind().await {
+                    Ok(result) => result,
+                    Err(panic) => {
+                        build_failure.record(PANIC.into());
+                        resume_unwind(panic)
+                    }
                 }
             }
             .in_current_span()
@@ -380,6 +393,7 @@ where
         };
         let built = match joined {
             Ok(built) => built,
+            Err(Error::Exited) => panic!("{PANIC}"),
             // Cancellation or runtime shutdown can interrupt the call.
             Err(error) => {
                 debug!(

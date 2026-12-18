@@ -62,7 +62,9 @@ impl Deferred {
 
     /// The caller must hold no borrow of the worker's state.
     pub fn run(&mut self) {
-        crate::utils::wake_all(self.wakes.drain(..));
+        for waker in self.wakes.drain(..) {
+            waker.wake();
+        }
         self.drops.clear();
         self.outputs.clear();
         self.resources.clear();

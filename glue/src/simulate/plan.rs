@@ -15,12 +15,7 @@ use commonware_p2p::{
     simulated::{self, Link, Network},
 };
 use commonware_runtime::{Clock, Runner as _, Spawner, Supervisor as _, deterministic};
-use commonware_utils::{
-    Array, NZUsize, TryCollect,
-    channel::{mpsc, oneshot},
-    ordered::Set,
-    probability,
-};
+use commonware_utils::{Array, NZUsize, TryCollect, channel::mpsc, ordered::Set, probability};
 use rand::seq::{IndexedRandom, SliceRandom};
 use std::{
     collections::{BTreeSet, HashSet},
@@ -38,8 +33,6 @@ enum ScheduleCmd<N: Array> {
     Crash(N),
     Restart(N),
 }
-
-type ScheduledChange<N> = (ScheduleCmd<N>, oneshot::Sender<()>);
 
 /// Result of a simulation run.
 pub struct PlanResult<D: EngineDefinition> {
@@ -195,7 +188,7 @@ impl<D: EngineDefinition> PlanBuilder<D> {
                 "only one Crash::Random strategy may be configured"
             ),
             Crash::ProcessedHeight { .. } => {}
-            Crash::Schedule(_) | Crash::OnSyncFailure => {}
+            Crash::Schedule(_) => {}
         }
         self.crashes.push(crash);
         self
@@ -293,6 +286,16 @@ impl<D: EngineDefinition> PlanBuilder<D> {
 }
 
 impl<D: EngineDefinition> Plan<D> {
+    fn uses_storage_faults(&self) -> bool {
+        self.storage_fault.is_some()
+            || self.schedules().any(|schedule| {
+                schedule
+                    .events
+                    .iter()
+                    .any(|(_, action)| matches!(action, Action::SetStorageFault(_)))
+            })
+    }
+
     fn delay_reached(&self, tracker: &ProgressTracker<D::Name>) -> bool {
         self.crashes.iter().any(|crash| match crash {
             Crash::DelayRound { round, .. } => tracker.max_round().is_some_and(|max| max >= *round),
@@ -368,13 +371,7 @@ impl<D: EngineDefinition> Plan<D> {
                 );
                 due &= processed >= *heights.start();
             }
-            // Reading a height can yield to an independent sync-failure watcher.
-            // Recheck the whole group before consuming this trigger.
-            if !due
-                || participants
-                    .iter()
-                    .any(|name| team.active_state(name).is_none())
-            {
+            if !due {
                 continue;
             }
 
@@ -413,8 +410,8 @@ impl<D: EngineDefinition> Plan<D> {
 
     /// Check finalization properties against the active validators.
     async fn check_finalization(&self, team: &Team<D>) -> Result<(), String> {
+        let states = team.active_states();
         for prop in &self.finalization_property {
-            let states = team.active_states();
             match prop.check(&states).await {
                 Ok(()) => {
                     info!(
@@ -465,8 +462,8 @@ impl<D: EngineDefinition> Plan<D> {
         scheduled_actions: &AtomicU64,
         delayed_started: bool,
     ) -> Result<PlanResult<D>, String> {
+        let states = team.active_states();
         for prop in &self.property {
-            let states = team.active_states();
             match prop.check(&tracker, &states).await {
                 Ok(()) => {
                     info!(
@@ -489,7 +486,6 @@ impl<D: EngineDefinition> Plan<D> {
                 }
             }
         }
-        let crashes = crashes + team.sync_crashes();
         let scheduled_actions_applied = scheduled_actions.load(Ordering::Relaxed);
         info!(
             target: "simulator",
@@ -510,11 +506,7 @@ impl<D: EngineDefinition> Plan<D> {
     }
 
     /// Run the simulation. This is the main async entry point.
-    async fn run_inner(
-        &self,
-        mut ctx: deterministic::Context,
-        world: Option<deterministic::World>,
-    ) -> Result<PlanResult<D>, String> {
+    async fn run_inner(&self, mut ctx: deterministic::Context) -> Result<PlanResult<D>, String> {
         let (network, oracle) = Network::<_, D::Name>::new(
             ctx.child("network"),
             simulated::Config {
@@ -539,18 +531,14 @@ impl<D: EngineDefinition> Plan<D> {
 
         let total = self.participants.len();
         let mut team = Team::new(self.engine.clone(), self.participants.clone());
-        let isolated = world.is_some();
-        if let Some(world) = world {
-            team.isolate(world, self.storage_fault.clone().unwrap_or_default());
-        }
         let (monitor_tx, mut monitor_rx) = mpsc::unbounded_channel::<FinalizationUpdate<D::Name>>();
         let (restart_tx, mut restart_rx) = mpsc::channel::<D::Name>(10);
         let (crash_tx, mut crash_rx) = mpsc::channel::<()>(1);
-        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduledChange<D::Name>>(10);
+        let (schedule_tx, mut schedule_rx) = mpsc::channel::<ScheduleCmd<D::Name>>(10);
         let scheduled_actions = Arc::new(AtomicU64::new(0));
 
         let delayed = self.delayed_participants();
-        if !isolated && let Some(storage_fault) = &self.storage_fault {
+        if let Some(storage_fault) = &self.storage_fault {
             ctx.storage().set_config(storage_fault.clone());
             info!(
                 target: "simulator",
@@ -583,7 +571,7 @@ impl<D: EngineDefinition> Plan<D> {
         // Spawn action schedule actors.
         for schedule in self.schedules() {
             let schedule = schedule.clone();
-            let update_faults = team.fault_updater(&ctx);
+            let fault_ctx = ctx.child("scheduler_fault");
             let oracle_clone = oracle.clone();
             let participants = self.participants.clone();
             let schedule_tx_clone = schedule_tx.clone();
@@ -591,7 +579,7 @@ impl<D: EngineDefinition> Plan<D> {
             ctx.child("scheduler").spawn(move |ctx| async move {
                 Self::run_action_scheduler(
                     ctx,
-                    update_faults,
+                    fault_ctx,
                     schedule,
                     &oracle_clone,
                     &participants,
@@ -624,21 +612,17 @@ impl<D: EngineDefinition> Plan<D> {
                 team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
                     .await;
             },
-            Some((cmd, applied)) = schedule_rx.recv() else break => {
-                match cmd {
-                    ScheduleCmd::Crash(name) => {
-                        if team.crash(&name) {
-                            crashes += 1;
-                        }
-                    }
-                    ScheduleCmd::Restart(name) => {
-                        let was_delayed = delayed.contains(&name);
-                        team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
-                            .await;
+            Some(cmd) = schedule_rx.recv() else break => match cmd {
+                ScheduleCmd::Crash(name) => {
+                    if team.crash(&name) {
+                        crashes += 1;
                     }
                 }
-                scheduled_actions.fetch_add(1, Ordering::Relaxed);
-                let _ = applied.send(());
+                ScheduleCmd::Restart(name) => {
+                    let was_delayed = delayed.contains(&name);
+                    team.restart(&ctx, &oracle, name, monitor_tx.clone(), was_delayed)
+                        .await;
+                }
             },
             _ = crash_rx.recv() => {
                 let Some((_, downtime, count)) = self.random_crash() else {
@@ -799,11 +783,11 @@ impl<D: EngineDefinition> Plan<D> {
     /// go as commands to the select loop that owns the team.
     async fn run_action_scheduler(
         ctx: deterministic::Context,
-        update_faults: impl Fn(deterministic::FaultConfig) + Send,
+        fault_ctx: deterministic::Context,
         schedule: Schedule<D::Name>,
         oracle: &simulated::Oracle<D::Name, deterministic::Context>,
         participants: &[D::Name],
-        cmd_tx: mpsc::Sender<ScheduledChange<D::Name>>,
+        cmd_tx: mpsc::Sender<ScheduleCmd<D::Name>>,
         actions_applied: Arc<AtomicU64>,
     ) {
         let start = ctx.current();
@@ -823,9 +807,6 @@ impl<D: EngineDefinition> Plan<D> {
             }
         };
 
-        // Only fault changes need to wait for earlier lifecycle commands.
-        // Keep the latest receipt because the controller processes them in order.
-        let mut pending: Option<oneshot::Receiver<()>> = None;
         for (time, action) in schedule.events {
             let elapsed = ctx
                 .current()
@@ -836,12 +817,7 @@ impl<D: EngineDefinition> Plan<D> {
             }
             match action {
                 Action::SetStorageFault(storage_fault) => {
-                    if let Some(applied) = pending.take()
-                        && applied.await.is_err()
-                    {
-                        break;
-                    }
-                    update_faults(storage_fault.clone());
+                    fault_ctx.storage().set_config(storage_fault.clone());
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?storage_fault, "storage faults updated");
                 }
@@ -866,23 +842,21 @@ impl<D: EngineDefinition> Plan<D> {
                     actions_applied.fetch_add(1, Ordering::Relaxed);
                     info!(target: "simulator", ?from, ?to, "link updated");
                 }
-                Action::Crash(name) => {
-                    let (done, applied) = oneshot::channel();
-                    if cmd_tx.send((ScheduleCmd::Crash(name), done)).await.is_err() {
+                Action::Crash(ref name) => {
+                    if cmd_tx.send(ScheduleCmd::Crash(name.clone())).await.is_err() {
                         break;
                     }
-                    pending = Some(applied);
+                    actions_applied.fetch_add(1, Ordering::Relaxed);
                 }
-                Action::Restart(name) => {
-                    let (done, applied) = oneshot::channel();
+                Action::Restart(ref name) => {
                     if cmd_tx
-                        .send((ScheduleCmd::Restart(name), done))
+                        .send(ScheduleCmd::Restart(name.clone()))
                         .await
                         .is_err()
                     {
                         break;
                     }
-                    pending = Some(applied);
+                    actions_applied.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -900,20 +874,10 @@ impl<D: EngineDefinition> Plan<D> {
     pub fn run_with_seed(&self, seed: u64) -> Result<PlanResult<D>, String> {
         let cfg = deterministic::Config::new()
             .with_seed(seed)
+            .with_catch_panics(self.uses_storage_faults())
             .with_timeout(self.timeout);
         let runner = deterministic::Runner::new(cfg);
-        if self
-            .crashes
-            .iter()
-            .any(|c| matches!(c, Crash::OnSyncFailure))
-        {
-            runner.orchestrate(|world| {
-                let controller = world.host(std::net::Ipv4Addr::LOCALHOST.into());
-                self.run_inner(controller.context(), Some(world))
-            })
-        } else {
-            runner.start(|ctx| self.run_inner(ctx, None))
-        }
+        runner.start(|ctx| self.run_inner(ctx))
     }
 }
 
@@ -925,7 +889,7 @@ mod tests {
     };
     use commonware_consensus::types::{Epoch, Height, Round, View};
     use commonware_cryptography::{Signer as _, ed25519};
-    use commonware_runtime::{Blob as _, Clock, Handle, Quota, Spawner, Storage as _};
+    use commonware_runtime::{Clock, Handle, Quota, Spawner};
     use commonware_utils::{sync::Mutex, vec::NonEmptyVec};
     use std::{
         future::Future,
@@ -968,22 +932,12 @@ mod tests {
         script: Vec<(ed25519::PublicKey, u64, u8)>,
     }
 
-    #[derive(Clone, Copy)]
-    enum Probe {
-        Report,
-        Sync,
-        SyncAfterReport,
-        Panic,
-    }
-
     #[derive(Clone)]
     struct FaultObservingEngine {
-        first: Probe,
         participants: Vec<ed25519::PublicKey>,
     }
 
     struct FaultObservingNode {
-        probe: Probe,
         context: deterministic::Context,
         monitor: mpsc::UnboundedSender<FinalizationUpdate<ed25519::PublicKey>>,
         pk: ed25519::PublicKey,
@@ -1051,10 +1005,7 @@ mod tests {
             let participants = (0..num_validators)
                 .map(|seed| ed25519::PrivateKey::from_seed(seed).public_key())
                 .collect();
-            Self {
-                participants,
-                first: Probe::Report,
-            }
+            Self { participants }
         }
     }
 
@@ -1197,11 +1148,6 @@ mod tests {
             async move {
                 (
                     FaultObservingNode {
-                        probe: if ctx.index == 0 {
-                            self.first
-                        } else {
-                            Probe::Report
-                        },
                         context: ctx.context,
                         monitor: ctx.monitor,
                         pk: ctx.name.clone(),
@@ -1215,14 +1161,6 @@ mod tests {
             let pk = engine.pk;
             let monitor = engine.monitor;
             engine.context.spawn(move |ctx| async move {
-                match engine.probe {
-                    Probe::Sync => {
-                        let (blob, _) = ctx.open("probe", b"value").await.unwrap();
-                        blob.sync().await.unwrap();
-                    }
-                    Probe::Panic => panic!("unrelated validator bug"),
-                    Probe::Report | Probe::SyncAfterReport => {}
-                }
                 ctx.sleep(Duration::from_millis(10)).await;
                 let _ = monitor.send(FinalizationUpdate {
                     name: pk,
@@ -1230,11 +1168,6 @@ mod tests {
                     height: Height::new(1),
                     block_digest: vec![1],
                 });
-                if matches!(engine.probe, Probe::SyncAfterReport) {
-                    ctx.sleep(Duration::from_millis(2)).await;
-                    let (blob, _) = ctx.open("probe", b"value").await.unwrap();
-                    blob.sync().await.unwrap();
-                }
             })
         }
     }
@@ -1385,13 +1318,13 @@ mod tests {
         calls: Arc<AtomicUsize>,
     }
 
-    impl<S> FinalizationProperty<S> for SlowCheck {
+    impl FinalizationProperty<()> for SlowCheck {
         fn name(&self) -> &str {
             "slow_check"
         }
         fn check<'a>(
             &'a self,
-            _states: &'a [&'a S],
+            _states: &'a [&'a ()],
         ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::Relaxed);
@@ -1417,7 +1350,7 @@ mod tests {
                 .required_finalizations(1)
                 .finalization_property(property)
                 .build()
-                .run_inner(context, None)
+                .run_inner(context)
                 .await
                 .expect("finite checks must complete despite continuous finalizations");
 
@@ -1609,7 +1542,7 @@ mod tests {
                 .finalization_property(property)
                 .crash(crash)
                 .build()
-                .run_inner(context, None)
+                .run_inner(context)
                 .await
                 .expect("simulation must complete")
                 .crashes
@@ -1827,130 +1760,6 @@ mod tests {
             .property(SingleUseProperty::default())
             .run()
             .expect("stateful properties should not be reused across seed runs");
-    }
-
-    #[rstest::rstest]
-    #[case::initial(false)]
-    #[case::scheduled(true)]
-    fn sync_failure_during_finalization_check(#[case] scheduled: bool) {
-        #[derive(Clone)]
-        struct NoActiveValidators;
-        impl Property<ed25519::PublicKey, bool> for NoActiveValidators {
-            fn name(&self) -> &str {
-                "no_active_validators"
-            }
-
-            fn check<'a>(
-                &'a self,
-                _: &'a ProgressTracker<ed25519::PublicKey>,
-                states: &'a [&'a bool],
-            ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
-                Box::pin(async move {
-                    assert!(states.is_empty(), "crashed validator is still active");
-                    Ok(())
-                })
-            }
-        }
-
-        // Keep the polling cost of restart and registration below the
-        // millisecond gaps between the scripted events.
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(1)))
-            .with_cycle(commonware_utils::NZDuration!(Duration::from_micros(1)));
-        deterministic::Runner::new(config).orchestrate(|world| async move {
-            let ctx = world.host(std::net::Ipv4Addr::LOCALHOST.into()).context();
-            let mut engine = FaultObservingEngine::new(1);
-            engine.first = Probe::SyncAfterReport;
-            let first = engine.participants[0].clone();
-            // Relative to startup, the validator reports at 10 ms and syncs at
-            // 12 ms while the controller is in a property check until 15 ms.
-            let plan = PlanBuilder::new(engine)
-                .crash(Crash::OnSyncFailure)
-                .required_finalizations(1)
-                .finalization_property(SlowCheck {
-                    context: Arc::new(ctx.child("check")),
-                    calls: Arc::new(AtomicUsize::new(0)),
-                })
-                .property(NoActiveValidators);
-            let faults = deterministic::FaultConfig::default().sync(probability!(1.0));
-            let plan = if scheduled {
-                plan.crash(Crash::Schedule(
-                    Schedule::new()
-                        .at(Duration::from_millis(1), Action::Restart(first))
-                        .at(Duration::from_millis(12), Action::SetStorageFault(faults))
-                        .at(
-                            Duration::from_millis(14),
-                            Action::SetStorageFault(Default::default()),
-                        ),
-                ))
-            } else {
-                plan.with_storage_fault(faults)
-            };
-            let result = plan.build().run_inner(ctx, Some(world)).await.unwrap();
-            assert_eq!(result.crashes, 1);
-            if scheduled {
-                assert_eq!(result.scheduled_actions, 3);
-            }
-        });
-    }
-
-    #[test]
-    fn sync_fault_crashes_one_validator_until_restart() {
-        let mut engine = FaultObservingEngine::new(2);
-        engine.first = Probe::Sync;
-        let first = engine.participants[0].clone();
-        let schedule = Schedule::new()
-            .at(
-                Duration::from_millis(50),
-                Action::SetStorageFault(deterministic::FaultConfig::default()),
-            )
-            .at(Duration::from_millis(100), Action::Restart(first));
-        let plan = PlanBuilder::new(engine)
-            .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(1.0)))
-            .crash(Crash::OnSyncFailure)
-            .crash(Crash::Schedule(schedule))
-            .timeout(Duration::from_secs(1))
-            .required_finalizations(1)
-            .build();
-        let result = plan.run().unwrap();
-        assert_eq!(result.crashes, 1);
-        assert_eq!(result.tracker.tracked_count(), 2);
-        assert_eq!(result.state, plan.run().unwrap().state);
-    }
-
-    #[test]
-    #[should_panic(expected = "unrelated validator bug")]
-    fn sync_faults_do_not_mask_unrelated_panics() {
-        let mut engine = FaultObservingEngine::new(1);
-        engine.first = Probe::Panic;
-        PlanBuilder::new(engine)
-            .with_storage_fault(deterministic::FaultConfig::default().sync(probability!(1.0)))
-            .crash(Crash::OnSyncFailure)
-            .timeout(Duration::from_secs(1))
-            .run()
-            .unwrap();
-    }
-
-    #[test]
-    fn scheduled_fault_does_not_overtake_an_earlier_restart() {
-        let engine = FaultObservingEngine::new(1);
-        let validator = engine.participants[0].clone();
-        let at = Duration::from_millis(1);
-        // Both events are due together. The new incarnation must still see
-        // the old policy during initialization.
-        let schedule = Schedule::new()
-            .at(at, Action::Restart(validator))
-            .at(at, Action::SetStorageFault(Default::default()));
-        let result = PlanBuilder::new(engine)
-            .with_storage_fault(deterministic::FaultConfig::default().open(probability!(1.0)))
-            .crash(Crash::OnSyncFailure)
-            .crash(Crash::Schedule(schedule))
-            .timeout(Duration::from_secs(1))
-            .required_finalizations(1)
-            .property(AllStatesSawFault)
-            .run()
-            .unwrap();
-        assert_eq!(result[0].scheduled_actions, 2);
     }
 
     #[test]

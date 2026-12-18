@@ -71,8 +71,8 @@ loop {
 
 ## Panics
 
-In an unwind build, let the test harness observe a panic that ends a deterministic
-run. A child panic fails the run even if the caller dropped its handle.
+In an unwind build, a child panic fails the deterministic run by default, even
+if the caller dropped its handle.
 
 ```rust
 #[test]
@@ -85,13 +85,14 @@ fn invalid_state_ends_run() {
 }
 ```
 
-A failed run returns no checkpoint. To keep peers running through a simulated
-failure, use `Runner::orchestrate` and call `Host::crash` from outside the target
-host. Use `Host::restart` to create a fresh incarnation with its durable state.
-To simulate an injected sync failure, call
-`let failed = ctx.storage().park_on_sync_failure();` once before starting the
-workload on that host. In the controller, await `failed` and crash the host when
-the notification arrives. Arm a fresh receiver after each restart.
+For simulations that need to keep running after a spawned task panics, use
+`deterministic::Config::new().with_catch_panics(true)`. A panic during a task
+poll resolves its handle with `Err(Error::Exited)`. This applies to every
+spawned task, so check the expected failure explicitly. A root panic still
+fails the run, which returns no checkpoint.
+
+To model an entire host failing, use `Runner::orchestrate` and call `Host::crash`
+from outside the target host. Use `Host::restart` to recover its durable state.
 
 Tokio and io_uring abort the process on an escaping task panic. Test these
 failures in a subprocess. See `src/utils/guard/tests.rs` for the shared cases.

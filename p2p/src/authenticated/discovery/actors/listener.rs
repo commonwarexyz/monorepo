@@ -343,12 +343,11 @@ mod tests {
 
     #[rstest::rstest]
     #[case::crash(true, false)]
-    #[should_panic(expected = "failed to bind listener")]
     #[case::address_in_use(false, false)]
-    #[should_panic(expected = "failed to bind listener")]
     #[case::address_in_use_during_stop(false, true)]
     fn bind_failure_during_startup(#[case] crash: bool, #[case] stop: bool) {
-        deterministic::Runner::default().orchestrate(|world| async move {
+        let config = deterministic::Config::default().with_catch_panics(true);
+        deterministic::Runner::new(config).orchestrate(|world| async move {
             // A cooperative stop leaves the host and its bindings live.
             let host = world.host(Ipv4Addr::LOCALHOST.into());
             let context = host.context();
@@ -383,8 +382,10 @@ mod tests {
             // Only revocation excuses a failed bind.
             if crash {
                 worker.await.unwrap().join().unwrap();
+                task.await.unwrap();
+            } else {
+                assert!(matches!(task.await, Err(RuntimeError::Exited)));
             }
-            task.await.unwrap();
         });
     }
 
