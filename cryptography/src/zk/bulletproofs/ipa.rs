@@ -241,7 +241,7 @@ impl<G> Setup<G> {
 
     /// Check if this setup supports claims of a given length.
     pub const fn supports(&self, lg_len: u8) -> bool {
-        self.g.len() >> lg_len > 0
+        matches!(self.g.len().checked_shr(lg_len as u32), Some(n) if n > 0)
     }
 
     /// Build a virtual setup, call `f` to obtain a verification equation,
@@ -668,7 +668,8 @@ where
 /// The returned [`Synthetic`] should evaluate to zero for a correct proof.
 /// Use [`Setup::eval`] to create the virtual setup and evaluate the result.
 ///
-/// The return will be `None` if the proof is incorrect in an obvious way.
+/// The return will be `None` if the setup is too short for the claim, or if
+/// the proof is incorrect in an obvious way.
 pub fn verify<F: Field + Random, G: CryptoGroup<Scalar = F> + Encode>(
     transcript: &mut Transcript,
     setup: &Setup<Synthetic<F, G>>,
@@ -752,6 +753,9 @@ where
     //
     // Recall also that the prover starts by turning H_i -> H'_i = y^i H_i. We can
     // accomplish this by multiplying our weights for those values by y^i as well.
+    if !setup.supports(claim.log_len) {
+        return None;
+    }
     let rounds = usize::from(claim.log_len);
     let claimed_len = 1usize.checked_shl(u32::from(claim.log_len))?;
     let Proof {
@@ -875,8 +879,19 @@ pub mod fuzz {
         })
     }
 
+    fn prefix_setup(setup: &Setup<G>, len: usize) -> Setup<G> {
+        Setup::new(
+            setup.product_generator,
+            setup.g[..len]
+                .iter()
+                .copied()
+                .zip(setup.h[..len].iter().copied()),
+        )
+    }
+
     struct Prover<'a> {
         setup: &'a Setup<G>,
+        verifier_len: usize,
         witness: Witness<F>,
         claim: Claim<F, G>,
         proof: Proof<F, G>,
@@ -899,6 +914,7 @@ pub mod fuzz {
             .expect("proving should work");
             Self {
                 setup,
+                verifier_len: setup.g.len(),
                 witness,
                 claim,
                 proof,
@@ -911,6 +927,14 @@ pub mod fuzz {
         fn bad_namespace(&mut self) {
             self.honest = false;
             self.bad_namespace = true;
+        }
+
+        const fn truncate_setup(&mut self, len: usize) {
+            assert!(len <= self.setup.g.len(), "verifier setup must be a prefix");
+            self.verifier_len = len;
+            if len < 1 << self.claim.log_len {
+                self.honest = false;
+            }
         }
 
         fn tweak_product(&mut self, delta: F) {
@@ -1004,7 +1028,7 @@ pub mod fuzz {
             } else {
                 NAMESPACE
             };
-            let setup = self.setup;
+            let setup = prefix_setup(self.setup, self.verifier_len);
             let claim = self.claim;
             let proof = self.proof;
             setup
@@ -1042,15 +1066,19 @@ pub mod fuzz {
     impl Plan {
         pub fn run(self, u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
             let setup = test_setup();
+            let len = self.a.len();
             let mut prover = Prover::new(setup, self.y, &self.a, &self.b);
             // is the prover going to be malicious at all?
             if u.arbitrary::<bool>()? {
                 match u.arbitrary::<u8>()? {
-                    x if x < 64 => prover.tweak_product(u.arbitrary::<F>()?),
-                    x if x < 128 => prover.increase_length(),
-                    x if x < 192 => prover.tweak_l_r_coms(u)?,
+                    x if x < 51 => prover.tweak_product(u.arbitrary::<F>()?),
+                    x if x < 102 => prover.increase_length(),
+                    x if x < 153 => prover.tweak_l_r_coms(u)?,
+                    x if x < 204 => prover.truncate_setup(u.int_in_range(0..=len - 1)?),
                     _ => prover.bad_namespace(),
                 }
+            } else {
+                prover.truncate_setup(u.int_in_range(len..=setup.g.len())?);
             }
             match (prover.honest(), prover.verify()) {
                 (true, true) | (false, false) => {}
@@ -1109,6 +1137,33 @@ pub mod fuzz {
         #[test]
         fn test_fuzz() {
             commonware_invariants::minifuzz::test(|u| u.arbitrary::<Plan>()?.run(u));
+        }
+
+        #[test]
+        fn issue_5491_regression() {
+            let setup = test_setup();
+            for lg_len in 0..=MAX_VECTOR_LG {
+                let len = 1usize << lg_len;
+                let a = (1..=len).map(|i| F::from(i as u8)).collect::<Vec<_>>();
+                for verifier_len in [len - 1, len] {
+                    let mut prover = Prover::new(setup, F::from(2u8), &a, &a);
+                    prover.truncate_setup(verifier_len);
+                    assert_eq!(
+                        prover.verify(),
+                        verifier_len == len,
+                        "len={len} verifier_len={verifier_len}"
+                    );
+                }
+            }
+            for len in [0, 1, 5, setup.g.len()] {
+                let prefix = prefix_setup(setup, len);
+                for lg_len in 0..=u8::MAX {
+                    let fits = 1usize
+                        .checked_shl(u32::from(lg_len))
+                        .is_some_and(|n| n <= len);
+                    assert_eq!(prefix.supports(lg_len), fits, "len={len} lg_len={lg_len}");
+                }
+            }
         }
 
         #[test]
