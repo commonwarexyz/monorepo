@@ -47,6 +47,11 @@ pub enum Crash<N: Array> {
         downtime: Duration,
     },
 
+    /// Give each validator a separate host. After initialization an injected
+    /// sync failure parks the operation and the controller crashes that host.
+    /// Schedule restarts explicitly. Other storage errors reach their callers.
+    OnSyncFailure,
+
     /// Time-indexed action schedule for precise control.
     Schedule(Schedule<N>),
 }
