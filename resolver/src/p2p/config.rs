@@ -37,11 +37,12 @@ pub struct Config<
     /// Maximum wait for a response.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay before retrying an unresolved fetch. Set to zero to retry immediately.
+    /// Delay before retrying an unresolved fetch. Set to zero to retry it immediately.
     ///
-    /// Rejected submissions cost no quota. If a pass over the due requests has failures and no
-    /// successful submissions, the resolver schedules a retry after the longer of this delay and
-    /// 1ms. A quota refill or another fetch coming due can wake the resolver sooner.
+    /// If a sender rejects a request, has closed, or accepts it without the selected peer, the
+    /// submission fails. If a pass has a failed submission and no accepted submission includes its
+    /// selected peer, the resolver schedules a retry after the longer of this delay and 1 ms. A
+    /// quota refill or another fetch coming due can wake the resolver sooner.
     pub fetch_retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages

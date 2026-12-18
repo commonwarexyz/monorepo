@@ -630,11 +630,22 @@ mod tests {
             fn send(
                 &mut self,
                 _: Recipients<Self::Name>,
-                _: impl Into<IoBufs> + Send,
+                message: impl Into<IoBufs> + Send,
                 _: bool,
             ) -> Unreliable<Feedback> {
                 assert!(self.0.as_ref().unwrap().try_lock().is_none());
+                let _: IoBufs = message.into();
                 Unreliable::new(Feedback::Ok)
+            }
+        }
+
+        /// A message whose conversion checks that the sender does not hold the lock.
+        struct Unlocked(Shared);
+
+        impl From<Unlocked> for IoBufs {
+            fn from(unlocked: Unlocked) -> Self {
+                assert!(unlocked.0.try_lock().is_some());
+                IoBuf::from(b"hello").into()
             }
         }
 
@@ -643,8 +654,9 @@ mod tests {
             let mut limited = LimitedSender::new(Probe(None), quota_per_second(1), context, peers);
             limited.sender.0 = Some(limited.state.clone());
 
+            let message = Unlocked(limited.state.clone());
             assert_eq!(
-                limited.try_send(Recipients::One(key(1)), IoBuf::from(b"hello"), false),
+                limited.try_send(Recipients::One(key(1)), message, false),
                 Ok(vec![key(1)])
             );
         });
@@ -771,6 +783,9 @@ mod tests {
             // Send to many peers without ever addressing Recipients::All
             let per_round = 128u64;
             for round in 0..2 {
+                if round == 1 {
+                    context.sleep(Duration::from_secs(2)).await;
+                }
                 for i in 0..per_round {
                     let peer = key(round * per_round + i);
                     limited
@@ -784,10 +799,10 @@ mod tests {
                     }
                     if round == 1 && i == per_round - 1 {
                         assert_eq!(limited.state.lock().rate_limit.len(), 128);
+                        assert_eq!(limited.state.lock().prune_at, 256);
                         assert!(limited.available(Recipients::One(key(per_round))).is_err());
                     }
                 }
-                context.sleep(Duration::from_secs(2)).await;
             }
         });
     }

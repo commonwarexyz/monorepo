@@ -2551,9 +2551,11 @@ mod tests {
                 Some(context.current() + Duration::from_secs(1))
             );
 
-            // Nothing is sent before the peer's next token.
+            // Nothing is sent before the peer's next token, and the pass tries the peer once.
             context.sleep(Duration::from_millis(999)).await;
+            let id = fetcher.request_id.unwrap();
             fetcher.fetch(&mut sender);
+            assert_eq!(fetcher.request_id, Some(id.wrapping_add(1)));
             assert_eq!(fetcher.len_active(), 1);
             assert_eq!(fetcher.len_pending(), 3);
 
@@ -3298,21 +3300,23 @@ mod tests {
             let mut sender = WrappedSender::new(RecordingSender(state.clone()));
 
             // The local peer has zero weight. Key 1 tries its target. Key 2 has one untried
-            // target left. Key 3 has no targets and one untried peer. Key 4 has no untried peer.
+            // target left. Key 3 has no untried target left. Key 4 has no targets and one
+            // untried peer. Key 5 has no untried peer.
             fetcher.add_targets(MockKey(1), peers[..1].iter().cloned());
             fetcher.add_targets(MockKey(2), peers[..2].iter().cloned());
-            for key in 1..=4 {
+            fetcher.add_targets(MockKey(3), peers[..2].iter().cloned());
+            for key in 1..=5 {
                 fetcher.add_ready(MockKey(key));
             }
             fetcher.fetch(&mut sender);
-            assert_eq!(fetcher.len_pending(), 4);
+            assert_eq!(fetcher.len_pending(), 5);
             let attempts = state.read().attempts.clone();
             assert_eq!(
                 attempts,
                 [
                     (MockKey(1), peers[0].clone()),
                     (MockKey(2), peers[1].clone()),
-                    (MockKey(3), peers[2].clone()),
+                    (MockKey(4), peers[2].clone()),
                 ]
             );
         });
