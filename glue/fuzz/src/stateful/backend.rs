@@ -21,7 +21,7 @@
 //! class without multiplying the search space.
 
 use super::{
-    Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CACHE, QMDB_INIT_CONCURRENCY,
+    Digest, IO_BUFFER_SIZE, QMDB_INIT_BUFFER, QMDB_INIT_CONCURRENCY,
     yielding_sync::YieldingSyncContext,
 };
 #[cfg(any(
@@ -1359,7 +1359,6 @@ mod any_backend {
                 merkle: merkle_config(prefix),
                 log: log_config(prefix, page_cache),
                 translator: TwoCap,
-                init_cache: Some(QMDB_INIT_CACHE),
                 init_buffer: QMDB_INIT_BUFFER,
                 init_concurrency: QMDB_INIT_CONCURRENCY,
             }
@@ -1473,7 +1472,6 @@ mod current_backend {
                 log: log_config(prefix, page_cache),
                 grafted_metadata_partition: format!("{prefix}-qmdb-grafted-metadata"),
                 translator: TwoCap,
-                init_cache: Some(QMDB_INIT_CACHE),
                 init_buffer: QMDB_INIT_BUFFER,
                 init_concurrency: QMDB_INIT_CONCURRENCY,
             }

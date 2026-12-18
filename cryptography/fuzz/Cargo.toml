@@ -22,6 +22,7 @@ blst = { workspace = true, features = ["no-threads"] }
 bytes.workspace = true
 commonware-codec = { workspace = true, features = ["std"] }
 commonware-cryptography = { workspace = true, features = ["std", "arbitrary", "fuzz"] }
+commonware-cryptography-crc = { workspace = true, features = ["fuzz"] }
 commonware-cryptography-fn-dsa = { workspace = true, features = ["std", "arbitrary"] }
 commonware-cryptography-slh-dsa = { workspace = true, features = ["std", "arbitrary"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std", "arbitrary"] }

@@ -10,6 +10,9 @@ use commonware_utils::bitmap;
 /// yields every location that may hold an active update in the batch chain. Below the database's
 /// size, it yields only locations whose activity bit is set.
 pub(crate) trait Candidates<F: Family> {
+    /// Whether the bitmap already reflects the writes of every pending ancestor.
+    const INCLUDES_ANCESTORS: bool = false;
+
     /// Append candidates in `[floor, tip)` in ascending order while `out.len() < limit`, returning
     /// the next scan location. Successive calls resume there and preserve ascending order. Below
     /// the database's size, candidates must have their activity bit set.

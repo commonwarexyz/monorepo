@@ -133,7 +133,6 @@ pub fn config(
             log: log("balances"),
             grafted_metadata_partition: "balances-grafted-metadata".into(),
             translator: EightCap,
-            init_cache: None,
             init_buffer: NZUsize!(1024),
             init_concurrency: NZUsize!(1),
         },

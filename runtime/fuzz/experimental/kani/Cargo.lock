@@ -747,8 +747,6 @@ dependencies = [
  "cfg-if",
  "chacha20poly1305",
  "commonware-codec",
- "commonware-cryptography-crc",
- "commonware-cryptography-keccak",
  "commonware-formatting",
  "commonware-macros",
  "commonware-math",
@@ -781,17 +779,16 @@ dependencies = [
 name = "commonware-cryptography-crc"
 version = "2026.11.0"
 dependencies = [
+ "bytes",
+ "commonware-codec",
+ "commonware-cryptography",
+ "commonware-formatting",
  "commonware-macros",
+ "commonware-math",
+ "commonware-parallel",
  "commonware-simd",
-]
-
-[[package]]
-name = "commonware-cryptography-keccak"
-version = "2026.11.0"
-dependencies = [
- "commonware-macros",
- "commonware-simd",
- "zeroize",
+ "commonware-utils",
+ "rand_core 0.10.1",
 ]
 
 [[package]]
@@ -857,6 +854,7 @@ dependencies = [
  "cfg-if",
  "commonware-codec",
  "commonware-cryptography",
+ "commonware-cryptography-crc",
  "commonware-formatting",
  "commonware-macros",
  "commonware-parallel",
@@ -921,6 +919,7 @@ dependencies = [
  "commonware-codec",
  "commonware-formatting",
  "commonware-macros",
+ "commonware-simd",
  "futures",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
