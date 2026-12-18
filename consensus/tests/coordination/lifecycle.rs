@@ -591,18 +591,29 @@ fn a_marker_cannot_be_reused_for_another_assignment() {
         );
     });
     let ((), state) = Runner::from(state).start_and_recover(|context| async move {
-        let marks = records(&context).await;
-        assert!(matches!(
-            marks
-                .cleanup(
-                    &old(),
-                    |_, _| -> std::future::Ready<Result<(), Infallible>> {
-                        panic!("unmarked journal")
-                    }
-                )
-                .await,
-            Err(RetirementError::Mismatch(EPOCH))
-        ));
+        // Only the exact assignment for NEXT has a marker.
+        let foreign = Assignment {
+            namespace: digest(1),
+            ..later()
+        };
+        let changed = Assignment {
+            heights: Height::new(4)..=Height::new(5),
+            ..later()
+        };
+        for target in [old(), foreign, changed] {
+            let marks = records(&context).await;
+            assert!(matches!(
+                marks
+                    .cleanup(
+                        &target,
+                        |_, _| -> std::future::Ready<Result<(), Infallible>> {
+                            panic!("deleted a journal without its exact marker")
+                        }
+                    )
+                    .await,
+                Err(RetirementError::Mismatch(epoch)) if epoch == target.epoch
+            ));
+        }
     });
     Runner::from(state).start(|mut context| async move {
         let marks = records(&context).await;
