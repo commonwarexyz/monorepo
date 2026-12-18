@@ -84,18 +84,18 @@ where
 mod tests {
     use super::*;
     use crate::{
-        multimmit::mocks::{Bls, Committee},
+        multimmit::mocks::{Committee, FnDsa},
         types::View,
     };
-    use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk};
+    use commonware_cryptography::Sha256;
     use commonware_parallel::Sequential;
     use commonware_runtime::{Runner as _, deterministic};
 
     #[test]
     fn scheme_verifier_accepts_committee_lqcs_and_rejects_others() {
         deterministic::Runner::default().start(|context| async move {
-            let committee = Committee::<Bls<MinPk>>::builder(91, 6).build();
-            let other = Committee::<Bls<MinPk>>::builder(92, 6).build();
+            let committee = Committee::<FnDsa>::builder(91, 6).build();
+            let other = Committee::<FnDsa>::builder(92, 6).build();
             let mut verifier = SchemeVerifier::new(
                 context.child("verifier"),
                 committee.verifier.clone(),
@@ -103,17 +103,13 @@ mod tests {
             );
 
             assert!(
-                LqcVerifier::<Sha256, Bls<MinPk>>::verify(
-                    &mut verifier,
-                    &committee.lqc(View::new(3))
-                )
-                .await
-                .is_ok()
+                LqcVerifier::<Sha256, FnDsa>::verify(&mut verifier, &committee.lqc(View::new(3)))
+                    .await
+                    .is_ok()
             );
             let mut clone = verifier.clone();
             assert!(matches!(
-                LqcVerifier::<Sha256, Bls<MinPk>>::verify(&mut clone, &other.lqc(View::new(3)))
-                    .await,
+                LqcVerifier::<Sha256, FnDsa>::verify(&mut clone, &other.lqc(View::new(3))).await,
                 Err(InvalidLqc)
             ));
         });

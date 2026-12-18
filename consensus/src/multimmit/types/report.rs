@@ -259,19 +259,14 @@ impl<S: Scheme, D: Digest> EncodeSize for ClosingReport<S, D> {
 mod tests {
     use super::*;
     use crate::{
-        multimmit::{
-            epoch::tests::payment_committee, mocks::Bls, scheme::bls12381::Aggregate,
-            types::Context,
-        },
+        multimmit::{epoch::tests::payment_committee, mocks::FnDsa, types::Context},
         types::Epoch,
     };
     use bytes::Bytes;
     use commonware_codec::{Decode, Encode};
-    use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 
-    type S = Bls<MinPk, Aggregate>;
+    type S = FnDsa;
 
     #[test]
     fn closing_report_codec_round_trips_and_rejects_malformed_inputs() {

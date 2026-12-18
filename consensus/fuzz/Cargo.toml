@@ -17,6 +17,7 @@ arbitrary = { workspace = true, features = ["derive"] }
 commonware-codec.workspace = true
 commonware-consensus = { workspace = true, features = ["arbitrary", "fuzz"] }
 commonware-cryptography.workspace = true
+commonware-cryptography-fn-dsa.workspace = true
 commonware-math.workspace = true
 commonware-utils.workspace = true
 libfuzzer-sys.workspace = true
@@ -127,15 +128,15 @@ doc = false
 bench = false
 
 [[bin]]
-name = "multimmit_engine_minpk"
-path = "fuzz_targets/multimmit_engine_minpk.rs"
+name = "multimmit_engine_fn_dsa_512"
+path = "fuzz_targets/multimmit_engine_fn_dsa_512.rs"
 test = false
 doc = false
 bench = false
 
 [[bin]]
-name = "multimmit_engine_minsig"
-path = "fuzz_targets/multimmit_engine_minsig.rs"
+name = "multimmit_engine_fn_dsa_1024"
+path = "fuzz_targets/multimmit_engine_fn_dsa_1024.rs"
 test = false
 doc = false
 bench = false

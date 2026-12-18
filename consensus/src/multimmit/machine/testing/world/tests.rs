@@ -225,7 +225,7 @@ mod successor_matrix {
     };
 
     /// The suite these tests run on.
-    type Suite = Bls<MinPk>;
+    type Suite = FnDsa;
 
     #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
     enum SuccessorFamily {
@@ -239,10 +239,10 @@ mod successor_matrix {
     struct PublicationWitness {
         id: EffectId,
         generation: Generation,
-        effect: DurableEffect<Bls<MinPk>, Digest>,
+        effect: DurableEffect<FnDsa, Digest>,
     }
 
-    fn only_persist(step: &Step<Bls<MinPk>, Digest>) -> PersistJob<Bls<MinPk>, Digest> {
+    fn only_persist(step: &Step<FnDsa, Digest>) -> PersistJob<FnDsa, Digest> {
         let jobs = step
             .capabilities()
             .iter()
@@ -260,7 +260,7 @@ mod successor_matrix {
     }
 
     /// Returns the publication reserved by the barrier's forwarding event.
-    fn forwarded_publication(job: &PersistJob<Bls<MinPk>, Digest>) -> EffectId {
+    fn forwarded_publication(job: &PersistJob<FnDsa, Digest>) -> EffectId {
         job.events()
             .iter()
             .find_map(|event| match event.change() {
@@ -272,9 +272,9 @@ mod successor_matrix {
 
     /// Acknowledges each staged barrier in order until the machine stages no more.
     fn drain_barriers(
-        runner: &mut Driver<Sha256, Bls<MinPk>>,
-        step: Step<Bls<MinPk>, Digest>,
-    ) -> Step<Bls<MinPk>, Digest> {
+        runner: &mut Driver<Sha256, FnDsa>,
+        step: Step<FnDsa, Digest>,
+    ) -> Step<FnDsa, Digest> {
         let mut step = step;
         let mut pending = VecDeque::new();
         for _ in 0..8 {
@@ -296,7 +296,7 @@ mod successor_matrix {
     }
 
     fn publication_witness(
-        effects: &[Capability<Bls<MinPk>, Digest>],
+        effects: &[Capability<FnDsa, Digest>],
         id: EffectId,
     ) -> PublicationWitness {
         find_publication(effects, id)
@@ -304,7 +304,7 @@ mod successor_matrix {
     }
 
     fn find_publication(
-        effects: &[Capability<Bls<MinPk>, Digest>],
+        effects: &[Capability<FnDsa, Digest>],
         id: EffectId,
     ) -> Option<PublicationWitness> {
         effects.iter().find_map(|effect| {
@@ -326,9 +326,9 @@ mod successor_matrix {
     }
 
     fn authenticate_one(
-        runner: &mut Driver<Sha256, Bls<MinPk>>,
-        artifact: Artifact<Bls<MinPk>, Digest>,
-    ) -> Step<Bls<MinPk>, Digest> {
+        runner: &mut Driver<Sha256, FnDsa>,
+        artifact: Artifact<FnDsa, Digest>,
+    ) -> Step<FnDsa, Digest> {
         let observed = runner.submit(cohort::<Sha256, _>(vec![artifact])).unwrap();
         let verification = observed
             .capabilities()
@@ -349,8 +349,8 @@ mod successor_matrix {
     /// nullification exit would retire.
     fn acknowledge_recovery_exit(
         fixture: &Fixture,
-        runner: &mut Driver<Sha256, Bls<MinPk>>,
-        recovery: &Step<Bls<MinPk>, Digest>,
+        runner: &mut Driver<Sha256, FnDsa>,
+        recovery: &Step<FnDsa, Digest>,
     ) {
         let resolution = recovery
             .capabilities()
@@ -406,7 +406,7 @@ mod successor_matrix {
     fn prepare_publication_case(
         fixture: &Fixture,
         family: SuccessorFamily,
-    ) -> (Driver<Sha256, Bls<MinPk>>, PublicationWitness) {
+    ) -> (Driver<Sha256, FnDsa>, PublicationWitness) {
         let tuning = Tuning {
             view_timeout: Duration::from_secs(1),
             production_interval: Duration::from_millis(100),
@@ -423,7 +423,7 @@ mod successor_matrix {
         } else {
             Role::Observer
         };
-        let profile = Profile::new::<Bls<MinPk>>(protocol, role, tuning).unwrap();
+        let profile = Profile::new::<FnDsa>(protocol, role, tuning).unwrap();
         let epoch = profile.protocol().epoch();
         let predecessor = match family {
             SuccessorFamily::Da => {
@@ -702,7 +702,7 @@ mod successor_matrix {
     }
 
     fn recover_publications(
-        runner: &mut Driver<Sha256, Bls<MinPk>>,
+        runner: &mut Driver<Sha256, FnDsa>,
         ids: &BTreeSet<EffectId>,
     ) -> (u64, BTreeMap<EffectId, PublicationWitness>) {
         let recovery = runner.crash_and_restore().unwrap();

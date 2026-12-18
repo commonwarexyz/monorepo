@@ -11,7 +11,7 @@ use crate::{
         },
         config::{Profile, Role, Tuning},
         machine::{CoreState, CoreTurn, Input, StepStatus, VerifyJob},
-        mocks::{Bls, Committee},
+        mocks::{Committee, FnDsa},
         testing::expect_within,
         types::{Artifact, ChainId, DaVote, SignedTransactionBlock},
     },
@@ -19,8 +19,7 @@ use crate::{
 };
 use commonware_actor::mailbox;
 use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk,
-    ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
+    Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::test_traced;
 use commonware_p2p::Receiver;
@@ -33,7 +32,7 @@ use std::{convert::Infallible, future::pending, num::NonZeroUsize, sync::Arc, ti
 use tracing::Span;
 
 /// The suite these tests run on.
-type Suite = Bls<MinPk>;
+type Suite = FnDsa;
 
 mod unit;
 
@@ -55,9 +54,9 @@ impl Receiver for Silent {
 }
 
 struct Harness {
-    committee: Committee<Bls<MinPk>>,
-    mailbox: Mailbox<Bls<MinPk>, Sha256Digest>,
-    completions: mailbox::Receiver<Completed<Bls<MinPk>, Sha256Digest>>,
+    committee: Committee<FnDsa>,
+    mailbox: Mailbox<FnDsa, Sha256Digest>,
+    completions: mailbox::Receiver<Completed<FnDsa, Sha256Digest>>,
     task: Handle<()>,
     _credits: ingress::Mailbox,
 }
@@ -71,8 +70,8 @@ impl Harness {
         strategy: T,
         critical_strategy: C,
     ) -> Self {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
-        let (verifier, mailbox): (Verifier<_, Sha256, Bls<MinPk>, T, C>, _) = Verifier::new(
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
+        let (verifier, mailbox): (Verifier<_, Sha256, FnDsa, T, C>, _) = Verifier::new(
             context.child("batcher"),
             Config {
                 scheme: committee.verifier.clone(),
@@ -92,9 +91,9 @@ impl Harness {
                 codec: committee.codec(),
                 bounds: committee
                     .codec()
-                    .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+                    .encoded_bounds::<FnDsa, Sha256Digest>()
                     .unwrap(),
-                limits: IngressLimits::from_profile::<Bls<MinPk>, _>(&observer_profile(&committee)),
+                limits: IngressLimits::from_profile::<FnDsa, _>(&observer_profile(&committee)),
                 mailbox_size: NonZeroUsize::new(16).unwrap(),
                 observation_capacity: NonZeroUsize::new(8).unwrap(),
             },
@@ -134,14 +133,14 @@ async fn stops(context: &DeterministicContext, mut task: Handle<()>) {
 
 /// Drives the production Core until it issues the verification jobs for `artifacts`.
 fn machine_issued_jobs(
-    committee: &Committee<Bls<MinPk>>,
-    artifacts: Vec<Artifact<Bls<MinPk>, Sha256Digest>>,
-) -> Vec<VerifyJob<Bls<MinPk>, Sha256Digest>> {
+    committee: &Committee<FnDsa>,
+    artifacts: Vec<Artifact<FnDsa, Sha256Digest>>,
+) -> Vec<VerifyJob<FnDsa, Sha256Digest>> {
     machine_issued_jobs_for(committee, Role::Observer, Vec::new(), artifacts).1
 }
 
 /// Returns the role of `chain`'s producer, the one node that keeps the chain's DA votes.
-fn producer_role(committee: &Committee<Bls<MinPk>>, chain: u32) -> Role {
+fn producer_role(committee: &Committee<FnDsa>, chain: u32) -> Role {
     Role::Validator(committee.config.producer(ChainId::new(chain)).unwrap())
 }
 
@@ -267,7 +266,7 @@ fn executes_machine_issued_jobs_with_exact_tickets() {
 async fn verdicts_arrive(
     context: &DeterministicContext,
     harness: &mut Harness,
-    jobs: Vec<VerifyJob<Bls<MinPk>, Sha256Digest>>,
+    jobs: Vec<VerifyJob<FnDsa, Sha256Digest>>,
     stalled: &str,
 ) {
     let round = Round::new(harness.committee.config.epoch(), View::new(1));
@@ -437,12 +436,12 @@ fn a_closed_voter_completion_path_stops_the_shared_task() {
     });
 }
 
-fn observer_profile(committee: &Committee<Bls<MinPk>>) -> Profile<Sha256Digest> {
+fn observer_profile(committee: &Committee<FnDsa>) -> Profile<Sha256Digest> {
     profile(committee, Role::Observer)
 }
 
-fn profile(committee: &Committee<Bls<MinPk>>, role: Role) -> Profile<Sha256Digest> {
-    Profile::new::<Bls<MinPk>>(
+fn profile(committee: &Committee<FnDsa>, role: Role) -> Profile<Sha256Digest> {
+    Profile::new::<FnDsa>(
         committee.config.clone(),
         role,
         Tuning {

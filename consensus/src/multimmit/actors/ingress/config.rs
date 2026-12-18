@@ -134,14 +134,12 @@ mod tests {
     use crate::{
         multimmit::{
             config::{Protocol, Role, Tuning},
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa},
             types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
         },
         types::{Height, Participant},
     };
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 
     /// Builds an epoch configuration of `participants` producers without generating keys.
     fn protocol(participants: u32, limits: PathLimits) -> Protocol<Sha256Digest> {
@@ -176,9 +174,9 @@ mod tests {
     fn observer_profile(protocol: Protocol<Sha256Digest>) -> Profile<Sha256Digest> {
         let bounds = protocol
             .codec_config()
-            .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+            .encoded_bounds::<FnDsa, Sha256Digest>()
             .unwrap();
-        Profile::new::<Bls<MinPk>>(
+        Profile::new::<FnDsa>(
             protocol,
             Role::Observer,
             Tuning {
@@ -191,18 +189,17 @@ mod tests {
 
     #[test]
     fn lanes_reserve_two_codec_groups_per_fault_domain() {
-        let committee = Committee::<Bls<MinPk>>::builder(81, 6)
+        let committee = Committee::<FnDsa>::builder(81, 6)
             .limits(PathLimits::new(25_000, 0))
             .build();
         let required = committee
             .codec()
-            .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+            .encoded_bounds::<FnDsa, Sha256Digest>()
             .unwrap()
             .max_ingress_group_bytes();
         assert!(required > 4 * 1024 * 1024);
         assert!(required < MIN_LANE_BYTES);
-        let limits =
-            IngressLimits::from_profile::<Bls<MinPk>, _>(&observer_profile(committee.config));
+        let limits = IngressLimits::from_profile::<FnDsa, _>(&observer_profile(committee.config));
 
         assert_eq!(
             limits.lane_bytes.get(),
@@ -213,16 +210,15 @@ mod tests {
 
     #[test]
     fn lanes_scale_large_codec_groups_by_fault_domains() {
-        let committee = Committee::<Bls<MinPk>>::builder(82, 6)
+        let committee = Committee::<FnDsa>::builder(82, 6)
             .limits(PathLimits::new(60_000, 0))
             .build();
         let required = committee
             .codec()
-            .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+            .encoded_bounds::<FnDsa, Sha256Digest>()
             .unwrap()
             .max_ingress_group_bytes();
-        let limits =
-            IngressLimits::from_profile::<Bls<MinPk>, _>(&observer_profile(committee.config));
+        let limits = IngressLimits::from_profile::<FnDsa, _>(&observer_profile(committee.config));
 
         assert!(required > MIN_LANE_BYTES);
         assert_eq!(limits.lane_bytes.get(), required.saturating_mul(4));
@@ -244,10 +240,10 @@ mod tests {
             );
             let group = protocol
                 .codec_config()
-                .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+                .encoded_bounds::<FnDsa, Sha256Digest>()
                 .unwrap()
                 .max_ingress_group_bytes();
-            let limits = IngressLimits::from_profile::<Bls<MinPk>, _>(&observer_profile(protocol));
+            let limits = IngressLimits::from_profile::<FnDsa, _>(&observer_profile(protocol));
             let (peer_items, peer_bytes) = limits.peer_share(participants as usize);
 
             assert!(

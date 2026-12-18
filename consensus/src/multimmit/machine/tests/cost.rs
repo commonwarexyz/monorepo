@@ -2,7 +2,7 @@
 
 use super::fixtures::{
     CountingHasher, Harness, TEST_RESOURCES, TestConfig, attestation, digest, leader, lqc,
-    retention_for, threshold_share, view_one_vqc, view_vote, vqc,
+    retention_for, role_attestation, view_one_vqc, view_vote, vqc,
 };
 use crate::{
     Epochable as _,
@@ -26,7 +26,7 @@ use crate::{
             verification::Observation,
             view::{ViewState, VqcAggregateCompletion},
         },
-        mocks::Bls,
+        mocks::FnDsa,
         scheme::CertificateVotes,
         types::{
             Artifact, ChainId, ChainProposal, DaVote, DigestedLeader, Extension, LeaderBlock,
@@ -37,7 +37,7 @@ use crate::{
     types::{Height, Participant, View},
 };
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
@@ -79,7 +79,7 @@ fn vqc_parent_hashes_each_large_value_once() {
         )
         .unwrap(),
     );
-    // Fixture signatures are the identity, which decoding rejects, so compare encodings.
+    // Compare the wire encodings of the symbolic artifacts.
     assert_eq!(decoded.encode(), parent.encode());
     assert!(!Arc::ptr_eq(&decoded, &parent));
     CountingHasher::reset();
@@ -132,13 +132,13 @@ fn verified_lqc_reuses_its_exact_parent_projection() {
     let expected = Arc::clone(validated.derived.artifact.arc());
     let expected_tips = validated.tips.blocks().as_ptr();
     let proof = Arc::new(Artifact::Lqc(certificate));
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         TestConfig::new(6).depth(4).build(),
         Role::Observer,
         Tuning::default(),
     )
     .unwrap();
-    let mut machine = Machine::<CountingHasher, Bls<MinPk>>::new(profile);
+    let mut machine = Machine::<CountingHasher, FnDsa>::new(profile);
 
     CountingHasher::reset();
     machine
@@ -176,7 +176,7 @@ fn verified_vqc_reuses_validation_derivations() {
         unreachable!();
     };
     let validated =
-        validate_vqc::<CountingHasher, Bls<MinPk>, Digest>(certificate, profile.codec()).unwrap();
+        validate_vqc::<CountingHasher, FnDsa, Digest>(certificate, profile.codec()).unwrap();
     let artifact_id = parent.id::<CountingHasher>();
 
     CountingHasher::reset();
@@ -203,18 +203,15 @@ fn verified_vqc_reuses_validation_derivations() {
 
 /// Counts the hashes one signed data-availability batch transition performs.
 fn signed_batch_hash_calls(batch_items: usize) -> usize {
-    let profile: Profile<Digest> = Profile::new::<Bls<MinPk>>(
+    let profile: Profile<Digest> = Profile::new::<FnDsa>(
         TestConfig::new(scheduler::CORE_BUDGET as usize)
             .depth(1)
             .build(),
         Role::Validator(Participant::new(0)),
-        Tuning {
-            max_artifact_bytes: NonZeroUsize::new(4 * 1024 * 1024),
-            ..Tuning::default()
-        },
+        Tuning::default(),
     )
     .unwrap();
-    let mut machine = Machine::<CountingHasher, Bls<MinPk>>::new(profile);
+    let mut machine = Machine::<CountingHasher, FnDsa>::new(profile);
     let mut step = machine.step(Input::Start).unwrap();
     loop {
         let jobs = step
@@ -250,7 +247,7 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
             attestation(chain as u32),
         ));
         requests.push(SignRequest::DaVote(block));
-        artifacts.push(Artifact::DaVote(DaVote::new(header, threshold_share(0))));
+        artifacts.push(Artifact::DaVote(DaVote::new(header, role_attestation(0))));
     }
     let reserved = machine
         .reserve_test_effect(DurableEffect::Sign(SignEffect::new(requests.into())))
@@ -287,9 +284,7 @@ fn signed_batch_hash_calls(batch_items: usize) -> usize {
 
 /// A signed data-availability batch must identify each artifact once.
 ///
-/// Identification encodes the vote, and a locally created share re-serializes its BLS point on
-/// every encode, so the batch's marginal per-artifact hash count is the guard against the
-/// transition re-deriving identifiers it already holds.
+/// The marginal hash count detects a transition re-deriving identifiers it already holds.
 #[test]
 fn signed_batch_identifies_each_artifact_once() {
     let two = signed_batch_hash_calls(2);
@@ -334,7 +329,7 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
         view_retention: retention_for(resources, participants),
         ..Tuning::default()
     };
-    let source = Machine::<Sha256, Bls<MinPk>>::new(
+    let source = Machine::<Sha256, FnDsa>::new(
         Profile::with_limits(protocol.clone(), Role::Observer, tuning, resources).unwrap(),
     );
     let codec = protocol.codec_config();
@@ -386,7 +381,7 @@ fn local_vqc_completion_hashes(participants: usize, payloads: u32, extensions: u
     )
     .unwrap();
     let profile = Profile::with_limits(protocol, Role::Observer, tuning, resources).unwrap();
-    let mut runner = Driver::<CountingHasher, Bls<MinPk>>::new(profile);
+    let mut runner = Driver::<CountingHasher, FnDsa>::new(profile);
     let start = runner.submit(Input::Start).unwrap();
     runner.drain(
         &mut SymbolicPersistence,
@@ -469,8 +464,7 @@ fn vqc_finality_hash_calls(with_derivations: bool) -> usize {
         .unwrap();
     let derivations = with_derivations.then(|| {
         let mut validated =
-            validate_vqc::<CountingHasher, Bls<MinPk>, Digest>(&certificate, profile.codec())
-                .unwrap();
+            validate_vqc::<CountingHasher, FnDsa, Digest>(&certificate, profile.codec()).unwrap();
         CertificateDerivations::Vqc {
             leader: validated.leader(),
             votes: validated.take_votes(),

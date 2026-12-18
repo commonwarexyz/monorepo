@@ -262,7 +262,7 @@ pub(crate) struct Metrics {
     pub(crate) retransmitted_bytes: CounterFamily<Traffic>,
     /// Network observation to DA-vote signing. The data-availability arc.
     pub(crate) da_vote_latency: Histogram,
-    /// CPU latency of DA certificate recovery. The dominant BLS cost at scale.
+    /// CPU latency of DA certificate recovery.
     pub(crate) da_recovery_latency: Histogram,
     /// Recoveries whose single group check failed and fell back to attributing shares.
     pub(crate) da_recovery_fallbacks: Counter,
@@ -676,20 +676,18 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa},
             types::{Artifact, ChainId},
         },
         types::{Participant, View},
     };
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 
     #[test]
     fn view_proof_kind_matches_the_projected_proof() {
-        let committee = Committee::<Bls<MinPk>>::builder(88, 6).build();
-        let artifacts: [Artifact<Bls<MinPk>, Sha256Digest>; 6] = [
+        let committee = Committee::<FnDsa>::builder(88, 6).build();
+        let artifacts: [Artifact<FnDsa, Sha256Digest>; 6] = [
             Artifact::Nullification(committee.nullification(View::new(1))),
             Artifact::Vqc(committee.vqc(View::new(1))),
             Artifact::Lqc(committee.lqc(View::new(1))),

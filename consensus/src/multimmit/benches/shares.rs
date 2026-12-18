@@ -6,9 +6,9 @@ use super::{
 };
 use commonware_consensus::multimmit::{
     Artifact,
-    mocks::{Bls, Fixture as Suite},
+    mocks::{Fixture as Suite, FnDsa},
 };
-use commonware_cryptography::bls12381::primitives::variant::{MinPk, MinSig};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_utils::test_rng;
 use criterion::{Criterion, criterion_group};
 
@@ -45,8 +45,8 @@ fn register<S: Suite>(c: &mut Criterion, variant: &str) {
 }
 
 fn bench_shares(c: &mut Criterion) {
-    register::<Bls<MinPk>>(c, "minpk");
-    register::<Bls<MinSig>>(c, "minsig");
+    register::<FnDsa>(c, "fn_dsa_512");
+    register::<FnDsa<FnDsa1024>>(c, "fn_dsa_1024");
 }
 
 criterion_group! {

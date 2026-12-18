@@ -126,11 +126,11 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::mocks::{Bls, Committee};
+    use crate::multimmit::mocks::{Committee, FnDsa};
     use commonware_codec::{Copying, Decode as _, Encode as _};
-    use commonware_cryptography::{bls12381::primitives::variant::MinPk, sha256::Digest};
+    use commonware_cryptography::sha256::Digest;
 
-    fn committee() -> Committee<Bls<MinPk>> {
+    fn committee() -> Committee<FnDsa> {
         Committee::builder(7, 6).build()
     }
 
@@ -146,7 +146,7 @@ mod tests {
 
         for proof in proofs {
             let encoded = proof.encode();
-            let decoded = ViewProof::<Bls<MinPk>, Digest>::decode_cfg(encoded, &codec).unwrap();
+            let decoded = ViewProof::<FnDsa, Digest>::decode_cfg(encoded, &codec).unwrap();
             assert_eq!(decoded, proof);
         }
     }
@@ -154,21 +154,19 @@ mod tests {
     #[test]
     fn proof_codec_rejects_unknown_tag() {
         let committee = committee();
-        assert!(
-            ViewProof::<Bls<MinPk>, Digest>::decode_cfg(Copying(&[3]), &committee.codec()).is_err()
-        );
+        assert!(ViewProof::<FnDsa, Digest>::decode_cfg(Copying(&[3]), &committee.codec()).is_err());
     }
 
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
-        use crate::multimmit::mocks::Bls;
+        use crate::multimmit::mocks::FnDsa;
         use commonware_codec::conformance::CodecConformance;
-        use commonware_cryptography::bls12381::primitives::variant::MinSig;
+        use commonware_cryptography_fn_dsa::FnDsa1024;
 
         commonware_conformance::conformance_tests! {
-            CodecConformance<ViewProof<Bls<MinPk>, Digest>> => 128,
-            CodecConformance<ViewProof<Bls<MinSig>, Digest>> => 128,
+            CodecConformance<ViewProof<FnDsa, Digest>> => 128,
+            CodecConformance<ViewProof<FnDsa<FnDsa1024>, Digest>> => 128,
         }
     }
 }

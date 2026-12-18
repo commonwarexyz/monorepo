@@ -3,7 +3,7 @@
 use super::fixtures::{
     Harness, RecoveredVoteSigning, TEST_RESOURCES, TestConfig, TestMachine, active_machine,
     attestation, da_run_headers, digest, leader, leader_artifact, no_vote, observe,
-    recover_vote_signing, retention_for, start_profile, symbolic_da_certificate, threshold_share,
+    recover_vote_signing, retention_for, role_attestation, start_profile, symbolic_da_certificate,
     view_messages, view_vote, vote_artifact, vqc,
 };
 use crate::{
@@ -25,7 +25,7 @@ use crate::{
             },
             verification::{Verdict, VerificationCompletion, VerificationTicket},
         },
-        mocks::Bls,
+        mocks::{FnDsa, keys},
         types::{
             Artifact, ArtifactId, CertificateId, ChainProposal, DaAttestation, DaVote, Extension,
             LeaderBlock, PathLimits, Position, SignedLeaderBlock, SignedTransactionBlock,
@@ -35,12 +35,7 @@ use crate::{
     types::{Epoch, Participant, Round, View},
 };
 use commonware_codec::types::lazy::Lazy;
-use commonware_cryptography::{
-    Sha256,
-    bls12381::primitives::{group::G2, variant::MinPk},
-    sha256::Digest,
-};
-use commonware_math::algebra::CryptoGroup as _;
+use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_utils::NZUsize;
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
@@ -48,7 +43,7 @@ use std::sync::Arc;
 #[test]
 fn profile_rejects_validator_outside_committee() {
     assert_eq!(
-        Profile::new::<Bls<MinPk>>(
+        Profile::new::<FnDsa>(
             TestConfig::new(1).build(),
             Role::Validator(Participant::new(1)),
             Tuning {
@@ -699,7 +694,7 @@ fn recovery_does_not_apply_the_remote_dependency_ceiling_to_local_votes() {
     }
     let snapshot = Snapshot::new(machine.profile().protocol().epoch(), role, durable);
 
-    let mut restored = Machine::<Sha256, Bls<MinPk>>::restore(profile, snapshot).unwrap();
+    let mut restored = Machine::<Sha256, FnDsa>::restore(profile, snapshot).unwrap();
     restored.step(Input::RecoveryComplete).unwrap();
 
     assert_eq!(restored.inspect().waiting_artifacts(), 2);
@@ -888,7 +883,7 @@ fn ingress_bounds_apply_before_verification() {
     let far = leader_artifact(&machine, 4);
     let wrong_epoch = {
         let other = Machine::new(
-            Profile::new::<Bls<MinPk>>(
+            Profile::new::<FnDsa>(
                 TestConfig::new(1).epoch(Epoch::new(8)).build(),
                 Role::Observer,
                 Tuning {
@@ -986,10 +981,7 @@ fn inputs_are_lifecycle_gated() {
 }
 
 /// Returns how the machine classifies `artifact` observed alone.
-fn observation(
-    machine: &mut TestMachine,
-    artifact: Artifact<Bls<MinPk>, Digest>,
-) -> ObservationStatus {
+fn observation(machine: &mut TestMachine, artifact: Artifact<FnDsa, Digest>) -> ObservationStatus {
     let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
     let StepStatus::Observed(results) = step.status() else {
         panic!("one observed artifact must return an observation result");
@@ -997,15 +989,15 @@ fn observation(
     results[0].status()
 }
 
-fn producer_block(header: &TransactionBlockHeader<Digest>) -> Artifact<Bls<MinPk>, Digest> {
+fn producer_block(header: &TransactionBlockHeader<Digest>) -> Artifact<FnDsa, Digest> {
     Artifact::TransactionBlock(SignedTransactionBlock::new(
         header.clone(),
         attestation(header.chain().get()),
     ))
 }
 
-fn da_vote(header: &TransactionBlockHeader<Digest>, signer: u32) -> Artifact<Bls<MinPk>, Digest> {
-    Artifact::DaVote(DaVote::new(header.clone(), threshold_share(signer)))
+fn da_vote(header: &TransactionBlockHeader<Digest>, signer: u32) -> Artifact<FnDsa, Digest> {
+    Artifact::DaVote(DaVote::new(header.clone(), role_attestation(signer)))
 }
 
 #[test]
@@ -1110,9 +1102,9 @@ fn a_position_holds_one_da_vote_per_signer_for_a_verified_header() {
     // Another share from the same signer for the same header takes no second slot.
     let other_share = Artifact::DaVote(DaVote::new(
         header.clone(),
-        DaAttestation::<Bls<MinPk>> {
+        DaAttestation::<FnDsa> {
             signer: Participant::new(2),
-            signature: Lazy::from(G2::generator()),
+            signature: Lazy::from(keys::signature(1)),
         },
     ));
     assert_eq!(

@@ -19,8 +19,7 @@ use crate::{
             DaVotesOffer, Input, PersistDirective, ProducedCarry, SignRequest, SigningCompletion,
             Snapshot, SnapshotCodecConfig,
         },
-        mocks::{Bls, Committee, MockApplication},
-        scheme::bls12381::Aggregate,
+        mocks::{Committee, FnDsa, MockApplication},
         types::{
             Anchor, Artifact, ChainId, ChainProposal, DigestedLeader, Extension, LeaderBlock,
             PathLimits, Position, SignedTransactionBlock, TransactionBlockHeader, Vote, VoteBody,
@@ -30,9 +29,7 @@ use crate::{
     types::{Height, Participant, Round, View},
 };
 use commonware_codec::EncodeSize as _;
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
 use commonware_macros::test_traced;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
@@ -44,7 +41,7 @@ use commonware_utils::{NZU64, NZUsize, test_rng};
 use core::num::NonZeroU64;
 use std::sync::Arc;
 
-type Suite = Bls<MinPk, Aggregate>;
+type Suite = FnDsa;
 type TestJournal = SafetyJournal<DeterministicContext, Suite, Digest>;
 type TestSnapshots = SnapshotStore<DeterministicContext, Suite, Digest>;
 

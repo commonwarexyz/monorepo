@@ -9,16 +9,16 @@ use super::super::{
 use crate::multimmit::{
     actors::voter::validation_parallelism,
     config::Profile,
-    mocks::Bls,
+    mocks::FnDsa,
     types::{BlockRef, ChainId},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 
 /// Fixtures start at a supplied cut. World keeps a plane per chain and applies commands in order.
 pub(crate) struct InlineChain {
     chain: ChainId,
     window: usize,
-    eligibility: ChainEligibility<Bls<MinPk>, Digest>,
+    eligibility: ChainEligibility<FnDsa, Digest>,
 }
 
 impl InlineChain {
@@ -50,7 +50,7 @@ impl InlineChain {
         }
     }
 
-    pub(crate) fn apply(&mut self, command: ValidatorCommand<Bls<MinPk>, Digest>) {
+    pub(crate) fn apply(&mut self, command: ValidatorCommand<FnDsa, Digest>) {
         match command {
             ValidatorCommand::Observe(observed) => {
                 self.eligibility.observe::<Sha256>(
@@ -67,7 +67,7 @@ impl InlineChain {
         }
     }
 
-    pub(crate) fn offer(&mut self, generation: Generation) -> DaVotesOffer<Bls<MinPk>, Digest> {
+    pub(crate) fn offer(&mut self, generation: Generation) -> DaVotesOffer<FnDsa, Digest> {
         while let Some(job) = self.eligibility.ready_validation() {
             self.eligibility
                 .complete_validation(ValidationCompletion::new(

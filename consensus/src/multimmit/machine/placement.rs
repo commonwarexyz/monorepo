@@ -487,16 +487,14 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::Bls,
+            mocks::FnDsa,
             types::{CertificateId, ChainId, FinalityId, Position},
         },
         types::{Epoch, Round},
     };
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 
-    type Placed = Vec<Activity<Bls<MinPk>, Sha256Digest>>;
+    type Placed = Vec<Activity<FnDsa, Sha256Digest>>;
     type Run = (BlockRef<Sha256Digest>, u64, u64);
 
     fn genesis() -> Sha256Digest {

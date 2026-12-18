@@ -2,7 +2,7 @@
 
 pub(super) use crate::multimmit::machine::testing::fixtures::{
     CountingHasher, Harness, TEST_RESOURCES, TestConfig, attestation, digest, genesis_tip_history,
-    retention_for, threshold_share,
+    retention_for, role_attestation,
 };
 use crate::{
     Epochable as _, Viewable as _,
@@ -38,7 +38,7 @@ use crate::{
             verification::{Observation, VerifyJob},
             view::{ViewTimer, VqcAggregateCompletion, VqcAggregateJob},
         },
-        mocks::Bls,
+        mocks::{FnDsa, keys},
         types::{
             Activity, Artifact, ArtifactId, ChainId, CodecConfig, DaCertificate, DigestedLeader,
             Extension, LeaderBlock, Lqc, NoVote, Nullification, Nullify, Position,
@@ -48,27 +48,16 @@ use crate::{
     },
     types::{Height, Participant, Round, View},
 };
-use commonware_cryptography::{
-    Sha256,
-    bls12381::{
-        certificate::threshold::Certificate as ThresholdCertificate,
-        primitives::{
-            group::{Private, Scalar},
-            ops::sign_message,
-            variant::MinPk,
-        },
-    },
-    sha256::Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use core::{num::NonZeroUsize, time::Duration};
 use std::sync::Arc;
 
 /// The suite these tests run on.
-type Suite = Bls<MinPk>;
+type Suite = FnDsa;
 
-pub(super) type TestMachine = Machine<Sha256, Bls<MinPk>>;
+pub(super) type TestMachine = Machine<Sha256, FnDsa>;
 
-type TestDurableJob = DurableJob<Bls<MinPk>, Digest>;
+type TestDurableJob = DurableJob<FnDsa, Digest>;
 
 /// Returns the check a rejected replay or restore failed.
 pub(super) fn transition_reason<T>(result: Result<T, ReplayError>) -> TransitionReason {
@@ -88,13 +77,11 @@ pub(super) fn snapshot_reason<T>(result: Result<T, ReplayError>) -> SnapshotReas
     }
 }
 
-pub(super) fn release_after_enqueue(step: &Step<Bls<MinPk>, Digest>) -> Vec<TestDurableJob> {
+pub(super) fn release_after_enqueue(step: &Step<FnDsa, Digest>) -> Vec<TestDurableJob> {
     step.persist_directive().release_after_enqueue
 }
 
-pub(super) const fn durable_job(
-    effect: &Capability<Bls<MinPk>, Digest>,
-) -> Option<&TestDurableJob> {
+pub(super) const fn durable_job(effect: &Capability<FnDsa, Digest>) -> Option<&TestDurableJob> {
     let Capability::Released(job) = effect else {
         return None;
     };
@@ -102,19 +89,19 @@ pub(super) const fn durable_job(
 }
 
 pub(in crate::multimmit::machine) fn durable_effect(
-    effect: &Capability<Bls<MinPk>, Digest>,
-) -> Option<&DurableEffect<Bls<MinPk>, Digest>> {
+    effect: &Capability<FnDsa, Digest>,
+) -> Option<&DurableEffect<FnDsa, Digest>> {
     Some(durable_job(effect)?.request())
 }
 
-pub(super) fn sign_request(job: &TestDurableJob) -> &SignRequest<Bls<MinPk>, Digest> {
+pub(super) fn sign_request(job: &TestDurableJob) -> &SignRequest<FnDsa, Digest> {
     let Some(request) = job.request().sign_one() else {
         unreachable!("test helper only accepts signing jobs")
     };
     request
 }
 
-pub(super) fn queued_effect_id(step: &Step<Bls<MinPk>, Digest>) -> EffectId {
+pub(super) fn queued_effect_id(step: &Step<FnDsa, Digest>) -> EffectId {
     let job = step.persist_job();
     let Change::OutboxQueued { id, .. } = job.events()[0].change() else {
         panic!("test effect reservation must queue one outbox effect");
@@ -159,7 +146,7 @@ pub(super) fn active_machine(role: Role) -> TestMachine {
     machine
 }
 
-pub(in crate::multimmit::machine) fn active_driver(role: Role) -> Driver<Sha256, Bls<MinPk>> {
+pub(in crate::multimmit::machine) fn active_driver(role: Role) -> Driver<Sha256, FnDsa> {
     let mut driver = Driver::new(Harness::builder(role).profile());
     let start = driver.submit(Input::Start).unwrap();
     let unhandled = driver.drain(
@@ -182,7 +169,7 @@ pub(in crate::multimmit::machine) fn active_driver(role: Role) -> Driver<Sha256,
     driver
 }
 
-pub(super) fn sign_job(step: &Step<Bls<MinPk>, Digest>) -> TestDurableJob {
+pub(super) fn sign_job(step: &Step<FnDsa, Digest>) -> TestDurableJob {
     step.find(|effect| match effect {
         Capability::Released(job) if job.request().sign_one().is_some() => Some(job.clone()),
         _ => None,
@@ -190,26 +177,17 @@ pub(super) fn sign_job(step: &Step<Bls<MinPk>, Digest>) -> TestDurableJob {
     .expect("a durable signing choice must release one signing job")
 }
 
-fn symbolic_threshold_certificate(marker: u64) -> ThresholdCertificate<MinPk> {
-    let private = Private::new(Scalar::from_u64(marker + 1));
-    ThresholdCertificate::new(sign_message::<MinPk>(
-        &private,
-        b"_COMMONWARE_CONSENSUS_MULTIMMIT_TEST_CERTIFICATE",
-        b"symbolic certificate",
-    ))
-}
-
 pub(in crate::multimmit::machine) fn leader(
     machine: &TestMachine,
     view: u64,
-) -> LeaderBlock<Bls<MinPk>, Digest> {
+) -> LeaderBlock<FnDsa, Digest> {
     genesis_leader(machine.profile().protocol(), View::new(view))
 }
 
 pub(in crate::multimmit::machine) fn leader_artifact(
     machine: &TestMachine,
     view: u64,
-) -> Artifact<Bls<MinPk>, Digest> {
+) -> Artifact<FnDsa, Digest> {
     Artifact::LeaderBlock(SignedLeaderBlock::new(
         leader(machine, view),
         attestation(0),
@@ -217,16 +195,16 @@ pub(in crate::multimmit::machine) fn leader_artifact(
 }
 
 pub(super) const fn proposal_request(
-    block: LeaderBlock<Bls<MinPk>, Digest>,
-) -> ProposalRequest<Bls<MinPk>, Digest> {
+    block: LeaderBlock<FnDsa, Digest>,
+) -> ProposalRequest<FnDsa, Digest> {
     ProposalRequest::new(block, ProposalParent::Genesis, false)
 }
 
 pub(super) fn proposal_request_with_parent(
     machine: &TestMachine,
     view: View,
-    parent: Vqc<Bls<MinPk>, Digest>,
-) -> ProposalRequest<Bls<MinPk>, Digest> {
+    parent: Vqc<FnDsa, Digest>,
+) -> ProposalRequest<FnDsa, Digest> {
     let base = leader(machine, view.get());
     let parent_id = Artifact::Vqc(parent.clone())
         .provisions::<Sha256>()
@@ -249,8 +227,8 @@ pub(super) fn proposal_request_with_parent(
 
 pub(super) fn vote_artifact(
     machine: &TestMachine,
-    leader: &LeaderBlock<Bls<MinPk>, Digest>,
-) -> Artifact<Bls<MinPk>, Digest> {
+    leader: &LeaderBlock<FnDsa, Digest>,
+) -> Artifact<FnDsa, Digest> {
     let body = VoteBody::for_leader(
         DigestedLeader::new::<Sha256>(leader),
         vec![Position::new(0)],
@@ -263,19 +241,19 @@ pub(super) fn vote_artifact(
 
 pub(in crate::multimmit::machine) fn view_vote(
     machine: &TestMachine,
-    leader: &LeaderBlock<Bls<MinPk>, Digest>,
+    leader: &LeaderBlock<FnDsa, Digest>,
     signer: u32,
-) -> Vote<Bls<MinPk>, Digest> {
+) -> Vote<FnDsa, Digest> {
     let codec = machine.profile().codec();
     vote(leader, signer, &vec![0; codec.chains()], codec)
 }
 
 pub(super) fn view_messages(
     machine: &TestMachine,
-    leader: &LeaderBlock<Bls<MinPk>, Digest>,
+    leader: &LeaderBlock<FnDsa, Digest>,
     voters: &[u32],
     nonvoters: &[u32],
-) -> Vec<ViewMessage<Bls<MinPk>, Digest>> {
+) -> Vec<ViewMessage<FnDsa, Digest>> {
     let mut messages = Vec::with_capacity(voters.len() + nonvoters.len());
     messages.extend(
         voters
@@ -294,7 +272,7 @@ pub(in crate::multimmit::machine) fn no_vote(
     machine: &TestMachine,
     view: View,
     signer: u32,
-) -> NoVote<Bls<MinPk>> {
+) -> NoVote<FnDsa> {
     NoVote::new(
         Round::new(machine.profile().protocol().epoch(), view),
         attestation(signer),
@@ -302,10 +280,10 @@ pub(in crate::multimmit::machine) fn no_vote(
     .unwrap()
 }
 
-pub(super) fn nullify(machine: &TestMachine, view: View, signer: u32) -> Nullify<Bls<MinPk>> {
+pub(super) fn nullify(machine: &TestMachine, view: View, signer: u32) -> Nullify<FnDsa> {
     Nullify::new(
         Round::new(machine.profile().protocol().epoch(), view),
-        threshold_share(signer),
+        role_attestation(signer),
     )
     .unwrap()
 }
@@ -314,8 +292,8 @@ pub(super) fn symbolic_nullification(
     machine: &TestMachine,
     view: View,
     marker: u64,
-) -> Nullification<Bls<MinPk>> {
-    let certificate = symbolic_threshold_certificate(marker);
+) -> Nullification<FnDsa> {
+    let certificate = keys::certificate(marker, machine.profile().codec().participants());
     Nullification::new(
         Round::new(machine.profile().protocol().epoch(), view),
         certificate,
@@ -325,32 +303,32 @@ pub(super) fn symbolic_nullification(
 
 pub(super) fn vqc(
     machine: &TestMachine,
-    leader: LeaderBlock<Bls<MinPk>, Digest>,
-    messages: &[ViewMessage<Bls<MinPk>, Digest>],
-) -> Vqc<Bls<MinPk>, Digest> {
+    leader: LeaderBlock<FnDsa, Digest>,
+    messages: &[ViewMessage<FnDsa, Digest>],
+) -> Vqc<FnDsa, Digest> {
     symbolic_vqc(leader, messages, machine.profile().codec())
 }
 
 pub(super) fn vqc_completion(
-    aggregate: &VqcAggregateJob<Bls<MinPk>, Digest>,
-    certificate: Vqc<Bls<MinPk>, Digest>,
+    aggregate: &VqcAggregateJob<FnDsa, Digest>,
+    certificate: Vqc<FnDsa, Digest>,
     codec: CodecConfig,
-) -> VqcAggregateCompletion<Bls<MinPk>, Digest> {
+) -> VqcAggregateCompletion<FnDsa, Digest> {
     VqcAggregateCompletion::prepare::<Sha256>(aggregate, certificate, codec).unwrap()
 }
 
 pub(super) fn lqc(
     machine: &TestMachine,
-    leader: LeaderBlock<Bls<MinPk>, Digest>,
-    votes: &[Vote<Bls<MinPk>, Digest>],
-) -> Lqc<Bls<MinPk>, Digest> {
+    leader: LeaderBlock<FnDsa, Digest>,
+    votes: &[Vote<FnDsa, Digest>],
+) -> Lqc<FnDsa, Digest> {
     symbolic_lqc(leader, votes, machine.profile().codec())
 }
 
 pub(super) fn self_certifying_view_proofs(
     machine: &TestMachine,
     view: View,
-) -> [Artifact<Bls<MinPk>, Digest>; 3] {
+) -> [Artifact<FnDsa, Digest>; 3] {
     let proposed = leader(machine, view.get());
     let votes = (0..5)
         .map(|signer| view_vote(machine, &proposed, signer))
@@ -367,7 +345,7 @@ pub(super) fn self_certifying_view_proofs(
     ]
 }
 
-pub(super) fn view_one_vqc(machine: &TestMachine) -> Vqc<Bls<MinPk>, Digest> {
+pub(super) fn view_one_vqc(machine: &TestMachine) -> Vqc<FnDsa, Digest> {
     let proposed = leader(machine, 1);
     let messages = [
         ViewMessage::Vote(view_vote(machine, &proposed, 0)),
@@ -382,10 +360,10 @@ pub(super) fn view_one_vqc(machine: &TestMachine) -> Vqc<Bls<MinPk>, Digest> {
 pub(super) fn leader_extending_view_one_vqc(
     machine: &TestMachine,
     view: u64,
-    parent: &Vqc<Bls<MinPk>, Digest>,
-) -> (LeaderBlock<Bls<MinPk>, Digest>, Digest) {
+    parent: &Vqc<FnDsa, Digest>,
+) -> (LeaderBlock<FnDsa, Digest>, Digest) {
     let protocol = machine.profile().protocol();
-    let (tips, _) = VqcExtraction::new::<Sha256, Bls<MinPk>>(parent, protocol.codec_config())
+    let (tips, _) = VqcExtraction::new::<Sha256, FnDsa>(parent, protocol.codec_config())
         .unwrap()
         .into_parts();
     let history = TipRecord::new(
@@ -408,14 +386,14 @@ pub(super) fn leader_extending_view_one_vqc(
 
 pub(in crate::multimmit::machine) fn start_profile(
     profile: Profile<Digest>,
-) -> (TestMachine, Step<Bls<MinPk>, Digest>) {
+) -> (TestMachine, Step<FnDsa, Digest>) {
     start(profile, Until::CursorAdvance)
 }
 
 pub(super) fn observe(
     machine: &mut TestMachine,
-    artifact: Artifact<Bls<MinPk>, Digest>,
-) -> VerifyJob<Bls<MinPk>, Digest> {
+    artifact: Artifact<FnDsa, Digest>,
+) -> VerifyJob<FnDsa, Digest> {
     let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
     let StepStatus::Observed(results) = step.status() else {
         panic!("one observed artifact must return an observation result");
@@ -429,7 +407,7 @@ pub(super) fn observe(
 pub(super) fn record_view_fact(
     machine: &mut TestMachine,
     observation: Observation,
-    artifact: Artifact<Bls<MinPk>, Digest>,
+    artifact: Artifact<FnDsa, Digest>,
 ) {
     let artifact = Arc::new(artifact);
     machine
@@ -441,7 +419,7 @@ pub(super) fn record_view_fact(
 pub(super) struct RecoveredVoteSigning {
     pub(super) machine: TestMachine,
     pub(super) sign: TestDurableJob,
-    pub(super) leader: LeaderBlock<Bls<MinPk>, Digest>,
+    pub(super) leader: LeaderBlock<FnDsa, Digest>,
     pub(super) signer: Participant,
 }
 
@@ -473,7 +451,7 @@ pub(super) fn recover_vote_signing(resources: ResourceLimits) -> RecoveredVoteSi
     }
 }
 
-pub(super) fn mismatched_resolution_proof(machine: &TestMachine) -> ViewProof<Bls<MinPk>, Digest> {
+pub(super) fn mismatched_resolution_proof(machine: &TestMachine) -> ViewProof<FnDsa, Digest> {
     ViewProof::Nullification(Box::new(symbolic_nullification(
         machine,
         View::new(u64::MAX),
@@ -493,7 +471,7 @@ pub(super) struct ExitDrive {
 /// when the machine reports no remaining work.
 pub(super) fn drive_to_exit(
     machine: &mut TestMachine,
-    staged: Step<Bls<MinPk>, Digest>,
+    staged: Step<FnDsa, Digest>,
     from: View,
 ) -> ExitDrive {
     const MAX_QUANTA: usize = 64;
@@ -560,7 +538,7 @@ pub(super) fn prepare_block(
     machine: &mut TestMachine,
     job: &BuildJob<Digest>,
     body: Digest,
-) -> Step<Bls<MinPk>, Digest> {
+) -> Step<FnDsa, Digest> {
     let completed = machine
         .step(Input::BlockBuilt(BuildCompletion::new(
             job.issued(),
@@ -574,7 +552,7 @@ pub(super) fn prepare_block(
 pub(super) fn complete_custody(
     machine: &mut TestMachine,
     job: &CustodyJob<Digest>,
-) -> Step<Bls<MinPk>, Digest> {
+) -> Step<FnDsa, Digest> {
     let completed = machine
         .step(Input::BlockCustodied(CustodyCompletion::new(
             job.issued(),
@@ -588,7 +566,7 @@ pub(super) fn authenticate_block(
     machine: &mut TestMachine,
     header: TransactionBlockHeader<Digest>,
     producer: u32,
-) -> Step<Bls<MinPk>, Digest> {
+) -> Step<FnDsa, Digest> {
     let verification = observe(
         machine,
         Artifact::TransactionBlock(SignedTransactionBlock::new(header, attestation(producer))),
@@ -613,7 +591,7 @@ pub(super) fn validate_block(
     machine: &mut TestMachine,
     header: TransactionBlockHeader<Digest>,
     producer: u32,
-) -> Step<Bls<MinPk>, Digest> {
+) -> Step<FnDsa, Digest> {
     let chain = header.chain().get();
     let routed = route_blocks(machine, producer, std::slice::from_ref(&header));
     offer_eligible(machine, chain, &routed)
@@ -623,12 +601,12 @@ pub(super) fn validate_block(
 type RoutedBlock = (
     ArtifactId<Digest>,
     Observation,
-    Arc<SignedTransactionBlock<Bls<MinPk>, Digest>>,
+    Arc<SignedTransactionBlock<FnDsa, Digest>>,
     bool,
 );
 
 /// A benign settled step to seed [`settle`] when driving the machine outside an input.
-pub(super) fn poll_seed() -> Step<Bls<MinPk>, Digest> {
+pub(super) fn poll_seed() -> Step<FnDsa, Digest> {
     Step::for_tests(StepStatus::Accepted, Capabilities::new(), Vec::new())
 }
 
@@ -705,7 +683,7 @@ pub(super) fn offer_eligible(
     machine: &mut TestMachine,
     chain: u32,
     routed: &[RoutedBlock],
-) -> Step<Bls<MinPk>, Digest> {
+) -> Step<FnDsa, Digest> {
     stage_eligible(machine, chain, routed);
     machine.settle(poll_seed(), Until::CursorAdvance)
 }
@@ -726,13 +704,13 @@ pub(super) fn stage_eligible(machine: &mut TestMachine, chain: u32, routed: &[Ro
 pub(super) fn symbolic_da_certificate(
     header: TransactionBlockHeader<Digest>,
     marker: u64,
-) -> DaCertificate<Bls<MinPk>, Digest> {
-    DaCertificate::new(header, symbolic_threshold_certificate(marker))
+) -> DaCertificate<FnDsa, Digest> {
+    DaCertificate::new(header, keys::certificate(marker, 1))
 }
 
 pub(super) fn drain_da_choices(
     machine: &mut TestMachine,
-    mut step: Step<Bls<MinPk>, Digest>,
+    mut step: Step<FnDsa, Digest>,
     choices: &mut Vec<TransactionBlockHeader<Digest>>,
 ) {
     loop {
@@ -810,7 +788,7 @@ pub(super) fn assert_lqc_floors_restore(machine: &mut TestMachine) {
     assert!(matches!(machine.anchor_vqc(),
         Some(Artifact::Vqc(anchor)) if certificate.equivalent_vqc(anchor)));
 
-    let restored = Machine::<Sha256, Bls<MinPk>>::restore(
+    let restored = Machine::<Sha256, FnDsa>::restore(
         machine.profile().clone(),
         machine.live_snapshot_for_test(),
     )
@@ -829,10 +807,10 @@ pub(super) fn assert_lqc_floors_restore(machine: &mut TestMachine) {
 /// of local finality.
 pub(super) fn drive_unanimous_votes(
     machine: &mut TestMachine,
-    proposed: &LeaderBlock<Bls<MinPk>, Digest>,
+    proposed: &LeaderBlock<FnDsa, Digest>,
 ) -> (
-    VqcAggregateJob<Bls<MinPk>, Digest>,
-    LqcAggregateJob<Bls<MinPk>, Digest>,
+    VqcAggregateJob<FnDsa, Digest>,
+    LqcAggregateJob<FnDsa, Digest>,
 ) {
     let proposal = observe(
         machine,
@@ -842,9 +820,9 @@ pub(super) fn drive_unanimous_votes(
     let mut vqc_aggregate = None;
     let mut lqc_aggregate = None;
     fn collect<'a>(
-        effects: impl IntoIterator<Item = &'a Capability<Bls<MinPk>, Digest>>,
-        vqc: &mut Option<VqcAggregateJob<Bls<MinPk>, Digest>>,
-        lqc: &mut Option<LqcAggregateJob<Bls<MinPk>, Digest>>,
+        effects: impl IntoIterator<Item = &'a Capability<FnDsa, Digest>>,
+        vqc: &mut Option<VqcAggregateJob<FnDsa, Digest>>,
+        lqc: &mut Option<LqcAggregateJob<FnDsa, Digest>>,
     ) {
         for effect in effects {
             match effect {
@@ -878,7 +856,7 @@ pub(super) fn drive_unanimous_votes(
     )
 }
 
-pub(super) fn unacknowledged_proposal() -> (TestMachine, Step<Bls<MinPk>, Digest>) {
+pub(super) fn unacknowledged_proposal() -> (TestMachine, Step<FnDsa, Digest>) {
     let mut machine = active_machine(Role::Validator(Participant::new(0)));
     let proposed = leader(&machine, 2);
     let reserved = machine
@@ -928,7 +906,7 @@ pub(super) fn da_run_headers(
 
 /// Returns the data-availability vote run staged by each signing reservation in `job`.
 pub(super) fn reserved_da_runs(
-    job: &PersistJob<Bls<MinPk>, Digest>,
+    job: &PersistJob<FnDsa, Digest>,
 ) -> Vec<Vec<TransactionBlockHeader<Digest>>> {
     job.events()
         .iter()
@@ -971,7 +949,7 @@ pub(super) fn frontier_chain(
 }
 
 pub(super) fn enqueue_due_batch_controls(
-    composer: &mut CoreState<Sha256, Bls<MinPk>>,
+    composer: &mut CoreState<Sha256, FnDsa>,
     persistence: BarrierAck,
 ) -> [(InputTicket, Lane); 3] {
     let epoch = composer.machine().profile().protocol().epoch();
@@ -986,7 +964,11 @@ pub(super) fn enqueue_due_batch_controls(
     let view = View::new(u64::MAX);
     let job = ResolutionJob::issue(u64::MAX, Generation::new(0), view);
     let proof = ViewProof::Nullification(Box::new(
-        Nullification::new(Round::new(epoch, view), symbolic_threshold_certificate(0)).unwrap(),
+        Nullification::new(
+            Round::new(epoch, view),
+            keys::certificate(0, composer.machine().profile().codec().participants()),
+        )
+        .unwrap(),
     ));
     let resolver = composer
         .enqueue(Input::ResolutionCompleted(ResolutionCompletion::new(
@@ -1004,7 +986,7 @@ pub(super) fn enqueue_due_batch_controls(
 
 pub(super) fn record_protocol_acceptances(
     accepted: &mut Vec<ArtifactId<Digest>>,
-    activities: &[Activity<Bls<MinPk>, Digest>],
+    activities: &[Activity<FnDsa, Digest>],
 ) {
     accepted.extend(activities.iter().filter_map(|activity| match activity {
         Activity::ProtocolAccepted { artifact_id, .. } => Some(*artifact_id),

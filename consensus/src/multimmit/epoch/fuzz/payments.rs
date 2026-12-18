@@ -15,7 +15,7 @@ use crate::{
             boundary::Request,
             handoff::{Delivery, Handoff},
         },
-        mocks::{Committee, Ed25519},
+        mocks::{Committee, FnDsa},
         types::{
             Activity, ClosingReport, Context, DigestedLeader, PaymentReport, ReportBase,
             TransactionBlockHeader,
@@ -30,7 +30,7 @@ use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
 use commonware_utils::test_rng;
 use std::{collections::BTreeMap, sync::Arc};
 
-type Roster = Committee<Ed25519>;
+type Roster = Committee<FnDsa>;
 type Header = TransactionBlockHeader<D>;
 
 /// Both quorums use the same six signed votes. The producer can conceal its
@@ -87,7 +87,7 @@ fn endings(c: &Roster, schedule: &mut ByteSchedule<'_>) -> ([Arc<Candidate<D>>; 
             suffix[0] = suffix[0].context().header(Sha256::hash(&[b"rival"]));
             support[i] = 0;
         }
-        let report = ClosingReport::<Ed25519, D>::new(vec![
+        let report = ClosingReport::<FnDsa, D>::new(vec![
             PaymentReport::new(ReportBase::Inherited(initial), suffix, 4).unwrap(),
         ])
         .encode();
@@ -190,7 +190,7 @@ async fn select_ending(
     let bootstrap = || request.bootstrap(context.child("acquire"), "follower");
     let mut held = bootstrap().await.unwrap();
     held.remember(other).await.unwrap();
-    let hint = Activity::<Ed25519, D>::CandidateRequired {
+    let hint = Activity::<FnDsa, D>::CandidateRequired {
         id: winner.id(),
         view: View::new(1),
         certified: false,
@@ -223,7 +223,7 @@ pub(crate) fn exercise(input: &[u8]) {
     let mut schedule = ByteSchedule::cycling(input);
     let hops = 1 + schedule.index() % 4;
     deterministic::Runner::default().start(|context| async move {
-        let mut old = payment_committee::<Ed25519>(0, 1);
+        let mut old = payment_committee::<FnDsa>(0, 1);
         let mut last_seen = BTreeMap::new();
         let mut index = 0;
         for epoch in 1..=hops {
@@ -231,7 +231,7 @@ pub(crate) fn exercise(input: &[u8]) {
             for key in &old.identities {
                 last_seen.insert(key.clone(), old.config.epoch());
             }
-            let mut next = payment_committee::<Ed25519>(epoch as u64, 1);
+            let mut next = payment_committee::<FnDsa>(epoch as u64, 1);
             if schedule.byte() & 1 == 0 {
                 next.network_keys.clone_from(&old.network_keys);
                 next.identities.clone_from(&old.identities);

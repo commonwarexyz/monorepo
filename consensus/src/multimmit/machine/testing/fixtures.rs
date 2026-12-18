@@ -7,7 +7,7 @@ use crate::{
     Epochable as _,
     multimmit::{
         config::{Parameters, Protocol},
-        mocks::Bls,
+        mocks::{FnDsa, keys},
         types::{
             Anchor, Attestation, BlockRef, CertificateId, ChainId, ChainProposal, CodecConfig,
             DaCertificate, DigestedLeader, EpochGenesis, Extension, LeaderBlock, Lqc,
@@ -18,20 +18,7 @@ use crate::{
     types::{Attributable as _, Epoch, Height, Participant, Round, View},
 };
 use commonware_codec::types::lazy::Lazy;
-use commonware_cryptography::{
-    Hasher, Sha256,
-    bls12381::{
-        certificate::threshold::Certificate as ThresholdCertificate,
-        primitives::{
-            ops::aggregate,
-            variant::{MinPk, Variant},
-        },
-    },
-    certificate,
-    certificate::Signers,
-    sha256::Digest,
-};
-use commonware_math::algebra::Additive;
+use commonware_cryptography::{Hasher, Sha256, certificate, certificate::Signers, sha256::Digest};
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use commonware_parallel::Strategy;
 #[cfg(any(test, not(target_arch = "wasm32")))]
@@ -281,7 +268,7 @@ pub(crate) fn genesis_tip_history(protocol: &Protocol<Digest>) -> Digest {
 pub(crate) fn genesis_leader(
     protocol: &Protocol<Digest>,
     view: View,
-) -> LeaderBlock<Bls<MinPk>, Digest> {
+) -> LeaderBlock<FnDsa, Digest> {
     let proposals = protocol
         .genesis()
         .tips()
@@ -307,52 +294,46 @@ pub(crate) fn genesis_leader(
 }
 
 /// Fabricates `signer`'s attributed signature.
-pub(crate) fn attestation(signer: u32) -> Attestation<Bls<MinPk>> {
-    certificate::Attestation {
-        signer: Participant::new(signer),
-        signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
-    }
+pub(crate) fn attestation(signer: u32) -> Attestation<FnDsa> {
+    role_attestation(signer)
 }
 
-/// Fabricates `signer`'s threshold signature share.
-pub(crate) fn threshold_share<R>(signer: u32) -> certificate::Attestation<R>
+/// Fabricates a signature for a DA vote or nullification.
+pub(crate) fn role_attestation<R>(signer: u32) -> certificate::Attestation<R>
 where
-    R: certificate::Scheme<Signature = <MinPk as Variant>::Signature>,
+    R: certificate::Scheme<
+            Signature = commonware_cryptography_fn_dsa::Signature<
+                commonware_cryptography_fn_dsa::FnDsa512,
+            >,
+        >,
 {
     certificate::Attestation {
         signer: Participant::new(signer),
-        signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
+        signature: Lazy::from(keys::signature(0)),
     }
 }
 
-/// Fabricates a nullification for `round` whose certificate is the identity signature.
+/// Fabricates a nullification for `round` with placeholder signatures.
 ///
 /// Every call for one round returns the same bytes.
-pub(crate) fn unsigned_nullification(round: Round) -> Nullification<Bls<MinPk>> {
-    Nullification::new(
-        round,
-        ThresholdCertificate::new(<MinPk as Variant>::Signature::zero()),
-    )
-    .expect("a symbolic nullification is valid")
+pub(crate) fn unsigned_nullification(round: Round) -> Nullification<FnDsa> {
+    Nullification::new(round, keys::certificate(0, 1)).expect("a symbolic nullification is valid")
 }
 
-/// Fabricates a DA certificate for `header` whose certificate is the identity signature.
+/// Fabricates a DA certificate for `header` with placeholder signatures.
 pub(crate) fn unsigned_da_certificate(
     header: TransactionBlockHeader<Digest>,
-) -> DaCertificate<Bls<MinPk>, Digest> {
-    DaCertificate::new(
-        header,
-        ThresholdCertificate::new(<MinPk as Variant>::Signature::zero()),
-    )
+) -> DaCertificate<FnDsa, Digest> {
+    DaCertificate::new(header, keys::certificate(0, 1))
 }
 
 /// Fabricates `signer`'s vote for `leader` at `positions`, one per chain, with empty extensions.
 pub(crate) fn vote(
-    leader: &LeaderBlock<Bls<MinPk>, Digest>,
+    leader: &LeaderBlock<FnDsa, Digest>,
     signer: u32,
     positions: &[u32],
     codec: CodecConfig,
-) -> Vote<Bls<MinPk>, Digest> {
+) -> Vote<FnDsa, Digest> {
     let body = VoteBody::for_leader(
         DigestedLeader::new::<Sha256>(leader),
         positions.iter().copied().map(Position::new).collect(),
@@ -367,10 +348,10 @@ pub(crate) fn vote(
 ///
 /// Votes for another leader are left out of the designated tally; novotes are attributed.
 pub(crate) fn symbolic_vqc(
-    leader: LeaderBlock<Bls<MinPk>, Digest>,
-    messages: &[ViewMessage<Bls<MinPk>, Digest>],
+    leader: LeaderBlock<FnDsa, Digest>,
+    messages: &[ViewMessage<FnDsa, Digest>],
     codec: CodecConfig,
-) -> Vqc<Bls<MinPk>, Digest> {
+) -> Vqc<FnDsa, Digest> {
     let leader_digest = leader.digest::<Sha256>();
     let votes = messages.iter().filter_map(|message| match message {
         ViewMessage::Vote(vote) if vote.body().leader() == leader_digest => {
@@ -393,7 +374,7 @@ pub(crate) fn symbolic_vqc(
         tally,
         novoters,
         Vec::new(),
-        Lazy::from(aggregate::Signature::<MinPk>::zero()),
+        vec![Lazy::from(keys::signature(0)); messages.len()],
         codec,
     )
     .expect("a symbolic V-QC is valid")
@@ -401,10 +382,10 @@ pub(crate) fn symbolic_vqc(
 
 /// Fabricates an L-QC for `leader` over `votes`.
 pub(crate) fn symbolic_lqc<'a>(
-    leader: LeaderBlock<Bls<MinPk>, Digest>,
-    votes: impl IntoIterator<Item = &'a Vote<Bls<MinPk>, Digest>>,
+    leader: LeaderBlock<FnDsa, Digest>,
+    votes: impl IntoIterator<Item = &'a Vote<FnDsa, Digest>>,
     codec: CodecConfig,
-) -> Lqc<Bls<MinPk>, Digest> {
+) -> Lqc<FnDsa, Digest> {
     let tally = Tally::from_votes(
         DigestedLeader::new::<Sha256>(&leader),
         votes
@@ -416,7 +397,7 @@ pub(crate) fn symbolic_lqc<'a>(
     Lqc::new(
         leader,
         tally,
-        Lazy::from(aggregate::Signature::<MinPk>::zero()),
+        vec![Lazy::from(keys::signature(0)); codec.view_quorum()],
         codec,
     )
     .expect("a symbolic L-QC is valid")
@@ -649,7 +630,7 @@ impl Harness {
     ///
     /// The returned step merges the start's volatile effects with the acknowledgement's follow-up
     /// work, folded until the applied cursor advances.
-    pub(crate) fn start(self) -> (Machine<Sha256, Bls<MinPk>>, Step<Bls<MinPk>, Digest>) {
+    pub(crate) fn start(self) -> (Machine<Sha256, FnDsa>, Step<FnDsa, Digest>) {
         start(self.profile(), Until::CursorAdvance)
     }
 }

@@ -6,20 +6,21 @@ use super::suite::{self, Ledger};
 use crate::{
     multimmit::{
         config::{Parameters, Protocol},
-        scheme::{
-            Generic, Scheme,
-            bls12381::{self, Aggregate, Threshold},
-            ed25519 as ed25519_suite, fn_dsa as fn_dsa_suite,
-        },
+        scheme::{Generic, Scheme, fn_dsa as fn_dsa_suite},
         types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
     },
     types::{Epoch, Height},
 };
+use commonware_codec::{DecodeExt as _, FixedSize as _};
 use commonware_cryptography::{
-    Hasher, Sha256, Signer as _, bls12381::primitives::variant::Variant, ed25519,
+    Hasher, Sha256, Signer as _,
+    certificate::{Signers, individual::Certificate},
+    ed25519,
     sha256::Digest as Sha256Digest,
 };
-use commonware_cryptography_fn_dsa::{PrivateKey as FnDsaPrivateKey, Variant as FnDsaVariant};
+use commonware_cryptography_fn_dsa::{
+    PrivateKey as FnDsaPrivateKey, PublicKey as FnDsaPublicKey, Signature, Variant as FnDsaVariant,
+};
 use commonware_math::algebra::Random as _;
 use commonware_utils::{
     Participant, TestRng, TryFromIterator as _,
@@ -27,14 +28,9 @@ use commonware_utils::{
 };
 use std::sync::Arc;
 
-/// The BLS12-381 multisig suite over Ed25519 identities, with the DA role `R`.
-pub type Bls<V, R = Threshold> = bls12381::Scheme<ed25519::PublicKey, V, R>;
-
-/// The Ed25519 suite.
-pub type Ed25519 = ed25519_suite::Scheme;
-
 /// The FN-DSA suite over Ed25519 identities, with the FN-DSA parameter set `V`.
-pub type FnDsa<V> = fn_dsa_suite::Scheme<ed25519::PublicKey, V>;
+pub type FnDsa<V = commonware_cryptography_fn_dsa::FnDsa512> =
+    fn_dsa_suite::Scheme<ed25519::PublicKey, V>;
 
 /// The ledger-backed mock suite (see [`suite`]).
 pub type Mock = suite::Scheme;
@@ -61,48 +57,25 @@ fn identities(network_keys: &[ed25519::PrivateKey]) -> Set<ed25519::PublicKey> {
     .expect("identities are unique")
 }
 
-impl<V: Variant> Fixture for Bls<V, Threshold> {
-    fn committee(
-        rng: &mut TestRng,
-        parameters: &Arc<Parameters>,
-        network_keys: &[ed25519::PrivateKey],
-    ) -> (Vec<Generic<Self>>, Generic<Self>) {
-        let dealt = Self::deal(rng, parameters, &identities(network_keys))
-            .expect("mock committee material is consistent");
-        (dealt.signers, dealt.verifier)
-    }
-}
-
-impl<V: Variant> Fixture for Bls<V, Aggregate> {
-    fn committee(
-        rng: &mut TestRng,
-        parameters: &Arc<Parameters>,
-        network_keys: &[ed25519::PrivateKey],
-    ) -> (Vec<Generic<Self>>, Generic<Self>) {
-        let dealt = Self::deal(rng, parameters, &identities(network_keys))
-            .expect("mock committee material is consistent");
-        (dealt.signers, dealt.verifier)
-    }
-}
-
-impl Fixture for Ed25519 {
-    fn committee(
-        _: &mut TestRng,
-        parameters: &Arc<Parameters>,
-        network_keys: &[ed25519::PrivateKey],
-    ) -> (Vec<Generic<Self>>, Generic<Self>) {
-        let participants = identities(network_keys);
-        let signers = network_keys
-            .iter()
-            .map(|key| {
-                Self::signer(parameters, participants.clone(), key.clone())
-                    .expect("mock committee material is consistent")
-            })
-            .collect();
-        let verifier = Self::verifier(parameters, participants)
-            .expect("mock committee material is consistent");
-        (signers, verifier)
-    }
+/// Derives a signing key for each network identity in participant order.
+pub(crate) fn signing_keys<V: FnDsaVariant>(
+    rng: &mut TestRng,
+    network_keys: &[ed25519::PrivateKey],
+) -> (
+    Vec<FnDsaPrivateKey<V>>,
+    BiMap<ed25519::PublicKey, FnDsaPublicKey<V>>,
+) {
+    let keys: Vec<FnDsaPrivateKey<V>> = network_keys
+        .iter()
+        .map(|_| FnDsaPrivateKey::random(&mut *rng))
+        .collect();
+    let participants = BiMap::try_from_iter(
+        identities(network_keys)
+            .into_iter()
+            .zip(keys.iter().map(|key| key.public_key())),
+    )
+    .expect("FN-DSA keys are unique");
+    (keys, participants)
 }
 
 impl<V: FnDsaVariant> Fixture for FnDsa<V> {
@@ -111,16 +84,7 @@ impl<V: FnDsaVariant> Fixture for FnDsa<V> {
         parameters: &Arc<Parameters>,
         network_keys: &[ed25519::PrivateKey],
     ) -> (Vec<Generic<Self>>, Generic<Self>) {
-        let keys: Vec<FnDsaPrivateKey<V>> = network_keys
-            .iter()
-            .map(|_| FnDsaPrivateKey::random(&mut *rng))
-            .collect();
-        let participants = BiMap::try_from_iter(
-            identities(network_keys)
-                .into_iter()
-                .zip(keys.iter().map(|key| key.public_key())),
-        )
-        .expect("FN-DSA keys are unique");
+        let (keys, participants) = signing_keys::<V>(rng, network_keys);
         let signers = keys
             .into_iter()
             .map(|key| {
@@ -190,4 +154,24 @@ pub fn test_config(
     .expect("mock genesis is valid");
     Protocol::new(namespace, participants as usize, producers, limits, genesis)
         .expect("mock configuration is valid")
+}
+
+/// Structurally valid signature bytes for codec and state-machine fixtures.
+pub(crate) fn signature<V: FnDsaVariant>(marker: u64) -> Signature<V> {
+    let mut bytes = vec![0; Signature::<V>::SIZE];
+    bytes[..8].copy_from_slice(&marker.to_be_bytes());
+    Signature::decode(bytes).unwrap()
+}
+
+/// A certificate listing one placeholder signature per participant.
+pub(crate) fn certificate<V: FnDsaVariant>(
+    marker: u64,
+    participants: usize,
+) -> Certificate<Signature<V>> {
+    let signers = Signers::new(
+        participants.try_into().unwrap(),
+        (0..participants).map(Participant::from_usize),
+    )
+    .unwrap();
+    Certificate::new(signers, vec![signature(marker).into(); participants])
 }

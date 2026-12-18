@@ -42,8 +42,7 @@ impl<D: Digest> Default for ViewClaims<D> {
 ///
 /// Quarantine requires two claims for one participant that cannot both be honest: two
 /// leader blocks, two votes, or a vote and a novote for one view, and two headers for one producer
-/// height or a header that does not extend its neighbor. A verified BLS transcript suffices for
-/// quarantine even though cancelling keys can obscure which messages the colluders signed.
+/// height or a header that does not extend its neighbor.
 /// Each faulty participant is reported once to the network blocker.
 pub(super) struct AccountabilityState<D: Digest> {
     views: BTreeMap<(View, Participant), ViewClaims<D>>,

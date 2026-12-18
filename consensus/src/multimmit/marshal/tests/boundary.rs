@@ -22,7 +22,7 @@ use crate::{
             },
         },
         mocks::{
-            Committee, Ed25519, Fixture, FnDsa, RecordingReporter,
+            Committee, Fixture, FnDsa, RecordingReporter,
             cluster::{
                 BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, page_cache,
                 start_network,
@@ -35,7 +35,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::Encode as _;
 use commonware_cryptography::{Digestible as _, Sha256, Signer as _, ed25519};
-use commonware_cryptography_fn_dsa::FnDsa512;
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p::{self, Producer};
@@ -50,7 +50,7 @@ mod bootstrap;
 const TIMEOUT: Duration = Duration::from_secs(15);
 const OFFLINE: usize = 5;
 
-type PostQuantum = FnDsa<FnDsa512>;
+type Alternate = FnDsa<FnDsa1024>;
 
 fn roster<N: Fixture>(epoch: u64) -> Committee<N> {
     let mut c = payment_committee::<N>(epoch, 1);
@@ -445,11 +445,11 @@ async fn replay<C: Fixture, N: Fixture>(
 }
 
 #[test]
-fn offline_validator_catches_up_across_bls_fn_dsa_bls_and_ed25519() {
+fn offline_validator_catches_up_across_fn_dsa_parameter_changes() {
     runner(800).start(|context| async move {
         let old = roster::<S>(8);
         let returning = old.identities[OFFLINE].clone();
-        let mut last = roster::<Ed25519>(11);
+        let mut last = roster::<Alternate>(11);
         last.network_keys[0] = old.network_keys[OFFLINE].clone();
         last.network_keys.sort_by_key(|k| k.public_key());
         last.identities = last.network_keys.iter().map(|k| k.public_key()).collect();
@@ -460,7 +460,7 @@ fn offline_validator_catches_up_across_bls_fn_dsa_bls_and_ed25519() {
             context.child("eight"),
             &archive,
             old.clone(),
-            roster::<PostQuantum>(9),
+            roster::<Alternate>(9),
             &returning,
         ))
         .await;
@@ -488,7 +488,7 @@ fn offline_validator_catches_up_across_bls_fn_dsa_bls_and_ed25519() {
             &archive,
             &mut e8,
             old.clone(),
-            roster::<PostQuantum>(9),
+            roster::<Alternate>(9),
             &returning,
         ))
         .await;

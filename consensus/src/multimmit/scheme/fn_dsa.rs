@@ -83,8 +83,6 @@ impl<P: Array, V: Variant> super::Scheme for Scheme<P, V> {
     type Ordinary = ordinary::Scheme<P, V>;
     type Da = da::Scheme<P, V>;
     type Nullify = nullify::Scheme<P, V>;
-    type DaVerifier = Self::Da;
-    type NullifyVerifier = Self::Nullify;
 
     fn da_certificate_config(participants: usize) -> usize {
         participants
@@ -94,7 +92,7 @@ impl<P: Array, V: Variant> super::Scheme for Scheme<P, V> {
         participants
     }
 
-    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+    fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
 

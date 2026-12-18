@@ -17,18 +17,16 @@ use crate::{
             handoff::{Delivery, Handoff},
         },
         mocks::{
-            Bls, Committee, Ed25519, Fixture, RecordingReporter,
+            Committee, Fixture, FnDsa, RecordingReporter,
             cluster::{Cluster, ClusterOptions, LaunchSpec, page_cache},
             keys::digest,
         },
-        scheme::bls12381::Aggregate,
         types::{Activity, Artifact, ChainId, PathLimits, TransactionBlockHeader},
     },
     types::{Height, Participant, View},
 };
-use commonware_cryptography::{
-    Sha256, Signer as _, bls12381::primitives::variant::MinPk, ed25519, sha256::Digest as D,
-};
+use commonware_cryptography::{Sha256, Signer as _, ed25519, sha256::Digest as D};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _,
@@ -393,10 +391,10 @@ pub(crate) fn exercise(input: &[u8]) {
             let step = context.child("committee").with_attribute("epoch", epoch);
             let last = epoch == epochs;
             if schedule.byte() & 1 == 0 {
-                let c = roster::<Ed25519>(epoch as u64, &keys, &mut schedule);
+                let c = roster::<FnDsa<FnDsa1024>>(epoch as u64, &keys, &mut schedule);
                 Box::pin(run_epoch(step, c, &mut history, &mut schedule, last)).await;
             } else {
-                let c = roster::<Bls<MinPk, Aggregate>>(epoch as u64, &keys, &mut schedule);
+                let c = roster::<FnDsa>(epoch as u64, &keys, &mut schedule);
                 Box::pin(run_epoch(step, c, &mut history, &mut schedule, last)).await;
             }
         }

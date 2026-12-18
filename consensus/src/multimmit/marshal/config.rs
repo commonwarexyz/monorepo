@@ -24,7 +24,9 @@ pub struct Limits {
     /// Pending custody appends, including subscribed broadcasts. Must fit one maximum block.
     /// Staging more fails with [`Error::Busy`](super::Error::Busy) until appends catch up.
     pub max_staged_bytes: NonZeroUsize,
-    /// Largest value one resolver response carries.
+    /// Largest value one resolver response carries. A proof is sent in one response,
+    /// so this must cover [`CodecConfig::max_proof_bytes`](crate::multimmit::types::CodecConfig::max_proof_bytes)
+    /// as well as a maximum block with its framing.
     pub max_response_bytes: NonZeroUsize,
     /// Bytes of block bodies kept in memory ahead of delivery.
     pub max_hot_bytes: NonZeroUsize,

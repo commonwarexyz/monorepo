@@ -557,15 +557,13 @@ mod tests {
                 Capability, CoreTurn, DomainEventCodecConfig, Input, MAX_BATCH_BYTES,
                 MAX_BATCH_EVENTS, PersistDirective,
             },
-            mocks::{Bls, Committee, MockApplication},
+            mocks::{Committee, FnDsa, MockApplication},
             types::{ArtifactId, ChainId},
         },
         types::{Epoch, Height, View},
     };
     use commonware_codec::EncodeSize as _;
-    use commonware_cryptography::{
-        Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_macros::{select, test_traced};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -576,15 +574,14 @@ mod tests {
     use commonware_utils::{NZU64, NZUsize};
     use std::{collections::BTreeSet, time::Duration};
 
-    fn observer(committee: &Committee<Bls<MinPk>>) -> Profile<Sha256Digest> {
-        Profile::new::<Bls<MinPk>>(committee.config.clone(), Role::Observer, Tuning::default())
-            .unwrap()
+    fn observer(committee: &Committee<FnDsa>) -> Profile<Sha256Digest> {
+        Profile::new::<FnDsa>(committee.config.clone(), Role::Observer, Tuning::default()).unwrap()
     }
 
     fn observer_config<'a>(
-        committee: &'a Committee<Bls<MinPk>>,
+        committee: &'a Committee<FnDsa>,
         partition_prefix: &'a str,
-    ) -> RecoveryConfig<'a, Sha256, Bls<MinPk>, Sequential> {
+    ) -> RecoveryConfig<'a, Sha256, FnDsa, Sequential> {
         RecoveryConfig {
             profile: observer(committee),
             partition_prefix,
@@ -599,9 +596,9 @@ mod tests {
     /// Drives `core` until it is idle, acknowledging every barrier and verifying every job, after
     /// observing `artifacts` once it is live.
     fn drive(
-        core: &mut CoreState<Sha256, Bls<MinPk>>,
-        committee: &Committee<Bls<MinPk>>,
-        artifacts: Vec<Artifact<Bls<MinPk>, Sha256Digest>>,
+        core: &mut CoreState<Sha256, FnDsa>,
+        committee: &Committee<FnDsa>,
+        artifacts: Vec<Artifact<FnDsa, Sha256Digest>>,
     ) {
         let observed = artifacts
             .into_iter()
@@ -649,8 +646,8 @@ mod tests {
     }
 
     fn snapshot_with_exit(
-        committee: &Committee<Bls<MinPk>>,
-    ) -> (Snapshot<Bls<MinPk>, Sha256Digest>, ArtifactId<Sha256Digest>) {
+        committee: &Committee<FnDsa>,
+    ) -> (Snapshot<FnDsa, Sha256Digest>, ArtifactId<Sha256Digest>) {
         let mut core = CoreState::fresh(observer(committee)).unwrap();
         core.enqueue(Input::Start).unwrap();
         let nullification = Artifact::Nullification(committee.nullification(View::new(1)));
@@ -666,7 +663,7 @@ mod tests {
 
     #[test]
     fn recovery_verifies_a_forwarded_exit_certificate_once() {
-        let committee = Committee::<Bls<MinPk>>::builder(83, 6).build();
+        let committee = Committee::<FnDsa>::builder(83, 6).build();
         let (snapshot, id) = snapshot_with_exit(&committee);
         let held = snapshot
             .retained_artifacts()
@@ -679,7 +676,7 @@ mod tests {
         );
 
         // The verified set holds the certificate once and every other retained artifact once.
-        let verified = retained_once::<Sha256, Bls<MinPk>>(&snapshot);
+        let verified = retained_once::<Sha256, FnDsa>(&snapshot);
         let verified_ids = verified
             .iter()
             .map(|artifact| artifact.id::<Sha256>())
@@ -695,7 +692,7 @@ mod tests {
     #[test]
     fn recovery_rejects_a_retained_certificate_from_another_signature_domain() {
         DeterministicRunner::default().start(|context| async move {
-            let committee = Committee::<Bls<MinPk>>::builder(83, 6).build();
+            let committee = Committee::<FnDsa>::builder(83, 6).build();
             let (snapshot, _) = snapshot_with_exit(&committee);
             let config = observer_config(&committee, "exit");
             let (store, _) = SnapshotStore::open(
@@ -717,7 +714,7 @@ mod tests {
             drop(recovered);
 
             // Keep the epoch, keys and stored bytes identical. Only the signature domain changes.
-            let other = Committee::<Bls<MinPk>>::builder(83, 6)
+            let other = Committee::<FnDsa>::builder(83, 6)
                 .namespace(b"_COMMONWARE_CONSENSUS_MULTIMMIT_RECOVERY_TEST")
                 .build();
             let mut stores = context.child("mismatch");
@@ -734,7 +731,7 @@ mod tests {
     #[test_traced]
     fn empty_stores_start_fresh_without_custody_checks() {
         DeterministicRunner::default().start(|context| async move {
-            let committee = Committee::<Bls<MinPk>>::builder(79, 6).build();
+            let committee = Committee::<FnDsa>::builder(79, 6).build();
             let application = MockApplication::new();
             let mut store_context: DeterministicContext = context.child("stores");
             let recovered = Box::pin(recover(
@@ -754,7 +751,7 @@ mod tests {
 
     #[test]
     fn journal_sizing_covers_every_machine_batch() {
-        let committee = Committee::<Bls<MinPk>>::builder(79, 6).build();
+        let committee = Committee::<FnDsa>::builder(79, 6).build();
         let profile = observer(&committee);
         let page_cache = CacheRef::new(paged::page_size(4_096), NZUsize!(8));
         let journal = JournalConfig::from_profile(&profile, "journal".into(), page_cache);

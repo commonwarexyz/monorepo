@@ -5,7 +5,7 @@ use crate::{
     multimmit::{
         actors::voter::telemetry::{round_span, round_timeout_span},
         config::Role,
-        mocks::{Bls, MockApplication},
+        mocks::{FnDsa, MockApplication},
         testing::{SpanRecorder, expect_before, expect_within},
         types::ChainId,
         wire::{DataMessage, Envelope},
@@ -13,9 +13,7 @@ use crate::{
     types::{Epoch, Participant, Round, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::test_traced;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_runtime::{
@@ -91,7 +89,7 @@ fn round_spans_track_ingress_and_publication_boundaries() {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )

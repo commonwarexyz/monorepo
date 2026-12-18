@@ -6,7 +6,7 @@ use crate::{
     multimmit::{
         actors::voter::VoterLimits,
         config::Role,
-        mocks::Bls,
+        mocks::FnDsa,
         testing::expect_before,
         types::ChainId,
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope},
@@ -14,9 +14,7 @@ use crate::{
     types::{Participant, View},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
 use commonware_macros::test_traced;
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
@@ -63,7 +61,7 @@ async fn inactivity_timeout_scenario(
         // Every payload names participant two; only transport identities count as activity.
         sender.send(
             Recipients::One(node.me.clone()),
-            node.envelope(ConsensusMessage::<Bls<MinPk>, Sha256Digest>::NoVote(
+            node.envelope(ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
                 node.committee.novote(Participant::new(2), View::new(1)),
             ))
             .encode(),
@@ -78,11 +76,9 @@ async fn inactivity_timeout_scenario(
     for view in 1..target_view {
         certificates.send(
             Recipients::One(node.me.clone()),
-            node.envelope(
-                CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                    node.committee.nullification(View::new(view)),
-                ),
-            )
+            node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                node.committee.nullification(View::new(view)),
+            ))
             .encode(),
             true,
         );
@@ -109,7 +105,7 @@ async fn inactivity_timeout_scenario(
             )
             .await
             .unwrap();
-            let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
@@ -179,11 +175,9 @@ fn inactivity_timeout_revived_leader_keeps_its_next_deadline() {
         for view in 2..8 {
             certificates.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(
-                    CertificateMessage::<Bls<MinPk>, Sha256Digest>::Nullification(
-                        node.committee.nullification(View::new(view)),
-                    ),
-                )
+                node.envelope(CertificateMessage::<FnDsa, Sha256Digest>::Nullification(
+                    node.committee.nullification(View::new(view)),
+                ))
                 .encode(),
                 true,
             );
@@ -262,7 +256,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )
@@ -294,7 +288,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
         for signer in 1..node.committee.codec().nullification_quorum() {
             consensus_tx.send(
                 Recipients::One(node.me.clone()),
-                node.envelope(ConsensusMessage::<Bls<MinPk>, Sha256Digest>::Nullify(
+                node.envelope(ConsensusMessage::<FnDsa, Sha256Digest>::Nullify(
                     node.committee
                         .nullify(Participant::from_usize(signer), View::new(view)),
                 ))
@@ -312,7 +306,7 @@ fn timeout_signs_and_broadcasts_an_atomic_novote_nullify_batch() {
             )
             .await
             .expect("network stays up");
-            let envelope = Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let envelope = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 bytes,
                 &node.envelope_cfg(node.committee.codec()),
             )

@@ -22,16 +22,13 @@ use commonware_consensus::{
     multimmit::{
         marshal::{Config, LqcVerifier, Update, open},
         mocks::{
-            Bls, Committee,
+            Committee, FnDsa,
             cluster::{BOUNDED_QUOTA, start_network},
         },
         types::{ChainId, Lqc, PathLimits, TransactionBlock},
     },
 };
-use commonware_cryptography::{
-    Digestible, Hasher, Sha256, bls12381::primitives::variant::MinPk,
-    sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Digestible, Hasher, Sha256, sha256::Digest as Sha256Digest};
 use commonware_parallel::Sequential;
 use commonware_resolver::p2p;
 use commonware_runtime::{
@@ -118,10 +115,10 @@ impl Digestible for Body {
 #[derive(Clone)]
 struct AcceptAll;
 
-impl LqcVerifier<Sha256, Bls<MinPk>> for AcceptAll {
+impl LqcVerifier<Sha256, FnDsa> for AcceptAll {
     type Error = Infallible;
 
-    async fn verify(&mut self, _: &Lqc<Bls<MinPk>, Sha256Digest>) -> Result<(), Self::Error> {
+    async fn verify(&mut self, _: &Lqc<FnDsa, Sha256Digest>) -> Result<(), Self::Error> {
         Ok(())
     }
 }
@@ -154,7 +151,7 @@ fn stage_blocks() -> Duration {
             .with_timeout(Some(Duration::from_secs(60))),
     );
     runtime.start(|context| async move {
-        let committee = Committee::<Bls<MinPk>>::builder(RUNTIME_SEED, PARTICIPANTS)
+        let committee = Committee::<FnDsa>::builder(RUNTIME_SEED, PARTICIPANTS)
             .namespace(NAMESPACE)
             .producers((0..CHAINS).map(Participant::new).collect())
             .limits(PathLimits::new(2, 2))
@@ -202,7 +199,7 @@ fn stage_blocks() -> Duration {
             (),
         );
         let (service, bridge) =
-            open::<_, Sha256, Bls<MinPk>, Body, _>(context.child("marshal"), config, buffer)
+            open::<_, Sha256, FnDsa, Body, _>(context.child("marshal"), config, buffer)
                 .await
                 .unwrap();
         let (resolver_engine, resolver) = p2p::Engine::new(

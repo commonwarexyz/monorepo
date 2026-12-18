@@ -1,6 +1,6 @@
 //! Structural checks run before any signature check.
 //!
-//! [`Counting`] is the Ed25519 suite with every role wrapped to count the signatures,
+//! [`Counting`] is the FN-DSA suite with every role wrapped to count the signatures,
 //! aggregates, and certificates it is asked to verify, so these tests observe exactly which
 //! artifacts reach the role schemes.
 
@@ -244,7 +244,7 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
     }
 }
 
-type OrdinaryRole = ed25519_suite::ordinary::Scheme<Ed25519PublicKey>;
+type OrdinaryRole = fn_dsa::ordinary::Scheme<Ed25519PublicKey, FnDsa512>;
 
 impl Aggregator for Counted<OrdinaryRole> {
     type Aggregate = <OrdinaryRole as Aggregator>::Aggregate;
@@ -334,17 +334,15 @@ impl Aggregator for Counted<OrdinaryRole> {
     }
 }
 
-/// The Ed25519 suite with counting roles.
+/// The FN-DSA suite with counting roles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct Counting;
 
 impl Scheme for Counting {
     type Name = Ed25519PublicKey;
     type Ordinary = Counted<OrdinaryRole>;
-    type Da = Counted<ed25519_suite::da::Scheme<Ed25519PublicKey>>;
-    type Nullify = Counted<ed25519_suite::nullify::Scheme<Ed25519PublicKey>>;
-    type DaVerifier = Self::Da;
-    type NullifyVerifier = Self::Nullify;
+    type Da = Counted<fn_dsa::da::Scheme<Ed25519PublicKey, FnDsa512>>;
+    type Nullify = Counted<fn_dsa::nullify::Scheme<Ed25519PublicKey, FnDsa512>>;
 
     fn da_certificate_config(participants: usize) -> usize {
         participants
@@ -354,38 +352,31 @@ impl Scheme for Counting {
         participants
     }
 
-    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+    fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
 
     fn write_suite_id(hasher: &mut commonware_cryptography::Sha256) {
         use commonware_cryptography::Hasher as _;
-        hasher.update(b"counting_ed25519");
+        hasher.update(b"counting_fn_dsa");
     }
 }
 
 impl Suite for Counting {
     fn committee(
-        _: &mut TestRng,
+        rng: &mut TestRng,
         parameters: &Arc<Parameters>,
         network_keys: &[Ed25519PrivateKey],
     ) -> (Vec<Generic<Self>>, Generic<Self>) {
         let namespace = parameters.namespace();
-        let participants = Set::try_from(
-            network_keys
-                .iter()
-                .map(|key| key.public_key())
-                .collect::<Vec<_>>(),
-        )
-        .unwrap();
-        let participants = commonware_utils::ordered::BiMap::from(participants);
-        let signers = network_keys
+        let (keys, participants) = keys::signing_keys::<FnDsa512>(rng, network_keys);
+        let signers = keys
             .iter()
             .map(|key| {
                 Generic::from_identities(
                     parameters,
                     Counted::new(
-                        ed25519_suite::ordinary::Scheme::signer(
+                        fn_dsa::ordinary::Scheme::signer(
                             namespace,
                             participants.clone(),
                             key.clone(),
@@ -393,15 +384,11 @@ impl Suite for Counting {
                         .unwrap(),
                     ),
                     Counted::new(
-                        ed25519_suite::da::Scheme::signer(
-                            namespace,
-                            participants.clone(),
-                            key.clone(),
-                        )
-                        .unwrap(),
+                        fn_dsa::da::Scheme::signer(namespace, participants.clone(), key.clone())
+                            .unwrap(),
                     ),
                     Counted::new(
-                        ed25519_suite::nullify::Scheme::signer(
+                        fn_dsa::nullify::Scheme::signer(
                             namespace,
                             participants.clone(),
                             key.clone(),
@@ -414,18 +401,15 @@ impl Suite for Counting {
             .collect();
         let verifier = Generic::from_identities(
             parameters,
-            Counted::new(ed25519_suite::ordinary::Scheme::verifier(
+            Counted::new(fn_dsa::ordinary::Scheme::verifier(
                 namespace,
                 participants.clone(),
             )),
-            Counted::new(ed25519_suite::da::Scheme::verifier(
+            Counted::new(fn_dsa::da::Scheme::verifier(
                 namespace,
                 participants.clone(),
             )),
-            Counted::new(ed25519_suite::nullify::Scheme::verifier(
-                namespace,
-                participants,
-            )),
+            Counted::new(fn_dsa::nullify::Scheme::verifier(namespace, participants)),
         )
         .unwrap();
         (signers, verifier)
@@ -434,7 +418,7 @@ impl Suite for Counting {
 
 /// Returns how many checks `scheme`'s roles have performed.
 fn checks(scheme: &Generic<Counting>) -> usize {
-    scheme.ordinary().checks() + scheme.da().unwrap().checks() + scheme.nullify().unwrap().checks()
+    scheme.ordinary().checks() + scheme.da().checks() + scheme.nullify().checks()
 }
 
 /// Every artifact kind, built for an epoch other than the fixture's with the same keys.
@@ -649,7 +633,7 @@ fn structurally_invalid_artifacts_never_reach_the_schemes() {
 }
 
 #[test]
-fn counting_suite_matches_ed25519_verdicts() {
+fn counting_suite_matches_fn_dsa_verdicts() {
     let fixture = Fixture::<Counting>::new();
     let mut cohort = super::batch::signed_message_cohort(&fixture);
     let certificates = super::batch::certificate_cohort(&fixture);

@@ -635,24 +635,17 @@ mod tests {
                 verification::{JobId, VerificationCompletion},
                 view::ViewTimer,
             },
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa, keys},
             types::{ChainId, DaCertificate, Nullification, TransactionBlockHeader, ViewProof},
         },
         types::{Epoch, Height, Round, View},
     };
-    use commonware_cryptography::{
-        Sha256,
-        bls12381::{
-            certificate::threshold::Certificate as ThresholdCertificate,
-            primitives::variant::{MinPk, Variant},
-        },
-    };
-    use commonware_math::algebra::Additive as _;
+    use commonware_cryptography::Sha256;
     use std::{collections::BTreeMap, time::Duration};
 
-    fn observer_core(seed: u64) -> CoreState<Sha256, Bls<MinPk>> {
-        let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
-        let profile = Profile::new::<Bls<MinPk>>(
+    fn observer_core(seed: u64) -> CoreState<Sha256, FnDsa> {
+        let committee = Committee::<FnDsa>::builder(seed, 6).build();
+        let profile = Profile::new::<FnDsa>(
             committee.config,
             Role::Observer,
             Tuning {
@@ -667,10 +660,10 @@ mod tests {
 
     /// Returns the queued pass of `ticket` in `lane`, if it is queued there.
     fn queued_in(
-        core: &CoreState<Sha256, Bls<MinPk>>,
+        core: &CoreState<Sha256, FnDsa>,
         lane: Lane,
         ticket: InputTicket,
-    ) -> Option<&InputPass<Bls<MinPk>, <Sha256 as Hasher>::Digest>> {
+    ) -> Option<&InputPass<FnDsa, <Sha256 as Hasher>::Digest>> {
         core.queues[lane.index()]
             .iter()
             .find(|queued| queued.ticket == ticket)
@@ -747,10 +740,7 @@ mod tests {
         let recovered_certificate = live
             .enqueue(Input::Crypto(CryptoCompletion::DaCertificate {
                 block: header.block_ref::<Sha256>(),
-                certificate: DaCertificate::new(
-                    header,
-                    ThresholdCertificate::new(<MinPk as Variant>::Signature::zero()),
-                ),
+                certificate: DaCertificate::new(header, keys::certificate(0, 6)),
             }))
             .unwrap();
         assert!(matches!(
@@ -774,7 +764,7 @@ mod tests {
     fn da_vote_offers_apply_at_once_outside_the_lanes() {
         let mut core = observer_core(77);
         let chain = ChainId::new(0);
-        let offer = |core: &CoreState<Sha256, Bls<MinPk>>, generation| DaVotesOffer {
+        let offer = |core: &CoreState<Sha256, FnDsa>, generation| DaVotesOffer {
             generation,
             chain,
             candidates: Vec::new(),
@@ -796,8 +786,8 @@ mod tests {
 
     #[test]
     fn core_alternates_reducer_work_with_inputs_across_yield() {
-        let committee = Committee::<Bls<MinPk>>::builder(73, 6).build();
-        let profile = Profile::new::<Bls<MinPk>>(
+        let committee = Committee::<FnDsa>::builder(73, 6).build();
+        let profile = Profile::new::<FnDsa>(
             committee.config,
             Role::Observer,
             Tuning {
@@ -807,7 +797,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut machine = Machine::<Sha256, Bls<MinPk>>::new(profile);
+        let mut machine = Machine::<Sha256, FnDsa>::new(profile);
         let started = machine.step(Input::Start).unwrap();
         let persist = started
             .capabilities()
@@ -879,7 +869,7 @@ mod tests {
         lane: Lane,
         ordinal: u64,
         start_ack: BarrierAck,
-    ) -> Input<Bls<MinPk>, <Sha256 as Hasher>::Digest> {
+    ) -> Input<FnDsa, <Sha256 as Hasher>::Digest> {
         match lane {
             Lane::PersistenceCompletion => Input::Persisted(start_ack),
             Lane::LocalCompletion => Input::Verified(VerificationCompletion::new(
@@ -896,11 +886,8 @@ mod tests {
                 let job = ResolutionJob::issue(ordinal, Generation::new(0), view);
                 let proof_view = View::new(ordinal.max(1));
                 let proof = ViewProof::Nullification(Box::new(
-                    Nullification::new(
-                        Round::new(epoch, proof_view),
-                        ThresholdCertificate::new(<MinPk as Variant>::Signature::zero()),
-                    )
-                    .unwrap(),
+                    Nullification::new(Round::new(epoch, proof_view), keys::certificate(0, 6))
+                        .unwrap(),
                 ));
                 Input::ResolutionCompleted(ResolutionCompletion::new(
                     job.issued(),
@@ -912,10 +899,10 @@ mod tests {
         }
     }
 
-    fn running_core() -> (CoreState<Sha256, Bls<MinPk>>, Epoch, BarrierAck) {
-        let committee = Committee::<Bls<MinPk>>::builder(73, 6).build();
+    fn running_core() -> (CoreState<Sha256, FnDsa>, Epoch, BarrierAck) {
+        let committee = Committee::<FnDsa>::builder(73, 6).build();
         let epoch = committee.config.epoch();
-        let profile = Profile::new::<Bls<MinPk>>(
+        let profile = Profile::new::<FnDsa>(
             committee.config,
             Role::Observer,
             Tuning {
@@ -925,7 +912,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut machine = Machine::<Sha256, Bls<MinPk>>::new(profile);
+        let mut machine = Machine::<Sha256, FnDsa>::new(profile);
         let started = machine.step(Input::Start).unwrap();
         let persist = started
             .capabilities()

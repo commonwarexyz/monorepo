@@ -3,9 +3,9 @@
 
 use super::fixtures::{
     Harness, TestMachine, attestation, da_run_headers, digest, drain_da_choices,
-    genesis_tip_history, observe, offer_eligible, produce_own_header, route_blocks,
-    snapshot_reason, start_profile, symbolic_da_certificate, symbolic_nullification,
-    threshold_share, validate_block,
+    genesis_tip_history, observe, offer_eligible, produce_own_header, role_attestation,
+    route_blocks, snapshot_reason, start_profile, symbolic_da_certificate, symbolic_nullification,
+    validate_block,
 };
 use crate::{
     Epochable as _,
@@ -21,7 +21,7 @@ use crate::{
             reducer::machine::Machine,
             testing::{CapabilitiesExt as _, Drive as _, EffectExt as _, Until, cohort},
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, Artifact, ChainId, ChainProposal, DaVote, LeaderBlock, PathLimits,
             SignedTransactionBlock, TransactionBlockHeader,
@@ -29,7 +29,7 @@ use crate::{
     },
     types::{Height, Participant, Round, View},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use std::sync::Arc;
 
 /// The certified-only chain in these profiles.
@@ -112,7 +112,7 @@ fn certified_only_chain_proposes_only_its_highest_certificate() {
 fn vote_bodies_extend_each_chain_to_its_own_bound() {
     let profile = profile(0);
     let protocol = profile.protocol();
-    let mut chain = ChainState::<Bls<MinPk>, Digest>::new(&profile);
+    let mut chain = ChainState::<FnDsa, Digest>::new(&profile);
     let headers = [ChainId::new(0), RECEIPTS]
         .into_iter()
         .map(|id| {
@@ -162,8 +162,8 @@ fn unplaced_certificates_are_forwarded_after_a_full_view() {
     let profile = profile(0);
     let protocol = profile.protocol();
     let genesis = protocol.genesis().tips().to_vec();
-    let mut chain = ChainState::<Bls<MinPk>, Digest>::new(&profile);
-    let certify = |chain_state: &mut ChainState<Bls<MinPk>, Digest>, id: ChainId| {
+    let mut chain = ChainState::<FnDsa, Digest>::new(&profile);
+    let certify = |chain_state: &mut ChainState<FnDsa, Digest>, id: ChainId| {
         let header = header(&profile, id, 1, genesis[id.get() as usize].digest());
         let certificate = symbolic_da_certificate(header, u64::from(id.get()));
         chain_state
@@ -195,7 +195,7 @@ fn unplaced_certificates_are_forwarded_after_a_full_view() {
 }
 
 /// Exits the current view by a nullification and returns every capability the exit released.
-fn nullify(machine: &mut TestMachine, view: u64) -> Vec<Capability<Bls<MinPk>, Digest>> {
+fn nullify(machine: &mut TestMachine, view: u64) -> Vec<Capability<FnDsa, Digest>> {
     let artifact = Artifact::Nullification(symbolic_nullification(machine, View::new(view), view));
     let verification = observe(machine, artifact);
     let mut step = machine.verify(&verification, true, Until::CursorAdvance);
@@ -214,9 +214,7 @@ fn nullify(machine: &mut TestMachine, view: u64) -> Vec<Capability<Bls<MinPk>, D
 }
 
 /// Returns the forwarding requests among `capabilities`.
-fn forwarded(
-    capabilities: &[Capability<Bls<MinPk>, Digest>],
-) -> Vec<SendRequest<Bls<MinPk>, Digest>> {
+fn forwarded(capabilities: &[Capability<FnDsa, Digest>]) -> Vec<SendRequest<FnDsa, Digest>> {
     capabilities
         .iter()
         .filter_map(|capability| match capability {
@@ -234,7 +232,7 @@ fn view_entry_forwards_an_unplaced_certificate_to_the_next_leader() {
     let certificate =
         symbolic_da_certificate(header(machine.profile(), RECEIPTS, 1, genesis.digest()), 0);
     let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
-    let held: Step<Bls<MinPk>, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
+    let held: Step<FnDsa, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
     machine.persist(&held.persist_job(), Until::CursorAdvance);
 
     // Entering view 2 records the unplaced certificate; entering view 3 forwards it to the
@@ -302,7 +300,7 @@ fn forwarding_resumes_after_restart() {
     let certificate =
         symbolic_da_certificate(header(machine.profile(), RECEIPTS, 1, genesis.digest()), 0);
     let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
-    let held: Step<Bls<MinPk>, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
+    let held: Step<FnDsa, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
     machine.persist(&held.persist_job(), Until::CursorAdvance);
 
     // The durable certificate survives the restart, so the restored node forwards it once it has
@@ -363,14 +361,14 @@ fn a_widened_window_snapshot_restores() {
         snapshot.da_safety_heights()[RECEIPTS.get() as usize],
         Height::new(safe)
     );
-    Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), snapshot).unwrap();
+    Machine::<Sha256, FnDsa>::restore(profile.clone(), snapshot).unwrap();
 
     // A safety height one beyond the window is rejected.
     let mut state = machine.durable.state.clone();
     state.da_safety_heights[RECEIPTS.get() as usize] = Height::new(safe + 1);
     let snapshot = Snapshot::new(profile.protocol().epoch(), profile.role(), state);
     assert_eq!(
-        snapshot_reason(Machine::<Sha256, Bls<MinPk>>::restore(profile, snapshot)),
+        snapshot_reason(Machine::<Sha256, FnDsa>::restore(profile, snapshot)),
         SnapshotReason::CertifiedTip
     );
 }
@@ -438,8 +436,7 @@ fn only_the_views_forwarders_send_an_unplaced_certificate() {
         let certificate =
             symbolic_da_certificate(header(machine.profile(), RECEIPTS, 1, genesis.digest()), 0);
         let verification = observe(&mut machine, Artifact::DaCertificate(certificate.clone()));
-        let held: Step<Bls<MinPk>, Digest> =
-            machine.verify(&verification, true, Until::CursorAdvance);
+        let held: Step<FnDsa, Digest> = machine.verify(&verification, true, Until::CursorAdvance);
         machine.persist(&held.persist_job(), Until::CursorAdvance);
         for view in 1..=10u64 {
             let entered = view + 1;
@@ -491,10 +488,7 @@ fn payment_profile(participant: u32, limits: PathLimits, payments: bool) -> Prof
 }
 
 /// Returns the status of observing `artifact`.
-fn observation(
-    machine: &mut TestMachine,
-    artifact: Artifact<Bls<MinPk>, Digest>,
-) -> ObservationStatus {
+fn observation(machine: &mut TestMachine, artifact: Artifact<FnDsa, Digest>) -> ObservationStatus {
     let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
     let StepStatus::Observed(results) = step.status() else {
         panic!("one observed artifact must return an observation result");
@@ -526,7 +520,7 @@ fn payment_chain_votes_reach_only_their_producer() {
     assert_eq!(
         observation(
             &mut machine,
-            Artifact::DaVote(DaVote::new(payment, threshold_share(2)))
+            Artifact::DaVote(DaVote::new(payment, role_attestation(2)))
         ),
         ObservationStatus::Rejected(Rejection::Unsolicited)
     );
@@ -539,7 +533,7 @@ fn payment_chain_votes_reach_only_their_producer() {
         .expect("chain 1 has a producer");
     let (mut machine, _) = start_profile(payment_profile(producer.get(), limits, true));
     let payment = verified_header(&mut machine, RECEIPTS.get());
-    let vote = DaVote::new(payment, threshold_share(2));
+    let vote = DaVote::new(payment, role_attestation(2));
     let verification = observe(&mut machine, Artifact::DaVote(vote.clone()));
     let verified = machine.verify(&verification, true, Until::CursorAdvance);
     assert!(verified.has(|capability| matches!(
@@ -641,7 +635,7 @@ fn a_validator_sends_its_payment_chain_share_to_the_producer_only() {
     machine.persist(&reserved.persist_job(), Until::CursorAdvance);
 
     // The node's own share is published to the chain's producer and never pooled here.
-    let vote = DaVote::new(payment, threshold_share(5));
+    let vote = DaVote::new(payment, role_attestation(5));
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
             sign.issued(),
@@ -665,7 +659,7 @@ fn a_validator_sends_its_payment_chain_share_to_the_producer_only() {
 fn a_producer_drops_a_recovered_certificate_for_a_header_it_did_not_sign() {
     // Validator 0 produces chain 0, and there are no payment chains.
     let mut machine =
-        Machine::<Sha256, Bls<MinPk>>::new(Harness::validator(0).participants(6).profile());
+        Machine::<Sha256, FnDsa>::new(Harness::validator(0).participants(6).profile());
     let start = machine.step(Input::Start).unwrap();
     machine.persist(&start.persist_job(), Until::CursorAdvance);
     let own = ChainId::new(0);

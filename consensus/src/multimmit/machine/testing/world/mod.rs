@@ -7,7 +7,7 @@ use super::{
         Until, cohort,
     },
     fixtures::{
-        BarrierCut, TestConfig, attestation, digest, symbolic_lqc, symbolic_vqc, threshold_share,
+        BarrierCut, TestConfig, attestation, digest, role_attestation, symbolic_lqc, symbolic_vqc,
         unsigned_nullification, vote,
     },
     inline::InlineChain,
@@ -36,7 +36,7 @@ use crate::{
             view::{ViewTimer, VqcAggregateCompletion},
             vote_body::VoteBuild,
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, Artifact, ArtifactId, BlockRef, CertificateId, ChainId, ChainProposal, DaVote,
             EpochGenesis, FinalityFact, LeaderBlock, NoVote, Nullify, SignedLeaderBlock,
@@ -46,7 +46,7 @@ use crate::{
     },
     types::{Epoch, Height, Participant, Round, View},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use core::{num::NonZeroUsize, time::Duration};
 use std::{
     array::from_fn,
@@ -142,7 +142,7 @@ impl ReplayPlan {
 
 struct Fixture {
     profiles: Vec<Profile<Digest>>,
-    artifacts: Vec<Artifact<Bls<MinPk>, Digest>>,
+    artifacts: Vec<Artifact<FnDsa, Digest>>,
 }
 
 impl Fixture {
@@ -175,7 +175,7 @@ impl Fixture {
 
         let profiles = (0..REPLICAS)
             .map(|replica| {
-                Profile::new::<Bls<MinPk>>(
+                Profile::new::<FnDsa>(
                     protocol.clone(),
                     Role::Validator(Participant::from_usize(REPLICA_PARTICIPANTS[replica])),
                     Tuning {
@@ -334,7 +334,7 @@ impl Fixture {
         }
     }
 
-    fn resolution(&self, view: View) -> Option<ViewProof<Bls<MinPk>, Digest>> {
+    fn resolution(&self, view: View) -> Option<ViewProof<FnDsa, Digest>> {
         Some(ViewProof::Nullification(Box::new(unsigned_nullification(
             Round::new(self.profiles[0].protocol().epoch(), view),
         ))))
@@ -363,11 +363,11 @@ struct Replica {
 
 /// The replica's machine, its simulated chain planes, and the effects awaiting execution.
 struct ReplicaDriver {
-    runner: Driver<Sha256, Bls<MinPk>>,
+    runner: Driver<Sha256, FnDsa>,
     // The per-chain remote chain planes the runtime tasks own, simulated inline here so the
     // pure-Core world drives the same DA-vote offers the tasks would.
     validators: Vec<InlineChain>,
-    pending: VecDeque<Capability<Bls<MinPk>, Digest>>,
+    pending: VecDeque<Capability<FnDsa, Digest>>,
     view_timer: Option<ViewTimer>,
     production_timer: Option<ProductionTimer<Digest>>,
     appended_cursor: Cursor,
@@ -387,7 +387,7 @@ struct PublicationOracle {
     publications: BTreeMap<EffectId, ObservedPublication>,
     publication_attempts: BTreeSet<(EffectId, Generation)>,
     delivered_attempts: BTreeSet<(EffectId, Generation)>,
-    recovery_expected: Option<BTreeMap<EffectId, Publication<Bls<MinPk>, Digest>>>,
+    recovery_expected: Option<BTreeMap<EffectId, Publication<FnDsa, Digest>>>,
     discharged_publications: BTreeSet<EffectId>,
 }
 
@@ -416,31 +416,31 @@ struct Counters {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ObservedPublication {
-    publication: Publication<Bls<MinPk>, Digest>,
+    publication: Publication<FnDsa, Digest>,
     rules: Vec<PublicationRule>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SigningOrigin {
     sign: EffectId,
-    subject: SignRequest<Bls<MinPk>, Digest>,
+    subject: SignRequest<FnDsa, Digest>,
     event_cursor: Cursor,
     covering_cursor: Cursor,
 }
 
 /// Artifacts a signing effect produces, each with its signing request.
-type SignedArtifacts = Vec<(ArtifactId<Digest>, SignRequest<Bls<MinPk>, Digest>)>;
+type SignedArtifacts = Vec<(ArtifactId<Digest>, SignRequest<FnDsa, Digest>)>;
 
 #[derive(Clone, Debug)]
 struct PendingSigning {
     sign: EffectId,
     artifacts: SignedArtifacts,
-    publication: Publication<Bls<MinPk>, Digest>,
+    publication: Publication<FnDsa, Digest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SuccessorCandidate {
-    artifact: Artifact<Bls<MinPk>, Digest>,
+    artifact: Artifact<FnDsa, Digest>,
     event: OracleEvent,
     followups: Vec<OracleEvent>,
 }
@@ -479,8 +479,8 @@ enum SignatureSlot {
 
 #[derive(Debug, PartialEq, Eq)]
 struct DurableOutcome {
-    journals: [Vec<DomainEvent<Bls<MinPk>, Digest>>; REPLICAS],
-    snapshots: [Snapshot<Bls<MinPk>, Digest>; REPLICAS],
+    journals: [Vec<DomainEvent<FnDsa, Digest>>; REPLICAS],
+    snapshots: [Snapshot<FnDsa, Digest>; REPLICAS],
     inspections: [Inspection<Digest>; REPLICAS],
     finality: [Vec<FinalityFact<Digest>>; REPLICAS],
     publications: [BTreeMap<EffectId, ObservedPublication>; REPLICAS],
@@ -723,7 +723,7 @@ impl<'a> World<'a> {
         self.finish_action(replica, action);
     }
 
-    fn append_next(&mut self, replica: usize) -> PersistJob<Bls<MinPk>, Digest> {
+    fn append_next(&mut self, replica: usize) -> PersistJob<FnDsa, Digest> {
         let Capability::Journal(directive) =
             self.take(replica, CompletionOrder::Oldest, Capability::is_journal)
         else {
@@ -753,8 +753,8 @@ impl<'a> World<'a> {
         &mut self,
         replica: usize,
         order: CompletionOrder,
-        select: fn(&Capability<Bls<MinPk>, Digest>) -> bool,
-    ) -> Step<Bls<MinPk>, Digest> {
+        select: fn(&Capability<FnDsa, Digest>) -> bool,
+    ) -> Step<FnDsa, Digest> {
         let Capability::Released(job) = self.take(replica, order, select) else {
             unreachable!()
         };
@@ -790,11 +790,7 @@ impl<'a> World<'a> {
             .unwrap()
     }
 
-    fn aggregate_vqc(
-        &mut self,
-        replica: usize,
-        order: CompletionOrder,
-    ) -> Step<Bls<MinPk>, Digest> {
+    fn aggregate_vqc(&mut self, replica: usize, order: CompletionOrder) -> Step<FnDsa, Digest> {
         let Capability::Crypto(CryptoJob::AggregateVqc(job)) =
             self.take(replica, order, Capability::is_aggregate_vqc)
         else {
@@ -822,11 +818,7 @@ impl<'a> World<'a> {
             .unwrap()
     }
 
-    fn aggregate_lqc(
-        &mut self,
-        replica: usize,
-        order: CompletionOrder,
-    ) -> Step<Bls<MinPk>, Digest> {
+    fn aggregate_lqc(&mut self, replica: usize, order: CompletionOrder) -> Step<FnDsa, Digest> {
         let Capability::Crypto(CryptoJob::AggregateLqc(job)) =
             self.take(replica, order, Capability::is_aggregate_lqc)
         else {
@@ -854,7 +846,7 @@ impl<'a> World<'a> {
             .unwrap()
     }
 
-    fn build(&mut self, replica: usize, empty: bool) -> Step<Bls<MinPk>, Digest> {
+    fn build(&mut self, replica: usize, empty: bool) -> Step<FnDsa, Digest> {
         let Capability::Application(AppJob::Build(job)) =
             self.take(replica, CompletionOrder::Oldest, Capability::is_build)
         else {
@@ -888,7 +880,7 @@ impl<'a> World<'a> {
         replica: usize,
         order: CompletionOrder,
         valid: bool,
-    ) -> Step<Bls<MinPk>, Digest> {
+    ) -> Step<FnDsa, Digest> {
         let Capability::Verify(job) = self.take(replica, order, Capability::is_verify) else {
             unreachable!()
         };
@@ -949,10 +941,7 @@ impl<'a> World<'a> {
 
     /// Reconstruct each authorized path at the instant the reservation enters the journal.
     /// A later certificate may validly supersede a choice on a rival branch.
-    fn assert_da_parents(
-        machine: &Machine<Sha256, Bls<MinPk>>,
-        event: &DomainEvent<Bls<MinPk>, Digest>,
-    ) {
+    fn assert_da_parents(machine: &Machine<Sha256, FnDsa>, event: &DomainEvent<FnDsa, Digest>) {
         let Change::OutboxQueued { effect, .. } = event.change() else {
             return;
         };
@@ -993,7 +982,7 @@ impl<'a> World<'a> {
         let state = &self.replicas[replica];
         let runner = &state.driver.runner;
         runner.machine().assert_artifact_indices();
-        let mut replayed = Machine::<Sha256, Bls<MinPk>>::restore(
+        let mut replayed = Machine::<Sha256, FnDsa>::restore(
             runner.profile().clone(),
             runner.checkpoint().clone(),
         )
@@ -1126,7 +1115,7 @@ impl<'a> World<'a> {
     fn register_authenticated_successor(
         &mut self,
         replica: usize,
-        artifact: Artifact<Bls<MinPk>, Digest>,
+        artifact: Artifact<FnDsa, Digest>,
     ) {
         let candidate = match artifact {
             Artifact::DaCertificate(certificate) => SuccessorCandidate {
@@ -1225,7 +1214,7 @@ impl<'a> World<'a> {
         replica: usize,
         sign: EffectId,
         artifacts: SignedArtifacts,
-        publication: Publication<Bls<MinPk>, Digest>,
+        publication: Publication<FnDsa, Digest>,
     ) {
         let state = &mut self.replicas[replica];
         state
@@ -1335,7 +1324,7 @@ impl<'a> World<'a> {
         ));
     }
 
-    fn append(&mut self, replica: usize, job: &PersistJob<Bls<MinPk>, Digest>) {
+    fn append(&mut self, replica: usize, job: &PersistJob<FnDsa, Digest>) {
         self.replicas[replica]
             .driver.runner
             .append(job)
@@ -1354,8 +1343,8 @@ impl<'a> World<'a> {
     fn acknowledge(
         &mut self,
         replica: usize,
-        job: &PersistJob<Bls<MinPk>, Digest>,
-    ) -> Step<Bls<MinPk>, Digest> {
+        job: &PersistJob<FnDsa, Digest>,
+    ) -> Step<FnDsa, Digest> {
         let step = self.replicas[replica]
             .driver.runner
             .acknowledge(job)
@@ -1381,7 +1370,7 @@ impl<'a> World<'a> {
         step
     }
 
-    fn assert_staged_custody(released: &[DurableJob<Bls<MinPk>, Digest>]) {
+    fn assert_staged_custody(released: &[DurableJob<FnDsa, Digest>]) {
         let staged = released
             .iter()
             .flat_map(DurableJob::forwarded_proofs)
@@ -1430,7 +1419,7 @@ impl<'a> World<'a> {
         }
     }
 
-    fn bind_pending_successor(&mut self, replica: usize, job: &PersistJob<Bls<MinPk>, Digest>) {
+    fn bind_pending_successor(&mut self, replica: usize, job: &PersistJob<FnDsa, Digest>) {
         let Some(pending) = self.replicas[replica]
             .publication_oracle
             .pending_successors
@@ -1450,7 +1439,7 @@ impl<'a> World<'a> {
         self.record_protocol_event(replica, job.last_cursor(), pending.event);
     }
 
-    fn crash_and_restore(&mut self, replica: usize) -> Step<Bls<MinPk>, Digest> {
+    fn crash_and_restore(&mut self, replica: usize) -> Step<FnDsa, Digest> {
         let durable = self.replicas[replica].driver.appended_cursor;
         let expected = self.expected_publications(replica, durable);
         let state = &mut self.replicas[replica];
@@ -1498,7 +1487,7 @@ impl<'a> World<'a> {
 
     fn assert_staging_matches_replay(&self, replica: usize) {
         let runner = &self.replicas[replica].driver.runner;
-        let mut replayed = Machine::<Sha256, Bls<MinPk>>::restore(
+        let mut replayed = Machine::<Sha256, FnDsa>::restore(
             runner.profile().clone(),
             runner.checkpoint().clone(),
         )
@@ -1514,7 +1503,7 @@ impl<'a> World<'a> {
         );
     }
 
-    fn record_persist_job(&mut self, replica: usize, job: &PersistJob<Bls<MinPk>, Digest>) {
+    fn record_persist_job(&mut self, replica: usize, job: &PersistJob<FnDsa, Digest>) {
         for event in job.events() {
             match event.change() {
                 Change::SignedArtifacts {
@@ -1604,7 +1593,7 @@ impl<'a> World<'a> {
         &mut self,
         replica: usize,
         id: EffectId,
-        publication: Publication<Bls<MinPk>, Digest>,
+        publication: Publication<FnDsa, Digest>,
     ) {
         let observed = ObservedPublication {
             rules: publication_rules(&publication),
@@ -1621,7 +1610,7 @@ impl<'a> World<'a> {
         &self,
         replica: usize,
         cursor: Cursor,
-    ) -> BTreeMap<EffectId, Publication<Bls<MinPk>, Digest>> {
+    ) -> BTreeMap<EffectId, Publication<FnDsa, Digest>> {
         let state = successor_state(
             self.replicas[replica]
                 .publication_oracle
@@ -1654,7 +1643,7 @@ impl<'a> World<'a> {
     fn assert_publication_state(&mut self, replica: usize, cursor: Cursor) {
         let expected = self.expected_publications(replica, cursor);
         let runner = &self.replicas[replica].driver.runner;
-        let mut durable = Machine::<Sha256, Bls<MinPk>>::restore(
+        let mut durable = Machine::<Sha256, FnDsa>::restore(
             runner.profile().clone(),
             runner.checkpoint().clone(),
         )
@@ -1707,7 +1696,7 @@ impl<'a> World<'a> {
     fn record_publication_payloads(
         &mut self,
         replica: usize,
-        effects: &[Capability<Bls<MinPk>, Digest>],
+        effects: &[Capability<FnDsa, Digest>],
     ) {
         for effect in effects {
             let Capability::Released(job) = effect else {
@@ -1719,11 +1708,7 @@ impl<'a> World<'a> {
         }
     }
 
-    fn assert_recovery_releases(
-        &mut self,
-        replica: usize,
-        effects: &[Capability<Bls<MinPk>, Digest>],
-    ) {
+    fn assert_recovery_releases(&mut self, replica: usize, effects: &[Capability<FnDsa, Digest>]) {
         let Some(expected) = self.replicas[replica]
             .publication_oracle
             .recovery_expected
@@ -1770,7 +1755,7 @@ impl<'a> World<'a> {
     fn queue_effects(
         &mut self,
         replica: usize,
-        effects: impl IntoIterator<Item = Capability<Bls<MinPk>, Digest>>,
+        effects: impl IntoIterator<Item = Capability<FnDsa, Digest>>,
     ) {
         for effect in effects {
             if let Capability::Journal(directive) = &effect {
@@ -1839,11 +1824,7 @@ impl<'a> World<'a> {
             .max(self.replicas[replica].driver.pending.len());
     }
 
-    fn record_publication_attempt(
-        &mut self,
-        replica: usize,
-        effect: &Capability<Bls<MinPk>, Digest>,
-    ) {
+    fn record_publication_attempt(&mut self, replica: usize, effect: &Capability<FnDsa, Digest>) {
         let Capability::Released(job) = effect else {
             unreachable!()
         };
@@ -1904,8 +1885,8 @@ impl<'a> World<'a> {
         &mut self,
         replica: usize,
         order: CompletionOrder,
-        predicate: fn(&Capability<Bls<MinPk>, Digest>) -> bool,
-    ) -> Capability<Bls<MinPk>, Digest> {
+        predicate: fn(&Capability<FnDsa, Digest>) -> bool,
+    ) -> Capability<FnDsa, Digest> {
         let pending = &mut self.replicas[replica].driver.pending;
         let index = match order {
             CompletionOrder::Oldest => pending.iter().position(predicate),
@@ -1915,7 +1896,7 @@ impl<'a> World<'a> {
         pending.remove(index).unwrap()
     }
 
-    fn has(&self, replica: usize, predicate: fn(&Capability<Bls<MinPk>, Digest>) -> bool) -> bool {
+    fn has(&self, replica: usize, predicate: fn(&Capability<FnDsa, Digest>) -> bool) -> bool {
         self.replicas[replica].driver.pending.iter().any(predicate)
     }
 
@@ -2179,7 +2160,7 @@ impl PublicationRule {
     }
 }
 
-fn publication_rules(publication: &Publication<Bls<MinPk>, Digest>) -> Vec<PublicationRule> {
+fn publication_rules(publication: &Publication<FnDsa, Digest>) -> Vec<PublicationRule> {
     match publication {
         Publication::Propose(proposal) => {
             vec![PublicationRule::OwnMessage(proposal.block().view())]
@@ -2191,7 +2172,7 @@ fn publication_rules(publication: &Publication<Bls<MinPk>, Digest>) -> Vec<Publi
     }
 }
 
-fn publication_rule(artifact: &Artifact<Bls<MinPk>, Digest>) -> PublicationRule {
+fn publication_rule(artifact: &Artifact<FnDsa, Digest>) -> PublicationRule {
     match artifact {
         Artifact::TransactionBlock(block) => {
             PublicationRule::Block(block.header().chain(), block.header().height())
@@ -2216,10 +2197,10 @@ fn publication_rule(artifact: &Artifact<Bls<MinPk>, Digest>) -> PublicationRule 
 /// Derive the exact wire audience and order from the authorized requests. The
 /// reducer independently constructs the actual publication from signed artifacts.
 fn expected_publication(
-    requests: &[SignRequest<Bls<MinPk>, Digest>],
-    artifacts: &[Arc<Artifact<Bls<MinPk>, Digest>>],
+    requests: &[SignRequest<FnDsa, Digest>],
+    artifacts: &[Arc<Artifact<FnDsa, Digest>>],
     producers: &[Participant],
-) -> Publication<Bls<MinPk>, Digest> {
+) -> Publication<FnDsa, Digest> {
     assert_eq!(requests.len(), artifacts.len());
     match requests {
         [SignRequest::LeaderBlock(request)] => {
@@ -2257,14 +2238,14 @@ fn expected_publication(
     }
 }
 
-fn sign(request: &SignRequest<Bls<MinPk>, Digest>, replica: usize) -> Artifact<Bls<MinPk>, Digest> {
+fn sign(request: &SignRequest<FnDsa, Digest>, replica: usize) -> Artifact<FnDsa, Digest> {
     match request {
         SignRequest::TransactionBlock(header) => Artifact::TransactionBlock(
             SignedTransactionBlock::new(header.clone(), attestation(replica as u32)),
         ),
         SignRequest::DaVote(request) => Artifact::DaVote(DaVote::new(
             request.header().clone(),
-            threshold_share(replica as u32),
+            role_attestation(replica as u32),
         )),
         SignRequest::LeaderBlock(request) => Artifact::LeaderBlock(SignedLeaderBlock::new(
             request.block().clone(),
@@ -2277,12 +2258,12 @@ fn sign(request: &SignRequest<Bls<MinPk>, Digest>, replica: usize) -> Artifact<B
             Artifact::NoVote(NoVote::new(*round, attestation(replica as u32)).unwrap())
         }
         SignRequest::Nullify { round } => {
-            Artifact::Nullify(Nullify::new(*round, threshold_share(replica as u32)).unwrap())
+            Artifact::Nullify(Nullify::new(*round, role_attestation(replica as u32)).unwrap())
         }
     }
 }
 
-fn delivery_correlation(effect: &Capability<Bls<MinPk>, Digest>) -> (EffectId, Generation) {
+fn delivery_correlation(effect: &Capability<FnDsa, Digest>) -> (EffectId, Generation) {
     let Capability::Released(job) = effect else {
         unreachable!("delivery actions only consume publication effects")
     };

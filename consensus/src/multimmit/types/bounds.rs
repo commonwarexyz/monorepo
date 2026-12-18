@@ -8,7 +8,7 @@
 
 use super::{
     CodecConfig, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify, SignedLeaderBlock,
-    SignedTransactionBlock, Vote, Vqc,
+    SignedTransactionBlock, TipRecord, Vote, Vqc,
 };
 use crate::multimmit::scheme::{AggregateOf, Scheme};
 use commonware_codec::{
@@ -71,6 +71,26 @@ impl CodecConfig {
     /// participants, chains, pipeline depth, and extension bound together.
     pub fn max_artifact_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
         NonZeroUsize::new(self.encoded_bounds::<S, D>()?.max_artifact_bytes())
+    }
+
+    /// Largest frame on the data, consensus, or certificate plane, including the
+    /// envelope and an attached parent certificate when the proposal carries one.
+    /// Returns `None` if the encoded bound overflows.
+    pub fn max_frame_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
+        let bounds = self.encoded_bounds::<S, D>()?;
+        NonZeroUsize::new(
+            bounds
+                .max_data_frame_bytes
+                .max(bounds.max_consensus_frame_bytes)
+                .max(bounds.max_certificate_frame_bytes),
+        )
+    }
+
+    /// Largest Marshal proof response, including the L-QC and its tip record.
+    /// Excludes resolver framing. Returns `None` if the encoded bound overflows.
+    pub fn max_proof_bytes<S: Scheme, D: Digest>(self) -> Option<NonZeroUsize> {
+        let proof = Lqc::<S, D>::max_encode_size(self)?;
+        NonZeroUsize::new(proof.checked_add(TipRecord::<D>::max_encode_size(self)?)?)
     }
 
     /// Computes encoded upper bounds for this epoch's bounded protocol objects.
@@ -163,7 +183,6 @@ impl ProtocolSizes {
     }
 }
 
-/// Returns the sum of `values`.
 /// Largest encoding of a suite's data-availability certificate under `codec`.
 pub(super) fn max_da_certificate_size<S: Scheme>(codec: CodecConfig) -> Option<usize> {
     let participants = u32::try_from(codec.participants()).ok()?;
@@ -195,6 +214,7 @@ pub(super) fn read_aggregate<S: Scheme>(
     )
 }
 
+/// Returns the sum of `values`.
 pub(super) fn checked_sum(values: &[usize]) -> Option<usize> {
     values
         .iter()
@@ -259,7 +279,7 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::Bls,
+            mocks::{FnDsa, keys},
             types::{
                 Anchor, Ballot, CertificateId, ChainId, ChainProposal, ConflictingVote,
                 DaCertificate, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
@@ -270,19 +290,9 @@ mod tests {
     };
     use commonware_codec::{Encode, types::lazy::Lazy};
     use commonware_cryptography::{
-        Hasher, Sha256,
-        bls12381::{
-            certificate::threshold,
-            primitives::{
-                ops::aggregate,
-                variant::{MinPk, MinSig, Variant},
-            },
-        },
-        certificate::Signers,
-        sha256::Digest as Sha256Digest,
+        Hasher, Sha256, certificate::Signers, sha256::Digest as Sha256Digest,
     };
-    use commonware_math::algebra::Additive;
-
+    use commonware_cryptography_fn_dsa::{FnDsa512, FnDsa1024, Variant};
     fn assert_constructed_certificate_maxima<V: Variant>() {
         for (participants, chains, depth, bound) in [
             (1, 1, 1, 0),
@@ -306,9 +316,9 @@ mod tests {
                         digest,
                     )
                     .unwrap();
-                    let anchor = Anchor::Certificate(DaCertificate::<Bls<V>, _>::new(
+                    let anchor = Anchor::Certificate(DaCertificate::<FnDsa<V>, _>::new(
                         header,
-                        threshold::Certificate::new(V::Signature::zero()),
+                        keys::certificate(0, participants),
                     ));
                     ChainProposal::new(
                         chain,
@@ -319,7 +329,7 @@ mod tests {
                     .unwrap()
                 })
                 .collect();
-            let leader = LeaderBlock::<Bls<V>, _>::new(
+            let leader = LeaderBlock::<FnDsa<V>, _>::new(
                 round,
                 CertificateId::new(digest),
                 digest,
@@ -363,11 +373,11 @@ mod tests {
             let lqc = Lqc::new(
                 leader.clone(),
                 tally(config.view_quorum()),
-                Lazy::from(aggregate::Signature::<V>::zero()),
+                vec![Lazy::from(keys::signature(0)); config.view_quorum()],
                 config,
             )
             .unwrap();
-            let sizes = ProtocolSizes::new::<Bls<V>, Sha256Digest>(config).unwrap();
+            let sizes = ProtocolSizes::new::<FnDsa<V>, Sha256Digest>(config).unwrap();
             assert!(
                 lqc.encode().len() <= sizes.lqc,
                 "participants={participants} chains={chains} depth={depth} bound={bound}"
@@ -392,7 +402,7 @@ mod tests {
                         tally(count),
                         Signers::new(u32::try_from(participants).unwrap(), []).unwrap(),
                         conflicting,
-                        Lazy::from(aggregate::Signature::<V>::zero()),
+                        vec![Lazy::from(keys::signature(0)); participants],
                         config,
                     )
                     .unwrap()
@@ -410,8 +420,8 @@ mod tests {
 
     #[test]
     fn encoded_bounds_cover_constructed_dense_certificates() {
-        assert_constructed_certificate_maxima::<MinPk>();
-        assert_constructed_certificate_maxima::<MinSig>();
+        assert_constructed_certificate_maxima::<FnDsa512>();
+        assert_constructed_certificate_maxima::<FnDsa1024>();
     }
 
     /// Committee shapes, and for each the per-artifact maxima and then the encoded bounds.
@@ -456,80 +466,96 @@ mod tests {
     #[test]
     fn encoded_bounds_match_the_wire_format() {
         // Any change here changes which frames an engine admits, which is a wire format change.
-        assert_recorded::<Bls<MinPk>>([
+        assert_recorded::<FnDsa>([
             (
                 (1, 1, 1, 0),
-                [182, 182, 181, 397, 153, 117, 117, 116, 424, 414],
-                [424, 821, 194, 834, 436],
+                [752, 752, 765, 1551, 723, 687, 687, 700, 1583, 1573],
+                [1583, 3134, 777, 3147, 1595],
             ),
             (
                 (4, 2, 2, 1),
-                [182, 182, 181, 676, 219, 117, 117, 116, 1079, 991],
-                [1079, 1755, 194, 1768, 1091],
+                [752, 752, 2763, 6410, 789, 687, 687, 2698, 8816, 8728],
+                [8816, 15226, 2775, 15239, 8828],
             ),
             (
                 (6, 6, 2, 2),
-                [182, 182, 181, 1664, 547, 117, 117, 116, 4217, 3748],
-                [4217, 5881, 194, 5894, 4229],
+                [752, 752, 4095, 25718, 1117, 687, 687, 4030, 31606, 30471],
+                [31606, 57324, 4107, 57337, 31618],
             ),
             (
                 (11, 7, 64, 32),
-                [182, 182, 181, 15799, 7333, 117, 117, 116, 95140, 80651],
-                [95140, 110939, 194, 110952, 95152],
+                [752, 752, 7426, 67084, 7903, 687, 687, 7361, 153090, 137269],
+                [153090, 220174, 7438, 220187, 153102],
             ),
             (
                 (50, 50, 4, 1),
-                [182, 182, 181, 15732, 1851, 117, 117, 116, 110766, 93623],
-                [110766, 126498, 194, 126511, 110778],
+                [
+                    752, 752, 33405, 1677502, 2421, 687, 687, 33340, 1805175, 1782038,
+                ],
+                [1805175, 3482677, 33417, 3482690, 1805187],
             ),
             (
                 (129, 3, 129, 1),
-                [183, 183, 181, 13119, 257, 118, 118, 116, 30204, 25618],
-                [30204, 43323, 195, 43336, 30216],
+                [
+                    753, 753, 86029, 271233, 827, 688, 688, 85964, 373571, 352335,
+                ],
+                [373571, 644804, 86041, 644817, 373583],
             ),
             (
                 (200, 200, 8, 8),
                 [
-                    184, 184, 182, 88056, 51754, 118, 118, 116, 10637127, 8579882,
+                    754, 754, 133324, 26717026, 52324, 688, 688, 133258, 37398636, 35315417,
                 ],
-                [10637127, 10725183, 196, 10725196, 10637139],
+                [37398636, 64115662, 133336, 64115675, 37398648],
             ),
         ]);
-        assert_recorded::<Bls<MinSig>>([
+        assert_recorded::<FnDsa<FnDsa1024>>([
             (
                 (1, 1, 1, 0),
-                [134, 134, 133, 301, 105, 69, 69, 68, 328, 318],
-                [328, 629, 146, 642, 340],
+                [1366, 1366, 1379, 2779, 1337, 1301, 1301, 1314, 2811, 2801],
+                [2811, 5590, 1391, 5603, 2823],
             ),
             (
                 (4, 2, 2, 1),
-                [134, 134, 133, 532, 171, 69, 69, 68, 935, 847],
-                [935, 1467, 146, 1480, 947],
+                [
+                    1366, 1366, 5219, 11936, 1403, 1301, 1301, 5154, 16184, 16096,
+                ],
+                [16184, 28120, 5231, 28133, 16196],
             ),
             (
                 (6, 6, 2, 2),
-                [134, 134, 133, 1328, 499, 69, 69, 68, 3881, 3412],
-                [3881, 5209, 146, 5222, 3893],
+                [
+                    1366, 1366, 7779, 48436, 1731, 1301, 1301, 7714, 57394, 55645,
+                ],
+                [57394, 105830, 7791, 105843, 57406],
             ),
             (
                 (11, 7, 64, 32),
-                [134, 134, 133, 15415, 7285, 69, 69, 68, 94756, 80267],
-                [94756, 110171, 146, 110184, 94768],
+                [
+                    1366, 1366, 14180, 114976, 8517, 1301, 1301, 14115, 207122, 190073,
+                ],
+                [207122, 322098, 14192, 322111, 207134],
             ),
             (
                 (50, 50, 4, 1),
-                [134, 134, 133, 13284, 1803, 69, 69, 68, 108318, 91175],
-                [108318, 121602, 146, 121615, 108330],
+                [
+                    1366, 1366, 64105, 3213116, 3035, 1301, 1301, 64040, 3370875, 3342212,
+                ],
+                [3370875, 6583991, 64117, 6584004, 3370887],
             ),
             (
                 (129, 3, 129, 1),
-                [135, 135, 133, 12927, 209, 70, 70, 68, 30012, 25426],
-                [30012, 42939, 147, 42952, 30024],
+                [
+                    1367, 1367, 165235, 509465, 1441, 1302, 1302, 165170, 690395, 653809,
+                ],
+                [690395, 1199860, 165247, 1199873, 690407],
             ),
             (
                 (200, 200, 8, 8),
-                [136, 136, 134, 78408, 51706, 70, 70, 68, 10627479, 8570234],
-                [10627479, 10705887, 148, 10705900, 10627491],
+                [
+                    1368, 1368, 256124, 51277640, 52938, 1302, 1302, 256058, 62081436, 59974271,
+                ],
+                [62081436, 113359076, 256136, 113359089, 62081448],
             ),
         ]);
     }
@@ -543,9 +569,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>(), None);
-        assert_eq!(codec.encoded_bounds::<Bls<MinSig>, Sha256Digest>(), None);
-        assert_eq!(codec.max_artifact_bytes::<Bls<MinPk>, Sha256Digest>(), None);
+        assert_eq!(codec.encoded_bounds::<FnDsa, Sha256Digest>(), None);
+        assert_eq!(
+            codec.encoded_bounds::<FnDsa<FnDsa1024>, Sha256Digest>(),
+            None
+        );
+        assert_eq!(codec.max_artifact_bytes::<FnDsa, Sha256Digest>(), None);
+        assert_eq!(codec.max_frame_bytes::<FnDsa, Sha256Digest>(), None);
+        assert_eq!(codec.max_proof_bytes::<FnDsa, Sha256Digest>(), None);
     }
 
     #[test]
@@ -559,14 +590,14 @@ mod tests {
                 PathLimits::new(pipeline_depth, extension_bound),
             )
             .unwrap();
-            let sizes = ProtocolSizes::new::<Bls<MinPk>, Sha256Digest>(codec).unwrap();
+            let sizes = ProtocolSizes::new::<FnDsa, Sha256Digest>(codec).unwrap();
             let expected = sizes
                 .max_artifact()
                 .max(sizes.vqc.checked_add(sizes.signed_leader).unwrap());
 
             assert_eq!(
                 codec
-                    .encoded_bounds::<Bls<MinPk>, Sha256Digest>()
+                    .encoded_bounds::<FnDsa, Sha256Digest>()
                     .unwrap()
                     .max_ingress_group_bytes(),
                 expected,

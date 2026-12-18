@@ -2,19 +2,20 @@
 
 use crate::{
     application::{Block, Body, Marshal, Relay},
-    committee::Committee,
+    committee::{Committee, Suite},
     config::NodeTuning,
     node::PARTITION_PREFIX,
 };
 use commonware_broadcast::buffered;
 use commonware_consensus::{
     Reporter,
-    multimmit::marshal::{
-        Config, Limits, SchemeVerifier, ServiceHandle, Update, open as open_marshal,
+    multimmit::{
+        marshal::{Config, Limits, SchemeVerifier, ServiceHandle, Update, open as open_marshal},
+        types::CodecConfig,
     },
     types::Participant,
 };
-use commonware_cryptography::{Sha256, ed25519};
+use commonware_cryptography::{Sha256, ed25519, sha256::Digest};
 use commonware_p2p::{Receiver, Sender, authenticated::discovery};
 use commonware_parallel::Rayon;
 use commonware_resolver::p2p as resolver;
@@ -50,6 +51,18 @@ const RESOLVER_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long body backfill waits before retrying a failed fetch.
 const RESOLVER_RETRY: Duration = Duration::from_millis(100);
 
+/// One resolver value can carry either a page of blocks or a complete proof.
+pub(crate) fn response_limits(codec: CodecConfig, max_block_size: usize) -> Limits {
+    let mut limits = Limits::for_block_bytes(
+        NonZeroUsize::new(max_block_size).expect("encoded blocks are non-empty"),
+    );
+    let proof = codec
+        .max_proof_bytes::<Suite, Digest>()
+        .expect("proof fits in memory");
+    limits.max_response_bytes = limits.max_response_bytes.max(proof);
+    limits
+}
+
 /// Builds marshal's configuration for this committee and body size.
 ///
 /// Byte limits follow the largest encoded block. Reserve a subscription per pipeline
@@ -69,10 +82,7 @@ fn config(
     let limits = Limits {
         mailbox_size: NonZeroUsize::new(subscriptions.max(MAILBOX_SIZE.get())).unwrap(),
         max_pending_acks: DELIVERY_ACK_WINDOW,
-        ..Limits::for_block_bytes(
-            NonZeroUsize::new(Body::max_block_size(tuning.body_size))
-                .expect("encoded blocks are non-empty"),
-        )
+        ..response_limits(codec, Body::max_block_size(tuning.body_size))
     }
     .within_memory(tuning.marshal_memory_bytes);
     Config::new(

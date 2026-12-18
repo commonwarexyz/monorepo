@@ -2,8 +2,9 @@
 
 use super::fixtures::{
     Harness, TEST_RESOURCES, TestMachine, attestation, digest, drain_da_choices, frontier_chain,
-    leader, lqc, no_vote, nullify, observe, offer_eligible, self_certifying_view_proofs, sign_job,
-    start_profile, symbolic_da_certificate, symbolic_nullification, threshold_share, view_vote,
+    leader, lqc, no_vote, nullify, observe, offer_eligible, role_attestation,
+    self_certifying_view_proofs, sign_job, start_profile, symbolic_da_certificate,
+    symbolic_nullification, view_vote,
 };
 use crate::{
     Epochable as _,
@@ -21,7 +22,7 @@ use crate::{
                 SymbolicVerifier, Until, cohort, fixtures::TestConfig,
             },
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Artifact, ChainId, DaVote, PathLimits, SignedLeaderBlock, SignedTransactionBlock,
             TransactionBlockHeader,
@@ -29,7 +30,7 @@ use crate::{
     },
     types::{Height, Participant, Round, View, ViewDelta},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
 use std::sync::Arc;
@@ -361,8 +362,8 @@ fn proof_capacity_does_not_invalidate_reserved_local_completion() {
 /// Returns the observation status and every capability the admission released.
 fn admit(
     machine: &mut TestMachine,
-    artifact: Artifact<Bls<MinPk>, Digest>,
-) -> (ObservationStatus, Capabilities<Bls<MinPk>, Digest>) {
+    artifact: Artifact<FnDsa, Digest>,
+) -> (ObservationStatus, Capabilities<FnDsa, Digest>) {
     let step = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
     let StepStatus::Observed(results) = step.status() else {
         panic!("one observed artifact must return an observation result");
@@ -386,7 +387,7 @@ fn admit(
 /// slot or neighbor with real headers, so it proves no fault and nothing else can ever retire it.
 fn assert_pinning_preserves_honest_progress(
     chain: ChainId,
-    pin: impl Fn(TransactionBlockHeader<Digest>) -> Artifact<Bls<MinPk>, Digest>,
+    pin: impl Fn(TransactionBlockHeader<Digest>) -> Artifact<FnDsa, Digest>,
 ) {
     const PINNED_HEIGHT: u64 = 1 << 40;
     let (mut machine, _) = Harness::validator(5).participants(6).start();
@@ -525,7 +526,7 @@ fn a_deep_pipeline_producer_holds_at_most_its_height_window() {
     let chain = ChainId::new(1);
     let mut limits = vec![PathLimits::new(2, 1); 6];
     limits[chain.index()] = PathLimits::new(2048, 1);
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         TestConfig::new(6).chain_limits(limits).build(),
         Role::Validator(Participant::new(5)),
         Tuning::default(),
@@ -592,7 +593,7 @@ fn byzantine_da_voter_cannot_pin_the_artifact_cache() {
         Some(Participant::new(voter))
     );
     assert_pinning_preserves_honest_progress(chain, |header| {
-        Artifact::DaVote(DaVote::new(header, threshold_share(voter)))
+        Artifact::DaVote(DaVote::new(header, role_attestation(voter)))
     });
 }
 
@@ -677,7 +678,7 @@ fn forged_pending_blocks_cannot_crowd_out_the_honest_block() {
             attestation(producer.get()),
         ))
     };
-    let verify_job = |step: &Step<Bls<MinPk>, Digest>| {
+    let verify_job = |step: &Step<FnDsa, Digest>| {
         let StepStatus::Observed(results) = step.status() else {
             panic!("observed blocks must return observation results");
         };

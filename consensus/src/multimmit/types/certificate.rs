@@ -51,7 +51,7 @@ impl<S: Scheme, D: Digest> DaCertificate<S, D> {
         &self.header
     }
 
-    /// Returns the recovered threshold certificate.
+    /// Returns the recovered certificate.
     pub const fn certificate(&self) -> &DaCertificateOf<S> {
         &self.certificate
     }
@@ -125,7 +125,7 @@ impl<S: Scheme> Nullification<S> {
         self.round
     }
 
-    /// Returns the recovered threshold certificate.
+    /// Returns the recovered certificate.
     pub const fn certificate(&self) -> &NullificationOf<S> {
         &self.certificate
     }
@@ -586,15 +586,12 @@ fn validate_vqc_participants<D: Digest>(
 mod tests {
     use super::*;
     use crate::multimmit::{
-        mocks::Bls,
+        mocks::{FnDsa, keys},
         types::{Anchor, ChainId, ChainProposal, Extension, PathLimits, Position},
     };
     use commonware_codec::types::lazy::Lazy;
-    use commonware_cryptography::{
-        Sha256,
-        bls12381::primitives::{ops::aggregate, variant::MinSig},
-        sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
 
     fn digest(marker: u64) -> Sha256Digest {
         Sha256::hash(&[&marker.to_be_bytes()])
@@ -604,7 +601,7 @@ mod tests {
         CodecConfig::new(6, 6, PathLimits::new(2, 1)).unwrap()
     }
 
-    fn leader(parent: u64) -> LeaderBlock<Bls<MinSig>, Sha256Digest> {
+    fn leader(parent: u64) -> LeaderBlock<FnDsa<FnDsa1024>, Sha256Digest> {
         let config = config();
         let proposals = (0..config.chains())
             .map(|index| {
@@ -629,7 +626,7 @@ mod tests {
     }
 
     fn body(
-        leader: &LeaderBlock<Bls<MinSig>, Sha256Digest>,
+        leader: &LeaderBlock<FnDsa<FnDsa1024>, Sha256Digest>,
         position: u32,
     ) -> VoteBody<Sha256Digest> {
         let config = config();
@@ -664,7 +661,7 @@ mod tests {
                 ConflictingVote::new(Participant::new(3), conflict.ballot().clone(), config)
                     .unwrap(),
             ],
-            Lazy::from(aggregate::Signature::<MinSig>::zero()),
+            vec![Lazy::from(keys::signature(0)); votes.len() + 1],
             config,
         )
         .unwrap();
@@ -704,7 +701,7 @@ mod tests {
         let certificate = Lqc::new(
             finalized.clone(),
             tally,
-            Lazy::from(aggregate::Signature::<MinSig>::zero()),
+            vec![Lazy::from(keys::signature(0)); votes.len()],
             config,
         )
         .unwrap();

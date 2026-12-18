@@ -14,7 +14,7 @@ use crate::{
             testing::{Drive as _, Until},
             verification::VerifyJob,
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Anchor, Artifact, ChainId, ChainProposal, LeaderBlock, PathLimits,
             TransactionBlockHeader, ViewMessage,
@@ -22,7 +22,7 @@ use crate::{
     },
     types::{Epoch, Height, Round, View},
 };
-use commonware_cryptography::{bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::sha256::Digest;
 use commonware_utils::NZUsize;
 
 const CHAIN: ChainId = ChainId::new(1);
@@ -36,7 +36,7 @@ fn exit_on_a_certified_placement(
 ) -> (
     TestMachine,
     TransactionBlockHeader<Digest>,
-    Capabilities<Bls<MinPk>, Digest>,
+    Capabilities<FnDsa, Digest>,
 ) {
     let mut chain_limits = vec![PathLimits::new(2, 1); 6];
     chain_limits[CHAIN.get() as usize] = PathLimits::new(0, extension_bound);
@@ -98,8 +98,8 @@ fn exit_on_a_certified_placement(
 
 /// Returns the verification issued for a DA certificate among `effects`.
 fn certificate_verification(
-    effects: &[Capability<Bls<MinPk>, Digest>],
-) -> Option<VerifyJob<Bls<MinPk>, Digest>> {
+    effects: &[Capability<FnDsa, Digest>],
+) -> Option<VerifyJob<FnDsa, Digest>> {
     effects.iter().find_map(|effect| match effect {
         Capability::Verify(job)
             if job.items().iter().any(|item| {
@@ -113,7 +113,7 @@ fn certificate_verification(
 }
 
 /// Returns the DA-certificate request among `effects`.
-fn certificate_request(effects: &[Capability<Bls<MinPk>, Digest>]) -> Option<CertificateJob> {
+fn certificate_request(effects: &[Capability<FnDsa, Digest>]) -> Option<CertificateJob> {
     effects.iter().find_map(|effect| match effect {
         Capability::Resolver(ResolverCommand::ResolveCertificate(job)) => Some(*job),
         _ => None,
@@ -141,7 +141,7 @@ fn after_rejection(
 ) -> (
     TestMachine,
     TransactionBlockHeader<Digest>,
-    Capabilities<Bls<MinPk>, Digest>,
+    Capabilities<FnDsa, Digest>,
 ) {
     let (mut machine, header, effects) = exit_on_a_certified_placement(extension_bound);
     assert!(certificate_request(&effects).is_none());

@@ -583,16 +583,14 @@ pub(crate) mod fuzz {
     use crate::{
         multimmit::{
             fuzz::ByteSchedule,
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa},
             types::{ChainId, CodecConfig, PathLimits},
         },
         types::{Epoch, Participant, View},
     };
     use bytes::Bytes;
     use commonware_codec::{Codec, Copying, Decode as _, Encode as _};
-    use commonware_cryptography::{
-        Hasher as _, Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest as Sha256Digest};
     use core::fmt::Debug;
 
     const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -604,7 +602,7 @@ pub(crate) mod fuzz {
     }
 
     fn signed_frames() -> Vec<Bytes> {
-        let committee = Committee::<Bls<MinPk>>::builder(7, 6)
+        let committee = Committee::<FnDsa>::builder(7, 6)
             .producers(vec![Participant::new(0), Participant::new(1)])
             .limits(PathLimits::new(2, 1))
             .build();
@@ -677,9 +675,9 @@ pub(crate) mod fuzz {
     }
 
     fn decode(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool {
-        roundtrip::<DataMessage<Bls<MinPk>, Sha256Digest>>(input, config)
-            | roundtrip::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>(input, config)
-            | roundtrip::<CertificateMessage<Bls<MinPk>, Sha256Digest>>(input, config)
+        roundtrip::<DataMessage<FnDsa, Sha256Digest>>(input, config)
+            | roundtrip::<ConsensusMessage<FnDsa, Sha256Digest>>(input, config)
+            | roundtrip::<CertificateMessage<FnDsa, Sha256Digest>>(input, config)
     }
 
     fn roundtrip<M>(input: &[u8], config: &EnvelopeConfig<CodecConfig>) -> bool
@@ -717,7 +715,7 @@ mod tests {
     use crate::{
         Epochable as _,
         multimmit::{
-            mocks::{Bls, Committee, Fixture},
+            mocks::{Committee, Fixture, FnDsa},
             types::{
                 Anchor, CertificateId, ChainId, ChainProposal, LeaderBlock, PathLimits,
                 TransactionBlockHeader, ViewMessage,
@@ -727,16 +725,13 @@ mod tests {
     };
     use bytes::{BufMut, BytesMut};
     use commonware_codec::Decode as _;
-    use commonware_cryptography::{
-        Sha256,
-        bls12381::primitives::variant::{MinPk, MinSig},
-        sha256::Digest as Sha256Digest,
-    };
+    use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+    use commonware_cryptography_fn_dsa::FnDsa1024;
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use core::fmt::Debug;
 
-    fn committee() -> Committee<Bls<MinPk>> {
+    fn committee() -> Committee<FnDsa> {
         Committee::builder(11, 6).build()
     }
 
@@ -851,7 +846,7 @@ mod tests {
         ];
         for message in data {
             let encoded = envelope(&committee, message.clone()).encode();
-            let decoded = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let decoded = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 encoded,
                 &config(&committee, committee.codec()),
             )
@@ -865,7 +860,7 @@ mod tests {
         ];
         for message in consensus {
             let encoded = envelope(&committee, message.clone()).encode();
-            let decoded = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            let decoded = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 encoded,
                 &config(&committee, committee.codec()),
             )
@@ -875,7 +870,7 @@ mod tests {
 
         let message = CertificateMessage::Nullification(committee.nullification(View::new(1)));
         let encoded = envelope(&committee, message.clone()).encode();
-        let decoded = Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let decoded = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
         )
@@ -968,14 +963,14 @@ mod tests {
 
     #[test]
     fn derived_plane_bounds_accept_every_message_variant() {
-        assert_derived_plane_bounds_accept_every_message_variant::<Bls<MinPk>>();
-        assert_derived_plane_bounds_accept_every_message_variant::<Bls<MinSig>>();
+        assert_derived_plane_bounds_accept_every_message_variant::<FnDsa>();
+        assert_derived_plane_bounds_accept_every_message_variant::<FnDsa<FnDsa1024>>();
     }
 
     #[test]
     fn wire_version_is_zero_and_rejects_one() {
         let committee = committee();
-        let message = ConsensusMessage::<Bls<MinPk>, Sha256Digest>::NoVote(
+        let message = ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
             committee.novote(Participant::new(1), View::new(1)),
         );
         let mut v1 = BytesMut::from(envelope(&committee, message).encode().as_ref());
@@ -983,7 +978,7 @@ mod tests {
 
         assert_eq!(WIRE_VERSION, 0);
         assert!(
-            Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 v1.freeze(),
                 &config(&committee, committee.codec()),
             )
@@ -1008,7 +1003,7 @@ mod tests {
         block.write(&mut expected);
         assert_eq!(encoded, expected.freeze());
 
-        let decoded = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let decoded = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
         )
@@ -1038,7 +1033,7 @@ mod tests {
         block.write(&mut expected);
         assert_eq!(encoded, expected.freeze());
 
-        let decoded = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let decoded = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
         )
@@ -1052,7 +1047,7 @@ mod tests {
 
         let certificate = CertificateMessage::Vqc(parent);
         let encoded = envelope(&committee, certificate.clone()).encode();
-        let decoded = Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let decoded = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, committee.codec()),
         )
@@ -1060,7 +1055,7 @@ mod tests {
         assert_eq!(decoded.into_payload(), certificate);
     }
 
-    fn assert_exact_frame_cap<S: Fixture, M>(
+    fn assert_frame_limit_before_parsing<S: Fixture, M>(
         committee: &Committee<S>,
         message: M,
         payload: M::Cfg,
@@ -1069,7 +1064,7 @@ mod tests {
         M: Debug + EncodeSize + Read + Write,
     {
         let encoded = envelope(committee, message).encode();
-        assert_eq!(encoded.len(), max_frame_bytes);
+        assert!(encoded.len() <= max_frame_bytes);
         let config = EnvelopeConfig {
             max_frame_bytes,
             epoch: committee.config.epoch(),
@@ -1080,7 +1075,13 @@ mod tests {
 
         let mut oversized = BytesMut::from(encoded.as_ref());
         oversized[0] ^= 1;
-        oversized[envelope_prefix(committee).len()] = u8::MAX;
+        // A short list prefix can leave room below its maximum encoded width.
+        // At the limit the version check runs. One extra byte must fail before it.
+        oversized.resize(max_frame_bytes, 0);
+        assert!(matches!(
+            Envelope::<M>::decode_cfg(oversized.clone().freeze(), &config),
+            Err(CodecError::Invalid(_, "unsupported wire version"))
+        ));
         oversized.put_u8(0);
         let oversized_len = oversized.len();
         let error = Envelope::<M>::decode_cfg(oversized.freeze(), &config).unwrap_err();
@@ -1093,10 +1094,10 @@ mod tests {
         let bounds = codec.encoded_bounds::<S, Sha256Digest>().unwrap();
 
         let header = transaction_header(&committee, u64::MAX);
-        let block = committee.signers[0].sign_transaction_block(header).unwrap();
-        assert_exact_frame_cap(
+        let certificate = da_certificate(&committee, header);
+        assert_frame_limit_before_parsing(
             &committee,
-            DataMessage::Block(block),
+            DataMessage::DaCertificate(certificate),
             codec,
             bounds.max_data_frame_bytes(),
         );
@@ -1107,14 +1108,14 @@ mod tests {
             parent: Some(Box::new(parent)),
             block: Box::new(leader),
         };
-        assert_exact_frame_cap(
+        assert_frame_limit_before_parsing(
             &committee,
             proposal,
             codec,
             bounds.max_consensus_frame_bytes(),
         );
 
-        assert_exact_frame_cap(
+        assert_frame_limit_before_parsing(
             &committee,
             CertificateMessage::Vqc(maximal_vqc(&committee)),
             codec,
@@ -1124,8 +1125,8 @@ mod tests {
 
     #[test]
     fn exact_derived_frame_caps_reject_before_parsing() {
-        assert_exact_derived_frame_caps_reject_before_parsing::<Bls<MinPk>>();
-        assert_exact_derived_frame_caps_reject_before_parsing::<Bls<MinSig>>();
+        assert_exact_derived_frame_caps_reject_before_parsing::<FnDsa>();
+        assert_exact_derived_frame_caps_reject_before_parsing::<FnDsa<FnDsa1024>>();
     }
 
     #[test]
@@ -1136,7 +1137,7 @@ mod tests {
         9u8.write(&mut encoded);
         committee.leader_block(View::new(1)).write(&mut encoded);
 
-        let error = Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let error = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded.freeze(),
             &config(&committee, committee.codec()),
         )
@@ -1147,30 +1148,30 @@ mod tests {
     #[test]
     fn rejects_wrong_version_epoch_and_trailing_bytes() {
         let committee = committee();
-        let message = ConsensusMessage::<Bls<MinPk>, Sha256Digest>::NoVote(
+        let message = ConsensusMessage::<FnDsa, Sha256Digest>::NoVote(
             committee.novote(Participant::new(1), View::new(1)),
         );
         let cfg = config(&committee, committee.codec());
 
         let valid = envelope(&committee, message).encode();
         assert!(
-            Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(valid.clone(), &cfg,)
+            Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(valid.clone(), &cfg,)
                 .is_ok()
         );
 
         let mut wrong_version = BytesMut::from(valid.as_ref());
         wrong_version[0] ^= 1;
         assert!(
-            Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 wrong_version.freeze(),
                 &cfg,
             )
             .is_err()
         );
 
-        let other = Committee::<Bls<MinPk>>::builder(12, 6).build();
+        let other = Committee::<FnDsa>::builder(12, 6).build();
         assert!(
-            Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 valid.clone(),
                 &config(&other, other.codec()),
             )
@@ -1180,11 +1181,8 @@ mod tests {
         let mut trailing = BytesMut::from(valid.as_ref());
         trailing.put_u8(0);
         assert!(
-            Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                trailing.freeze(),
-                &cfg,
-            )
-            .is_err()
+            Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(trailing.freeze(), &cfg,)
+                .is_err()
         );
     }
 
@@ -1208,9 +1206,9 @@ mod tests {
             )
             .attestation()
             .clone();
-        let message = DataMessage::DaVote(DaVote::<Bls<MinPk>, _>::new(header, share));
+        let message = DataMessage::DaVote(DaVote::<FnDsa, _>::new(header, share));
         let encoded = envelope(&committee, message).encode();
-        let error = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+        let error = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
             encoded,
             &config(&committee, codec),
         )
@@ -1279,7 +1277,7 @@ mod tests {
         let mut encoded = envelope_prefix(&committee);
         9u8.write(&mut encoded);
         assert!(
-            Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+            Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
                 encoded.freeze(),
                 &config(&committee, committee.codec()),
             )
@@ -1298,14 +1296,14 @@ mod tests {
             let mut consensus = 0u8;
             let mut certificates = 0u8;
             for seed in 0..128 {
-                match generate_value::<Envelope<DataMessage<Bls<MinPk>, Sha256Digest>>>(seed)
+                match generate_value::<Envelope<DataMessage<FnDsa, Sha256Digest>>>(seed)
                     .into_payload()
                 {
                     DataMessage::Block(_) => data |= 1 << 0,
                     DataMessage::DaVote(_) => data |= 1 << 1,
                     DataMessage::DaCertificate(_) => data |= 1 << 2,
                 }
-                match generate_value::<Envelope<ConsensusMessage<Bls<MinPk>, Sha256Digest>>>(seed)
+                match generate_value::<Envelope<ConsensusMessage<FnDsa, Sha256Digest>>>(seed)
                     .into_payload()
                 {
                     ConsensusMessage::Proposal { parent: None, .. } => consensus |= 1 << 0,
@@ -1316,7 +1314,7 @@ mod tests {
                     ConsensusMessage::NoVote(_) => consensus |= 1 << 3,
                     ConsensusMessage::Nullify(_) => consensus |= 1 << 4,
                 }
-                match generate_value::<Envelope<CertificateMessage<Bls<MinPk>, Sha256Digest>>>(seed)
+                match generate_value::<Envelope<CertificateMessage<FnDsa, Sha256Digest>>>(seed)
                     .into_payload()
                 {
                     CertificateMessage::Nullification(_) => certificates |= 1 << 0,
@@ -1330,12 +1328,12 @@ mod tests {
         }
 
         commonware_conformance::conformance_tests! {
-            CodecConformance<Envelope<DataMessage<Bls<MinPk>, Sha256Digest>>> => 128,
-            CodecConformance<Envelope<DataMessage<Bls<MinSig>, Sha256Digest>>> => 128,
-            CodecConformance<Envelope<ConsensusMessage<Bls<MinPk>, Sha256Digest>>> => 128,
-            CodecConformance<Envelope<ConsensusMessage<Bls<MinSig>, Sha256Digest>>> => 128,
-            CodecConformance<Envelope<CertificateMessage<Bls<MinPk>, Sha256Digest>>> => 128,
-            CodecConformance<Envelope<CertificateMessage<Bls<MinSig>, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<DataMessage<FnDsa, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<DataMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<ConsensusMessage<FnDsa, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<ConsensusMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<CertificateMessage<FnDsa, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<CertificateMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
         }
     }
 }

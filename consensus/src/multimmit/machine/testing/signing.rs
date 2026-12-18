@@ -10,15 +10,15 @@ use crate::{
             Capability, Cursor, DurableEffect, EffectId, Generation, Input, SignRequest,
             SigningCompletion, StepStatus,
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{Activity, Artifact, SignedTransactionBlock},
     },
     types::Attributable as _,
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk, sha256::Digest};
+use commonware_cryptography::{Sha256, sha256::Digest};
 use std::sync::Arc;
 
-type Block = SignedTransactionBlock<Bls<MinPk>, Digest>;
+type Block = SignedTransactionBlock<FnDsa, Digest>;
 
 /// The first event opens generation one. The next reserves the producer slot and
 /// the third records its signed block. The test supplies the exact subject.
@@ -42,7 +42,7 @@ impl SigningCase {
     pub(crate) fn check_outputs(
         &self,
         cut: BarrierCut,
-        activities: &[Activity<Bls<MinPk>, Digest>],
+        activities: &[Activity<FnDsa, Digest>],
         published: Option<&Block>,
     ) {
         let reported = activities
@@ -70,7 +70,7 @@ impl SigningCase {
     }
 
     pub(crate) fn exercise_machine(&self, profile: Profile<Digest>, cut: BarrierCut) {
-        let mut runner = Driver::<Sha256, Bls<MinPk>>::new(profile);
+        let mut runner = Driver::<Sha256, FnDsa>::new(profile);
         let start = runner.submit(Input::Start).unwrap();
         runner.persist(&start.persist_job(), Until::Step);
         let reserved = runner
@@ -94,7 +94,7 @@ impl SigningCase {
         let staged = runner.settle(step, Until::Persist);
         let job = staged.persist_job();
         assert_eq!(job.last_cursor().get(), self.publication.get());
-        let published = |step: &crate::multimmit::machine::input::Step<Bls<MinPk>, Digest>| {
+        let published = |step: &crate::multimmit::machine::input::Step<FnDsa, Digest>| {
             step.find(|cap| {
                 let Capability::Released(job) = cap else {
                     return None;

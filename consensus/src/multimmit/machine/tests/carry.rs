@@ -3,8 +3,8 @@
 
 use super::fixtures::{
     CountingHasher, Harness, TestMachine, attestation, complete_custody, digest, durable_effect,
-    observe, poll_seed, prepare_block, sign_job, snapshot_reason, start_profile,
-    symbolic_da_certificate, threshold_share, transition_reason,
+    observe, poll_seed, prepare_block, role_attestation, sign_job, snapshot_reason, start_profile,
+    symbolic_da_certificate, transition_reason,
 };
 use crate::{
     Epochable as _,
@@ -30,8 +30,8 @@ use crate::{
             },
             verification::Observation,
         },
-        mocks::{Bls, Committee},
-        scheme::{CertificateVotes, bls12381::Aggregate},
+        mocks::{Committee, FnDsa},
+        scheme::CertificateVotes,
         types::{
             Anchor, Artifact, BlockRef, ChainId, ChainProposal, DaVote, DigestedLeader, Extension,
             LeaderBlock, Lqc, PathLimits, Position, SignedTransactionBlock, TransactionBlockHeader,
@@ -40,11 +40,8 @@ use crate::{
     },
     types::{Epoch, Height, Participant, Round, View},
 };
-use commonware_cryptography::{
-    Sha256,
-    bls12381::primitives::variant::{MinPk, MinSig},
-    sha256::Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::Sequential;
 use commonware_utils::{NZUsize, test_rng};
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -77,7 +74,7 @@ fn finite_protocol(participants: usize, closing_view: u64, with_payment: bool) -
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Bls<MinPk>, Digest>(NonZeroU64::new(closing_view).unwrap())
+        .with_closing_view::<FnDsa, Digest>(NonZeroU64::new(closing_view).unwrap())
         .unwrap();
     Protocol::from_parameters(Arc::new(params), genesis).unwrap()
 }
@@ -93,7 +90,7 @@ fn finite_profile(
         carry_horizon: carry_horizon.map(|h| NonZeroUsize::new(h).unwrap()),
         ..Tuning::default()
     };
-    Profile::new::<Bls<MinPk>>(protocol, role, tuning).unwrap()
+    Profile::new::<FnDsa>(protocol, role, tuning).unwrap()
 }
 
 fn child_header(
@@ -117,7 +114,7 @@ fn lqc_for_tips(
     profile: &Profile<Digest>,
     view: View,
     tips: &[Option<TransactionBlockHeader<Digest>>],
-) -> (Lqc<Bls<MinPk>, Digest>, Vqc<Bls<MinPk>, Digest>) {
+) -> (Lqc<FnDsa, Digest>, Vqc<FnDsa, Digest>) {
     let codec = profile.codec();
     let protocol = profile.protocol();
     let genesis = protocol.genesis();
@@ -150,7 +147,7 @@ fn lqc_for_tips(
     let votes = (0..codec.view_quorum())
         .map(|signer| vote(&block, signer as u32, &positions, codec))
         .collect::<Vec<_>>();
-    let messages: Vec<ViewMessage<Bls<MinPk>, Digest>> =
+    let messages: Vec<ViewMessage<FnDsa, Digest>> =
         votes.iter().cloned().map(ViewMessage::Vote).collect();
     let vqc = symbolic_vqc(block.clone(), &messages, codec);
     let lqc = symbolic_lqc(block, &votes, codec);
@@ -162,7 +159,7 @@ fn produce_run<const N: usize>(
     machine: &mut TestMachine,
     labels: [&[u8]; N],
     certify_last: bool,
-) -> [SignedTransactionBlock<Bls<MinPk>, Digest>; N] {
+) -> [SignedTransactionBlock<FnDsa, Digest>; N] {
     let woken = machine.step(Input::ProducerWake).unwrap();
     let mut ready = machine.drain_persisting(woken);
     std::array::from_fn(|i| {
@@ -199,7 +196,7 @@ fn produce_run<const N: usize>(
 /// Offers a peer chain's block, reserves and signs our DA vote, and optionally certifies it.
 fn da_vote_and_optionally_certify(
     machine: &mut TestMachine,
-    block: &SignedTransactionBlock<Bls<MinPk>, Digest>,
+    block: &SignedTransactionBlock<FnDsa, Digest>,
     certify: bool,
 ) {
     let header = block.header();
@@ -226,7 +223,7 @@ fn da_vote_and_optionally_certify(
         .expect("offered block must reserve a DA vote signing request");
     let vote_artifact = Arc::new(Artifact::DaVote(DaVote::new(
         header.clone(),
-        threshold_share(0),
+        role_attestation(0),
     )));
     let completed = machine
         .step(Input::SigningCompleted(SigningCompletion::new(
@@ -247,9 +244,9 @@ fn da_vote_and_optionally_certify(
 }
 
 fn assemble_opening_lqc(
-    committee: &Committee<Bls<MinSig, Aggregate>>,
+    committee: &Committee<FnDsa<FnDsa1024>>,
     view: u64,
-) -> Lqc<Bls<MinSig, Aggregate>, Digest> {
+) -> Lqc<FnDsa<FnDsa1024>, Digest> {
     let codec = committee.codec();
     let genesis = committee.config.genesis();
     let proposals = genesis
@@ -267,7 +264,7 @@ fn assemble_opening_lqc(
     )
     .unwrap();
     let subject = DigestedLeader::new::<Sha256>(&leader);
-    let votes: Vec<Vote<Bls<MinSig, Aggregate>, Digest>> = (0..codec.view_quorum())
+    let votes: Vec<Vote<FnDsa<FnDsa1024>, Digest>> = (0..codec.view_quorum())
         .map(|i| {
             let body = VoteBody::for_leader(
                 subject,
@@ -287,7 +284,7 @@ fn assemble_opening_lqc(
 
 #[test]
 fn ordinary_carry_record_conflict_preserves_existing_entry() {
-    let mut carry = OrdinaryCarry::<Bls<MinPk>, Digest>::default();
+    let mut carry = OrdinaryCarry::<FnDsa, Digest>::default();
     let chain = ChainId::new(1);
     let height = Height::new(1);
     let first = digest(b"first-choice");
@@ -351,7 +348,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
         unsigned_cut.ordinary_carry().produced_at(Height::new(1)),
         Some(&ProducedCarry::Reserved(header1.clone()))
     );
-    let restored_unsigned = Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), unsigned_cut)
+    let restored_unsigned = Machine::<Sha256, FnDsa>::restore(profile.clone(), unsigned_cut)
         .expect("unsigned reservation must validate and restore");
     assert_eq!(
         restored_unsigned
@@ -427,7 +424,7 @@ fn finite_epoch_carry_retains_unsigned_reservations_and_retired_choices_across_c
     );
 
     // Restoring from checkpoint preserves both retired entries.
-    let mut machine = Machine::<Sha256, Bls<MinPk>>::restore(profile.clone(), cut)
+    let mut machine = Machine::<Sha256, FnDsa>::restore(profile.clone(), cut)
         .expect("retired ordinary carry must survive restore");
     let resumed = machine.step(Input::RecoveryComplete).unwrap();
     machine.drain_persisting(resumed);
@@ -543,7 +540,7 @@ fn repeated_carry_keeps_reserved_header_without_overwriting_original_envelope() 
         Some(&ProducedCarry::Reserved(carried_header.clone())),
         "carried header with origin().is_some() must remain Reserved, not Signed"
     );
-    let restored = Machine::<Sha256, Bls<MinPk>>::restore(profile, cut)
+    let restored = Machine::<Sha256, FnDsa>::restore(profile, cut)
         .expect("carried Reserved entry must validate cleanly on restore");
     assert_eq!(
         restored.ordinary_carry().produced_at(Height::new(1)),
@@ -792,7 +789,7 @@ fn full_carry_horizon_pauses_only_ordinary_data_until_finality() {
             ))),
         },
     );
-    let mut clone = Machine::<Sha256, Bls<MinPk>>::restore(
+    let mut clone = Machine::<Sha256, FnDsa>::restore(
         profile.clone(),
         machine.checkpoint_cut().expect("quiescent"),
     )
@@ -861,7 +858,7 @@ fn open_ended_single_epoch_preserves_fast_path_without_carry_or_horizon_block() 
         .profile()
         .protocol()
         .clone();
-    let profile = Profile::new::<Bls<MinPk>>(
+    let profile = Profile::new::<FnDsa>(
         base,
         Role::Validator(Participant::new(0)),
         Tuning {
@@ -992,7 +989,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
 
     // Non-empty carry on an observer fails closed.
     let observer_profile = finite_profile(Role::Observer, 10, true, Some(2));
-    let mut observer_state = Machine::<Sha256, Bls<MinPk>>::new(observer_profile.clone())
+    let mut observer_state = Machine::<Sha256, FnDsa>::new(observer_profile.clone())
         .checkpoint_cut()
         .unwrap()
         .into_state();
@@ -1012,7 +1009,7 @@ fn snapshot_carry_validation_rejects_malformed_and_tightened_limits() {
 
 #[test]
 fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
-    let mut old = Committee::<Bls<MinSig, Aggregate>>::builder(801, 6)
+    let mut old = Committee::<FnDsa<FnDsa1024>>::builder(801, 6)
         .producers(vec![Participant::new(0)])
         .payments(true)
         .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
@@ -1023,7 +1020,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Bls<MinSig, Aggregate>, Digest>(NonZeroU64::new(5).unwrap())
+        .with_closing_view::<FnDsa<FnDsa1024>, Digest>(NonZeroU64::new(5).unwrap())
         .unwrap();
     configure(
         &mut old,
@@ -1033,7 +1030,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     let longer = close(&old, 3);
     assert!(shorter.tips()[0].height() < longer.tips()[0].height());
 
-    let mut next = Committee::<Bls<MinSig, Aggregate>>::builder(802, 6)
+    let mut next = Committee::<FnDsa<FnDsa1024>>::builder(802, 6)
         .producers(vec![Participant::new(0)])
         .payments(true)
         .limits(PathLimits::new(0, 0).with_pipeline_window(4).unwrap())
@@ -1046,7 +1043,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Bls<MinSig, Aggregate>, Digest>(NonZeroU64::new(12).unwrap())
+        .with_closing_view::<FnDsa<FnDsa1024>, Digest>(NonZeroU64::new(12).unwrap())
         .unwrap();
     let base_next = Protocol::from_parameters(Arc::new(next_params), next_genesis).unwrap();
 
@@ -1068,7 +1065,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         )
         .unwrap();
     configure(&mut next, opening_loser.clone());
-    let opening_profile = Profile::new::<Bls<MinSig, Aggregate>>(
+    let opening_profile = Profile::new::<FnDsa<FnDsa1024>>(
         opening_loser,
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -1076,7 +1073,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     .unwrap();
 
     // Advance an opening machine by one nullified consensus view, then cut a checkpoint.
-    let mut opener = Machine::<Sha256, Bls<MinSig, Aggregate>>::new(opening_profile.clone());
+    let mut opener = Machine::<Sha256, FnDsa<FnDsa1024>>::new(opening_profile.clone());
     let started = opener.step(Input::Start).unwrap();
     opener.drain_persisting(started);
     let null1 = next.nullification(View::new(1));
@@ -1109,7 +1106,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
     )
     .unwrap();
     let adopted = opening_winner.adopt(&selected).unwrap();
-    let adopted_profile = Profile::new::<Bls<MinSig, Aggregate>>(
+    let adopted_profile = Profile::new::<FnDsa<FnDsa1024>>(
         adopted,
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -1133,15 +1130,13 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
         adopted_profile.protocol().genesis().tips()
     );
     assert_eq!(rebased.da_safety_heights(), &[Height::new(1)]);
-    let restored = Machine::<Sha256, Bls<MinSig, Aggregate>>::restore(
-        adopted_profile.clone(),
-        rebased.clone(),
-    )
-    .expect("rebased opening snapshot must restore cleanly");
+    let restored =
+        Machine::<Sha256, FnDsa<FnDsa1024>>::restore(adopted_profile.clone(), rebased.clone())
+            .expect("rebased opening snapshot must restore cleanly");
     assert_eq!(restored.view(), View::new(2));
 
     // Even an opener with identical tips cannot roll back an adopted checkpoint.
-    let same_tips = Profile::new::<Bls<MinSig, Aggregate>>(
+    let same_tips = Profile::new::<FnDsa<FnDsa1024>>(
         next.config.clone(),
         opening_profile.role(),
         Tuning::default(),
@@ -1199,7 +1194,7 @@ fn opening_only_snapshot_rebases_cleanly_and_fails_closed_on_tampering() {
 
     // Non-successor profile rejects opening_only = true.
     let non_successor = finite_profile(Role::Validator(Participant::new(0)), 10, false, Some(2));
-    let mut non_succ_state = Machine::<Sha256, Bls<MinPk>>::new(non_successor.clone())
+    let mut non_succ_state = Machine::<Sha256, FnDsa>::new(non_successor.clone())
         .checkpoint_cut()
         .unwrap()
         .into_state();

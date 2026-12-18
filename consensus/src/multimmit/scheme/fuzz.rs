@@ -3,7 +3,7 @@
 use crate::{
     multimmit::{
         fuzz::ByteSchedule,
-        mocks::{Bls, Committee, Ed25519, Fixture},
+        mocks::{Committee, Fixture, FnDsa},
         scheme::Verified,
         types::{
             Artifact, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
@@ -12,11 +12,8 @@ use crate::{
     },
     types::{Participant, View},
 };
-use commonware_cryptography::{
-    Hasher, Sha256,
-    bls12381::primitives::variant::{MinPk, MinSig},
-    sha256::Digest,
-};
+use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, test_rng};
 use std::collections::BTreeSet;
@@ -28,9 +25,8 @@ fn committee<S: Fixture>() -> Committee<S> {
 }
 
 thread_local! {
-    static BLS_MIN_PK: Committee<Bls<MinPk>> = committee();
-    static BLS_MIN_SIG: Committee<Bls<MinSig>> = committee();
-    static ED25519: Committee<Ed25519> = committee();
+    static FN_DSA_512: Committee<FnDsa> = committee();
+    static FN_DSA_1024: Committee<FnDsa<FnDsa1024>> = committee();
 }
 
 /// Runs one campaign against the suite the first input byte selects.
@@ -39,10 +35,9 @@ pub(crate) fn exercise(input: &[u8]) {
         crate::multimmit::epoch::fuzz::exercise(input);
         return;
     }
-    match input.first().copied().unwrap_or(0) % 3 {
-        0 => BLS_MIN_PK.with(|committee| campaign(committee, input)),
-        1 => BLS_MIN_SIG.with(|committee| campaign(committee, input)),
-        _ => ED25519.with(|committee| campaign(committee, input)),
+    match input.first().copied().unwrap_or(0) % 2 {
+        0 => FN_DSA_512.with(|committee| campaign(committee, input)),
+        _ => FN_DSA_1024.with(|committee| campaign(committee, input)),
     }
 }
 
@@ -275,7 +270,7 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                 .is_err()
         );
 
-        // Substituting a valid group element from another round keeps the artifact structurally
+        // Substituting a signature from another round keeps the artifact structurally
         // valid while proving that cached terms cannot manufacture an aggregate signature.
         let donor = committee.vqc(View::new(view + 100));
         let forged_vqc = Vqc::new(

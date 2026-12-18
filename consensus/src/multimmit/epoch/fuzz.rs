@@ -12,7 +12,7 @@ use crate::{
     multimmit::{
         config::Protocol,
         fuzz::ByteSchedule,
-        mocks::{Committee, Ed25519, Fixture},
+        mocks::{Committee, Fixture, FnDsa},
         types::{
             ChainId, ClosingReport, Context, DigestedLeader, Extension, LeaderBlock, Lqc,
             PathLimits, PaymentReport, Position, ReportBase, TipRecord, Vote, VoteBody,
@@ -30,11 +30,11 @@ use std::{collections::BTreeMap, sync::Arc};
 const WINDOW: usize = 4;
 
 thread_local! {
-    static SIGNERS: Committee<Ed25519> = committee();
+    static SIGNERS: Committee<FnDsa> = committee();
 }
 
-fn committee() -> Committee<Ed25519> {
-    let mut c = Committee::<Ed25519>::builder(41, 6)
+fn committee() -> Committee<FnDsa> {
+    let mut c = Committee::<FnDsa>::builder(41, 6)
         .producers(vec![Participant::new(0)])
         .payments(true)
         .limits(
@@ -49,11 +49,11 @@ fn committee() -> Committee<Ed25519> {
         .parameters()
         .as_ref()
         .clone()
-        .with_closing_view::<Ed25519, Digest>(NZU64!(3))
+        .with_closing_view::<FnDsa, Digest>(NZU64!(3))
         .unwrap();
     c.config = Protocol::from_parameters(Arc::new(parameters), genesis).unwrap();
     (c.signers, c.verifier) =
-        Ed25519::committee(&mut test_rng(), c.config.parameters(), &c.network_keys);
+        FnDsa::committee(&mut test_rng(), c.config.parameters(), &c.network_keys);
     c
 }
 
@@ -61,7 +61,7 @@ pub(crate) fn exercise(input: &[u8]) {
     SIGNERS.with(|c| signed(c, &mut ByteSchedule::cycling(input)));
 }
 
-fn signed(c: &Committee<Ed25519>, schedule: &mut ByteSchedule<'_>) {
+fn signed(c: &Committee<FnDsa>, schedule: &mut ByteSchedule<'_>) {
     let genesis = c.config.genesis();
     let initial = genesis.tips()[0];
     let chain = ChainId::new(0);

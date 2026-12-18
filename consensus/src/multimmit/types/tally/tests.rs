@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     multimmit::{
         algebra::{FinalTips, VqcExtraction},
-        mocks::{Bls, Committee, Fixture},
+        mocks::{Committee, Fixture, FnDsa},
         types::{
             Anchor, BlockRef, CertificateId, ChainId, ChainProposal, DigestedLeader, Lqc,
             PathLimits, ViewMessage, Vqc,
@@ -14,11 +14,8 @@ use crate::{
 };
 use bytes::{Buf as _, BytesMut};
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{
-    Hasher, Sha256,
-    bls12381::primitives::variant::{MinPk, MinSig},
-    sha256,
-};
+use commonware_cryptography::{Hasher, Sha256, sha256};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_invariants::minifuzz;
 use commonware_parallel::Sequential;
 use commonware_utils::test_rng;
@@ -31,7 +28,7 @@ fn config() -> CodecConfig {
     CodecConfig::new(6, 6, PathLimits::new(2, 1)).unwrap()
 }
 
-fn leader() -> LeaderBlock<Bls<MinSig>, sha256::Digest> {
+fn leader() -> LeaderBlock<FnDsa<FnDsa1024>, sha256::Digest> {
     let config = config();
     let proposals = (0..config.chains())
         .map(|index| {
@@ -536,13 +533,13 @@ fn certificate_extension_deviations<S: Fixture>() {
 
 #[test]
 fn sparse_certificates_preserve_signatures_tips_and_measure_sizes() {
-    certificate_extension_deviations::<Bls<MinPk>>();
-    certificate_extension_deviations::<Bls<MinSig>>();
+    certificate_extension_deviations::<FnDsa>();
+    certificate_extension_deviations::<FnDsa<FnDsa1024>>();
 }
 
 #[test]
 fn certificate_decoding_matches_constructor_tally_validation() {
-    let committee = Committee::<Bls<MinSig>>::builder(6, 6)
+    let committee = Committee::<FnDsa<FnDsa1024>>::builder(6, 6)
         .namespace(b"_COMMONWARE_CONSENSUS_CERTIFICATE_TALLY_DECODE_TEST")
         .build();
     let config = committee.codec();
@@ -606,13 +603,19 @@ fn certificate_decoding_matches_constructor_tally_validation() {
             replaced.freeze()
         };
         assert_eq!(
-            Lqc::<Bls<MinSig>, sha256::Digest>::decode_cfg(replace_tally(lqc.encode()), &config)
-                .is_ok(),
+            Lqc::<FnDsa<FnDsa1024>, sha256::Digest>::decode_cfg(
+                replace_tally(lqc.encode()),
+                &config
+            )
+            .is_ok(),
             lqc_result.is_ok(),
         );
         assert_eq!(
-            Vqc::<Bls<MinSig>, sha256::Digest>::decode_cfg(replace_tally(vqc.encode()), &config)
-                .is_ok(),
+            Vqc::<FnDsa<FnDsa1024>, sha256::Digest>::decode_cfg(
+                replace_tally(vqc.encode()),
+                &config
+            )
+            .is_ok(),
             vqc_result.is_ok(),
         );
     }
@@ -660,7 +663,11 @@ fn validation_rejects_expanded_height_overflow() {
             };
             ChainProposal::new(
                 chain,
-                Anchor::<Bls<MinSig>, _>::Tip(BlockRef::new(chain, height, digest(index as u64))),
+                Anchor::<FnDsa<FnDsa1024>, _>::Tip(BlockRef::new(
+                    chain,
+                    height,
+                    digest(index as u64),
+                )),
                 Vec::new(),
                 config.pipeline_depth(),
             )

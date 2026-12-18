@@ -1526,16 +1526,14 @@ pub async fn link_all_with(
 #[cfg(test)]
 mod tests {
     use super::{Cluster, ClusterOptions, LaunchSpec, Plane, engine_label};
-    use crate::multimmit::mocks::{Bls, RecordingReporter};
-    use commonware_cryptography::bls12381::primitives::variant::MinPk;
+    use crate::multimmit::mocks::{FnDsa, RecordingReporter};
     use commonware_runtime::{Clock as _, Runner as _, deterministic};
     use std::time::Duration;
 
     #[test]
     fn crashed_engine_reports_nothing_after_the_crash() {
         deterministic::Runner::timed(Duration::from_secs(60)).start(|context| async move {
-            let mut cluster =
-                Cluster::<Bls<MinPk>>::new(&context, ClusterOptions::new(74, 6)).await;
+            let mut cluster = Cluster::<FnDsa>::new(&context, ClusterOptions::new(74, 6)).await;
             cluster.produce();
             let reporters = (0..6)
                 .map(|_| RecordingReporter::default())
@@ -1577,8 +1575,7 @@ mod tests {
     #[test]
     fn reserved_slots_own_every_per_node_control() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
-            let mut cluster =
-                Cluster::<Bls<MinPk>>::new(&context, ClusterOptions::new(79, 6)).await;
+            let mut cluster = Cluster::<FnDsa>::new(&context, ClusterOptions::new(79, 6)).await;
             let reserved = cluster.reserve_slot("reserved");
             cluster.ensure_slot(reserved + 1);
             assert_eq!(cluster.nodes.len(), reserved + 2);

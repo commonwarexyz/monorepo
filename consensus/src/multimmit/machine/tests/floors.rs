@@ -21,7 +21,7 @@ use crate::{
             verification::Observation,
             view::VqcAggregateCompletion,
         },
-        mocks::Bls,
+        mocks::FnDsa,
         types::{
             Activity, Artifact, ChainId, LeaderBlock, SignedLeaderBlock, TransactionBlockHeader,
             ViewMessage, ViewProof,
@@ -29,7 +29,7 @@ use crate::{
     },
     types::{Height, Round, View, ViewDelta},
 };
-use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinPk};
+use commonware_cryptography::Sha256;
 use core::num::NonZeroUsize;
 use std::sync::Arc;
 
@@ -125,7 +125,7 @@ fn future_lqc_durably_advances_consensus_floors() {
     assert_eq!(machine.inspect().finality_floor(), certificate.view());
 
     let mut restored =
-        Machine::<Sha256, Bls<MinPk>>::restore(profile, machine.live_snapshot_for_test()).unwrap();
+        Machine::<Sha256, FnDsa>::restore(profile, machine.live_snapshot_for_test()).unwrap();
     let recovery = restored.step(Input::RecoveryComplete).unwrap();
     restored.persist(&recovery.persist_job(), Until::CursorAdvance);
     assert_eq!(restored.inspect().view(), View::new(6));

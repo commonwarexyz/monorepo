@@ -17,8 +17,7 @@ use crate::{
             SendRequest, SignRequest,
             testing::{EffectExt, fixtures::BarrierCut, signing::SigningCase},
         },
-        mocks::{Bls, Committee, MockApplication, RecordingReporter, cluster::start_network},
-        scheme::bls12381::Aggregate,
+        mocks::{Committee, FnDsa, MockApplication, RecordingReporter, cluster::start_network},
         storage::partitions,
         testing::{expect_within, metric_total},
         types::{
@@ -30,8 +29,7 @@ use crate::{
 };
 use commonware_codec::{Decode as _, Encode as _};
 use commonware_cryptography::{
-    Hasher as _, Sha256, bls12381::primitives::variant::MinPk,
-    ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
+    Hasher as _, Sha256, ed25519::PublicKey as Ed25519PublicKey, sha256::Digest as Sha256Digest,
 };
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{Receiver as P2pReceiver, Recipients, Sender as _};
@@ -413,7 +411,7 @@ async fn collect_data_exposure(
         select! {
             result = receiver.recv() => {
                 let (_, bytes) = result.expect("network stays up");
-                let envelope = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                let envelope = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     bytes,
                     &node.envelope_cfg(node.committee.codec()),
                 )
@@ -428,7 +426,7 @@ async fn collect_data_exposure(
 fn exact_block_publication(
     id: EffectId,
     generation: u64,
-    block: SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+    block: SignedTransactionBlock<FnDsa, Sha256Digest>,
 ) -> DurableLedger {
     BTreeMap::from([(
         id,
@@ -440,8 +438,8 @@ fn exact_block_publication(
 }
 
 fn exact_durable_ledger(
-    committee: &Committee<Bls<MinPk>>,
-    block: &SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+    committee: &Committee<FnDsa>,
+    block: &SignedTransactionBlock<FnDsa, Sha256Digest>,
     generation: u64,
 ) -> DurableLedger {
     let attempt = |effect| {
@@ -479,8 +477,8 @@ fn exact_durable_ledger(
 }
 
 fn exact_private_ledger(
-    committee: &Committee<Bls<MinPk>>,
-    block: &SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+    committee: &Committee<FnDsa>,
+    block: &SignedTransactionBlock<FnDsa, Sha256Digest>,
     generation: u64,
 ) -> DurableLedger {
     exact_durable_ledger(committee, block, generation)
@@ -499,7 +497,7 @@ fn calibrate_durable_scenario(seed: u64) -> DurableScenario {
     application.pause_building();
     let gates = TestGates::default();
     let hooks = TestHooks::default();
-    let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+    let committee = Committee::<FnDsa>::builder(seed, 6).build();
     let context =
         Context::from(&committee.transaction_header(ChainId::new(0), Sha256::hash(&[b"context"])));
     let expected_block = committee.signed_block(
@@ -687,7 +685,7 @@ impl DurableScenario {
         cut: DurabilityCut,
         reporter: &TestReporter,
         exposure: &ExposureLedger,
-        first_hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
+        first_hooks: &TestHooks<FnDsa, Sha256Digest>,
     ) {
         let expected = &self.signing.block;
         let journal_cut = match cut {
@@ -781,8 +779,8 @@ impl DurableScenario {
         cut: DurabilityCut,
         node: &Node,
         exposure: &ExposureLedger,
-        recovered_hooks: &TestHooks<Bls<MinPk>, Sha256Digest>,
-        block: SignedTransactionBlock<Bls<MinPk>, Sha256Digest>,
+        recovered_hooks: &TestHooks<FnDsa, Sha256Digest>,
+        block: SignedTransactionBlock<FnDsa, Sha256Digest>,
     ) {
         let expected = self.signing.block.clone();
         let alternate = node.committee.signed_block(
@@ -854,7 +852,7 @@ impl DurableScenario {
 fn durability_cut_matrix_reissues_and_retires_exact_obligations() {
     let seed = 80;
     let scenario = calibrate_durable_scenario(seed);
-    let committee = Committee::<Bls<MinPk>>::builder(seed, 6).build();
+    let committee = Committee::<FnDsa>::builder(seed, 6).build();
     let profile = profile(&committee, Role::Validator(Participant::new(0)));
     for cut in BarrierCut::ALL {
         scenario.signing.exercise_machine(profile.clone(), cut);
@@ -874,7 +872,7 @@ fn durability_cut_matrix_reissues_and_retires_exact_obligations() {
 fn payment_receipt_waits_for_the_da_advance_after_signing() {
     for crash in [true, false] {
         DeterministicRunner::timed(Duration::from_secs(10)).start(|context| async move {
-            type Payments = Bls<MinPk, Aggregate>;
+            type Payments = FnDsa;
             let mut limits = vec![PathLimits::new(2, 1); 6];
             limits[0] = PathLimits::new(0, 0);
             let committee = Committee::<Payments>::builder(89, 6)

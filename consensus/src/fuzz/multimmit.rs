@@ -843,8 +843,8 @@ impl Invariants {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::multimmit::mocks::{Bls, Ed25519};
-    use commonware_cryptography::bls12381::primitives::variant::{MinPk, MinSig};
+    use crate::multimmit::mocks::FnDsa;
+    use commonware_cryptography_fn_dsa::FnDsa1024;
 
     #[test]
     fn healed_cluster_progresses_after_a_producer_loses_its_certificates() {
@@ -858,15 +858,15 @@ mod tests {
         // - [35] crashes producer five holding its first certificate, then interrupts its
         //   recovery at the custody fence.
         // - [69, 5, 91] interrupts producer three's recovery and reloads producer five.
-        fuzz::<Bls<MinSig>>(&[74]);
-        fuzz::<Bls<MinSig>>(&[253, 200]);
-        fuzz::<Bls<MinPk>>(&[35]);
-        fuzz::<Bls<MinPk>>(&[69, 5, 91]);
+        fuzz::<FnDsa<FnDsa1024>>(&[74]);
+        fuzz::<FnDsa<FnDsa1024>>(&[253, 200]);
+        fuzz::<FnDsa>(&[35]);
+        fuzz::<FnDsa>(&[69, 5, 91]);
     }
 
     #[test]
-    fn ed25519_suite_campaign_stops() {
-        fuzz::<Ed25519>(&[0, 7, 14, 21, 28, 35, 2, 9, 16, 23, 30, 5]);
+    fn every_action_kind_with_fn_dsa_1024() {
+        fuzz::<FnDsa<FnDsa1024>>(&[0, 7, 14, 21, 28, 35, 2, 9, 16, 23, 30, 5]);
     }
 
     #[test]
@@ -878,7 +878,7 @@ mod tests {
                 .with_timeout(Some(RUNNER_TIMEOUT)),
         )
         .start(|context| async move {
-            let mut harness = Harness::<Bls<MinPk>>::new(context, SEED).await;
+            let mut harness = Harness::<FnDsa>::new(context, SEED).await;
             harness.cluster.app(0).pause_building();
             harness.start(0, false).await;
             for _ in 0..2 {
@@ -913,14 +913,14 @@ mod tests {
     fn partitioned_quiet_node_stops() {
         // Node one is cut off after voting in view one, leaving a reconstructible barrier that no
         // later input demands durability for when the checkpoint reopens every node.
-        fuzz::<Bls<MinPk>>(&[7]);
+        fuzz::<FnDsa>(&[7]);
     }
 
     #[test]
     fn every_action_kind_campaign_stops() {
         // Every action kind on distinct nodes on both sides of the reopen checkpoint; this
         // campaign hung in stop before the harness demanded durability.
-        fuzz::<Bls<MinPk>>(&[0, 7, 14, 21, 28, 35, 2, 9, 16, 23, 30, 5]);
+        fuzz::<FnDsa>(&[0, 7, 14, 21, 28, 35, 2, 9, 16, 23, 30, 5]);
     }
 
     #[test]

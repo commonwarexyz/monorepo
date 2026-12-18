@@ -95,7 +95,7 @@ impl DeliveredEvidence {
         &self,
         observer: usize,
         target: Participant,
-        verifier: Generic<Bls<MinPk>>,
+        verifier: Generic<FnDsa>,
         codec: CodecConfig,
         seed: u64,
         targets: BTreeSet<Participant>,
@@ -260,11 +260,7 @@ impl ObserverClaims {
         self.producers.insert(slot, (signer, header.clone()));
     }
 
-    fn record_leader(
-        &mut self,
-        signer: Participant,
-        leader: &LeaderBlock<Bls<MinPk>, Sha256Digest>,
-    ) {
+    fn record_leader(&mut self, signer: Participant, leader: &LeaderBlock<FnDsa, Sha256Digest>) {
         let digest = leader.digest::<Sha256>();
         let claims = self.views.entry((leader.view(), signer)).or_default();
         if claims.leader.is_some_and(|previous| previous != digest) {
@@ -313,7 +309,7 @@ impl ObserverClaims {
 
 /// Independently indexes only claims whose signatures it verifies for each observer.
 struct AccountabilityOracle {
-    verifier: Generic<Bls<MinPk>>,
+    verifier: Generic<FnDsa>,
     rng: TestRng,
     codec: CodecConfig,
     targets: BTreeSet<Participant>,
@@ -322,7 +318,7 @@ struct AccountabilityOracle {
 
 impl AccountabilityOracle {
     fn new(
-        verifier: Generic<Bls<MinPk>>,
+        verifier: Generic<FnDsa>,
         codec: CodecConfig,
         seed: u64,
         targets: BTreeSet<Participant>,
@@ -346,7 +342,7 @@ impl AccountabilityOracle {
         self.observers.entry(observer).or_default()
     }
 
-    fn record_artifact(&mut self, observer: usize, artifact: &Artifact<Bls<MinPk>, Sha256Digest>) {
+    fn record_artifact(&mut self, observer: usize, artifact: &Artifact<FnDsa, Sha256Digest>) {
         match artifact {
             Artifact::TransactionBlock(block)
                 if self.targets.contains(&block.signer())
@@ -412,7 +408,7 @@ impl AccountabilityOracle {
         }
     }
 
-    fn record_vqc(&mut self, observer: usize, certificate: &Vqc<Bls<MinPk>, Sha256Digest>) {
+    fn record_vqc(&mut self, observer: usize, certificate: &Vqc<FnDsa, Sha256Digest>) {
         if self
             .verifier
             .verify_vqc::<_, Sha256, _>(&mut self.rng, certificate, &Sequential)
@@ -451,7 +447,7 @@ impl AccountabilityOracle {
         }
     }
 
-    fn record_lqc(&mut self, observer: usize, certificate: &Lqc<Bls<MinPk>, Sha256Digest>) {
+    fn record_lqc(&mut self, observer: usize, certificate: &Lqc<FnDsa, Sha256Digest>) {
         if self
             .verifier
             .verify_lqc::<_, Sha256, _>(&mut self.rng, certificate, &Sequential)
@@ -473,7 +469,7 @@ impl AccountabilityOracle {
     }
 
     fn record_wire(&mut self, observer: usize, plane: u64, bytes: &[u8]) {
-        let Some(bounds) = self.codec.encoded_bounds::<Bls<MinPk>, Sha256Digest>() else {
+        let Some(bounds) = self.codec.encoded_bounds::<FnDsa, Sha256Digest>() else {
             return;
         };
         match plane {
@@ -483,7 +479,7 @@ impl AccountabilityOracle {
                     epoch: self.verifier.epoch(),
                     payload: self.codec,
                 };
-                let Ok(message) = Envelope::<DataMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
+                let Ok(message) = Envelope::<DataMessage<FnDsa, Sha256Digest>>::decode_cfg(
                     Copying(bytes),
                     &config,
                 ) else {
@@ -497,12 +493,10 @@ impl AccountabilityOracle {
                     epoch: self.verifier.epoch(),
                     payload: self.codec,
                 };
-                let Ok(message) =
-                    Envelope::<ConsensusMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                        Copying(bytes),
-                        &config,
-                    )
-                else {
+                let Ok(message) = Envelope::<ConsensusMessage<FnDsa, Sha256Digest>>::decode_cfg(
+                    Copying(bytes),
+                    &config,
+                ) else {
                     return;
                 };
                 for artifact in message.into_payload().into_artifacts() {
@@ -515,12 +509,10 @@ impl AccountabilityOracle {
                     epoch: self.verifier.epoch(),
                     payload: self.codec,
                 };
-                let Ok(message) =
-                    Envelope::<CertificateMessage<Bls<MinPk>, Sha256Digest>>::decode_cfg(
-                        Copying(bytes),
-                        &config,
-                    )
-                else {
+                let Ok(message) = Envelope::<CertificateMessage<FnDsa, Sha256Digest>>::decode_cfg(
+                    Copying(bytes),
+                    &config,
+                ) else {
                     return;
                 };
                 self.record_artifact(observer, &message.into_payload().into_artifact());
@@ -531,7 +523,7 @@ impl AccountabilityOracle {
 }
 
 #[derive(Default)]
-pub(in crate::multimmit) struct Agreement<S: crate::multimmit::scheme::Scheme = Bls<MinPk>> {
+pub(in crate::multimmit) struct Agreement<S: crate::multimmit::scheme::Scheme = FnDsa> {
     leaders: BTreeMap<View, Sha256Digest>,
     facts: BTreeMap<FinalityId<Sha256Digest>, FinalityFact<Sha256Digest>>,
     leader_views: BTreeMap<Sha256Digest, View>,
@@ -988,7 +980,7 @@ struct ActivityReporter {
 }
 
 impl crate::Reporter for ActivityReporter {
-    type Activity = Activity<Bls<MinPk>, Sha256Digest>;
+    type Activity = Activity<FnDsa, Sha256Digest>;
 
     fn report(&mut self, activity: Self::Activity) -> Feedback {
         match activity {
@@ -1033,7 +1025,7 @@ struct Safety {
     agreement: Arc<Mutex<Agreement>>,
     block_snapshots: Arc<Mutex<Vec<BlockSnapshot>>>,
     delivered: BTreeMap<usize, Arc<Mutex<DeliveredEvidence>>>,
-    verifier: Generic<Bls<MinPk>>,
+    verifier: Generic<FnDsa>,
     targets: BTreeSet<Participant>,
     seed: u64,
     codec: CodecConfig,
@@ -1047,7 +1039,7 @@ struct BlockSnapshot {
 
 impl Safety {
     fn new(
-        verifier: Generic<Bls<MinPk>>,
+        verifier: Generic<FnDsa>,
         codec: CodecConfig,
         seed: u64,
         targets: BTreeSet<Participant>,
@@ -1083,7 +1075,7 @@ impl Safety {
     async fn launch(
         &mut self,
         context: &deterministic::Context,
-        cluster: &mut Cluster<Bls<MinPk>>,
+        cluster: &mut Cluster<FnDsa>,
         participant: usize,
         scripts: &[[u8; 16]],
         deadline: SystemTime,
@@ -1131,7 +1123,7 @@ impl Safety {
             .await;
     }
 
-    async fn observe(&mut self, cluster: &mut Cluster<Bls<MinPk>>, honest: &[usize]) -> bool {
+    async fn observe(&mut self, cluster: &mut Cluster<FnDsa>, honest: &[usize]) -> bool {
         cluster.observe_finality(honest).await;
         let mut complete = true;
         for &node in honest {
@@ -1237,7 +1229,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
     executor.start(move |context| async move {
         let coverage = Arc::new(Mutex::new(Coverage::default()));
         let deadline = context.current() + deadline_offset;
-        let mut cluster = Cluster::<Bls<MinPk>>::new(
+        let mut cluster = Cluster::<FnDsa>::new(
             &context,
             ClusterOptions {
                 leaders: Some(leaders),
@@ -1448,7 +1440,7 @@ pub(crate) fn exercise(input: &[u8]) -> BTreeSet<(usize, usize)> {
 }
 
 #[cfg(test)]
-fn oracle(fixture: &Committee<Bls<MinPk>>) -> AccountabilityOracle {
+fn oracle(fixture: &Committee<FnDsa>) -> AccountabilityOracle {
     AccountabilityOracle::new(
         fixture.verifier.clone(),
         fixture.codec(),
@@ -1460,9 +1452,9 @@ fn oracle(fixture: &Committee<Bls<MinPk>>) -> AccountabilityOracle {
 #[cfg(test)]
 fn deliver_data(
     oracle: &mut AccountabilityOracle,
-    fixture: &Committee<Bls<MinPk>>,
+    fixture: &Committee<FnDsa>,
     observer: usize,
-    message: DataMessage<Bls<MinPk>, Sha256Digest>,
+    message: DataMessage<FnDsa, Sha256Digest>,
 ) {
     let frame = Envelope::new(fixture.config.epoch(), message).encode();
     oracle.record_wire(observer, 0, frame.as_ref());
@@ -1471,9 +1463,9 @@ fn deliver_data(
 #[cfg(test)]
 fn deliver_consensus(
     oracle: &mut AccountabilityOracle,
-    fixture: &Committee<Bls<MinPk>>,
+    fixture: &Committee<FnDsa>,
     observer: usize,
-    message: ConsensusMessage<Bls<MinPk>, Sha256Digest>,
+    message: ConsensusMessage<FnDsa, Sha256Digest>,
 ) {
     let frame = Envelope::new(fixture.config.epoch(), message).encode();
     oracle.record_wire(observer, 1, frame.as_ref());
@@ -1482,9 +1474,9 @@ fn deliver_consensus(
 #[cfg(test)]
 fn deliver_certificate(
     oracle: &mut AccountabilityOracle,
-    fixture: &Committee<Bls<MinPk>>,
+    fixture: &Committee<FnDsa>,
     observer: usize,
-    message: CertificateMessage<Bls<MinPk>, Sha256Digest>,
+    message: CertificateMessage<FnDsa, Sha256Digest>,
 ) {
     let frame = Envelope::new(fixture.config.epoch(), message).encode();
     oracle.record_wire(observer, 2, frame.as_ref());
@@ -1492,7 +1484,7 @@ fn deliver_certificate(
 
 #[test]
 fn accountability_oracle_requires_delivered_verified_evidence() {
-    let fixture = Committee::<Bls<MinPk>>::builder(7, PARTICIPANTS).build();
+    let fixture = Committee::<FnDsa>::builder(7, PARTICIPANTS).build();
     let mut oracle = oracle(&fixture);
     let first = fixture.signed_block(ChainId::new(0), Sha256::hash(&[b"first"]));
     let second = fixture.signed_block(ChainId::new(0), Sha256::hash(&[b"second"]));
@@ -1516,7 +1508,7 @@ fn accountability_oracle_requires_delivered_verified_evidence() {
 
 #[test]
 fn accountability_oracle_covers_wire_equivocation_families() {
-    let fixture = Committee::<Bls<MinPk>>::builder(11, PARTICIPANTS).build();
+    let fixture = Committee::<FnDsa>::builder(11, PARTICIPANTS).build();
     let mut oracle = oracle(&fixture);
 
     let first = fixture.signed_block(ChainId::new(0), Sha256::hash(&[b"parent"]));
@@ -1592,7 +1584,7 @@ fn accountability_oracle_covers_wire_equivocation_families() {
 
 #[test]
 fn accountability_oracle_expands_authenticated_certificate_transcripts() {
-    let fixture = Committee::<Bls<MinPk>>::builder(13, PARTICIPANTS).build();
+    let fixture = Committee::<FnDsa>::builder(13, PARTICIPANTS).build();
     let mut oracle = oracle(&fixture);
     let leader = fixture.leader_block(View::new(1));
     let messages =
@@ -1650,7 +1642,7 @@ fn reporter_oracle_distinguishes_incomplete_ancestry_from_conflict() {
     let first = Sha256::hash(&[b"first"]);
     let second = Sha256::hash(&[b"second"]);
     let missing = CertificateId::new(Sha256::hash(&[b"missing"]));
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     agreement.record_leader(View::new(1), first, missing);
     agreement.record(0, View::new(1), first, &[]);
     agreement.record_leader(View::new(2), second, missing);
@@ -1665,7 +1657,7 @@ fn reporter_oracle_distinguishes_incomplete_ancestry_from_conflict() {
 #[test]
 #[should_panic(expected = "honest nodes finalized different leaders")]
 fn reporter_oracle_rejects_conflicting_finality() {
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     agreement.record(0, View::new(7), Sha256::hash(&[b"left"]), &[]);
     agreement.record(1, View::new(7), Sha256::hash(&[b"right"]), &[]);
 }
@@ -1673,7 +1665,7 @@ fn reporter_oracle_rejects_conflicting_finality() {
 #[test]
 #[should_panic(expected = "honest nodes finalized different producer blocks")]
 fn reporter_oracle_rejects_distinct_blocks_at_the_same_height() {
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     for node in 0..2 {
         let digest = Sha256::hash(&[&[node as u8]]);
         let tip = BlockRef::new(ChainId::new(0), Height::new(1), digest);
@@ -1704,7 +1696,7 @@ fn reporter_oracle_rejects_cross_height_forks() {
     .unwrap();
     let first_ref = first.block_ref::<Sha256>();
     let fork_ref = fork.block_ref::<Sha256>();
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     agreement.record_header(0, &first);
     agreement.record_header(1, &fork);
     agreement.record(0, View::new(1), Sha256::hash(&[b"leader 1"]), &[first_ref]);
@@ -1719,7 +1711,7 @@ fn reporter_oracle_rejects_cross_view_leader_forks() {
     let child = Sha256::hash(&[b"child"]);
     let genesis = CertificateId::new(Sha256::hash(&[b"genesis"]));
     let right_certificate = CertificateId::new(Sha256::hash(&[b"right certificate"]));
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     agreement.record_leader(View::new(1), left, genesis);
     agreement.record(0, View::new(1), left, &[]);
     agreement.record_leader(View::new(1), right, genesis);
@@ -1747,7 +1739,7 @@ fn reporter_oracle_rejects_conflicting_exact_evidence() {
             Vec::new(),
         )
     };
-    let mut agreement = Agreement::<Bls<MinPk>>::default();
+    let mut agreement = Agreement::<FnDsa>::default();
     agreement.record_fact(0, &fact(5));
     agreement.record_fact(1, &fact(6));
 }

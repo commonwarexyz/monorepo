@@ -111,7 +111,7 @@
 //! - [`docs::properties`]: deviations from the specification, each property with its owner and
 //!   evidence, and the mapping from the paper to the code.
 //! - [`marshal`]: ordering, block custody, and delivery.
-//! - [`scheme`]: the aggregate and threshold signatures behind votes and certificates.
+//! - [`scheme`]: signing, verifying, and assembling votes and certificates.
 
 pub mod config;
 pub mod epoch;

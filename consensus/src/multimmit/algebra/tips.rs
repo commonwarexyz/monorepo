@@ -737,10 +737,11 @@ mod tests {
     use super::*;
     use crate::multimmit::{
         algebra::tests::{config, leader},
-        mocks::Bls,
+        mocks::FnDsa,
         types::Extension,
     };
-    use commonware_cryptography::{Sha256, bls12381::primitives::variant::MinSig};
+    use commonware_cryptography::Sha256;
+    use commonware_cryptography_fn_dsa::FnDsa1024;
 
     #[test]
     fn settlement_bounds_child_support_and_unseen_voters_by_faults() {
@@ -761,7 +762,7 @@ mod tests {
     fn invalid_extension_leaves_the_entire_pool_unchanged() {
         let config = config(6);
         let leader = leader(6);
-        let mut pool = PoolExtractor::new::<Sha256, Bls<MinSig>>(&leader, config).unwrap();
+        let mut pool = PoolExtractor::new::<Sha256, FnDsa<FnDsa1024>>(&leader, config).unwrap();
         let positions = vec![Position::new(1); config.chains()];
         let mut extensions = vec![Extension::empty(); config.chains()];
         for extension in &mut extensions[..2] {
@@ -775,7 +776,7 @@ mod tests {
             config,
         )
         .unwrap();
-        let paths = VotePaths::new::<Sha256, Bls<MinSig>>(
+        let paths = VotePaths::new::<Sha256, FnDsa<FnDsa1024>>(
             DigestedLeader::with_digest(&leader, pool.leader),
             &pool.proposals,
             &body,
@@ -793,7 +794,7 @@ mod tests {
         let before = pool.clone();
         let signer = Participant::new(0);
         assert_eq!(
-            pool.insert::<Sha256, Bls<MinSig>>(&leader, signer, &body),
+            pool.insert::<Sha256, FnDsa<FnDsa1024>>(&leader, signer, &body),
             Err(Error::ConflictingAncestry)
         );
         assert_eq!(pool.proposals, before.proposals);
@@ -812,12 +813,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            pool.insert::<Sha256, Bls<MinSig>>(&leader, signer, &valid)
+            pool.insert::<Sha256, FnDsa<FnDsa1024>>(&leader, signer, &valid)
                 .unwrap()
         );
         assert!(
             !pool
-                .insert::<Sha256, Bls<MinSig>>(&leader, signer, &body)
+                .insert::<Sha256, FnDsa<FnDsa1024>>(&leader, signer, &body)
                 .unwrap()
         );
     }

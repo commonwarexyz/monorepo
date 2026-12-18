@@ -20,7 +20,8 @@ use commonware_resolver::{Consumer as _, Delivery as Response, Outcome};
 use commonware_utils::{ordered::Set, vec::NonEmptyVec};
 
 const N: usize = PARTICIPANTS as usize;
-type Pull<'a> = Request<'a, Sha256, S, Ed25519>;
+type Incoming = FnDsa<FnDsa1024>;
+type Pull<'a> = Request<'a, Sha256, S, Incoming>;
 
 fn options(epoch: u64) -> ClusterOptions {
     ClusterOptions {
@@ -33,7 +34,7 @@ fn prefix(slot: usize) -> String {
     format!("joining_{slot}")
 }
 
-fn opening(next: &Committee<Ed25519>, held: &[Arc<Candidate<D>>]) -> Committee<Ed25519> {
+fn opening(next: &Committee<Incoming>, held: &[Arc<Candidate<D>>]) -> Committee<Incoming> {
     let mut member = next.clone();
     let protocol = next
         .config
@@ -185,7 +186,7 @@ fn a_closing_query_verifies_only_the_close_and_returns_before_history_connects()
 fn secondary_observers_bootstrap_a_disjoint_committee_and_recover_a_withheld_payment() {
     runner(818).start(|context| async move {
         let old = roster::<S>(8);
-        let next = roster::<Ed25519>(9);
+        let next = roster::<Incoming>(9);
         let mut peers = old.identities.clone();
         peers.extend_from_slice(&next.identities);
         let (network, oracle) = Network::new_with_split_peers(
@@ -333,9 +334,9 @@ async fn converge(
     context: &Context,
     request: &Pull<'_>,
     segments: &Harness,
-    incoming: &mut Cluster<Ed25519>,
-    events: &[RecordingReporter<Ed25519, D>],
-    members: &mut [Committee<Ed25519>],
+    incoming: &mut Cluster<Incoming>,
+    events: &[RecordingReporter<Incoming, D>],
+    members: &mut [Committee<Incoming>],
     books: &mut [Bootstrap<Context, D>],
 ) {
     let mut cursors = [0; N];

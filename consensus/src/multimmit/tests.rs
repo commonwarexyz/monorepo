@@ -9,7 +9,7 @@
 
 use super::{
     mocks::{
-        Bls, Ed25519, Fixture, Mock, MockApplication, RecordingReporter,
+        Fixture, FnDsa, Mock, MockApplication, RecordingReporter,
         cluster::{Cluster, ClusterOptions, LaunchSpec, Plane},
     },
     test_utils::benchmarks::{
@@ -30,11 +30,8 @@ use crate::{
     types::{Attributable as _, Height, Participant, View, ViewDelta},
 };
 use commonware_codec::{Decode as _, Encode as _};
-use commonware_cryptography::{
-    Sha256,
-    bls12381::primitives::variant::{MinPk, MinSig},
-    sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
@@ -447,12 +444,12 @@ fn retained_artifacts_plateau_across_retention_windows() {
     });
 }
 
-/// Runs on real BLS12-381 keys, so recovery replays persisted real signatures and certificates.
+/// Runs on real FN-DSA keys, so recovery replays persisted real signatures and certificates.
 #[test_traced]
 fn n7_f1_cluster_survives_crash_and_recovery() {
     let executor = DeterministicRunner::timed(Duration::from_secs(600));
     executor.start(|context| async move {
-        let mut cluster = Cluster::<Bls<MinPk>>::new(&context, ClusterOptions::new(81, 7)).await;
+        let mut cluster = Cluster::<FnDsa>::new(&context, ClusterOptions::new(81, 7)).await;
         cluster.start_all().await;
         // Keep production poll-driven so the prefix checker observes every bounded diagnostic
         // tail even when persistence becomes fast enough to order hundreds of blocks per tick.
@@ -2024,18 +2021,13 @@ fn cluster_smoke<S: Fixture>(seed: u64) {
 }
 
 #[test_traced]
-fn minpk_cluster_smoke() {
-    cluster_smoke::<Bls<MinPk>>(82);
+fn fn_dsa_512_cluster_smoke() {
+    cluster_smoke::<FnDsa>(82);
 }
 
 #[test_traced]
-fn minsig_cluster_smoke() {
-    cluster_smoke::<Bls<MinSig>>(83);
-}
-
-#[test_traced]
-fn ed25519_cluster_smoke() {
-    cluster_smoke::<Ed25519>(87);
+fn fn_dsa_1024_cluster_smoke() {
+    cluster_smoke::<FnDsa<FnDsa1024>>(83);
 }
 
 #[test_group("slow")]

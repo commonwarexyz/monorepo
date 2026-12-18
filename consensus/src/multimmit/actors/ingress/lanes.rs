@@ -377,7 +377,7 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::{Bls, Committee},
+            mocks::{Committee, FnDsa, keys},
             types::{Artifact, Attestation, ChainId, NoVote},
         },
         types::{Epoch, Round, View},
@@ -385,11 +385,9 @@ mod tests {
     use commonware_codec::types::lazy::Lazy;
     use commonware_cryptography::{
         Hasher as _, Sha256, Signer as _,
-        bls12381::primitives::variant::{MinPk, Variant},
         ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_math::algebra::Additive as _;
     use commonware_utils::{Participant, TestRng, test_rng};
     use rand_core::Rng as _;
     use std::{num::NonZeroUsize, time::SystemTime};
@@ -418,15 +416,15 @@ mod tests {
 
     /// Flushes one cohort and returns its selections, or none when every lane is empty.
     fn flushed(
-        lanes: &mut Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest>,
+        lanes: &mut Lanes<Ed25519PublicKey, FnDsa, Sha256Digest>,
         budget: usize,
-    ) -> Vec<Selected<Ed25519PublicKey, Bls<MinPk>, Sha256Digest>> {
+    ) -> Vec<Selected<Ed25519PublicKey, FnDsa, Sha256Digest>> {
         lanes
             .flush(budget)
             .map_or_else(Vec::new, |cohort| cohort.selected)
     }
 
-    fn committee() -> Committee<Bls<MinPk>> {
+    fn committee() -> Committee<FnDsa> {
         Committee::builder(21, 6).build()
     }
 
@@ -435,8 +433,8 @@ mod tests {
     }
 
     fn identified(
-        artifact: Artifact<Bls<MinPk>, Sha256Digest>,
-    ) -> IdentifiedArtifact<Bls<MinPk>, Sha256Digest> {
+        artifact: Artifact<FnDsa, Sha256Digest>,
+    ) -> IdentifiedArtifact<FnDsa, Sha256Digest> {
         artifact.identify::<Sha256>(&mut Vec::new())
     }
 
@@ -446,8 +444,7 @@ mod tests {
         const ROUNDS: usize = SERVICE_BOUND * 3;
 
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-            Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
 
         let block0 = Artifact::TransactionBlock(
             committee.signed_block(ChainId::new(0), Sha256::hash(&[b"block zero"])),
@@ -534,8 +531,7 @@ mod tests {
     #[test]
     fn flush_rotates_the_first_data_chain() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-            Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
         let block0 = Artifact::TransactionBlock(
             committee.signed_block(ChainId::new(0), Sha256::hash(&[b"rot zero"])),
         );
@@ -573,8 +569,7 @@ mod tests {
     #[test]
     fn flush_selects_a_single_plane_per_cohort() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-            Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
         let novote = Artifact::NoVote(committee.novote(Participant::new(2), View::new(1)));
         let nullification = Artifact::Nullification(committee.nullification(View::new(1)));
         let block = Artifact::TransactionBlock(
@@ -619,8 +614,7 @@ mod tests {
     #[test]
     fn flush_without_budget_selects_no_cohort() {
         let committee = committee();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-            Lanes::new(6, 6, limits());
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
         lanes
             .push_group(
                 LaneId::Consensus,
@@ -652,7 +646,7 @@ mod tests {
         let committee = committee();
         let mut bounds = limits();
         bounds.lane_items = NonZeroUsize::new(16).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
         for signer in 0..6usize {
             let novote =
                 Artifact::NoVote(committee.novote(Participant::from_usize(signer), View::new(1)));
@@ -681,7 +675,7 @@ mod tests {
         let novote = Artifact::NoVote(committee.novote(Participant::new(0), View::new(1)));
         let mut bounds = limits();
         bounds.lane_bytes = NonZeroUsize::new(novote.encoded_len() * 2).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
 
         lanes
             .push_group(
@@ -736,7 +730,7 @@ mod tests {
         let correct = Artifact::NoVote(committee.novote(Participant::new(1), View::new(1)));
         let mut bounds = limits();
         bounds.lane_items = NonZeroUsize::new(4).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
 
         lanes
             .push_group(
@@ -784,8 +778,7 @@ mod tests {
         let second = Artifact::NoVote(committee.novote(Participant::new(1), View::new(1)));
         let group_bytes = first.encoded_len() + second.encoded_len();
 
-        let mut ordered: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-            Lanes::new(6, 6, limits());
+        let mut ordered: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, limits());
         ordered
             .push_group(
                 LaneId::Consensus,
@@ -829,8 +822,7 @@ mod tests {
         ];
 
         for (bounds, expected) in cases {
-            let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
-                Lanes::new(6, 6, bounds);
+            let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
             assert_eq!(
                 lanes.push_group(
                     LaneId::Consensus,
@@ -857,7 +849,7 @@ mod tests {
         let group_bytes = parent.encoded_len() + block.encoded_len();
         let mut bounds = limits();
         bounds.lane_bytes = NonZeroUsize::new(group_bytes * 2).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> = Lanes::new(6, 6, bounds);
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> = Lanes::new(6, 6, bounds);
 
         lanes
             .push_group(
@@ -875,12 +867,12 @@ mod tests {
     const CHAINS: usize = 4;
     const PEERS: usize = 4;
 
-    fn artifact(marker: u8) -> Artifact<Bls<MinPk>, Sha256Digest> {
+    fn artifact(marker: u8) -> Artifact<FnDsa, Sha256Digest> {
         let novote = NoVote::new(
             Round::new(Epoch::new(1), View::new(u64::from(marker) + 1)),
-            Attestation::<Bls<MinPk>> {
+            Attestation::<FnDsa> {
                 signer: Participant::new(u32::from(marker % 8)),
-                signature: Lazy::from(<MinPk as Variant>::Signature::zero()),
+                signature: Lazy::from(keys::signature(0)),
             },
         )
         .expect("live view is valid");
@@ -895,7 +887,7 @@ mod tests {
         bounds.cohort_items = NonZeroUsize::new(4).unwrap();
         bounds.lane_items = NonZeroUsize::new(3).unwrap();
         bounds.lane_bytes = NonZeroUsize::new(4096).unwrap();
-        let mut lanes: Lanes<Ed25519PublicKey, Bls<MinPk>, Sha256Digest> =
+        let mut lanes: Lanes<Ed25519PublicKey, FnDsa, Sha256Digest> =
             Lanes::new(CHAINS, PEERS, bounds);
 
         let mut buffered = 0usize;

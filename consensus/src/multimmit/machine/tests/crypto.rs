@@ -22,7 +22,7 @@ use crate::{
             },
             view::{NullificationRecoveryCompletion, VqcAggregateCompletion},
         },
-        mocks::{Bls, Committee, Fixture as Suite},
+        mocks::{Committee, Fixture as Suite, FnDsa},
         scheme::Generic,
         types::{
             Activity, Anchor, Artifact, ChainId, ChainProposal, CodecConfig, DaVote,
@@ -33,11 +33,8 @@ use crate::{
     types::{Height, Participant, Round, View},
 };
 use commonware_codec::{Decode, Encode};
-use commonware_cryptography::{
-    Sha256,
-    bls12381::primitives::variant::{MinPk, MinSig},
-    sha256::Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::{Rayon, Sequential, rayon::ThreadPoolBuilder};
 use commonware_utils::test_rng;
 use core::{mem::size_of_val, num::NonZeroUsize, time::Duration};
@@ -70,7 +67,7 @@ impl<S: Suite> Fixture<S> {
     }
 
     fn profile(&self, role: Role) -> Profile<Digest> {
-        Profile::new::<Bls<MinPk>>(
+        Profile::new::<S>(
             self.protocol.clone(),
             role,
             Tuning {
@@ -675,7 +672,7 @@ fn execute_vqc_trace<S: Suite>(fixture: &Fixture<S>) {
 
 #[test]
 fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
-    let fixture = Fixture::<Bls<MinPk>>::new();
+    let fixture = Fixture::<FnDsa>::new();
     let leader = fixture.leader_with_two_block_path(1);
     let positions = [2, 0, 0, 0, 0, 2];
     let messages = fixture
@@ -706,7 +703,7 @@ fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
         .assemble_vqc::<_, Sha256, _>(&mut test_rng(), leader.clone(), &messages, &Sequential)
         .unwrap();
     let encoded = complete.encode();
-    let decoded = Vqc::<Bls<MinPk>, Digest>::decode_cfg(encoded, &fixture.codec).unwrap();
+    let decoded = Vqc::<FnDsa, Digest>::decode_cfg(encoded, &fixture.codec).unwrap();
     assert_eq!(decoded, complete);
     assert_eq!(decoded.tally().signers().count(), PARTICIPANTS as usize);
     assert!(
@@ -716,11 +713,11 @@ fn inbound_larger_vqc_decodes_verifies_admits_and_uses_every_vote_for_tips() {
             .is_some()
     );
 
-    let quorum_tips = VqcExtraction::new::<Sha256, Bls<MinPk>>(&quorum, fixture.codec)
+    let quorum_tips = VqcExtraction::new::<Sha256, FnDsa>(&quorum, fixture.codec)
         .unwrap()
         .into_parts()
         .0;
-    let complete_tips = VqcExtraction::new::<Sha256, Bls<MinPk>>(&decoded, fixture.codec)
+    let complete_tips = VqcExtraction::new::<Sha256, FnDsa>(&decoded, fixture.codec)
         .unwrap()
         .into_parts()
         .0;
@@ -831,9 +828,9 @@ fn execute_real_crypto_effects<S: Suite>() {
 }
 
 fn reused_application_digest_votes(
-    fixture: &Fixture<Bls<MinPk>>,
-    leader: &LeaderBlock<Bls<MinPk>, Digest>,
-) -> Vec<Vote<Bls<MinPk>, Digest>> {
+    fixture: &Fixture<FnDsa>,
+    leader: &LeaderBlock<FnDsa, Digest>,
+) -> Vec<Vote<FnDsa, Digest>> {
     let shared = marked_digest(b"shared application child", 0);
     (0..fixture.codec.view_quorum())
         .map(|signer| {
@@ -858,11 +855,10 @@ fn reused_application_digest_votes(
 }
 
 fn assert_reused_application_digest_is_accepted(
-    fixture: &Fixture<Bls<MinPk>>,
-    artifact: Artifact<Bls<MinPk>, Digest>,
+    fixture: &Fixture<FnDsa>,
+    artifact: Artifact<FnDsa, Digest>,
 ) {
-    let (mut machine, _) =
-        start::<Sha256, Bls<MinPk>>(fixture.profile(Role::Observer), Until::Persist);
+    let (mut machine, _) = start::<Sha256, FnDsa>(fixture.profile(Role::Observer), Until::Persist);
     let id = artifact.id::<Sha256>();
     let is_vqc = matches!(artifact, Artifact::Vqc(_));
     let observed = machine.step(cohort::<Sha256, _>(vec![artifact])).unwrap();
@@ -914,7 +910,7 @@ fn assert_reused_application_digest_is_accepted(
 
 #[test]
 fn vqc_accepts_a_reused_application_digest_on_distinct_ancestry() {
-    let fixture = Fixture::<Bls<MinPk>>::new();
+    let fixture = Fixture::<FnDsa>::new();
     let leader = fixture.leader(1);
     let votes = reused_application_digest_votes(&fixture, &leader);
     let messages = votes
@@ -937,7 +933,7 @@ fn vqc_accepts_a_reused_application_digest_on_distinct_ancestry() {
 
 #[test]
 fn lqc_accepts_a_reused_application_digest_on_distinct_ancestry() {
-    let fixture = Fixture::<Bls<MinPk>>::new();
+    let fixture = Fixture::<FnDsa>::new();
     let leader = fixture.leader(1);
     let votes = reused_application_digest_votes(&fixture, &leader);
     let certificate = fixture
@@ -1316,28 +1312,28 @@ fn execute_transcript_equivocation_trace<S: Suite>(fixture: &Fixture<S>) {
 }
 
 #[test]
-fn objective_equivocation_is_attributed_for_min_pk() {
-    execute_objective_equivocation_trace::<Bls<MinPk>>();
+fn objective_equivocation_is_attributed_for_fn_dsa_512() {
+    execute_objective_equivocation_trace::<FnDsa>();
 }
 
 #[test]
-fn objective_equivocation_is_attributed_for_min_sig() {
-    execute_objective_equivocation_trace::<Bls<MinSig>>();
+fn objective_equivocation_is_attributed_for_fn_dsa_1024() {
+    execute_objective_equivocation_trace::<FnDsa<FnDsa1024>>();
 }
 
 #[test]
-fn real_crypto_effects_execute_for_min_pk() {
-    execute_real_crypto_effects::<Bls<MinPk>>();
+fn real_crypto_effects_execute_for_fn_dsa_512() {
+    execute_real_crypto_effects::<FnDsa>();
 }
 
 #[test]
-fn real_crypto_effects_execute_for_min_sig() {
-    execute_real_crypto_effects::<Bls<MinSig>>();
+fn real_crypto_effects_execute_for_fn_dsa_1024() {
+    execute_real_crypto_effects::<FnDsa<FnDsa1024>>();
 }
 
 #[test]
 fn a_conflicting_da_vote_takes_no_second_slot() {
-    let fixture = Fixture::<Bls<MinPk>>::new();
+    let fixture = Fixture::<FnDsa>::new();
     let producer = fixture.protocol.producer(ChainId::new(0)).unwrap();
     let headers =
         [b"conflict block".as_slice(), b"conflict fork"].map(|label| fixture.first_header(label));

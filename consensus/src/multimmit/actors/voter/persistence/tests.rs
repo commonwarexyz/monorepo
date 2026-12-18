@@ -8,7 +8,7 @@ use crate::{
             BatchId, Change, CoreState, Cursor, DomainEvent, DomainEventCodecConfig, Generation,
             PersistJob, Snapshot, SnapshotCodecConfig,
         },
-        mocks::{Bls, Committee},
+        mocks::{Committee, FnDsa},
         storage::{JournalConfig, JournalRecord, SafetyJournal, SnapshotStore},
         testing::SpanRecorder,
         types::{CodecConfig, PathLimits},
@@ -16,9 +16,7 @@ use crate::{
     types::{Epoch, Participant, View},
 };
 use commonware_actor::mailbox;
-use commonware_cryptography::{
-    Sha256, bls12381::primitives::variant::MinPk, sha256::Digest as Sha256Digest,
-};
+use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
 use commonware_runtime::{
     Clock as _, Handle, Metrics as _, Runner as _, Spawner, Storage, Supervisor as _,
     buffer::paged::CacheRef,
@@ -35,9 +33,9 @@ use std::{num::NonZeroUsize, time::Duration};
 use tracing::Span;
 use tracing_subscriber::prelude::*;
 
-type TestJob = PersistJob<Bls<MinPk>, Sha256Digest>;
+type TestJob = PersistJob<FnDsa, Sha256Digest>;
 type DelayedContext = DelayedSyncContext<deterministic::Context>;
-type Outputs = mailbox::Receiver<Output<Bls<MinPk>, Sha256Digest>>;
+type Outputs = mailbox::Receiver<Output<FnDsa, Sha256Digest>>;
 
 const SEED: u64 = 7;
 
@@ -79,8 +77,8 @@ fn job(epoch: Epoch, barrier: u64, previous: u64, urgent: bool) -> TestJob {
 }
 
 fn profile() -> Profile<Sha256Digest> {
-    let committee = Committee::<Bls<MinPk>>::builder(SEED, 6).build();
-    Profile::new::<Bls<MinPk>>(
+    let committee = Committee::<FnDsa>::builder(SEED, 6).build();
+    Profile::new::<FnDsa>(
         committee.config,
         Role::Validator(Participant::new(0)),
         Tuning::default(),
@@ -89,8 +87,8 @@ fn profile() -> Profile<Sha256Digest> {
 }
 
 /// Returns the cut of a fresh machine, which has nothing staged.
-fn cut() -> Snapshot<Bls<MinPk>, Sha256Digest> {
-    CoreState::<Sha256, Bls<MinPk>>::fresh(profile())
+fn cut() -> Snapshot<FnDsa, Sha256Digest> {
+    CoreState::<Sha256, FnDsa>::fresh(profile())
         .unwrap()
         .machine()
         .checkpoint_cut()
@@ -110,7 +108,7 @@ async fn open_empty<E>(
     context: &E,
     partition: &str,
     epoch: Epoch,
-) -> SafetyJournal<E, Bls<MinPk>, Sha256Digest>
+) -> SafetyJournal<E, FnDsa, Sha256Digest>
 where
     E: commonware_runtime::Metrics + Storage + Spawner,
 {
@@ -128,7 +126,7 @@ where
 async fn open_checkpoints<E: StorageContext + Spawner>(
     context: &E,
     partition: &str,
-) -> SnapshotStore<E, Bls<MinPk>, Sha256Digest> {
+) -> SnapshotStore<E, FnDsa, Sha256Digest> {
     let (store, snapshot) = SnapshotStore::open(
         context.child("checkpoints"),
         format!("{partition}-checkpoints"),
@@ -144,8 +142,8 @@ async fn open_checkpoints<E: StorageContext + Spawner>(
 /// Stores over a context whose started syncs park until a test releases them.
 struct Delayed {
     context: DelayedContext,
-    journal: SafetyJournal<DelayedContext, Bls<MinPk>, Sha256Digest>,
-    checkpoints: SnapshotStore<DelayedContext, Bls<MinPk>, Sha256Digest>,
+    journal: SafetyJournal<DelayedContext, FnDsa, Sha256Digest>,
+    checkpoints: SnapshotStore<DelayedContext, FnDsa, Sha256Digest>,
     pending: PendingSyncs,
     baseline: usize,
 }
@@ -170,7 +168,7 @@ async fn open_delayed(context: deterministic::Context, partition: &str, epoch: E
 
 /// A started actor and the ends of its mailbox and output.
 struct Running<E: StorageContext + Spawner> {
-    client: Mailbox<Sha256, Bls<MinPk>>,
+    client: Mailbox<Sha256, FnDsa>,
     flusher: Flusher,
     outputs: Outputs,
     metrics: Metrics,
@@ -180,8 +178,8 @@ struct Running<E: StorageContext + Spawner> {
 
 fn start<E: StorageContext + Spawner>(
     context: E,
-    journal: SafetyJournal<E, Bls<MinPk>, Sha256Digest>,
-    checkpoints: SnapshotStore<E, Bls<MinPk>, Sha256Digest>,
+    journal: SafetyJournal<E, FnDsa, Sha256Digest>,
+    checkpoints: SnapshotStore<E, FnDsa, Sha256Digest>,
     capacity: NonZeroUsize,
     gates: TestGates,
 ) -> Running<E> {
@@ -224,7 +222,7 @@ impl Delayed {
 }
 
 /// Receives the next output, which must be a durability.
-async fn durable(outputs: &mut Outputs) -> Durable<Bls<MinPk>, Sha256Digest> {
+async fn durable(outputs: &mut Outputs) -> Durable<FnDsa, Sha256Digest> {
     match outputs.recv().await {
         Some(Output::Durable(durable)) => durable,
         Some(_) => panic!("expected a durability"),
