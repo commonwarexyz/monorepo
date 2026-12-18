@@ -387,7 +387,8 @@ async fn run_engine<B, M, A, EC, VS, CS, RS, BS, FS>(
 
     // Database sync resolver: fetches during state sync and serves peers once
     // the stateful actor publishes database snapshots.
-    let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&context.child("snapshots"));
+    let snapshot_context = context.child("snapshots");
+    let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&snapshot_context);
     let (database_resolver, database_sync) =
         qmdb_resolver::Actor::<_, PublicKey, _, _, mmr::Family, _, _>::new(
             context.child("database_resolver"),

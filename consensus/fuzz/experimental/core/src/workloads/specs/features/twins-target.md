@@ -16,4 +16,4 @@ In the standard Twins target the Byzantine identity runs as two instances with o
 - A block of an instance is made only during the run, so it appears only in the failure text (R22).
 - A run in which an instance builds a forged operation checks safety only (R15). The input does not fix these blocks, so the run finds this out while it runs.
 - An honest node of this target can start from a floor: [floor-start.md](floor-start.md).
-- A test shows that its inputs reach two blocks of one round that differ in validity, each verified by an honest node (R24).
+- Fuzzing and coverage measure reachability of two blocks of one round that differ in validity, each verified by an honest node (R24).

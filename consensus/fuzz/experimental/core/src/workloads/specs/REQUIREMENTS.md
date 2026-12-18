@@ -10,7 +10,7 @@ The **ring state of a block** is the ring after its operation is applied to the 
 
 The **comparison** checks a read set against a ring state: it passes when each of the three keys of the read set holds, in that ring state, the value that the read set says. The **ring check** checks that a ring state is still one cycle: starting at key 0 and following the next keys visits every key once and comes back to key 0 after exactly as many steps as the ring has keys. These are the two checks of the workload.
 
-A **verdict** is the answer of a node on a block: accept or refuse. **Verdict reuse** is the error that the workload makes visible: a node certifies one block with the verdict that it computed for another block. The **liveness check** is the check of a basic target that the honest nodes still make progress after the faults end. A **test** is a Rust test of the fuzz crates: one fixed input or call, a fixed result, the same on every run. It is not a fuzz target.
+A **verdict** is the answer of a node on a block: accept or refuse. **Verdict reuse** is the error that the workload makes visible: a node certifies one block with the verdict that it computed for another block. The **liveness check** is the check of a basic target that the honest nodes still make progress after the faults end. A **test** is a Rust test of the fuzz crates, within the categories in R24. It is not a fuzz target.
 
 ## The ring
 
@@ -88,7 +88,7 @@ R23. The workload MUST NOT make a check fail on correct code, and the comparison
 
 ## Reach
 
-R24. For each workload target whose Byzantine identity builds blocks, a test MUST show that one input of the target, decoded as the fuzzer decodes any input, gives two blocks of one round that differ in validity, each verified by an honest node.
+R24. For each workload target whose Byzantine identity builds blocks, reachability of two blocks of one round that differ in validity, each verified by an honest node, MUST be measured through fuzzing and coverage. The `cargo test` suite MUST NOT require a fixed input to reach particular events or positive counters, pin stored results of a run, or search for a seed. Tests are limited to pure unit tests of harness logic, live repeatability or equivalence, deterministic planted-fault controls that assert only an invariant ID or panic prefix, and fast smoke tests.
 
 ## The two instances in the Twins targets
 
