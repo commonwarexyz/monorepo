@@ -1,4 +1,4 @@
-use super::{Archive, Peers, Proof, PublicKey, QUOTA, Scheme, archive};
+use super::{Archive, Peers, Proof, PublicKey, QUOTA, Scheme, archive, archive::ArchiveReader};
 use commonware_consensus::{
     aggregation::{History, driver},
     types::Height,
@@ -7,7 +7,7 @@ use commonware_cryptography::sha256::Digest;
 use commonware_p2p::simulated::{Control, Receiver, Sender};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Supervisor as _, deterministic::Context};
-use commonware_utils::{NZDuration, sequence::U64};
+use commonware_utils::NZDuration;
 use futures::stream;
 use std::{convert::Infallible, time::Duration};
 
@@ -15,9 +15,10 @@ type Window = History<Scheme, Digest>;
 
 impl driver::Archive<Scheme, Digest> for Archive {
     type Error = Infallible;
+    type Reader = ArchiveReader;
 
-    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
-        Ok(self.get(&U64::new(height.get())).cloned())
+    fn reader(&self) -> Self::Reader {
+        self.reader.clone()
     }
 
     async fn commit(self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {

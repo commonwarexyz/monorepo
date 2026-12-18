@@ -7,6 +7,7 @@ mod batches;
 mod driver;
 mod notices;
 mod quota;
+mod readers;
 mod rotation;
 mod streaming;
 
@@ -236,7 +237,7 @@ fn exact_history_repairs_the_gap_after_restart() {
             &verifier,
         );
         // The valid proof for 2 is outside the active window.
-        let later = client.archive.get(&U64::new(2)).unwrap().clone();
+        let later = client.archive.get(&U64::new(2)).unwrap();
         history
             .certificate(&mut client.driver.context, later, &Sequential)
             .unwrap();

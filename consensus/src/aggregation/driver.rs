@@ -31,7 +31,7 @@ use commonware_macros::select;
 use commonware_p2p::{Blocker, CheckedSender as _, Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
 use commonware_runtime::{Clock, Supervisor, utils::reschedule};
-use commonware_utils::{Array, NonZeroDuration};
+use commonware_utils::{Array, NonZeroDuration, futures::try_join_all};
 use futures::{FutureExt as _, Stream, StreamExt, future, stream};
 use rand_core::CryptoRng;
 use std::{
@@ -42,6 +42,22 @@ use std::{
 };
 use thiserror::Error;
 
+/// Reads exact proofs while the archive owner commits the next batch.
+///
+/// Reads must see all commits completed before the lookup started, including
+/// commits made after this reader was created. A reader may see a write
+/// before it is durable. The driver serves only confirmed heights.
+pub trait Reader<S: Scheme<D>, D: Digest>: Send + Sync {
+    /// A failed proof read.
+    type Error: std::error::Error + Send + Sync + 'static;
+
+    /// Look up a proof without waiting for the writer or blocking its progress.
+    fn get(
+        &self,
+        height: Height,
+    ) -> impl Future<Output = Result<Option<Certificate<S, D>>, Self::Error>> + Send;
+}
+
 /// Durable proofs for one committee, chain and signing schedule.
 ///
 /// Reopen the archive after a failed or interrupted commit. A recovered entry
@@ -51,11 +67,11 @@ pub trait Archive<S: Scheme<D>, D: Digest>: Sized + Send + Sync {
     /// A failed proof read or batch write.
     type Error: std::error::Error + Send + Sync + 'static;
 
-    /// Looks up the exact proof, including after collection completes.
-    fn get(
-        &self,
-        height: Height,
-    ) -> impl Future<Output = Result<Option<Certificate<S, D>>, Self::Error>> + Send;
+    /// A read handle that remains usable across commits.
+    type Reader: Reader<S, D, Error = Self::Error>;
+
+    /// Share the archive's published proofs with the exchange.
+    fn reader(&self) -> Self::Reader;
 
     /// Returns only after the entire batch is durable.
     fn commit(
@@ -117,6 +133,35 @@ impl Demand {
             Self::Request(height) | Self::Vote(height) => height,
         }
     }
+}
+
+// Keep encoding behind the transport's quota check. Only grouped replies
+// allocate a vector, and their reads can finish in any order.
+async fn read_reply<S, D, R>(
+    reader: &R,
+    height: Height,
+    end: Height,
+    limit: NonZeroU8,
+) -> Result<impl FnOnce() -> Bytes + Send, Error<R::Error>>
+where
+    S: Scheme<D>,
+    D: Digest,
+    R: Reader<S, D>,
+{
+    let read = async |h| {
+        reader
+            .get(h)
+            .await
+            .map_err(Error::Storage)?
+            .ok_or(Error::Archive(h))
+    };
+    let (single, batch) = if limit == NonZeroU8::MIN {
+        (Some(read(height).await?), Vec::new())
+    } else {
+        let positions = (height.get()..=end.get()).map(Height::new);
+        (None, try_join_all(positions.map(read)).await?)
+    };
+    Ok(move || single.map_or_else(|| batch.encode(), |proof| proof.encode()))
 }
 
 /// Authenticated input or a timer tick for one epoch.
@@ -300,6 +345,7 @@ where
     /// The progress callback sees the durable prefix even when another batch is
     /// ready. Return true to stop when no writes remain.
     /// The archive must have one writer. Reopen it after interruption or failure.
+    /// Returning drops pending reply reads. Peers retry unanswered requests.
     pub async fn drive<S, D, A, L>(
         mut self,
         rng: &mut (impl CryptoRng + Send),
@@ -323,6 +369,9 @@ where
         let notices = pin!(notices.map(Event::Executed).fuse());
         let mut events = stream::select(packets, notices);
         let mut checked = None;
+        let reader = archive.reader();
+        let mut reads = stream::FuturesUnordered::new();
+        let mut reading = BTreeSet::<O::Name>::new();
         let mut store = Some(archive);
         let mut writes = stream::FuturesUnordered::new();
         let mut refused = Vec::new();
@@ -345,39 +394,22 @@ where
             if let Some(conflict) = window.diverged() {
                 return Err(Error::Diverged(conflict.height));
             }
-            if let Some(archive) = store.as_ref() {
-                if serve {
-                    for (peer, demand) in std::mem::take(&mut replies) {
-                        let height = demand.height();
-                        let read = async |h| {
-                            archive
-                                .get(h)
-                                .await
-                                .map_err(Error::Storage)?
-                                .ok_or(Error::Archive(h))
-                        };
-                        let limit = O::PROOFS_PER_REPLY;
-                        let accepted = if limit == NonZeroU8::MIN {
-                            let proof = read(height).await?;
-                            self.outbound.reply(peer.clone(), || proof.encode()).await
-                        } else {
-                            let end = window.reply_end(height, limit);
-                            let mut proofs = Vec::with_capacity(usize::from(limit.get()));
-                            for position in height.get()..=end.get() {
-                                proofs.push(read(Height::new(position)).await?);
-                            }
-                            self.outbound.reply(peer.clone(), || proofs.encode()).await
-                        };
-                        if !accepted {
-                            // Preserve the oldest request until the quota refills.
-                            replies.insert(peer, demand);
-                        }
-                    }
-                    serve = false;
+            if serve {
+                // At most one lookup per peer can span retry rounds.
+                for (peer, demand) in replies.extract_if(.., |peer, _| reading.insert(peer.clone()))
+                {
+                    let height = demand.height();
+                    let limit = O::PROOFS_PER_REPLY;
+                    let end = window.reply_end(height, limit);
+                    let lookup = read_reply::<S, D, _>(&reader, height, end, limit);
+                    reads.push(async move { (peer, demand, lookup.await) });
                 }
+                serve = false;
+            }
+            if store.is_some() {
                 if refresh {
                     refresh = window
-                        .restore(rng, archive, &mut local, &self.strategy, &mut checked)
+                        .restore(rng, &reader, &mut local, &self.strategy, &mut checked)
                         .await?;
                     announce = true;
                 }
@@ -404,45 +436,55 @@ where
                     });
                 }
             }
-            let event = if store.is_none() {
-                // A notice for a retired height needs the archive. Keep polling
-                // network traffic while the writer holds it.
-                select! {
-                    result = writes.next() => {
-                        let (archive, items) = result.unwrap().map_err(Error::Storage)?;
-                        for item in items {
-                            if local(item.height).await.is_some_and(|digest| digest != item.digest) {
-                                return Err(Error::Diverged(item.height));
-                            }
-                            assert!(window.durable(&item));
-                        }
-                        store = Some(archive);
-                        refresh = true;
-                        // A steady stream of ready batches must not starve late execution.
-                        let Some(notice) = events.get_mut().1.next().now_or_never().flatten() else {
-                            continue;
-                        };
-                        notice
-                    },
-                    event = events.get_mut().0.next() => event.ok_or(Error::Closed)?,
+            let incoming = async {
+                if store.is_none() {
+                    // Keep execution notices queued until the batch is durable.
+                    Some(events.get_mut().0.next().await)
+                } else if refresh {
+                    reschedule().await;
+                    events.next().now_or_never()
+                } else {
+                    Some(events.next().await)
                 }
-            } else if refresh {
-                // Yield even when the archive and every receiver are ready.
-                reschedule().await;
-                let Some(event) = events.next().now_or_never() else {
+            };
+            let event = select! {
+                Some(result) = writes.next() => {
+                    let (archive, items) = result.map_err(Error::Storage)?;
+                    for item in items {
+                        if local(item.height).await.is_some_and(|digest| digest != item.digest) {
+                            return Err(Error::Diverged(item.height));
+                        }
+                        assert!(window.durable(&item));
+                    }
+                    store = Some(archive);
+                    refresh = true;
+                    // A steady stream of ready batches must not starve late execution.
+                    let Some(notice) = events.get_mut().1.next().now_or_never().flatten() else {
+                        continue;
+                    };
+                    notice
+                },
+                Some((peer, demand, result)) = reads.next() => {
+                    reading.remove(&peer);
+                    if !self.outbound.reply(peer.clone(), result?).await {
+                        // A higher-priority request may have arrived during the read.
+                        replies
+                            .entry(peer)
+                            .and_modify(|prior| *prior = (*prior).min(demand))
+                            .or_insert(demand);
+                    }
                     continue;
-                };
-                event.ok_or(Error::Closed)?
-            } else {
-                events.next().await.ok_or(Error::Closed)?
+                },
+                event = incoming => {
+                    let Some(event) = event else { continue };
+                    event.ok_or(Error::Closed)?
+                },
             };
             let event = match event {
                 Event::Network(packet) => packet,
                 Event::Executed(height) => {
                     if window.archived(height) {
-                        let proof = store
-                            .as_ref()
-                            .unwrap()
+                        let proof = reader
                             .get(height)
                             .await
                             .map_err(Error::Storage)?
@@ -596,7 +638,7 @@ where
 
 impl<S: Scheme<D>, D: Digest> History<S, D> {
     // Check one window per turn. Filling a gap may expose more archived positions.
-    async fn restore<A: Archive<S, D>, L: Future<Output = Option<D>> + Send>(
+    async fn restore<A: Reader<S, D>, L: Future<Output = Option<D>> + Send>(
         &mut self,
         rng: &mut (impl CryptoRng + Send),
         archive: &A,
