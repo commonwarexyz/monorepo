@@ -472,7 +472,7 @@
 //! +---------+----------------------+---------------------+-----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10) | parent (varint, 1-10) |
 //! +---------+---------+------------+---------+-----------+-----------------------+
-//! | payload (D::SIZE) | signer (varint, 1-5) | signature (S::Signature::SIZE)    |
+//! | payload (D::SIZE) | signer (varint, 1-5) | signature (scheme-specific)       |
 //! +-------------------+----------------------+-----------------------------------+
 //!
 //! Nullify (tag 1) vote:
@@ -480,7 +480,7 @@
 //! +---------+----------------------+----------------------+
 //! | tag (1) | epoch (varint, 1-10) | view (varint, 1-10)  |
 //! +---------+------------+---------+----------------------+
-//! | signer (varint, 1-5) | signature (S::Signature::SIZE) |
+//! | signer (varint, 1-5) | signature (scheme-specific)    |
 //! +----------------------+--------------------------------+
 //!
 //! Notarization (tag 0) or Finalization (tag 2) certificate:
@@ -584,8 +584,17 @@
 //! epoch tree. Verification can batch work across signatures. Certificates carry a signature and a
 //! Merkle path for each signer.
 //!
-//! Every new vote spends a slot. Timeouts can advance views indefinitely at one height.
-//! [scheme::wots_c] describes how to budget slots and when exhaustion can halt finalization.
+//! [scheme::wots_c::Scheme] spends the next slot on each signing attempt. Skipped
+//! views cost no keys, but an exhausted signer cannot vote. [scheme::wots_c::fallback]
+//! permits a stateless key after the last two-vote view. Counter signers can
+//! keep using spare keys. Fixed slots switch the entire committee together.
+//!
+//! ```text
+//! signed view v      1          2           ...     SLOTS / 2     later
+//! fixed Notarize     0          2                   SLOTS - 2     fallback
+//! fixed other vote   1          3                   SLOTS - 1     fallback
+//! counter            next slot throughout the window              either key
+//! ```
 //!
 //! ### [scheme::bls12381_threshold]
 //!
@@ -647,8 +656,14 @@
 //! resolver      ask for view 42 -> read(0, offset) <- index[42]
 //! ```
 //!
-//! The voter keeps the current view's signed timeout vote and entry proof for retries. Replay
-//! restores both without signing again. Past views keep the voting decision for safety.
+//! The voter caches the current view's signed timeout vote and entry proof for retries.
+//! Replay restores the original signed bytes. For a reserved key, the journal
+//! stores the subject, signing commitment and any counter needed to reproduce the vote.
+//!
+//! ```text
+//! reserved key     reserve -> append choice -> sync -> sign -> publish
+//! other votes      sign    -> append vote   -> sync -------> publish
+//! ```
 //!
 //! Ancestry checks use only round metadata. The voter keeps one recent notarization and reads
 //! an older one on successful certification to report it to the application. The resolver keeps
@@ -662,9 +677,10 @@
 //! can retain up to `views_per_section - 1` extra views in the oldest file. The journal grows
 //! while finalization stalls.
 //!
-//! Listeners and stateless signers keep sections from the activity floor onward. A stateful signer
-//! stops pruning at the earlier of that floor and the view that spent its highest slot. If peers
-//! keep finalizing without that signer, its journal can grow without bound.
+//! Listeners and signers without a counter keep sections from the activity floor onward.
+//! Counter signers also retain the view that spent their highest slot until a
+//! higher slot is durable. If peers keep finalizing without that signer, or
+//! the signer has exhausted its slots, the journal can grow until the epoch ends.
 //!
 //! On restart, the voter recovers signing slots even from local votes at or below the replay floor.
 //!
@@ -1046,7 +1062,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W512, consensus::Epoch2p10Roots4};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W512};
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
@@ -1726,7 +1742,7 @@ mod tests {
     #[test_traced]
     fn test_all_online_wots_c() {
         all_online::<_, _, RoundRobin, _>(
-            wots_c::fixture::<WotsCBlake3W512, Epoch2p10Roots4, _>,
+            wots_c::fixture::<WotsCBlake3W512, TreeLayout<4, 8>, _>,
             RoundRobin::default(),
             |_| Sequential,
         );

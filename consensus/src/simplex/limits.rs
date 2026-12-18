@@ -46,7 +46,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_resolver::p2p::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD};
@@ -225,7 +225,7 @@ mod tests {
     #[test]
     fn widest_encodings_wots_c() {
         for participants in PARTICIPANTS {
-            check(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>(
+            check(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>(
                 &mut test_rng(),
                 NAMESPACE,
                 participants,

@@ -884,7 +884,7 @@ fn with_known<'a, S: Scheme>(
 
 /// Returns an attestation signature that fails to decode.
 #[commonware_macros::stability(ALPHA)]
-pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
+pub fn malformed<S: Scheme<Signature: FixedSize>>() -> Lazy<S::Signature> {
     let mut bytes = if S::Signature::SIZE == 0 {
         Bytes::from_static(&[0])
     } else {
@@ -912,6 +912,7 @@ impl<S, T> Suite<'_, S, T>
 where
     S: Bundler<Bundle = Bundle<<S as Scheme>::Signature>>
         + for<'a> Verifier<Subject<'a, Sha256Digest> = T>,
+    S::Signature: FixedSize,
     T: Subject,
 {
     /// Runs the signature list tests.

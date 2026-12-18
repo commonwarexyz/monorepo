@@ -60,7 +60,7 @@ use crate::{
     types::{Epoch, Height, Round},
 };
 use bytes::Bytes;
-use commonware_codec::{Encode, Read};
+use commonware_codec::{Encode, FixedSize, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
@@ -351,6 +351,9 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 /// holds one instance of each role scheme for an epoch. Every role must be constructed over the
 /// same ordered set of [`Self::Name`] identities.
 ///
+/// Each role uses fixed-width signatures. Sealing needs the exact size of every
+/// missing producer signature before it can fence the epoch partition.
+///
 /// # Security
 ///
 /// - Key registration for [`Self::Ordinary`] must rule out rogue-key attacks when bundling
@@ -362,12 +365,17 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Name: Array;
 
     /// Signs blocks and view messages and bundles the attestations for V-QCs and L-QCs.
-    type Ordinary: for<'a> Bundler<Name = Self::Name, Subject<'a, RoleDigest> = OrdinarySubject>;
+    type Ordinary: for<'a> Bundler<
+            Name = Self::Name,
+            Signature: FixedSize,
+            Subject<'a, RoleDigest> = OrdinarySubject,
+        >;
 
     /// Signs data-availability votes and forms DA certificates.
     type Da: for<'a> certificate::Scheme<
             Name = Self::Name,
             Faults = Available,
+            Signature: FixedSize,
             Subject<'a, RoleDigest> = &'a DaSubject,
         >;
 
@@ -375,6 +383,7 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     type Nullify: for<'a> certificate::Scheme<
             Name = Self::Name,
             Faults = NullifyFaults,
+            Signature: FixedSize,
             Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 

@@ -1,0 +1,543 @@
+use super::*;
+use crate::{
+    simplex::types::{Nullify, Proposal, Vote},
+    types::{Round, View},
+};
+use commonware_codec::{Decode, DecodeExt, EncodeSize, MaxEncodeSize};
+use commonware_cryptography::{
+    certificate::{
+        AssemblyError, Attestation, Prepared, Scheme as CertificateScheme, Verifier, mocks::Fixture,
+    },
+    ed25519,
+    sha256::Digest as Hash,
+};
+use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16, consensus::EpochTree};
+use commonware_parallel::Sequential;
+use commonware_utils::{TestRng, non_empty, test_rng};
+
+type Layout = TreeLayout<2, 3>;
+type TestScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
+type Light = LightVerifier<ed25519::PublicKey, WotsCBlake3W16, Layout, ed25519::PrivateKey>;
+
+const EPOCH: Epoch = Epoch::new(7);
+const NS: &[u8] = b"simplex-fallback-test";
+
+fn committee(policy: Policy) -> Fixture<TestScheme> {
+    fixture(&mut TestRng::new(41), NS, EPOCH, policy, 4)
+}
+
+fn timeout(view: u64) -> Subject<'static, Hash> {
+    Subject::Nullify {
+        round: Round::new(EPOCH, View::new(view)),
+    }
+}
+
+fn proposal(view: u64) -> Proposal<Hash> {
+    Proposal::new(
+        Round::new(EPOCH, View::new(view)),
+        View::zero(),
+        Hash([1; 32]),
+    )
+}
+
+#[test]
+fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::ByView);
+    let voter = &schemes[0];
+    assert!(voter.is_stateful());
+    assert!(!verifier.is_stateful());
+    let clone = voter.clone();
+    let mut rng = test_rng();
+
+    // Reserve the second key of the last view before the first one or a late vote.
+    let last = proposal(8);
+    let finalize = Subject::Finalize { proposal: &last };
+    let Some(Prepared::Reserved(reservation)) = voter.prepare_signing(finalize, 8) else {
+        panic!("missing reservation")
+    };
+    assert!(clone.sign(timeout(8)).is_none());
+    assert!(clone.restore_reservation(finalize, reservation));
+    let vote = voter.sign(finalize).unwrap();
+    assert!(matches!(vote.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
+    assert!(verifier.verify_attestation(&mut rng, finalize, &vote, &Sequential));
+
+    // A newly opened signer can reconstruct only the exact durable input.
+    let restarted = committee(Policy::ByView).schemes.remove(0);
+    assert!(restarted.restore_reservation(finalize, reservation));
+    assert_eq!(restarted.sign(finalize).unwrap().encode(), vote.encode());
+    let mut other = last.clone();
+    other.payload = Hash([2; 32]);
+    assert!(
+        restarted
+            .sign(Subject::Finalize { proposal: &other })
+            .is_none()
+    );
+
+    // The current view never changes how a late subject is signed or verified.
+    for (subject, slot) in [
+        (timeout(9), None),
+        (Subject::Notarize { proposal: &last }, Some(14)),
+        (timeout(1), Some(1)),
+        (timeout(u64::MAX), None),
+    ] {
+        let att = voter.sign(subject).unwrap();
+        match att.signature.get().unwrap() {
+            Proof::Wots(s) => assert_eq!(Some(s.slot), slot),
+            Proof::Fallback(_) => assert_eq!(slot, None),
+        }
+        assert!(verifier.verify_attestation(&mut rng, subject, &att, &Sequential));
+        assert!(verifier.sign(subject).is_none());
+    }
+    assert!(voter.sign(timeout(0)).is_none());
+    assert!(
+        voter
+            .sign::<Hash>(Subject::Nullify {
+                round: Round::new(EPOCH.next(), View::new(9)),
+            })
+            .is_none()
+    );
+}
+
+#[test]
+fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::ByView);
+    let prover = verifier.prover(&Sequential).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::ByView, prover.roots(), 4).unwrap();
+    let mut rng = test_rng();
+
+    // The same quorum can switch schemes and still verify an earlier certificate.
+    let build = |view| {
+        let votes = schemes
+            .iter()
+            .take(3)
+            .map(|s| s.sign(timeout(view)).unwrap());
+        verifier.assemble(non_empty![@votes], &Sequential).unwrap()
+    };
+    let wots = build(8);
+    let fallback = build(9);
+    let batch = [
+        (timeout(9), &fallback),
+        (timeout(8), &fallback),
+        (timeout(8), &wots),
+        (timeout(9), &wots),
+    ];
+    assert_eq!(
+        verifier.verify_certificates(&mut rng, &batch, &Sequential),
+        [true, false, true, false]
+    );
+
+    // Bound both decoders and require a valid proof under the same checkpoint.
+    for (view, certificate) in [(8, &wots), (9, &fallback)] {
+        let encoded = certificate.encode();
+        assert!(encoded.len() <= TestScheme::max_certificate_size(4));
+        assert!(<TestScheme as Verifier>::Certificate::decode_cfg(encoded.clone(), &3).is_err());
+        let decoded = <TestScheme as Verifier>::Certificate::decode_cfg(encoded, &4).unwrap();
+        assert_eq!(decoded, *certificate);
+        let proof = prover.prove(decoded).unwrap();
+        assert!(proof.encode_size() <= Light::max_certificate_size(4));
+        let proof = <Light as Verifier>::Certificate::decode_cfg(proof.encode(), &4).unwrap();
+        assert!(light.verify_certificate(&mut rng, timeout(view), &proof, &Sequential));
+        assert!(!light.verify_certificate(&mut rng, timeout(17 - view), &proof, &Sequential));
+    }
+
+    // Substituting the fallback registration changes the authenticated signing context.
+    let (root, mut keys) = prover.roots();
+    keys[0] ^= 1;
+    let wrong = Light::new(NS, EPOCH, Policy::ByView, (root, keys), 4).unwrap();
+    let proof = prover.prove(fallback).unwrap();
+    assert!(!wrong.verify_certificate(&mut rng, timeout(9), &proof, &Sequential));
+}
+
+#[test]
+fn valid_signatures_under_the_wrong_key_are_rejected() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::ByView);
+    let subject = timeout(8);
+    let mut rng = test_rng();
+
+    // Bypass the scheduling rule to model a signer using a real fallback key early.
+    let mut early = Vec::new();
+    let mut wrong_slot = Vec::new();
+    for scheme in &schemes[..3] {
+        let att = scheme.fallback.sign(subject).unwrap();
+        assert!(
+            verifier
+                .fallback
+                .verify_attestation(&mut rng, subject, &att, &Sequential)
+        );
+        early.push(Attestation::<TestScheme> {
+            signer: att.signer,
+            signature: Proof::Fallback(att.signature.get().unwrap().clone()).into(),
+        });
+
+        // Sign the right subject with another valid leaf from the same tree.
+        let mut signer = scheme.signer.as_ref().unwrap().lock();
+        let commitment = signer.reserve(0, subject, None).unwrap();
+        let signature = signer.sign(0, subject, commitment).unwrap();
+        let ordinary = Attestation {
+            signer: att.signer,
+            signature: signature.clone().into(),
+        };
+        assert!(
+            verifier
+                .wots
+                .verify_attestation(&mut rng, subject, &ordinary, &Sequential)
+        );
+        wrong_slot.push(Attestation::<TestScheme> {
+            signer: att.signer,
+            signature: Proof::Wots(signature).into(),
+        });
+    }
+
+    // Both individual and optimistic verification must retain the invalid signer.
+    let good = schemes[3].sign(subject).unwrap();
+    let prover = verifier.prover(&Sequential).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::ByView, prover.roots(), 4).unwrap();
+    for votes in [early, wrong_slot] {
+        let bad = &votes[0];
+        assert!(!verifier.verify_attestation(&mut rng, subject, bad, &Sequential));
+        let checked = verifier
+            .optimistic_assemble(
+                &mut rng,
+                subject,
+                [bad.clone(), good.clone()],
+                [],
+                &Sequential,
+            )
+            .unwrap_err();
+        assert_eq!(checked.invalid, [bad.signer]);
+        assert_eq!(checked.verified, [good.clone()]);
+        assert!(
+            verifier
+                .assemble(
+                    non_empty![bad.clone(), votes[1].clone(), good.clone()],
+                    &Sequential
+                )
+                .is_err()
+        );
+
+        // A homogeneous quorum under the wrong keys is still invalid.
+        let candidate = verifier.assemble(non_empty![@votes], &Sequential).unwrap();
+        assert!(!verifier.verify_certificate(&mut rng, subject, &candidate, &Sequential));
+        assert_eq!(
+            verifier.verify_certificates(&mut rng, &[(subject, &candidate)], &Sequential),
+            [false]
+        );
+        let proof = prover.prove(candidate).unwrap();
+        assert!(!light.verify_certificate(&mut rng, subject, &proof, &Sequential));
+    }
+}
+
+fn spend_pairs(signer: &TestScheme, through: u64) {
+    for view in 1..=through {
+        let p = proposal(view);
+        signer.sign(Subject::Notarize { proposal: &p }).unwrap();
+        signer.sign(Subject::Finalize { proposal: &p }).unwrap();
+    }
+}
+
+#[test]
+fn counter_protects_the_last_timeout_from_optimistic_votes() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::Counter);
+    let voter = &schemes[0];
+    let mut rng = test_rng();
+
+    // Leave exactly one key for the last mandatory WOTS+C vote.
+    spend_pairs(voter, 7);
+    let current = proposal(8);
+    let notarize = Subject::Notarize { proposal: &current };
+    let Some(Prepared::Reserved(first)) = voter.prepare_signing(notarize, 8) else {
+        panic!("missing notarize reservation");
+    };
+    assert_eq!(first.counter, Some(14));
+    voter.sign_reserved(notarize, first).unwrap();
+
+    // An optimistic notarization for the next view cannot consume the last key.
+    let next = proposal(9);
+    let future = Subject::Notarize { proposal: &next };
+    let Some(Prepared::Signed(ahead)) = voter.prepare_signing(future, 8) else {
+        panic!("expected optimistic fallback");
+    };
+    assert!(matches!(ahead.signature.get(), Some(Proof::Fallback(_))));
+    assert!(verifier.verify_attestation(&mut rng, future, &ahead, &Sequential));
+    let Some(Prepared::Reserved(last)) = voter.prepare_signing(timeout(8), 8) else {
+        panic!("missing timeout reservation");
+    };
+    assert_eq!(last.counter, Some(15));
+    let durable = voter.sign_reserved(timeout(8), last).unwrap();
+
+    // Replay the highest slot first. Neither an older record nor a retry can rewind it.
+    let restarted = committee(Policy::Counter).schemes.remove(0);
+    assert!(restarted.restore_reservation(timeout(8), last));
+    assert!(restarted.restore_reservation(notarize, first));
+    assert!(!restarted.restore_reservation(timeout(7), last));
+    assert!(!schemes[1].restore_reservation(timeout(8), last));
+    assert!(matches!(
+        schemes[1].sign(timeout(1)).unwrap().signature.get(),
+        Some(Proof::Wots(s)) if s.slot == 0
+    ));
+    assert_eq!(
+        restarted.sign_reserved(timeout(8), last).unwrap().encode(),
+        durable.encode()
+    );
+    assert!(restarted.sign(timeout(7)).is_none());
+    for view in [9, 10, u64::MAX] {
+        let vote = restarted.sign(timeout(view)).unwrap();
+        assert!(matches!(vote.signature.get(), Some(Proof::Fallback(_))));
+        assert!(verifier.verify_attestation(&mut rng, timeout(view), &vote, &Sequential));
+    }
+}
+
+#[test]
+fn counter_counts_each_identity_once_across_both_schemes() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::Counter);
+    let mut rng = test_rng();
+    let prover = verifier.prover(&Sequential).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::Counter, prover.roots(), 4).unwrap();
+
+    // A validator that timed out and jumped a term has used only one key.
+    // Another spent every key. Neither signature type alone has a quorum.
+    //
+    // signer       0         1          2           3
+    // view 9       slot 1    slot 0     fallback    silent
+    schemes[0].sign(timeout(1)).unwrap();
+    spend_pairs(&schemes[2], 8);
+    let late = timeout(9);
+    let [a, b, c] = [0, 1, 2].map(|i| schemes[i].sign(late).unwrap());
+    assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 1));
+    assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
+    assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
+    let votes = [c.clone(), b.clone(), a.clone()];
+    let mixed = verifier
+        .optimistic_assemble(&mut rng, late, votes, [], &Sequential)
+        .unwrap_or_else(|_| panic!("valid mixed quorum rejected"));
+    assert!(verifier.verify_certificate(&mut rng, late, &mixed, &Sequential));
+    let wire = mixed.encode();
+    assert!(wire.len() <= TestScheme::max_certificate_size(4));
+    let decoded = <TestScheme as Verifier>::Certificate::decode_cfg(wire, &4).unwrap();
+    let proof = prover.prove(decoded).unwrap();
+    assert!(proof.encode_size() <= Light::max_certificate_size(4));
+    let proof = <Light as Verifier>::Certificate::decode_cfg(proof.encode(), &4).unwrap();
+    assert!(light.verify_certificate(&mut rng, late, &proof, &Sequential));
+
+    // A real fallback signature from signer 0 cannot count alongside its WOTS+C vote.
+    let other = schemes[0].fallback.sign(late).unwrap();
+    let duplicate = Attestation::<TestScheme> {
+        signer: other.signer,
+        signature: Proof::Fallback(other.signature.get().unwrap().clone()).into(),
+    };
+    assert!(matches!(
+        verifier.assemble(non_empty![a.clone(), b.clone(), duplicate.clone(), c.clone()], &Sequential),
+        Err(AssemblyError::DuplicateSigner(i)) if i == a.signer
+    ));
+    assert!(matches!(
+        verifier.assemble(non_empty![a.clone(), c.clone()], &Sequential),
+        Err(AssemblyError::InsufficientAttestations(3, 2))
+    ));
+
+    // Bypass assembly. Both constituent proofs are authentic, including the overlap.
+    let mut overlap = mixed.clone();
+    overlap.fallback = Some(
+        verifier
+            .fallback
+            .assemble(non_empty![other], &Sequential)
+            .unwrap(),
+    );
+    let mut short = mixed.clone();
+    short.fallback = None;
+    let mut wrong = mixed.clone();
+    wrong.wots.as_mut().unwrap().signatures[0].slot = 2;
+    let mut bad_fallback = mixed.clone();
+    bad_fallback.fallback = Some(
+        verifier
+            .fallback
+            .assemble(
+                non_empty![schemes[2].fallback.sign(timeout(10)).unwrap()],
+                &Sequential,
+            )
+            .unwrap(),
+    );
+    for invalid in [&overlap, &short, &wrong, &bad_fallback] {
+        assert_eq!(
+            verifier.verify_certificates(&mut rng, &[(late, invalid), (late, &mixed)], &Sequential),
+            [false, true]
+        );
+        let proof = prover.prove(invalid.clone()).unwrap();
+        assert!(!light.verify_certificate(&mut rng, late, &proof, &Sequential));
+    }
+
+    // A valid post-window WOTS+C proof cannot cross the epoch's allocation rule.
+    let fixed = committee(Policy::ByView);
+    assert!(
+        !fixed
+            .verifier
+            .verify_attestation(&mut rng, late, &a, &Sequential)
+    );
+    assert!(
+        !fixed
+            .verifier
+            .verify_attestation(&mut rng, late, &c, &Sequential)
+    );
+}
+
+#[test]
+fn counter_rejects_authentic_fallback_before_the_public_cutoff() {
+    let Fixture {
+        schemes, verifier, ..
+    } = committee(Policy::Counter);
+    let mut rng = test_rng();
+    let early = timeout(8);
+    let mut votes = Vec::new();
+    for scheme in &schemes[..3] {
+        let fallback = scheme.fallback.sign(early).unwrap();
+        let att = Attestation::<TestScheme> {
+            signer: fallback.signer,
+            signature: Proof::Fallback(fallback.signature.get().unwrap().clone()).into(),
+        };
+        assert!(!verifier.verify_attestation(&mut rng, early, &att, &Sequential));
+        votes.push(att);
+    }
+
+    // A quorum of real signatures still fails the view check on both paths.
+    let candidate = verifier.assemble(non_empty![@votes], &Sequential).unwrap();
+    assert!(!verifier.verify_certificate(&mut rng, early, &candidate, &Sequential));
+    let prover = verifier.prover(&Sequential).unwrap();
+    let light = Light::new(NS, EPOCH, Policy::Counter, prover.roots(), 4).unwrap();
+    assert!(!light.verify_certificate(
+        &mut rng,
+        early,
+        &prover.prove(candidate).unwrap(),
+        &Sequential
+    ));
+}
+
+#[test]
+fn registration_requires_a_matching_full_tree_and_fallback_key() {
+    let names = [
+        ed25519::PrivateKey::from_seed(1).public_key(),
+        ed25519::PrivateKey::from_seed(2).public_key(),
+    ];
+    let keys = [
+        ed25519::PrivateKey::from_seed(3),
+        ed25519::PrivateKey::from_seed(4),
+    ];
+    let roster = BiMap::try_from([
+        (names[0].clone(), keys[0].public_key()),
+        (names[1].clone(), keys[1].public_key()),
+    ])
+    .unwrap();
+    let tree = |count| {
+        EpochTree::<WotsCBlake3W16, Layout>::build_prefix([0; 32], [1; 16], count, &Sequential)
+    };
+    let other = EpochTree::<WotsCBlake3W16, Layout>::build([2; 32], [3; 16]);
+    let roots = |count| {
+        BiMap::try_from([
+            (names[0].clone(), tree(count).roots()),
+            (names[1].clone(), other.roots()),
+        ])
+        .unwrap()
+    };
+
+    // Neither matching only one secret nor supplying a short tree authorizes a signer.
+    assert!(
+        TestScheme::signer(
+            NS,
+            EPOCH,
+            Policy::ByView,
+            roots(2),
+            roster.clone(),
+            tree(2),
+            keys[1].clone()
+        )
+        .is_none()
+    );
+    assert!(
+        TestScheme::signer(
+            NS,
+            EPOCH,
+            Policy::ByView,
+            roots(1),
+            roster.clone(),
+            tree(1),
+            keys[0].clone()
+        )
+        .is_none()
+    );
+    let different = BiMap::try_from([(names[0].clone(), keys[0].public_key())]).unwrap();
+    assert!(TestScheme::verifier(NS, EPOCH, Policy::ByView, roots(2), different).is_none());
+    assert!(
+        TestScheme::signer(
+            NS,
+            EPOCH,
+            Policy::ByView,
+            roots(2),
+            roster,
+            tree(2),
+            keys[0].clone()
+        )
+        .is_some()
+    );
+}
+
+#[test]
+fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
+    type DefaultScheme = Scheme<ed25519::PublicKey, WotsCBlake3W16, TreeLayout<2, 0>>;
+    let Fixture {
+        schemes, verifier, ..
+    }: Fixture<DefaultScheme> = fixture(&mut test_rng(), NS, EPOCH, Policy::ByView, 1);
+    let mut rng = test_rng();
+
+    // A singleton needs one signature to cross the last pair of slots.
+    for (view, bytes) in [(1, 4 + 528), (2, 7856)] {
+        let round = Round::new(EPOCH, View::new(view));
+        let vote = Nullify::sign::<Hash>(&schemes[0], round).unwrap();
+        let encoded = vote.attestation.encode();
+        assert_eq!(
+            encoded.len(),
+            vote.attestation.signer.encode_size() + 1 + bytes
+        );
+        assert!(encoded.len() <= Attestation::<DefaultScheme>::MAX_ENCODE_SIZE);
+        let truncated = encoded.slice(..encoded.len() - 1);
+        assert!(Attestation::<DefaultScheme>::decode(truncated).is_err());
+        let decoded = Attestation::<DefaultScheme>::decode(encoded).unwrap();
+        assert_eq!(decoded, vote.attestation);
+        let cert = verifier.assemble(non_empty![decoded], &Sequential).unwrap();
+        assert!(verifier.verify_certificate(&mut rng, timeout(view), &cert, &Sequential));
+        let vote = Vote::<DefaultScheme, Hash>::Nullify(vote);
+        assert!(vote.encode_size() <= Vote::<DefaultScheme, Hash>::MAX_ENCODE_SIZE);
+    }
+
+    // An unknown tag must fail before decoding a payload.
+    assert!(
+        <DefaultScheme as CertificateScheme>::Signature::decode(bytes::Bytes::from_static(&[2]))
+            .is_err()
+    );
+}
+
+#[cfg(feature = "arbitrary")]
+mod conformance {
+    use super::*;
+    use crate::simplex::types::Artifact;
+    use commonware_codec::conformance::CodecConformance;
+
+    type Signature = <TestScheme as CertificateScheme>::Signature;
+    type Certificate = <TestScheme as Verifier>::Certificate;
+    type LightCertificate = <Light as Verifier>::Certificate;
+
+    commonware_conformance::conformance_tests! {
+        CodecConformance<Artifact<TestScheme, Hash>> => 64,
+        CodecConformance<Signature> => 64,
+        CodecConformance<Certificate> => 64,
+        CodecConformance<LightCertificate> => 64,
+        CodecConformance<FallbackProof<ed25519::PublicKey, ed25519::PublicKey>> => 64,
+    }
+}
