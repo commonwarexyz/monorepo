@@ -184,9 +184,9 @@ pub(crate) mod test {
         });
     }
 
-    /// Serial-vs-parallel init equivalence for the variable-value partitioned db. The parallel
-    /// build streams variable-size ops through the shared log, which the fixed-value equivalence
-    /// tests cannot cover.
+    /// Serial-vs-parallel init equivalence for the variable-value partitioned db, with and without
+    /// compression. The parallel build streams variable-size ops through the shared log, which the
+    /// fixed-value equivalence tests cannot cover.
     #[test_traced("WARN")]
     fn test_ordered_partitioned_variable_parallel_init_equivalence() {
         deterministic::Runner::default().start(|context| async move {
@@ -217,27 +217,98 @@ pub(crate) mod test {
                 }
             }
 
-            // Commit 1: insert every key.
-            let cfg = create_test_config(77, NZUsize!(1));
-            let db = PartDb::<Sequential>::init(context.child("populate"), cfg, None)
+            for (seed, compression) in [(77, None), (78, Some(3))] {
+                let config = |concurrency| {
+                    let mut cfg = create_test_config(seed, concurrency);
+                    cfg.log.compression = compression;
+                    cfg
+                };
+
+                // Commit 1: insert every key.
+                let ctx = context.child("populate").with_attribute("seed", seed);
+                let db = PartDb::<Sequential>::init(ctx, config(NZUsize!(1)), None)
+                    .await
+                    .unwrap();
+                let mut batch = db.new_batch();
+                for i in 0u64..500 {
+                    let v = vec![(i % 251) as u8; (i % 40 + 1) as usize];
+                    batch = batch.write(key(i), Some(v));
+                }
+                let merkleized = batch.merkleize(&db).await.unwrap();
+                let db = db.apply_batch(merkleized).await.unwrap();
+                let db = db.commit().await.unwrap();
+
+                // Commit 2: update a third and delete a seventh so the replay carries churn.
+                let mut batch = db.new_batch();
+                for i in (0u64..500).step_by(3) {
+                    batch = batch.write(key(i), Some(vec![0xAB; (i % 17 + 1) as usize]));
+                }
+                for i in (1u64..500).step_by(7) {
+                    batch = batch.write(key(i), None);
+                }
+                let merkleized = batch.merkleize(&db).await.unwrap();
+                let db = db.apply_batch(merkleized).await.unwrap();
+                let db = db.commit().await.unwrap();
+                let db = db.sync().await.unwrap();
+                let root = db.root();
+                drop(db);
+
+                for concurrency in [1usize, 4] {
+                    let cfg = config(core::num::NonZeroUsize::new(concurrency).unwrap());
+                    let ctx = context
+                        .child("reopen")
+                        .with_attribute("seed", seed)
+                        .with_attribute("concurrency", concurrency);
+                    let db = PartDb::<Sequential>::init(ctx, cfg, None).await.unwrap();
+                    assert_eq!(
+                        db.root(),
+                        root,
+                        "root mismatch at concurrency={concurrency}"
+                    );
+                    for i in 0u64..500 {
+                        assert_eq!(
+                            db.get(&key(i)).await.unwrap(),
+                            expected_value(i),
+                            "value mismatch for key {i}"
+                        );
+                    }
+                    let indices = [4, 1, 3, 4];
+                    assert_eq!(
+                        db.get_many(&indices.map(key)).await.unwrap(),
+                        indices.map(expected_value)
+                    );
+                    drop(db);
+                }
+            }
+        });
+    }
+
+    /// Parallel init hashes the operations it replays without decoding their values, so it opens
+    /// a log holding an inactive value that a tighter configuration rejects. Single-task init
+    /// decodes every operation and fails.
+    #[test_traced("WARN")]
+    fn test_parallel_init_skips_inactive_values() {
+        deterministic::Runner::default().start(|context| async move {
+            let config = |max_value: usize, concurrency| {
+                let mut cfg = create_test_config(79, concurrency);
+                cfg.log.codec_config = ((), ((0..=max_value).into(), ()));
+                cfg
+            };
+            let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+
+            // A value longer than the tighter limit allows, then a shorter one that replaces it,
+            // followed by enough operations that the longer one is outside the last section.
+            let ctx = context.child("populate");
+            let db = AnyTest::init(ctx, config(100, NZUsize!(1)), None)
                 .await
                 .unwrap();
-            let mut batch = db.new_batch();
-            for i in 0u64..500 {
-                let v = vec![(i % 251) as u8; (i % 40 + 1) as usize];
-                batch = batch.write(key(i), Some(v));
-            }
+            let batch = db.new_batch().write(key(0), Some(vec![1; 100]));
             let merkleized = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
-
-            // Commit 2: update a third and delete a seventh so the replay carries churn.
-            let mut batch = db.new_batch();
-            for i in (0u64..500).step_by(3) {
-                batch = batch.write(key(i), Some(vec![0xAB; (i % 17 + 1) as usize]));
-            }
-            for i in (1u64..500).step_by(7) {
-                batch = batch.write(key(i), None);
+            let mut batch = db.new_batch().write(key(0), Some(vec![2; 10]));
+            for i in 1u64..100 {
+                batch = batch.write(key(i), Some(vec![3; 10]));
             }
             let merkleized = batch.merkleize(&db).await.unwrap();
             let db = db.apply_batch(merkleized).await.unwrap();
@@ -246,32 +317,17 @@ pub(crate) mod test {
             let root = db.root();
             drop(db);
 
-            for concurrency in [1usize, 4] {
-                let cfg =
-                    create_test_config(77, core::num::NonZeroUsize::new(concurrency).unwrap());
-                let ctx = context
-                    .child("reopen")
-                    .with_attribute("concurrency", concurrency);
-                let db = PartDb::<Sequential>::init(ctx, cfg, None).await.unwrap();
-                assert_eq!(
-                    db.root(),
-                    root,
-                    "root mismatch at concurrency={concurrency}"
-                );
-                for i in 0u64..500 {
-                    assert_eq!(
-                        db.get(&key(i)).await.unwrap(),
-                        expected_value(i),
-                        "value mismatch for key {i}"
-                    );
-                }
-                let indices = [4, 1, 3, 4];
-                assert_eq!(
-                    db.get_many(&indices.map(key)).await.unwrap(),
-                    indices.map(expected_value)
-                );
-                drop(db);
-            }
+            let ctx = context.child("serial");
+            assert!(matches!(
+                AnyTest::init(ctx, config(50, NZUsize!(1)), None).await,
+                Err(Error::Journal(crate::journal::Error::Codec(_)))
+            ));
+            let ctx = context.child("parallel");
+            let db = AnyTest::init(ctx, config(50, NZUsize!(4)), None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            assert_eq!(db.get(&key(0)).await.unwrap(), Some(vec![2; 10]));
         });
     }
 

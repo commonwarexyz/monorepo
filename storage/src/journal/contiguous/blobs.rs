@@ -6,7 +6,7 @@ use crate::{
     journal::{
         Error,
         durability::sync_handle,
-        frame::{FrameReader, Limited, decode_item, decode_length_prefix},
+        frame::{FrameReader, Limited, decode_item, decode_length_prefix, decompress},
     },
 };
 use bytes::Bytes;
@@ -886,6 +886,16 @@ impl<'a, B: RBlob> Replay<'a, B> {
             }
             ReplayInner::View(replay) => decode_item::<V>(replay.take(len), cfg, compressed),
         }
+    }
+
+    /// Take a frame payload of `len` bytes through its concrete backing buffer, decompressed if
+    /// `compressed`. A payload within one buffered chunk is shared rather than copied.
+    pub(super) fn raw(&mut self, len: usize, compressed: bool) -> Result<Bytes, Error> {
+        let payload = bytes::Buf::copy_to_bytes(self, len);
+        if compressed {
+            return Ok(Bytes::from(decompress(&payload)?));
+        }
+        Ok(payload)
     }
 
     /// Wrap a paged replay handle.

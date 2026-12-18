@@ -61,6 +61,18 @@ where
             e => Err(CodecError::InvalidEnum(e)),
         }
     }
+
+    fn read_key(
+        buf: &mut impl Buf,
+        cfg: &Self::ReadCfg,
+    ) -> Result<Option<(S::Key, bool)>, CodecError> {
+        match u8::read(buf)? {
+            DELETE_CONTEXT => Ok(Some((S::Key::read_cfg(buf, &cfg.0)?, true))),
+            UPDATE_CONTEXT => Ok(Some((S::Key::read_cfg(buf, &cfg.0)?, false))),
+            COMMIT_CONTEXT => Ok(None),
+            e => Err(CodecError::InvalidEnum(e)),
+        }
+    }
 }
 
 // EncodeSize for ordered variable operations.
