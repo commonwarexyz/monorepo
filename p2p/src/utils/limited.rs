@@ -6,7 +6,7 @@ use commonware_runtime::{Clock, IoBufs, KeyedRateLimiter, Quota};
 use commonware_utils::{Array, sync::Mutex};
 use std::{cmp, collections::HashSet, fmt, mem, sync::Arc, time::SystemTime};
 
-/// Broadcast recipients for [`LimitedSender`] ([`Recipients::All`] and [`Recipients::AllBut`]).
+/// The peer list [`LimitedSender`] uses for [`Recipients::All`] and [`Recipients::AllBut`].
 ///
 /// Clones share the list. [`PeerList::set`] replaces it and increments its version even when the
 /// entries are identical. On each broadcast, the sender reads the list and version together and
@@ -107,7 +107,7 @@ impl<N: Array, E: Clock> State<N, E> {
                     self.prune();
                 }
 
-                // Skip the excluded peer before the check so its quota cannot limit the send
+                // Only the selected peers should affect the retry time
                 filter_rate_limited(
                     peers.iter().filter(|peer| recipients.contains(peer)),
                     &mut self.rate_limit,
@@ -591,7 +591,7 @@ mod tests {
         });
     }
 
-    /// Excluding the only peer leaves the shared list and its quota intact.
+    /// Both clones use the updated list and skip the excluded peer, even when it is over quota.
     #[test]
     fn send_all_but_uses_latest_list() {
         Runner::default().start(|context| async move {
@@ -613,6 +613,12 @@ mod tests {
             assert_eq!(
                 other.try_send(Recipients::AllBut(key(1)), IoBuf::from(b"shard"), true),
                 Ok(vec![key(2)])
+            );
+
+            // The only peer is now over quota. Excluding it must still succeed.
+            assert_eq!(
+                limited.try_send(Recipients::AllBut(key(2)), IoBuf::from(b"none"), true),
+                Ok(Vec::new())
             );
         });
     }
@@ -838,7 +844,7 @@ mod tests {
             let mut limited =
                 LimitedSender::new(sender, quota_per_second(1), context.child("limiter"), peers);
 
-            // Send to many peers without ever addressing Recipients::All
+            // Send to many peers without ever broadcasting
             let per_round = 128u64;
             for round in 0..2 {
                 if round == 1 {

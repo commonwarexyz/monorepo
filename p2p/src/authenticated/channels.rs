@@ -212,7 +212,7 @@ impl<N: Array> Channels<N> {
         self.messenger.bind(mailbox);
     }
 
-    /// Returns the router's peer list, which all registered channels use for [`Recipients::All`].
+    /// Returns the router's peer list, which all registered channels use for broadcasts.
     pub(super) fn peers(&self) -> PeerList<N> {
         self.messenger.peers()
     }

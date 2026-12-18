@@ -693,7 +693,7 @@ impl<E: Spawner + Rng + Clock + Metrics, N: Array> Network<E, N> {
         });
     }
 
-    /// Returns `name`'s shared [`PeerList`] for [`Recipients::All`], building a new list from
+    /// Returns `name`'s shared [`PeerList`] for broadcasts, building a new list from
     /// current peer sets if `name` has none yet. `name` must exist.
     fn connected_peers(&self, name: &N) -> PeerList<N> {
         if let Some(peers) = &self.peers[name].connected {
@@ -1184,7 +1184,7 @@ struct Peer<N: Array> {
     tracker: Tracker<N>,
     // Revoke the old sender before closing its inbox can wake a receiver.
     mailboxes: BTreeMap<Channel, (RegistrationGuard, mpsc::UnboundedSender<NetworkMessage<N>>)>,
-    // Shared list for `Recipients::All`. The first successful registration reply installs it.
+    // Shared list for broadcasts. The first successful registration reply installs it.
     connected: Option<PeerList<N>>,
 }
 
