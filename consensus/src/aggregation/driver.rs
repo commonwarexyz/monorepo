@@ -254,6 +254,11 @@ pub trait Outbound: Send {
     fn broadcast(&mut self, message: Bytes) -> impl Future<Output = ()> + Send;
 
     /// Return true if the channel accepted the request for delivery.
+    ///
+    /// Return false promptly when quota is unavailable. With a shared
+    /// budget, allow enough time in one lease to try every peer that
+    /// can refuse a request. If refusals exhaust the lease, an untried
+    /// peer can take the next turn ahead of a peer whose quota refilled.
     fn request(&mut self, peer: Self::Name, message: Bytes) -> impl Future<Output = bool> + Send;
 
     /// Encode a reply when quota permits. Return true if the channel accepted it.
