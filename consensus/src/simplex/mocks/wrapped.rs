@@ -238,38 +238,13 @@ where
 {
     type Signature = S::Signature;
 
-    const RESERVES_SLOTS: bool = S::RESERVES_SLOTS;
-
-    fn prepare_signing<D: Digest>(
+    fn sign_at<D: Digest>(
         &self,
         subject: Self::Subject<'_, D>,
         position: u64,
-    ) -> Option<certificate::Prepared<Self>> {
-        Some(
-            match self.inner.prepare_signing(subject.clone(), position)? {
-                certificate::Prepared::Signed(a) => {
-                    certificate::Prepared::Signed(self.apply_behavior(subject, a))
-                }
-                certificate::Prepared::Reserved(r) => certificate::Prepared::Reserved(r),
-            },
-        )
-    }
-
-    fn restore_reservation<D: Digest>(
-        &self,
-        subject: Self::Subject<'_, D>,
-        reservation: certificate::Reservation,
-    ) -> bool {
-        self.inner.restore_reservation(subject, reservation)
-    }
-
-    fn sign_reserved<D: Digest>(
-        &self,
-        subject: Self::Subject<'_, D>,
-        reservation: certificate::Reservation,
     ) -> Option<Attestation<Self>> {
         self.inner
-            .sign_reserved(subject.clone(), reservation)
+            .sign_at(subject.clone(), position)
             .map(|a| self.apply_behavior(subject, a))
     }
 

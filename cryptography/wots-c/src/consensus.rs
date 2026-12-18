@@ -20,13 +20,12 @@
 //!
 //! # Recovery
 //!
-//! Use one durable partition per signing tree. With [SlotSigner], persist the exact
-//! subject and its commitment before signing. Never reuse a tree across modes.
+//! Use one durable partition per signing tree. Persist signed votes before releasing them.
+//! Retransmit the original bytes on retry. Never reuse a tree across signing modes.
 //!
-//! With [Generic], persist each vote before releasing it and retain the
-//! vote with the highest slot, even if a later view has finalized. After a restart, recover that
-//! slot before signing. Retransmit the original vote on retry. Signing the subject again spends
-//! another key.
+//! With [Generic], retain the vote with the highest slot, even if a later view has finalized.
+//! With [SlotSigner], retain each vote whose slot the protocol can still request. Recover
+//! these slots before signing again.
 //!
 //! With `std` the signer caches the active subtree and prepares leaves for the next one. Without
 //! `std` it rebuilds the active subtree for each signature.
@@ -83,12 +82,7 @@ use crate::{
     simd::MAX_N,
 };
 #[cfg(not(feature = "std"))]
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Copying, DecodeExt as _, EncodeSize, Error as CodecError, FixedSize, RangeCfg, Read,
@@ -106,6 +100,7 @@ use commonware_parallel::Strategy;
 use commonware_utils::sync::Mutex;
 use commonware_utils::{
     Faults, Participant,
+    bitmap::BitMap,
     iter::NonEmpty,
     ordered::{BiMap, Quorum, Set},
 };
@@ -114,12 +109,7 @@ use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 use core::{fmt::Debug, hash::Hash, marker::PhantomData, num::NonZeroUsize, ops::Range};
 use rand_core::CryptoRng;
 #[cfg(feature = "std")]
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-    vec,
-    vec::Vec,
-};
+use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 
 /// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
@@ -129,9 +119,6 @@ const DOMAIN_REGISTRATION: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_R
 
 /// Binds a subject to the signing identity and the epoch tree dimensions.
 const DOMAIN_VOTE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_VOTE";
-
-/// Binds a durable signing choice to its tree and slot.
-const DOMAIN_CHOICE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_CHOICE";
 
 /// Marks a subtree with no signing keys in a partial tree.
 const DOMAIN_EMPTY_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_EMPTY_ROOT";
@@ -1265,17 +1252,14 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
     }
 }
 
-/// Signs at protocol-assigned slots, including out of order. A slot can
-/// reproduce its deterministic signature only for the identical signing input.
-///
-/// Use one signer per tree. Persist the subject and the result of [Self::reserve] before
-/// signing. Restore outstanding choices before servicing new signing requests.
+/// Signs once per protocol-assigned slot, in any order. Share one signer per tree.
+/// Recover every slot that the protocol can still request before resuming signing.
 #[derive(Debug)]
 pub struct SlotSigner<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> {
     identity: P,
     signer: SignerState<V, E>,
     namespace: N,
-    choices: BTreeMap<u32, [u8; 32]>,
+    spent: BitMap,
 }
 
 impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<P, V, E, N> {
@@ -1294,7 +1278,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<
             identity,
             signer: SignerState::new(Participant::from_usize(index), tree),
             namespace: N::derive(namespace),
-            choices: BTreeMap::new(),
+            spent: BitMap::zeroes(E::SLOTS as u64),
         })
     }
 
@@ -1303,19 +1287,23 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<
         self.signer.index
     }
 
-    /// The first slot above every reservation, including choices restored out of order.
-    pub fn next_slot(&self) -> u32 {
-        self.choices
-            .last_key_value()
-            .map_or(0, |(&slot, _)| slot + 1)
+    /// Marks a slot as spent. Returns false for an invalid or already spent slot.
+    pub fn mark_spent(&mut self, slot: u32) -> bool {
+        let index = u64::from(slot);
+        if slot as usize >= E::SLOTS || self.spent.get(index) {
+            return false;
+        }
+        self.spent.set(index, true);
+        true
     }
 
-    fn input(
-        &self,
+    /// Signs only with an unused slot. Persist the returned vote before releasing it.
+    pub fn sign(
+        &mut self,
         slot: u32,
         subject: impl Subject<Namespace = N>,
-    ) -> Option<([u8; 32], [u8; 32])> {
-        if slot >= self.signer.max_slots {
+    ) -> Option<VoteSignature<V, E>> {
+        if !self.mark_spent(slot) {
             return None;
         }
         let digest = vote_message_digest::<P, V, E>(
@@ -1323,49 +1311,6 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig, N: Namespace> SlotSigner<
             &subject.message(),
             &self.identity,
         );
-
-        // The message alone does not identify which one-time key may sign it.
-        let root = &self.signer.roots[slot as usize / slots_per_root::<E>()];
-        let commitment = V::Suite::hash_32(&[
-            DOMAIN_CHOICE,
-            &self.index().get().to_le_bytes(),
-            &self.signer.label,
-            root.as_ref(),
-            &slot.to_le_bytes(),
-            &digest,
-        ]);
-        Some((digest, commitment))
-    }
-
-    /// Binds a slot to one exact subject. On replay, supply the durable commitment.
-    /// A mismatched record cannot consume a slot or advance the counter.
-    pub fn reserve(
-        &mut self,
-        slot: u32,
-        subject: impl Subject<Namespace = N>,
-        expected: Option<[u8; 32]>,
-    ) -> Option<[u8; 32]> {
-        let (_, commitment) = self.input(slot, subject)?;
-        if expected.is_some_and(|old| old != commitment) {
-            return None;
-        }
-        (*self.choices.entry(slot).or_insert(commitment) == commitment).then_some(commitment)
-    }
-
-    /// Signs only a previously reserved subject under its exact durable commitment.
-    pub fn sign(
-        &self,
-        slot: u32,
-        subject: impl Subject<Namespace = N>,
-        commitment: [u8; 32],
-    ) -> Option<VoteSignature<V, E>> {
-        if self.choices.get(&slot) != Some(&commitment) {
-            return None;
-        }
-        let (digest, actual) = self.input(slot, subject)?;
-        if actual != commitment {
-            return None;
-        }
         self.signer.sign_at(Some(slot), &digest)
     }
 }

@@ -1,7 +1,7 @@
 use super::{
     Config, Mailbox,
     ingress::Message,
-    state::{CertificateFetch, Config as StateConfig, PendingVote, ProposalRequest, State, Verify},
+    state::{CertificateFetch, Config as StateConfig, ProposalRequest, State, Verify},
 };
 use crate::{
     CertifiableAutomaton, Handoff, LATENCY, Relay, Reporter, Viewable,
@@ -18,7 +18,8 @@ use crate::{
         },
         scheme::Scheme,
         types::{
-            Activity, Artifact, Certificate, Context, Kind as CertificateKind, Notarization, Vote,
+            Activity, Artifact, Certificate, Context, Finalize, Kind as CertificateKind,
+            Notarization, Notarize, Nullify, Vote,
         },
     },
     types::{Round as Rnd, View},
@@ -70,11 +71,11 @@ struct Verdict<S: Scheme<D>, D: Digest> {
 /// broadcast after the journal sync barrier (see [Actor::construct] and
 /// [Actor::notify]).
 struct Staged<S: Scheme<D>, D: Digest> {
-    nullify: Option<(bool, PendingVote<S, D>)>,
+    nullify: Option<(bool, Nullify<S>)>,
     certification: Option<Verdict<S, D>>,
-    notarize: Option<PendingVote<S, D>>,
+    notarize: Option<Notarize<S, D>>,
     certificate: Option<(Certificate<S, D>, Location)>,
-    finalize: Option<PendingVote<S, D>>,
+    finalize: Option<Finalize<S, D>>,
 }
 
 /// An outstanding request to the automaton.
@@ -353,8 +354,8 @@ impl<
         self
     }
 
-    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
-    /// earlier view, so journal order alone cannot identify it.
+    /// Tracks the view that pruning must retain to recover the highest counter slot.
+    /// A late vote can spend a higher slot in an earlier view, so replay can see slots out of order.
     ///
     /// ```text
     /// signing order     nullify(2)    finalize(1)
@@ -363,14 +364,10 @@ impl<
     /// same-section scan    first         second
     /// ```
     fn record_signed_slot(&mut self, artifact: &Artifact<S, D>) {
-        self.record_slot(artifact.view(), self.state.recover_artifact(artifact));
-    }
-
-    fn record_slot(&mut self, view: View, slot: Option<u64>) {
-        if let Some(slot) = slot
+        if let Some(slot) = self.state.recover_artifact(artifact)
             && self.last_signed.is_none_or(|(highest, _)| slot > highest)
         {
-            self.last_signed = Some((slot, view));
+            self.last_signed = Some((slot, artifact.view()));
         }
     }
 
@@ -380,15 +377,8 @@ impl<
     /// iteration target the view being processed and are synced together by
     /// [Self::sync_journal].
     async fn append_journal(mut self, artifact: Artifact<S, D>) -> (Self, Location) {
-        // Fresh reservations already belong to this signer. Replay validates them
-        // before resuming any signing work.
+        self.record_signed_slot(&artifact);
         let view = artifact.view();
-        match &artifact {
-            Artifact::Intent(_, reservation) => {
-                self.record_slot(view, reservation.counter.map(u64::from))
-            }
-            _ => self.record_signed_slot(&artifact),
-        }
         let section = self.journal_section(view);
         let (offset, _) = rebind(&mut self.journal, |journal| {
             journal.append(section, &artifact)
@@ -652,16 +642,18 @@ impl<
     }
 
     /// Stage the current view's timeout vote. On retry, [Self::notify] sends the entry proof too.
-    async fn timeout(mut self, reason: TimeoutReason) -> (Self, Option<(bool, PendingVote<S, D>)>) {
+    async fn timeout(mut self, reason: TimeoutReason) -> (Self, Option<(bool, Nullify<S>)>) {
         // A listener or a signer without a vote has nothing to broadcast.
         let view = self.state.current_view();
-        let Some((retry, nullify)) = self.state.prepare_nullify(view, reason) else {
+        let Some((retry, nullify)) = self.state.construct_nullify(view, reason) else {
             return (self, None);
         };
 
         // Journal the vote once. Retries reuse the signed bytes, including after replay.
         if !retry {
-            (self, _) = self.append_journal(nullify.artifact()).await;
+            (self, _) = self
+                .append_journal(Artifact::Nullify(nullify.clone()))
+                .await;
         }
         (self, Some((retry, nullify)))
     }
@@ -743,6 +735,34 @@ impl<
             view,
             certified: Some((location, notarization)),
         }
+    }
+
+    /// Builds and records a notarize vote if the round provides a candidate.
+    async fn prepare_notarize(mut self, view: View) -> (Self, Option<Notarize<S, D>>) {
+        // Construct a notarize vote
+        let Some(notarize) = self.state.construct_notarize(view) else {
+            return (self, None);
+        };
+
+        // Record the vote locally before sharing it.
+        (self, _) = self
+            .append_journal(Artifact::Notarize(notarize.clone()))
+            .await;
+        (self, Some(notarize))
+    }
+
+    /// Builds and records a finalize vote if the round provides a candidate.
+    async fn prepare_finalize(mut self, view: View) -> (Self, Option<Finalize<S, D>>) {
+        // Construct the finalize vote.
+        let Some(finalize) = self.state.construct_finalize(view) else {
+            return (self, None);
+        };
+
+        // Record the vote locally before sharing it.
+        (self, _) = self
+            .append_journal(Artifact::Finalize(finalize.clone()))
+            .await;
+        (self, Some(finalize))
     }
 
     /// Record leader-local latency at certificate readiness.
@@ -966,12 +986,9 @@ impl<
     /// only emits its vote if a later message touches it again (see the module documentation on
     /// same-term vote safety for the consequences when none arrives).
     async fn construct(mut self, view: View) -> (Self, Staged<S, D>) {
-        // Append a vote or its exact signing intent before crossing the sync barrier.
-        let notarize = self.state.prepare_notarize(view);
-        let finalize = self.state.prepare_finalize(view);
-        for pending in notarize.iter().chain(&finalize) {
-            (self, _) = self.append_journal(pending.artifact()).await;
-        }
+        let (notarize, finalize);
+        (self, notarize) = self.prepare_notarize(view).await;
+        (self, finalize) = self.prepare_finalize(view).await;
         (
             self,
             Staged {
@@ -1006,9 +1023,8 @@ impl<
         }
 
         if let Some((retry, nullify)) = staged.nullify {
-            let vote = self.state.finish_vote(nullify);
-            debug!(view=?vote.view(), "broadcasting nullify");
-            self.publish_vote(batcher, vote_sender, vote);
+            debug!(round=?nullify.round(), "broadcasting nullify");
+            self.publish_vote(batcher, vote_sender, Vote::Nullify(nullify));
 
             // A retry also helps peers enter this view.
             if retry && let Some(entry) = &self.entry {
@@ -1016,9 +1032,8 @@ impl<
             }
         }
         if let Some(notarize) = staged.notarize {
-            let vote = self.state.finish_vote(notarize);
-            debug!(view=?vote.view(), "broadcasting notarize");
-            self.publish_vote(batcher, vote_sender, vote);
+            debug!(proposal=?notarize.proposal, "broadcasting notarize");
+            self.publish_vote(batcher, vote_sender, Vote::Notarize(notarize));
         }
         if let Some((certificate, location)) = staged.certificate {
             // Publish the section before handing out its location. A finalization
@@ -1053,9 +1068,8 @@ impl<
             self.report_certificate(certificate);
         }
         if let Some(finalize) = staged.finalize {
-            let vote = self.state.finish_vote(finalize);
-            debug!(view=?vote.view(), "broadcasting finalize");
-            self.publish_vote(batcher, vote_sender, vote);
+            debug!(proposal=?finalize.proposal, "broadcasting finalize");
+            self.publish_vote(batcher, vote_sender, Vote::Finalize(finalize));
         }
     }
 
@@ -1112,13 +1126,6 @@ impl<
                 }
                 Artifact::Finalize(f) => {
                     self.replay_vote(Vote::Finalize(f));
-                    continue;
-                }
-                Artifact::Intent(intent, reservation) => {
-                    let vote = self
-                        .state
-                        .finish_vote(PendingVote::Intent(intent, reservation));
-                    self.replay_vote(vote);
                     continue;
                 }
                 Artifact::Certification(round, success) => {

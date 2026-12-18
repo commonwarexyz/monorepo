@@ -406,28 +406,6 @@ pub trait Roster: Verifier {
     fn participants(&self) -> &Set<Self::Name>;
 }
 
-/// The record that must be durable before publishing an attestation.
-///
-/// ```text
-/// Signed     sign    -> persist attestation -> publish
-/// Reserved   reserve -> persist decision    -> sign -> publish
-/// ```
-pub enum Prepared<S: Scheme> {
-    /// Persist the completed attestation.
-    Signed(Attestation<S>),
-    /// Persist the exact subject and this reservation before deriving the signature.
-    Reserved(Reservation),
-}
-
-/// Binds an unsigned decision to the signing context that reserved it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reservation {
-    /// Retain the highest counter across restarts. Assigned slots need no counter.
-    pub counter: Option<u32>,
-    /// Commits to the precise signing input, key and slot.
-    pub commitment: [u8; 32],
-}
-
 /// Cryptographic surface for multi-party certificate schemes.
 ///
 /// A `Scheme` extends [`Roster`] with the signing surface: it produces attestations, validates
@@ -437,45 +415,19 @@ pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
 
-    /// Whether all one-time keys are reserved before signing. For these
-    /// schemes only [Prepared::Reserved] records carry signing state. A
-    /// [Prepared::Signed] record can be replayed without advancing a counter.
-    /// Wrappers must forward this constant along with the reservation methods.
-    const RESERVES_SLOTS: bool = false;
+    /// Signs a subject. Returns `None` if there is no signing key available.
+    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
-    /// Prepares a decision for the journal. The local position may lag an
-    /// optimistic subject. It can guide key allocation but never verification.
-    fn prepare_signing<D: Digest>(
+    /// Signs at the caller's current position, which can lag an optimistic subject.
+    /// Only key selection depends on this local position. Verifiers use the signed subject.
+    /// Wrappers must forward the position to the underlying signer.
+    fn sign_at<D: Digest>(
         &self,
         subject: Self::Subject<'_, D>,
         _position: u64,
-    ) -> Option<Prepared<Self>> {
-        self.sign(subject).map(Prepared::Signed)
-    }
-
-    /// Restores an exact reservation in any replay order without signing.
-    /// Reject a record that belongs to a different signing context.
-    fn restore_reservation<D: Digest>(
-        &self,
-        _subject: Self::Subject<'_, D>,
-        _reservation: Reservation,
-    ) -> bool {
-        false
-    }
-
-    /// Reproduces the signature of a durable decision, including after replay.
-    fn sign_reserved<D: Digest>(
-        &self,
-        _subject: Self::Subject<'_, D>,
-        _reservation: Reservation,
     ) -> Option<Attestation<Self>> {
-        None
+        self.sign(subject)
     }
-
-    /// Signs a subject directly. Returns `None` when no signing key is available.
-    /// For [Self::RESERVES_SLOTS] schemes, use [Self::prepare_signing] and
-    /// [Self::sign_reserved] to make the decision durable across restarts.
-    fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
 
     /// Verifies a single attestation against the participant material managed by the scheme.
     fn verify_attestation<R, D>(
@@ -571,11 +523,13 @@ pub trait Scheme: Roster {
         false
     }
 
-    /// Returns the slot of a local signature and advances the signer past it. Repeated or
-    /// out-of-order signatures must never move the signer backwards. Instances without
-    /// a signed counter return `None`. Restore [Reservation] records with
-    /// [Self::restore_reservation] instead.
+    /// Restores a local signature and returns its counter slot, if it used one.
+    /// Repeated or out-of-order signatures must never move the counter backwards.
     fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
+        assert!(
+            !self.is_stateful(),
+            "stateful signers must restore local signatures"
+        );
         None
     }
 
@@ -2101,35 +2055,12 @@ mod tests {
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
 
-        const RESERVES_SLOTS: bool = S::RESERVES_SLOTS;
-
-        fn prepare_signing<D: Digest>(
+        fn sign_at<D: Digest>(
             &self,
             subject: Self::Subject<'_, D>,
             position: u64,
-        ) -> Option<Prepared<Self>> {
-            Some(match self.inner.prepare_signing(subject, position)? {
-                Prepared::Signed(a) => Prepared::Signed(Self::outer(a)),
-                Prepared::Reserved(r) => Prepared::Reserved(r),
-            })
-        }
-
-        fn restore_reservation<D: Digest>(
-            &self,
-            subject: Self::Subject<'_, D>,
-            reservation: Reservation,
-        ) -> bool {
-            self.inner.restore_reservation(subject, reservation)
-        }
-
-        fn sign_reserved<D: Digest>(
-            &self,
-            subject: Self::Subject<'_, D>,
-            reservation: Reservation,
         ) -> Option<Attestation<Self>> {
-            self.inner
-                .sign_reserved(subject, reservation)
-                .map(Self::outer)
+            self.inner.sign_at(subject, position).map(Self::outer)
         }
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
