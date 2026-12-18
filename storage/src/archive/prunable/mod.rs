@@ -260,7 +260,7 @@ mod tests {
         translator::{EightCap, FourCap, TwoCap},
     };
     use commonware_codec::{CodecShared, Error as CodecError, FixedSize};
-    use commonware_cryptography::Crc32;
+    use commonware_cryptography_crc::Crc32;
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
         Blob as _, Error as RError, Handle, Metrics as _, ReadOptions, Runner, Spawner as _,

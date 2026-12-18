@@ -56,6 +56,7 @@ required-features = [ "std" ]
 default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-utils/arbitrary",
 	"dep:arbitrary",

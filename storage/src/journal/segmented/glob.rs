@@ -37,7 +37,7 @@ use bytes::Buf as _;
 #[commonware_macros::stability(ALPHA)]
 use bytes::Bytes;
 use commonware_codec::{Codec, CodecShared, FixedSize, Viewing};
-use commonware_cryptography::{Crc32, crc32};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 #[cfg_attr(
     // Tests also need storage access to corrupt frames without the standalone reader API.
     not(any(test, feature = "test-utils")),

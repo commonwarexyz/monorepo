@@ -1,10 +1,10 @@
-use super::hash_many_bytes;
-use crate::{Hasher, StridedLayout, strided};
+use crate::{sha256, sha512};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography_sha2::{sha256, sha512};
+use commonware_cryptography::{Hasher, StridedLayout, hash::hash_many_bytes, strided};
 use commonware_parallel::Strategy;
 use commonware_simd::{Neon, Operation, Simd, X86V4C, dispatch};
+use core::num::NonZeroUsize;
 
 /// The SIMD backend determines which equal-length batches can share the compression work.
 struct Sha256Layout(usize);
@@ -44,10 +44,10 @@ macro_rules! impl_hasher {
         pub struct $name($module::Hasher);
 
         impl Hasher for $name {
-            type Digest = crate::$module::Digest;
+            type Digest = commonware_cryptography::$module::Digest;
 
             fn hash(parts: &[&[u8]]) -> Self::Digest {
-                crate::$module::Digest($module::hash_parts(parts))
+                commonware_cryptography::$module::Digest($module::hash_parts(parts))
             }
 
             fn hash_pair(
@@ -56,14 +56,22 @@ macro_rules! impl_hasher {
                 _: &impl Strategy,
             ) -> (Self::Digest, Self::Digest) {
                 let (a, b) = $module::hash_pair_parts(left, right);
-                (crate::$module::Digest(a), crate::$module::Digest(b))
+                (
+                    commonware_cryptography::$module::Digest(a),
+                    commonware_cryptography::$module::Digest(b),
+                )
             }
 
             fn hash_many<M: AsRef<[u8]> + Sync>(
                 messages: &[M],
                 strategy: &impl Strategy,
             ) -> Vec<Self::Digest> {
-                hash_many_bytes(messages, $lanes, strategy, $module::hash_many)
+                hash_many_bytes(
+                    messages,
+                    const { NonZeroUsize::new($lanes).unwrap() },
+                    strategy,
+                    $module::hash_many,
+                )
             }
 
             fn strided_layout($len: usize) -> Option<StridedLayout> {
@@ -86,7 +94,10 @@ macro_rules! impl_hasher {
             }
 
             fn finalize(self) -> (Self, Self::Digest) {
-                (Self::default(), crate::$module::Digest(self.0.finalize()))
+                (
+                    Self::default(),
+                    commonware_cryptography::$module::Digest(self.0.finalize()),
+                )
             }
         }
     };
@@ -97,3 +108,31 @@ impl_hasher!(
     Sha512, "SHA-512", sha512, 64, 8,
     len => strided::Width { x86_v4c: 8, arm_v9: 2 }.layout(len, 2)
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::test;
+
+    #[test]
+    fn sha256_matches_reference() {
+        test::same_digest::<Sha256, commonware_cryptography::Sha256>();
+        test::hash_strided::<Sha256>();
+
+        // NEON can interleave four streams even without Armv9.
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        assert_eq!(
+            Sha256::strided_layout(72).map(|layout| layout.width().get()),
+            commonware_simd::native::NativeNeon::new().map(|_| 4)
+        );
+        #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+        test::strided_layout::<Sha256>(72, 9);
+    }
+
+    #[test]
+    fn sha512_matches_reference() {
+        test::same_digest::<Sha512, commonware_cryptography::Sha512>();
+        test::strided_layout::<Sha512>(136, 2);
+        test::hash_strided::<Sha512>();
+    }
+}

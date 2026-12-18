@@ -12,12 +12,6 @@ use arbitrary::{Arbitrary, Unstructured};
 use commonware_parallel::{Sequential, Strategy};
 use core::{fmt::Debug, marker::PhantomData};
 
-/// Extend a CRC-32C checksum one bit at a time for differential testing.
-#[cfg(feature = "std")]
-pub fn crc32c(checksum: u32, data: &[u8]) -> u32 {
-    crate::crc32::bitwise(checksum, data)
-}
-
 /// Pick a contiguous message length biased toward the boundaries of
 /// SHA-256's specialized paths (the pair kernels at 64 and 72 bytes and the
 /// two-block fixed path limit at 119 bytes), which are harmless biases for
@@ -309,11 +303,5 @@ mod tests {
     #[test]
     fn test_fuzz_blake3() {
         test_fuzz::<Blake3>();
-    }
-
-    #[cfg(feature = "std")]
-    #[test]
-    fn test_fuzz_crc32() {
-        test_fuzz::<crate::Crc32>();
     }
 }

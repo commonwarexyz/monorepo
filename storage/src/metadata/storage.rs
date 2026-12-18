@@ -1,7 +1,7 @@
 use super::{Config, Error};
 use crate::Context;
 use commonware_codec::{Codec, Copying, FixedSize, ReadExt};
-use commonware_cryptography::{Crc32, crc32};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{
     BLOB_PAGE_SIZE, Blob, BufMut, Error as RError, Handle, IoBufMut, ReadOptions, SyncCompletion,
     WriteOptions,

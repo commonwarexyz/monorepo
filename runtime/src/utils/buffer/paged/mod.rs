@@ -52,7 +52,7 @@ use crate::{Blob, BufMut, Error, IoBuf, ReadOptions};
 #[cfg(any(test, feature = "test-utils"))]
 use crate::{Storage, WriteOptions};
 use commonware_codec::{Buf, Copying, EncodeFixed, FixedSize, Read as CodecRead, ReadExt, Write};
-use commonware_cryptography::{Crc32, crc32};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use std::num::NonZeroU16;
 
 mod cache;

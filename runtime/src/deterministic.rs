@@ -122,7 +122,8 @@ use crate::{
 #[cfg(feature = "external")]
 use crate::{Blocker, Pacer};
 use commonware_codec::Encode;
-use commonware_cryptography::{Crc32, Hasher};
+use commonware_cryptography::Hasher;
+use commonware_cryptography_crc::Crc32;
 use commonware_formatting::hex;
 use commonware_macros::select;
 use commonware_parallel::{

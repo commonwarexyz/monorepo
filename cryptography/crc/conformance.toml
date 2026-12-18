@@ -1,0 +1,3 @@
+["commonware_cryptography_crc::scheme::tests::conformance::CodecConformance<Digest>"]
+n_cases = 65536
+hash = "d0101a0688d45c8f7428b3861ed6e7e77c2ed25033cb7d6b47b3fa58148a3f18"
