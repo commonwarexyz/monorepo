@@ -1939,6 +1939,7 @@ mod tests {
     use commonware_utils::{
         NZDuration, NZU32, NonZeroDuration, TestRng, futures::AbortablePool, non_empty,
     };
+    use rstest::rstest;
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
@@ -6370,42 +6371,45 @@ mod tests {
         });
     }
 
-    #[test]
-    fn replay_restores_conflict_state() {
-        for conflicts in [false, true] {
-            deterministic::Runner::default().start(move |mut context| async move {
-                // The other three validators can notarize without our vote.
-                let (fixture, mut state) = setup_state_with(
-                    &mut context,
-                    4,
-                    0,
-                    1,
-                    5,
-                    TermLength::ONE,
-                    ViewDelta::new(0),
-                    4,
-                );
-                let view = state.current_view();
-                let round = Rnd::new(Epoch::new(1), view);
-                let proposal = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
-                let proof = build_notarization(&fixture.verifier, &fixture.schemes[1..], &proposal);
+    /// Replay must preserve a conflict between the local vote and the notarized proposal.
+    #[rstest]
+    // A matching vote leaves the certified proposal eligible for finalization.
+    #[case::matching_vote(false)]
+    // Certification cannot clear evidence of leader equivocation.
+    #[case::conflicting_vote(true)]
+    fn replay_restores_conflict_state(#[case] conflicts: bool) {
+        deterministic::Runner::default().start(move |mut context| async move {
+            // The other three validators can notarize without our vote.
+            let (fixture, mut state) = setup_state_with(
+                &mut context,
+                4,
+                0,
+                1,
+                5,
+                TermLength::ONE,
+                ViewDelta::new(0),
+                4,
+            );
+            let view = state.current_view();
+            let round = Rnd::new(Epoch::new(1), view);
+            let proposal = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
+            let proof = build_notarization(&fixture.verifier, &fixture.schemes[1..], &proposal);
 
-                // Replay the same successful certification with and without a conflicting vote.
-                let local = if conflicts {
-                    Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]))
-                } else {
-                    proposal.clone()
-                };
-                let vote = Notarize::sign(&fixture.schemes[0], local).unwrap();
-                state.replay(&Vote::Notarize(vote));
-                assert!(state.add_notarization(&proof).0);
-                state.certified(view, true);
+            // Replay the local vote before certifying the notarized proposal.
+            let local = if conflicts {
+                Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]))
+            } else {
+                proposal.clone()
+            };
+            let vote = Notarize::sign(&fixture.schemes[0], local).unwrap();
+            state.replay(&Vote::Notarize(vote));
+            assert!(state.add_notarization(&proof).0);
+            state.certified(view, true);
 
-                // Only the matching vote permits finalization.
-                let finalized = state.construct_finalize(view).map(|vote| vote.proposal);
-                assert_eq!(finalized, (!conflicts).then_some(proposal));
-            });
-        }
+            // Check which proposal, if any, the voter signs.
+            let finalized = state.construct_finalize(view).map(|vote| vote.proposal);
+            assert_eq!(finalized, (!conflicts).then_some(proposal));
+        });
     }
 
     /// Reproduces the restart equivocation trace at the state level: our
