@@ -6,12 +6,17 @@ use crate::multimmit::{
     config::{LeaderSchedule, Parameters},
     marshal::{self, Config as MarshalConfig, OpenError as MarshalOpenError, ordering_commitment},
     mocks::{FnDsa, MockBody},
+    scheme::bls12381::{self, Aggregate, Threshold},
     types::{CertificateId, TransactionBlock},
 };
 use commonware_broadcast::buffered;
-use commonware_cryptography::ed25519;
+use commonware_cryptography::{
+    bls12381::primitives::variant::{MinPk, MinSig},
+    ed25519,
+};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_p2p::simulated;
+use commonware_utils::ordered::Set;
 
 fn ordinary_committee<S: Fixture>(
     epoch: u64,
@@ -535,6 +540,39 @@ fn resume_rejects_mismatched_parameters_and_suite_confusion() {
         &c.network_keys,
     );
     assert!(!resumed.matches_committee(&other_keys));
+
+    let ids = Set::try_from(c.identities).unwrap();
+    let thresh = bls12381::Scheme::<ed25519::PublicKey, MinPk, Threshold>::deal(
+        &mut TestRng::new(8),
+        resumed.parameters(),
+        &ids,
+    )
+    .unwrap();
+    assert!(!resumed.matches_committee(&thresh.verifier));
+    let cert_verifier =
+        bls12381::Scheme::<ed25519::PublicKey, MinPk, Threshold>::certificate_verifier(
+            resumed.parameters(),
+            thresh.roster.clone(),
+            *thresh.da.public(),
+            *thresh.nullification.public(),
+        )
+        .unwrap();
+    assert_eq!(
+        thresh.signers[0].suite_keys_commitment(),
+        thresh.verifier.suite_keys_commitment()
+    );
+    assert_eq!(
+        thresh.verifier.suite_keys_commitment(),
+        cert_verifier.suite_keys_commitment()
+    );
+
+    let minsig = bls12381::Scheme::<ed25519::PublicKey, MinSig, Aggregate>::deal(
+        &mut TestRng::new(8),
+        resumed.parameters(),
+        &ids,
+    )
+    .unwrap();
+    assert!(!resumed.matches_committee(&minsig.verifier));
 
     let f512 = ordinary_committee::<FnDsa<FnDsa512>>(12, 6, vec![Participant::new(0)]);
     let mut f1024 = ordinary_committee::<FnDsa<FnDsa1024>>(12, 6, vec![Participant::new(0)]);

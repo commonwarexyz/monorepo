@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     multimmit::{
-        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa, ml_dsa},
+        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, bls12381, fn_dsa, ml_dsa},
         types::{CodecConfig, PathLimits},
     },
     types::{Epoch, Height, Round, View},
@@ -16,6 +16,10 @@ use ::arbitrary::{Arbitrary, Result as ArbitraryResult, Unstructured};
 use commonware_codec::{DecodeExt as _, types::lazy::Lazy};
 use commonware_cryptography::{
     Digest, Hasher, Sha256, Signature,
+    bls12381::{
+        certificate::threshold,
+        primitives::{ops::aggregate, variant::Variant as BlsVariant},
+    },
     certificate::{self, Signers},
     ed25519,
     sha256::Digest as Sha256Digest,
@@ -45,6 +49,50 @@ pub trait ArbitraryScheme: Scheme {
 
     /// Generates an aggregate over `terms` transcript terms.
     fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>>;
+}
+
+fn arbitrary_bls_attestation<R>(
+    u: &mut Unstructured<'_>,
+) -> ArbitraryResult<certificate::Attestation<R>>
+where
+    R: certificate::Scheme,
+    R::Signature: for<'a> Arbitrary<'a>,
+{
+    Ok(certificate::Attestation {
+        signer: u.arbitrary()?,
+        signature: Lazy::from(u.arbitrary::<R::Signature>()?),
+    })
+}
+
+impl<P, V> ArbitraryScheme for bls12381::Scheme<P, V, bls12381::Threshold>
+where
+    P: Array,
+    V: BlsVariant,
+    V::Signature: for<'a> Arbitrary<'a>,
+{
+    fn attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<Attestation<Self>> {
+        arbitrary_bls_attestation(u)
+    }
+
+    fn da_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<DaAttestation<Self>> {
+        arbitrary_bls_attestation(u)
+    }
+
+    fn nullify_attestation(u: &mut Unstructured<'_>) -> ArbitraryResult<NullifyAttestation<Self>> {
+        arbitrary_bls_attestation(u)
+    }
+
+    fn da_certificate(u: &mut Unstructured<'_>) -> ArbitraryResult<DaCertificateOf<Self>> {
+        u.arbitrary::<threshold::Certificate<V>>()
+    }
+
+    fn nullification(u: &mut Unstructured<'_>) -> ArbitraryResult<NullificationOf<Self>> {
+        u.arbitrary::<threshold::Certificate<V>>()
+    }
+
+    fn aggregate(u: &mut Unstructured<'_>, _: usize) -> ArbitraryResult<AggregateOf<Self>> {
+        Ok(Lazy::from(u.arbitrary::<aggregate::Signature<V>>()?))
+    }
 }
 
 fn arbitrary_signature<T: Signature>(u: &mut Unstructured<'_>) -> ArbitraryResult<Lazy<T>> {

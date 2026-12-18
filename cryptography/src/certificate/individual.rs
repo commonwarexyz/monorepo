@@ -416,7 +416,7 @@ where
             positions.push(position);
             offsets.push(entries.len());
         }
-        let invalid = bisect_ranges(positions.len(), |range| {
+        let invalid = bisect_ranges(positions.len(), false, |_, range| {
             K::PublicKey::verify_batch(
                 rng,
                 &entries[offsets[range.start]..offsets[range.end]],
@@ -2292,6 +2292,7 @@ macro_rules! certificate_tests {
                         schemes: &schemes,
                         verifier: &verifier,
                         subject: indexed_subject,
+                        additive: false,
                     }
                     .run();
                 }

@@ -75,7 +75,7 @@ Protocol terms follow the specification.
   and its producer forms receipts.
 - **Receipt:** a DA certificate counting at least `n - f` signers, which a payment chain's producer
   assembles after the block's `n - 2f` certificate. It needs DA certificates that reveal their
-  signers, as FN-DSA and ML-DSA do.
+  signers, as FN-DSA, ML-DSA, and the aggregate BLS DA role do.
 - **Network plane:** one of the engine's network channels, distinct from a chain plane.
 
 ## Canonical state
@@ -570,8 +570,16 @@ Core checks for the following conflicts from the same participant:
 - two different vote bodies for the same view, or a vote and novote for the same view;
 - two DA shares from the same participant for different headers at one chain and height.
 
-FN-DSA and ML-DSA certificates list each signer's signature. Applications that need evidence of
-participation should retain the corresponding attestations.
+FN-DSA and ML-DSA certificates list each signer's signature. With BLS multisignatures, two
+colluding participants can register opposite keys even when both prove possession. Listing them on
+the same subject contributes zero to the aggregate. Anyone can
+add or remove the pair or change its shared subject without changing the signature. Under the
+roster assumptions, the aggregate still binds every honest participant to its subject. Conflicting
+verified claims therefore identify a faulty participant. Core can quarantine a colluder even if
+it never signed the messages in the transcript.
+
+Applications that need to prove which messages a participant signed must retain and verify
+individual attestations.
 
 DA ingress normally uses structural checks because quorum recovery authenticates the shares
 as a batch. When a possible DA equivocation appears, the verification worker checks both shares

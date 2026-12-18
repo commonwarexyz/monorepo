@@ -23,7 +23,7 @@ pub use attached::{
 pub use body::MockBody;
 pub use committee::{Committee, CommitteeBuilder};
 pub use finality::{finality_fact, placement};
-pub use keys::{Fixture, FnDsa, MlDsa, Mock};
+pub use keys::{Bls, Fixture, FnDsa, MlDsa, Mock};
 pub use recording::{RecordingRelay, RecordingReporter};
 
 /// Namespace for committees built without an explicit one.

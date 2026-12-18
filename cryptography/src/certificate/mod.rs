@@ -339,7 +339,7 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// a call of `all_valid`.
 pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
     let mut valid = vec![true; items.len()];
-    for index in bisect_ranges(items.len(), |range| all_valid(&items[range])) {
+    for index in bisect_ranges(items.len(), false, |_, range| all_valid(&items[range])) {
         valid[index] = false;
     }
     valid
@@ -670,22 +670,32 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///
 /// # Signer Attribution
 ///
+/// A signature list authenticates each listed signature individually.
+/// An additive aggregate authenticates the combined equation. For example, two BLS keys
+/// can sum to zero even if both have valid proofs of possession. When listed on the same
+/// subject, the pair contributes nothing to the aggregate. Anyone can add or remove
+/// that pair or change its shared subject without changing the signature.
+///
 /// Under the scheme's key registration assumptions, an aggregate binds each honest
-/// signer to its subject. Schemes that list signatures authenticate each listed
-/// signature individually. Other schemes may authenticate only the combined
-/// aggregate. Callers that need evidence of individual participation must retain
-/// and verify the corresponding attestation.
+/// signer to its subject. Callers that need evidence of an individual signer's
+/// participation must retain and verify that signer's attestation.
 ///
 /// # Known Attestations
 ///
 /// A [`Term`] may carry an attestation the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), signer, and subject.
-/// Schemes that list signatures skip verification of a listed signature equal to the
-/// known one and verify any other. A claim whose known attestation names another
-/// signer or carries a malformed signature is invalid.
+/// Schemes with unique, additive signatures subtract it from the aggregate, and an aggregate
+/// whose terms are all known must reduce to the identity. Schemes that list signatures skip
+/// verifying a listed signature equal to the known one and verify any other. A claim whose
+/// known attestation names another signer or carries a malformed signature is invalid.
 ///
-/// Verify each input independently before reusing it as [`Term::known`]. The verdict
-/// must be the same for every subset of verified inputs.
+/// Errors in the individual inputs to [`aggregate`](Self::aggregate) can cancel, so verify
+/// each input independently before reusing it as [`Term::known`]. The verdict must be the
+/// same for every subset of verified inputs.
+///
+/// A scheme may exclude the identity from its aggregate encoding even when valid
+/// signatures cancel. This restriction applies to the original aggregate. Subtracting
+/// known attestations can legitimately leave an identity remainder.
 ///
 /// # Example
 ///
@@ -2908,6 +2918,21 @@ mod tests {
             use ::core::prelude::rust_2021::*;
 
             crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
+
+        #[cfg(feature = "bls12381")]
+        mod bls12381_multisig {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_bls12381_multisig!(
+                EmptySubject,
+                EmptyNamespace,
+                commonware_utils::N3f1
+            );
         }
 
         mod secp256r1 {

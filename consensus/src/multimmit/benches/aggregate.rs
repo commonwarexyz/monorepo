@@ -2,10 +2,14 @@
 
 use super::common::{Fixture, MultimmitScheme, PARTICIPANTS, Workload, bench_strategies};
 use commonware_consensus::multimmit::{
-    mocks::{Fixture as Suite, FnDsa, MlDsa},
+    mocks::{Bls, Fixture as Suite, FnDsa, MlDsa},
     types::{Lqc, Vqc},
 };
-use commonware_cryptography::{Sha256, sha256::Digest};
+use commonware_cryptography::{
+    Sha256,
+    bls12381::primitives::variant::{MinPk, MinSig},
+    sha256::Digest,
+};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::Strategy;
 use commonware_utils::TestRng;
@@ -80,6 +84,8 @@ fn register<S: Suite>(c: &mut Criterion, suite: &str, variant: &str) {
 }
 
 fn bench_aggregate(c: &mut Criterion) {
+    register::<Bls<MinPk>>(c, "bls12381", "minpk");
+    register::<Bls<MinSig>>(c, "bls12381", "minsig");
     register::<FnDsa>(c, "fn_dsa", "fn_dsa_512");
     register::<FnDsa<FnDsa1024>>(c, "fn_dsa", "fn_dsa_1024");
     register::<MlDsa>(c, "ml_dsa", "ml_dsa_65");

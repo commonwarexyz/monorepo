@@ -22,19 +22,22 @@ use crate::{
             },
         },
         mocks::{
-            Committee, Fixture, FnDsa, MlDsa, RecordingReporter,
+            Bls, Committee, Fixture, FnDsa, MlDsa, RecordingReporter,
             cluster::{
                 BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, page_cache,
                 start_network,
             },
         },
+        scheme::bls12381::Aggregate,
         types::{Activity, ClosingReport, Context as BlockContext, PaymentReport, ReportBase},
     },
     types::{Epoch, Height, Participant, View},
 };
 use bytes::Bytes;
 use commonware_codec::Encode as _;
-use commonware_cryptography::{Digestible as _, Sha256, Signer as _, ed25519};
+use commonware_cryptography::{
+    Digestible as _, Sha256, Signer as _, bls12381::primitives::variant::MinPk, ed25519,
+};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_p2p::simulated::{Link, Oracle};
 use commonware_parallel::Sequential;
@@ -450,6 +453,11 @@ fn offline_validator_catches_up_across_fn_dsa_parameter_changes() {
 #[test]
 fn offline_validator_catches_up_across_fn_dsa_and_ml_dsa() {
     catch_up::<MlDsa>();
+}
+
+#[test]
+fn offline_validator_catches_up_across_fn_dsa_and_bls() {
+    catch_up::<Bls<MinPk, Aggregate>>();
 }
 
 fn catch_up<Alternate: Fixture>() {

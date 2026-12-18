@@ -3,13 +3,17 @@
 //! Values come from the [`Arbitrary`] implementations and decode under their fixed codec profile.
 
 use super::{arbitrary::codec_config, *};
-use crate::multimmit::mocks::{FnDsa, MlDsa, MockBody};
+use crate::multimmit::mocks::{Bls, FnDsa, MlDsa, MockBody};
 use ::arbitrary::Arbitrary;
 use commonware_codec::{
     Decode, Encode, Read,
     conformance::{CodecConformance, generate_value},
 };
-use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Sha256,
+    bls12381::primitives::variant::{MinPk, MinSig},
+    sha256::Digest as Sha256Digest,
+};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use core::fmt::Debug;
 
@@ -55,6 +59,58 @@ codec_cases!(config => {
     EpochGenesis<Sha256Digest> => (config, 128),
     TransactionBlockHeader<Sha256Digest> => ((), 128),
     TransactionBlock<Sha256, MockBody> => ((), 128),
+    Attestation<Bls<MinSig>> => ((), 128),
+    DaAttestation<Bls<MinSig>> => ((), 128),
+    NullifyAttestation<Bls<MinSig>> => ((), 128),
+    SignedTransactionBlock<Bls<MinSig>, Sha256Digest> => ((), 128),
+    DaVote<Bls<MinSig>, Sha256Digest> => ((), 128),
+    DaCertificate<Bls<MinSig>, Sha256Digest> => (config, 128),
+    Anchor<Bls<MinSig>, Sha256Digest> => (config, 128),
+    ChainProposal<Bls<MinSig>, Sha256Digest> => ((ChainId::new(0), config), 128),
+    LeaderBlock<Bls<MinSig>, Sha256Digest> => (config, 128),
+    SignedLeaderBlock<Bls<MinSig>, Sha256Digest> => (config, 128),
+    Vote<Bls<MinSig>, Sha256Digest> => (config, 128),
+    NoVote<Bls<MinSig>> => ((), 128),
+    Nullify<Bls<MinSig>> => ((), 128),
+    ViewMessage<Bls<MinSig>, Sha256Digest> => (config, 128),
+    Nullification<Bls<MinSig>> => (config, 128),
+    Vqc<Bls<MinSig>, Sha256Digest> => (config, 128),
+    Lqc<Bls<MinSig>, Sha256Digest> => (config, 128),
+    ReportBase<Bls<MinSig>, Sha256Digest> => (config, 128),
+    PaymentReport<Bls<MinSig>, Sha256Digest> => ((config, config.pipeline_window()), 128),
+    ClosingReport<Bls<MinSig>, Sha256Digest> => (
+        ClosingReportConfig {
+            codec: config,
+            windows: vec![config.pipeline_window(); config.chains()],
+        },
+        128
+    ),
+    Attestation<Bls<MinPk>> => ((), 128),
+    DaAttestation<Bls<MinPk>> => ((), 128),
+    NullifyAttestation<Bls<MinPk>> => ((), 128),
+    SignedTransactionBlock<Bls<MinPk>, Sha256Digest> => ((), 128),
+    DaVote<Bls<MinPk>, Sha256Digest> => ((), 128),
+    DaCertificate<Bls<MinPk>, Sha256Digest> => (config, 128),
+    Anchor<Bls<MinPk>, Sha256Digest> => (config, 128),
+    ChainProposal<Bls<MinPk>, Sha256Digest> => ((ChainId::new(0), config), 128),
+    LeaderBlock<Bls<MinPk>, Sha256Digest> => (config, 128),
+    SignedLeaderBlock<Bls<MinPk>, Sha256Digest> => (config, 128),
+    Vote<Bls<MinPk>, Sha256Digest> => (config, 128),
+    NoVote<Bls<MinPk>> => ((), 128),
+    Nullify<Bls<MinPk>> => ((), 128),
+    ViewMessage<Bls<MinPk>, Sha256Digest> => (config, 128),
+    Nullification<Bls<MinPk>> => (config, 128),
+    Vqc<Bls<MinPk>, Sha256Digest> => (config, 128),
+    Lqc<Bls<MinPk>, Sha256Digest> => (config, 128),
+    ReportBase<Bls<MinPk>, Sha256Digest> => (config, 128),
+    PaymentReport<Bls<MinPk>, Sha256Digest> => ((config, config.pipeline_window()), 128),
+    ClosingReport<Bls<MinPk>, Sha256Digest> => (
+        ClosingReportConfig {
+            codec: config,
+            windows: vec![config.pipeline_window(); config.chains()],
+        },
+        128
+    ),
     Attestation<FnDsa<FnDsa1024>> => ((), 128),
     DaAttestation<FnDsa<FnDsa1024>> => ((), 128),
     NullifyAttestation<FnDsa<FnDsa1024>> => ((), 128),

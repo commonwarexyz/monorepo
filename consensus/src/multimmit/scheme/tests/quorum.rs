@@ -115,6 +115,115 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
     );
 }
 
+#[test]
+fn one_share_nullifications_work_for_fault_free_committees() {
+    fn check<S: Suite>(participants: u32) {
+        let committee = Committee::<S>::builder(SEED, participants).build();
+        assert_eq!(committee.codec().nullification_quorum(), 1);
+        let proof = committee.nullification(View::new(1));
+        assert!(
+            committee
+                .verifier
+                .verify_nullification(&mut test_rng(), &proof, &Sequential)
+        );
+    }
+
+    for participants in [1, 2, 5] {
+        check::<Bls<MinPk>>(participants);
+        check::<Bls<MinSig>>(participants);
+        check::<Bls<MinPk, bls12381::Aggregate>>(participants);
+        check::<Bls<MinSig, bls12381::Aggregate>>(participants);
+    }
+}
+
+#[test]
+fn bls12381_runs_payment_epochs_only_with_aggregate_da() {
+    fn check<V: Variant>() {
+        let (_, identities) = identities();
+        let ordinary = parameters(false);
+        let payments = parameters(true);
+        let mut rng = TestRng::new(SEED);
+        // Threshold DA certificates hide their signers, so they cannot form receipts.
+        assert!(
+            bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Threshold>::deal(
+                &mut rng,
+                &ordinary,
+                &identities
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Threshold>::deal(
+                &mut rng,
+                &payments,
+                &identities
+            ),
+            Err(Error::Receipts)
+        ));
+        let dealt = bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Threshold>::deal(
+            &mut rng,
+            &ordinary,
+            &identities,
+        )
+        .unwrap();
+        assert_eq!(
+            bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Threshold>::verifier(
+                &payments,
+                dealt.roster.clone(),
+                dealt.da.clone(),
+                dealt.nullification.clone(),
+            )
+            .unwrap_err(),
+            Error::Receipts
+        );
+        assert_eq!(
+            bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Threshold>::certificate_verifier(
+                &payments,
+                dealt.roster.clone(),
+                *dealt.da.public(),
+                *dealt.nullification.public(),
+            )
+            .unwrap_err(),
+            Error::Receipts
+        );
+
+        // Aggregate DA certificates run either epoch, from the ordinary roster and the
+        // nullification sharing alone.
+        for parameters in [&ordinary, &payments] {
+            let dealt = bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Aggregate>::deal(
+                &mut rng,
+                parameters,
+                &identities,
+            )
+            .unwrap();
+            assert_eq!(dealt.signers.len(), PARTICIPANTS as usize);
+            assert!(
+                bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Aggregate>::certificate_verifier(
+                    parameters,
+                    dealt.roster.clone(),
+                    *dealt.nullification.public(),
+                )
+                .is_ok()
+            );
+            // A nullification sharing of the wrong threshold is rejected.
+            let wrong = bls12381::deal_sharing::<V>(&mut rng, PARTICIPANTS, 2);
+            assert_eq!(
+                bls12381::Scheme::<Ed25519PublicKey, V, bls12381::Aggregate>::verifier(
+                    parameters,
+                    dealt.roster,
+                    wrong.sharing,
+                )
+                .unwrap_err(),
+                Error::Sharing
+            );
+        }
+    }
+    check::<MinPk>();
+    check::<MinSig>();
+}
+
+/// Checks that an attributable suite forms receipts from exactly `n - f` votes, and that a receipt
+/// verifies as a certificate while a certificate below `n - f` signers is no receipt.
 fn receipts_count_n_minus_f_signers<S: Suite>() {
     let committee = Committee::<S>::builder(SEED, PARTICIPANTS)
         .namespace(NAMESPACE)
@@ -189,9 +298,48 @@ fn receipts_count_n_minus_f_signers<S: Suite>() {
 #[test]
 fn attributable_suites_form_receipts_from_n_minus_f_votes() {
     receipts_count_n_minus_f_signers::<Mock>();
+    receipts_count_n_minus_f_signers::<Bls<MinPk, bls12381::Aggregate>>();
+    receipts_count_n_minus_f_signers::<Bls<MinSig, bls12381::Aggregate>>();
     receipts_count_n_minus_f_signers::<MlDsa>();
     receipts_count_n_minus_f_signers::<FnDsa>();
     receipts_count_n_minus_f_signers::<FnDsa<FnDsa1024>>();
+}
+
+/// Checks that a suite with threshold DA certificates neither forms nor recognizes receipts.
+fn threshold_suites_form_no_receipts<S: Suite>() {
+    let committee = Committee::<S>::builder(SEED, PARTICIPANTS)
+        .namespace(NAMESPACE)
+        .build();
+    let header = committee.transaction_header(ChainId::new(0), digest(b"commitment", 0));
+    let votes = committee
+        .signers
+        .iter()
+        .map(|signer| signer.sign_da_vote(header.clone()).unwrap())
+        .collect::<Vec<_>>();
+    let mut rng = test_rng();
+    let verifier = &committee.verifier;
+    let receipt_quorum = verifier.receipt_quorum();
+    assert_eq!(
+        verifier
+            .assemble_receipt(&mut rng, &votes[..receipt_quorum], &Sequential)
+            .unwrap_err(),
+        Error::Receipts
+    );
+    let certificate = verifier
+        .assemble_da_certificate(
+            &mut rng,
+            &votes[..committee.codec().da_quorum()],
+            &Sequential,
+        )
+        .unwrap();
+    assert_eq!(verifier.da_signers(certificate.certificate()), None);
+    assert!(!verifier.verify_receipt(&mut rng, &certificate, &Sequential));
+}
+
+#[test]
+fn threshold_suites_form_no_receipts_for_both_variants() {
+    threshold_suites_form_no_receipts::<Bls<MinPk>>();
+    threshold_suites_form_no_receipts::<Bls<MinSig>>();
 }
 
 #[test]

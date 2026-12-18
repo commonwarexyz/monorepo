@@ -4,7 +4,7 @@
 //! verified for a malformed artifact. Every check names the artifact that contributed it, and a
 //! failing check fails exactly that artifact.
 
-use super::{Generic, transcript::Entry};
+use super::{Generic, Role, transcript::Entry};
 use crate::{
     Epochable, Viewable,
     multimmit::{
@@ -166,7 +166,10 @@ impl<S: Scheme> Generic<S> {
         vote: &'k DaVote<S, D>,
     ) -> Option<Checks<'k, S>> {
         let header = vote.header();
-        if self.ensure_header(header).is_err() || !self.known_signer(vote.signer()) {
+        if self.da().is_none()
+            || self.ensure_header(header).is_err()
+            || !self.known_signer(vote.signer())
+        {
             return None;
         }
         Some(Checks::da(RoleCheck::Attestation(
@@ -221,7 +224,7 @@ impl<S: Scheme> Generic<S> {
 
     pub(super) fn nullify_checks<'k>(&self, nullify: &'k Nullify<S>) -> Option<Checks<'k, S>> {
         self.ensure_epoch(nullify.round().epoch()).ok()?;
-        if !self.known_signer(nullify.signer()) {
+        if self.nullify().is_none() || !self.known_signer(nullify.signer()) {
             return None;
         }
         Some(Checks::nullify(RoleCheck::Attestation(
@@ -527,14 +530,15 @@ type Group<'c, R, T> = (&'c T, Vec<(usize, &'c Attestation<R>)>);
 /// signers; a repeated signer is verified on its own so that a forgery attributed to a signer
 /// never fails another artifact's valid attestation by that signer.
 /// Each role returns one verdict per certificate.
-fn verify_role<R, T, G>(
-    role: &R,
+fn verify_role<R, V, T, G>(
+    role: &Role<R, V>,
     rng: &mut G,
     checks: &[(usize, &RoleCheck<'_, R, T>)],
     valid: &mut [bool],
     strategy: &impl Strategy,
 ) where
     R: for<'a> certificate::Scheme<Subject<'a, RoleDigest> = &'a T>,
+    V: for<'a> certificate::Verifier<Subject<'a, RoleDigest> = &'a T, Certificate = R::Certificate>,
     for<'a> &'a T: Subject,
     G: CryptoRng,
 {
@@ -557,6 +561,7 @@ fn verify_role<R, T, G>(
     }
 
     for (subject, attestations) in groups {
+        let role = role.full().expect("share checks require a full role");
         let mut signers = HashSet::with_capacity(attestations.len());
         let (batch, repeated): (Vec<_>, Vec<_>) = attestations
             .into_iter()
@@ -592,7 +597,12 @@ fn verify_role<R, T, G>(
     if certificates.is_empty() {
         return;
     }
-    let verdicts = role.verify_certificates::<_, RoleDigest>(rng, &certificates, strategy);
+    let verdicts = match role {
+        Role::Full(role) => role.verify_certificates::<_, RoleDigest>(rng, &certificates, strategy),
+        Role::Certificates(verifier) => {
+            verifier.verify_certificates::<_, RoleDigest>(rng, &certificates, strategy)
+        }
+    };
     assert_eq!(verdicts.len(), certificates.len());
     let owners = checks
         .iter()

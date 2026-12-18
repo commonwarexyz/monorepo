@@ -117,7 +117,7 @@ impl<S: Scheme> Generic<S> {
         verification: SignatureVerification,
         strategy: &impl Strategy,
     ) -> Result<DaCertificate<S, D>, Error> {
-        let da = self.da();
+        let da = self.da().ok_or(Error::SharingUnavailable)?;
         if votes.len() != quorum {
             return Err(Error::Quorum);
         }
@@ -203,7 +203,7 @@ impl<S: Scheme> Generic<S> {
         votes: &[DaVote<S, D>],
         strategy: &impl Strategy,
     ) -> Result<Vec<Participant>, Error> {
-        let da = self.da();
+        let da = self.da().ok_or(Error::SharingUnavailable)?;
         let header = votes.first().ok_or(Error::Quorum)?.header();
         let verification = certificate::Scheme::verify_attestations::<_, RoleDigest, _>(
             da,
@@ -238,7 +238,7 @@ impl<S: Scheme> Generic<S> {
             verification: SignatureVerification,
             strategy: &impl Strategy,
         ) -> Result<Nullification<S>, Error> {
-            let nullify = self.nullify();
+            let nullify = self.nullify().ok_or(Error::SharingUnavailable)?;
             if shares.len() != self.codec_config().nullification_quorum() {
                 return Err(Error::Quorum);
             }
