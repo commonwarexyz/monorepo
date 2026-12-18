@@ -222,8 +222,9 @@ where
     /// Certified root for the consensus engine.
     pub floor: Floor<S, D>,
 
-    /// Number of views per voter journal section. We recommend `1024` for new journals.
-    /// Set this to `1` for one file per view.
+    /// Number of views per [voter journal file](crate::simplex#persistence).
+    ///
+    /// We recommend `NZU64!(1024)` for new journals. Use `NZU64!(1)` for one file per view.
     ///
     /// Keep this value fixed for the life of a batched [partition](Self::partition).
     /// Startup rejects records whose section does not match `view / views_per_section`.
