@@ -706,6 +706,8 @@ impl<
             };
         }
 
+        // A successful verdict needs the original proof for the report. A newer
+        // notarization can displace it while the application decides.
         let notarization = if let Some(n) = recent {
             n
         } else {
