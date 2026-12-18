@@ -44,6 +44,7 @@ impl<S: Scheme> Generic<S> {
             self.ensure_epoch(subject.epoch())?;
             let attestation = self
                 .da()
+                .ok_or(Error::VerifierOnly)?
                 .sign::<RoleDigest>(&subject)
                 .ok_or(Error::VerifierOnly)?;
             Ok(DaVote::new(header, attestation))
@@ -86,6 +87,7 @@ impl<S: Scheme> Generic<S> {
             self.ensure_epoch(round.epoch())?;
             let attestation = self
                 .nullify()
+                .ok_or(Error::VerifierOnly)?
                 .sign::<RoleDigest>(&NullifySubject::new(round))
                 .ok_or(Error::VerifierOnly)?;
             Ok(Nullify::new(round, attestation)?)

@@ -31,7 +31,7 @@ fn header(epoch: Epoch, chain: u32, height: u64, marker: &[u8]) -> TransactionBl
     .unwrap()
 }
 
-fn leader(round: Round, marker: &[u8]) -> LeaderBlock<FnDsa<FnDsa1024>, Digest> {
+fn leader(round: Round, marker: &[u8]) -> LeaderBlock<Bls<MinSig>, Digest> {
     let chain = ChainId::new(0);
     LeaderBlock::new(
         round,
@@ -149,6 +149,9 @@ fn every_subject_kind_signs_under_its_own_namespace() {
         assert_eq!(namespace, expected);
         assert!(distinct.insert(namespace.to_vec()));
     }
+    // Registration proofs sign under their own namespace, bound to the registering identity.
+    assert_eq!(derived.registration(b"id"), b"base_PROOF_OF_KNOWLEDGEid");
+    assert!(!distinct.contains(&derived.registration(b"")));
 }
 
 #[test]

@@ -6,7 +6,11 @@ use super::suite::{self, Ledger};
 use crate::{
     multimmit::{
         config::{Parameters, Protocol},
-        scheme::{Generic, Scheme, fn_dsa, ml_dsa},
+        scheme::{
+            Generic, Scheme,
+            bls12381::{self, Aggregate, Threshold},
+            fn_dsa, ml_dsa,
+        },
         types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
     },
     types::{Epoch, Height},
@@ -14,6 +18,7 @@ use crate::{
 use commonware_codec::{DecodeExt as _, FixedSize as _};
 use commonware_cryptography::{
     Hasher, Sha256, Signer,
+    bls12381::primitives::variant::Variant,
     certificate::{Signers, individual::Certificate},
     ed25519,
     sha256::Digest as Sha256Digest,
@@ -24,6 +29,9 @@ use commonware_utils::{
     ordered::{BiMap, Set},
 };
 use std::sync::Arc;
+
+/// The BLS12-381 multisig suite over Ed25519 identities, with the DA role `R`.
+pub type Bls<V, R = Threshold> = bls12381::Scheme<ed25519::PublicKey, V, R>;
 
 /// The FN-DSA suite over Ed25519 identities, with the FN-DSA parameter set `V`.
 pub type FnDsa<V = commonware_cryptography_fn_dsa::FnDsa512> =
@@ -70,6 +78,30 @@ pub(crate) fn signing_keys<K: Signer>(
     )
     .expect("signing keys are unique");
     (keys, participants)
+}
+
+impl<V: Variant> Fixture for Bls<V, Threshold> {
+    fn committee(
+        rng: &mut TestRng,
+        parameters: &Arc<Parameters>,
+        network_keys: &[ed25519::PrivateKey],
+    ) -> (Vec<Generic<Self>>, Generic<Self>) {
+        let dealt = Self::deal(rng, parameters, &identities(network_keys))
+            .expect("mock committee material is consistent");
+        (dealt.signers, dealt.verifier)
+    }
+}
+
+impl<V: Variant> Fixture for Bls<V, Aggregate> {
+    fn committee(
+        rng: &mut TestRng,
+        parameters: &Arc<Parameters>,
+        network_keys: &[ed25519::PrivateKey],
+    ) -> (Vec<Generic<Self>>, Generic<Self>) {
+        let dealt = Self::deal(rng, parameters, &identities(network_keys))
+            .expect("mock committee material is consistent");
+        (dealt.signers, dealt.verifier)
+    }
 }
 
 macro_rules! individual_fixture {

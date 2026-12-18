@@ -344,6 +344,9 @@ impl Scheme for Counting {
     type Da = Counted<fn_dsa::da::Scheme<Ed25519PublicKey, FnDsa512>>;
     type Nullify = Counted<fn_dsa::nullify::Scheme<Ed25519PublicKey, FnDsa512>>;
 
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
+
     fn da_certificate_config(participants: usize) -> usize {
         participants
     }
@@ -352,7 +355,7 @@ impl Scheme for Counting {
         participants
     }
 
-    fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+    fn da_signers(_: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers().count())
     }
 
@@ -419,7 +422,7 @@ impl Suite for Counting {
 
 /// Returns how many checks `scheme`'s roles have performed.
 fn checks(scheme: &Generic<Counting>) -> usize {
-    scheme.ordinary().checks() + scheme.da().checks() + scheme.nullify().checks()
+    scheme.ordinary().checks() + scheme.da().unwrap().checks() + scheme.nullify().unwrap().checks()
 }
 
 /// Every artifact kind, built for an epoch other than the fixture's with the same keys.

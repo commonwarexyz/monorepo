@@ -17,8 +17,11 @@
 //! A role can only sign its own subject type, and every subject kind signs under its own
 //! namespace, so a signature of one role never verifies as another. A [`Scheme`] names one
 //! scheme per role, and [`Generic`] implements Multimmit's structural checks, signing,
-//! verification, and assembly once over any such suite. The [FN-DSA](fn_dsa) and [ML-DSA](ml_dsa)
-//! suites use one key per participant for all three roles and list one signature per signer.
+//! verification, and assembly once over any such suite. The concrete suites are:
+//!
+//! - [`fn_dsa`] and [`ml_dsa`] list one signature per signer.
+//! - [`bls12381`] aggregates ordinary signatures and uses threshold signatures for
+//!   nullifications. Its DA role can use either threshold or multisignatures.
 //!
 //! # Receipts
 //!
@@ -26,7 +29,9 @@
 //! certificate whose signers it can count (see
 //! [`Parameters::payment_chain`](crate::multimmit::config::Parameters::payment_chain)). Threshold
 //! certificates hide their signers, so an epoch with payments needs a suite whose DA role is
-//! attributable. [`Scheme::da_signers`] counts a certificate's signers.
+//! attributable. Both [`fn_dsa`] and [`ml_dsa`] list signers. The BLS [`bls12381::Aggregate`] DA
+//! role aggregates ordinary-key signatures with a signer bitmap (the specification's
+//! one-signature-scheme variant). [`Scheme::da_signers`] counts a certificate's signers.
 //!
 //! # Namespaces
 //!
@@ -79,6 +84,7 @@ use commonware_utils::{Array, Faults, N5f1, union};
 use core::{fmt::Debug, hash::Hash};
 use num_traits::ToPrimitive;
 
+pub mod bls12381;
 pub mod fn_dsa;
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz;
@@ -102,6 +108,7 @@ const DA_VOTE_SUFFIX: &[u8] = b"_DA_VOTE";
 const VOTE_SUFFIX: &[u8] = b"_VOTE";
 const NOVOTE_SUFFIX: &[u8] = b"_NOVOTE";
 const NULLIFY_SUFFIX: &[u8] = b"_NULLIFY";
+const PROOF_OF_KNOWLEDGE_SUFFIX: &[u8] = b"_PROOF_OF_KNOWLEDGE";
 
 /// Pre-computed namespaces for Multimmit's signed subjects.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +125,8 @@ pub struct Namespace {
     pub novote: Vec<u8>,
     /// Namespace for nullification shares and certificates.
     pub nullify: Vec<u8>,
+    /// Namespace for ordinary-key registration proofs.
+    pub proof_of_knowledge: Vec<u8>,
 }
 
 impl Namespace {
@@ -130,7 +139,16 @@ impl Namespace {
             vote: union(namespace, VOTE_SUFFIX),
             novote: union(namespace, NOVOTE_SUFFIX),
             nullify: union(namespace, NULLIFY_SUFFIX),
+            proof_of_knowledge: union(namespace, PROOF_OF_KNOWLEDGE_SUFFIX),
         }
+    }
+
+    /// Returns the namespace an ordinary-key registration proof for `identity` signs under.
+    ///
+    /// Binding the proof to the identity key stops one participant from registering another's
+    /// ordinary key as its own.
+    pub(crate) fn registration(&self, identity: &[u8]) -> Vec<u8> {
+        union(&self.proof_of_knowledge, identity)
     }
 }
 
@@ -360,7 +378,8 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 /// # Security
 ///
 /// - [`Self::Ordinary`] aggregates attestations over different subjects, so its keys must be
-///   registered in a way that rules out rogue-key aggregates.
+///   registered in a way that rules out rogue-key aggregates (for example with the proofs
+///   [`bls12381::Roster`] verifies).
 /// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at `2f + 1`.
 pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The name identifying each participant in the roster.
@@ -383,6 +402,20 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
             Subject<'a, RoleDigest> = &'a NullifySubject,
         >;
 
+    /// Verifies complete DA certificates without requiring the ability to check shares.
+    type DaVerifier: for<'a> Verifier<
+            Faults = Available,
+            Certificate = DaCertificateOf<Self>,
+            Subject<'a, RoleDigest> = &'a DaSubject,
+        >;
+
+    /// Verifies complete nullifications without requiring the ability to check shares.
+    type NullifyVerifier: for<'a> Verifier<
+            Faults = NullifyFaults,
+            Certificate = NullificationOf<Self>,
+            Subject<'a, RoleDigest> = &'a NullifySubject,
+        >;
+
     /// Returns the decoding configuration of a DA certificate in a committee of `participants`.
     fn da_certificate_config(participants: usize) -> <DaCertificateOf<Self> as Read>::Cfg;
 
@@ -392,8 +425,8 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Returns how many distinct signers a DA certificate aggregates, or `None` when the suite's
     /// DA certificates do not reveal their signers (threshold signatures).
     ///
-    /// The count is read without verifying the certificate.
-    fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
+    /// The count is read without verifying the certificate. Only a full role supplies `da`.
+    fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 
     /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
     ///

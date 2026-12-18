@@ -3,7 +3,7 @@
 use crate::{
     multimmit::{
         fuzz::ByteSchedule,
-        mocks::{Committee, Fixture, FnDsa, MlDsa},
+        mocks::{Bls, Committee, Fixture, FnDsa, MlDsa},
         scheme::Verified,
         types::{
             Artifact, DigestedLeader, Extension, LeaderBlock, Lqc, PathLimits, Position,
@@ -12,7 +12,11 @@ use crate::{
     },
     types::{Participant, View},
 };
-use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
+use commonware_cryptography::{
+    Hasher, Sha256,
+    bls12381::primitives::variant::{MinPk, MinSig},
+    sha256::Digest,
+};
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_parallel::Sequential;
 use commonware_utils::{TestRng, test_rng};
@@ -25,6 +29,8 @@ fn committee<S: Fixture>() -> Committee<S> {
 }
 
 thread_local! {
+    static BLS_MIN_PK: Committee<Bls<MinPk>> = committee();
+    static BLS_MIN_SIG: Committee<Bls<MinSig>> = committee();
     static ML_DSA_65: Committee<MlDsa> = committee();
     static FN_DSA_512: Committee<FnDsa> = committee();
     static FN_DSA_1024: Committee<FnDsa<FnDsa1024>> = committee();
@@ -37,7 +43,9 @@ pub(crate) fn exercise(input: &[u8]) {
         crate::multimmit::epoch::fuzz::exercise(input);
         return;
     }
-    match selector % 2 {
+    match selector % 4 {
+        1 => BLS_MIN_PK.with(|committee| campaign(committee, input)),
+        2 => BLS_MIN_SIG.with(|committee| campaign(committee, input)),
         0 => FN_DSA_512.with(|committee| campaign(committee, input)),
         _ => FN_DSA_1024.with(|committee| campaign(committee, input)),
     }

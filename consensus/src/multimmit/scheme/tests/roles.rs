@@ -153,6 +153,8 @@ where
 
 #[test]
 fn signatures_never_verify_across_roles_or_kinds_for_every_suite() {
+    signatures_never_verify_across_roles_or_kinds::<Bls<MinPk>>();
+    signatures_never_verify_across_roles_or_kinds::<Bls<MinSig>>();
     signatures_never_verify_across_roles_or_kinds::<MlDsa>();
     signatures_never_verify_across_roles_or_kinds::<FnDsa>();
     signatures_never_verify_across_roles_or_kinds::<FnDsa<FnDsa1024>>();

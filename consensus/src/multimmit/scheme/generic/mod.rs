@@ -82,12 +82,30 @@ pub enum Error {
     /// A protocol object failed structural validation.
     #[error(transparent)]
     Types(#[from] TypesError),
+    /// The roster was verified under another namespace.
+    #[error("roster namespace mismatch")]
+    Namespace,
     /// The roster does not have exactly one entry per committee participant.
     #[error("roster size does not match the committee")]
     Participants,
+    /// Two roster entries share an identity or an ordinary key.
+    #[error("duplicate roster entry")]
+    DuplicateParticipant,
+    /// An ordinary public key or its registration proof is invalid.
+    #[error("invalid proof of knowledge")]
+    ProofOfKnowledge,
+    /// A threshold sharing has the wrong size or threshold, or a zero or repeated key.
+    #[error("invalid threshold sharing")]
+    Sharing,
+    /// The DA and nullification sharings share a group identity.
+    #[error("threshold roles share a group identity")]
+    SharedIdentity,
     /// The ordinary key is not in the roster.
     #[error("ordinary key is not in the roster")]
     UnknownKey,
+    /// A threshold share does not belong to the local participant or to its sharing.
+    #[error("threshold share mismatch")]
+    Share,
     /// The epoch runs payment chains, whose receipts count DA signers, but the suite's DA
     /// certificates do not reveal their signers.
     #[error("payment chains need attributable DA certificates")]
@@ -98,6 +116,9 @@ pub enum Error {
     /// The role schemes do not agree on the local participant.
     #[error("role schemes disagree on the local participant")]
     Membership,
+    /// The threshold roles hold no public sharing, so they cannot check or recover attestations.
+    #[error("threshold sharings unavailable")]
+    SharingUnavailable,
 }
 
 /// The outcome of an optimistic data-availability assembly that did not produce a certificate.
@@ -114,6 +135,22 @@ pub(crate) enum DaRecoveryError {
     /// attestations.
     #[error("invalid data-availability attestations")]
     InvalidShares(Vec<Participant>),
+}
+
+/// A group key can verify recovered certificates without a public sharing.
+#[derive(Clone)]
+enum Role<R, V> {
+    Full(R),
+    Certificates(V),
+}
+
+impl<R, V> Role<R, V> {
+    const fn full(&self) -> Option<&R> {
+        match self {
+            Self::Full(role) => Some(role),
+            Self::Certificates(_) => None,
+        }
+    }
 }
 
 /// Commits to a suite's stable identifier, ordered participant identities and signing keys,
@@ -176,16 +213,17 @@ where
 /// A [`Generic`] holds one scheme per role (see [`Scheme`]) and the epoch [`Parameters`] it
 /// checks every protocol object against. Each concrete suite provides constructors that verify
 /// its key registration and build all three roles over one participant set, for example
-/// [`fn_dsa::Scheme::signer`](super::fn_dsa::Scheme::signer).
+/// [`bls12381::Scheme::signer`](super::bls12381::Scheme::signer).
 ///
 /// A signer holds signing material for every role at one participant index; a verifier holds
-/// none.
+/// none. Some roles also support verifying only certificates, which then cannot check or
+/// assemble that role's attestations.
 #[derive(Clone)]
 pub struct Generic<S: Scheme> {
     parameters: Arc<Parameters>,
     ordinary: S::Ordinary,
-    da: S::Da,
-    nullify: S::Nullify,
+    da: Role<S::Da, S::DaVerifier>,
+    nullify: Role<S::Nullify, S::NullifyVerifier>,
     suite_keys: RoleDigest,
 }
 
@@ -245,8 +283,29 @@ impl<S: Scheme> Generic<S> {
         Ok(Self {
             parameters: Arc::clone(parameters),
             ordinary,
-            da,
-            nullify,
+            da: Role::Full(da),
+            nullify: Role::Full(nullify),
+            suite_keys,
+        })
+    }
+
+    /// Combines a public roster with verifiers for complete certificates only.
+    pub(super) fn certificates_only_committed(
+        parameters: &Arc<Parameters>,
+        ordinary: S::Ordinary,
+        da: S::DaVerifier,
+        nullify: S::NullifyVerifier,
+        suite_keys: RoleDigest,
+    ) -> Result<Self, Error> {
+        Self::validate(parameters, &ordinary)?;
+        if ordinary.me().and_then(|m| m.signer()).is_some() {
+            return Err(Error::Membership);
+        }
+        Ok(Self {
+            parameters: Arc::clone(parameters),
+            ordinary,
+            da: Role::Certificates(da),
+            nullify: Role::Certificates(nullify),
             suite_keys,
         })
     }
@@ -321,14 +380,14 @@ impl<S: Scheme> Generic<S> {
         &self.ordinary
     }
 
-    /// Returns the data-availability role scheme.
-    pub const fn da(&self) -> &S::Da {
-        &self.da
+    /// Returns the data-availability role scheme, if shares can be verified.
+    pub const fn da(&self) -> Option<&S::Da> {
+        self.da.full()
     }
 
-    /// Returns the nullification role scheme.
-    pub const fn nullify(&self) -> &S::Nullify {
-        &self.nullify
+    /// Returns the nullification role scheme, if shares can be verified.
+    pub const fn nullify(&self) -> Option<&S::Nullify> {
+        self.nullify.full()
     }
 
     /// Returns how many DA votes form a payment chain's receipt: `n - f`.

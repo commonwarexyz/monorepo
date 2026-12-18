@@ -142,12 +142,15 @@ impl crate::multimmit::scheme::Scheme for Scheme {
     type Da = da::Scheme<ed25519::PublicKey>;
     type Nullify = nullify::Scheme<ed25519::PublicKey>;
 
+    type DaVerifier = Self::Da;
+    type NullifyVerifier = Self::Nullify;
+
     fn da_certificate_config(_: usize) {}
 
     fn nullification_config(_: usize) {}
 
-    fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
-        da.certificate_signers(certificate)
+    fn da_signers(da: Option<&Self::Da>, certificate: &DaCertificateOf<Self>) -> Option<usize> {
+        da?.certificate_signers(certificate)
             .map(|signers| signers.count())
     }
 
