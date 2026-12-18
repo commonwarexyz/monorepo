@@ -32,13 +32,14 @@ use commonware_cryptography::{
     ed25519::PublicKey as Ed25519PublicKey,
     sha256::Digest as Sha256Digest,
 };
+use commonware_macros::select;
 use commonware_p2p::{
     Recipients,
     simulated::{Config as NetworkConfig, Link, Network, Oracle, SplitOrigin, SplitTarget},
 };
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    Clock, Handle, IoBuf, Runner, Spawner, Supervisor as _, buffer::paged::CacheRef, deterministic,
 };
 use commonware_utils::{
     FuzzRng, NZDuration, NZU16, NZU32, NZU64, NZUsize, NonZeroDuration, probability,
@@ -48,6 +49,7 @@ use futures::future::join_all;
 use schemes::{
     Simplex, SimplexBls12381MinPk, SimplexBls12381MinSig, SimplexBls12381MultisigMinPk,
     SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexFnDsa, SimplexMlDsa, SimplexSecp256r1,
+    SimplexSlhDsa, SimplexWotsC,
 };
 use std::{
     collections::HashMap,
@@ -67,6 +69,7 @@ const MIN_NUMBER_OF_FAULTS: u64 = 2;
 const MIN_REQUIRED_CONTAINERS: u64 = 5;
 const MAX_REQUIRED_CONTAINERS: u64 = 50;
 const MAX_SLEEP_DURATION: Duration = Duration::from_secs(15);
+const SLOT_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const NAMESPACE: &[u8] = b"consensus_fuzz";
 const MAX_RAW_BYTES: usize = 32_768;
 
@@ -465,7 +468,7 @@ where
     reporter
 }
 
-fn run<P: Simplex>(input: FuzzInput) {
+fn run<P: Simplex>(input: FuzzInput) -> Outcome {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
@@ -514,7 +517,7 @@ fn run<P: Simplex>(input: FuzzInput) {
         }
 
         // Wait for finalization or timeout
-        if input.partition == Partition::Connected && config.can_finalize() {
+        let outcome = if input.partition == Partition::Connected && config.can_finalize() {
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
                 let required_containers = input.required_containers;
@@ -531,10 +534,12 @@ fn run<P: Simplex>(input: FuzzInput) {
                         }),
                 );
             }
-            join_all(finalizers).await;
+            let signers = schemes[config.faults as usize..].to_vec();
+            await_finalizers::<P>(&context, finalizers, signers).await
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
-        }
+            Outcome::Elapsed
+        };
 
         let states = invariants::extract(
             reporters
@@ -544,10 +549,37 @@ fn run<P: Simplex>(input: FuzzInput) {
             config.n as usize,
         );
         invariants::check::<P>(config, input.term_length, states);
-    });
+        outcome
+    })
 }
 
-fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
+/// Waits for every finalizer, unless a correct validator spends its last one-time slot first:
+/// an exhausted signer stops voting, so the run could wait forever.
+async fn await_finalizers<P: Simplex>(
+    context: &deterministic::Context,
+    finalizers: Vec<Handle<()>>,
+    signers: Vec<P::Scheme>,
+) -> Outcome {
+    let finalized = join_all(finalizers);
+    if signers.iter().all(|signer| P::slots_left(signer).is_none()) {
+        finalized.await;
+        return Outcome::Finalized;
+    }
+    let exhausted = async {
+        while signers
+            .iter()
+            .all(|signer| P::slots_left(signer) != Some(0))
+        {
+            context.sleep(SLOT_CHECK_INTERVAL).await;
+        }
+    };
+    select! {
+        _ = finalized => Outcome::Finalized,
+        _ = exhausted => Outcome::SlotsExhausted,
+    }
+}
+
+fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) -> Outcome {
     let rng = FuzzRng::new(input.raw_bytes.clone());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
@@ -756,7 +788,7 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
         }
 
         // Wait for finalization or timeout
-        if input.partition == Partition::Connected && config.can_finalize() {
+        let outcome = if input.partition == Partition::Connected && config.can_finalize() {
             let mut finalizers = Vec::new();
             for (validator, reporter) in reporters.iter_mut() {
                 let required_containers = input.required_containers;
@@ -773,10 +805,12 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
                         }),
                 );
             }
-            join_all(finalizers).await;
+            let signers = schemes[config.faults as usize..].to_vec();
+            await_finalizers::<P>(&context, finalizers, signers).await
         } else {
             context.sleep(MAX_SLEEP_DURATION).await;
-        }
+            Outcome::Elapsed
+        };
 
         let states = invariants::extract(
             reporters
@@ -786,12 +820,17 @@ fn run_with_twin_mutator<P: Simplex>(input: FuzzInput) {
             config.n as usize,
         );
         invariants::check::<P>(config, input.term_length, states);
-    });
+        outcome
+    })
 }
 
 /// Largest number of finalized containers an FN-DSA fuzz run waits for: FN-DSA signing
 /// dominates a run, so its runs are shorter than the other schemes'.
 pub const FN_DSA_MAX_REQUIRED_CONTAINERS: u64 = 15;
+
+/// Largest number of finalized containers an SLH-DSA fuzz run waits for: SLH-DSA signing
+/// dominates a run even more than FN-DSA signing.
+pub const SLH_DSA_MAX_REQUIRED_CONTAINERS: u64 = MIN_REQUIRED_CONTAINERS;
 
 impl FuzzInput {
     /// Maps the drawn number of required containers into `MIN_REQUIRED_CONTAINERS..=max`, and
@@ -829,6 +868,20 @@ impl FuzzInput {
     }
 }
 
+/// How a simulation ended. Every outcome has passed the safety invariants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// Every correct validator finalized the required number of containers.
+    Finalized,
+    /// The network could not finalize, so the simulation ran for a fixed duration.
+    Elapsed,
+    /// A correct validator spent every one-time slot of a stateful scheme before finalizing the
+    /// required number of containers. An exhausted signer stops voting, so the run ends here
+    /// rather than waiting for a finalization that may never come. Expected, not a liveness
+    /// failure.
+    SlotsExhausted,
+}
+
 /// The topology used for the simulation's Byzantine participants.
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
@@ -857,11 +910,15 @@ pub enum Scheme {
     MlDsa,
     /// FN-DSA-512 signatures.
     FnDsa,
+    /// WOTS+C one-time signatures on a registered epoch tree.
+    WotsC,
+    /// SLH-DSA-BLAKE3-128f signatures.
+    SlhDsa,
 }
 
 impl Scheme {
     #[cfg(test)]
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Ed25519,
         Self::Secp256r1,
         Self::MultisigMinPk,
@@ -870,10 +927,13 @@ impl Scheme {
         Self::ThresholdMinSig,
         Self::MlDsa,
         Self::FnDsa,
+        Self::WotsC,
+        Self::SlhDsa,
     ];
 
-    /// Runs a Simplex simulation with this scheme and asserts its invariants.
-    pub fn run(self, input: FuzzInput, mode: Mode) {
+    /// Runs a Simplex simulation with this scheme, asserts its invariants, and returns how it
+    /// ended.
+    pub fn run(self, input: FuzzInput, mode: Mode) -> Outcome {
         match self {
             Self::Ed25519 => run_simulation::<SimplexEd25519>(input, mode),
             Self::Secp256r1 => run_simulation::<SimplexSecp256r1>(input, mode),
@@ -883,11 +943,13 @@ impl Scheme {
             Self::ThresholdMinSig => run_simulation::<SimplexBls12381MinSig>(input, mode),
             Self::MlDsa => run_simulation::<SimplexMlDsa>(input, mode),
             Self::FnDsa => run_simulation::<SimplexFnDsa>(input, mode),
+            Self::WotsC => run_simulation::<SimplexWotsC>(input, mode),
+            Self::SlhDsa => run_simulation::<SimplexSlhDsa>(input, mode),
         }
     }
 }
 
-fn run_simulation<P: Simplex>(input: FuzzInput, mode: Mode) {
+fn run_simulation<P: Simplex>(input: FuzzInput, mode: Mode) -> Outcome {
     let raw_bytes = input.raw_bytes.clone();
     let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| match mode {
         Mode::Standard => run::<P>(input),
@@ -895,7 +957,7 @@ fn run_simulation<P: Simplex>(input: FuzzInput, mode: Mode) {
     }));
 
     match run_result {
-        Ok(()) => {}
+        Ok(outcome) => outcome,
         Err(payload) => {
             println!("Panicked with raw_bytes: {:?}", raw_bytes);
             panic::resume_unwind(payload);

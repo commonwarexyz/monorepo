@@ -1196,7 +1196,7 @@ pub struct ManagedValidator<
     idx: usize,
     /// This validator's public key; re-registration and rebuild target it.
     validator: PublicKeyOf<P>,
-    /// This validator's signing scheme, retained so a rebuild reuses it.
+    /// The signing scheme of the current incarnation; a rebuild starts from it.
     scheme: P::Scheme,
     /// Durable storage partition; a durable restart replays it, so it is kept
     /// stable across incarnations.
@@ -1277,17 +1277,18 @@ where
     }
 
     /// Adopt a freshly rebuilt incarnation: take over its engine/application
-    /// handles, bump the generation, and return to `Running`. The reporter is
-    /// unchanged (a durable restart reuses the same instance).
+    /// handles and its scheme, bump the generation, and return to `Running`. The
+    /// reporter is unchanged (a durable restart reuses the same instance).
     pub fn adopt(&mut self, rebuilt: ManagedValidator<P, R>) {
         self.app_handle = rebuilt.app_handle;
         self.engine_handle = rebuilt.engine_handle;
+        self.scheme = rebuilt.scheme;
         self.generation = self.generation.wrapping_add(1);
         self.lifecycle = ValidatorLifecycle::Running;
     }
 
     /// Adopt an amnesia-restarted incarnation: take over its engine/application
-    /// handles and its FRESH storage partition and reporter (the rebuild used an
+    /// handles, its scheme, and its FRESH storage partition and reporter (the rebuild used an
     /// empty partition and a clean-slate reporter), bump the generation, and mark
     /// the node [`Amnesiac`](ValidatorLifecycle::Amnesiac). Unlike [`adopt`](Self::adopt)
     /// this replaces the partition, reporter and journal frontier, because the node
@@ -1295,6 +1296,7 @@ where
     pub fn adopt_amnesiac(&mut self, rebuilt: ManagedValidator<P, R>) {
         self.app_handle = rebuilt.app_handle;
         self.engine_handle = rebuilt.engine_handle;
+        self.scheme = rebuilt.scheme;
         self.partition = rebuilt.partition;
         self.reporter = rebuilt.reporter;
         self.frontier = rebuilt.frontier;

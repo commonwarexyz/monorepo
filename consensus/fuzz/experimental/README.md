@@ -111,6 +111,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_twins_mutator_hb`
 - `exp_simplex_cert_mock_twins_mutator_state_cov`
 - `exp_simplex_ed25519_equivocation_evidence`
+- `exp_simplex_wots_c_blackout`
 
 ### `marshal` (`--fuzz-dir consensus/fuzz/experimental/marshal`)
 

@@ -9,16 +9,28 @@ use commonware_consensus::simplex::scheme::{ed25519, secp256r1};
 use commonware_consensus::{
     simplex::{
         elector::{Config as ElectorConfig, Elector, Input, RoundRobin, Terms},
-        scheme::Scheme,
+        scheme::{Scheme, wots_c},
     },
     types::{Participant, Round, TermLength, View, ViewDelta},
 };
-#[cfg(any(feature = "mocks", test))]
-use commonware_cryptography::ed25519::PublicKey as Ed25519PublicKey;
-use commonware_cryptography::{Sha256, certificate, sha256::Digest as Sha256Digest};
+use commonware_cryptography::{
+    Sha256, Signer as _,
+    certificate::{self, Roster as _},
+    ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
+    sha256::Digest as Sha256Digest,
+};
+use commonware_cryptography_wots_c::{
+    LABEL_LEN, SEED_LEN, Variant, WotsCBlake3W16,
+    consensus::{
+        Certificate as WotsCCertificate, Epoch2p10Roots4, EpochConfig, EpochRoots, EpochTree,
+        VoteSignature,
+    },
+};
+use commonware_math::algebra::Random as _;
 use commonware_runtime::deterministic;
-use commonware_utils::NZDuration;
-use std::time::Duration;
+use commonware_utils::{NZDuration, TestRng, ordered::BiMap, sync::Mutex};
+use rand_core::Rng as _;
+use std::{collections::BTreeMap, time::Duration};
 
 /// Returns a round-robin elector config for the fuzzed term length and
 /// optimistic lookahead (ignored for single-view terms, where it is a no-op).
@@ -143,6 +155,33 @@ where
     /// sampling for that instantiation.
     fn audit_rejection_view(_configuration: Configuration) -> Option<View> {
         None
+    }
+
+    /// The scheme a validator signs with after a restart: by default the one it signed with
+    /// before. A scheme with one-time slots returns a signer rebuilt from durable key
+    /// material, which knows the slots it spent only from what the restarted engine replays.
+    fn restart_scheme(scheme: &Self::Scheme, _namespace: &[u8]) -> Self::Scheme {
+        scheme.clone()
+    }
+
+    /// The one-time slots `scheme` has left to sign with, for a scheme with one-time slots.
+    fn slots_left(_scheme: &Self::Scheme) -> Option<u64> {
+        None
+    }
+
+    /// The one-time slot a signature spent, for a scheme with one-time slots.
+    fn signature_slot(
+        _signature: &<Self::Scheme as certificate::Scheme>::Signature,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Each signer of a certificate with the one-time slot its signature spent, for a scheme
+    /// with one-time slots.
+    fn certificate_slots(
+        _certificate: &<Self::Scheme as certificate::Verifier>::Certificate,
+    ) -> Vec<(Participant, u64)> {
+        Vec::new()
     }
 }
 
@@ -318,6 +357,167 @@ impl Simplex for SimplexCertificateMockByzantineFirstLeader {
     }
 }
 
+/// The WOTS+C epoch tree of [`SimplexWotsC`].
+pub type WotsCEpoch = Epoch2p10Roots4;
+
+/// What a WOTS+C committee keeps across runs, in participant order: tree seeds and registered
+/// roots. It holds no signer, so no slot is spent across runs.
+#[derive(Clone)]
+pub struct WotsCKeys<E: EpochConfig> {
+    seeds: Vec<[u8; SEED_LEN]>,
+    registrations: BiMap<Ed25519PublicKey, EpochRoots<WotsCBlake3W16, E>>,
+}
+
+impl<E: EpochConfig> WotsCKeys<E> {
+    /// Builds every validator's whole epoch tree, from a seed fixed by the validator count.
+    pub fn generate(n: u32) -> Self {
+        let mut rng = TestRng::new(u64::from(n));
+        let mut keys: Vec<_> = (0..n)
+            .map(|_| {
+                let identity = Ed25519PrivateKey::random(&mut rng).public_key();
+                let mut seed = [0u8; SEED_LEN];
+                let mut label = [0u8; LABEL_LEN];
+                rng.fill_bytes(&mut seed);
+                rng.fill_bytes(&mut label);
+                let roots = EpochTree::<WotsCBlake3W16, E>::build(seed, label).roots();
+                (identity, seed, roots)
+            })
+            .collect();
+        keys.sort_by_key(|(identity, _, _)| identity.clone());
+        Self {
+            seeds: keys.iter().map(|(_, seed, _)| *seed).collect(),
+            registrations: BiMap::try_from(
+                keys.into_iter()
+                    .map(|(identity, _, roots)| (identity, roots))
+                    .collect::<Vec<_>>(),
+            )
+            .expect("identity keys and epoch roots must be distinct"),
+        }
+    }
+
+    /// The registered identities, in participant order.
+    pub fn participants(&self) -> Vec<Ed25519PublicKey> {
+        self.registrations.keys().iter().cloned().collect()
+    }
+
+    /// A signer for `index` with every slot unspent.
+    pub fn signer(
+        &self,
+        namespace: &[u8],
+        index: usize,
+    ) -> wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, E> {
+        let roots = self
+            .registrations
+            .value(index)
+            .expect("participant index in range")
+            .clone();
+        let tree = EpochTree::from_roots(self.seeds[index], roots).expect("roots match their seed");
+        wots_c::Scheme::signer(namespace, self.registrations.clone(), tree)
+            .expect("tree roots must match participant")
+    }
+
+    /// Every participant's signer with every slot unspent, in participant order.
+    pub fn signers(
+        &self,
+        namespace: &[u8],
+    ) -> Vec<wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, E>> {
+        (0..self.seeds.len())
+            .map(|index| self.signer(namespace, index))
+            .collect()
+    }
+
+    /// The signer of `scheme`'s participant, rebuilt with every slot unspent.
+    pub fn restart(
+        &self,
+        scheme: &wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, E>,
+        namespace: &[u8],
+    ) -> wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, E> {
+        let index = usize::from(scheme.me().expect("a restarted validator signs").index());
+        self.signer(namespace, index)
+    }
+}
+
+/// [`SimplexWotsC`]'s keys, made once per process and validator count: the whole epoch trees
+/// take longer to build than a short run.
+fn wots_c_keys(n: u32) -> WotsCKeys<WotsCEpoch> {
+    static KEYS: Mutex<BTreeMap<u32, WotsCKeys<WotsCEpoch>>> = Mutex::new(BTreeMap::new());
+    KEYS.lock()
+        .entry(n)
+        .or_insert_with(|| WotsCKeys::generate(n))
+        .clone()
+}
+
+/// WOTS+C with BLAKE3 and `W16` on an epoch tree of 1,024 one-time slots per validator.
+///
+/// [`Simplex::restart_scheme`] rebuilds a restarted validator's signer from its seed with every
+/// slot unspent, so the slots it may not reuse are only those its engine replays.
+pub struct SimplexWotsC;
+
+impl Simplex for SimplexWotsC {
+    type Scheme = wots_c::Scheme<Ed25519PublicKey, WotsCBlake3W16, WotsCEpoch>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    fn setup(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> (
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
+        Vec<Self::Scheme>,
+    ) {
+        let keys = wots_c_keys(n);
+        (keys.participants(), keys.signers(namespace))
+    }
+
+    fn restart_scheme(scheme: &Self::Scheme, namespace: &[u8]) -> Self::Scheme {
+        let n = u32::try_from(scheme.participants().len()).expect("participants fit in u32");
+        wots_c_keys(n).restart(scheme, namespace)
+    }
+
+    fn slots_left(scheme: &Self::Scheme) -> Option<u64> {
+        wots_c_slots_left(scheme)
+    }
+
+    fn signature_slot(signature: &VoteSignature<WotsCBlake3W16, WotsCEpoch>) -> Option<u64> {
+        Some(wots_c_signature_slot(signature))
+    }
+
+    fn certificate_slots(
+        certificate: &WotsCCertificate<WotsCBlake3W16, WotsCEpoch>,
+    ) -> Vec<(Participant, u64)> {
+        wots_c_certificate_slots(certificate)
+    }
+}
+
+/// The one-time slots a WOTS+C signer has left, or `None` for a verifier.
+pub fn wots_c_slots_left<V: Variant, E: EpochConfig>(
+    scheme: &wots_c::Scheme<Ed25519PublicKey, V, E>,
+) -> Option<u64> {
+    let slots = u64::try_from(E::SLOTS).expect("slot count fits in u64");
+    scheme.next_slot().map(|next| slots.saturating_sub(next))
+}
+
+/// The one-time slot a WOTS+C vote signature spent.
+pub fn wots_c_signature_slot<V: Variant, E: EpochConfig>(signature: &VoteSignature<V, E>) -> u64 {
+    u64::from(signature.slot)
+}
+
+/// Each signer of a WOTS+C certificate with the one-time slot its signature spent.
+pub fn wots_c_certificate_slots<V: Variant, E: EpochConfig>(
+    certificate: &WotsCCertificate<V, E>,
+) -> Vec<(Participant, u64)> {
+    certificate
+        .signers
+        .iter()
+        .zip(&certificate.signatures)
+        .map(|(signer, signature)| (signer, wots_c_signature_slot(signature)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,7 +526,29 @@ mod tests {
         simplex::mocks::application::Certifier,
         types::{Epoch, Round, TermLength, ViewDelta},
     };
+    use commonware_cryptography_wots_c::consensus::Epoch2p4Roots2;
     use commonware_utils::{NZU32, TryCollect, ordered::Set};
+
+    /// Keys depend only on the validator count, and a restart rebuilds the same participant's
+    /// signer with every slot unspent.
+    #[test]
+    fn a_wots_c_restart_rebuilds_the_signer_with_every_slot_unspent() {
+        let keys = WotsCKeys::<Epoch2p4Roots2>::generate(4);
+        assert_eq!(
+            keys.participants(),
+            WotsCKeys::<Epoch2p4Roots2>::generate(4).participants()
+        );
+        let signers = keys.signers(b"wots-c-restart");
+        signers[1].recover_slot(5);
+        assert_eq!(wots_c_slots_left(&signers[1]), Some(10));
+        let rebuilt = keys.restart(&signers[1], b"wots-c-restart");
+        assert_eq!(
+            rebuilt.me().map(|me| me.index()),
+            signers[1].me().map(|me| me.index())
+        );
+        assert_eq!(wots_c_slots_left(&rebuilt), Some(16));
+        assert_eq!(wots_c_slots_left(&signers[1]), Some(10));
+    }
 
     #[test]
     fn certify_choice_single_cancel_targets_only_idx() {

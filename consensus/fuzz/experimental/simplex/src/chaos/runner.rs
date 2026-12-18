@@ -339,7 +339,7 @@ pub(crate) async fn restart_durable<P: Simplex>(
     let ctx = context
         .child("validator")
         .with_attribute("public_key", &validator);
-    let scheme = mv.scheme().clone();
+    let scheme = P::restart_scheme(mv.scheme(), commonware_consensus_fuzz_core::NAMESPACE);
     let rebuilt = build_validator_with_reporter::<P, P::Elector, _, _, _, _, _, _, _>(
         Some(mv.reporter()),
         ctx,
