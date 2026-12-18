@@ -247,12 +247,21 @@ pub struct Claim<'a, V: Variant> {
 /// Pairing terms are grouped by common messages or common public keys, whichever requires fewer
 /// pairings. If the batch fails, bisection isolates the invalid claims and reuses the batch's
 /// scalars for multi-claim ranges. Singletons use the original unscaled equation.
+/// When many claims are invalid, bisection can cost more than verifying each claim separately.
+/// Bound the batch size or exclude peers that submit invalid claims from subsequent batches.
 ///
 /// # Warning
 ///
 /// This function assumes every public key and signature was group-checked while decoding, and
 /// that public keys signing the same message are bound to their owners, such as by verified
 /// proofs of possession or a trusted threshold sharing.
+///
+/// [`CoreAggregateVerify`] rejects the aggregate if the public keys for any message
+/// sum to zero. This function allows cancellation because subtracting verified signatures
+/// from a valid aggregate can leave just such a group. Even with proofs of possession,
+/// the aggregate cannot establish whether anyone in that group signed its message.
+///
+/// [`CoreAggregateVerify`]: https://datatracker.ietf.org/doc/html/draft-irtf-cfrg-bls-signature-07#section-2.9
 #[stability(ALPHA)]
 pub fn verify_claims<R, V>(
     rng: &mut R,

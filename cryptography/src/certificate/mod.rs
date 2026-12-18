@@ -671,6 +671,17 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 /// Aggregates carry no quorum. Callers must check that the terms have the structure their protocol
 /// requires.
 ///
+/// # Signer Attribution
+///
+/// An additive aggregate authenticates the combined equation. For example, two BLS keys
+/// can sum to zero even if both have valid proofs of possession. When listed on the same
+/// subject, the pair contributes nothing to the aggregate. Anyone can add or remove
+/// that pair or change its shared subject without changing the signature.
+///
+/// Under the scheme's key registration assumptions, an aggregate binds each honest
+/// signer to its subject. Callers that need evidence of an individual signer's
+/// participation must retain and verify that signer's attestation.
+///
 /// # Known Attestations
 ///
 /// A [`Term`] may carry an attestation the caller already verified for this exact scheme
@@ -680,10 +691,9 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 /// verifying a listed signature equal to the known one and verify any other. A claim whose
 /// known attestation names another signer or carries a malformed signature is invalid.
 ///
-/// Verifying an additive aggregate authenticates the combined equation. Errors in the
-/// individual inputs to [`aggregate`](Self::aggregate) can cancel, so verify each input
-/// independently before reusing it as [`Term::known`]. The verdict must be the same
-/// for every subset of verified inputs.
+/// Errors in the individual inputs to [`aggregate`](Self::aggregate) can cancel, so verify
+/// each input independently before reusing it as [`Term::known`]. The verdict must be the
+/// same for every subset of verified inputs.
 ///
 /// A scheme may exclude the identity from its aggregate encoding even when valid
 /// signatures cancel. This restriction applies to the original aggregate. Subtracting

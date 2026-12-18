@@ -381,6 +381,12 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
     /// Multisig rejects an identity aggregate, even if opposite keys signed the same
     /// message. Subtracting known signatures saves pairings and may leave an identity
     /// remainder when all remaining message groups cancel.
+    ///
+    /// A nonidentity aggregate can include signers whose keys sum to zero on a shared
+    /// subject, even when no signatures are known. Rejecting such groups would let
+    /// colluding signers invalidate an aggregate of individually valid attestations.
+    /// Anyone can add or remove the group or change its shared subject without changing
+    /// the signature. See [signer attribution](Aggregator#signer-attribution).
     #[commonware_macros::stability(ALPHA)]
     pub fn verify_aggregates<'a, S, R, D>(
         &self,
@@ -2151,6 +2157,7 @@ mod tests {
 
     /// Cancelling keys (P and -P, both with valid PoPs) must yield identical verdicts across every
     /// subset of known terms, and an identity aggregate must be rejected for every mask.
+    /// See Nguyen, "0", Section 4 (splitting zero): <https://arxiv.org/abs/2104.12255>.
     fn aggregates_known_invariance_with_cancelling_keys<V: Variant>() {
         use crate::bls12381::primitives::ops;
         use commonware_math::algebra::Additive;
