@@ -1,7 +1,8 @@
 #![no_main]
 
-//! Exercises SLH-DSA signing, verification, key generation, and fixed-size codecs under every
-//! parameter set. Each input chooses one operation; cached signatures keep verification cheap.
+//! Exercises SLH-DSA signing, verification, key generation, fixed-size codecs, and byte-array
+//! conversions under every parameter set. Each input chooses one operation; cached signatures
+//! keep verification cheap.
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
@@ -13,6 +14,7 @@ use commonware_cryptography::{
     certificate::{AssemblyError, Attestation, Scheme as _, Subject, Verifier as _},
     sha256::Digest as Sha256Digest,
 };
+use commonware_cryptography_fuzz::fixed_bytes::check_array;
 use commonware_cryptography_slh_dsa::{
     PrivateKey, PublicKey, Signature, SlhDsaBlake3_128f, SlhDsaBlake3_128s, SlhDsaBlake3_192f,
     SlhDsaBlake3_192s, SlhDsaBlake3_256f, SlhDsaBlake3_256s, SlhDsaSha2_128f, SlhDsaSha2_128s,
@@ -618,6 +620,10 @@ fn check<V: Cached>(input: &FuzzInput) {
                 } else {
                     let key = PrivateKey::<V>::decode(Copying(seed)).expect("seed bytes decode");
                     assert_eq!(key.encode().as_ref(), seed);
+                    assert!(key == PrivateKey::<V>::decode(Copying(seed)).unwrap());
+                    let mut other = seed.to_vec();
+                    flip(&mut other, input.index, input.mask);
+                    assert!(key != PrivateKey::<V>::decode(Copying(other.as_slice())).unwrap());
                 }
             }
         },
@@ -653,26 +659,51 @@ fn check<V: Cached>(input: &FuzzInput) {
     }
 }
 
+/// Runs the input's operation under one parameter set. The crate implements the byte-array
+/// conversions for each concrete key and signature type, so the decode operation checks them
+/// here, where their sizes are known.
+macro_rules! check_variant {
+    ($variant:ty, $input:expr) => {{
+        let input = $input;
+        check::<$variant>(input);
+        match (input.op, input.codec) {
+            (Op::Decode, Codec::PublicKey) => check_array::<
+                PublicKey<$variant>,
+                { PublicKey::<$variant>::SIZE },
+            >(
+                &input.fill, input.length, input.index, input.mask
+            ),
+            (Op::Decode, Codec::Signature) => check_array::<
+                Signature<$variant>,
+                { Signature::<$variant>::SIZE },
+            >(
+                &input.fill, input.length, input.index, input.mask
+            ),
+            _ => {}
+        }
+    }};
+}
+
 fn fuzz(input: FuzzInput) {
     match input.variant {
-        0 => check::<SlhDsaBlake3_128f>(&input),
-        1 => check::<SlhDsaBlake3_128s>(&input),
-        2 => check::<SlhDsaSha2_128f>(&input),
-        3 => check::<SlhDsaSha2_128s>(&input),
-        4 => check::<SlhDsaShake128f>(&input),
-        5 => check::<SlhDsaShake128s>(&input),
-        6 => check::<SlhDsaBlake3_192f>(&input),
-        7 => check::<SlhDsaBlake3_192s>(&input),
-        8 => check::<SlhDsaSha2_192f>(&input),
-        9 => check::<SlhDsaSha2_192s>(&input),
-        10 => check::<SlhDsaShake192f>(&input),
-        11 => check::<SlhDsaShake192s>(&input),
-        12 => check::<SlhDsaBlake3_256f>(&input),
-        13 => check::<SlhDsaBlake3_256s>(&input),
-        14 => check::<SlhDsaSha2_256f>(&input),
-        15 => check::<SlhDsaSha2_256s>(&input),
-        16 => check::<SlhDsaShake256f>(&input),
-        _ => check::<SlhDsaShake256s>(&input),
+        0 => check_variant!(SlhDsaBlake3_128f, &input),
+        1 => check_variant!(SlhDsaBlake3_128s, &input),
+        2 => check_variant!(SlhDsaSha2_128f, &input),
+        3 => check_variant!(SlhDsaSha2_128s, &input),
+        4 => check_variant!(SlhDsaShake128f, &input),
+        5 => check_variant!(SlhDsaShake128s, &input),
+        6 => check_variant!(SlhDsaBlake3_192f, &input),
+        7 => check_variant!(SlhDsaBlake3_192s, &input),
+        8 => check_variant!(SlhDsaSha2_192f, &input),
+        9 => check_variant!(SlhDsaSha2_192s, &input),
+        10 => check_variant!(SlhDsaShake192f, &input),
+        11 => check_variant!(SlhDsaShake192s, &input),
+        12 => check_variant!(SlhDsaBlake3_256f, &input),
+        13 => check_variant!(SlhDsaBlake3_256s, &input),
+        14 => check_variant!(SlhDsaSha2_256f, &input),
+        15 => check_variant!(SlhDsaSha2_256s, &input),
+        16 => check_variant!(SlhDsaShake256f, &input),
+        _ => check_variant!(SlhDsaShake256s, &input),
     }
 }
 

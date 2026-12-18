@@ -2382,6 +2382,7 @@ dependencies = [
  "commonware-cryptography-aes",
  "commonware-cryptography-blake3",
  "commonware-cryptography-crc",
+ "commonware-cryptography-faest",
  "commonware-cryptography-fn-dsa",
  "commonware-cryptography-keccak",
  "commonware-cryptography-sha2",
