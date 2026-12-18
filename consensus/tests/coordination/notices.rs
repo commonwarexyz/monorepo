@@ -1,5 +1,6 @@
 use super::{
-    Archive, Driver, EPOCH, EXACT, Proof, PublicKey, Scheme, Vote, connect, digest, network, runner,
+    Archive, Driver, EPOCH, EXACT, Proof, PublicKey, Scheme, Vote, archive::ArchiveReader, connect,
+    digest, network, runner,
 };
 use bytes::Bytes;
 use commonware_codec::Encode as _;
@@ -27,9 +28,10 @@ struct NotifyingArchive<'a> {
 
 impl driver::Archive<Scheme, Digest> for NotifyingArchive<'_> {
     type Error = Infallible;
+    type Reader = ArchiveReader;
 
-    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
-        Ok(self.archive.get(&U64::new(height.get())).cloned())
+    fn reader(&self) -> Self::Reader {
+        driver::Archive::reader(&self.archive)
     }
 
     async fn commit(mut self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {
@@ -168,9 +170,10 @@ struct GatedArchive<'a> {
 
 impl driver::Archive<Scheme, Digest> for GatedArchive<'_> {
     type Error = Infallible;
+    type Reader = ArchiveReader;
 
-    async fn get(&self, height: Height) -> Result<Option<Proof>, Self::Error> {
-        Ok(self.archive.get(&U64::new(height.get())).cloned())
+    fn reader(&self) -> Self::Reader {
+        driver::Archive::reader(&self.archive)
     }
 
     async fn commit(mut self, proofs: Vec<Proof>) -> Result<Self, Self::Error> {

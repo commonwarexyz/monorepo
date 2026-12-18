@@ -6,7 +6,7 @@ use commonware_codec::Encode as _;
 use commonware_consensus::{
     aggregation::{
         History,
-        driver::{Archive, CoverageError, verify_range},
+        driver::{Archive, CoverageError, Reader, verify_range},
     },
     types::{Epoch, Height},
 };
@@ -136,13 +136,23 @@ fn coverage_rejects_a_misindexed_proof_and_a_failed_read() {
     #[error("archive read failed")]
     struct ReadError;
 
+    #[derive(Clone)]
     struct ArchiveRead(Result<Proof, ReadError>);
 
-    impl Archive<Scheme, Digest> for ArchiveRead {
+    impl Reader<Scheme, Digest> for ArchiveRead {
         type Error = ReadError;
 
         async fn get(&self, _: Height) -> Result<Option<Proof>, Self::Error> {
             self.0.clone().map(Some)
+        }
+    }
+
+    impl Archive<Scheme, Digest> for ArchiveRead {
+        type Error = ReadError;
+        type Reader = Self;
+
+        fn reader(&self) -> Self::Reader {
+            self.clone()
         }
 
         async fn commit(self, _: Vec<Proof>) -> Result<Self, Self::Error> {

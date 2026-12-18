@@ -143,6 +143,8 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
         if heights.is_empty() {
             return Err(RecoveryError::Archive(CoverageError::Empty));
         }
+        let journal = journal.map(Archive::reader);
+        let reader = archive.reader();
         let mut lane = self.budget.lane();
         let mut missing = None;
         let mut batch = Vec::new();
@@ -159,7 +161,7 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
         for index in heights.start().get()..=heights.end().get() {
             reschedule().await;
             let height = Height::new(index);
-            let local = if let Some(journal) = journal {
+            let local = if let Some(journal) = &journal {
                 checked(
                     context,
                     journal,
@@ -175,7 +177,7 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
             };
             if let Some(stored) = checked(
                 context,
-                &archive,
+                &reader,
                 epoch,
                 height,
                 self.verifier,
