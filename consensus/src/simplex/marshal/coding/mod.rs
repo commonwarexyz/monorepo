@@ -1571,6 +1571,11 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_late_notarized_reply_reuses_verified_block() {
+        harness::late_notarized_reply_reuses_verified_block::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_delivered_finalization_skips_cache() {
         harness::delivered_finalization_skips_cache::<CodingHarness>();
     }

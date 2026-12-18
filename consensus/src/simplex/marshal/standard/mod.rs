@@ -6683,6 +6683,16 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn test_standard_late_notarized_reply_reuses_verified_block<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::late_notarized_reply_reuses_verified_block::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_delivered_finalization_skips_cache<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {

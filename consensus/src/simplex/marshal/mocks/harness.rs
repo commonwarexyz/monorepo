@@ -64,9 +64,12 @@ use commonware_runtime::{
     Clock, Handle, Metrics, Quota, Runner, Spawner, Storage, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DeferredRemoveContext, DelayedSyncContext, PendingSyncs, next_pending_sync},
+    mocks::{
+        DeferredRemoveContext, DelayedSyncContext, PendingSyncs, drive_pending_syncs,
+        next_pending_sync,
+    },
     telemetry::metrics::{
-        MetricsExt as _,
+        MetricsExt as _, has_metric_value,
         histogram::{Buckets, Timed},
     },
 };
@@ -8060,6 +8063,129 @@ pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
         assert!(run.application.pending_ack_heights().is_empty());
         assert_eq!(run.application.tip().unwrap().0, H::height(&one.0));
     });
+}
+
+/// A peer can answer after a local candidate reaches the verified archive. Only an exact
+/// match can cover the reply, and its write may still be in flight.
+pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {
+    const PREFIX: &str = "late-notarized";
+    for (same_digest, same_view) in [(false, true), (true, false), (true, true)] {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            // Delay only the actor's cache writes. Let genesis finish first.
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let provider = ConstantProvider::new(schemes[0].clone());
+            let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+            let writes = PendingSyncs::default();
+            let cache = DelayedSyncContext {
+                inner: context.child("cache"),
+                pending: writes.clone(),
+            };
+            let application = Application::<H::ApplicationBlock>::manual_ack();
+            let marshal = drive_pending_syncs(
+                &writes,
+                start_actor::<H, _, _, _>(
+                    &cache,
+                    certificates,
+                    blocks,
+                    actor_config::<H>(PREFIX, provider, NZUsize!(1)),
+                    application.clone(),
+                    None,
+                ),
+            )
+            .await;
+            let mailbox = &marshal.mailbox;
+            drive_pending_syncs(&writes, async {
+                assert_eq!(application.acknowledged().await, Height::zero());
+                while mailbox.get_processed().await != Some(Processed::Block(Height::zero())) {
+                    commonware_runtime::utils::reschedule().await;
+                }
+            })
+            .await;
+
+            // Request the missing block before the local candidate arrives.
+            let genesis = H::genesis_block(NUM_VALIDATORS as u16);
+            let make = |time| {
+                H::make_test_block(
+                    H::digest(&genesis),
+                    H::commitment(&genesis),
+                    Height::new(1),
+                    time,
+                    NUM_VALIDATORS as u16,
+                )
+            };
+            let block = make(100);
+            let commitment = H::commitment(&block);
+            let verified = Round::new(Epoch::zero(), View::new(1));
+            let round = Round::new(Epoch::zero(), View::new(if same_view { 1 } else { 2 }));
+            let proof = H::make_notarization(
+                Proposal::new(round, View::zero(), commitment),
+                &schemes,
+                QUORUM,
+            );
+            mailbox.hint_notarized(round, commitment);
+            mailbox.get_processed().await;
+            let fetch = marshal.resolver.fetches().pop().expect("missing fetch");
+            assert_eq!(fetch.key, handler::Key::Notarized { round });
+
+            // Leave a matching write pending. A different digest or view needs a new copy.
+            let local = if same_digest {
+                block.clone()
+            } else {
+                make(101)
+            };
+            assert_eq!(H::digest(&local) == H::digest(&block), same_digest);
+            let (tx, rx) = oneshot::channel();
+            mailbox.verified_deferred(verified, local.into(), tx);
+            let receipt = rx.await.expect("verified write was dropped");
+            let reuse = same_digest && same_view;
+            let held = reuse.then(|| next_pending_sync(&writes));
+            writes.unblock();
+
+            // Only the reply handler can poll the held write while we keep its receipt idle.
+            let block: VariantBlock<H> = block.into();
+            let value = (proof, block).encode();
+            assert_eq!(
+                deliver(&marshal, fetch.key, fetch.subscriber, value).await,
+                Outcome::Resolved(Resolution::Complete)
+            );
+            if let Some(sync) = held {
+                select! {
+                    result = sync.blocked => result.expect("verified sync abandoned"),
+                    _ = mailbox.get_processed() => panic!("recovery bypassed the verified sync"),
+                }
+                select! {
+                    _ = mailbox.get_processed() => panic!("recovery advanced before durability"),
+                    _ = context.sleep(Duration::from_secs(1)) => {}
+                }
+                sync.release.send(Ok(())).unwrap();
+            }
+            receipt.await.expect("verified sync failed");
+
+            // Read the gauges after the actor has finished handling the reply.
+            assert_eq!(
+                mailbox.get_processed().await,
+                Some(Processed::Block(Height::zero()))
+            );
+            let metrics = context.encode();
+            assert!(has_metric_value(
+                &metrics,
+                "cache_verified_items_tracked",
+                1
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "cache_notarizations_items_tracked",
+                1
+            ));
+            assert!(has_metric_value(
+                &metrics,
+                "cache_notarized_items_tracked",
+                u64::from(!reuse)
+            ));
+        });
+    }
 }
 
 /// A finalization that the resolver delivers is not cached, whether it is below the tip, at
