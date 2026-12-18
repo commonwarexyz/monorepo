@@ -1374,6 +1374,36 @@ pub mod __private {
     pub use std::vec::Vec;
 }
 
+/// Emits certificate items that require the ALPHA aggregation API. The stability
+/// configuration belongs to this crate, not the crate invoking the scheme macro.
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_aggregator {
+    ($item:item) => {
+        $item
+    };
+}
+
+/// Omits aggregation items when the corresponding API is unavailable.
+#[cfg(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON
+))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_aggregator {
+    ($item:item) => {};
+}
+
 /// Emits the given items when this crate's `mocks` feature is enabled.
 ///
 /// A `cfg` in an exported macro is evaluated against the features of the crate that invokes the

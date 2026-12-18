@@ -674,21 +674,16 @@ macro_rules! impl_certificate_mock {
                 >::certificate_codec_config_unbounded()
             }
 
-            /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
-            /// an unknown one.
-            #[cfg(not(any(
-                commonware_stability_BETA,
-                commonware_stability_GAMMA,
-                commonware_stability_DELTA,
-                commonware_stability_EPSILON,
-                commonware_stability_RESERVED
-            )))] // ALPHA
-            #[allow(dead_code)]
-            pub fn certificate_signers(
-                &self,
-                certificate: &commonware_utils::sequence::U64,
-            ) -> Option<$crate::certificate::Signers> {
-                self.generic.certificate_signers(certificate)
+            $crate::cfg_aggregator! {
+                /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
+                /// an unknown one.
+                #[allow(dead_code)]
+                pub fn certificate_signers(
+                    &self,
+                    certificate: &commonware_utils::sequence::U64,
+                ) -> Option<$crate::certificate::Signers> {
+                    self.generic.certificate_signers(certificate)
+                }
             }
         }
 
@@ -886,67 +881,62 @@ macro_rules! impl_certificate_mock {
             }
         }
 
-        #[cfg(not(any(
-            commonware_stability_BETA,
-            commonware_stability_GAMMA,
-            commonware_stability_DELTA,
-            commonware_stability_EPSILON,
-            commonware_stability_RESERVED
-        )))] // ALPHA
-        impl<
-            N: commonware_utils::Array,
-            const ATTRIBUTABLE: bool,
-            const BATCHABLE: bool,
-            const ALLOW_INVALID: bool,
-        > $crate::certificate::Aggregator for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
-        {
-            type Aggregate = $crate::certificate::__private::Vec<
-                commonware_codec::types::lazy::Lazy<commonware_utils::sequence::U64>,
-            >;
-
-            fn aggregate<'a, I>(
-                &self,
-                attestations: commonware_utils::iter::NonEmpty<I>,
-            ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
-            where
-                I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+        $crate::cfg_aggregator! {
+            impl<
+                N: commonware_utils::Array,
+                const ATTRIBUTABLE: bool,
+                const BATCHABLE: bool,
+                const ALLOW_INVALID: bool,
+            > $crate::certificate::Aggregator for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
             {
-                self.generic.aggregate::<Self, _>(attestations)
-            }
+                type Aggregate = $crate::certificate::__private::Vec<
+                    commonware_codec::types::lazy::Lazy<commonware_utils::sequence::U64>,
+                >;
 
-            fn verify_aggregates<R, D>(
-                &self,
-                _rng: &mut R,
-                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
-                _strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::__private::Vec<bool>
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-            {
-                self.generic.verify_aggregates(claims)
-            }
+                fn aggregate<'a, I>(
+                    &self,
+                    attestations: commonware_utils::iter::NonEmpty<I>,
+                ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+                where
+                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+                {
+                    self.generic.aggregate::<Self, _>(attestations)
+                }
 
-            fn max_aggregate_size(terms: u32) -> usize {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::max_aggregate_size(terms)
-            }
+                fn verify_aggregates<R, D>(
+                    &self,
+                    _rng: &mut R,
+                    claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
+                    _strategy: &impl commonware_parallel::Strategy,
+                ) -> $crate::certificate::__private::Vec<bool>
+                where
+                    R: rand_core::CryptoRng,
+                    D: $crate::Digest,
+                {
+                    self.generic.verify_aggregates(claims)
+                }
 
-            fn aggregate_codec_config(
-                terms: u32,
-            ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
-                $crate::certificate::mocks::Generic::<
-                    N,
-                    $namespace,
-                    ATTRIBUTABLE,
-                    BATCHABLE,
-                    ALLOW_INVALID,
-                >::aggregate_codec_config(terms)
+                fn max_aggregate_size(terms: u32) -> usize {
+                    $crate::certificate::mocks::Generic::<
+                        N,
+                        $namespace,
+                        ATTRIBUTABLE,
+                        BATCHABLE,
+                        ALLOW_INVALID,
+                    >::max_aggregate_size(terms)
+                }
+
+                fn aggregate_codec_config(
+                    terms: u32,
+                ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                    $crate::certificate::mocks::Generic::<
+                        N,
+                        $namespace,
+                        ATTRIBUTABLE,
+                        BATCHABLE,
+                        ALLOW_INVALID,
+                    >::aggregate_codec_config(terms)
+                }
             }
         }
     };

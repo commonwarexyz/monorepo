@@ -1068,58 +1068,53 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        #[cfg(not(any(
-            commonware_stability_BETA,
-            commonware_stability_GAMMA,
-            commonware_stability_DELTA,
-            commonware_stability_EPSILON,
-            commonware_stability_RESERVED
-        )))] // ALPHA
-        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Aggregator
-            for Scheme<N $(, $param)?>
-        {
-            type Aggregate = $crate::certificate::__private::Vec<
-                commonware_codec::types::lazy::Lazy<<$private_key as $crate::Signer>::Signature>,
-            >;
-
-            fn aggregate<'a, I>(
-                &self,
-                attestations: commonware_utils::iter::NonEmpty<I>,
-            ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
-            where
-                I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+        $crate::cfg_aggregator! {
+            impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Aggregator
+                for Scheme<N $(, $param)?>
             {
-                self.generic.aggregate::<Self, _>(attestations)
-            }
+                type Aggregate = $crate::certificate::__private::Vec<
+                    commonware_codec::types::lazy::Lazy<<$private_key as $crate::Signer>::Signature>,
+                >;
 
-            fn verify_aggregates<R, D>(
-                &self,
-                rng: &mut R,
-                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
-                strategy: &impl commonware_parallel::Strategy,
-            ) -> $crate::certificate::__private::Vec<bool>
-            where
-                R: rand_core::CryptoRng,
-                D: $crate::Digest,
-            {
-                $crate::impl_certificate_individual!(
-                    @mode $mode,
-                    single {{
-                        let _ = rng;
-                        self.generic.verify_aggregates(claims, strategy)
-                    }}
-                    batch { self.generic.verify_aggregates_batch(rng, claims, strategy) }
-                )
-            }
+                fn aggregate<'a, I>(
+                    &self,
+                    attestations: commonware_utils::iter::NonEmpty<I>,
+                ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+                where
+                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+                {
+                    self.generic.aggregate::<Self, _>(attestations)
+                }
 
-            fn max_aggregate_size(terms: u32) -> usize {
-                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_aggregate_size(terms)
-            }
+                fn verify_aggregates<R, D>(
+                    &self,
+                    rng: &mut R,
+                    claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
+                    strategy: &impl commonware_parallel::Strategy,
+                ) -> $crate::certificate::__private::Vec<bool>
+                where
+                    R: rand_core::CryptoRng,
+                    D: $crate::Digest,
+                {
+                    $crate::impl_certificate_individual!(
+                        @mode $mode,
+                        single {{
+                            let _ = rng;
+                            self.generic.verify_aggregates(claims, strategy)
+                        }}
+                        batch { self.generic.verify_aggregates_batch(rng, claims, strategy) }
+                    )
+                }
 
-            fn aggregate_codec_config(
-                terms: u32,
-            ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
-                $crate::certificate::individual::Generic::<N, $private_key, $namespace>::aggregate_codec_config(terms)
+                fn max_aggregate_size(terms: u32) -> usize {
+                    $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_aggregate_size(terms)
+                }
+
+                fn aggregate_codec_config(
+                    terms: u32,
+                ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                    $crate::certificate::individual::Generic::<N, $private_key, $namespace>::aggregate_codec_config(terms)
+                }
             }
         }
     };
