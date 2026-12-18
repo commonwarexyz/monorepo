@@ -2,6 +2,7 @@
 
 use crate::{
     archive::{Archive as _, Error, immutable, prunable},
+    journal::segmented::value_cache::ValueCache,
     translator::TwoCap,
 };
 use commonware_conformance::conformance_tests;
@@ -30,6 +31,7 @@ impl StorageWorkload for ArchivePrunableWorkload {
         seed: u64,
     ) -> Result<(), Self::Error> {
         let config = prunable::Config {
+            value_cache: ValueCache::new(NZUsize!(1024)),
             translator: TwoCap,
             metadata_partition: format!("archive-prunable-metadata-{seed}"),
             key_partition: format!("archive-prunable-key-{seed}"),
@@ -69,6 +71,7 @@ impl StorageWorkload for ArchiveImmutableWorkload {
         seed: u64,
     ) -> Result<(), Self::Error> {
         let config = immutable::Config {
+            value_cache: ValueCache::new(NZUsize!(1024)),
             metadata_partition: format!("archive-immutable-metadata-{seed}"),
             freezer_table_partition: format!("archive-immutable-freezer-table-{seed}"),
             freezer_table_initial_size: 64,

@@ -1185,12 +1185,23 @@ mod tests {
     #[test]
     fn prepared_peer_reads_leave_the_writer_free() {
         runner().start(|mut context| async move {
-            // Start with a verified block and its notarization in the cache.
+            // Start with a verified block and its notarization in the cache, written before
+            // marshal starts so its value caches do not hold them and its reads reach storage.
             let Fixture { schemes, .. } =
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
             let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
             let prefix = "peer-reads";
+            let cache = seed_cache::<CodingHarness>(context.child("seed"), prefix).await;
+            let (cache, verified) = cache
+                .put_verified(first.round(), one.digest(), &Arc::new(one.clone()))
+                .await;
+            let (cache, notarized) = cache
+                .put_notarization(first.round(), one.digest(), &proof)
+                .await;
+            verified.await.unwrap();
+            notarized.await.unwrap();
+            drop(cache);
             let stores = context.child("stores");
             let (certificates, blocks) =
                 <Prunable as Stores<CodingHarness>>::open(&stores, prefix).await;
@@ -1213,11 +1224,22 @@ mod tests {
                 None,
             )
             .await;
-            assert!(marshal.mailbox.verified(first.round(), one.clone()).await);
-            CodingHarness::report_notarization(&mut marshal.mailbox, proof.clone()).await;
+
+            // Marshal opens the cache before it handles a message, so no gate below catches a
+            // read made at startup.
             marshal.mailbox.get_processed().await.unwrap();
 
-            // Both reads of the pair must start before either one completes.
+            // A failed read drops only this reply.
+            let failure = reads.arm();
+            let key = handler::Key::Block(first.proposal.payload);
+            let response = request(&marshal, key);
+            failure.blocked.await.unwrap();
+            drop(failure.release);
+            assert!(response.await.is_err());
+            assert_eq!(failed(&context), 1);
+
+            // The failed read cached nothing, so the next requests read the block from storage
+            // and succeed. Both reads of the pair must start before either one completes.
             let a = reads.arm();
             let b = reads.arm();
             let pair = request(
@@ -1231,7 +1253,6 @@ mod tests {
 
             // A separate request for the same block and a write must also make progress.
             let c = reads.arm();
-            let key = handler::Key::Block(first.proposal.payload);
             let block = request(&marshal, key);
             c.blocked.await.unwrap();
             let other = CodingHarness::make_test_block(
@@ -1246,9 +1267,9 @@ mod tests {
             assert_eq!(block.await.unwrap(), one.encode());
             a.release.send(()).unwrap();
             b.release.send(()).unwrap();
-            assert_eq!(pair.await.unwrap(), (proof, one.clone()).encode());
+            assert_eq!(pair.await.unwrap(), (proof, one).encode());
 
-            // The right inner digest with a different coding root is a miss.
+            // The right inner digest with a different coding root is a miss, not a failed read.
             let payload = first.proposal.payload;
             let wrong = (
                 payload.block(),
@@ -1259,16 +1280,7 @@ mod tests {
                 .into();
             assert_ne!(payload, wrong);
             assert!(request(&marshal, handler::Key::Block(wrong)).await.is_err());
-            assert_eq!(failed(&context), 0);
-
-            // A failed read drops only this reply. The next request still succeeds.
-            let failure = reads.arm();
-            let response = request(&marshal, key);
-            failure.blocked.await.unwrap();
-            drop(failure.release);
-            assert!(response.await.is_err());
             assert_eq!(failed(&context), 1);
-            assert_eq!(request(&marshal, key).await.unwrap(), one.encode());
 
             // A second candidate wins this view. Resolve the proof's exact commitment.
             let round = second.round();

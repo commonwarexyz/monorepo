@@ -54,6 +54,7 @@ use commonware_storage::{
     journal::{
         authenticated::Config as MerkleConfig,
         contiguous::{Contiguous as _, fixed::Config as FixedLogConfig},
+        segmented::value_cache::ValueCache,
     },
     mmr::{self, Location},
     qmdb::{any::unordered::fixed, sync::Target},
@@ -607,6 +608,9 @@ where
         // Marshal actor
         let max_pending_acks = NZUsize!(1);
         let marshal_config = marshal::Config {
+            block_cache: ValueCache::new(NZUsize!(64)),
+            notarization_cache: ValueCache::new(NZUsize!(64)),
+            finalization_cache: ValueCache::new(NZUsize!(64)),
             provider: provider.clone(),
             epocher: epocher.clone(),
             start: plan.marshal_start(digested(genesis_block.clone())),

@@ -232,7 +232,7 @@ pub trait MultiArchive: Archive {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::translator::TwoCap;
+    use crate::{journal::segmented::value_cache::ValueCache, translator::TwoCap};
     use commonware_macros::{test_group, test_traced};
     use commonware_runtime::{
         Metrics as _, Runner, Supervisor as _,
@@ -257,12 +257,14 @@ mod tests {
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(1024);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(10);
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
 
     async fn create_prunable(
         context: Context,
         compression: Option<u8>,
     ) -> impl MultiArchive<Key = FixedBytes<64>, Value = i32> {
         let cfg = prunable::Config {
+            value_cache: ValueCache::new(VALUE_CACHE_SIZE),
             translator: TwoCap,
             metadata_partition: "test-metadata".into(),
             key_partition: "test-key".into(),
@@ -283,6 +285,7 @@ mod tests {
         compression: Option<u8>,
     ) -> impl Archive<Key = FixedBytes<64>, Value = i32> {
         let cfg = immutable::Config {
+            value_cache: ValueCache::new(VALUE_CACHE_SIZE),
             metadata_partition: "test-metadata".into(),
             freezer_table_partition: "test-freezer-table".into(),
             freezer_table_initial_size: 64,

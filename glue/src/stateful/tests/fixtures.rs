@@ -28,6 +28,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Archive as _, immutable, prunable},
+    journal::segmented::value_cache::ValueCache,
     translator::TwoCap,
 };
 use commonware_utils::{
@@ -170,8 +171,9 @@ pub(crate) fn finalization(
     .expect("recover finalization")
 }
 
-fn archive_config(page_cache: CacheRef, partition: &str) -> immutable::Config<()> {
+fn archive_config<V: Clone>(page_cache: CacheRef, partition: &str) -> immutable::Config<(), V> {
     immutable::Config {
+        value_cache: ValueCache::new(NZUsize!(64)),
         metadata_partition: format!("{partition}-metadata"),
         freezer_table_partition: format!("{partition}-freezer-table"),
         freezer_table_initial_size: 4,
@@ -192,8 +194,12 @@ fn archive_config(page_cache: CacheRef, partition: &str) -> immutable::Config<()
     }
 }
 
-fn prunable_archive_config(page_cache: CacheRef, partition: &str) -> prunable::Config<TwoCap, ()> {
+fn prunable_archive_config<V: Clone>(
+    page_cache: CacheRef,
+    partition: &str,
+) -> prunable::Config<TwoCap, (), V> {
     prunable::Config {
+        value_cache: ValueCache::new(NZUsize!(64)),
         translator: TwoCap,
         metadata_partition: format!("{partition}-metadata"),
         key_partition: format!("{partition}-key"),
@@ -536,6 +542,9 @@ where
         finalizations_by_height,
         finalized_blocks,
         marshal::Config {
+            block_cache: ValueCache::new(NZUsize!(64)),
+            notarization_cache: ValueCache::new(NZUsize!(64)),
+            finalization_cache: ValueCache::new(NZUsize!(64)),
             provider,
             epocher: FixedEpocher::new(NZU64!(u64::MAX)),
             start: options.floor.map_or_else(

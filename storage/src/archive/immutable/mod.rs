@@ -45,6 +45,7 @@
 //!         Archive as _,
 //!         immutable::{Archive, Config},
 //!     },
+//!     journal::segmented::value_cache::ValueCache,
 //! };
 //! use commonware_utils::{NZUsize, NZU16, NZU32, NZU64, NZU8};
 //!
@@ -69,6 +70,7 @@
 //!         ordinal_write_buffer: NZUsize!(1024),
 //!         replay_buffer: NZUsize!(1024),
 //!         codec_config: (),
+//!         value_cache: ValueCache::new(NZUsize!(1024)),
 //!     };
 //!     let mut archive = Archive::init(context, cfg).await.unwrap();
 //!
@@ -80,13 +82,14 @@
 //! });
 
 mod storage;
+use crate::journal::segmented::value_cache::ValueCache;
 use commonware_runtime::buffer::paged::CacheRef;
 use std::num::{NonZeroU8, NonZeroU32, NonZeroU64, NonZeroUsize};
 pub use storage::{Archive, Reader};
 
 /// Configuration for [Archive] storage.
 #[derive(Clone)]
-pub struct Config<C> {
+pub struct Config<C, V> {
     /// The partition to use for the archive's commit records: the freezer checkpoint and
     /// ordinal bitmaps that recovery uses to keep both stores consistent.
     pub metadata_partition: String,
@@ -145,6 +148,11 @@ pub struct Config<C> {
 
     /// The [commonware_codec::Codec] configuration to use for the value stored in the archive.
     pub codec_config: C,
+
+    /// The cache of the archive's values. The archive keeps the values it stores and reads
+    /// there and asks the OS not to keep them in its page cache. Archives of one value type can
+    /// share a cache.
+    pub value_cache: ValueCache<V>,
 }
 
 #[cfg(test)]
@@ -180,8 +188,11 @@ mod tests {
 
     /// Build a configuration whose small sections spread a few records across several freezer
     /// and ordinal blobs.
-    fn config(items_per_section: u64) -> Config<()> {
+    const VALUE_CACHE_SIZE: NonZeroUsize = NZUsize!(1024);
+
+    fn config<V: Clone>(items_per_section: u64) -> Config<(), V> {
         Config {
+            value_cache: ValueCache::new(VALUE_CACHE_SIZE),
             metadata_partition: "destroy-metadata".into(),
             freezer_table_partition: "destroy-freezer-table".into(),
             freezer_table_initial_size: 4,
@@ -812,6 +823,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: "test-metadata2".into(),
                 freezer_table_partition: "test-freezer-table2".into(),
                 freezer_table_initial_size: 8192, // Must be power of 2
@@ -879,6 +891,7 @@ mod tests {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let cfg = Config {
+                value_cache: ValueCache::new(VALUE_CACHE_SIZE),
                 metadata_partition: "empty-metadata".into(),
                 freezer_table_partition: "empty-freezer-table".into(),
                 freezer_table_initial_size: 8192,
