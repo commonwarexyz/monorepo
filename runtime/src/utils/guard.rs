@@ -1,4 +1,4 @@
-//! Terminate an escaping unwind before a native executor can lose a task or worker.
+//! Abort if a panic escapes a runtime task or worker.
 
 /// Guard one synchronous call. An application can still catch an unwind inside it.
 /// Never hold this guard across a suspension point, where cancellation is normal.
@@ -48,6 +48,7 @@ mod unwind {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     impl<F> Guarded<F> {
         pub(super) fn invoke<T>(mut self) -> T
         where
@@ -71,6 +72,7 @@ pub(crate) fn task<F: Future>(future: F) -> impl Future<Output = F::Output> {
 }
 
 /// A blocking job can also be discarded without running during shutdown.
+#[cfg(not(target_arch = "wasm32"))]
 #[inline]
 pub(crate) fn job<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     #[cfg(panic = "unwind")]
@@ -84,11 +86,12 @@ pub(crate) fn job<T>(f: impl FnOnce() -> T) -> impl FnOnce() -> T {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn spawn_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> tokio::task::JoinHandle<T> {
     tokio::task::spawn_blocking(job(f))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) mod tests;

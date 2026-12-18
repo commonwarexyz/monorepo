@@ -7656,8 +7656,9 @@ pub(crate) mod tests {
     /// caller contract and must panic.
     macro_rules! staged_merkleize_rejects_slot_count_mismatch {
         ($name:ident, $db:ty, $slots:expr) => {
-            #[test]
-            #[should_panic(expected = "slots must hold one entry per staged read")]
+            #[commonware_macros::should_abort(
+                expected = "slots must hold one entry per staged read"
+            )]
             fn $name() {
                 let runner = deterministic::Runner::default();
                 runner.start(|context| async move {

@@ -211,8 +211,7 @@ mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(expected = "inflight entry")]
+    #[commonware_macros::should_abort(expected = "inflight entry")]
     fn test_complete_panics_on_missing_key() {
         let runner = Runner::default();
         runner.start(|context| async move {

@@ -2906,29 +2906,27 @@ mod tests {
         });
     }
 
-    /// A caught child panic still takes down the actor if the caller leaves before
+    /// A fatal build error still takes down the actor if the caller leaves before
     /// the actor observes the completed task.
     #[rstest::rstest]
     #[case::retained(false, false)]
     #[case::left(true, false)]
     #[case::last_sender(true, true)]
-    fn caller_drop_does_not_hide_completed_build_panic(
+    fn caller_drop_does_not_hide_completed_build_failure(
         #[case] cancelled: bool,
         #[case] close: bool,
     ) {
-        let runner =
-            deterministic::Runner::new(deterministic::Config::new().with_catch_panics(true));
-        runner.start(|context| async move {
+        deterministic::Runner::default().start(|context| async move {
             let (started, entered) = oneshot::channel();
             let started = Mutex::new(Some(started));
             let app = TestApp::default().with_build_hook(move || {
                 started.lock().take().unwrap().send(()).unwrap();
-                panic!("injected build panic");
+                Err(ExecutionError::Fatal("injected build failure".into()))
             });
             let (mut mailbox, _guards, processing) =
                 application_processing(&context, "build-failure", app, test_databases()).await;
 
-            // Stop polling the actor as soon as the child has panicked.
+            // Stop polling the actor as soon as the child has failed.
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
             let genesis = TestBlock::new(0, 0);
             let mut proposal = Box::pin(mailbox.propose(
@@ -2953,10 +2951,36 @@ mod tests {
                     drop(mailbox);
                 }
             }
-            assert!(
-                matches!(poll!(&mut actor), Poll::Ready(Err(_))),
-                "actor must surface a completed application panic"
-            );
+            let failure = actor
+                .now_or_never()
+                .expect("actor must stop")
+                .expect_err("actor must surface the completed build failure");
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains("injected build failure"), "{message}");
+        });
+    }
+
+    /// The application runs in a child task. Its panic must fail the whole run.
+    #[commonware_macros::should_abort(expected = "injected build panic")]
+    fn application_build_panic_fails_run() {
+        deterministic::Runner::default().start(|context| async move {
+            let app = TestApp::default().with_build_hook(move || {
+                panic!("injected build panic");
+            });
+            let (mut mailbox, _guards, processing) =
+                application_processing(&context, "build-failure", app, test_databases()).await;
+
+            let genesis = TestBlock::new(0, 0);
+            let mut proposal = Box::pin(mailbox.propose(
+                (
+                    context.child("propose"),
+                    TestBlock::child(&genesis, 1).context(),
+                ),
+                ancestry::from_iter([digested(genesis)]),
+                (),
+            ));
+            assert!(poll!(&mut proposal).is_pending());
+            processing.run().await;
         });
     }
 
@@ -4849,8 +4873,7 @@ mod tests {
 
     /// A live floor above the successor of the applied tip makes marshal deliver a block that
     /// skips an unapplied height. Processing panics instead of applying it.
-    #[test]
-    #[should_panic(expected = "finalized block skips unapplied heights")]
+    #[commonware_macros::should_abort(expected = "finalized block skips unapplied heights")]
     fn live_floor_skip_panics() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let mut signing = context.child("signing");
@@ -5577,8 +5600,7 @@ mod tests {
 
     /// A flush failure must panic the processing loop with the database identified and leave the
     /// block unacknowledged.
-    #[test]
-    #[should_panic(expected = "database sync failed (type")]
+    #[commonware_macros::should_abort(expected = "database sync failed (type")]
     fn flush_failure_panics_processing() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
             let (mut mailbox, control, _subscriber, _marshal, actor) =
@@ -5607,13 +5629,16 @@ mod tests {
     #[case::next_block(true, false)]
     #[case::shutdown(false, true)]
     fn flush_failure_precedes_ingress_or_exit(#[case] report: bool, #[case] stop: bool) {
-        let config = deterministic::Config::new()
-            .with_timeout(Some(Duration::from_secs(10)))
-            .with_catch_panics(true);
-        deterministic::Runner::new(config).start(|context| async move {
-            // Park the actor with a live barrier and no messages.
-            let (mut mailbox, control, _subscriber, _marshal, actor) =
-                spawn_processing(&context, "flush-race", None).await;
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            // Catch only this actor's failure so we can inspect the acknowledgement.
+            let control = FlushControl::default();
+            let databases = Single::from(TestDb::gated(control.clone()));
+            let (mut mailbox, _guards, mut processing) =
+                application_processing(&context, "flush-race", TestApp::default(), databases).await;
+            let actor = spawn_cell!(
+                processing.context,
+                std::panic::AssertUnwindSafe(processing.run()).catch_unwind()
+            );
             let one = TestBlock::new(1, 1);
             let (ack, receipt) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(one.clone()), ack));
@@ -5632,7 +5657,9 @@ mod tests {
             flush.send(Err(RuntimeError::WriteFailed)).unwrap();
 
             // No further mutation or acknowledgement may pass the failure.
-            assert!(matches!(actor.await, Err(RuntimeError::Exited)));
+            let failure = actor.await.unwrap().expect_err("the flush must fail");
+            let message = failure.downcast_ref::<String>().unwrap();
+            assert!(message.contains("database sync failed"), "{message}");
             assert_eq!(control.applied.load(Ordering::Relaxed), 1);
             assert!(receipt.await.is_err());
         });

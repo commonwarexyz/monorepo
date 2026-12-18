@@ -721,8 +721,7 @@ mod test {
         )
     }
 
-    #[test]
-    #[should_panic = "initial blocks must be contiguous in height"]
+    #[commonware_macros::should_abort(expected = "initial blocks must be contiguous in height")]
     fn test_panics_on_non_contiguous_initial_blocks_height() {
         deterministic::Runner::default().start(|context| async move {
             stream(
@@ -736,8 +735,7 @@ mod test {
         });
     }
 
-    #[test]
-    #[should_panic = "initial blocks must be contiguous in ancestry"]
+    #[commonware_macros::should_abort(expected = "initial blocks must be contiguous in ancestry")]
     fn test_panics_on_non_contiguous_initial_blocks_digest() {
         deterministic::Runner::default().start(|context| async move {
             stream(
@@ -1040,8 +1038,7 @@ mod test {
         );
     }
 
-    #[test]
-    #[should_panic = "blocks must be contiguous in height"]
+    #[commonware_macros::should_abort(expected = "blocks must be contiguous in height")]
     fn test_with_prefix_panics_when_pending_tail_breaks_height() {
         deterministic::Runner::default().start(|context| async move {
             let parent = TestBlock::new(Sha256Digest::EMPTY, Height::new(1), 1);

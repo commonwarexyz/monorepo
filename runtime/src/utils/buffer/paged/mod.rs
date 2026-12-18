@@ -502,8 +502,7 @@ mod tests {
     use super::*;
     use rstest::rstest;
 
-    #[test]
-    #[should_panic(expected = "corruption target must be an interior page")]
+    #[commonware_macros::should_abort(expected = "corruption target must be an interior page")]
     fn test_corrupt_page_rejects_short_blob() {
         use crate::Runner as _;
         crate::deterministic::Runner::default().start(|context| async move {

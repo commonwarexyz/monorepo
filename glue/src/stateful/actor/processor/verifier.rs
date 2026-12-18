@@ -23,7 +23,7 @@ use commonware_cryptography::{Digested, Digestible, certificate::Verifier as Cer
 use commonware_macros::select;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Clock, Error, Spawner,
+    Clock, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
 use commonware_utils::Array;
@@ -393,7 +393,6 @@ where
         };
         let built = match joined {
             Ok(built) => built,
-            Err(Error::Exited) => panic!("{PANIC}"),
             // Cancellation or runtime shutdown can interrupt the call.
             Err(error) => {
                 debug!(

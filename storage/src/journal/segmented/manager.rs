@@ -1299,8 +1299,7 @@ pub(super) mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "truncation must remove every section above the initialization ceiling"
     )]
     fn test_truncate_pending_above_ceiling_panics() {
@@ -1324,8 +1323,7 @@ pub(super) mod tests {
         });
     }
 
-    #[test]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "sections above the initialization ceiling must be truncated before creation"
     )]
     fn test_get_or_create_above_ceiling_panics() {

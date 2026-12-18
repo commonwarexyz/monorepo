@@ -7,9 +7,10 @@ Execute asynchronous tasks with a configurable scheduler.
 
 ## Panics
 
-Tokio and io_uring abort the process if a panic escapes a task. In unwind builds,
-the deterministic runner fails the run by default. Simulations can opt into
-catching spawned task panics with `with_catch_panics(true)`.
+All runners abort the process if a panic escapes a root or spawned task,
+including during cancellation or shutdown. Applications built with unwinding
+can catch isolated failures inside a task. Set `panic = "abort"` in the
+application's deployment profile to terminate on any Rust panic.
 See the [panic policy](https://docs.rs/commonware-runtime/latest/commonware_runtime/#panics).
 
 ## Status 

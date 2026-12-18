@@ -1,63 +1,15 @@
 use crate::{Execution, Runner, Spawner, Supervisor as _, deterministic, reschedule, tokio};
+pub(crate) use commonware_macros::assert_aborts;
 use commonware_utils::channel::oneshot;
 use futures::FutureExt as _;
 use std::{
-    env,
     future::{Ready, pending, poll_fn},
-    io::Read,
-    os::unix::process::ExitStatusExt,
     panic::{AssertUnwindSafe, catch_unwind},
-    process::{Command, Stdio},
     task::Poll,
     thread,
-    time::{Duration, Instant},
 };
 
-/// Run the named case in a fresh process. Require the intended fault site as
-/// well as SIGABRT so a setup failure or an ordinary test panic cannot pass.
-pub(crate) fn assert_aborts(case: &str, marker: &str, run: impl FnOnce()) {
-    const CASE: &str = "COMMONWARE_RUNTIME_ABORT_CASE";
-    if let Ok(selected) = env::var(CASE) {
-        if selected == case {
-            run();
-            panic!("{case} returned");
-        }
-        return;
-    }
-
-    // These children abort by design. Suppress core files in the child only.
-    let mut child = Command::new("/bin/sh")
-        .args(["-c", r#"ulimit -c 0 && exec "$@""#, "abort-test"])
-        .arg(env::current_exe().unwrap())
-        .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
-        .env(CASE, case)
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut pipe = child.stderr.take().unwrap();
-    let reader = thread::spawn(move || {
-        let mut output = String::new();
-        pipe.read_to_string(&mut output).unwrap();
-        output
-    });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        if let Some(status) = child.try_wait().unwrap() {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            panic!("{case} timed out: {}", reader.join().unwrap());
-        }
-        thread::sleep(Duration::from_millis(10));
-    };
-    let stderr = reader.join().unwrap();
-    assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}: {stderr}");
-    assert!(stderr.contains(marker), "{case}: {stderr}");
-}
-
-// A native poll must abort before an owning await drops the failed future.
+// A task poll must abort before an owning await drops the failed future.
 // Exit with a distinct status in place of a destructor that could block.
 struct FailedPoll;
 
@@ -121,7 +73,7 @@ where
     });
 }
 
-/// A destructor can reenter a native runner during an application-local unwind.
+/// A destructor can reenter a runner during an application-local unwind.
 /// A successful nested call must not abort just because the thread is panicking.
 fn reentry<R: Runner + Default>()
 where
@@ -145,7 +97,7 @@ where
     });
 }
 
-fn native<R: Runner + Default>()
+fn panics<R: Runner + Default>()
 where
     R::Context: Spawner,
 {
@@ -243,14 +195,14 @@ where
 #[test]
 #[cfg_attr(miri, ignore)]
 fn tokio_panics() {
-    native::<tokio::Runner>();
+    panics::<tokio::Runner>();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[cfg_attr(miri, ignore)]
 fn iouring_panics() {
-    native::<crate::iouring::Runner>();
+    panics::<crate::iouring::Runner>();
 }
 
 #[test]
@@ -269,15 +221,13 @@ fn iouring_local_catch() {
 #[test]
 fn deterministic_local_catch() {
     local_catch::<deterministic::Runner>();
+    reentry::<deterministic::Runner>();
 }
 
 #[test]
-#[should_panic(expected = "unhandled child panic")]
-fn deterministic_child_panic_ends_run() {
-    deterministic::Runner::default().start_and_recover(|context| async {
-        drop(context.spawn(|_| async { panic!("unhandled child panic") }));
-        pending::<()>().await;
-    });
+#[cfg_attr(miri, ignore)]
+fn deterministic_panics() {
+    panics::<deterministic::Runner>();
 }
 
 // Occupy the only blocking worker until the second task is cancelled. Its
@@ -322,8 +272,19 @@ fn unpolled_task_drop_aborts() {
             crate::iouring::Config::new().with_max_blocking_threads(std::num::NonZeroU32::MIN),
         ));
     });
-    assert_aborts("unpolled", "escaped destructor panic", || {
-        let guard = FailOnDrop;
-        drop(super::task(async move { drop(guard) }));
+    assert_aborts("deterministic_queued", "escaped destructor panic", || {
+        deterministic::Runner::default().orchestrate(|world| async move {
+            let host = world.host(std::net::Ipv4Addr::LOCALHOST.into());
+            drop(host.context().spawn(|_| {
+                let guard = FailOnDrop;
+                async move {
+                    let _guard = guard;
+                    std::process::exit(86);
+                }
+            }));
+            // A caller can catch around a synchronous crash. The unpolled
+            // task must abort before a destructor panic reaches that catch.
+            let _ = catch_unwind(AssertUnwindSafe(|| host.crash()));
+        });
     });
 }

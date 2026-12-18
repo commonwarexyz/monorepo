@@ -1119,10 +1119,10 @@ mod tests {
         restart_batched_journal(NZU64!(13));
     }
 
-    #[test_traced("WARN")]
-    #[should_panic(
+    #[commonware_macros::should_abort(
         expected = "voter journal section for view 13 is incompatible with views_per_section=14"
     )]
+    #[test_traced("WARN")]
     fn test_voter_rejects_incompatible_section_width() {
         // Views 9 and 10 still fit section zero, but view 13 must be in section one.
         restart_batched_journal(NZU64!(14));

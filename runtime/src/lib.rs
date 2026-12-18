@@ -26,20 +26,15 @@
 //! [`catch_unwind`](std::panic::catch_unwind).
 //!
 //! With `panic = "unwind"`, a task can catch a panic around isolated application work whose
-//! state it can safely discard. Return a `Result` to report the failure. A catch around
-//! awaiting a [`Handle`] cannot intercept a panic in the spawned task.
+//! state it can safely discard. Return a `Result` to report the failure. Awaiting a [`Handle`]
+//! only receives the task's result. It cannot catch a panic in the spawned task.
 //!
-//! - **Tokio and io_uring** abort the process if a panic escapes construction, polling or
-//!   destruction of the root or an admitted task. This covers synchronous task factories,
-//!   futures dropped before their first poll, after completion, on cancellation or during
-//!   shutdown, and results the runtime cannot deliver. The same rule applies to ordinary,
-//!   blocking and dedicated tasks, even if their handles were dropped. An unwind escaping
-//!   a Commonware worker or its internal jobs also aborts the process.
-//! - **Deterministic** lets an uncaught panic unwind out of the run by default. With
-//!   [`with_catch_panics(true)`](deterministic::Config::with_catch_panics), a panic
-//!   while polling a spawned task resolves its handle with [`Error::Exited`] and the
-//!   simulation continues. A root panic always fails the run. A failed run produces
-//!   no checkpoint.
+//! **All runners abort the process** if a panic escapes construction, polling or
+//! destruction of the root or an admitted task. This covers synchronous factories,
+//! futures dropped before their first poll, after completion, on cancellation or during
+//! shutdown, and results the runtime cannot deliver. The same rule applies to ordinary,
+//! blocking and dedicated tasks, even if their handles were dropped. An unwind escaping
+//! a Commonware worker or its internal jobs also aborts the process.
 //!
 //! These guarantees apply where Commonware calls the task or job. They exclude raw
 //! `tokio::spawn` tasks, independent executors, and values already delivered to callers.
@@ -212,9 +207,6 @@ stability_scope!(BETA {
     /// Errors that can occur when interacting with the runtime.
     #[derive(Error, Debug, Clone)]
     pub enum Error {
-        /// A simulation caught a panic while polling a spawned task.
-        #[error("exited")]
-        Exited,
         /// The resource is closed. Network and storage operations return this
         /// error when the runtime revokes the local handle.
         #[error("closed")]
@@ -1447,7 +1439,6 @@ mod tests {
     };
     use rstest::rstest;
     use std::{
-        panic::{AssertUnwindSafe, catch_unwind},
         pin::Pin,
         sync::{
             Arc,
@@ -3066,32 +3057,6 @@ mod tests {
         // Dropping the guard after the runtime has torn down will trigger a wake on
         // a task whose executor has been dropped.
         drop(holder);
-    }
-
-    #[rstest]
-    #[case::deterministic(deterministic::Runner::default())]
-    fn test_factory_panic_finishes_running_metric<R: Runner>(#[case] runner: R)
-    where
-        R::Context: Spawner + Metrics,
-    {
-        // A task factory that unwinds must finish the running gauge and close its
-        // supervision node, even though the execution wrapper never received them.
-        runner.start(|context| async move {
-            let child = context.child("panicking_factory");
-            let panic = catch_unwind(AssertUnwindSafe(|| {
-                child.spawn(|_| -> std::future::Ready<()> { panic!("factory failed") })
-            }))
-            .err()
-            .expect("factory panic must reach its caller");
-            assert_eq!(panic.downcast_ref::<&str>(), Some(&"factory failed"));
-
-            // The attempted spawn stays counted, but nothing is left running.
-            assert_eq!(count_running_tasks(&context, "panicking_factory"), 0);
-            let buffer = context.encode();
-            assert!(buffer.contains(
-                "runtime_tasks_spawned_total{name=\"panicking_factory\",kind=\"Task\",execution=\"Shared\"} 1"
-            ));
-        });
     }
 
     #[rstest]

@@ -1179,7 +1179,9 @@ impl Sink for Unwritten {
     labeled(1, 7),
     Suite::named(secp256r1::PrivateKey::from_seed(0).public_key(), X25519, 7)
 )]
-#[should_panic(expected = "own suite does not pair with the suite of the peer")]
+#[test_attr(commonware_macros::should_abort(
+    expected = "own suite does not pair with the suite of the peer"
+))]
 fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[case] own: Suite) {
     deterministic::Runner::default().start(|context| async move {
         let (_peer_sink, mut stream) = mocks::Channel::init();
@@ -1251,8 +1253,7 @@ fn test_upgrade_returns_own_suites() {
 
 /// Checks that a [Cups] dial panics before it sends anything when its own suite has another
 /// record version than the peer's suite, although the handshake parts of the two pair.
-#[test]
-#[should_panic(expected = "own suite does not pair with the suite of the peer")]
+#[commonware_macros::should_abort(expected = "own suite does not pair with the suite of the peer")]
 fn test_upgrade_dial_with_another_record_version_panics() {
     deterministic::Runner::default().start(|context| async move {
         let (_peer_sink, stream) = mocks::Channel::init();
@@ -2188,7 +2189,9 @@ fn test_cups_keyed_entry_requires_the_key_the_name_encodes() {
     labeled(0, 7),
     Suite::named(secp256r1::PrivateKey::from_seed(1).public_key(), X25519, 7)
 )]
-#[should_panic(expected = "own suite of an admitted pair does not pair with its peer suite")]
+#[test_attr(commonware_macros::should_abort(
+    expected = "own suite of an admitted pair does not pair with its peer suite"
+))]
 fn test_listen_panics_on_an_unpaired_admission(#[case] peer: Suite, #[case] own: Suite) {
     deterministic::Runner::timed(Duration::from_secs(5)).start(move |context| async move {
         let (mut dialer_sink, mut listener_stream) = mocks::Channel::init();

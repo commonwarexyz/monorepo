@@ -71,13 +71,16 @@ loop {
 
 ## Panics
 
-In an unwind build, a child panic fails the deterministic run by default, even
-if the caller dropped its handle.
+On every runner, a panic that escapes a task aborts the process. For an
+expected failure, run the test in a child process. On Unix,
+`#[commonware_macros::should_abort]` checks for `SIGABRT` and optionally
+matches the diagnostic on standard error.
 
 ```rust
-#[test]
-#[should_panic(expected = "invalid state")]
-fn invalid_state_ends_run() {
+#[commonware_macros::should_abort(expected = "invalid state")]
+fn invalid_state_aborts() {
+    use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic};
+
     deterministic::Runner::default().start(|ctx| async move {
         drop(ctx.child("worker").spawn(|_| async { panic!("invalid state") }));
         std::future::pending::<()>().await;
@@ -85,17 +88,17 @@ fn invalid_state_ends_run() {
 }
 ```
 
-For simulations that need to keep running after a spawned task panics, use
-`deterministic::Config::new().with_catch_panics(true)`. A panic during a task
-poll resolves its handle with `Err(Error::Exited)`. This applies to every
-spawned task, so check the expected failure explicitly. A root panic still
-fails the run, which returns no checkpoint.
+To inspect an application failure in an unwind build, catch it inside the
+task and return a `Result`. A catch around the runner or a task handle cannot
+intercept an escaping task panic. A catch around polling a future does not
+cover its construction or destruction on cancellation. Use `#[should_panic]`
+for ordinary panics outside a run, such as invalid configuration.
 
-To model an entire host failing, use `Runner::orchestrate` and call `Host::crash`
-from outside the target host. Use `Host::restart` to recover its durable state.
+For simulated crashes, use `Runner::orchestrate` and call `Host::crash` from
+outside the target host. Use `Host::restart` to recover its durable state.
+To crash on an injected sync failure, call `ctx.storage().park_on_sync_failure()`
+once before starting the workload. Await the returned receiver on the
+controller and crash the affected host. A restarted host needs a new receiver.
 
-Tokio and io_uring abort the process on an escaping task panic. Test these
-failures in a subprocess. See `src/utils/guard/tests.rs` for the shared cases.
-An application built with `panic = "abort"` also aborts on the deterministic
-runner, including inside `catch_unwind`. Cargo's ordinary test harness uses
-unwinding, so exercise abort builds with a separately built binary.
+Cargo's ordinary test harness uses unwinding. A separately built executable
+with `panic = "abort"` terminates even inside an application-local catch.
