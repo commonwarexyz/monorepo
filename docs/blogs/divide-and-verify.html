@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta content="text/html; charset=utf-8" http-equiv="Content-Type">
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1" />
+    <link rel="preload" href="/style.css" as="style">
+    <link rel="preload" href="/shared.js" as="script">
+    <link rel="icon" href="/favicon.ico" type="image/x-icon">
+
+    <title>commonware > Divide and Verify</title>
+    <meta name="description" content="Can we use the fault tolerance of
+consensus to distribute signature verification across validators? With
+256 validators and up to 51 Byzantine faults, we reduce the average
+SLH-DSA-128s download from 7,856 to 3,282 bytes without changing how
+users sign.">
+    <meta name="author" content="Guru Vamsi Policharla">
+    <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
+
+    <meta property="og:url" content="https://commonware.xyz/blogs/divide-and-verify" />
+    <meta property="og:type" content="article" />
+    <meta property="og:site_name" content="commonware" />
+    <meta property="og:image" content="https://commonware.xyz/imgs/divide-and-verify.png" />
+    <meta property="og:title" content="Divide and Verify" />
+    <meta property="og:description" content="Can we use the fault
+tolerance of consensus to distribute signature verification across
+validators? With 256 validators and up to 51 Byzantine faults, we reduce
+the average SLH-DSA-128s download from 7,856 to 3,282 bytes without
+changing how users sign." />
+    <meta property="article:author" content="Guru Vamsi Policharla" />
+    <meta property="article:published_time" content="2026-12-31T00:00:00Z" />
+    <meta property="article:modified_time" content="2026-12-31T00:00:00Z" />
+
+    <link rel="canonical" href="https://commonware.xyz/blogs/divide-and-verify" />
+
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta property="twitter:domain" content="commonware.xyz" />
+    <meta property="twitter:url" content="https://commonware.xyz/blogs/divide-and-verify" />
+    <meta property="twitter:title" content="Divide and Verify" />
+    <meta property="twitter:description" content="Can we use the fault
+tolerance of consensus to distribute signature verification across
+validators? With 256 validators and up to 51 Byzantine faults, we reduce
+the average SLH-DSA-128s download from 7,856 to 3,282 bytes without
+changing how users sign." />
+    <meta property="twitter:image" content="https://commonware.xyz/imgs/divide-and-verify.png" />
+    <meta property="twitter:site" content="@commonwarexyz" />
+        <meta property="twitter:creator" content="https://x.com/guruvamsip" />
+    
+        <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.0/dist/katex.min.css">
+    <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.0/dist/katex.min.js"
+        onload="document.querySelectorAll('.math').forEach(function (el) {
+            katex.render(el.textContent, el, {
+                displayMode: el.classList.contains('display'),
+                throwOnError: false
+            });
+        });"></script>
+    
+    <link rel="stylesheet" type="text/css" href="/style.css">
+</head>
+
+<body>
+    <div id="logo-placeholder">
+        <div class="logo-line">
+            <span class="edge-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="edge-logo-symbol">*</span>
+        </div>
+        <div class="logo-line">
+            <span class="vertical-logo-symbol">|</span>
+            <span class="logo-text"> commonware </span>
+            <span class="vertical-logo-symbol"> </span>
+        </div>
+        <div class="logo-line">
+            <span class="edge-logo-symbol">*</span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">~</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">+</span>
+            <span class="horizontal-logo-symbol"> </span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="horizontal-logo-symbol">*</span>
+            <span class="horizontal-logo-symbol">-</span>
+            <span class="edge-logo-symbol">+</span>
+        </div>
+    </div>
+    <div class="content">
+        <h1>Divide and Verify</h1>
+        <div class="meta">
+
+                        <div class="author">By <a href="https://x.com/guruvamsip">Guru
+Vamsi Policharla</a></div>
+                        <div class="date">TBD</div>
+        </div>
+        <p>We don’t trust a single validator to decide whether a
+        transaction is valid. Yet we give every validator enough
+        information to make that decision independently.</p>
+        <blockquote>
+        <p>What if we leverage the fault tolerance assumptions we
+        already make in consensus to design better signature
+        schemes?</p>
+        </blockquote>
+        <p>As we migrate away from elliptic curve schemes to PQAI
+        signature schemes, naively replacing them imposes a massive
+        penalty on throughput.</p>
+        <p>Suppose we could instead <em>divide</em> the signature into a
+        short header and <span class="math inline">n</span> components
+        <span class="math display">\sigma \to \left(\bar{\sigma},
+        \sigma_1, \dots, \sigma_n\right),</span> where each validator
+        only had to verify their short component <span
+        class="math display">\mathsf{Verify}(\mathsf{vk}, \bar{\sigma},
+        \sigma_i, m) \to \{0,1\}.</span> For a message the user never
+        signed, it should be computationally infeasible to convince at
+        least <span class="math inline">t</span> validators to accept
+        under the same header.</p>
+        <p>When appropriately integrated into a consensus protocol, this
+        could have two benefits:</p>
+        <ul>
+        <li>the egress bandwidth incurred by the network is lower than
+        naively replicating signatures if <span
+        class="math inline">|\bar{\sigma}| + |\sigma_i| &lt;
+        |\sigma|</span></li>
+        <li>signature components are faster to verify than an entire
+        signature, thereby reducing CPU requirements</li>
+        </ul>
+        <p>As an illustrative example, consider a variant of <a
+        href="https://eprint.iacr.org/2023/463">Simplex</a> in which a
+        notarisation requires votes from <span
+        class="math inline">n-f</span> distinct validators. The proposer
+        verifies the signature, includes the transaction and header in
+        the block, and sends each validator its component separately.
+        Each validator checks its component before voting on the block
+        hash. Since at most <span class="math inline">f</span> votes can
+        be Byzantine, at least <strong><span class="math inline">t =
+        n-2f</span> honest validators</strong> must have accepted the
+        transaction under the same header.</p>
+        <p>This can even come at the cost of larger signatures from
+        users because ingress bandwidth on most cloud providers is
+        free!</p>
+        <p>All of this sounds great, but is it even possible?</p>
+        <p>Yes! In our latest paper, we construct signature schemes and,
+        more generally, proof systems with <em>distributed
+        verification</em>.</p>
+        <p>In this post, we show a simple way to distribute verification
+        of (unmodified) SLH-DSA, reducing communication from proposers
+        to validators and verification times by up to <span
+        class="math inline">2.5\times</span>.</p>
+        <h2 id="slh-dsa-with-distributed-verification">SLH-DSA with
+        Distributed Verification</h2>
+        <p>SLH-DSA arranges Merkle trees in layers, forming a
+        <em>hypertree</em>. The message, the public key and a randomizer
+        <span class="math inline">R</span> determine the digest <span
+        class="math inline">\mu</span> and select a path through the
+        hypertree.</p>
+        <p>Consider the two-layer example in Figure 1. The signature is
+        <span class="math inline">\sigma = (R, \tau_0, \tau_1,
+        \tau_2)</span>.</p>
+        <ul>
+        <li><strong>FORS</strong> signs the digest <span
+        class="math inline">\mu</span>. From <span
+        class="math inline">\mu</span> and the FORS signature <span
+        class="math inline">\tau_0</span>, we recover the FORS public
+        key <span class="math inline">r_0</span>.</li>
+        <li><strong>XMSS</strong> authenticates <span
+        class="math inline">r_0</span> with the lower signature <span
+        class="math inline">\tau_1</span> and the resulting tree root
+        <span class="math inline">r_1</span> with the upper signature
+        <span class="math inline">\tau_2</span>. Each XMSS signature
+        consists of a one-time signature (WOTS+) and a Merkle
+        authentication path. The one-time signature lets us recover a
+        leaf, and the path lets us compute the root.</li>
+        </ul>
+        <style>
+          #breaking-the-chain { --bg: #fff; --panel: #fafafa; --ink: #111; --muted: #666; --border: #d6d6d6; --blue: #2424d4; --tint: #f4f4ff; --green: #0e8f3e; margin: 24px auto; scroll-margin-top: 16px; }
+          #verification-chain { display: block; width: 100%; padding: 0; margin: 0; background: var(--bg); cursor: pointer; }
+          #verification-chain svg { display: block; height: auto; }
+        </style>
+        <div id="breaking-the-chain">
+          <button id="verification-chain" type="button" aria-describedby="chain-caption"></button>
+          <noscript>Standard verification recovers r₀ and then r₁. With both values in the header, validators can check the three signatures independently.</noscript>
+          <div class="image-caption" id="chain-caption">Figure 1: The header lets all three checks start together. Click to pause or resume.</div>
+        </div>
+        <script type="module" src="divide-and-verify-chain.js"></script>
+        <p>Follow <span class="math inline">r_1</span> in Figure 1. On
+        the left, a validator needs <span class="math inline">r_1</span>
+        to check <span class="math inline">\tau_2</span> against the
+        root in the user’s public key. To get there, it has to process
+        both <span class="math inline">\tau_0</span> and <span
+        class="math inline">\tau_1</span>.</p>
+        <p>The proposer already computes both intermediate values when
+        it verifies the signature. On the right, it includes them in the
+        shared header <span class="math inline">\bar{\sigma} = (R, r_0,
+        r_1)</span>. A validator assigned only <span
+        class="math inline">\tau_2</span> can now start at <span
+        class="math inline">r_1</span> without downloading <span
+        class="math inline">\tau_0</span> or <span
+        class="math inline">\tau_1</span>.</p>
+        <p>We assign each piece <span class="math inline">\tau_j</span>
+        to <span class="math inline">n-t+1 = 2f+1</span> validators.
+        Only <span class="math inline">t-1</span> validators can skip
+        any given piece, so any <span class="math inline">t</span>
+        accepting validators cover every check. Since they all used the
+        same header, taking one checked copy of each piece gives a valid
+        SLH-DSA signature.</p>
+        <p>Balancing the download across validators takes some care. In
+        SLH-DSA-128s, the FORS signature is 2,912 bytes, larger than
+        four XMSS signatures combined (704 bytes each). For <span
+        class="math inline">n = 5f+1</span>, we can assign FORS alone to
+        <span class="math inline">2f+1</span> validators and distribute
+        the XMSS signatures round-robin among the remaining <span
+        class="math inline">3f</span>.</p>
+        <img src="/imgs/divide-and-verify-sizes.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Average bytes per validator for six SLH-DSA parameter sets. For 128s, the standard signature is 7,856 bytes. Distributed verification requires 3,282 bytes for 51 faults or 5,365 bytes for 85 faults.">
+        <div class="image-caption">
+        <p>Table 1: Average bytes per validator for <span
+        class="math inline">n = 256</span>, including the header. <span
+        class="math inline">d</span> is the number of XMSS layers.</p>
+        </div>
+        <h2 id="looking-ahead">Looking Ahead</h2>
+        <p>In our early explorations with frontier models, we’ve found
+        that per-validator bandwidth can be reduced even further by
+        designing signature schemes from the ground up with distributed
+        verification in mind.</p>
+        <p>For example, a <a
+        href="https://faest.info/faest-spec-v3.0.pdf#page=15">FAEST-EM-128s
+        signature</a> is about 3.5 KB. Our variant uses hash functions
+        and AES. The signer sends a larger signature (under 15 KB) to
+        the proposer, but each validator downloads under <strong>650
+        bytes</strong>, less than the 666 bytes of a <a
+        href="https://falcon-sign.info/">Falcon-512 signature</a>.</p>
+        <p>More generally, in our paper, we extend the notion of
+        distributed verification to proof systems and give two compilers
+        for non-interactive zero-knowledge arguments.</p>
+        <ul>
+        <li><strong>Public-coin protocols.</strong> Our first compiler
+        applies to constant-round public-coin protocols with special
+        soundness and honest-verifier zero knowledge, including many
+        MPC-in-the-head protocols.</li>
+        <li><strong>Interactive oracle proofs.</strong> Our second
+        compiler applies to public-coin IOPs with round-by-round
+        knowledge soundness and honest-verifier zero knowledge.</li>
+        </ul>
+        <p>We believe this is a promising route to PQAI private
+        payments. For a shielded payment with two inputs and two
+        outputs, frontier models have found a construction where the
+        prover uploads under 140 KB on average, and each validator
+        downloads under <strong>2 KB</strong> of proof data.</p>
+        <p>Both results are preliminary, and we will share polished
+        writeups soon.</p>
+        <div id="footer-placeholder"></div>
+        <script src="/shared.js"></script>
+</body>
+
+</html>

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 218" role="img" aria-labelledby="title desc" font-family="monospace" font-size="13" fill="#111"><title id="title">Average SLH-DSA bytes per validator for 256 validators</title><desc id="desc">Standard, distributed with 51 faults, distributed with 85 faults. 128s, 7 layers: 7,856, 3,282, 5,365 bytes. 128f, 22 layers: 17,088, 7,237, 11,772 bytes. 192s, 7 layers: 16,224, 6,710, 11,013 bytes. 192f, 22 layers: 35,664, 14,892, 24,358 bytes. 256s, 8 layers: 29,792, 12,262, 20,167 bytes. 256f, 17 layers: 49,856, 20,622, 33,857 bytes.</desc>
+<rect width="760" height="218" fill="#fff"/>
+<path d="M1 1H759 M1 217H759" stroke="#222" stroke-width="1.4"/>
+<path d="M1 34H759" stroke="#666"/>
+<text x="12" y="23" text-anchor="start" font-weight="700">SLH-DSA</text>
+<text x="119" y="23" text-anchor="end" font-weight="700">d</text>
+<text x="246" y="23" text-anchor="end" font-weight="700">Standard</text>
+<text x="496" y="23" text-anchor="end" font-weight="700">Distributed (5f+1)</text>
+<text x="748" y="23" text-anchor="end" font-weight="700">Distributed (3f+1)</text>
+<text x="12" y="56" text-anchor="start" font-weight="400">128s</text>
+<text x="119" y="56" text-anchor="end" font-weight="400">7</text>
+<text x="246" y="56" text-anchor="end" font-weight="400">7,856</text>
+<text x="422" y="56" text-anchor="end" font-weight="700">3,282</text>
+<text x="496" y="56" text-anchor="end" font-weight="400">(2.39&#215;)</text>
+<text x="674" y="56" text-anchor="end" font-weight="700">5,365</text>
+<text x="748" y="56" text-anchor="end" font-weight="400">(1.46&#215;)</text>
+<text x="12" y="84" text-anchor="start" font-weight="400">128f</text>
+<text x="119" y="84" text-anchor="end" font-weight="400">22</text>
+<text x="246" y="84" text-anchor="end" font-weight="400">17,088</text>
+<text x="422" y="84" text-anchor="end" font-weight="700">7,237</text>
+<text x="496" y="84" text-anchor="end" font-weight="400">(2.36&#215;)</text>
+<text x="674" y="84" text-anchor="end" font-weight="700">11,772</text>
+<text x="748" y="84" text-anchor="end" font-weight="400">(1.45&#215;)</text>
+<text x="12" y="118" text-anchor="start" font-weight="400">192s</text>
+<text x="119" y="118" text-anchor="end" font-weight="400">7</text>
+<text x="246" y="118" text-anchor="end" font-weight="400">16,224</text>
+<text x="422" y="118" text-anchor="end" font-weight="700">6,710</text>
+<text x="496" y="118" text-anchor="end" font-weight="400">(2.42&#215;)</text>
+<text x="674" y="118" text-anchor="end" font-weight="700">11,013</text>
+<text x="748" y="118" text-anchor="end" font-weight="400">(1.47&#215;)</text>
+<text x="12" y="146" text-anchor="start" font-weight="400">192f</text>
+<text x="119" y="146" text-anchor="end" font-weight="400">22</text>
+<text x="246" y="146" text-anchor="end" font-weight="400">35,664</text>
+<text x="422" y="146" text-anchor="end" font-weight="700">14,892</text>
+<text x="496" y="146" text-anchor="end" font-weight="400">(2.39&#215;)</text>
+<text x="674" y="146" text-anchor="end" font-weight="700">24,358</text>
+<text x="748" y="146" text-anchor="end" font-weight="400">(1.46&#215;)</text>
+<text x="12" y="180" text-anchor="start" font-weight="400">256s</text>
+<text x="119" y="180" text-anchor="end" font-weight="400">8</text>
+<text x="246" y="180" text-anchor="end" font-weight="400">29,792</text>
+<text x="422" y="180" text-anchor="end" font-weight="700">12,262</text>
+<text x="496" y="180" text-anchor="end" font-weight="400">(2.43&#215;)</text>
+<text x="674" y="180" text-anchor="end" font-weight="700">20,167</text>
+<text x="748" y="180" text-anchor="end" font-weight="400">(1.48&#215;)</text>
+<text x="12" y="208" text-anchor="start" font-weight="400">256f</text>
+<text x="119" y="208" text-anchor="end" font-weight="400">17</text>
+<text x="246" y="208" text-anchor="end" font-weight="400">49,856</text>
+<text x="422" y="208" text-anchor="end" font-weight="700">20,622</text>
+<text x="496" y="208" text-anchor="end" font-weight="400">(2.42&#215;)</text>
+<text x="674" y="208" text-anchor="end" font-weight="700">33,857</text>
+<text x="748" y="208" text-anchor="end" font-weight="400">(1.47&#215;)</text>
+</svg>
