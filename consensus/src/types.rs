@@ -945,7 +945,7 @@ pub trait Attributable {
 pub mod coding {
     //! Types and utilities for working with [`Commitment`]s.
 
-    use commonware_codec::{FixedArray, FixedSize, Read, ReadExt, Write};
+    use commonware_codec::{EncodeFixed, FixedArray, FixedSize, Read, ReadExt, Write};
     use commonware_coding::{Config as CodingConfig, Scheme};
     use commonware_cryptography::{Digest, Digestible, Hasher};
     use commonware_math::algebra::Random;
@@ -1051,6 +1051,12 @@ pub mod coding {
                 &self.0[offset..offset + T::SIZE],
             ))
             .expect("fields are validated on decode and typed construction")
+        }
+
+        fn write_field<T: EncodeFixed>(slot: &mut [u8], value: &T) {
+            let mut out = &mut slot[..T::SIZE];
+            value.write(&mut out);
+            assert!(out.is_empty());
         }
 
         /// Validates a typed digest field and its canonical zero padding.
@@ -1193,10 +1199,10 @@ pub mod coding {
 
             // The codec can differ from the digest's byte view. Leave unused bytes zero.
             let mut buf = [0u8; COMMITMENT_SIZE];
-            block.write(&mut &mut buf[Self::BLOCK_OFFSET..Self::ROOT_OFFSET]);
-            root.write(&mut &mut buf[Self::ROOT_OFFSET..Self::CONTEXT_OFFSET]);
-            context.write(&mut &mut buf[Self::CONTEXT_OFFSET..Self::CONFIG_OFFSET]);
-            config.write(&mut &mut buf[Self::CONFIG_OFFSET..]);
+            Self::write_field(&mut buf[Self::BLOCK_OFFSET..Self::ROOT_OFFSET], &block);
+            Self::write_field(&mut buf[Self::ROOT_OFFSET..Self::CONTEXT_OFFSET], &root);
+            Self::write_field(&mut buf[Self::CONTEXT_OFFSET..Self::CONFIG_OFFSET], &context);
+            Self::write_field(&mut buf[Self::CONFIG_OFFSET..], &config);
             Self(buf, PhantomData)
         }
     }
