@@ -1930,7 +1930,7 @@ fn base(scenario: &Scenario, raw_bytes: Vec<u8>) -> BaseInput {
         required_containers: CONTAINERS,
         term_length: scenario.term_length,
         optimistic_views: scenario.optimistic_views,
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F1C3,

@@ -654,7 +654,7 @@ mod tests {
             required_containers: 2,
             term_length: TermLength::ONE,
             optimistic_views: commonware_consensus::types::ViewDelta::zero(),
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             handoff: Handoff::Wait,
             degraded_network: false,
             configuration: N4F0C4,

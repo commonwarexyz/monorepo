@@ -500,7 +500,7 @@ fn base_input(raw_bytes: Vec<u8>) -> commonware_consensus_fuzz_core::FuzzInput {
         required_containers: REQUIRED_CONTAINERS,
         term_length: TermLength::ONE,
         optimistic_views: ViewDelta::zero(),
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F0C4,

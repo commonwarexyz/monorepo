@@ -88,7 +88,8 @@ pub const MAX_CLOG_LENGTH: Duration = Duration::from_secs(10);
 /// from then on.
 pub const ONSET_FALLBACK: Duration = Duration::from_secs(1);
 
-/// [`ClogPlan::draw`] reads at most this many bytes, from the end of the input.
+/// [`ClogPlan::draw`] and [`ClogPlan::draw_some`] read at most this many bytes,
+/// from the end of the input.
 pub const PLAN_TAIL_BYTES: usize = 16;
 
 /// Mixed into every byte of the plan stream, so that the stream differs from
@@ -355,7 +356,7 @@ fn steps(span: Duration) -> u32 {
 /// A fuzz target's input `inner` with the clog plan of its run.
 ///
 /// It decodes `inner` from all the bytes, as the typed entry of a target with
-/// input `I` does, and draws `plan` with [`ClogPlan::draw`] over the same
+/// input `I` does, and draws `plan` with [`ClogPlan::draw_some`] over the same
 /// bytes. So every input of `I` decodes to the same `inner` here.
 #[derive(Clone, Debug)]
 pub struct Clogged<I> {
@@ -366,15 +367,16 @@ pub struct Clogged<I> {
 }
 
 impl<'a, I: Arbitrary<'a>> Clogged<I> {
-    /// The plan of the fuzzer's input `data`: [`ClogPlan::draw`], except that an
-    /// input no longer than the minimum size of `I` (the shortest input the
-    /// typed entry accepts) has the empty plan. So the empty and the minimal
-    /// inputs keep their baseline scenario without clogs.
+    /// The plan of the fuzzer's input `data`: an input no longer than the
+    /// minimum size of `I` (the shortest input the typed entry accepts) has the
+    /// empty plan, so the empty and the minimal inputs keep their baseline
+    /// scenario without clogs; every longer input has a plan with at least one
+    /// clog ([`ClogPlan::draw_some`]).
     pub fn plan_of(data: &[u8]) -> ClogPlan {
         if data.len() <= I::size_hint(0).0 {
             return ClogPlan::default();
         }
-        ClogPlan::draw(data)
+        ClogPlan::draw_some(data)
     }
 }
 
@@ -2457,7 +2459,7 @@ mod tests {
                 "case {case}"
             );
             if let Ok(clogged) = clogged {
-                assert_eq!(clogged.plan, ClogPlan::draw(&data));
+                assert_eq!(clogged.plan, ClogPlan::draw_some(&data));
             }
         }
     }
@@ -2690,7 +2692,7 @@ mod tests {
         assert!(empty.plan.is_empty());
 
         // An input type with a minimum size: every input of that size has the
-        // empty plan, and some longer ones do not.
+        // empty plan, and every longer one has a clog.
         assert_eq!(<[u8; 4] as Arbitrary>::size_hint(0).0, 4);
         let mut rng = commonware_utils::test_rng();
         let mut longer = 0;
@@ -2701,7 +2703,7 @@ mod tests {
             assert!(minimal.unwrap().plan.is_empty());
             longer += usize::from(!Clogged::<[u8; 4]>::plan_of(&data).is_empty());
         }
-        assert!(longer > 0);
+        assert_eq!(longer, 200);
     }
 
     #[test]

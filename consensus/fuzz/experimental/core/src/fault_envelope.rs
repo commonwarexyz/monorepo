@@ -409,8 +409,9 @@ mod tests {
             CRASH_TAG ^ 0xc5,
         ];
         // The tags of clog, slow, crash, gray failure, rollback, the Simplex
-        // GST and knobs, and no tag (the inner decoder).
-        let others = [0x9e, 0x3c, 0xc5, 0x9d, 0xa4, 0x5a, 0xc3, 0x00];
+        // GST and lead-in, the knobs plan and scenario, and no tag (the inner
+        // decoder).
+        let others = [0x9e, 0x3c, 0xc5, 0x9d, 0xa4, 0x5a, 0x4b, 0x6d, 0xc3, 0x00];
         let distinct: BTreeSet<u8> = streams.iter().chain(&others).copied().collect();
         assert_eq!(distinct.len(), streams.len() + others.len());
 

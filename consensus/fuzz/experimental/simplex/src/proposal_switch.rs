@@ -559,7 +559,7 @@ fn base_input(raw_bytes: Vec<u8>) -> BaseInput {
         required_containers: 1,
         term_length: TermLength::ONE,
         optimistic_views: ViewDelta::zero(),
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F0C4,

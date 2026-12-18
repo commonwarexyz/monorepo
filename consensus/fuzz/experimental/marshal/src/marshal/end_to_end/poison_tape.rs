@@ -1,13 +1,12 @@
 //! Tape-first input for the end-to-end poison bases, and the certificate
 //! poison's bounded retry check.
 //!
-//! [`MarshalDisrupterInput`] decodes its runtime tape last, after its
-//! configuration fields, so libFuzzer's first short inputs all run with an
-//! empty tape and differ only in the few fields a poison base does not force.
-//! [`FuzzInput`] copies the whole input into the tape before any field is
-//! decoded, then decodes the configuration from the same bytes: a one-byte
-//! input already gets a one-byte tape. Every scheduling and poison decision of
-//! a run is drawn from that tape.
+//! [`MarshalDisrupterInput`] decodes its runtime tape last: the bytes after its
+//! configuration fields, or the whole input when the configuration uses every
+//! byte. [`FuzzInput`] copies the whole input into the tape before any field is
+//! decoded, then decodes the configuration from the same bytes, so every byte
+//! of an input of any length is in its tape. Every scheduling and poison
+//! decision of a run is drawn from that tape.
 
 use super::MarshalDisrupterInput;
 use arbitrary::{Arbitrary, Unstructured};

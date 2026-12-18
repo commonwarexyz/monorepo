@@ -64,7 +64,7 @@ pub fn decode(input: &GrayFailureInput) -> (FuzzInput, GrayFailurePlan) {
     run.degraded_network = false;
     run.certify = CertifyChoice::Always;
     run.block_filter = BlockFilterChoice::None;
-    run.heterogeneous_optimism = false;
+    run.slow_certifiers = false;
     run.optimistic_views = ViewDelta::zero();
     run.handoff = Handoff::Wait;
     run.required_containers = base.random_range(TARGETS);

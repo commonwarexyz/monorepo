@@ -1061,10 +1061,7 @@ pub fn describe(input: &FuzzInput) -> String {
         ("required_containers", compact(scenario.required_containers)),
         ("term_length", compact(scenario.term_length)),
         ("optimistic_views", compact(scenario.optimistic_views)),
-        (
-            "heterogeneous_optimism",
-            compact(scenario.heterogeneous_optimism),
-        ),
+        ("slow_certifiers", compact(scenario.slow_certifiers)),
         ("handoff", compact(scenario.handoff)),
         ("degraded_network", compact(scenario.degraded_network)),
         ("configuration", compact(scenario.configuration)),

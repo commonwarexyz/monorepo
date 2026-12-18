@@ -835,7 +835,7 @@ mod tests {
             configuration: N4F0C4,
             term_length: TermLength::ONE,
             optimistic_views: commonware_consensus::types::ViewDelta::zero(),
-            heterogeneous_optimism: false,
+            slow_certifiers: false,
             handoff: Handoff::Wait,
             partition: Partition::Connected,
             strategy: StrategyChoice::AnyScope,

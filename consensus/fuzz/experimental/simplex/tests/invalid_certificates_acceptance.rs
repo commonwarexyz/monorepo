@@ -50,7 +50,7 @@ fn base_input() -> FuzzInput {
         required_containers: MIN_REQUIRED_CONTAINERS,
         term_length: TermLength::ONE,
         optimistic_views: ViewDelta::zero(),
-        heterogeneous_optimism: false,
+        slow_certifiers: false,
         handoff: Handoff::Wait,
         degraded_network: false,
         configuration: N4F0C4,
