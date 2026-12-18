@@ -404,7 +404,7 @@ hash = "16b2dec188a1bd12146d62909bffdbb560f5a54e81de57aec8ec4aef2e8a5e88"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Artifact<TestScheme,Hash>>"]
 n_cases = 64
-hash = "2553b91d3b7c88a1abc14c2518c031f6dfae93e381154c0d4f9add5d95461ae1"
+hash = "1b722b33d685894e2082caad285b96b5459fc0e641f09d34247088d3b3f56374"
 
 ["commonware_consensus::simplex::scheme::wots_c::fallback::tests::conformance::CodecConformance<Certificate>"]
 n_cases = 64
@@ -481,10 +481,6 @@ hash = "4ba1f5b5cbf271ae45313d8ac48b05c010166ca743334b9b8051a4a610c58fe7"
 ["commonware_consensus::simplex::types::tests::conformance::CodecConformance<Vote<Scheme,Sha256Digest>>"]
 n_cases = 65536
 hash = "01cc3b0d41d0ef29f02de2729d51b1b31bb96f00c6390e56aadd0fb5117cc7b1"
-
-["commonware_consensus::simplex::types::tests::conformance::CodecConformance<VoteIntent<Sha256Digest>>"]
-n_cases = 65536
-hash = "81b1178fc70b5c282f832eab4d1b1ab13a2be46ef4c310869eb0cdb34c3a162e"
 
 ["commonware_consensus::types::tests::conformance::CodecConformance<Epoch>"]
 n_cases = 65536

@@ -15250,16 +15250,17 @@ mod tests {
         commonware_cryptography::ed25519::PrivateKey,
     >;
 
+    /// A restarted voter retries the last WOTS+C timeout and finalizes the next view with fallback.
     #[test_traced("WARN")]
-    fn wots_c_by_view_restart_at_the_last_timeout() {
+    fn wots_c_assigned_restart_at_the_last_timeout() {
         let epoch = Epoch::new(333);
         let last = Round::new(epoch, View::new(8));
         let fixture = || -> Fixture<WithFallback> {
             wots_c::fallback::fixture(
                 &mut TestRng::new(41),
-                b"by_view_restart",
+                b"assigned_restart",
                 epoch,
-                wots_c::fallback::Policy::ByView,
+                wots_c::fallback::Policy::Assigned,
                 4,
             )
         };
@@ -15303,7 +15304,7 @@ mod tests {
             vote.encode()
         });
 
-        // A fresh signer and batcher must reproduce the durable timeout byte for byte.
+        // After restart the batcher must receive the original signed timeout.
         deterministic::Runner::from(checkpoint).start(async |context| {
             let schemes = fixture().schemes;
             let oracle =
@@ -15493,7 +15494,7 @@ mod tests {
         #[case] pinned: &[u64],
         #[case] released: &[u64],
     ) {
-        // Signed counter votes and unsigned reservations pin the same sections.
+        // A counter pins the same sections with and without a fallback key.
         check_slot_recovery(
             views_per_section,
             pinned,

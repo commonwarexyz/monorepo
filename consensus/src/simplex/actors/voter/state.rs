@@ -11,8 +11,8 @@ use crate::{
         metrics::{HandoffAbandonedReason, Leader, Timeout, TimeoutReason},
         scheme::Scheme,
         types::{
-            Artifact, Context, Finalization, Kind as CertificateKind, Notarization, Nullification,
-            Nullify, Proposal, Vote, VoteIntent,
+            Artifact, Context, Finalization, Finalize, Kind as CertificateKind, Notarization,
+            Notarize, Nullification, Nullify, Proposal, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -31,26 +31,6 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tracing::{Span, debug, warn};
-
-/// A journal record awaiting the voter sync barrier.
-///
-/// ```text
-/// immediate    sign -> append vote   -> sync -> publish
-/// reserved     bind -> append intent -> sync -> sign -> publish
-/// ```
-pub(super) enum PendingVote<S: certificate::Scheme, D: Digest> {
-    Signed(Vote<S, D>),
-    Intent(VoteIntent<D>, certificate::Reservation),
-}
-
-impl<S: certificate::Scheme, D: Digest> PendingVote<S, D> {
-    pub(super) fn artifact(&self) -> Artifact<S, D> {
-        match self {
-            Self::Signed(vote) => vote.clone().into(),
-            Self::Intent(intent, reservation) => Artifact::Intent(intent.clone(), *reservation),
-        }
-    }
-}
 
 /// The view number of the genesis block.
 const GENESIS_VIEW: View = View::zero();
@@ -558,66 +538,28 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         Some(deadline)
     }
 
-    fn prepare_vote(scheme: &S, view: View, intent: VoteIntent<D>) -> Option<PendingVote<S, D>> {
-        Some(
-            match scheme.prepare_signing::<D>(intent.subject(), view.get())? {
-                certificate::Prepared::Signed(a) => PendingVote::Signed(intent.with_attestation(a)),
-                certificate::Prepared::Reserved(r) => PendingVote::Intent(intent, r),
-            },
-        )
-    }
-
-    /// Materializes only a synced decision. Reopening the journal also guarantees durability.
-    pub(super) fn finish_vote(&mut self, pending: PendingVote<S, D>) -> Vote<S, D> {
-        let vote = match pending {
-            PendingVote::Signed(vote) => vote,
-            PendingVote::Intent(intent, reservation) => {
-                let attestation = self
-                    .scheme
-                    .sign_reserved::<D>(intent.subject(), reservation)
-                    .expect("unable to sign the durable decision");
-                intent.with_attestation(attestation)
-            }
-        };
-
-        // Timeout retries retransmit the same bytes without invoking the signer.
-        if let Vote::Nullify(n) = &vote
-            && n.view() == self.view
-            && self.nullify_vote.is_none()
-        {
-            self.nullify_vote = Some(Box::new(n.clone()));
-        }
-        vote
-    }
-
     /// Returns `(is_retry, nullify)` for the current view. A different view, a finalize decision or
     /// an inability to sign yields `None`.
     ///
     /// When the leader is known, the first signed nullify vote increments the timeout counter for
     /// that leader and the `reason` from [`Self::next_timeout`]. Retries leave the counter
     /// unchanged.
-    pub(super) fn prepare_nullify(
+    pub fn construct_nullify(
         &mut self,
         view: View,
         reason: TimeoutReason,
-    ) -> Option<(bool, PendingVote<S, D>)> {
+    ) -> Option<(bool, Nullify<S>)> {
         if view != self.view {
             return None;
         }
         let round = self.views.get_mut(&view).expect("current round must exist");
         if round.reserve_nullify()? {
-            return Some((
-                true,
-                PendingVote::Signed(Vote::Nullify(self.nullify_vote.as_deref()?.clone())),
-            ));
+            return Some((true, self.nullify_vote.as_deref()?.clone()));
         }
 
         // Signing can fail after the timeout has reserved the decision.
-        let vote = Self::prepare_vote(
-            self.scheme.as_ref(),
-            self.view,
-            VoteIntent::Nullify(Rnd::new(self.epoch, view)),
-        )?;
+        let vote = Nullify::sign::<D>(self.scheme.as_ref(), Rnd::new(self.epoch, view))?;
+        self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
         if let Some(leader) = round.leader() {
             self.timeouts
@@ -778,7 +720,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     }
 
     /// Construct a notarize vote for this view when we're ready to sign.
-    pub(super) fn prepare_notarize(&mut self, view: View) -> Option<PendingVote<S, D>> {
+    pub fn construct_notarize(&mut self, view: View) -> Option<Notarize<S, D>> {
         // Certificates can create rounds arbitrarily far ahead. Do not vote
         // until the view is admissible under this node's lookahead policy.
         if !self.admits_outbound(view) {
@@ -809,11 +751,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
         // later attempt either.
-        Self::prepare_vote(
-            self.scheme.as_ref(),
-            self.view,
-            VoteIntent::Notarize(candidate),
-        )
+        Notarize::sign_at(self.scheme.as_ref(), self.view, candidate)
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -824,7 +762,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
     ///
     /// Indirect notarization can make a view usable as ancestry, but does not
     /// replace the local certification requirement for finalization.
-    pub(super) fn prepare_finalize(&mut self, view: View) -> Option<PendingVote<S, D>> {
+    pub fn construct_finalize(&mut self, view: View) -> Option<Finalize<S, D>> {
         // We don't need to finalize views that are already finalized.
         if view <= self.last_finalized {
             return None;
@@ -861,11 +799,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         // The finalize decision stands even if a verifier or exhausted signer cannot sign.
-        Self::prepare_vote(
-            self.scheme.as_ref(),
-            self.view,
-            VoteIntent::Finalize(candidate),
-        )
+        Finalize::sign_at(self.scheme.as_ref(), self.view, candidate)
     }
 
     /// Returns the proposal for `view` if it is eligible for forwarding
@@ -874,22 +808,13 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         self.views.get(&view)?.forwardable_proposal().cloned()
     }
 
-    /// Recovers the counter spent by a local vote. Certificates need no separate recovery because the
-    /// voter syncs its own vote before publishing it.
+    /// Restores signing state and returns the counter slot to retain, if any.
+    /// The voter syncs its own votes before publication, so certificates add no signing state.
     pub fn recover_artifact(&self, artifact: &Artifact<S, D>) -> Option<u64> {
         let attestation = match artifact {
             Artifact::Notarize(n) => &n.attestation,
             Artifact::Nullify(n) => &n.attestation,
             Artifact::Finalize(f) => &f.attestation,
-            Artifact::Intent(intent, reservation) => {
-                // Even a choice below the replay floor can own the highest slot.
-                assert!(
-                    self.scheme
-                        .restore_reservation::<D>(intent.subject(), *reservation),
-                    "journaled decision belongs to a different signing context"
-                );
-                return reservation.counter.map(u64::from);
-            }
             _ => return None,
         };
 
@@ -899,21 +824,17 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
             self.is_me(attestation.signer),
             "journaled votes must belong to the local signer"
         );
-        if S::RESERVES_SLOTS || !self.scheme.is_stateful() {
-            // Reserved keys recover from intents. Other signed votes need no counter.
+        if !self.scheme.is_stateful() {
+            // Stateless schemes can leave the journaled signature undecoded.
             return None;
         }
 
-        // A missing slot would let the signer reuse a one-time key.
+        // Fixed slots and fallback votes need no counter record for pruning.
         let signature = attestation
             .signature
             .get()
             .expect("the journaled signature must decode");
-        Some(
-            self.scheme
-                .recover_signature(signature)
-                .expect("a stateful signer must recover the slot from its own signature"),
-        )
+        self.scheme.recover_signature(signature)
     }
 
     /// Restores a local decision and any binding to the parent's payload.
@@ -2016,37 +1937,6 @@ mod tests {
     };
     use rstest::rstest;
     use std::{marker::PhantomData, sync::Arc, time::Duration};
-
-    // State tests drive both sides of the actor's journal barrier synchronously.
-    impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> State<E, S, L, D> {
-        fn construct_notarize(&mut self, view: View) -> Option<Notarize<S, D>> {
-            let pending = self.prepare_notarize(view)?;
-            let Vote::Notarize(vote) = self.finish_vote(pending) else {
-                unreachable!()
-            };
-            Some(vote)
-        }
-
-        fn construct_finalize(&mut self, view: View) -> Option<Finalize<S, D>> {
-            let pending = self.prepare_finalize(view)?;
-            let Vote::Finalize(vote) = self.finish_vote(pending) else {
-                unreachable!()
-            };
-            Some(vote)
-        }
-
-        fn construct_nullify(
-            &mut self,
-            view: View,
-            reason: TimeoutReason,
-        ) -> Option<(bool, Nullify<S>)> {
-            let (retry, pending) = self.prepare_nullify(view, reason)?;
-            let Vote::Nullify(vote) = self.finish_vote(pending) else {
-                unreachable!()
-            };
-            Some((retry, vote))
-        }
-    }
 
     fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
         <RoundRobin>::default().build(scheme.participants())
