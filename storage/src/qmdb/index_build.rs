@@ -1,10 +1,9 @@
 //! Rebuild key indexes and activity bitmaps from the operations log.
 //!
 //! A build has two phases. It first replays the log, writing a small record for every keyed
-//! operation into the bucket that owns the key's partition. It then sorts each bucket by key and
-//! location, which puts the operations of one key side by side with the newest last, and loads
-//! the keys whose newest operation is not a delete. A build holds the record of every keyed
-//! operation above the floor in memory until its bucket is sorted.
+//! operation into the bucket that owns the key's partition. It then sorts each bucket by key
+//! and loads the newest operation for each key unless it is a delete. A build holds the record
+//! of every keyed operation above the floor in memory until its bucket is sorted.
 //!
 //! The tasks that replay the log can also hash its operations for the journal's Merkle structure,
 //! so that initialization reads the log once.
@@ -231,7 +230,7 @@ fn key_prefix(key: &[u8]) -> u64 {
 /// A record of a bucket being sorted in memory.
 #[derive(Clone, Copy)]
 struct Record {
-    /// The first eight key bytes, temporarily replaced by a suffix word in [sort_tied].
+    /// The key's first eight bytes, which decide most comparisons.
     prefix: u64,
     /// The operation's tagged location, which orders a key's operations oldest first.
     tagged: Tagged,
@@ -262,7 +261,7 @@ impl Address {
     }
 
     /// Recover the block and its full-width byte offset.
-    fn resolve(self, pieces: &[Piece]) -> (usize, usize) {
+    const fn resolve(self, pieces: &[Piece]) -> (usize, usize) {
         let piece = &pieces[(self.0 >> Self::OFFSET_BITS) as usize];
         let offset = (self.0 & ((1 << Self::OFFSET_BITS) - 1)) as usize;
         (piece.block, piece.start + offset)
@@ -279,13 +278,14 @@ struct Piece {
     count: usize,
 }
 
-/// Keep the newest record of each key in `group`, in ascending key order.
+/// Visit each key's newest operation in ascending key order.
 fn sort_group(
     blocks: &[Vec<u8>],
     pieces: &[Piece],
     group: Range<usize>,
     layout: Layout,
     records: &mut Vec<Record>,
+    mut visit: impl FnMut(Record),
 ) {
     // A partition can span groups, so pending addresses use bucket-wide piece indices.
     records.clear();
@@ -306,108 +306,32 @@ fn sort_group(
         }
     }
 
-    // Compare cached words first. Only equal prefixes need the full keys.
+    // Sort by the cached prefix. Only ties need the full keys.
     records.sort_unstable_by_key(|record| record.prefix);
     let key = |record: &Record| {
         let (block, offset) = record.at.resolve(pieces);
         layout.key(&blocks[block], offset)
     };
-
-    // Keep each run's survivors before the unread records.
-    //
-    // [ kept ][ discarded ][ equal prefixes ][ unread ]
-    //         ^ kept       ^ start          ^ end
-    let mut kept = 0;
-    let mut start = 0;
-    while start < records.len() {
-        let mut end = start + 1;
-        while end < records.len() && records[end].prefix == records[start].prefix {
-            end += 1;
+    let newest = |writes: &[Record]| *writes.iter().max_by_key(|record| record.tagged).unwrap();
+    for tied in records.chunk_by_mut(|a, b| a.prefix == b.prefix) {
+        if tied.len() == 1 {
+            visit(tied[0]);
+            continue;
         }
-        if end == start + 1 {
-            records[kept] = records[start];
-            kept += 1;
-        } else {
-            let count = sort_tied(&mut records[start..end], key);
-            if kept < start {
-                records.copy_within(start..start + count, kept);
-            }
-            kept += count;
+
+        // Repeated writes to one key need no further sorting.
+        let first = key(&tied[0]);
+        if tied[1..].iter().all(|record| key(record) == first) {
+            visit(newest(tied));
+            continue;
         }
-        start = end;
-    }
-    records.truncate(kept);
-}
 
-/// Sort records with the same padded prefix and keep the newest operation of each key.
-/// Return the number of records kept at the front of the slice.
-fn sort_tied<'a>(records: &mut [Record], key: impl Fn(&Record) -> &'a [u8]) -> usize {
-    // Repeated writes to one key need only the newest operation, even if it deletes the key.
-    let first = key(&records[0]);
-    if records[1..].iter().all(|record| key(record) == first) {
-        records[0] = *records.iter().max_by_key(|record| record.tagged).unwrap();
-        return 1;
-    }
-
-    // Skip bytes shared by the whole run so comparisons usually need only the cached word.
-    // A short key can tie a longer one through zero padding. Its suffix is empty.
-    //
-    // [ original prefix ][ shared bytes ][ next eight bytes ][ rest ]
-    //   partition lookup                  temporary sort key
-    let prefix = records[0].prefix;
-    let suffix = |bytes: &'a [u8]| bytes.get(8..).unwrap_or_default();
-    let mut common = suffix(first);
-    for record in &records[1..] {
-        if common.is_empty() {
-            break;
-        }
-        common = shared_prefix(common, suffix(key(record)));
-    }
-    for record in records.iter_mut() {
-        record.prefix = key_prefix(&suffix(key(record))[common.len()..]);
-    }
-
-    // Compare full keys on a tie, then order each key's operations oldest first.
-    records.sort_unstable_by(|a, b| {
-        a.prefix
-            .cmp(&b.prefix)
-            .then_with(|| key(a).cmp(key(b)))
-            .then_with(|| a.tagged.cmp(&b.tagged))
-    });
-
-    // Restore the original prefix for partition selection.
-    let mut kept = 0;
-    for i in 0..records.len() {
-        let record = records[i];
-        let newest = records
-            .get(i + 1)
-            .is_none_or(|next| next.prefix != record.prefix || key(next) != key(&record));
-        if newest {
-            records[kept] = Record { prefix, ..record };
-            kept += 1;
+        // Full keys distinguish shared prefixes and short keys padded with zeros.
+        tied.sort_unstable_by_key(key);
+        for writes in tied.chunk_by(|a, b| key(a) == key(b)) {
+            visit(newest(writes));
         }
     }
-    kept
-}
-
-/// Skip equal words, then find the first differing byte or the end of the shorter slice.
-fn shared_prefix<'a>(a: &'a [u8], b: &[u8]) -> &'a [u8] {
-    let (a_words, _) = a.as_chunks::<8>();
-    let (b_words, _) = b.as_chunks::<8>();
-    let words = a_words
-        .iter()
-        .zip(b_words)
-        .take_while(|(a, b)| a == b)
-        .count();
-
-    // The first unequal word or the final partial word contains the remaining shared bytes.
-    let start = words * 8;
-    let bytes = a[start..]
-        .iter()
-        .zip(&b[start..])
-        .take_while(|(a, b)| a == b)
-        .count();
-    &a[..start + bytes]
 }
 
 /// How a bucket's records are split into groups by key. A key belongs to the group at its prefix
@@ -469,7 +393,7 @@ struct Sorter {
     counts: Vec<usize>,
     /// The pieces of the bucket being sorted.
     pieces: Vec<Piece>,
-    /// The kept records of the group being sorted (see [sort_group]).
+    /// Scratch space for the records of one group.
     records: Vec<Record>,
     /// Addresses of the surviving records waiting to be loaded into one partition.
     pending: Vec<Address>,
@@ -579,9 +503,11 @@ impl Sorter {
         let mut start = 0;
         for group in pieces.chunk_by(|a, b| a.group == b.group) {
             let end = start + group.len();
-            sort_group(&blocks, pieces, start..end, layout, records);
-            start = end;
-            for record in records.iter().filter(|record| !record.tagged.is_delete()) {
+            sort_group(&blocks, pieces, start..end, layout, records, |record| {
+                if record.tagged.is_delete() {
+                    return;
+                }
+
                 // Survivors are distinct keys in ascending order, and a partition's keys are
                 // contiguous in that order but can span groups, so a partition is loaded once a
                 // key of the next one arrives. A key's partition depends only on its first eight
@@ -594,7 +520,8 @@ impl Sorter {
                 activate(record.tagged.offset());
                 pending.push(record.at);
                 survivors += 1;
-            }
+            });
+            start = end;
         }
         load_pending::<F, _>(index, &blocks, pieces, pending, layout);
 
@@ -2355,8 +2282,8 @@ mod tests {
 
     #[test]
     fn test_sorter_breaks_padded_ties() {
-        // These keys tie on both cached words. Only the full keys distinguish their lengths.
-        let mut ops = vec![
+        // The padded prefix is zero for every key. The full lengths distinguish them.
+        let ops = [
             (vec![0; 17], 10),
             (vec![0; 8], 9),
             (vec![], 2),
@@ -2364,14 +2291,6 @@ mod tests {
             (vec![0; 8], 6),
             (vec![0; 17], 1),
         ];
-
-        // After several shared words, two keys still tie on the next eight bytes.
-        for (last, tagged) in [(2, 12), (0, 14), (1, 16), (2, 19)] {
-            let mut key = vec![1; 259];
-            key[250] = u8::from(last != 0);
-            key[258] = last;
-            ops.push((key, tagged));
-        }
         check_sorter(&mut Sorter::default(), &ops, prefixes_of(&ops), 3);
     }
 
@@ -2481,15 +2400,6 @@ mod tests {
             newest.insert(key.clone(), tagged);
             ops.push((key, tagged.0));
         }
-
-        // The suffix words would route these keys outside their shared partition.
-        for (offset, byte) in [(3000, 0x80), (3001, 0xff)] {
-            let mut key = vec![3; 8];
-            key.push(byte);
-            let tagged = Tagged::new(offset, false);
-            newest.insert(key.clone(), tagged);
-            ops.push((key, tagged.0));
-        }
         let blocks = blocks_of(&ops, 97, layout);
         let bytes = blocks.iter().map(Vec::len).sum();
         let prefixes = prefixes_of(&ops);
@@ -2566,6 +2476,8 @@ mod tests {
         sorter.distribute(&mut blocks, groups, SORTER_LAYOUT);
         sorter.pieces.sort_unstable_by_key(|piece| piece.group);
 
+        // The last byte orders the keys. Each must reach the visitor exactly once.
+        let mut visited = 0;
         let mut records = Vec::new();
         sort_group(
             &blocks,
@@ -2573,7 +2485,12 @@ mod tests {
             0..sorter.pieces.len(),
             SORTER_LAYOUT,
             &mut records,
+            |record| {
+                assert_eq!(record.tagged.0, ops[visited].1);
+                visited += 1;
+            },
         );
+        assert_eq!(visited, ops.len());
         assert_eq!(records.len(), ops.len());
         assert!(
             records.capacity() <= ops.len() * 2,
