@@ -66,6 +66,13 @@ use tracing::debug;
 ///         Epoch;
 ///         Ed25519 => ed25519::Scheme<PublicKey>,
 ///     );
+///
+///     impl<D: commonware_cryptography::Digest>
+///         commonware_consensus::simplex::scheme::CertificateVerifier<D> for Verifier
+///     {
+///         #[commonware_macros::stability(ALPHA)]
+///         const TRANSFERABLE: bool = true;
+///     }
 /// }
 /// type S = index::Verifier;
 ///

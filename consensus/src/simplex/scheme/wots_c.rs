@@ -12,11 +12,21 @@
 //! next epoch boundary. Bound the number of attempts or provide a way to authenticate new trees
 //! independently of progress in the current epoch.
 
-use crate::simplex::{scheme::Namespace, types::Subject};
-use commonware_cryptography_wots_c::impl_certificate_wots_c;
+use crate::simplex::{
+    scheme::{CertificateVerifier, Namespace},
+    types::Subject,
+};
+use commonware_cryptography::{Digest, PublicKey};
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig, impl_certificate_wots_c};
 use commonware_utils::N3f1;
 
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
+
+impl<D: Digest, N: PublicKey, V: Variant, E: EpochConfig> CertificateVerifier<D>
+    for Scheme<N, V, E>
+{
+    const TRANSFERABLE: bool = true;
+}
 
 #[cfg(feature = "mocks")]
 pub use mocks::fixture;

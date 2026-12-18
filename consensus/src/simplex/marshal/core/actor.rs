@@ -21,7 +21,7 @@ use crate::{
             resolver::handler::{self, Annotation, Key, Request},
             store::{Blocks, Certificates},
         },
-        scheme::CertificateVerifier,
+        scheme::{CertificateVerifier, is_transferable},
         types::{Finalization, Notarization, Subject, verify_certificates},
     },
     types::{Epoch, Epocher, Height, Round, ViewDelta},
@@ -860,7 +860,9 @@ where
 
                 // Hold the certify barrier until the round's notarization
                 // certificate (when one was accepted before this message) is
-                // durable alongside the block.
+                // durable alongside the block. With a non-transferable scheme the
+                // cache keeps no notarization, so the barrier waits for the block
+                // alone.
                 let notarization_sync;
                 (self.cache, notarization_sync) = self.cache.start_sync_notarizations(round).await;
                 let handle = Handle::from_future(async move {
@@ -1050,6 +1052,13 @@ where
             Message::HintFinalized {
                 height, targets, ..
             } => {
+                // With a non-transferable scheme, no peer can prove the finality of a
+                // height.
+                if !is_transferable::<V::Commitment, P::Verifier>() {
+                    debug!(%height, "ignoring finalized hint for non-transferable scheme");
+                    return Ok(self);
+                }
+
                 // Skip if the finalizations archive already holds this height.
                 if self.has_finalization_by_height(height).await {
                     return Ok(self);
@@ -1122,9 +1131,12 @@ where
                     .await
                     .is_none()
                 {
-                    self.floor
-                        .fetch_if_permitted(resolver, Request::notarized(round))
-                        .ignore();
+                    let request = if is_transferable::<V::Commitment, P::Verifier>() {
+                        Request::notarized(round)
+                    } else {
+                        Request::notarized_block(commitment, round)
+                    };
+                    self.floor.fetch_if_permitted(resolver, request).ignore();
                 }
             }
             Message::SetFloor {
@@ -1261,6 +1273,12 @@ where
         response: oneshot::Sender<Bytes>,
         buffer: &Buf,
     ) {
+        // Peers cannot verify the certificates of a non-transferable scheme, so answer a
+        // request for a certificate as unavailable without faulting the requester.
+        if !is_transferable::<V::Commitment, P::Verifier>() && !matches!(key, Key::Block(_)) {
+            debug!(%key, "refusing to serve certificate for non-transferable scheme");
+            return;
+        }
         // A notarization names the block by commitment. If the cache can already
         // identify both records, the reader can fetch their values together.
         let (commitment, proof) = match key {
@@ -1416,14 +1434,23 @@ where
         // parent. A round the caller supplies bounds it regardless.
         match fallback {
             CommitmentFallback::FetchByRound { round } => {
-                // Fetch the notarized proposal for this round. The response
-                // must include a certificate so the commitment is tied to the
-                // certified round context. The decoded block is heightable, but
-                // that height is not known soon enough to key, coalesce, or prune
-                // the in-flight resolver request.
-                self.floor
-                    .fetch_if_permitted(resolver, Request::notarized(round))
-                    .ignore();
+                // With a transferable scheme, fetch the notarized proposal by round so
+                // the peer's certificate ties the block to the round. Otherwise, fetch
+                // by commitment with the same round bound so no peer certificate is
+                // requested or verified.
+                let request = if is_transferable::<V::Commitment, P::Verifier>() {
+                    Some(Request::notarized(round))
+                } else {
+                    match key {
+                        SubscriptionKey::Commitment(commitment) => {
+                            Some(Request::notarized_block(commitment, round))
+                        }
+                        SubscriptionKey::Digest(_) => None,
+                    }
+                };
+                if let Some(request) = request {
+                    self.floor.fetch_if_permitted(resolver, request).ignore();
+                }
                 debug!(?round, ?digest, "notarized block unavailable");
             }
             CommitmentFallback::FetchByCommitment { height, round } => {
@@ -1500,13 +1527,23 @@ where
             return Ok(self);
         }
 
-        let Some(scoped) = self.provider.scoped(finalization.epoch()) else {
-            panic!("floor finalization epoch unavailable");
-        };
-        assert!(
-            finalization.verify(self.context.as_mut(), &scoped, &self.strategy),
-            "floor finalization must verify"
-        );
+        // The finalization of a non-transferable scheme cannot be verified. Callers
+        // supply the floor from trusted configuration on that path.
+        if is_transferable::<V::Commitment, P::Verifier>() {
+            let Some(scoped) = self.provider.scoped(finalization.epoch()) else {
+                panic!("floor finalization epoch unavailable");
+            };
+            assert!(
+                finalization.verify(self.context.as_mut(), &scoped, &self.strategy),
+                "floor finalization must verify"
+            );
+        } else {
+            warn!(
+                %round,
+                commitment = %finalization.proposal.payload,
+                "installing floor without certificate verification for non-transferable scheme"
+            );
+        }
 
         // Keep the floor unchanged until its finalization is durable.
         let commitment = finalization.proposal.payload;
@@ -1571,8 +1608,8 @@ where
             return (self, (sync, "verified"));
         }
 
-        // Only one payload can be notarized at a round. A duplicate put covers the
-        // original write, and a round below the retention floor needs no write.
+        // A duplicate at this round covers the original write. Other candidates
+        // at the same round need their own writes.
         (self.cache, sync) = self.cache.put_notarized(round, digest, block).await;
         (self, (sync, "notarized"))
     }
@@ -1799,9 +1836,12 @@ where
                     self.certified.insert(parent, V::parent_commitment(&block));
                 }
 
-                // Round-bound proposal-parent fetches are `Key::Notarized`
-                // deliveries and are handled below. In this block-keyed path,
-                // `Finalized` means the block belongs in the finalized chain.
+                // With a transferable scheme, a round-bound fetch is a
+                // `Key::Notarized` delivery and is handled below. Otherwise it
+                // arrives here with the `Notarization` annotation, and the
+                // notarized store at the end of this arm keeps it. In this
+                // block-keyed path, `Finalized` means the block belongs in the
+                // finalized chain.
                 let finalization = self.cache.get_finalization_for(digest).await;
                 if let Some(finalization) = &finalization {
                     self = self
@@ -1817,22 +1857,39 @@ where
                     (self, _) = self
                         .store_finalization(height, &block, finalization, application)
                         .await?;
-                } else if annotations.iter().any(|annotation| {
-                    matches!(
-                        annotation,
-                        Annotation::Certified { height: bound }
-                        | Annotation::Untrusted { height: bound, .. } if height <= *bound
-                    )
-                }) && height > self.floor.processed_height()
-                    && let Some(bounds) = self.epocher.containing(height)
-                {
-                    let sync;
-                    (self.cache, sync) = self
-                        .cache
-                        .put_certified(bounds.epoch(), height, digest, &block)
-                        .await;
-                    if let Some(sync) = sync {
-                        observe(None, (sync, "certified block"), None).await?;
+                } else {
+                    // Use the newest requested round if the cache satisfies no height request.
+                    let mut stored = false;
+                    if annotations.iter().any(|annotation| {
+                        matches!(
+                            annotation,
+                            Annotation::Certified { height: bound }
+                            | Annotation::Untrusted { height: bound, .. } if height <= *bound
+                        )
+                    }) && height > self.floor.processed_height()
+                        && let Some(bounds) = self.epocher.containing(height)
+                    {
+                        let sync;
+                        (self.cache, stored, sync) = self
+                            .cache
+                            .put_certified(bounds.epoch(), height, digest, &block)
+                            .await;
+                        if let Some(sync) = sync {
+                            observe(None, (sync, "certified block"), None).await?;
+                        }
+                    }
+                    if !stored
+                        && let Some(round) = annotations
+                            .iter()
+                            .filter_map(|annotation| match annotation {
+                                Annotation::Notarization { round } => Some(*round),
+                                _ => None,
+                            })
+                            .max()
+                    {
+                        let write;
+                        (self, write) = self.persist_notarized(round, &block).await;
+                        observe(Some(round), write, None).await?;
                     }
                 }
                 debug!(?digest, %height, "received block");
@@ -2673,11 +2730,10 @@ where
         self.find_block_in_storage_by_commitment(commitment).await
     }
 
-    /// Attempt to repair any identified gaps in the finalized blocks archive. Gaps are walked back
-    /// from their ends, lowest first, through locally available blocks; the first block a walk
-    /// cannot find is requested by commitment, which ends the walk for this pass. Up to
-    /// `self.max_repair` of the lowest missing heights, possibly spanning several gaps, are
-    /// requested by finalization.
+    /// Walk back through locally available blocks from the end of each gap, lowest gap first.
+    /// Request the first missing block by commitment and stop the walk for this pass. With a
+    /// transferable scheme, Marshal also requests finalizations for up to `max_repair` of the
+    /// lowest missing heights across gaps.
     ///
     /// This also handles the "trailing" case where finalizations exist beyond
     /// the last stored block (the block data was lost before a crash). The
@@ -2794,17 +2850,18 @@ where
             }
         }
 
-        // Request any finalizations for missing items in the archive, up to
-        // the `max_repair` quota. This may help shrink the size of the gap
-        // closest to the application's processed height if finalizations
-        // for the requests' heights exist. If not, we rely on the recursive
-        // digest fetches above.
-        let missing_items = self
-            .finalized_blocks
-            .missing_items(start, self.max_repair.get());
-        self.floor
-            .fetch_finalizations_if_permitted(resolver, missing_items)
-            .ignore();
+        // With a transferable scheme, also request finalizations for up to
+        // `max_repair` lowest missing heights to shrink gaps in parallel.
+        // Otherwise, peer finalizations cannot be verified, so gap repair relies
+        // solely on the hash-chain walk above.
+        if is_transferable::<V::Commitment, P::Verifier>() {
+            let missing_items = self
+                .finalized_blocks
+                .missing_items(start, self.max_repair.get());
+            self.floor
+                .fetch_finalizations_if_permitted(resolver, missing_items)
+                .ignore();
+        }
         Ok((self, wrote))
     }
 
@@ -2835,7 +2892,8 @@ where
     ///
     /// A finalization delivered by the resolver is not cached. Marshal does not request one for
     /// such a block, so the block waits until its height is hinted again with
-    /// [`Mailbox::hint_finalized`] or a finalization at or above its height is stored.
+    /// [`Mailbox::hint_finalized`] (with a transferable scheme) or a finalization at or above
+    /// its height is stored.
     async fn restore_finalization(
         mut self: Box<Self>,
         application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,

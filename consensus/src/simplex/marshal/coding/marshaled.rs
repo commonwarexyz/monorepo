@@ -38,8 +38,9 @@
 //! the same commitment before fetching the block. Without a verification task, certification
 //! can fetch a missing block by round immediately and verify it under its embedded context.
 //! The node may have restarted or verified a different proposal in the same round.
-//! The application may therefore verify more than one block in a round. Certifying a block
-//! stops verification of any conflicting block in that round.
+//! The application may therefore verify more than one block in a round. With a transferable scheme,
+//! certifying a block stops verification of other blocks in that round. A non-transferable
+//! scheme can certify several blocks in a round, so sibling gates stay until claimed or pruned.
 //!
 //! # Usage
 //!
@@ -113,7 +114,7 @@ use crate::{
             },
             core,
         },
-        scheme::CertificateVerifier,
+        scheme::{CertificateVerifier, is_transferable},
         types::{Activity, CertificateActivity, Context},
     },
     types::{Epoch, Epocher, Round, View, coding::Commitment},
@@ -549,13 +550,13 @@ where
         payload: Commitment<B, C, H>,
     ) -> oneshot::Receiver<bool> {
         // No in-progress task means we never verified this proposal locally.
-        // We can use the block's embedded context to move to the next view. If a Byzantine
-        // proposer embedded a malicious context, the f+1 honest validators from the notarizing quorum
-        // will verify against the proper context and reject the mismatch, preventing a 2f+1
-        // finalization quorum.
+        // We can use the block's embedded context to move to the next view. A notarized proposal
+        // has at least one honest notarize vote. For a new proposal, an honest voter checks the
+        // commitment's context digest before voting. A re-proposal keeps the original block
+        // context.
         //
         // We must fetch here rather than only wait for local reconstruction. A Byzantine
-        // leader can send enough shards to just f+1 honest validators, collect enough honest
+        // leader can send enough shards to a subset of honest validators, collect enough honest
         // notarize votes to form a notarization, and leave the remaining honest validators
         // unable to reconstruct the block. Those validators need the notarized round to
         // recover and certify; otherwise they can remain stuck if the Byzantine validators
@@ -1158,9 +1159,12 @@ where
         let reconstruction = self.shards.gather_for_recovery(payload, round, payload);
 
         // Check for an in-progress certification gate task.
-        let task = self.gates.claim(round, payload, |block, ack| {
-            self.marshal.verified_deferred(round, block, ack)
-        });
+        let task = self.gates.claim_with(
+            round,
+            payload,
+            is_transferable::<Commitment<B, C, H>, Z::Verifier>(),
+            |block, ack| self.marshal.verified_deferred(round, block, ack),
+        );
         if let Some(task) = task {
             return self.certify_from_existing_task(round, payload, task, reconstruction);
         }
