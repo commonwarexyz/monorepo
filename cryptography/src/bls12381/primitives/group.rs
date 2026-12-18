@@ -80,6 +80,7 @@ impl PairingProduct {
             .raw_aggregate(p2, p1);
     }
 
+    /// Combines two partial products without final exponentiation.
     fn merge(self, other: Self) -> Self {
         let (mut left, mut right) = match (self.0, other.0) {
             (Some(left), Some(right)) => (left, right),

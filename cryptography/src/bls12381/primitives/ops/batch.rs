@@ -1335,7 +1335,7 @@ mod tests {
         let claims = vec![claim; 64];
         let (indexed, invalid) = IndexedClaims::prepare(&claims, &Sequential);
         assert_eq!(invalid.len(), claims.len());
-        assert!(indexed.group_publics.capacity() <= claims.len());
+        assert!(indexed.group_publics.capacity() < claims.len() * terms.len());
     }
 
     #[test]

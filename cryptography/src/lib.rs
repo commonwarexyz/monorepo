@@ -273,8 +273,16 @@ commonware_macros::stability_scope!(BETA {
             F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync;
     }
 
-    /// Yields invalid leaf indices in ascending order. Visit each range before its children,
-    /// descending left first and only into failing ranges. Skip the root check if it already failed.
+    /// Yields invalid leaf indices in ascending order. Skip the root check only when
+    /// this exact range already failed. A passing range needs no further checks.
+    ///
+    /// ```text
+    /// [0,4) fails
+    /// +-- [0,2) passes
+    /// +-- [2,4) fails
+    ///     +-- [2,3) passes
+    ///     +-- [3,4) fails -> yield 3
+    /// ```
     ///
     /// The root has index 1 and node `i` has children `2i` and `2i + 1` for segment tree lookups.
     fn bisect_ranges(
@@ -296,6 +304,7 @@ commonware_macros::stability_scope!(BETA {
                 return Some(range.start);
             }
             let mid = range.start + range.len() / 2;
+            // Push right first so the entire left subtree is visited before its sibling.
             stack.push((2 * node + 1, mid..range.end));
             stack.push((2 * node, range.start..mid));
         })
