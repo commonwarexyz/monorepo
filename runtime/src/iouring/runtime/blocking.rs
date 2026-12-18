@@ -2167,6 +2167,29 @@ mod tests {
         waiter.join().unwrap();
     }
 
+    /// A failed worker launch must deliver its error and release all turns.
+    #[test]
+    fn test_batch_launch_failure_releases_partitions() {
+        Runner::new(config().with_min_blocking_threads(0)).start(|context| async move {
+            let batch = {
+                let _fault = inject_worker_fault(
+                    FaultKey::Blocking(Arc::downgrade(&context.shared.blocking)),
+                    WorkerFault::Launch,
+                );
+                context
+                    .start_remove_many(vec![("a".into(), vec![0]), ("b".into(), vec![1])], None)
+                    .await
+            };
+            assert!(matches!(batch.await, Err(Error::Io(_))));
+            for partition in ["a", "b"] {
+                assert!(matches!(
+                    context.scan(partition).await,
+                    Err(Error::PartitionMissing(_))
+                ));
+            }
+        });
+    }
+
     /// A burst of closes after registration ends needs no new thread.
     #[test]
     fn test_closed_registry_drains_without_new_threads() {

@@ -1,27 +1,20 @@
 use super::{
     Layout, Pending, create_header,
-    directory::{Queues, Turn},
+    directory::{Partitions, Turn, Unlinked},
     hold::Hold,
-    open_partition_dir, resolve_header, sync_dir, sync_open_dir,
+    resolve_header,
 };
 use crate::{BlobVersion, Error, Removal};
 use commonware_formatting::hex;
 use commonware_utils::channel::oneshot;
-#[cfg(any(test, not(target_os = "linux")))]
-use commonware_utils::sync::Mutex;
-#[cfg(not(target_os = "linux"))]
-use std::collections::HashSet;
 use std::{
-    collections::VecDeque,
     fs,
-    io::{self, ErrorKind},
+    io::ErrorKind,
     ops::RangeInclusive,
     panic::{AssertUnwindSafe, catch_unwind},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
-#[cfg(test)]
-use std::{sync::mpsc, thread};
 #[cfg(test)]
 use {super::directory::Queue, commonware_utils::sync::AsyncMutex};
 
@@ -102,149 +95,6 @@ pub struct Storage {
     pending: Arc<Pending>,
 }
 
-/// The blobs a removal batch has unlinked and still holds open.
-///
-/// Closing an unlinked blob can free its blocks, which takes time, so the batch chooses where
-/// that work runs by choosing where it drops this.
-#[derive(Default)]
-struct Unlinked(VecDeque<fs::File>);
-
-impl Unlinked {
-    /// The most blobs a batch holds open, so a batch of any length costs a bounded number of
-    /// descriptors.
-    const LIMIT: usize = 16;
-
-    /// Unlink the blob at `path` and keep it open (see [super::unlink]), first closing the
-    /// oldest blob held once [Self::LIMIT] are.
-    fn unlink(&mut self, path: &Path) -> io::Result<()> {
-        if self.0.len() == Self::LIMIT {
-            self.0.pop_front();
-        }
-        self.0.extend(super::unlink(path)?);
-        Ok(())
-    }
-}
-
-/// The directory operation queues and directory durability of this storage instance's
-/// partitions.
-#[derive(Default)]
-struct Partitions {
-    /// The queue of each partition with a waiting or running directory operation. A removal
-    /// batch joins every queue it needs under one acquisition of this lock, so any two batches
-    /// take the same relative order in every partition they share and cannot deadlock.
-    queues: Arc<Queues>,
-    /// Partitions whose inherited directory changes are durable. Only the operation holding a
-    /// partition's [Turn] reads or changes its entry. Removal retires the entry before
-    /// unlinking, and a blob removal restores it once the partition directory is synced.
-    #[cfg(not(target_os = "linux"))]
-    synced: Mutex<HashSet<PathBuf>>,
-    #[cfg(test)]
-    sync_hook: Mutex<tests::SyncHook>,
-    /// Pause partition removal after unlinking its files, before retiring their names.
-    #[cfg(test)]
-    before_forget: Mutex<Option<(oneshot::Sender<thread::ThreadId>, mpsc::Receiver<()>)>>,
-}
-
-impl Partitions {
-    /// Makes storage root entry changes durable, with test hooks to pause or fail
-    /// before the filesystem sync.
-    fn sync_root(&self, root: &Path) -> Result<(), Error> {
-        #[cfg(test)]
-        tests::SyncHook::run(&self.sync_hook)?;
-        sync_dir(root)
-    }
-
-    /// Make a partition's directory entries durable before caching it. Supply
-    /// `root` during blob creation to persist the partition's directory entry too.
-    fn sync(
-        &self,
-        path: impl AsRef<Path> + Into<PathBuf>,
-        root: Option<&Path>,
-    ) -> Result<(), Error> {
-        #[cfg(test)]
-        tests::SyncHook::run(&self.sync_hook)?;
-        sync_dir(path.as_ref())?;
-        if let Some(root) = root {
-            self.sync_root(root)?;
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        self.synced.lock().insert(path.into());
-        Ok(())
-    }
-
-    /// Retire a partition's durability record before changing its directory entries.
-    #[allow(clippy::missing_const_for_fn)]
-    fn invalidate(&self, _path: &Path) {
-        #[cfg(not(target_os = "linux"))]
-        self.synced.lock().remove(_path);
-    }
-
-    /// Open a partition directory for a blob removal's sync (see [open_partition_dir]), with a
-    /// test hook to fail the open.
-    fn open_dir(&self, path: &Path, partition: &str, name: &[u8]) -> Result<fs::File, Error> {
-        #[cfg(test)]
-        tests::SyncHook::open(&self.sync_hook)?;
-        open_partition_dir(path, partition, name)
-    }
-
-    /// Unlink one blob and make its removal durable in its partition directory. The blob stays
-    /// open in `unlinked` on success and on a failed directory sync, so the caller decides
-    /// where it is closed.
-    fn remove_blob(
-        &self,
-        pending: &Pending,
-        directory: &Path,
-        partition: &str,
-        name: &[u8],
-        unlinked: &mut Unlinked,
-    ) -> Result<(), Error> {
-        // Open the directory for the sync below before the blob can take a descriptor. The
-        // blobs the batch already holds open may have taken the last one, and they can be given
-        // back, at the cost of closing them inside the turn.
-        let path = directory.join(partition);
-        let dir = match self.open_dir(&path, partition, name) {
-            Err(Error::BlobOpenFailed(..)) if !unlinked.0.is_empty() => {
-                unlinked.0.clear();
-                self.open_dir(&path, partition, name)?
-            }
-            dir => dir?,
-        };
-
-        // Invalidate before unlinking so a failed removal cannot leave the partition marked
-        // durable. Only a surviving partition regains its cache entry after a successful sync.
-        self.invalidate(&path);
-        unlinked
-            .unlink(&path.join(hex(name)))
-            .map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::BlobMissing(partition.to_string(), hex(name)),
-                _ => Error::Io(error.into()),
-            })?;
-        pending.forget(partition, Some(name));
-        #[cfg(test)]
-        tests::SyncHook::run(&self.sync_hook)?;
-        sync_open_dir(&dir, &path)?;
-
-        #[cfg(not(target_os = "linux"))]
-        self.synced.lock().insert(path);
-        Ok(())
-    }
-
-    /// Make a partition's inherited directory entries durable on first access.
-    #[allow(clippy::missing_const_for_fn)]
-    fn sync_once(&self, _path: &Path) -> Result<(), Error> {
-        #[cfg(not(target_os = "linux"))]
-        {
-            if self.synced.lock().contains(_path) {
-                return Ok(());
-            }
-
-            self.sync(_path, None)?;
-        }
-        Ok(())
-    }
-}
-
 impl Storage {
     /// Create a storage instance rooted at `cfg.storage_directory`, creating the
     /// directory if missing and holding it until every operation of this
@@ -275,7 +125,7 @@ impl Storage {
     /// Return `partition`'s queue, starting one if no operation waits or runs on the partition.
     #[cfg(test)]
     fn queue(&self, partition: &str) -> Arc<AsyncMutex<Queue>> {
-        self.partitions.queues.queue(partition)
+        self.partitions.queue(partition)
     }
 
     /// Pause the next blob removal after it has delivered its result and released its turns,
@@ -315,7 +165,7 @@ impl Storage {
     /// turns may still be closing the blobs it unlinked. The runtime joins the blocking thread
     /// doing so when it is dropped.
     pub(crate) async fn drain(&self) {
-        self.partitions.queues.drain().await;
+        self.partitions.drain().await;
     }
 
     /// Queue `f` in each of the distinct `partitions` before returning, and run it to completion
@@ -362,7 +212,7 @@ impl Storage {
                     // the hold owned, so a successor storage instance starts only once they
                     // have finished.
                     #[cfg(test)]
-                    if !unlinked.0.is_empty() {
+                    if !unlinked.is_empty() {
                         pending.before_close();
                     }
                     drop(unlinked);
@@ -380,7 +230,7 @@ impl Storage {
             }
         };
 
-        if let Some(wait) = self.partitions.queues.submit(partitions, after, run) {
+        if let Some(wait) = self.partitions.submit(partitions, after, run) {
             tokio::spawn(wait);
         }
         receiver
@@ -502,34 +352,11 @@ impl crate::Storage for Storage {
         }
 
         let queued = partition;
-        let path = self.cfg.storage_directory.join(partition);
-        let storage_directory = self.cfg.storage_directory.clone();
-        let partition = partition.to_string();
+        let partition = partition.to_owned();
+        let directory = self.cfg.storage_directory.clone();
         let pending = self.pending.clone();
-
-        // Run the removal to completion: dropping this future must not abandon
-        // the sequence between the unlinks and the directory sync that makes
-        // them durable.
         self.dispatch(queued, drop, move |partitions| {
-            // Invalidate before removing so a failed removal cannot leave the partition marked
-            // durable.
-            partitions.invalidate(&path);
-
-            // Distinguish missing partitions from other filesystem failures.
-            fs::remove_dir_all(&path).map_err(|error| match error.kind() {
-                ErrorKind::NotFound => Error::PartitionMissing(partition.clone()),
-                _ => Error::Io(error.into()),
-            })?;
-
-            #[cfg(test)]
-            if let Some((entered, release)) = partitions.before_forget.lock().take() {
-                let _ = entered.send(thread::current().id());
-                let _ = release.recv();
-            }
-            pending.forget(&partition, None);
-
-            // Sync the storage directory to ensure the removal is durable.
-            partitions.sync_root(&storage_directory)
+            partitions.remove_partition(&pending, &directory, &partition)
         })
         .await
     }
@@ -548,34 +375,14 @@ impl crate::Storage for Storage {
             return after.unwrap_or_else(|| Removal::ready(Ok(())));
         }
 
-        // A batch takes one place in each partition, however many of its blobs it removes there.
-        let mut partitions: Vec<_> = removals
-            .iter()
-            .map(|(partition, _)| partition.as_str())
-            .collect();
-        partitions.sort_unstable();
-        partitions.dedup();
-        let partitions: Vec<_> = partitions.into_iter().map(String::from).collect();
-
+        let partitions = Partitions::names(&removals);
         let storage_directory = self.cfg.storage_directory.clone();
         let pending = self.pending.clone();
         let batch = self.submit(&partitions, after, drop, move |partitions, unlinked| {
-            for (partition, name) in &removals {
-                partitions.remove_blob(&pending, &storage_directory, partition, name, unlinked)?;
-            }
-            Ok(())
+            partitions.remove_many(&pending, &storage_directory, &removals, unlinked)
         });
 
-        // A batch has no single caller to unwind, so its panic is reported as closed. Tokio's
-        // receiver reports pending to a task that has used up its cooperative budget. The
-        // completion polls it exempt from that budget, so an exhausted budget cannot hide a
-        // result that has already been delivered.
-        Removal::submitted(tokio::task::unconstrained(async move {
-            match batch.await {
-                Ok(Ok(result)) => result,
-                Ok(Err(_)) | Err(_) => Err(Error::Closed),
-            }
-        }))
+        super::directory::completion(batch)
     }
 
     async fn scan(&self, partition: &str) -> Result<Vec<Vec<u8>>, Error> {
@@ -605,7 +412,7 @@ mod tests {
     use super::*;
     use crate::{
         BLOB_PAGE_SIZE, Blob, ReadOptions, Runner as _, Storage as _, WriteOptions,
-        storage::{Header, Layout, shared, tests::run_storage_tests},
+        storage::{Header, Layout, open_partition_dir, shared, tests::run_storage_tests},
         tokio::Runner,
     };
     use commonware_utils::{Widen, sys_rng};
@@ -615,55 +422,11 @@ mod tests {
         env,
         future::Future,
         io::Read as _,
-        os::unix::fs::{MetadataExt as _, PermissionsExt as _},
+        os::unix::fs::PermissionsExt as _,
         pin::Pin,
         sync::mpsc::{self, RecvTimeoutError},
         task::{Context, Poll},
     };
-
-    /// One-shot pause and failure controls applied before a directory sync, and a one-shot
-    /// failure of a blob removal's directory open.
-    #[derive(Default)]
-    pub(super) struct SyncHook {
-        /// Announces entry and waits for release before the filesystem sync.
-        pause: Option<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
-        /// Error returned in place of the next filesystem sync.
-        fail: Option<Error>,
-        /// Error returned in place of the next partition directory open of a blob removal.
-        fail_open: Option<Error>,
-    }
-
-    impl SyncHook {
-        /// Apply the controls armed in `hook`, which stays unlocked during a pause so syncs in
-        /// other partitions can run.
-        pub(super) fn run(hook: &Mutex<Self>) -> Result<(), Error> {
-            let pause = hook.lock().pause.take();
-            if let Some((entered, released)) = pause {
-                let _ = entered.send(());
-                let _ = released.recv();
-            }
-            let fail = hook.lock().fail.take();
-            if let Some(error) = fail {
-                return Err(error);
-            }
-            Ok(())
-        }
-
-        /// Return the error armed in `hook` for the next directory open of a blob removal.
-        pub(super) fn open(hook: &Mutex<Self>) -> Result<(), Error> {
-            hook.lock().fail_open.take().map_or(Ok(()), Err)
-        }
-    }
-
-    /// Pause the next directory sync, returning the receiver that reports its arrival and the
-    /// sender that releases it by sending or dropping. A removal's first sync follows its
-    /// unlink, so this holds a batch between unlinking a blob and making the removal durable.
-    fn pause_sync(storage: &Storage) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
-        let (entered, entering) = oneshot::channel();
-        let (release, gate) = mpsc::channel();
-        storage.partitions.sync_hook.lock().pause = Some((entered, gate));
-        (entering, release)
-    }
 
     fn random_suffix() -> u64 {
         let mut rng = sys_rng();
@@ -849,7 +612,7 @@ mod tests {
             drop(storage.open("other", b"x").await.unwrap());
 
             // Hold the batch after its first unlink.
-            let (entering, release) = pause_sync(&storage);
+            let (entering, release) = shared::pause_sync(&storage.partitions);
             let removed = storage
                 .start_remove_many(
                     vec![removal("removing", b"a"), removal("removing", b"b")],
@@ -911,7 +674,7 @@ mod tests {
             }
 
             // Hold the batch inside its removal from the first partition.
-            let (entering, release) = pause_sync(&storage);
+            let (entering, release) = shared::pause_sync(&storage.partitions);
             let removed = storage
                 .start_remove_many(vec![removal("first", b"a"), removal("second", b"a")], None)
                 .await;
@@ -946,37 +709,7 @@ mod tests {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_reserve_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            let removal = |partition: &str, name: &[u8]| (partition.to_string(), name.to_vec());
-            for partition in ["left", "right"] {
-                for name in [b"a", b"b"] {
-                    drop(storage.open(partition, name).await.unwrap());
-                }
-            }
-
-            // Hold one partition so both batches wait there.
-            let turn = storage.queue("left").lock_owned().await;
-            let forward = storage
-                .start_remove_many(vec![removal("left", b"a"), removal("right", b"a")], None)
-                .await;
-            let backward = storage
-                .start_remove_many(vec![removal("right", b"b"), removal("left", b"b")], None)
-                .await;
-
-            // A scan of the other partition queues behind both batches, which have removed
-            // nothing yet.
-            let mut scan = Box::pin(storage.scan("right"));
-            assert!((&mut scan).now_or_never().is_none());
-            tokio::task::yield_now().await;
-            assert!((&mut scan).now_or_never().is_none());
-            for name in [b"a", b"b"] {
-                assert!(storage_directory.join("right").join(hex(name)).exists());
-            }
-            drop(turn);
-
-            assert!(scan.await.unwrap().is_empty());
-            assert!(matches!(forward.peek(), Some(Ok(()))));
-            assert!(matches!(backward.peek(), Some(Ok(()))));
-            assert!(storage.scan("left").await.unwrap().is_empty());
+            shared::check_batch_turns(&storage, &storage.partitions, &storage_directory).await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
@@ -992,46 +725,7 @@ mod tests {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_lineage_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            let removal = |partition: &str, name: &[u8]| (partition.to_string(), name.to_vec());
-            drop(storage.open("unrelated", b"a").await.unwrap());
-            for failed in [false, true] {
-                let (first, second) = (format!("first_{failed}"), format!("second_{failed}"));
-                for partition in [&first, &second] {
-                    drop(storage.open(partition, b"a").await.unwrap());
-                }
-
-                // Hold the predecessor inside its only successful removal.
-                let mut removals = vec![removal(&first, b"a")];
-                if failed {
-                    removals.push(removal(&first, b"missing"));
-                }
-                let (entering, release) = pause_sync(&storage);
-                let predecessor = storage.start_remove_many(removals, None).await;
-                entering.await.unwrap();
-                let removed = storage
-                    .start_remove_many(vec![removal(&second, b"a")], Some(predecessor.clone()))
-                    .await;
-
-                // A later scan of the waiting batch's partition queues behind it, and a scan of
-                // an unrelated partition does not.
-                let mut scan = Box::pin(storage.scan(&second));
-                assert!((&mut scan).now_or_never().is_none());
-                tokio::task::yield_now().await;
-                assert!((&mut scan).now_or_never().is_none());
-                assert_eq!(
-                    storage.scan("unrelated").await.unwrap(),
-                    vec![b"a".to_vec()]
-                );
-                assert!(removed.peek().is_none());
-                release.send(()).unwrap();
-
-                assert_eq!(scan.await.unwrap().is_empty(), !failed);
-                assert_eq!(predecessor.await.is_err(), failed);
-                assert_eq!(
-                    matches!(removed.await, Err(Error::BlobMissing(_, _))),
-                    failed
-                );
-            }
+            shared::check_batch_after(&storage, &storage.partitions).await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
@@ -1089,7 +783,7 @@ mod tests {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_unpolled_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            shared::check_unobserved_directory(&storage, &storage.partitions.queues).await;
+            shared::check_unobserved_directory(&storage, &storage.partitions).await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
@@ -1166,7 +860,7 @@ mod tests {
 
             // A finished operation releases its queue on its blocking thread, shortly after its
             // result is delivered.
-            while !storage.partitions.queues.is_empty() {
+            while !storage.partitions.is_empty() {
                 tokio::task::yield_now().await;
             }
             drop(storage);
@@ -1387,87 +1081,18 @@ mod tests {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_errors_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            let removal = |name: &[u8]| ("partition".to_string(), name.to_vec());
-            for name in [b"a", b"b", b"c"] {
-                drop(storage.open("partition", name).await.unwrap());
-            }
-
-            // A missing blob and a directory in a blob's place fail without unlinking, so
-            // neither reaches the armed pause.
-            let (entering, release) = storage.pause_close();
-            let directory = storage_directory.join("partition").join(hex(b"directory"));
-            fs::create_dir(&directory).unwrap();
-            assert!(matches!(
-                storage.remove("partition", Some(b"missing")).await,
-                Err(Error::BlobMissing(partition, blob))
-                    if partition == "partition" && blob == hex(b"missing")
-            ));
-            assert!(matches!(
-                storage.remove("partition", Some(b"directory")).await,
-                Err(Error::Io(_))
-            ));
-            assert!(storage.pending.test.before_close.lock().is_some());
-            fs::remove_dir(&directory).unwrap();
-
-            // A failed directory sync is reported after the unlink. The blob is still closed
-            // outside the turn, so the partition is free while the close is held.
-            storage.partitions.sync_hook.lock().fail = Some(Error::WriteFailed);
-            assert!(matches!(
-                storage.remove("partition", Some(b"a")).await,
-                Err(Error::WriteFailed)
-            ));
-            entering.await.unwrap();
-            let mut names = storage.scan("partition").await.unwrap();
-            names.sort();
-            assert_eq!(names, vec![b"b".to_vec(), b"c".to_vec()]);
-            release.send(()).unwrap();
-
-            // A batch that fails partway reports the failure while the blob it had already
-            // unlinked is still open, and leaves the blobs after the failure in place.
-            let (entering, release) = storage.pause_close();
-            let removed = storage
-                .start_remove_many(
-                    vec![removal(b"b"), removal(b"missing"), removal(b"c")],
-                    None,
-                )
-                .await;
-            assert!(matches!(removed.await, Err(Error::BlobMissing(_, _))));
-            entering.await.unwrap();
-            assert_eq!(
-                storage.scan("partition").await.unwrap(),
-                vec![b"c".to_vec()]
-            );
-            release.send(()).unwrap();
+            shared::check_batch_failures(
+                &storage,
+                &storage.partitions,
+                &storage_directory,
+                &storage.pending,
+            )
+            .await;
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
         .await
         .unwrap();
-    }
-
-    /// A batch keeps at most [Unlinked::LIMIT] blobs open, the ones it unlinked last.
-    #[test]
-    fn test_unlinked_holds_bounded_blobs() {
-        let directory = env::temp_dir().join(format!("storage_tokio_unlinked_{}", random_suffix()));
-        fs::create_dir_all(&directory).unwrap();
-        let mut unlinked = Unlinked::default();
-        let mut inodes = Vec::new();
-        for index in 0..Unlinked::LIMIT + 3 {
-            let path = directory.join(index.to_string());
-            fs::write(&path, b"blob").unwrap();
-            inodes.push(fs::metadata(&path).unwrap().ino());
-            unlinked.unlink(&path).unwrap();
-            assert!(!path.exists());
-            assert!(unlinked.0.len() <= Unlinked::LIMIT);
-        }
-        let held: Vec<_> = unlinked
-            .0
-            .iter()
-            .map(|file| file.metadata().unwrap().ino())
-            .collect();
-        assert_eq!(held, inodes[3..]);
-        drop(unlinked);
-        fs::remove_dir_all(directory).unwrap();
     }
 
     /// Unlinking returns the file open only when the unlink left it with no name.
@@ -1573,37 +1198,18 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
-    /// A batch that cannot open its partition directory while it holds unlinked blobs open, as
-    /// when they hold the last descriptors, closes them and opens the directory again.
+    /// Releasing held descriptors can only help with descriptor exhaustion.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn test_remove_reopens_directory_after_closing_held_blobs() {
+    async fn test_removal_batch_pressure(
+        #[values(libc::EMFILE, libc::ENFILE, libc::EIO)] errno: i32,
+    ) {
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             let storage_directory =
                 env::temp_dir().join(format!("storage_tokio_remove_reopen_{}", random_suffix()));
             let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
-            let removal = |name: &[u8]| ("partition".to_string(), name.to_vec());
-            for name in [b"a", b"b"] {
-                drop(storage.open("partition", name).await.unwrap());
-            }
-
-            // Hold the batch once it has unlinked its first blob, then fail its next directory
-            // open as a descriptor limit would.
-            let (entering, release) = pause_sync(&storage);
-            let removed = storage
-                .start_remove_many(vec![removal(b"a"), removal(b"b")], None)
+            shared::check_batch_pressure(&storage, &storage.partitions, errno, &storage_directory)
                 .await;
-            entering.await.unwrap();
-            storage.partitions.sync_hook.lock().fail_open = Some(Error::BlobOpenFailed(
-                "partition".to_string(),
-                "directory".to_string(),
-                Arc::new(io::Error::from_raw_os_error(libc::EMFILE)),
-            ));
-            release.send(()).unwrap();
-
-            // The batch met the failure and still removed both blobs.
-            removed.await.unwrap();
-            assert!(storage.partitions.sync_hook.lock().fail_open.is_none());
-            assert!(storage.scan("partition").await.unwrap().is_empty());
             drop(storage);
             fs::remove_dir_all(storage_directory).unwrap();
         })
