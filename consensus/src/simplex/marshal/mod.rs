@@ -341,6 +341,10 @@
 //! | `get_finalization` | Returns the stored finalization | Returns the stored local receipt, or `None` if Marshal has no finalization for that height. |
 //! | Stored block above every finalization | Released by `hint_finalized` or a later finalization | Marshal can restore a cached finalization on restart. A covering finalization or a floor can also release the block. |
 //!
+//! Signature-free Simplex (`crate::simplex::unsigned`) uses a non-transferable verifier. Its local
+//! quorum bitmaps contain at least `Q` participants. Finalizations based on `Finalized` statements
+//! contain at least `f + 1`. Its module docs explain how a lagging node crosses an epoch boundary.
+//!
 //! ### Epoch Boundaries
 //!
 //! With a non-transferable scheme, marshal cannot learn the finality of a height from peers. A
@@ -386,6 +390,9 @@ pub mod mocks;
 
 #[cfg(test)]
 mod transfer_tests;
+
+#[cfg(test)]
+mod unsigned_tests;
 
 /// An identifier for a block request.
 pub enum Identifier<D: Digest> {
