@@ -72,9 +72,9 @@
 //! Workers with a ring, including dedicated workers, submit namespace
 //! operations, predecessor flushes, direct opens and descriptor closes to
 //! the blocking pool. Blocking tasks can run uncontended calls inline.
-//! Removal can return after the directory sync, before reclamation.
-//! Waiting for a turn
-//! continues independently of the caller. When all blocking tasks are
+//! Directory operations take turns in submission order within each partition.
+//! A wait continues independently of its caller. Removal can return after
+//! the directory sync, before reclamation. When all blocking tasks are
 //! occupied, the pool can use one more ringless thread for storage (see
 //! [Config::with_max_blocking_threads]). Shutdown drains submitted work,
 //! including closes triggered by retiring the last I/O requests.

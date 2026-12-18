@@ -887,7 +887,7 @@ pub struct Shared {
     /// Every live ordinary task, retained so the pool workers' cleanup can
     /// drop its future.
     tasks: Tasks,
-    /// Metered storage with its metadata lock and directory hold.
+    /// Metered storage with its partition queues and directory hold.
     storage: MeteredStorage<Storage>,
     /// Metered native socket adapter.
     network: MeteredNetwork<Network>,

@@ -132,7 +132,7 @@ type Receiver = watch::Receiver<bool>;
 pub(crate) type Sender = watch::Sender<bool>;
 
 impl Pending {
-    /// Admit an open while the backend holds its namespace lock. `existing` reports whether
+    /// Admit an open during its exclusive directory turn. `existing` reports whether
     /// the file already had a valid header. Without one, the open starts a new incarnation,
     /// discards the name's previous durability state, and detaches any handle left from the
     /// previous incarnation.

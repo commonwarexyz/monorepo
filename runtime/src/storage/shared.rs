@@ -3,11 +3,43 @@
 use crate::{
     Blob as _, BlobVersion, Error, ReadOptions, WriteOptions,
     buffer::Write,
-    storage::{Header, Pending},
+    storage::{Header, Pending, directory::Queues},
 };
 use commonware_utils::{NZUsize, channel::oneshot};
 use futures::FutureExt as _;
 use std::sync::{Arc, mpsc};
+
+/// Unpolled scans and dropped removals must still run in their reserved positions.
+pub(super) async fn check_unobserved_directory<S: crate::Storage>(
+    storage: &S,
+    queues: &Arc<Queues>,
+) {
+    drop(storage.open("partition", b"a").await.unwrap());
+
+    // A scan queues behind a held turn and is not polled again.
+    let turn = queues.queue("partition").lock_owned().await;
+    let mut scan = Box::pin(storage.scan("partition"));
+    assert!(futures::poll!(&mut scan).is_pending());
+    drop(turn);
+
+    // A later open on the partition completes while the scan stays unpolled.
+    drop(storage.open("partition", b"b").await.unwrap());
+
+    // The scan ran in its turn, before the open created its blob.
+    assert_eq!(scan.await.unwrap(), vec![b"a".to_vec()]);
+
+    // A removal of the partition queues behind a held turn and is dropped. It still runs
+    // before the scan that follows it.
+    let turn = queues.queue("partition").lock_owned().await;
+    let mut removal = Box::pin(storage.remove("partition", None));
+    assert!(futures::poll!(&mut removal).is_pending());
+    drop(removal);
+    drop(turn);
+    assert!(matches!(
+        storage.scan("partition").await,
+        Err(Error::PartitionMissing(_))
+    ));
+}
 
 /// An untouched creation leaves no debt for a later open.
 pub(crate) async fn check_untouched_creation_leaves_no_debt<S: crate::Storage>(
