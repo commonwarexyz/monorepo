@@ -3922,7 +3922,7 @@ mod tests {
             let good_proposal = Proposal::new(round, View::new(2), digest);
             assert_eq!(bad_proposal.payload, good_proposal.payload);
             assert_ne!(bad_proposal, good_proposal);
-            let bad_vote = Notarize::sign(&schemes[3], bad_proposal).unwrap();
+            let bad_vote = Notarize::sign(&schemes[3], round.view(), bad_proposal).unwrap();
             byzantine_vote_sender.send(
                 Recipients::One(victim.clone()),
                 Vote::<S, D>::Notarize(bad_vote).encode(),
@@ -3952,7 +3952,7 @@ mod tests {
             // notarize the header naming view 2 without the victim's vote.
             let good_votes: Vec<_> = [0usize, 2, 3]
                 .into_iter()
-                .map(|index| Notarize::sign(&schemes[index], good_proposal.clone()).unwrap())
+                .map(|index| Notarize::sign(&schemes[index], round.view(), good_proposal.clone()).unwrap())
                 .collect();
             let notarization =
                 Notarization::from_notarizes(&schemes[0], non_empty![@&good_votes], &Sequential).unwrap();
@@ -4159,7 +4159,10 @@ mod tests {
                 let proposal = Proposal::new(round, parent, block.digest());
                 leader_vote_sender.send(
                     Recipients::One(victim.clone()),
-                    Vote::<S, D>::Notarize(Notarize::sign(&schemes[1], proposal).unwrap()).encode(),
+                    Vote::<S, D>::Notarize(
+                        Notarize::sign(&schemes[1], round.view(), proposal).unwrap(),
+                    )
+                    .encode(),
                     true,
                 );
                 context.sleep(Duration::from_millis(250)).await;
@@ -14027,8 +14030,10 @@ mod tests {
             let parent = Proposal::new(parent_round, View::new(1), parent_digest);
             vote_sender.send(
                 Recipients::One(victim.clone()),
-                Vote::<S, D>::Notarize(Notarize::sign(&schemes[2], parent.clone()).unwrap())
-                    .encode(),
+                Vote::<S, D>::Notarize(
+                    Notarize::sign(&schemes[2], parent.view(), parent.clone()).unwrap(),
+                )
+                .encode(),
                 true,
             );
             verify_rx.await.unwrap();

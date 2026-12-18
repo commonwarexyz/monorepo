@@ -417,7 +417,7 @@ mod tests {
         let scheme = &fixture.schemes[0];
         let signer = Participant::new(0);
         let votes = [
-            Vote::Notarize(Notarize::sign(scheme, proposal.clone()).unwrap()),
+            Vote::Notarize(Notarize::sign(scheme, round.view(), proposal.clone()).unwrap()),
             Vote::Nullify(Nullify::sign::<Sha256>(scheme, round).unwrap()),
             Vote::Finalize(Finalize::sign(scheme, proposal.clone()).unwrap()),
         ];
@@ -463,7 +463,8 @@ mod tests {
             View::zero(),
             sample_digest(1),
         );
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal.clone()).unwrap();
+        let notarize =
+            Notarize::sign(&fixture.schemes[0], proposal.round.view(), proposal.clone()).unwrap();
         let signer = notarize.signer();
         let vote = Vote::Notarize(notarize);
 

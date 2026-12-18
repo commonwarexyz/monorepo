@@ -57,15 +57,16 @@ where
             match msg {
                 Vote::Notarize(notarize) => {
                     // Notarize random digest
+                    let view = notarize.round().view();
                     let payload = H::Digest::random(self.context.as_mut());
                     let proposal =
                         Proposal::new(notarize.round(), notarize.proposal.parent, payload);
-                    let n = Notarize::<S, _>::sign(&self.scheme, proposal).unwrap();
+                    let n = Notarize::<S, _>::sign(&self.scheme, view, proposal).unwrap();
                     let msg = Vote::Notarize(n).encode();
                     sender.send(Recipients::All, msg, true);
 
                     // Notarize received digest
-                    let n = Notarize::<S, _>::sign(&self.scheme, notarize.proposal).unwrap();
+                    let n = Notarize::<S, _>::sign(&self.scheme, view, notarize.proposal).unwrap();
                     let msg = Vote::Notarize(n).encode();
                     sender.send(Recipients::All, msg, true);
                 }

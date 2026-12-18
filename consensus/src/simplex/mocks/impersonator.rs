@@ -58,7 +58,9 @@ impl<E: Clock + CryptoRng + Spawner, S: scheme::Scheme<H::Digest>, H: Hasher>
             match msg {
                 Vote::Notarize(notarize) => {
                     // Notarize received digest
-                    let mut n = Notarize::sign(&self.scheme, notarize.proposal).unwrap();
+                    let mut n =
+                        Notarize::sign(&self.scheme, notarize.round().view(), notarize.proposal)
+                            .unwrap();
 
                     // Manipulate index
                     if n.attestation.signer == Participant::new(0) {
