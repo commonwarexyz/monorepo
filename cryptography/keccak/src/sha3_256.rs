@@ -4,7 +4,8 @@ use crate::{
     Permute, SHAKE256, Sha3, Shake, hash_parts, permute_hybrid, permute_many,
     sponge::{SHA3_SUFFIX, copy_bytes},
 };
-use commonware_simd::{ArmV9, Operation, Simd, dispatch};
+use commonware_cryptography::{StridedLayout, strided};
+use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -114,7 +115,44 @@ pub fn keccak256_many<M: AsRef<[u8]>>(inputs: &[M], out: &mut [[u8; 32]]) {
 }
 
 // One independent message per 64-bit lane of the widest backend.
-const LANES: usize = 8;
+pub(super) const LANES: usize = 8;
+
+// Armv9 advances a vector pair and one scalar state in the same permutation.
+const HYBRID_STATES: usize = 3;
+
+struct Layout {
+    len: usize,
+    minimum: usize,
+}
+
+impl<S: Simd> Operation<S> for Layout {
+    type Output = Option<StridedLayout>;
+
+    #[inline(always)]
+    fn portable(self, _: S) -> Self::Output {
+        None
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, _: S) -> Self::Output
+    where
+        S: X86V4C,
+    {
+        strided::layout(self.len, S::U64_LANES, self.minimum)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, _: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        strided::layout(self.len, HYBRID_STATES, self.minimum)
+    }
+}
+
+pub(super) fn strided_layout(len: usize, minimum: usize) -> Option<StridedLayout> {
+    dispatch(Layout { len, minimum })
+}
 
 struct Pair<'a> {
     left: &'a [&'a [u8]],
@@ -212,8 +250,8 @@ impl<S: Simd, M: AsRef<[u8]>> Operation<S> for Many<'_, M> {
     where
         S: ArmV9,
     {
-        const { assert!(S::U64_LANES == 2) };
-        self.run::<S, 3>(simd, 3);
+        const { assert!(S::U64_LANES + 1 == HYBRID_STATES) };
+        self.run::<S, HYBRID_STATES>(simd, HYBRID_STATES);
     }
 }
 
@@ -329,12 +367,30 @@ fn permute_group<S: Simd>(simd: S, states: &mut [Shake<RATE>]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_simd::{check_consistent, test_dispatch};
+    use commonware_cryptography::test;
+    use commonware_simd::{
+        check_consistent,
+        emulated::{EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C},
+        test_dispatch,
+    };
     use core::array;
     use sha3::{Digest as _, Keccak256, Sha3_256};
 
     fn reference(input: &[u8]) -> [u8; 32] {
         Sha3_256::digest(input).into()
+    }
+
+    #[test]
+    fn strided_layouts() {
+        // The pair threshold changes when batching replaces a direct SHA3-256 pair.
+        for minimum in [2, 3] {
+            let layout = || Layout { len: 72, minimum };
+            test::strided_layout(EmulatedX86V4C.execute(layout()), 72, 8, minimum);
+            test::strided_layout(EmulatedArmV9.execute(layout()), 72, 3, minimum);
+            assert_eq!(EmulatedNeon.execute(layout()), None);
+            assert_eq!(EmulatedX86V3.execute(layout()), None);
+            assert_eq!(EmulatedScalar.execute(layout()), None);
+        }
     }
 
     #[test]

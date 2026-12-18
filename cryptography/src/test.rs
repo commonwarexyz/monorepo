@@ -1,6 +1,6 @@
 //! Shared checks for implementations of [Hasher].
 
-use crate::{Digest as _, Hasher};
+use crate::{Digest as _, Hasher, StridedLayout};
 use commonware_codec::{DecodeExt, FixedSize};
 use commonware_parallel::mocks::explore;
 
@@ -33,24 +33,13 @@ pub fn hasher_multiple_runs<H: Hasher>() {
     assert_ne!(digest, digest_mars);
 }
 
-/// Check that the strided kernel is available on x86-v4c and Armv9 and that its
-/// minimum batch size when replacing pairs matches the advertised threshold.
-pub fn strided_layout<H: Hasher>(len: usize, pair_minimum: usize) {
-    // Detect the hardware independently of the hasher's dispatch.
-    cfg_if::cfg_if! {
-        if #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))] {
-            let wide = commonware_simd::native::NativeX86V4C::new().is_some();
-        } else if #[cfg(all(target_arch = "aarch64", target_feature = "neon"))] {
-            let wide = commonware_simd::native::NativeArmV9::new().is_some();
-        } else {
-            let wide = false;
-        }
-    }
-
-    // A scalar fallback can produce correct bytes even if the kernel is unreachable.
-    assert_eq!(H::strided_layout(len).is_some(), wide);
-    let paired = H::strided_pair_layout(len).map(|layout| layout.min_width().get());
-    assert_eq!(paired, wide.then_some(pair_minimum));
+/// Check the advertised dimensions even when scalar hashing would give the same digests.
+#[track_caller]
+pub fn strided_layout(layout: Option<StridedLayout>, stride: usize, width: usize, minimum: usize) {
+    let layout = layout.expect("expected a strided layout");
+    assert_eq!(layout.stride(), stride);
+    assert_eq!(layout.width().get(), width);
+    assert_eq!(layout.min_width().get(), minimum);
 }
 
 /// Compare packed and padded slots across kernel widths, padding boundaries and the

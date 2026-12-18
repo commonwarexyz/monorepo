@@ -1,48 +1,7 @@
 //! Adapt equal-length slots to kernels that take a slice per message.
 
 use crate::{Hasher, StridedLayout, check_strided};
-use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
-
-/// Messages per group on each backend with a specialized kernel.
-pub struct Width {
-    /// Number of messages processed together on x86-v4c.
-    pub x86_v4c: usize,
-    /// Number of messages processed together on Armv9.
-    pub arm_v9: usize,
-}
-
-impl<S: Simd> Operation<S> for Width {
-    type Output = usize;
-
-    #[inline(always)]
-    fn portable(self, _: S) -> usize {
-        1
-    }
-
-    #[inline(always)]
-    fn x86_v4c(self, _: S) -> usize
-    where
-        S: X86V4C,
-    {
-        self.x86_v4c
-    }
-
-    #[inline(always)]
-    fn arm_v9(self, _: S) -> usize
-    where
-        S: ArmV9,
-    {
-        self.arm_v9
-    }
-}
-
-impl Width {
-    /// Select the current CPU's width and return a [layout] for unpadded slots.
-    pub fn layout(self, len: usize, minimum: usize) -> Option<StridedLayout> {
-        layout(len, dispatch(self), minimum)
-    }
-}
 
 /// Group `width` messages of `len` bytes each, with no scratch space between them.
 /// Returns `None` for scalar kernels, invalid widths or groups too large for a slice.
