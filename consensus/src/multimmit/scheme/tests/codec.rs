@@ -169,4 +169,28 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
 #[test]
 fn artifacts_round_trip_within_bounds_for_every_suite() {
     for_each_suite!(artifacts_round_trip_within_bounds);
+    artifacts_round_trip_within_bounds::<MlDsa<MlDsa44>>();
+    artifacts_round_trip_within_bounds::<MlDsa<MlDsa87>>();
+}
+
+#[test]
+fn ml_dsa_backends_share_a_suite_commitment_and_certificate_encoding() {
+    type Native = MlDsa<commonware_cryptography_ml_dsa::native::MlDsa65>;
+    let platform = Fixture::<MlDsa>::new();
+    let native = Fixture::<Native>::new();
+    assert_eq!(
+        platform.verifier.suite_keys_commitment(),
+        native.verifier.suite_keys_commitment()
+    );
+
+    let platform_lqc = platform.lqc(&platform.leader(11));
+    let native_lqc = native.lqc(&native.leader(11));
+    assert_eq!(platform_lqc.encode(), native_lqc.encode());
+    let decoded = Lqc::<Native, Digest>::decode_cfg(platform_lqc.encode(), &native.codec).unwrap();
+    assert!(
+        native
+            .verifier
+            .verify_lqc::<_, Sha256, _>(&mut test_rng(), &decoded, &Sequential)
+            .is_some()
+    );
 }

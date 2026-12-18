@@ -369,7 +369,8 @@ impl Suite for Counting {
         network_keys: &[Ed25519PrivateKey],
     ) -> (Vec<Generic<Self>>, Generic<Self>) {
         let namespace = parameters.namespace();
-        let (keys, participants) = keys::signing_keys::<FnDsa512>(rng, network_keys);
+        let (keys, participants) =
+            keys::signing_keys::<FnDsaPrivateKey<FnDsa512>>(rng, network_keys);
         let signers = keys
             .iter()
             .map(|key| {

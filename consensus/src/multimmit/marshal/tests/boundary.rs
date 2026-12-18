@@ -22,7 +22,7 @@ use crate::{
             },
         },
         mocks::{
-            Committee, Fixture, FnDsa, RecordingReporter,
+            Committee, Fixture, FnDsa, MlDsa, RecordingReporter,
             cluster::{
                 BOUNDED_QUOTA, Cluster, ClusterOptions, LaunchSpec, link_all, page_cache,
                 start_network,
@@ -49,8 +49,6 @@ mod bootstrap;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 const OFFLINE: usize = 5;
-
-type Alternate = FnDsa<FnDsa1024>;
 
 fn roster<N: Fixture>(epoch: u64) -> Committee<N> {
     let mut c = payment_committee::<N>(epoch, 1);
@@ -446,6 +444,15 @@ async fn replay<C: Fixture, N: Fixture>(
 
 #[test]
 fn offline_validator_catches_up_across_fn_dsa_parameter_changes() {
+    catch_up::<FnDsa<FnDsa1024>>();
+}
+
+#[test]
+fn offline_validator_catches_up_across_fn_dsa_and_ml_dsa() {
+    catch_up::<MlDsa>();
+}
+
+fn catch_up<Alternate: Fixture>() {
     runner(800).start(|context| async move {
         let old = roster::<S>(8);
         let returning = old.identities[OFFLINE].clone();

@@ -52,7 +52,8 @@ fn identities() -> (
 #[test]
 fn fn_dsa_runs_payment_epochs() {
     let (network, _) = identities();
-    let (keys, participants) = keys::signing_keys::<FnDsa512>(&mut test_rng(), &network);
+    let (keys, participants) =
+        keys::signing_keys::<FnDsaPrivateKey<FnDsa512>>(&mut test_rng(), &network);
     for payments in [false, true] {
         let parameters = parameters(payments);
         assert!(FnDsa::verifier(&parameters, participants.clone()).is_ok());
@@ -63,7 +64,8 @@ fn fn_dsa_runs_payment_epochs() {
 #[test]
 fn generic_new_checks_the_committee_and_the_local_signer() {
     let (network, _) = identities();
-    let (keys, participants) = keys::signing_keys::<FnDsa512>(&mut test_rng(), &network);
+    let (keys, participants) =
+        keys::signing_keys::<FnDsaPrivateKey<FnDsa512>>(&mut test_rng(), &network);
     let namespace = NAMESPACE;
     let available = parameters(false);
     let (ordinary, da, nullify) = (
@@ -74,7 +76,10 @@ fn generic_new_checks_the_committee_and_the_local_signer() {
     assert!(Generic::<FnDsa>::from_identities(&available, ordinary, da, nullify).is_ok());
 
     // Roles over another committee size, or disagreeing on the local signer, are rejected.
-    let (_, small) = keys::signing_keys::<FnDsa512>(&mut test_rng(), &network[..network.len() - 1]);
+    let (_, small) = keys::signing_keys::<FnDsaPrivateKey<FnDsa512>>(
+        &mut test_rng(),
+        &network[..network.len() - 1],
+    );
     assert_eq!(
         Generic::<FnDsa>::from_identities(
             &available,
@@ -184,6 +189,7 @@ fn receipts_count_n_minus_f_signers<S: Suite>() {
 #[test]
 fn attributable_suites_form_receipts_from_n_minus_f_votes() {
     receipts_count_n_minus_f_signers::<Mock>();
+    receipts_count_n_minus_f_signers::<MlDsa>();
     receipts_count_n_minus_f_signers::<FnDsa>();
     receipts_count_n_minus_f_signers::<FnDsa<FnDsa1024>>();
 }

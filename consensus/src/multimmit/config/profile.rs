@@ -874,13 +874,14 @@ mod tests {
     use super::*;
     use crate::{
         multimmit::{
-            mocks::FnDsa,
+            mocks::{FnDsa, MlDsa},
             types::{BlockRef, CertificateId, ChainId, EpochGenesis, PathLimits},
         },
         types::{Epoch, Height},
     };
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_cryptography_fn_dsa::FnDsa1024;
+    use commonware_cryptography_ml_dsa::MlDsa87;
     use std::sync::Arc;
 
     const NAMESPACE: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_PROFILE_TEST";
@@ -1076,7 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn production_profiles_enforce_the_exact_artifact_byte_bound_for_both_variants() {
+    fn production_profiles_enforce_the_exact_artifact_byte_bound() {
+        assert_artifact_byte_limit::<MlDsa<MlDsa87>>();
         assert_artifact_byte_limit::<FnDsa>();
         assert_artifact_byte_limit::<FnDsa<FnDsa1024>>();
     }

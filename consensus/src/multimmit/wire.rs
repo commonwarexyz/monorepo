@@ -715,7 +715,7 @@ mod tests {
     use crate::{
         Epochable as _,
         multimmit::{
-            mocks::{Committee, Fixture, FnDsa},
+            mocks::{Committee, Fixture, FnDsa, MlDsa},
             types::{
                 Anchor, CertificateId, ChainId, ChainProposal, LeaderBlock, PathLimits,
                 TransactionBlockHeader, ViewMessage,
@@ -727,6 +727,7 @@ mod tests {
     use commonware_codec::Decode as _;
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_cryptography_fn_dsa::FnDsa1024;
+    use commonware_cryptography_ml_dsa::MlDsa87;
     use commonware_parallel::Sequential;
     use commonware_utils::test_rng;
     use core::fmt::Debug;
@@ -965,6 +966,7 @@ mod tests {
     fn derived_plane_bounds_accept_every_message_variant() {
         assert_derived_plane_bounds_accept_every_message_variant::<FnDsa>();
         assert_derived_plane_bounds_accept_every_message_variant::<FnDsa<FnDsa1024>>();
+        assert_derived_plane_bounds_accept_every_message_variant::<MlDsa<MlDsa87>>();
     }
 
     #[test]
@@ -1127,6 +1129,7 @@ mod tests {
     fn exact_derived_frame_caps_reject_before_parsing() {
         assert_exact_derived_frame_caps_reject_before_parsing::<FnDsa>();
         assert_exact_derived_frame_caps_reject_before_parsing::<FnDsa<FnDsa1024>>();
+        assert_exact_derived_frame_caps_reject_before_parsing::<MlDsa<MlDsa87>>();
     }
 
     #[test]
@@ -1328,10 +1331,13 @@ mod tests {
         }
 
         commonware_conformance::conformance_tests! {
+            CodecConformance<Envelope<DataMessage<MlDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<DataMessage<FnDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<DataMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<ConsensusMessage<MlDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<ConsensusMessage<FnDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<ConsensusMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
+            CodecConformance<Envelope<CertificateMessage<MlDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<CertificateMessage<FnDsa, Sha256Digest>>> => 128,
             CodecConformance<Envelope<CertificateMessage<FnDsa<FnDsa1024>, Sha256Digest>>> => 128,
         }

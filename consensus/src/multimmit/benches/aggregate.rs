@@ -2,7 +2,7 @@
 
 use super::common::{Fixture, MultimmitScheme, PARTICIPANTS, Workload, bench_strategies};
 use commonware_consensus::multimmit::{
-    mocks::{Fixture as Suite, FnDsa},
+    mocks::{Fixture as Suite, FnDsa, MlDsa},
     types::{Lqc, Vqc},
 };
 use commonware_cryptography::{Sha256, sha256::Digest};
@@ -82,6 +82,7 @@ fn register<S: Suite>(c: &mut Criterion, suite: &str, variant: &str) {
 fn bench_aggregate(c: &mut Criterion) {
     register::<FnDsa>(c, "fn_dsa", "fn_dsa_512");
     register::<FnDsa<FnDsa1024>>(c, "fn_dsa", "fn_dsa_1024");
+    register::<MlDsa>(c, "ml_dsa", "ml_dsa_65");
 }
 
 criterion_group! {

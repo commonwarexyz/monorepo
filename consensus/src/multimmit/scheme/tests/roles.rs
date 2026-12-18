@@ -1,7 +1,7 @@
 //! Role and subject-kind separation: a signature of one role or subject kind never verifies as
 //! another.
 //!
-//! FN-DSA signs every role with one key, so only namespaces separate its roles.
+//! Each signature-list suite signs every role with one key, so only namespaces separate its roles.
 
 use super::*;
 
@@ -153,6 +153,7 @@ where
 
 #[test]
 fn signatures_never_verify_across_roles_or_kinds_for_every_suite() {
+    signatures_never_verify_across_roles_or_kinds::<MlDsa>();
     signatures_never_verify_across_roles_or_kinds::<FnDsa>();
     signatures_never_verify_across_roles_or_kinds::<FnDsa<FnDsa1024>>();
     signatures_never_verify_across_roles_or_kinds::<Mock>();

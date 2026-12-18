@@ -22,7 +22,7 @@ use crate::{
             },
             view::{NullificationRecoveryCompletion, VqcAggregateCompletion},
         },
-        mocks::{Committee, Fixture as Suite, FnDsa},
+        mocks::{Committee, Fixture as Suite, FnDsa, MlDsa},
         scheme::Generic,
         types::{
             Activity, Anchor, Artifact, ChainId, ChainProposal, CodecConfig, DaVote,
@@ -1319,6 +1319,16 @@ fn objective_equivocation_is_attributed_for_fn_dsa_512() {
 #[test]
 fn objective_equivocation_is_attributed_for_fn_dsa_1024() {
     execute_objective_equivocation_trace::<FnDsa<FnDsa1024>>();
+}
+
+#[test]
+fn objective_equivocation_is_attributed_for_ml_dsa_65() {
+    execute_objective_equivocation_trace::<MlDsa>();
+}
+
+#[test]
+fn real_crypto_effects_execute_for_ml_dsa_65() {
+    execute_real_crypto_effects::<MlDsa>();
 }
 
 #[test]

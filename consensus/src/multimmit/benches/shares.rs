@@ -1,4 +1,4 @@
-//! Batch verification of threshold shares: DA votes and nullify shares.
+//! Batch verification of DA votes and nullify shares.
 
 use super::{
     common::{Fixture, PARTICIPANTS, bench_strategies},
@@ -6,7 +6,7 @@ use super::{
 };
 use commonware_consensus::multimmit::{
     Artifact,
-    mocks::{Fixture as Suite, FnDsa},
+    mocks::{Fixture as Suite, FnDsa, MlDsa},
 };
 use commonware_cryptography_fn_dsa::FnDsa1024;
 use commonware_utils::test_rng;
@@ -47,6 +47,7 @@ fn register<S: Suite>(c: &mut Criterion, variant: &str) {
 fn bench_shares(c: &mut Criterion) {
     register::<FnDsa>(c, "fn_dsa_512");
     register::<FnDsa<FnDsa1024>>(c, "fn_dsa_1024");
+    register::<MlDsa>(c, "ml_dsa_65");
 }
 
 criterion_group! {
