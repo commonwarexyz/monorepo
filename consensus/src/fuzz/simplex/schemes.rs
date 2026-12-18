@@ -283,7 +283,7 @@ mod tests {
     const MINIFUZZ_PARTITIONS: u32 = 4;
 
     fn minifuzz_connected(scheme: Scheme, partition: Option<(u32, u32)>) {
-        let mut builder = minifuzz::Builder::default();
+        let mut builder = minifuzz::Builder::default().with_branch_logging();
         builder = match partition {
             Some((part, total)) => builder
                 .with_search_limit(MINIFUZZ_CASES / u64::from(total))
