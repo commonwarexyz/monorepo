@@ -157,6 +157,16 @@ impl Neon for EmulatedArmV9 {
         super::neon::EmulatedNeon.u16_doubling_mul_high(a, b)
     }
 
+    #[inline]
+    fn u32_eq(self, a: Self::U32, b: Self::U32) -> Self::U32 {
+        super::neon::EmulatedNeon.u32_eq(a, b)
+    }
+
+    #[inline]
+    fn u64_eq(self, a: Self::U64, b: Self::U64) -> Self::U64 {
+        super::neon::EmulatedNeon.u64_eq(a, b)
+    }
+
     type U32Half = [u32; 2];
     #[inline]
     fn u64_narrow(self, value: Self::U64) -> Self::U32Half {

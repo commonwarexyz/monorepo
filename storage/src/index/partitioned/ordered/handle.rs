@@ -24,7 +24,7 @@ pub trait GaugeHandle: Send + Sync {
     fn get(&self) -> GaugeValue;
 }
 
-/// A counter that an index raises as it prunes values or spills partitions.
+/// A counter that an index raises as it prunes values or splits leaves.
 pub trait CounterHandle: Send + Sync {
     /// Increase the counter by one.
     fn inc(&mut self);
