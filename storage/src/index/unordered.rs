@@ -46,13 +46,32 @@ pub type Cursor<'a, K, V, S> = CursorImpl<'a, K, V, OccupiedEntry<'a, K, V>, S>;
 /// key collisions or repeated insertions) live in a separate overflow map, keeping the common
 /// (collision-free) case compact.
 pub struct Index<T: Translator, V: Send + Sync> {
-    translator: T,
-    map: HashMap<T::Key, V, T>,
-    overflow: Overflow<T::Key, V, T>,
-
+    table: Table<T, V>,
     keys: Gauge,
     items: Gauge,
     pruned: Counter,
+}
+
+/// A translator can choose its seed on first use. Install it with both maps
+/// so lookups use the same translation as the bulk load.
+struct Table<T: Translator, V> {
+    translator: T,
+    map: HashMap<T::Key, V, T>,
+    overflow: Overflow<T::Key, V, T>,
+}
+
+impl<T: Translator, V> Table<T, V> {
+    fn new(translator: T) -> Self {
+        Self {
+            translator: translator.clone(),
+            overflow: HashMap::with_hasher(translator.clone()),
+            map: HashMap::with_hasher(translator),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.map.is_empty() && self.overflow.is_empty()
+    }
 }
 
 impl<T: Translator, V: Send + Sync> Index<T, V> {
@@ -67,9 +86,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
     /// capacity and grow as needed, so unused indices (e.g. empty partitions) cost no memory.
     pub fn new(ctx: impl Metrics, translator: T) -> Self {
         Self {
-            translator: translator.clone(),
-            overflow: HashMap::with_hasher(translator.clone()),
-            map: HashMap::with_hasher(translator),
+            table: Table::new(translator),
             keys: ctx.gauge("keys", "Number of translated keys in the index"),
             items: ctx.gauge("items", "Number of items in the index"),
             pruned: ctx.counter("pruned", "Number of items pruned"),
@@ -82,9 +99,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
     /// is absorbed.
     pub(crate) fn empty(&self) -> Self {
         Self {
-            translator: self.translator.clone(),
-            overflow: HashMap::with_hasher(self.translator.clone()),
-            map: HashMap::with_hasher(self.translator.clone()),
+            table: Table::new(self.table.translator.clone()),
             keys: Gauge::detached(self.keys.metric().clone()),
             items: Gauge::detached(self.items.metric().clone()),
             pruned: Counter::detached(self.pruned.metric().clone()),
@@ -98,16 +113,8 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
     ///
     /// Panics if self is not empty.
     pub(crate) fn absorb(&mut self, other: Self) {
-        assert!(
-            self.map.is_empty() && self.overflow.is_empty(),
-            "absorb target must be empty"
-        );
-
-        // A clone can choose its own seed on first use. Keep the translator
-        // that produced the keys in these maps.
-        self.translator = other.translator;
-        self.map = other.map;
-        self.overflow = other.overflow;
+        assert!(self.table.is_empty(), "absorb target must be empty");
+        self.table = other.table;
     }
 
     /// Insert every entry of `entries` into self, which must be empty, as [Unordered::insert]
@@ -118,19 +125,16 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
     ///
     /// Panics if self is not empty.
     pub(crate) fn load<'a>(&mut self, entries: impl ExactSizeIterator<Item = (&'a [u8], V)>) {
-        assert!(
-            self.map.is_empty() && self.overflow.is_empty(),
-            "load target must be empty"
-        );
-        self.map.reserve(entries.len());
+        assert!(self.table.is_empty(), "load target must be empty");
+        self.table.map.reserve(entries.len());
         let mut keys = 0;
         let mut items = 0;
         for (key, v) in entries {
-            let k = self.translator.transform(key);
-            match self.map.entry(k) {
+            let k = self.table.translator.transform(key);
+            match self.table.map.entry(k) {
                 Entry::Occupied(mut entry) => {
                     let old = std::mem::replace(entry.get_mut(), v);
-                    push_displaced(&mut self.overflow, k, old);
+                    push_displaced(&mut self.table.overflow, k, old);
                 }
                 Entry::Vacant(entry) => {
                     entry.insert(v);
@@ -142,7 +146,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
 
         // Entries that share a translated key take one slot of the map between them, so the map
         // gives back the room they left unused.
-        self.map.shrink_to_fit();
+        self.table.map.shrink_to_fit();
         self.keys.inc_by(keys);
         self.items.inc_by(items);
     }
@@ -192,16 +196,16 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
         Self: 'a;
 
     fn get<'a>(&'a self, key: &[u8]) -> impl Iterator<Item = &'a V> + 'a {
-        let k = self.translator.transform(key);
-        Values::new(self.map.get(&k), &self.overflow, k)
+        let k = self.table.translator.transform(key);
+        Values::new(self.table.map.get(&k), &self.table.overflow, k)
     }
 
     fn get_mut<'a>(&'a mut self, key: &[u8]) -> Option<Self::Cursor<'a>> {
-        let k = self.translator.transform(key);
-        match self.map.entry(k) {
+        let k = self.table.translator.transform(key);
+        match self.table.map.entry(k) {
             Entry::Occupied(entry) => Some(Cursor::<'_, T::Key, V, T>::new(
                 entry,
-                &mut self.overflow,
+                &mut self.table.overflow,
                 &self.keys,
                 &self.items,
                 &self.pruned,
@@ -211,11 +215,11 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     }
 
     fn get_mut_or_insert<'a>(&'a mut self, key: &[u8], value: V) -> Option<Self::Cursor<'a>> {
-        let k = self.translator.transform(key);
-        match self.map.entry(k) {
+        let k = self.table.translator.transform(key);
+        match self.table.map.entry(k) {
             Entry::Occupied(entry) => Some(Cursor::<'_, T::Key, V, T>::new(
                 entry,
-                &mut self.overflow,
+                &mut self.table.overflow,
                 &self.keys,
                 &self.items,
                 &self.pruned,
@@ -228,13 +232,13 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     }
 
     fn insert(&mut self, key: &[u8], v: V) {
-        let k = self.translator.transform(key);
-        match self.map.entry(k) {
+        let k = self.table.translator.transform(key);
+        match self.table.map.entry(k) {
             Entry::Occupied(mut entry) => {
                 // The newest value is stored inline; the displaced value joins the end of the
                 // overflow chain.
                 let old = std::mem::replace(entry.get_mut(), v);
-                push_displaced(&mut self.overflow, k, old);
+                push_displaced(&mut self.table.overflow, k, old);
                 self.items.inc();
             }
             Entry::Vacant(entry) => {
@@ -249,16 +253,16 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
         value: V,
         mut should_retain: impl FnMut(&V) -> bool,
     ) {
-        let k = self.translator.transform(key);
-        match self.map.entry(k) {
+        let k = self.table.translator.transform(key);
+        match self.table.map.entry(k) {
             Entry::Occupied(mut entry) => {
                 // Optimized fast path for the common case of no overflow chain.
                 #[allow(clippy::map_entry)]
-                if !self.overflow.contains_key(&k) {
+                if !self.table.overflow.contains_key(&k) {
                     match (should_retain(entry.get()), should_retain(&value)) {
                         // Keep both, with the new value placed at the end of the overflow chain.
                         (true, true) => {
-                            self.overflow.insert(k, vec![value]);
+                            self.table.overflow.insert(k, vec![value]);
                             self.items.inc();
                         }
                         // Drop the existing value, keep the new one: replace in place.
@@ -282,7 +286,7 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
                 // Slow path: the key has conflicting values; walk them with a cursor.
                 let mut cursor = Cursor::<'_, T::Key, V, T>::new(
                     entry,
-                    &mut self.overflow,
+                    &mut self.table.overflow,
                     &self.keys,
                     &self.items,
                     &self.pruned,
@@ -306,14 +310,14 @@ impl<T: Translator, V: Send + Sync> Unordered for Index<T, V> {
     }
 
     fn remove(&mut self, key: &[u8]) {
-        let k = self.translator.transform(key);
-        if self.map.remove(&k).is_some() {
+        let k = self.table.translator.transform(key);
+        if self.table.map.remove(&k).is_some() {
             // To ensure metrics are accurate, account for all conflicting values in the chain.
             self.keys.dec();
             self.items.dec();
             self.pruned.inc();
-            if !self.overflow.is_empty()
-                && let Some(chain) = self.overflow.remove(&k)
+            if !self.table.overflow.is_empty()
+                && let Some(chain) = self.table.overflow.remove(&k)
             {
                 self.items.dec_by(chain.len() as i64);
                 self.pruned.inc_by(chain.len() as u64);
@@ -360,8 +364,8 @@ mod tests {
                     inserted.insert(key, i);
                 }
                 assert_eq!(loaded.items(), 8192);
-                assert_eq!(loaded.map.len(), inserted.map.len());
-                assert!(loaded.map.capacity() <= inserted.map.capacity());
+                assert_eq!(loaded.table.map.len(), inserted.table.map.len());
+                assert!(loaded.table.map.capacity() <= inserted.table.map.capacity());
             }
         });
     }
