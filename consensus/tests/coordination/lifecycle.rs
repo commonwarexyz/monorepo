@@ -171,7 +171,11 @@ fn a_stalled_committee_yields_the_last_request_and_parks() {
             .commit(vec![proof(&committee, 1), proof(&committee, 3)])
             .await;
         let next = archive(&context, 1).await;
-        let horizon = Horizon::new(NEXT, EpochDelta::new(1));
+        let horizon = Horizon::new(EPOCH, EpochDelta::new(1));
+        let mut activation = std::pin::pin!(horizon.run(NEXT, ready(())));
+        assert!(futures::poll!(&mut activation).is_pending());
+        horizon.advance(NEXT);
+        assert_eq!(activation.await, Some(()));
         let cap = budget(&context);
         let (mut draining, packets) = link(&context, cap.clone(), None, 10);
         let (mut active, incoming) = link(&context, cap, Some(proof_at(&successor, NEXT, 4)), 15);
@@ -893,13 +897,17 @@ fn retry_after_refusal(expires: bool) {
 
 #[test]
 fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
-    for execution_last in [false, true] {
+    // With two gaps, the live exchange must not reserve the next turn
+    // after it spends the only permit on height 2.
+    for (execution_last, width) in [(false, 1), (true, 1), (false, 2)] {
         runner().start(|mut context| async move {
             let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
             let budget = budget(&context);
             let (mut outbound, _) = link(&context, budget.clone(), None, 10);
             let height = Height::new(2);
-            let mut live = History::new(EPOCH, height..=height, NZUsize!(1), &committee.schemes[0]);
+            let last = if width == 1 { height } else { height.next() };
+            let mut live =
+                History::new(EPOCH, height..=last, NZUsize!(width), &committee.schemes[0]);
             let vote = |index: usize| {
                 Packet::Vote(
                     committee.participants[index].clone(),
@@ -927,7 +935,9 @@ fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
                     &mut rng,
                     &mut live,
                     archive(&context, 0).await,
-                    |_| ready(ready_to_sign.load(Ordering::Relaxed).then(|| digest(2))),
+                    |h| ready(
+                        (h == height && ready_to_sign.load(Ordering::Relaxed)).then(|| digest(2))
+                    ),
                     executed,
                     |_| false
                 )

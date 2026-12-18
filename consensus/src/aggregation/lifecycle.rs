@@ -105,9 +105,12 @@ pub enum RecoveryError<J, A> {
     /// A journal entry could not be read or verified.
     #[error("journal: {0}")]
     Journal(#[source] CoverageError<J>),
-    /// An archive entry could not be read, verified or committed.
+    /// An archive entry could not be read or verified.
     #[error("archive: {0}")]
     Archive(#[source] CoverageError<A>),
+    /// The archive could not commit a batch starting at this height.
+    #[error("failed to commit archive batch starting at {0}: {1}")]
+    Commit(Height, #[source] A),
     /// Both stores certify different digests for one position.
     #[error("conflicting certificates at {0}")]
     Diverged(Height),
@@ -156,7 +159,7 @@ impl<S, P: Strategy> Recovery<'_, S, P> {
             archive
                 .commit(std::mem::take(batch))
                 .await
-                .map_err(|err| RecoveryError::Archive(CoverageError::Storage(start, err)))
+                .map_err(|err| RecoveryError::Commit(start, err))
         };
         for index in heights.start().get()..=heights.end().get() {
             reschedule().await;
