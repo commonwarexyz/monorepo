@@ -39,6 +39,7 @@ pub(super) fn sha256_midstate(pk_seed: &[u8], n: usize) -> [u32; 8] {
     impl<S: Simd> Operation<S> for Midstate {
         type Output = [u32; 8];
 
+        #[inline(always)]
         fn portable(self, simd: S) -> Self::Output {
             // Broadcast the common block and read one copy of the resulting state.
             let zero = simd.u32_splat(0);
