@@ -83,7 +83,7 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
         }
     }
 
-    /// Create an empty index that shares this index's translator and metrics. It updates the
+    /// Create an empty index with a cloned translator and shared metrics. It updates the
     /// metrics through detached handles and holds no registrations, so the metrics leave the
     /// registry when this index is dropped. Index-build tasks fill such an index before it
     /// is absorbed.
@@ -110,7 +110,9 @@ impl<T: Translator, V: Send + Sync> Index<T, V> {
             "absorb target must be empty"
         );
 
-        // `other` updated self's metrics as it was filled, so only its maps move.
+        // A clone can choose its own seed on first use. Keep the translator
+        // that produced the keys in these maps.
+        self.translator = other.translator;
         self.map = other.map;
         self.overflow = other.overflow;
     }

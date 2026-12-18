@@ -126,8 +126,8 @@ impl Tagged {
 /// length can differ from the journal encoding's length, even for a fixed-size key.
 ///
 /// ```text
-/// key length < 255     [len: u8]           [tagged location] [key bytes]
-/// key length >= 255    [255] [len: u32 LE] [tagged location] [key bytes]
+/// key length < 255     [len: u8]             [tagged location] [key bytes]
+/// key length >= 255    [255] [len: usize LE] [tagged location] [key bytes]
 /// ```
 ///
 /// The [Tagged] location occupies `loc_bytes` little-endian bytes.
@@ -151,16 +151,19 @@ impl Layout {
         Tagged::new(loc - self.floor, is_delete)
     }
 
-    /// Append the record of an operation on `key` to `buf`.
-    fn encode(&self, buf: &mut Vec<u8>, key: &[u8], tagged: Tagged) {
-        match u8::try_from(key.len()) {
+    fn encode_key_len(buf: &mut Vec<u8>, len: usize) {
+        match u8::try_from(len) {
             Ok(len) if len < u8::MAX => buf.push(len),
             _ => {
-                let len = u32::try_from(key.len()).expect("key too long");
                 buf.push(u8::MAX);
                 buf.extend_from_slice(&len.to_le_bytes());
             }
         }
+    }
+
+    /// Append the record of an operation on `key` to `buf`.
+    fn encode(&self, buf: &mut Vec<u8>, key: &[u8], tagged: Tagged) {
+        Self::encode_key_len(buf, key.len());
         buf.extend_from_slice(&tagged.0.to_le_bytes()[..self.loc_bytes]);
         buf.extend_from_slice(key);
     }
@@ -170,8 +173,8 @@ impl Layout {
     fn key_len(data: &[u8], at: usize) -> (usize, usize) {
         match data[at] {
             u8::MAX => {
-                let len = u32::from_le_bytes(data[at + 1..at + 5].try_into().expect("4 bytes"));
-                (len as usize, at + 5)
+                let bytes = data[at + 1..].first_chunk().expect("missing key length");
+                (usize::from_le_bytes(*bytes), at + 1 + bytes.len())
             }
             len => (usize::from(len), at + 1),
         }
@@ -1142,6 +1145,11 @@ where
 
 /// Configures index rebuilding during QMDB initialization.
 ///
+/// In addition to the retained key records, a partitioned build allocates a
+/// second set of partition headers, even with one task. An ordered index with
+/// a three-byte prefix has 2^24 headers of 48 bytes each on a 64-bit host,
+/// adding 768 MiB until the build installs its ranges.
+///
 /// This trait is sealed to the index types provided by this crate.
 #[expect(
     private_bounds,
@@ -1715,6 +1723,21 @@ mod tests {
     fn test_build_rewritten_keys() {
         // A handful of keys take every operation.
         check_builds(test_log(4000, |rng| vec![rng.random_range(0u8..5); 20]));
+    }
+
+    /// Round-trip the length prefix without allocating the key it describes.
+    #[rstest::rstest]
+    // The largest length that fits before the escape byte.
+    #[case::short(254, 1)]
+    // The escape byte itself needs a full-width length.
+    #[case::extended(255, 1 + size_of::<usize>())]
+    // A key's byte view can span the largest addressable slice.
+    #[case::largest(isize::MAX as usize, 1 + size_of::<usize>())]
+    fn test_extended_key_length(#[case] len: usize, #[case] bytes: usize) {
+        let mut header = Vec::new();
+        Layout::encode_key_len(&mut header, len);
+        assert_eq!(header.len(), bytes);
+        assert_eq!(Layout::key_len(&header, 0), (len, bytes));
     }
 
     #[test]
