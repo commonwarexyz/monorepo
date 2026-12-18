@@ -434,6 +434,10 @@ mod tests {
             Quota::per_hour(NZU32!(1)),
         );
         assert!(
+            metrics.contains("listener_handshakes_blocked_total 0"),
+            "{metrics}"
+        );
+        assert!(
             metrics.contains("listener_handshake_ip_rate_limited_total 0"),
             "{metrics}"
         );

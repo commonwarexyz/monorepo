@@ -245,6 +245,8 @@ mod tests {
             assert!(limiter.try_acquire(first).is_some());
             context.sleep(Duration::from_secs(2)).await;
             assert!(limiter.try_acquire(second).is_some());
+            assert_eq!(limiter.ip_rate_limiter.len(), 2);
+            assert_eq!(limiter.subnet_rate_limiter.len(), 2);
 
             // The attempt after the interval prunes only the refilled keys
             limiter.attempts = CLEANUP_INTERVAL + 1;
