@@ -608,7 +608,13 @@ where
                     requests.clear();
                     let mut attempted = false;
                     let mut permit = None;
-                    for i in 0..missing.len() {
+                    // Count accepted sends. A refusal must not end the
+                    // round while another peer can fill the last gap.
+                    let mut accepted = 0;
+                    for i in 0..peers.len() {
+                        if accepted == missing.len() {
+                            break;
+                        }
                         let index = turn.wrapping_add(i) % peers.len();
                         let (peer, offset) = &mut peers[index];
                         let height = missing[*offset % missing.len()];
@@ -617,7 +623,7 @@ where
                         if let Some(lane) = &mut lane
                             && permit.as_ref().is_none_or(Permit::expired)
                         {
-                            permit = lane.acquire(requests.is_empty());
+                            permit = lane.acquire(accepted == 0);
                             if permit.is_none() {
                                 break;
                             }
@@ -628,6 +634,7 @@ where
                             .request(peer.clone(), (window.epoch, height).encode())
                             .await
                         {
+                            accepted += 1;
                             if let Some(permit) = permit.take() {
                                 // Peers can share a cursor after a quota refusal.
                                 // Keep each send charged until this gap closes.

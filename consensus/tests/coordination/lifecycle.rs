@@ -483,7 +483,7 @@ fn a_silent_peer_cannot_hide_the_only_holder_on_every_admitted_turn() {
         let packets = packets.inspect(move |packet| {
             if matches!(packet, Packet::Retry) {
                 assert!(
-                    tick.fetch_add(1, Ordering::Relaxed) < 4,
+                    tick.fetch_add(1, Ordering::Relaxed) < 2,
                     "missed the only holder"
                 );
             }
@@ -797,8 +797,8 @@ fn a_refused_request_keeps_its_turn_for_the_next_peer() {
         client.periodic = Some((peers, Arc::new(AtomicUsize::new(1))));
         let mut history = History::new(
             EPOCH,
-            Height::new(1)..=Height::new(2),
-            NZUsize!(2),
+            Height::new(1)..=Height::new(1),
+            NZUsize!(1),
             &committee.verifier,
         );
         let mut rng = context.child("client");
