@@ -1,9 +1,33 @@
-//! Batched searches and chains for signature schemes.
+//! Batched hashing, searches and chains for signature schemes.
 //!
-//! Batch widths count independent inputs to a single hash kernel. Only use these routines
-//! when the winning counter and chain lengths may be disclosed.
+//! Batch widths count independent inputs to a single hash kernel. Use the search and chain
+//! routines only when the winning counter and chain lengths may be disclosed.
 
-use core::ops::RangeInclusive;
+use crate::hash_batches;
+#[cfg(not(feature = "std"))]
+use alloc::{vec, vec::Vec};
+use commonware_parallel::Strategy;
+use core::{num::NonZeroUsize, ops::RangeInclusive};
+
+/// Hash independent messages in input order. Workers split the input between whole
+/// groups of `lanes` messages. The last group may be short. Each kernel call must fill
+/// one byte array per message in order.
+pub fn hash_many_bytes<D, M, const BYTES: usize>(
+    messages: &[M],
+    lanes: NonZeroUsize,
+    strategy: &impl Strategy,
+    hash: impl Fn(&[M], &mut [[u8; BYTES]]) + Sync,
+) -> Vec<D>
+where
+    D: Clone + Send + From<[u8; BYTES]>,
+    M: AsRef<[u8]> + Sync,
+{
+    hash_batches(messages, lanes.get(), strategy, |batch| {
+        let mut out = vec![[0; BYTES]; batch.len()];
+        hash(batch, &mut out);
+        out.into_iter().map(Into::into).collect()
+    })
+}
 
 /// Returns the first accepted counter and value, or `None` on exhaustion.
 ///

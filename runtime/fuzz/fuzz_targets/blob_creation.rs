@@ -3,7 +3,7 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Result, Unstructured};
-use commonware_cryptography::Crc32;
+use commonware_cryptography_crc::Crc32;
 use commonware_runtime::{
     Blob, BlobVersion, ReadOptions, Runner, Storage as _, WriteOptions, deterministic,
     mocks::Storage,

@@ -21,6 +21,7 @@ bytes = { workspace = true, default-features = false }
 cfg-if.workspace = true
 commonware-codec = { workspace = true, default-features = false }
 commonware-cryptography = { workspace = true, default-features = false }
+commonware-cryptography-crc = { workspace = true, optional = true }
 commonware-formatting = { workspace = true, default-features = false }
 commonware-macros.workspace = true
 commonware-parallel = { workspace = true, default-features = false }
@@ -37,6 +38,9 @@ zstd = { workspace = true, optional = true }
 commonware-allocator = { workspace = true, features = ["mimalloc"] }
 commonware-bench.workspace = true
 commonware-conformance.workspace = true
+commonware-cryptography-blake3.workspace = true
+commonware-cryptography-keccak.workspace = true
+commonware-cryptography-sha2.workspace = true
 commonware-math.workspace = true
 commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-runtime = { workspace = true, features = ["test-utils"] }
@@ -65,12 +69,14 @@ std = [
 	"ahash/std",
 	"bytes/std",
 	"commonware-codec/std",
+	"commonware-cryptography-crc?/std",
 	"commonware-cryptography/std",
 	"commonware-formatting/std",
 	"commonware-macros/std",
 	"commonware-parallel/std",
 	"commonware-runtime",
 	"commonware-utils/std",
+	"dep:commonware-cryptography-crc",
 	"futures",
 	"futures-util",
 	"futures-util/std",
@@ -80,6 +86,7 @@ std = [
 ]
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-crc?/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-runtime?/arbitrary",
 	"commonware-utils/arbitrary",

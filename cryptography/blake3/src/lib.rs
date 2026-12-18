@@ -1,7 +1,16 @@
 //! BLAKE3 hashing, key derivation and extendable output.
 //!
 //! The SIMD kernels process multiple chunks or independent messages on one thread. Callers can
-//! split work across threads with the `hazmat` subtree API.
+//! split work across threads with the `hazmat` subtree API. [Blake3] implements
+//! [commonware_cryptography::Hasher] and splits large messages across a caller's strategy.
+//!
+//! ```
+//! use commonware_cryptography::Hasher;
+//! use commonware_cryptography_blake3::Blake3;
+//!
+//! let digest = Blake3::hash(&[b"hello", b" world"]);
+//! assert_eq!(digest.as_ref(), commonware_cryptography_blake3::hash(b"hello world").as_bytes());
+//! ```
 //!
 //! # From chunks to parents
 //!
@@ -38,12 +47,17 @@ commonware_macros::stability_mod!(ALPHA, mod simd);
 commonware_macros::stability_mod!(ALPHA, mod tree);
 
 commonware_macros::stability_scope!(ALPHA {
+    #[cfg(not(feature = "std"))]
+    extern crate alloc;
+
     use compress::{
         CHUNK_END, CHUNK_START, CompressBlockOp, CompressPairRootOp, CompressRoot2BlocksOp,
         DERIVE_KEY_MATERIAL, IV, KEYED_HASH, PARENT, ROOT, words_from_le_bytes_32,
     };
     use core::fmt;
     pub use keyed::KeyedBlocks;
+    mod scheme;
+    pub use scheme::Blake3;
     use simd::{
         hash_chains_64_16, hash_many_32, hash_many_4k_as_ref, hash_many_64_as_ref,
         hash_many_equal_single_chunk, hash_pair_1_block, hash_pair_2_blocks, hash_pairs_64_root,

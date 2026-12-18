@@ -1,13 +1,15 @@
-use super::hash_many_bytes;
-use crate::{Hasher, StridedLayout, keccak256::Digest, strided};
+use crate::{WIDTH, keccak256_many};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-use commonware_cryptography_keccak::{self as keccak, keccak256_many};
+use commonware_cryptography::{
+    Hasher, StridedLayout, hash::hash_many_bytes, keccak256::Digest, strided,
+};
 use commonware_parallel::Strategy;
+use core::num::NonZeroUsize;
 
 /// Keccak-256 with the original domain suffix (`0x01`).
 #[derive(Debug, Default)]
-pub struct Keccak256(keccak::Hasher);
+pub struct Keccak256(crate::Hasher);
 
 impl Hasher for Keccak256 {
     type Digest = Digest;
@@ -25,11 +27,11 @@ impl Hasher for Keccak256 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
-        hash_many_bytes(messages, 1, strategy, keccak256_many)
+        hash_many_bytes(messages, NonZeroUsize::MIN, strategy, keccak256_many)
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
-        strided::KECCAK.layout(len, 2)
+        WIDTH.layout(len, 2)
     }
 
     fn hash_strided(buffer: &mut [u8], stride: usize, len: usize, out: &mut [Digest]) {
@@ -43,5 +45,18 @@ impl Hasher for Keccak256 {
 
     fn finalize(self) -> (Self, Digest) {
         (Self::default(), Digest(self.0.finalize_keccak256()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_cryptography::test;
+
+    #[test]
+    fn matches_reference() {
+        test::same_digest::<Keccak256, commonware_cryptography::Keccak256>();
+        test::strided_layout::<Keccak256>(72, 2);
+        test::hash_strided::<Keccak256>();
     }
 }

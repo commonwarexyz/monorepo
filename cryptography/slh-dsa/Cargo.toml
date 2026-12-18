@@ -45,6 +45,7 @@ bench = false
 default = [ "std" ]
 arbitrary = [
 	"commonware-codec/arbitrary",
+	"commonware-cryptography-keccak/arbitrary",
 	"commonware-cryptography/arbitrary",
 	"commonware-math/arbitrary",
 	"commonware-utils/arbitrary",

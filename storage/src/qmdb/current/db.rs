@@ -1309,7 +1309,8 @@ mod tests {
         translator::{OneCap, TwoCap},
     };
     use commonware_codec::FixedSize as _;
-    use commonware_cryptography::{Crc32, Sha256, crc32, sha256};
+    use commonware_cryptography::{Sha256, sha256};
+    use commonware_cryptography_crc::{self as crc32, Crc32};
     use commonware_macros::test_traced;
     use commonware_parallel::Sequential;
     use commonware_runtime::{

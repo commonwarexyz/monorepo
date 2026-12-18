@@ -5,8 +5,10 @@ use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
 
 /// Messages per group on each backend with a specialized kernel.
-pub(crate) struct Width {
+pub struct Width {
+    /// Number of messages processed together on x86-v4c.
     pub x86_v4c: usize,
+    /// Number of messages processed together on Armv9.
     pub arm_v9: usize,
 }
 
@@ -36,20 +38,16 @@ impl<S: Simd> Operation<S> for Width {
 }
 
 impl Width {
-    pub(crate) fn layout(self, len: usize, minimum: usize) -> Option<StridedLayout> {
+    /// Select the current CPU's width and return a [layout] for unpadded slots.
+    pub fn layout(self, len: usize, minimum: usize) -> Option<StridedLayout> {
         layout(len, dispatch(self), minimum)
     }
 }
 
-/// Keccak-f runs eight states on AVX-512 or a vector pair and a scalar together on Armv9.
-pub(crate) const KECCAK: Width = Width {
-    x86_v4c: 8,
-    arm_v9: 3,
-};
-
-/// These kernels supply their own padding and need no space after each message.
-pub(crate) fn layout(len: usize, width: usize, minimum: usize) -> Option<StridedLayout> {
-    if width < 2 || len > isize::MAX as usize / width {
+/// Group `width` messages of `len` bytes each, with no scratch space between them.
+/// Returns `None` for scalar kernels, invalid widths or groups too large for a slice.
+pub fn layout(len: usize, width: usize, minimum: usize) -> Option<StridedLayout> {
+    if width < 2 || minimum > width || len > isize::MAX as usize / width {
         return None;
     }
     Some(StridedLayout::new(
@@ -92,8 +90,15 @@ pub(crate) fn hash<'a, H: Hasher, const N: usize>(
     }
 }
 
-/// Convert each kernel output from digest byte order into the algorithm's digest type.
-pub(crate) fn hash_bytes<'a, H: Hasher, const N: usize, const BYTES: usize>(
+/// Feed groups of borrowed message prefixes to a kernel that writes digest bytes.
+/// Groups below the minimum width use [Hasher::hash]. The kernel must write one digest
+/// per message in order.
+///
+/// # Panics
+///
+/// Panics on invalid [Hasher::hash_strided] dimensions or if a group contains more
+/// than `N` messages.
+pub fn hash_bytes<'a, H: Hasher, const N: usize, const BYTES: usize>(
     buffer: &'a [u8],
     stride: usize,
     len: usize,

@@ -1314,7 +1314,7 @@ impl<E: Context, I: Record, V: CodecShared> Recovery<E, I, V> {
 mod tests {
     use super::*;
     use commonware_codec::{Buf, FixedSize, Read, ReadExt, Write};
-    use commonware_cryptography::Crc32;
+    use commonware_cryptography_crc::Crc32;
     use commonware_macros::test_traced;
     use commonware_runtime::{
         BufMut, Clock as _, Error as RError, ReadOptions, Runner, Spawner as _, Storage as _,

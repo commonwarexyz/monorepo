@@ -14,7 +14,7 @@ unused_dependencies = "allow"
 
 [dependencies]
 arbitrary = { workspace = true, features = ["derive"] }
-commonware-cryptography.workspace = true
+commonware-cryptography-crc.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
 commonware-utils.workspace = true
 libfuzzer-sys.workspace = true

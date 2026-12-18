@@ -2129,7 +2129,7 @@ mod tests {
         Supervisor as _, WriteOptions, buffer::paged::CHECKSUM_SIZE, deterministic,
         mocks::MigratingReadBlob,
     };
-    use commonware_cryptography::Crc32;
+    use commonware_cryptography_crc::Crc32;
     use commonware_macros::{select, test_traced};
     use commonware_utils::{
         NZU16, NZUsize, TestRng,

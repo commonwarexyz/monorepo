@@ -2,7 +2,7 @@ use super::{Config, Error};
 use crate::{Context, rmap::RMap};
 use bytes::Bytes;
 use commonware_codec::{Buf, CodecFixed, FixedSize, Read, ReadExt, Write as CodecWrite};
-use commonware_cryptography::{Crc32, crc32};
+use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_formatting::hex;
 use commonware_runtime::{
     Blob, BufMut, Error as RError, IoBuf, ReadOptions, WriteOptions,
