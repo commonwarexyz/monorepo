@@ -708,6 +708,18 @@ fn keygen<V: Params>(
                 key.public_key(),
                 "one seed made two public keys"
             );
+            // With nothing after the seed, the signature is of the empty namespace and message.
+            let signature = Signature::<V>::arbitrary(&mut Unstructured::new(&seed))
+                .expect("a full seed makes a signature");
+            assert!(
+                public_key.verify(&[], &[], &signature),
+                "an arbitrary signature does not verify under its seed's key"
+            );
+            assert_eq!(
+                signature,
+                key.sign(&[], &[]),
+                "one seed made two signatures"
+            );
             key
         }
     };

@@ -4,4 +4,5 @@
 //! binaries under `fuzz_targets/` only need to monomorphize them.
 
 pub mod certificate;
+pub mod fixed_bytes;
 pub mod reed_solomon;

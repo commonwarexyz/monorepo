@@ -1,10 +1,11 @@
 #![no_main]
 
-//! Checks standalone signatures, batch verification, chained signatures, and fixed-size codecs
-//! under every WOTS+C hash family and parameter set.
+//! Checks standalone signatures, batch verification, chained signatures, fixed-size codecs, and
+//! byte-array conversions under every WOTS+C hash family and parameter set.
 
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::{Copying, DecodeExt, Encode as _, Error as CodecError, FixedSize};
+use commonware_cryptography_fuzz::fixed_bytes::{check_array, check_format};
 use commonware_cryptography_wots_c::{
     BatchItem, ChainSigner, ChainVerifier, ChainedSignature, LABEL_LEN, Label, PreparedKey,
     PublicKey, SEED_LEN, Signature, Variant, WotsCBlake3_192, WotsCBlake3_256, WotsCBlake3W16,
@@ -413,6 +414,7 @@ fn decode<V: Variant>(input: &FuzzInput) {
             let sig = signer.sign(&input.namespace, &input.message).unwrap();
             let mut honest = ChainVerifier::new(input.label, initial.clone());
             assert!(honest.verify(&input.namespace, &input.message, &sig));
+            check_format(&sig);
             if let Some(decoded) = check_codec(&sig, &input.fill, input.length) {
                 let mut verifier = ChainVerifier::new(input.label, initial);
                 let accepted = verifier.verify(&input.namespace, &input.message, &decoded);
@@ -437,26 +439,52 @@ fn check<V: Variant>(input: &FuzzInput) {
     }
 }
 
+/// Runs the input's scenario under one variant. The crate implements the byte-array
+/// conversions for each concrete key and signature type, so the decode scenario checks them
+/// here, where their sizes are known.
+macro_rules! check_variant {
+    ($variant:ty, $input:expr) => {{
+        let input = $input;
+        check::<$variant>(input);
+        if matches!(input.scenario, Scenario::Decode) {
+            match input.codec {
+                Codec::Signature => check_array::<
+                    Signature<$variant>,
+                    { Signature::<$variant>::SIZE },
+                >(
+                    &input.fill, input.length, input.index, input.mask
+                ),
+                _ => check_array::<PublicKey<$variant>, { PublicKey::<$variant>::SIZE }>(
+                    &input.fill,
+                    input.length,
+                    input.index,
+                    input.mask,
+                ),
+            }
+        }
+    }};
+}
+
 fn fuzz(input: FuzzInput) {
     match input.variant {
-        0 => check::<WotsCBlake3W16>(&input),
-        1 => check::<WotsCBlake3W256>(&input),
-        2 => check::<WotsCBlake3W256Balanced>(&input),
-        3 => check::<WotsCBlake3W512>(&input),
-        4 => check::<WotsCBlake3_192>(&input),
-        5 => check::<WotsCBlake3_256>(&input),
-        6 => check::<WotsCSha256W16>(&input),
-        7 => check::<WotsCSha256W256>(&input),
-        8 => check::<WotsCSha256W256Balanced>(&input),
-        9 => check::<WotsCSha256W512>(&input),
-        10 => check::<WotsCSha256_192>(&input),
-        11 => check::<WotsCSha256_256>(&input),
-        12 => check::<WotsCSha3W16>(&input),
-        13 => check::<WotsCSha3W256>(&input),
-        14 => check::<WotsCSha3W256Balanced>(&input),
-        15 => check::<WotsCSha3W512>(&input),
-        16 => check::<WotsCSha3_192>(&input),
-        _ => check::<WotsCSha3_256>(&input),
+        0 => check_variant!(WotsCBlake3W16, &input),
+        1 => check_variant!(WotsCBlake3W256, &input),
+        2 => check_variant!(WotsCBlake3W256Balanced, &input),
+        3 => check_variant!(WotsCBlake3W512, &input),
+        4 => check_variant!(WotsCBlake3_192, &input),
+        5 => check_variant!(WotsCBlake3_256, &input),
+        6 => check_variant!(WotsCSha256W16, &input),
+        7 => check_variant!(WotsCSha256W256, &input),
+        8 => check_variant!(WotsCSha256W256Balanced, &input),
+        9 => check_variant!(WotsCSha256W512, &input),
+        10 => check_variant!(WotsCSha256_192, &input),
+        11 => check_variant!(WotsCSha256_256, &input),
+        12 => check_variant!(WotsCSha3W16, &input),
+        13 => check_variant!(WotsCSha3W256, &input),
+        14 => check_variant!(WotsCSha3W256Balanced, &input),
+        15 => check_variant!(WotsCSha3W512, &input),
+        16 => check_variant!(WotsCSha3_192, &input),
+        _ => check_variant!(WotsCSha3_256, &input),
     }
 }
 

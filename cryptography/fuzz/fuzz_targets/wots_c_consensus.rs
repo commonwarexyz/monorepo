@@ -1,7 +1,8 @@
 #![no_main]
 
 //! Exercises small WOTS+C epoch trees, registrations, vote certificates, recovery, and light
-//! proofs with separate input-selected scenarios.
+//! proofs with separate input-selected scenarios. Tree builds and batch verifications also run
+//! under parallel strategy shapes, which must give the sequential results.
 
 use arbitrary::{Arbitrary, Unstructured};
 use bytes::Bytes;
@@ -10,7 +11,10 @@ use commonware_codec::{
 };
 use commonware_cryptography::{
     Digest, Signer as _,
-    certificate::{AssemblyError, Attestation, Scheme as _, Signers, Subject, Verifier as _},
+    certificate::{
+        AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
+        UnboundedCodec as _, Verifier as _,
+    },
     ed25519,
     sha256::Digest as Sha256Digest,
 };
@@ -21,11 +25,16 @@ use commonware_cryptography_wots_c::{
         EpochSuperRoot, EpochSuperTree, EpochTree, LightCertificate, SignerProof, VoteSignature,
     },
 };
-use commonware_parallel::Sequential;
-use commonware_utils::{FuzzRng, Participant, iter::NonEmpty, ordered::BiMap};
+use commonware_parallel::{
+    Rayon, Sequential, ThreadPool, mocks::Explorer, rayon::ThreadPoolBuilder,
+};
+use commonware_utils::{FuzzRng, NZUsize, Participant, iter::NonEmpty, ordered::BiMap};
 use libfuzzer_sys::fuzz_target;
 use rand_core::Rng as _;
-use std::marker::PhantomData;
+use std::{
+    marker::PhantomData,
+    sync::{Arc, OnceLock},
+};
 
 const MAX_INPUT_BYTES: usize = 256;
 const STREAM_BYTES: usize = 320;
@@ -37,6 +46,7 @@ const MAX_FILL_LEN: usize = 64;
 const MAX_ARBITRARY_PARTICIPANTS: usize = 8;
 const ARBITRARY_BYTES: usize = 8192;
 const VARIANTS: u8 = 3;
+const POOL_THREADS: usize = 2;
 
 type Epoch = Epoch2p4Roots2;
 type Scheme<V> = scheme::Scheme<ed25519::PublicKey, V, Epoch>;
@@ -156,6 +166,22 @@ fn make_subject<D: Digest>(message: &[u8]) -> FuzzSubject<'_, D> {
     }
 }
 
+/// One pool shared by all inputs: building a pool per input grows memory under ASan.
+static POOL: OnceLock<ThreadPool> = OnceLock::new();
+
+/// A strategy that takes the serial or a parallel shape of each call as the input's epoch id
+/// picks, so a crash input replays the same shapes.
+fn explorer(input: &FuzzInput) -> Explorer {
+    let pool = POOL.get_or_init(|| {
+        Arc::new(
+            ThreadPoolBuilder::new(NZUsize!(POOL_THREADS))
+                .build()
+                .unwrap(),
+        )
+    });
+    Explorer::seeded(&Rayon::with_pool(Arc::clone(pool)), input.epoch_id)
+}
+
 #[allow(dead_code)]
 mod scheme {
     use super::FuzzSubject;
@@ -207,11 +233,24 @@ fn tree<V: Variant>(input: &FuzzInput) {
             );
         }
         2 => {
+            let parallel = explorer(input);
+            assert_eq!(
+                EpochTree::<V, Epoch>::build_prefix(
+                    input.seed,
+                    input.label,
+                    input.active_roots,
+                    &parallel
+                )
+                .roots(),
+                roots
+            );
+            let full = EpochTree::<V, Epoch>::build(input.seed, input.label).roots();
+            assert_eq!(
+                EpochTree::<V, Epoch>::build_parallel(input.seed, input.label, &parallel).roots(),
+                full
+            );
             if input.active_roots == Epoch::NUM_ROOTS {
-                assert_eq!(
-                    EpochTree::<V, Epoch>::build(input.seed, input.label).roots(),
-                    roots
-                );
+                assert_eq!(full, roots);
             }
         }
         _ => {
@@ -312,8 +351,22 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
         participants,
     } = committee::<V>(input);
     let strategy = Sequential;
+    let parallel = explorer(input);
     let mut rng = FuzzRng::new(input.seed.to_vec());
     let subject = make_subject::<Sha256Digest>(&input.message);
+    let roster = verifier.participants();
+    assert_eq!(roster.len(), input.participants);
+    assert_eq!(verifier.me(), None);
+    for (i, signer) in signers.iter().enumerate() {
+        let identity =
+            ed25519::PrivateKey::from_seed(input.identity_seed.wrapping_add(i as u64)).public_key();
+        let index = roster.position(&identity).expect("a committee member");
+        assert_eq!(
+            signer.me(),
+            Some(Membership::Signer(Participant::from_usize(index)))
+        );
+        assert_eq!(signer.participants(), roster);
+    }
     let active: Vec<usize> = (0..signers.len())
         .filter(|&i| signers.len() != 4 || i != usize::from(input.omitted % 4))
         .collect();
@@ -357,6 +410,9 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     let honest = verifier.verify_attestations(&mut rng, subject, attestations.clone(), &strategy);
     assert_eq!(honest.verified, attestations);
     assert!(honest.invalid.is_empty());
+    let shaped = verifier.verify_attestations(&mut rng, subject, attestations.clone(), &parallel);
+    assert_eq!(shaped.verified, attestations);
+    assert!(shaped.invalid.is_empty());
 
     let mut invalid = attestations[0].clone();
     let mut changed_vote = invalid.signature.get().unwrap().clone();
@@ -385,9 +441,15 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     let mut mixed = attestations[1..].to_vec();
     mixed.push(invalid.clone());
     mixed.push(invalid.clone());
-    let checked = verifier.verify_attestations(&mut rng, subject, mixed, &strategy);
+    let checked = verifier.verify_attestations(&mut rng, subject, mixed.clone(), &strategy);
     assert_eq!(checked.verified, attestations[1..]);
     assert_eq!(checked.invalid, vec![invalid.signer]);
+    let shaped = verifier.verify_attestations(&mut rng, subject, mixed, &parallel);
+    assert_eq!(shaped.verified, attestations[1..]);
+    assert_eq!(shaped.invalid, vec![invalid.signer]);
+    // The batch above names the one faulty signer, as an attributable, batchable scheme must.
+    assert!(Scheme::<V>::is_attributable());
+    assert!(Scheme::<V>::is_batchable());
 
     let Ok(cert) = verifier.assemble(
         NonEmpty::try_new(attestations.clone().into_iter()).unwrap(),
@@ -395,6 +457,23 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     ) else {
         panic!("honest quorum assembles");
     };
+    let Ok(shaped) = verifier.assemble(
+        NonEmpty::try_new(attestations.clone().into_iter()).unwrap(),
+        &parallel,
+    ) else {
+        panic!("honest quorum assembles under any strategy shape");
+    };
+    assert_eq!(shaped, cert);
+    let participants_u32 = input.participants as u32;
+    assert!(cert.encode().len() <= Scheme::<V>::max_certificate_size(participants_u32));
+    assert_eq!(
+        Certificate::<V, Epoch>::decode_cfg(
+            cert.encode(),
+            &Scheme::<V>::certificate_codec_config_unbounded()
+        )
+        .unwrap(),
+        cert
+    );
     let Ok(optimistic) = verifier.optimistic_assemble(
         &mut rng,
         subject,
@@ -467,6 +546,14 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
         ),
         vec![true, false]
     );
+    assert_eq!(
+        verifier.verify_certificates(
+            &mut rng,
+            &[(subject, &corrupted_cert), (subject, &cert)],
+            &parallel
+        ),
+        vec![false, true]
+    );
     let mut structural = cert.clone();
     match input.attack % 3 {
         0 => {
@@ -488,6 +575,23 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
 
     let first = &signers[active[0]];
     let vote = attestations[0].signature.get().unwrap();
+    // A signer's debug output is the verifier's with only its position and slot counts in place
+    // of `None`, so nothing derived from its seed shows. A fully built tree signs every slot.
+    let Some(Membership::Signer(index)) = first.me() else {
+        panic!("a signer has a position");
+    };
+    let shown = format!("{verifier:?}");
+    let (before, after) = shown
+        .split_once("signer: None")
+        .expect("a verifier has no signer");
+    assert_eq!(
+        format!("{first:?}"),
+        format!(
+            "{before}signer: Some(SignerState {{ index: {index:?}, active_roots: {}, max_slots: {} }}){after}",
+            Epoch::NUM_ROOTS,
+            Epoch::SLOTS
+        )
+    );
     assert!(first.is_stateful());
     assert!(!verifier.is_stateful());
     assert_eq!(verifier.next_slot(), None);
@@ -529,7 +633,12 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     }
 
     let super_tree = verifier.epoch_super_tree(&strategy).unwrap();
-    assert_eq!(super_tree.participants(), input.participants as u32);
+    assert_eq!(super_tree.participants(), participants_u32);
+    let root = super_tree.root();
+    assert_eq!(verifier.epoch_super_tree(&parallel).unwrap().root(), root);
+    assert_eq!(root.as_bytes().as_slice(), root.encode().as_ref());
+    assert_eq!(root.as_ref(), root.as_bytes().as_slice());
+    assert_eq!(EpochSuperRoot::from(*root.as_bytes()), root);
     let mut malformed = cert.clone();
     malformed.signatures.pop();
     assert!(super_tree.prove(&malformed).is_none());
@@ -540,12 +649,10 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     malformed.signers = Signers::new(input.participants as u32 + 1, cert.signers.iter()).unwrap();
     assert!(super_tree.prove(&malformed).is_none());
     let proof = super_tree.prove(&cert).unwrap();
-    let light = LightVerifier::<V>::new(
-        &input.namespace,
-        super_tree.root(),
-        input.participants as u32,
-    )
-    .unwrap();
+    assert!(proof.encode().len() <= LightVerifier::<V>::max_proof_size(participants_u32));
+    let light = LightVerifier::<V>::new(&input.namespace, root, participants_u32).unwrap();
+    assert_eq!(light.super_root(), root);
+    assert_eq!(light.participants(), participants_u32);
     assert!(LightVerifier::<V>::new(&input.namespace, super_tree.root(), 0).is_none());
     assert!(light.verify_proof(subject, &cert, &proof, &strategy));
     let proof = CertificateProof::<ed25519::PublicKey, Epoch>::decode_cfg(
@@ -556,6 +663,15 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
     let wrapped = super_tree.prove_certificate(cert).unwrap();
     assert_eq!(wrapped.proof, proof);
     assert!(light.verify_certificate(&mut rng, subject, &wrapped, &strategy));
+    assert!(wrapped.encode().len() <= LightVerifier::<V>::max_certificate_size(participants_u32));
+    assert_eq!(
+        LightCertificate::<ed25519::PublicKey, V, Epoch>::decode_cfg(
+            wrapped.encode(),
+            &LightVerifier::<V>::certificate_codec_config_unbounded()
+        )
+        .unwrap(),
+        wrapped
+    );
     assert_eq!(
         LightCertificate::<ed25519::PublicKey, V, Epoch>::decode_cfg(
             wrapped.encode(),
@@ -614,6 +730,14 @@ fn certificate<V: Variant>(input: &FuzzInput, with_light: bool) {
             &strategy
         ),
         vec![true, false]
+    );
+    assert_eq!(
+        light.verify_certificates(
+            &mut rng,
+            &[(subject, &corrupted), (subject, &wrapped)],
+            &parallel
+        ),
+        vec![false, true]
     );
 }
 
