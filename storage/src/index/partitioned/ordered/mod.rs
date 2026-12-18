@@ -36,7 +36,7 @@ use commonware_runtime::{
     telemetry::metrics::{Batched, Counter, Gauge, GaugeValue, MetricsExt as _, raw},
 };
 use commonware_utils::{NZU32, prefetch};
-use std::num::NonZeroU32;
+use std::{num::NonZeroU32, sync::Arc};
 
 /// The number of updates to each of a parallel-build worker's metrics that it batches into one
 /// update of the full index's metric. Until the worker's range is installed, the full index lacks
@@ -55,7 +55,9 @@ const PREFETCH_LINES: usize = 8;
 
 /// An ordered index with compact sorted leaves in each prefix partition.
 pub struct Index<T: Translator, V: Send + Sync, const P: usize, G = Gauge, C = Counter> {
-    translator: T,
+    /// Every range and the serving index must use the same translation,
+    /// even when the translator chooses a seed on its first use.
+    translator: Arc<T>,
     /// A worker owns only its range of partitions and addresses them by local slot.
     partitions: Box<[Partition<T::Key, V>]>,
     state: IndexState<G, C>,
@@ -78,7 +80,7 @@ impl<G: GaugeHandle, C: CounterHandle> IndexState<G, C> {
         partition: &mut Partition<K, V>,
         key: K,
         value: V,
-    ) -> Result<(), V> {
+    ) -> Result<(), (usize, V)> {
         let split = partition.heads_mut().try_insert(key, value)?;
         self.keys.inc();
         self.items.inc();
@@ -90,7 +92,7 @@ impl<G: GaugeHandle, C: CounterHandle> IndexState<G, C> {
 
     /// Appending after cursor exhaustion can recreate a key deleted during iteration.
     fn insert<K: Ord + Copy, V>(&mut self, partition: &mut Partition<K, V>, key: K, value: V) {
-        if let Err(value) = self.insert_unique(partition, key, value) {
+        if let Err((_, value)) = self.insert_unique(partition, key, value) {
             partition.tail_mut(key).push_back(value);
             self.items.inc();
         }
@@ -109,7 +111,7 @@ impl<T: Translator, V: Send + Sync, const P: usize> Index<T, V, P> {
             .collect::<Vec<_>>()
             .into_boxed_slice();
         Self {
-            translator,
+            translator: Arc::new(translator),
             partitions,
             state: IndexState {
                 keys: ctx.gauge("keys", "Number of translated keys in the index"),
@@ -141,12 +143,10 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         let (i, sub) = partition_index_and_sub_key::<P>(key);
         let key = self.translator.transform(sub);
         let partition = &mut self.partitions[i];
-        if let Some(value) = value {
-            self.state.insert_unique(partition, key, value).err()?;
-        }
-
-        // The cursor owns the partition until it releases this slot.
-        let (slot, _) = partition.heads().get_with_slot(&key)?;
+        let slot = match value {
+            Some(value) => self.state.insert_unique(partition, key, value).err()?.0,
+            None => partition.heads().get_with_slot(&key)?.0,
+        };
         Some(Cursor::new(partition, &mut self.state, key, slot))
     }
 }
@@ -175,7 +175,7 @@ impl<T: Translator, V: Send + Sync + 'static, const P: usize> Partitioned for In
             .into_boxed_slice();
         RangeIndex {
             index: Index {
-                translator: self.translator.clone(),
+                translator: Arc::clone(&self.translator),
                 partitions,
                 state: IndexState {
                     keys: Batched::new(&self.state.keys, WORKER_METRICS_BATCH),
