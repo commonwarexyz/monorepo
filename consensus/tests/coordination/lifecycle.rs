@@ -266,12 +266,12 @@ fn a_stalled_committee_yields_the_last_request_and_parks() {
             .await
             .unwrap();
         assert!(gap.is_none());
-        let marked = records(&context)
+        let mut marked = records(&context)
             .await
             .mark(&mut context, &old(), &durable, &verifier, &Sequential)
             .await
             .unwrap();
-        assert!(marked.marked(&old()));
+        assert!(marked.marked(&old()).await.unwrap());
     });
 }
 
@@ -291,7 +291,7 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
             .await
             .commit(vec![proof_at(&committee, NEXT, 4)])
             .await;
-        let marks = records(&context)
+        let mut marks = records(&context)
             .await
             .mark(
                 &mut context,
@@ -306,7 +306,7 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
             .await
             .unwrap();
         assert_eq!(marks.oldest_unretired(), Some(EPOCH));
-        assert!(!marks.marked(&old()));
+        assert!(!marks.marked(&old()).await.unwrap());
         let recovery = Recovery {
             verifier: &committee.verifier,
             strategy: &Sequential,
@@ -339,9 +339,9 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
 
     // The archive contains a suffix beyond the gap. No marker covers it yet.
     let (verifier, state) = Runner::from(state).start_and_recover(|mut context| async move {
-        let marks = records(&context).await;
-        assert!(!marks.marked(&old()));
-        assert!(marks.marked(&later()));
+        let mut marks = records(&context).await;
+        assert!(!marks.marked(&old()).await.unwrap());
+        assert!(marks.marked(&later()).await.unwrap());
         let journal = archive(&context, 0).await;
         let durable = archive(&context, 1).await;
         let recovery = Recovery {
@@ -372,32 +372,32 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
 
     // Crash after copying every proof, then after syncing the marker.
     let (verifier, state) = Runner::from(state).start_and_recover(|mut context| async move {
-        let marks = records(&context).await;
-        assert!(!marks.marked(&old()));
+        let mut marks = records(&context).await;
+        assert!(!marks.marked(&old()).await.unwrap());
         let durable = archive(&context, 1).await;
-        let marks = marks
+        let mut marks = marks
             .mark(&mut context, &old(), &durable, &verifier, &Sequential)
             .await
             .unwrap();
-        assert!(marks.marked(&old()) && marks.marked(&later()));
+        assert!(marks.marked(&old()).await.unwrap() && marks.marked(&later()).await.unwrap());
         assert_eq!(marks.oldest_unretired(), Some(EPOCH));
         verifier
     });
 
     // Delete the journal, but interrupt cleanup before the cursor sync.
     let ((), state) = Runner::from(state).start_and_recover(|context| async move {
-        let marks = records(&context).await;
+        let mut marks = records(&context).await;
         let different = Assignment {
             namespace: digest(0),
             epoch: EPOCH,
             heights: Height::new(1)..=Height::new(2),
         };
-        assert!(!marks.marked(&different));
+        assert!(!marks.marked(&different).await.unwrap());
         let foreign = Assignment {
             namespace: digest(1),
             ..old()
         };
-        assert!(!marks.marked(&foreign));
+        assert!(!marks.marked(&foreign).await.unwrap());
         let journal = archive(&context, 0).await;
         assert!(journal.get(&U64::new(3)).is_some());
         assert!(matches!(
@@ -413,9 +413,9 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
     });
 
     let ((), state) = Runner::from(state).start_and_recover(|context| async move {
-        let marks = records(&context).await;
+        let mut marks = records(&context).await;
         assert_eq!(marks.oldest_unretired(), Some(EPOCH));
-        assert!(marks.marked(&old()) && marks.marked(&later()));
+        assert!(marks.marked(&old()).await.unwrap() && marks.marked(&later()).await.unwrap());
         let journal = archive(&context, 0).await;
         assert!(journal.get(&U64::new(3)).is_none());
         let marks = marks
@@ -429,20 +429,20 @@ fn cleanup_and_key_release_require_exact_durable_coverage() {
     });
 
     Runner::from(state).start(|mut context| async move {
-        let marks = records(&context).await;
+        let mut marks = records(&context).await;
         assert_eq!(marks.oldest_unretired(), Some(NEXT.next()));
-        assert!(marks.marked(&old()));
-        let marks = marks
+        assert!(marks.marked(&old()).await.unwrap());
+        let mut marks = marks
             .cleanup(
                 &old(),
                 |_, _| -> std::future::Ready<Result<(), Infallible>> { panic!("deleted twice") },
             )
             .await
             .unwrap();
-        let other = Retirements::open(context.child("other"), "retired", digest(1), EPOCH)
+        let mut other = Retirements::open(context.child("other"), "retired", digest(1), EPOCH)
             .await
             .unwrap();
-        assert!(!other.marked(&old()));
+        assert!(!other.marked(&old()).await.unwrap());
         let first = old();
         let second = later();
         let inventory = || non_empty![&first, &second];
@@ -532,7 +532,7 @@ fn a_marker_cannot_be_reused_for_another_assignment() {
             .await
             .commit(vec![proof_at(&committee, NEXT, 4)])
             .await;
-        let marks = records(&context).await;
+        let mut marks = records(&context).await;
         assert!(matches!(
             marks
                 .confirm(
@@ -975,6 +975,71 @@ fn a_vote_or_execution_can_wake_parked_recovery_before_the_next_tick() {
 }
 
 #[test]
+fn cleanup_crosses_a_page_boundary_and_stops_at_the_next_hole() {
+    let first = Epoch::new(127);
+    let assignment = |index| Assignment {
+        epoch: Epoch::new(index),
+        heights: Height::new(index)..=Height::new(index),
+        namespace: digest(0),
+    };
+    let ((), state) = runner().start_and_recover(|mut context| async move {
+        let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
+        let order = [130, 128, 127];
+        let proofs = order
+            .into_iter()
+            .map(|index| proof_at(&committee, Epoch::new(index), index))
+            .collect();
+        let disk = archive(&context, 0).await.commit(proofs).await;
+        let mut marks = Retirements::open(context.child("markers"), "retired", digest(0), first)
+            .await
+            .unwrap();
+        for index in order {
+            assert_eq!(marks.oldest_unretired(), Some(first));
+            let target = assignment(index);
+            marks = marks
+                .mark(
+                    &mut context,
+                    &target,
+                    &disk,
+                    &committee.verifier,
+                    &Sequential,
+                )
+                .await
+                .unwrap()
+                .cleanup(&target, |_, _| ready(Ok::<_, Infallible>(())))
+                .await
+                .unwrap();
+        }
+        assert_eq!(marks.oldest_unretired(), Some(Epoch::new(129)));
+    });
+    Runner::from(state).start(|context| async move {
+        let mut marks = Retirements::open(context.child("markers"), "retired", digest(0), first)
+            .await
+            .unwrap();
+        assert_eq!(marks.oldest_unretired(), Some(Epoch::new(129)));
+        assert!(!marks.marked(&assignment(129)).await.unwrap());
+        for index in [127, 128, 130] {
+            let target = assignment(index);
+            assert!(marks.marked(&target).await.unwrap());
+            marks = marks
+                .cleanup(
+                    &target,
+                    |_, _| -> std::future::Ready<Result<(), Infallible>> {
+                        panic!("deleted twice")
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        let changed = Assignment {
+            heights: Height::new(127)..=Height::new(128),
+            ..assignment(127)
+        };
+        assert!(!marks.marked(&changed).await.unwrap());
+    });
+}
+
+#[test]
 fn cleaning_the_last_epoch_exhausts_the_cursor() {
     runner().start(|mut context| async move {
         let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
@@ -1009,7 +1074,7 @@ fn cleaning_the_last_epoch_exhausts_the_cursor() {
             .await
             .unwrap();
         assert!(gap.is_none());
-        let marks = Retirements::open(
+        let mut marks = Retirements::open(
             context.child("markers"),
             "retired",
             assignment.namespace,
@@ -1032,7 +1097,7 @@ fn cleaning_the_last_epoch_exhausts_the_cursor() {
         })
         .await
         .unwrap();
-        assert!(marks.marked(&assignment));
+        assert!(marks.marked(&assignment).await.unwrap());
         assert_eq!(marks.oldest_unretired(), None);
     });
 }

@@ -25,7 +25,7 @@ use commonware_storage::{
     Context,
     metadata::{self, Metadata},
 };
-use commonware_utils::{channel::watch, iter::NonEmpty, sequence::prefixed_u64::U64};
+use commonware_utils::{channel::watch, iter::NonEmpty, sequence::U64};
 use rand_core::CryptoRng;
 use std::{future::Future, num::NonZeroUsize, ops::RangeInclusive};
 use thiserror::Error;
@@ -237,17 +237,25 @@ pub enum RetirementError<E> {
     Metadata(#[from] metadata::Error),
 }
 
-// Marker values hold the range endpoints and whether cleanup completed.
-// The separate discovery record holds the first epoch, cursor and exhaustion bit.
-const FLOOR: U64 = U64::new(0, 0);
-const fn marker(epoch: Epoch) -> U64 {
-    U64::new(1, epoch.get())
+// One full page fits in 4 KiB, including keys, version and checksum.
+const EPOCHS_PER_PAGE: u64 = 128;
+const FLOOR: U64 = U64::new(0);
+type Page<E> = Metadata<E, U64, (u64, u64, bool)>;
+
+impl Assignment {
+    fn matches(&self, start: u64, end: u64) -> bool {
+        !self.heights.is_empty()
+            && start == self.heights.start().get()
+            && end == self.heights.end().get()
+    }
 }
 
 /// Durable exact markers and a discovery cursor for one immutable schedule.
 pub struct Retirements<E: Context> {
+    context: E,
+    partition: String,
     namespace: sha256::Digest,
-    records: Metadata<E, U64, (u64, u64, bool)>,
+    floor: Metadata<E, U64, (u64, Option<u64>)>,
 }
 
 impl<E: Context> Retirements<E> {
@@ -259,45 +267,88 @@ impl<E: Context> Retirements<E> {
         namespace: sha256::Digest,
         first: Epoch,
     ) -> Result<Self, metadata::Error> {
-        let mut records = Metadata::init(
-            context,
+        let partition = format!("{partition}-{namespace}");
+        let mut floor = Metadata::init(
+            context.child("floor"),
             metadata::Config {
-                partition: format!("{partition}-{namespace}"),
-                codec_config: ((), (), ()),
+                partition: format!("{partition}-floor"),
+                codec_config: ((), ()),
             },
         )
         .await?;
-        match records.get(&FLOOR) {
-            Some(&(start, _, _)) if start != first.get() => {
+        match floor.get(&FLOOR) {
+            Some(&(start, _)) if start != first.get() => {
                 return Err(metadata::Error::Corruption("different first epoch".into()));
             }
             None => {
-                records = records
-                    .put_sync(FLOOR, (first.get(), first.get(), false))
-                    .await?
+                floor = floor
+                    .put_sync(FLOOR, (first.get(), Some(first.get())))
+                    .await?;
             }
             _ => {}
         }
-        Ok(Self { namespace, records })
+        let mut store = Self {
+            context,
+            partition,
+            namespace,
+            floor,
+        };
+        if let Some(cursor) = store.oldest_unretired() {
+            let page = store.page(cursor).await?;
+            store = store.advance(cursor, page).await?;
+        }
+        Ok(store)
+    }
+
+    // Opening metadata can repair a torn copy. Serialize opens with all other access.
+    async fn page(&mut self, epoch: Epoch) -> Result<Page<E>, metadata::Error> {
+        let index = epoch.get() / EPOCHS_PER_PAGE;
+        Metadata::init(
+            self.context.child("page"),
+            metadata::Config {
+                partition: format!("{}-{index}", self.partition),
+                codec_config: ((), (), ()),
+            },
+        )
+        .await
+    }
+
+    // Checkpoint only after a whole page is complete. If a crash interrupts
+    // the checkpoint, open scans the durable cleanup bits again.
+    async fn advance(mut self, epoch: Epoch, mut page: Page<E>) -> Result<Self, metadata::Error> {
+        let first = self.floor.get(&FLOOR).unwrap().0;
+        let mut cursor = epoch.get();
+        while matches!(page.get(&U64::new(cursor)), Some((_, _, true))) {
+            let Some(next) = cursor.checked_add(1) else {
+                self.floor = self.floor.put_sync(FLOOR, (first, None)).await?;
+                return Ok(self);
+            };
+            cursor = next;
+            if cursor.is_multiple_of(EPOCHS_PER_PAGE) {
+                self.floor = self.floor.put_sync(FLOOR, (first, Some(cursor))).await?;
+                drop(page);
+                page = self.page(Epoch::new(cursor)).await?;
+            }
+        }
+        self.floor.put(FLOOR, (first, Some(cursor)));
+        Ok(self)
     }
 
     /// First epoch whose cleanup is incomplete. Only exact markers authorize deletion.
     pub fn oldest_unretired(&self) -> Option<Epoch> {
-        let &(_, cursor, exhausted) = self.records.get(&FLOOR).unwrap();
-        (!exhausted).then_some(Epoch::new(cursor))
+        self.floor.get(&FLOOR).unwrap().1.map(Epoch::new)
     }
 
     /// Whether the exact range was durably archived, even if cleanup was interrupted.
-    pub fn marked(&self, assignment: &Assignment) -> bool {
-        assignment.namespace == self.namespace
-            && self
-                .records
-                .get(&marker(assignment.epoch))
-                .is_some_and(|&(start, end, _)| {
-                    !assignment.heights.is_empty()
-                        && start == assignment.heights.start().get()
-                        && end == assignment.heights.end().get()
-                })
+    pub async fn marked(&mut self, assignment: &Assignment) -> Result<bool, metadata::Error> {
+        if assignment.namespace != self.namespace {
+            return Ok(false);
+        }
+        Ok(self
+            .page(assignment.epoch)
+            .await?
+            .get(&U64::new(assignment.epoch.get()))
+            .is_some_and(|&(start, end, _)| assignment.matches(start, end)))
     }
 
     /// Verify immutable archive coverage with the scheduled verifier before
@@ -315,18 +366,19 @@ impl<E: Context> Retirements<E> {
         D: Digest,
         A: Archive<S, D>,
     {
-        let key = marker(assignment.epoch);
-        if self.records.get(&key).is_some() {
-            return if self.marked(assignment) {
+        if assignment.namespace != self.namespace
+            || assignment.epoch.get() < self.floor.get(&FLOOR).unwrap().0
+        {
+            return Err(RetirementError::Mismatch(assignment.epoch));
+        }
+        let key = U64::new(assignment.epoch.get());
+        let page = self.page(assignment.epoch).await?;
+        if let Some(&(start, end, _)) = page.get(&key) {
+            return if assignment.matches(start, end) {
                 Ok(self)
             } else {
                 Err(RetirementError::Mismatch(assignment.epoch))
             };
-        }
-        if assignment.namespace != self.namespace
-            || assignment.epoch.get() < self.records.get(&FLOOR).unwrap().0
-        {
-            return Err(RetirementError::Mismatch(assignment.epoch));
         }
         let heights = &assignment.heights;
         verify_range(
@@ -339,9 +391,7 @@ impl<E: Context> Retirements<E> {
         )
         .await
         .map_err(RetirementError::Coverage)?;
-        self.records = self
-            .records
-            .put_sync(key, (heights.start().get(), heights.end().get(), false))
+        page.put_sync(key, (heights.start().get(), heights.end().get(), false))
             .await?;
         Ok(self)
     }
@@ -349,7 +399,7 @@ impl<E: Context> Retirements<E> {
     /// Recheck a marked archive immediately before key erasure. Use the
     /// original verifier and keep the archive immutable through erasure.
     pub async fn confirm<'a, S, D, A>(
-        &self,
+        &mut self,
         rng: &mut (impl CryptoRng + Send),
         assignment: &'a Assignment,
         archive: &'a A,
@@ -361,7 +411,7 @@ impl<E: Context> Retirements<E> {
         D: Digest,
         A: Archive<S, D>,
     {
-        if !self.marked(assignment) {
+        if !self.marked(assignment).await? {
             return Err(RetirementError::Mismatch(assignment.epoch));
         }
         verify_range(
@@ -388,37 +438,27 @@ impl<E: Context> Retirements<E> {
     where
         F: Future<Output = Result<(), X>> + Send,
     {
-        if !self.marked(assignment) {
+        if assignment.namespace != self.namespace {
             return Err(RetirementError::Mismatch(assignment.epoch));
         }
-        let key = marker(assignment.epoch);
-        let &(start, end, done) = self.records.get(&key).unwrap();
+        let key = U64::new(assignment.epoch.get());
+        let page = self.page(assignment.epoch).await?;
+        let Some(&(start, end, done)) = page.get(&key) else {
+            return Err(RetirementError::Mismatch(assignment.epoch));
+        };
+        if !assignment.matches(start, end) {
+            return Err(RetirementError::Mismatch(assignment.epoch));
+        }
         if done {
             return Ok(self);
         }
         remove(self.namespace, assignment.epoch)
             .await
             .map_err(RetirementError::Cleanup)?;
-        self.records.put(key, (start, end, true));
-        let &(first, mut cursor, _) = self.records.get(&FLOOR).unwrap();
-        while matches!(
-            self.records.get(&marker(Epoch::new(cursor))),
-            Some((_, _, true))
-        ) {
-            let Some(next) = cursor.checked_add(1) else {
-                break;
-            };
-            cursor = next;
+        let page = page.put_sync(key, (start, end, true)).await?;
+        if self.oldest_unretired() == Some(assignment.epoch) {
+            return Ok(self.advance(assignment.epoch, page).await?);
         }
-        let exhausted = cursor == u64::MAX
-            && matches!(
-                self.records.get(&marker(Epoch::new(cursor))),
-                Some((_, _, true))
-            );
-        self.records = self
-            .records
-            .put_sync(FLOOR, (first, cursor, exhausted))
-            .await?;
         Ok(self)
     }
 }
