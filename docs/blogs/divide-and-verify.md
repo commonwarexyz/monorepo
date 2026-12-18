@@ -1,6 +1,6 @@
 ---
 title: "Divide and Verify"
-description: "Can we use the fault tolerance of consensus to distribute signature verification across validators? With 256 validators and up to 51 Byzantine faults, we reduce the average SLH-DSA-128s download from 7,856 to 3,282 bytes without changing how users sign."
+description: "Can we use the fault tolerance of consensus to distribute signature verification across validators? For SLH-DSA-128s, we cut the average download per validator from 7,856 to 3,282 bytes without changing how users sign."
 date: "TBD"
 published-time: "2026-12-31T00:00:00Z"
 modified-time: "2026-12-31T00:00:00Z"
@@ -13,75 +13,130 @@ katex: true
 
 We don't trust a single validator to decide whether a transaction is valid. Yet we give every validator enough information to make that decision independently.
 
-> What if we leverage the fault tolerance assumptions we already make in consensus to design better signature schemes?
+As we migrate from elliptic-curve signatures to PQAI signatures, the cost of replication adds up quickly. For [SLH-DSA-128s](https://csrc.nist.gov/pubs/fips/205/final), the signature alone costs the proposer 7,856 bytes of egress per validator for every transaction.
 
-As we migrate away from elliptic curve schemes to PQAI signature schemes, naively replacing them imposes a massive penalty on throughput.
+::: {data-align="center"}
+> What if we leverage the fault tolerance assumptions we already make in consensus to reduce the overhead of PQAI signature schemes?
+:::
 
-Suppose we could instead *divide* the signature into a short header and $n$ components
-$$\sigma \to \left(\bar{\sigma}, \sigma_1, \dots, \sigma_n\right),$$
-where each validator only had to verify their short component
-$$\mathsf{Verify}(\mathsf{vk}, \bar{\sigma}, \sigma_i, m) \to \{0,1\}.$$
-For a message the user never signed, it should be computationally infeasible to convince at least $t$ validators to accept under the same header.
+With *distributed verification*, we cut the communication from proposer $\to$ validator and verification time, <u>without changing how users sign</u>:
 
-When appropriately integrated into a consensus protocol, this could have two benefits:
+- when $n=5f+1$, each validator receives **3,282 bytes** and verification is **2.5×** faster
+- when $n=3f+1$, each validator receives **5,365 bytes** and verification is **1.5×** faster
 
-- the egress bandwidth incurred by the network is lower than naively replicating signatures if $|\bar{\sigma}| + |\sigma_i| < |\sigma|$
-- signature components are faster to verify than an entire signature, thereby reducing CPU requirements
+## Distributed Verification
 
-As an illustrative example, consider a variant of [Simplex](https://eprint.iacr.org/2023/463) in which a notarisation requires votes from $n-f$ distinct validators. The proposer verifies the signature, includes the transaction and header in the block, and sends each validator its component separately. Each validator checks its component before voting on the block hash. Since at most $f$ votes can be Byzantine, at least **$t = n-2f$ honest validators** must have accepted the transaction under the same header.
+Instead of sending the entire signature $\sigma$ to every validator, the proposer splits it into a short shared header and $n$ components:
+$$\sigma \to \left(\bar{\sigma}, \sigma_1, \dots, \sigma_n\right).$$
+Validator $i$ only downloads the header and its own component, then runs
+$$\mathsf{Verify}(i, \mathsf{vk}, \bar{\sigma}, \sigma_i, m) \to \{0,1\}.$$
+We relax the unforgeability guarantee as follows: an adversary can fool individual verification checks, but for a message $m$ the user never signed, it is computationally infeasible to produce $\left(\bar{\sigma}, \sigma_1, \dots, \sigma_n\right)$ that passes verification at $t$ or more distinct validators.
 
-This can even come at the cost of larger signatures from users because ingress bandwidth on most cloud providers is free!
+## Integrating with Consensus Protocols
 
-All of this sounds great, but is it even possible?
+As an illustrative example, consider [Simplex](https://eprint.iacr.org/2023/463) with $n$ validators, of which at most $f$ are Byzantine. A notarization requires votes from $n-f$ distinct validators on the same block hash. Even if all $f$ Byzantine validators vote without checking anything, we are guaranteed at least **$t = (n-f)-f = n-2f$ honest votes**.
 
-Yes! In our latest paper, we construct signature schemes and, more generally, proof systems with *distributed verification*.
+The proposer has to split the work *before* it knows whose votes will make it into the notarization, so the checks performed by **any $t$ validators** must suffice to establish that the user signed the transaction.
 
-In this post, we show a simple way to distribute verification of (unmodified) SLH-DSA, reducing communication from proposers to validators and verification times by up to $2.5\times$.
+The proposer verifies the signature, includes the transaction $m$ and header $\bar{\sigma}$ in block $B$, and sends each validator its component $\sigma_i$ separately. Each honest validator checks its component before voting on $H(B)$. If the user never signed $m$, the header and the $t$ accepted components would constitute a forgery.
+
+```{=html}
+<img src="/imgs/divide-and-verify-simplex.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="The first five votes on the same block hash include four honest votes and one from Byzantine validator V5. V6 checks its component and votes, but its vote arrives after notarization.">
+```
+
+::: {.image-caption}
+Figure 1: A notarization with $n = 6$ and $f = 1$. $V_5$ is Byzantine. The vote from $V_6$ arrives after notarization.
+:::
 
 ## SLH-DSA with Distributed Verification
 
-SLH-DSA arranges Merkle trees in layers, forming a *hypertree*. The message, the public key and a randomizer $R$ determine the digest $\mu$ and select a path through the hypertree.
+SLH-DSA is a NIST-standardized (FIPS 205) hash-based signature scheme, and distributed verification does not require any changes to key generation or signing.
 
-Consider the two-layer example in Figure 1. The signature is $\sigma = (R, \tau_0, \tau_1, \tau_2)$.
+We begin by recalling SLH-DSA, which arranges Merkle trees in layers to form a *hypertree*. The message, the public key, and a randomizer $R$ determine the digest $\mu$ and select a path through $d$ layers. The signature is $\sigma = (R, \tau_0, \tau_1, \dots, \tau_d)$:
 
-- **FORS** signs the digest $\mu$. From $\mu$ and the FORS signature $\tau_0$, we recover the FORS public key $r_0$.
-- **XMSS** authenticates $r_0$ with the lower signature $\tau_1$ and the resulting tree root $r_1$ with the upper signature $\tau_2$. Each XMSS signature consists of a one-time signature (WOTS+) and a Merkle authentication path. The one-time signature lets us recover a leaf, and the path lets us compute the root.
+- **FORS** signs the digest $\mu$. From $\mu$ and $\tau_0$, we recover the FORS public key $r_0$.
+- **XMSS** authenticates each root with the next layer's signature: $\tau_1$ maps $r_0$ to $r_1$, $\tau_2$ maps $r_1$ to $r_2$, and so on until $\tau_d$ is checked against the root in the user's public key. Each XMSS signature consists of a one-time signature (WOTS+) and a Merkle authentication path.
 
 ```{=html}
 <style>
-  #breaking-the-chain { --bg: #fff; --panel: #fafafa; --ink: #111; --muted: #666; --border: #d6d6d6; --blue: #2424d4; --tint: #f4f4ff; --green: #0e8f3e; margin: 24px auto; scroll-margin-top: 16px; }
-  #verification-chain { display: block; width: 100%; padding: 0; margin: 0; background: var(--bg); cursor: pointer; }
-  #verification-chain svg { display: block; height: auto; }
+  #slh-figure { --bg: #fff; --panel: #fafafa; --neutral: #eceef2; --ink: #111; --body: #333; --muted: #666; --border: #d6d6d6; --blue: #2424d4; --tint: #f4f4ff; --teal: #0e7490; --teal-tint: #dcf2f7; --green: #0e8f3e; --green-tint: #e9f5ec; --amber: #b45f06; --amber-tint: #fcebd6; --red: #d9251c; margin: 20px auto 10px; }
+  #slh-unified .slh-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+  #slh-unified .slh-tab { padding: 4px 9px; margin: 0; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); color: var(--ink); font-family: monospace; font-size: 0.85em; cursor: pointer; }
+  #slh-unified .slh-tab[aria-pressed="true"] { border-color: var(--blue); background: var(--tint); color: var(--blue); font-weight: 700; }
+  #slh-unified .slh-stage { cursor: pointer; }
+  #slh-unified .slh-stage svg { display: block; height: auto; }
 </style>
-<div id="breaking-the-chain">
-  <button id="verification-chain" type="button" aria-describedby="chain-caption"></button>
-  <noscript>Standard verification recovers r₀ and then r₁. With both values in the header, validators can check the three signatures independently.</noscript>
-  <div class="image-caption" id="chain-caption">Figure 1: The header lets all three checks start together. Click to pause or resume.</div>
+<div id="slh-figure">
+  <div id="slh-unified"></div>
+  <noscript>Standard verification walks sequentially through FORS (τ₀) and seven XMSS layers (τ₁…τ₇) to vk.root. Putting the intermediate roots r₀…r₆ into the shared header σ̄ makes all eight checks independent, so the proposer can ship each piece to 2f+1 = 3 validators and any 4 honest voters cover every check.</noscript>
 </div>
-<script type="module" src="divide-and-verify-chain.js"></script>
+<script type="module" src="divide-and-verify-slh.js"></script>
 ```
 
-Follow $r_1$ in Figure 1. On the left, a validator needs $r_1$ to check $\tau_2$ against the root in the user's public key. To get there, it has to process both $\tau_0$ and $\tau_1$.
+::: {.image-caption}
+Figure 2: Distributed verification for SLH-DSA-128s ($d = 7$) with $n = 6$ and $f = 1$.
+:::
 
-The proposer already computes both intermediate values when it verifies the signature. On the right, it includes them in the shared header $\bar{\sigma} = (R, r_0, r_1)$. A validator assigned only $\tau_2$ can now start at $r_1$ without downloading $\tau_0$ or $\tau_1$.
+In standard verification, checking $\tau_7$ against the public key requires processing $\tau_0$ through $\tau_6$ first to recover $r_0, \dots, r_6$. Because the proposer already verifies the full signature, it lifts those intermediate roots into the shared header $\bar{\sigma} = (R, r_0, \dots, r_6)$. Any validator assigned $\tau_j$ can now check $r_{j-1} \to r_j$ on its own.
 
-We assign each piece $\tau_j$ to $n-t+1 = 2f+1$ validators. Only $t-1$ validators can skip any given piece, so any $t$ accepting validators cover every check. Since they all used the same header, taking one checked copy of each piece gives a valid SLH-DSA signature.
+To guarantee that at least one honest voter in the notarization checks every piece, the proposer sends each $\tau_j$ to $n-t+1 = 2f+1$ validators. That only excludes $t-1$ validators, so any $t$ accepting validators cover all $d+1$ checks.
 
-Balancing the download across validators takes some care. In SLH-DSA-128s, the FORS signature is 2,912 bytes, larger than four XMSS signatures combined (704 bytes each). For $n = 5f+1$, we can assign FORS alone to $2f+1$ validators and distribute the XMSS signatures round-robin among the remaining $3f$.
+FORS is much larger than a single XMSS signature (2,912 bytes vs. 704 bytes in SLH-DSA-128s), so within a single transaction some validators receive more data than others. But a block has many transactions, so we can rotate the assignment across the transactions in a block such that bandwidth and verification work average out across validators.
 
-```{=html}
-<img src="/imgs/divide-and-verify-sizes.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Average bytes per validator for six SLH-DSA parameter sets. For 128s, the standard signature is 7,856 bytes. Distributed verification requires 3,282 bytes for 51 faults or 5,365 bytes for 85 faults.">
-```
+| SLH-DSA | $d$ | Standard | Distributed $(5f+1)$ | Distributed $(3f+1)$ |
+|:--------|---:|---------:|---------------------:|---------------------:|
+| 128s | 7 | 7,856 | **3,282** ($2.39\times$) | **5,365** ($1.46\times$) |
+| 128f | 22 | 17,088 | **7,237** ($2.36\times$) | **11,772** ($1.45\times$) |
+| 192s | 7 | 16,224 | **6,710** ($2.42\times$) | **11,013** ($1.47\times$) |
+| 192f | 22 | 35,664 | **14,892** ($2.39\times$) | **24,358** ($1.46\times$) |
+| 256s | 8 | 29,792 | **12,262** ($2.43\times$) | **20,167** ($1.48\times$) |
+| 256f | 17 | 49,856 | **20,622** ($2.42\times$) | **33,857** ($1.47\times$) |
 
 ::: {.image-caption}
 Table 1: Average bytes per validator for $n = 256$, including the header. $d$ is the number of XMSS layers.
 :::
 
-## Looking Ahead
+The savings carry over to CPU time. Across the SLH-DSA parameter sets in Table 1, we measured nearly a **2.5× speedup** in average verification time per validator for $n = 5f+1$ (and about **1.5×** for $n = 3f+1$).
 
-In our early explorations with frontier models, we've found that per-validator bandwidth can be reduced even further by designing signature schemes from the ground up with distributed verification in mind.
 
-For example, a [FAEST-EM-128s signature](https://faest.info/faest-spec-v3.0.pdf#page=15) is about 3.5 KB. Our variant uses hash functions and AES. The signer sends a larger signature (under 15 KB) to the proposer, but each validator downloads under **650 bytes**, less than the 666 bytes of a [Falcon-512 signature](https://falcon-sign.info/).
+
+## WOTS with Distributed Verification
+
+Next we turn our attention to Winternitz One-Time Signatures. Despite being stateful, they're a very attractive option due to their small size. While they haven't been standardized, they are used within SLH-DSA as the one-time signature to sign FORS roots, and we are already experimenting with WOTS+C in [Constantinople](https://github.com/commonwarexyz/constantinople/pull/95) for both Simplex votes and wallet transfers. With distributed verification, we cut WOTS+C per-validator download from 272 bytes down to **128 bytes** for $n = 5f+1$ (**2.1×** smaller) and **144 bytes** for $n = 3f+1$ (**1.9×** smaller), with the same hashing work per validator.
+
+A *hash chain* of length $L$ repeatedly hashes a secret start value $x^{(L)}$ down to a public endpoint $x^{(0)} = H^L(x^{(L)})$. In constant-sum WOTS (such as [WOTS+C](https://eprint.iacr.org/2022/778)), a verification key commits to the endpoints of $\ell$ chains. To sign a message $m$, the signer hashes $m$ with a salt $\mu$ to $\ell$ digits $(b_1, \dots, b_\ell)$ with a fixed sum $T$, and reveals the value at depth $b_a$ on each chain. The verifier hashes each revealed value $b_a$ times to recover the endpoints. Because the digits sum to a fixed $T$, lowering one digit forces raising another, which requires inverting a hash chain.
+
+To distribute verification, we partition the $n$ validators into $K$ equal groups. The signer generates $K$ independent, smaller WOTS keys ($\ell$ chains each) and commits to their $K$ verification keys in a Merkle tree whose root is $\mathsf{vk}$. To sign $m$, the signer derives a single salt $\mu$, hashes $(m, \mu, j)$ to a constant-sum digit vector for each group $j$, and sends the salt and all $K\ell$ chain values to the proposer.
+
+The header is just the salt $\mu$. The proposer rebuilds the Merkle tree and sends each validator in group $j$ only its group's $\ell$ chain values and the $\lceil \log_2 K \rceil$ sibling hashes authenticating group $j$'s leaf to $\mathsf{vk}$.
+
+```{=html}
+<img src="/imgs/divide-and-verify-wots.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Left: standard WOTS+C requires every validator to check all 16 hash chains of length 255 under one verification key (272 bytes). Right: distributed WOTS partitions validators into 8 groups of 4 longer chains committed in a Merkle tree; a Group 3 validator downloads only the 16-byte shared salt, 4 chain values (64 bytes), and 3 sibling hashes (48 bytes), totaling 128 bytes.">
+```
+
+::: {.image-caption}
+Figure 3: Standard WOTS+C (16 chains, $L = 255$) vs. Distributed WOTS ($K = 8$ groups of 4 chains, $L = 732$, $n = 5f+1$).
+:::
+
+Table 2 compares standalone WOTS+C against distributed WOTS with the same verification work per validator ($T = 2{,}040$ chain hashes).
+
+| Scheme | $K$ | $\ell$ | $L$ | To proposer | Per validator |
+|:---------------------|---:|---:|---:|-----------:|----------------:|
+| WOTS+C | — | 16 | 255 | 272 | 272 |
+| Distributed $(5f+1)$ | 2 | 8 | 720 | 272 | **160** ($1.70\times$) |
+| Distributed $(5f+1)$ | 8 | 4 | 732 | 528 | **128** ($2.13\times$) |
+| Distributed $(3f+1)$ | 8 | 6 | 576 | 784 | **160** ($1.70\times$) |
+| Distributed $(3f+1)$ | 16 | 4 | 613 | 1,040 | **144** ($1.89\times$) |
+
+::: {.image-caption}
+Table 2: Communication in bytes for $\lambda = 128$, $T = 2{,}040$ chain hashes per validator, and $n \ge 256$.
+:::
+
+## Other Results
+
+Unsurprisingly, per-validator bandwidth can be reduced even further by designing signature schemes from the ground up with distributed verification in mind.
+
+For example, a [FAEST-EM-128s signature](https://faest.info/faest-spec-v3.0.pdf#page=15) is about 3.5 KB. With a distributed-verification variant built from hash functions and AES, the signer sends a larger signature (under 15 KB) to the proposer, while each validator downloads under **650 bytes**, less than the 666 bytes of a [Falcon-512 signature](https://falcon-sign.info/).
 
 More generally, in our paper, we extend the notion of distributed verification to proof systems and give two compilers for non-interactive zero-knowledge arguments.
 
@@ -90,4 +145,4 @@ More generally, in our paper, we extend the notion of distributed verification t
 
 We believe this is a promising route to PQAI private payments. For a shielded payment with two inputs and two outputs, frontier models have found a construction where the prover uploads under 140 KB on average, and each validator downloads under **2 KB** of proof data.
 
-Both results are preliminary, and we will share polished writeups soon.
+Both results are preliminary, and we will share polished write-ups soon.

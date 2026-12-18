@@ -10,10 +10,9 @@
 
     <title>commonware > Divide and Verify</title>
     <meta name="description" content="Can we use the fault tolerance of
-consensus to distribute signature verification across validators? With
-256 validators and up to 51 Byzantine faults, we reduce the average
-SLH-DSA-128s download from 7,856 to 3,282 bytes without changing how
-users sign.">
+consensus to distribute signature verification across validators? For
+SLH-DSA-128s, we cut the average download per validator from 7,856 to
+3,282 bytes without changing how users sign.">
     <meta name="author" content="Guru Vamsi Policharla">
     <meta name="keywords" content="commonware, open source, common goods, software, internet, ownership, trust, blockchain, decentralization, crypto">
 
@@ -24,9 +23,8 @@ users sign.">
     <meta property="og:title" content="Divide and Verify" />
     <meta property="og:description" content="Can we use the fault
 tolerance of consensus to distribute signature verification across
-validators? With 256 validators and up to 51 Byzantine faults, we reduce
-the average SLH-DSA-128s download from 7,856 to 3,282 bytes without
-changing how users sign." />
+validators? For SLH-DSA-128s, we cut the average download per validator
+from 7,856 to 3,282 bytes without changing how users sign." />
     <meta property="article:author" content="Guru Vamsi Policharla" />
     <meta property="article:published_time" content="2026-12-31T00:00:00Z" />
     <meta property="article:modified_time" content="2026-12-31T00:00:00Z" />
@@ -39,9 +37,8 @@ changing how users sign." />
     <meta property="twitter:title" content="Divide and Verify" />
     <meta property="twitter:description" content="Can we use the fault
 tolerance of consensus to distribute signature verification across
-validators? With 256 validators and up to 51 Byzantine faults, we reduce
-the average SLH-DSA-128s download from 7,856 to 3,282 bytes without
-changing how users sign." />
+validators? For SLH-DSA-128s, we cut the average download per validator
+from 7,856 to 3,282 bytes without changing how users sign." />
     <meta property="twitter:image" content="https://commonware.xyz/imgs/divide-and-verify.png" />
     <meta property="twitter:site" content="@commonwarexyz" />
         <meta property="twitter:creator" content="https://x.com/guruvamsip" />
@@ -109,137 +106,393 @@ Vamsi Policharla</a></div>
         <p>We don’t trust a single validator to decide whether a
         transaction is valid. Yet we give every validator enough
         information to make that decision independently.</p>
+        <p>As we migrate from elliptic-curve signatures to PQAI
+        signatures, the cost of replication adds up quickly. For <a
+        href="https://csrc.nist.gov/pubs/fips/205/final">SLH-DSA-128s</a>,
+        the signature alone costs the proposer 7,856 bytes of egress per
+        validator for every transaction.</p>
+        <div data-align="center">
         <blockquote>
         <p>What if we leverage the fault tolerance assumptions we
-        already make in consensus to design better signature
-        schemes?</p>
+        already make in consensus to reduce the overhead of PQAI
+        signature schemes?</p>
         </blockquote>
-        <p>As we migrate away from elliptic curve schemes to PQAI
-        signature schemes, naively replacing them imposes a massive
-        penalty on throughput.</p>
-        <p>Suppose we could instead <em>divide</em> the signature into a
-        short header and <span class="math inline">n</span> components
-        <span class="math display">\sigma \to \left(\bar{\sigma},
-        \sigma_1, \dots, \sigma_n\right),</span> where each validator
-        only had to verify their short component <span
-        class="math display">\mathsf{Verify}(\mathsf{vk}, \bar{\sigma},
-        \sigma_i, m) \to \{0,1\}.</span> For a message the user never
-        signed, it should be computationally infeasible to convince at
-        least <span class="math inline">t</span> validators to accept
-        under the same header.</p>
-        <p>When appropriately integrated into a consensus protocol, this
-        could have two benefits:</p>
+        </div>
+        <p>With <em>distributed verification</em>, we cut the
+        communication from proposer <span class="math inline">\to</span>
+        validator and verification time, <u>without changing how users
+        sign</u>:</p>
         <ul>
-        <li>the egress bandwidth incurred by the network is lower than
-        naively replicating signatures if <span
-        class="math inline">|\bar{\sigma}| + |\sigma_i| &lt;
-        |\sigma|</span></li>
-        <li>signature components are faster to verify than an entire
-        signature, thereby reducing CPU requirements</li>
+        <li>when <span class="math inline">n=5f+1</span>, each validator
+        receives <strong>3,282 bytes</strong> and verification is
+        <strong>2.5×</strong> faster</li>
+        <li>when <span class="math inline">n=3f+1</span>, each validator
+        receives <strong>5,365 bytes</strong> and verification is
+        <strong>1.5×</strong> faster</li>
         </ul>
-        <p>As an illustrative example, consider a variant of <a
-        href="https://eprint.iacr.org/2023/463">Simplex</a> in which a
-        notarisation requires votes from <span
-        class="math inline">n-f</span> distinct validators. The proposer
-        verifies the signature, includes the transaction and header in
-        the block, and sends each validator its component separately.
-        Each validator checks its component before voting on the block
-        hash. Since at most <span class="math inline">f</span> votes can
-        be Byzantine, at least <strong><span class="math inline">t =
-        n-2f</span> honest validators</strong> must have accepted the
-        transaction under the same header.</p>
-        <p>This can even come at the cost of larger signatures from
-        users because ingress bandwidth on most cloud providers is
-        free!</p>
-        <p>All of this sounds great, but is it even possible?</p>
-        <p>Yes! In our latest paper, we construct signature schemes and,
-        more generally, proof systems with <em>distributed
-        verification</em>.</p>
-        <p>In this post, we show a simple way to distribute verification
-        of (unmodified) SLH-DSA, reducing communication from proposers
-        to validators and verification times by up to <span
-        class="math inline">2.5\times</span>.</p>
+        <h2 id="distributed-verification">Distributed Verification</h2>
+        <p>Instead of sending the entire signature <span
+        class="math inline">\sigma</span> to every validator, the
+        proposer splits it into a short shared header and <span
+        class="math inline">n</span> components: <span
+        class="math display">\sigma \to \left(\bar{\sigma}, \sigma_1,
+        \dots, \sigma_n\right).</span> Validator <span
+        class="math inline">i</span> only downloads the header and its
+        own component, then runs <span
+        class="math display">\mathsf{Verify}(i, \mathsf{vk},
+        \bar{\sigma}, \sigma_i, m) \to \{0,1\}.</span> We relax the
+        unforgeability guarantee as follows: an adversary can fool
+        individual verification checks, but for a message <span
+        class="math inline">m</span> the user never signed, it is
+        computationally infeasible to produce <span
+        class="math inline">\left(\bar{\sigma}, \sigma_1, \dots,
+        \sigma_n\right)</span> that passes verification at <span
+        class="math inline">t</span> or more distinct validators.</p>
+        <h2 id="integrating-with-consensus-protocols">Integrating with
+        Consensus Protocols</h2>
+        <p>As an illustrative example, consider <a
+        href="https://eprint.iacr.org/2023/463">Simplex</a> with <span
+        class="math inline">n</span> validators, of which at most <span
+        class="math inline">f</span> are Byzantine. A notarization
+        requires votes from <span class="math inline">n-f</span>
+        distinct validators on the same block hash. Even if all <span
+        class="math inline">f</span> Byzantine validators vote without
+        checking anything, we are guaranteed at least <strong><span
+        class="math inline">t = (n-f)-f = n-2f</span> honest
+        votes</strong>.</p>
+        <p>The proposer has to split the work <em>before</em> it knows
+        whose votes will make it into the notarization, so the checks
+        performed by <strong>any <span class="math inline">t</span>
+        validators</strong> must suffice to establish that the user
+        signed the transaction.</p>
+        <p>The proposer verifies the signature, includes the transaction
+        <span class="math inline">m</span> and header <span
+        class="math inline">\bar{\sigma}</span> in block <span
+        class="math inline">B</span>, and sends each validator its
+        component <span class="math inline">\sigma_i</span> separately.
+        Each honest validator checks its component before voting on
+        <span class="math inline">H(B)</span>. If the user never signed
+        <span class="math inline">m</span>, the header and the <span
+        class="math inline">t</span> accepted components would
+        constitute a forgery.</p>
+        <img src="/imgs/divide-and-verify-simplex.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="The first five votes on the same block hash include four honest votes and one from Byzantine validator V5. V6 checks its component and votes, but its vote arrives after notarization.">
+        <div class="image-caption">
+        <p>Figure 1: A notarization with <span class="math inline">n =
+        6</span> and <span class="math inline">f = 1</span>. <span
+        class="math inline">V_5</span> is Byzantine. The vote from <span
+        class="math inline">V_6</span> arrives after notarization.</p>
+        </div>
         <h2 id="slh-dsa-with-distributed-verification">SLH-DSA with
         Distributed Verification</h2>
-        <p>SLH-DSA arranges Merkle trees in layers, forming a
-        <em>hypertree</em>. The message, the public key and a randomizer
-        <span class="math inline">R</span> determine the digest <span
-        class="math inline">\mu</span> and select a path through the
-        hypertree.</p>
-        <p>Consider the two-layer example in Figure 1. The signature is
-        <span class="math inline">\sigma = (R, \tau_0, \tau_1,
-        \tau_2)</span>.</p>
+        <p>SLH-DSA is a NIST-standardized (FIPS 205) hash-based
+        signature scheme, and distributed verification does not require
+        any changes to key generation or signing.</p>
+        <p>We begin by recalling SLH-DSA, which arranges Merkle trees in
+        layers to form a <em>hypertree</em>. The message, the public
+        key, and a randomizer <span class="math inline">R</span>
+        determine the digest <span class="math inline">\mu</span> and
+        select a path through <span class="math inline">d</span> layers.
+        The signature is <span class="math inline">\sigma = (R, \tau_0,
+        \tau_1, \dots, \tau_d)</span>:</p>
         <ul>
         <li><strong>FORS</strong> signs the digest <span
         class="math inline">\mu</span>. From <span
-        class="math inline">\mu</span> and the FORS signature <span
+        class="math inline">\mu</span> and <span
         class="math inline">\tau_0</span>, we recover the FORS public
         key <span class="math inline">r_0</span>.</li>
-        <li><strong>XMSS</strong> authenticates <span
-        class="math inline">r_0</span> with the lower signature <span
-        class="math inline">\tau_1</span> and the resulting tree root
-        <span class="math inline">r_1</span> with the upper signature
-        <span class="math inline">\tau_2</span>. Each XMSS signature
-        consists of a one-time signature (WOTS+) and a Merkle
-        authentication path. The one-time signature lets us recover a
-        leaf, and the path lets us compute the root.</li>
+        <li><strong>XMSS</strong> authenticates each root with the next
+        layer’s signature: <span class="math inline">\tau_1</span> maps
+        <span class="math inline">r_0</span> to <span
+        class="math inline">r_1</span>, <span
+        class="math inline">\tau_2</span> maps <span
+        class="math inline">r_1</span> to <span
+        class="math inline">r_2</span>, and so on until <span
+        class="math inline">\tau_d</span> is checked against the root in
+        the user’s public key. Each XMSS signature consists of a
+        one-time signature (WOTS+) and a Merkle authentication
+        path.</li>
         </ul>
         <style>
-          #breaking-the-chain { --bg: #fff; --panel: #fafafa; --ink: #111; --muted: #666; --border: #d6d6d6; --blue: #2424d4; --tint: #f4f4ff; --green: #0e8f3e; margin: 24px auto; scroll-margin-top: 16px; }
-          #verification-chain { display: block; width: 100%; padding: 0; margin: 0; background: var(--bg); cursor: pointer; }
-          #verification-chain svg { display: block; height: auto; }
+          #slh-figure { --bg: #fff; --panel: #fafafa; --neutral: #eceef2; --ink: #111; --body: #333; --muted: #666; --border: #d6d6d6; --blue: #2424d4; --tint: #f4f4ff; --teal: #0e7490; --teal-tint: #dcf2f7; --green: #0e8f3e; --green-tint: #e9f5ec; --amber: #b45f06; --amber-tint: #fcebd6; --red: #d9251c; margin: 20px auto 10px; }
+          #slh-unified .slh-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-bottom: 10px; }
+          #slh-unified .slh-tab { padding: 4px 9px; margin: 0; border: 1px solid var(--border); border-radius: 3px; background: var(--panel); color: var(--ink); font-family: monospace; font-size: 0.85em; cursor: pointer; }
+          #slh-unified .slh-tab[aria-pressed="true"] { border-color: var(--blue); background: var(--tint); color: var(--blue); font-weight: 700; }
+          #slh-unified .slh-stage { cursor: pointer; }
+          #slh-unified .slh-stage svg { display: block; height: auto; }
         </style>
-        <div id="breaking-the-chain">
-          <button id="verification-chain" type="button" aria-describedby="chain-caption"></button>
-          <noscript>Standard verification recovers r₀ and then r₁. With both values in the header, validators can check the three signatures independently.</noscript>
-          <div class="image-caption" id="chain-caption">Figure 1: The header lets all three checks start together. Click to pause or resume.</div>
+        <div id="slh-figure">
+          <div id="slh-unified"></div>
+          <noscript>Standard verification walks sequentially through FORS (τ₀) and seven XMSS layers (τ₁…τ₇) to vk.root. Putting the intermediate roots r₀…r₆ into the shared header σ̄ makes all eight checks independent, so the proposer can ship each piece to 2f+1 = 3 validators and any 4 honest voters cover every check.</noscript>
         </div>
-        <script type="module" src="divide-and-verify-chain.js"></script>
-        <p>Follow <span class="math inline">r_1</span> in Figure 1. On
-        the left, a validator needs <span class="math inline">r_1</span>
-        to check <span class="math inline">\tau_2</span> against the
-        root in the user’s public key. To get there, it has to process
-        both <span class="math inline">\tau_0</span> and <span
-        class="math inline">\tau_1</span>.</p>
-        <p>The proposer already computes both intermediate values when
-        it verifies the signature. On the right, it includes them in the
-        shared header <span class="math inline">\bar{\sigma} = (R, r_0,
-        r_1)</span>. A validator assigned only <span
-        class="math inline">\tau_2</span> can now start at <span
-        class="math inline">r_1</span> without downloading <span
-        class="math inline">\tau_0</span> or <span
-        class="math inline">\tau_1</span>.</p>
-        <p>We assign each piece <span class="math inline">\tau_j</span>
-        to <span class="math inline">n-t+1 = 2f+1</span> validators.
-        Only <span class="math inline">t-1</span> validators can skip
-        any given piece, so any <span class="math inline">t</span>
-        accepting validators cover every check. Since they all used the
-        same header, taking one checked copy of each piece gives a valid
-        SLH-DSA signature.</p>
-        <p>Balancing the download across validators takes some care. In
-        SLH-DSA-128s, the FORS signature is 2,912 bytes, larger than
-        four XMSS signatures combined (704 bytes each). For <span
-        class="math inline">n = 5f+1</span>, we can assign FORS alone to
-        <span class="math inline">2f+1</span> validators and distribute
-        the XMSS signatures round-robin among the remaining <span
-        class="math inline">3f</span>.</p>
-        <img src="/imgs/divide-and-verify-sizes.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Average bytes per validator for six SLH-DSA parameter sets. For 128s, the standard signature is 7,856 bytes. Distributed verification requires 3,282 bytes for 51 faults or 5,365 bytes for 85 faults.">
+        <script type="module" src="divide-and-verify-slh.js"></script>
+        <div class="image-caption">
+        <p>Figure 2: Distributed verification for SLH-DSA-128s (<span
+        class="math inline">d = 7</span>) with <span
+        class="math inline">n = 6</span> and <span class="math inline">f
+        = 1</span>.</p>
+        </div>
+        <p>In standard verification, checking <span
+        class="math inline">\tau_7</span> against the public key
+        requires processing <span class="math inline">\tau_0</span>
+        through <span class="math inline">\tau_6</span> first to recover
+        <span class="math inline">r_0, \dots, r_6</span>. Because the
+        proposer already verifies the full signature, it lifts those
+        intermediate roots into the shared header <span
+        class="math inline">\bar{\sigma} = (R, r_0, \dots, r_6)</span>.
+        Any validator assigned <span class="math inline">\tau_j</span>
+        can now check <span class="math inline">r_{j-1} \to r_j</span>
+        on its own.</p>
+        <p>To guarantee that at least one honest voter in the
+        notarization checks every piece, the proposer sends each <span
+        class="math inline">\tau_j</span> to <span
+        class="math inline">n-t+1 = 2f+1</span> validators. That only
+        excludes <span class="math inline">t-1</span> validators, so any
+        <span class="math inline">t</span> accepting validators cover
+        all <span class="math inline">d+1</span> checks.</p>
+        <p>FORS is much larger than a single XMSS signature (2,912 bytes
+        vs. 704 bytes in SLH-DSA-128s), so within a single transaction
+        some validators receive more data than others. But a block has
+        many transactions, so we can rotate the assignment across the
+        transactions in a block such that bandwidth and verification
+        work average out across validators.</p>
+        <table>
+        <colgroup>
+        <col style="width: 13%" />
+        <col style="width: 5%" />
+        <col style="width: 14%" />
+        <col style="width: 32%" />
+        <col style="width: 32%" />
+        </colgroup>
+        <thead>
+        <tr>
+        <th style="text-align: left;">SLH-DSA</th>
+        <th style="text-align: right;"><span
+        class="math inline">d</span></th>
+        <th style="text-align: right;">Standard</th>
+        <th style="text-align: right;">Distributed <span
+        class="math inline">(5f+1)</span></th>
+        <th style="text-align: right;">Distributed <span
+        class="math inline">(3f+1)</span></th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+        <td style="text-align: left;">128s</td>
+        <td style="text-align: right;">7</td>
+        <td style="text-align: right;">7,856</td>
+        <td style="text-align: right;"><strong>3,282</strong> (<span
+        class="math inline">2.39\times</span>)</td>
+        <td style="text-align: right;"><strong>5,365</strong> (<span
+        class="math inline">1.46\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">128f</td>
+        <td style="text-align: right;">22</td>
+        <td style="text-align: right;">17,088</td>
+        <td style="text-align: right;"><strong>7,237</strong> (<span
+        class="math inline">2.36\times</span>)</td>
+        <td style="text-align: right;"><strong>11,772</strong> (<span
+        class="math inline">1.45\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">192s</td>
+        <td style="text-align: right;">7</td>
+        <td style="text-align: right;">16,224</td>
+        <td style="text-align: right;"><strong>6,710</strong> (<span
+        class="math inline">2.42\times</span>)</td>
+        <td style="text-align: right;"><strong>11,013</strong> (<span
+        class="math inline">1.47\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">192f</td>
+        <td style="text-align: right;">22</td>
+        <td style="text-align: right;">35,664</td>
+        <td style="text-align: right;"><strong>14,892</strong> (<span
+        class="math inline">2.39\times</span>)</td>
+        <td style="text-align: right;"><strong>24,358</strong> (<span
+        class="math inline">1.46\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">256s</td>
+        <td style="text-align: right;">8</td>
+        <td style="text-align: right;">29,792</td>
+        <td style="text-align: right;"><strong>12,262</strong> (<span
+        class="math inline">2.43\times</span>)</td>
+        <td style="text-align: right;"><strong>20,167</strong> (<span
+        class="math inline">1.48\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">256f</td>
+        <td style="text-align: right;">17</td>
+        <td style="text-align: right;">49,856</td>
+        <td style="text-align: right;"><strong>20,622</strong> (<span
+        class="math inline">2.42\times</span>)</td>
+        <td style="text-align: right;"><strong>33,857</strong> (<span
+        class="math inline">1.47\times</span>)</td>
+        </tr>
+        </tbody>
+        </table>
         <div class="image-caption">
         <p>Table 1: Average bytes per validator for <span
         class="math inline">n = 256</span>, including the header. <span
         class="math inline">d</span> is the number of XMSS layers.</p>
         </div>
-        <h2 id="looking-ahead">Looking Ahead</h2>
-        <p>In our early explorations with frontier models, we’ve found
-        that per-validator bandwidth can be reduced even further by
-        designing signature schemes from the ground up with distributed
-        verification in mind.</p>
+        <p>The savings carry over to CPU time. Across the SLH-DSA
+        parameter sets in Table 1, we measured nearly a <strong>2.5×
+        speedup</strong> in average verification time per validator for
+        <span class="math inline">n = 5f+1</span> (and about
+        <strong>1.5×</strong> for <span class="math inline">n =
+        3f+1</span>).</p>
+        <h2 id="wots-with-distributed-verification">WOTS with
+        Distributed Verification</h2>
+        <p>Next we turn our attention to Winternitz One-Time Signatures.
+        Despite being stateful, they’re a very attractive option due to
+        their small size. While they haven’t been standardized, they are
+        used within SLH-DSA as the one-time signature to sign FORS
+        roots, and we are already experimenting with WOTS+C in <a
+        href="https://github.com/commonwarexyz/constantinople/pull/95">Constantinople</a>
+        for both Simplex votes and wallet transfers. With distributed
+        verification, we cut WOTS+C per-validator download from 272
+        bytes down to <strong>128 bytes</strong> for <span
+        class="math inline">n = 5f+1</span> (<strong>2.1×</strong>
+        smaller) and <strong>144 bytes</strong> for <span
+        class="math inline">n = 3f+1</span> (<strong>1.9×</strong>
+        smaller), with the same hashing work per validator.</p>
+        <p>A <em>hash chain</em> of length <span
+        class="math inline">L</span> repeatedly hashes a secret start
+        value <span class="math inline">x^{(L)}</span> down to a public
+        endpoint <span class="math inline">x^{(0)} =
+        H^L(x^{(L)})</span>. In constant-sum WOTS (such as <a
+        href="https://eprint.iacr.org/2022/778">WOTS+C</a>), a
+        verification key commits to the endpoints of <span
+        class="math inline">\ell</span> chains. To sign a message <span
+        class="math inline">m</span>, the signer hashes <span
+        class="math inline">m</span> with a salt <span
+        class="math inline">\mu</span> to <span
+        class="math inline">\ell</span> digits <span
+        class="math inline">(b_1, \dots, b_\ell)</span> with a fixed sum
+        <span class="math inline">T</span>, and reveals the value at
+        depth <span class="math inline">b_a</span> on each chain. The
+        verifier hashes each revealed value <span
+        class="math inline">b_a</span> times to recover the endpoints.
+        Because the digits sum to a fixed <span
+        class="math inline">T</span>, lowering one digit forces raising
+        another, which requires inverting a hash chain.</p>
+        <p>To distribute verification, we partition the <span
+        class="math inline">n</span> validators into <span
+        class="math inline">K</span> equal groups. The signer generates
+        <span class="math inline">K</span> independent, smaller WOTS
+        keys (<span class="math inline">\ell</span> chains each) and
+        commits to their <span class="math inline">K</span> verification
+        keys in a Merkle tree whose root is <span
+        class="math inline">\mathsf{vk}</span>. To sign <span
+        class="math inline">m</span>, the signer derives a single salt
+        <span class="math inline">\mu</span>, hashes <span
+        class="math inline">(m, \mu, j)</span> to a constant-sum digit
+        vector for each group <span class="math inline">j</span>, and
+        sends the salt and all <span class="math inline">K\ell</span>
+        chain values to the proposer.</p>
+        <p>The header is just the salt <span
+        class="math inline">\mu</span>. The proposer rebuilds the Merkle
+        tree and sends each validator in group <span
+        class="math inline">j</span> only its group’s <span
+        class="math inline">\ell</span> chain values and the <span
+        class="math inline">\lceil \log_2 K \rceil</span> sibling hashes
+        authenticating group <span class="math inline">j</span>’s leaf
+        to <span class="math inline">\mathsf{vk}</span>.</p>
+        <img src="/imgs/divide-and-verify-wots.svg" style="display: block; width: 100%; height: auto; margin: 24px auto 6px;" alt="Left: standard WOTS+C requires every validator to check all 16 hash chains of length 255 under one verification key (272 bytes). Right: distributed WOTS partitions validators into 8 groups of 4 longer chains committed in a Merkle tree; a Group 3 validator downloads only the 16-byte shared salt, 4 chain values (64 bytes), and 3 sibling hashes (48 bytes), totaling 128 bytes.">
+        <div class="image-caption">
+        <p>Figure 3: Standard WOTS+C (16 chains, <span
+        class="math inline">L = 255</span>) vs. Distributed WOTS (<span
+        class="math inline">K = 8</span> groups of 4 chains, <span
+        class="math inline">L = 732</span>, <span class="math inline">n
+        = 5f+1</span>).</p>
+        </div>
+        <p>Table 2 compares standalone WOTS+C against distributed WOTS
+        with the same verification work per validator (<span
+        class="math inline">T = 2{,}040</span> chain hashes).</p>
+        <table>
+        <thead>
+        <tr>
+        <th style="text-align: left;">Scheme</th>
+        <th style="text-align: right;"><span
+        class="math inline">K</span></th>
+        <th style="text-align: right;"><span
+        class="math inline">\ell</span></th>
+        <th style="text-align: right;"><span
+        class="math inline">L</span></th>
+        <th style="text-align: right;">To proposer</th>
+        <th style="text-align: right;">Per validator</th>
+        </tr>
+        </thead>
+        <tbody>
+        <tr>
+        <td style="text-align: left;">WOTS+C</td>
+        <td style="text-align: right;">—</td>
+        <td style="text-align: right;">16</td>
+        <td style="text-align: right;">255</td>
+        <td style="text-align: right;">272</td>
+        <td style="text-align: right;">272</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Distributed <span
+        class="math inline">(5f+1)</span></td>
+        <td style="text-align: right;">2</td>
+        <td style="text-align: right;">8</td>
+        <td style="text-align: right;">720</td>
+        <td style="text-align: right;">272</td>
+        <td style="text-align: right;"><strong>160</strong> (<span
+        class="math inline">1.70\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Distributed <span
+        class="math inline">(5f+1)</span></td>
+        <td style="text-align: right;">8</td>
+        <td style="text-align: right;">4</td>
+        <td style="text-align: right;">732</td>
+        <td style="text-align: right;">528</td>
+        <td style="text-align: right;"><strong>128</strong> (<span
+        class="math inline">2.13\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Distributed <span
+        class="math inline">(3f+1)</span></td>
+        <td style="text-align: right;">8</td>
+        <td style="text-align: right;">6</td>
+        <td style="text-align: right;">576</td>
+        <td style="text-align: right;">784</td>
+        <td style="text-align: right;"><strong>160</strong> (<span
+        class="math inline">1.70\times</span>)</td>
+        </tr>
+        <tr>
+        <td style="text-align: left;">Distributed <span
+        class="math inline">(3f+1)</span></td>
+        <td style="text-align: right;">16</td>
+        <td style="text-align: right;">4</td>
+        <td style="text-align: right;">613</td>
+        <td style="text-align: right;">1,040</td>
+        <td style="text-align: right;"><strong>144</strong> (<span
+        class="math inline">1.89\times</span>)</td>
+        </tr>
+        </tbody>
+        </table>
+        <div class="image-caption">
+        <p>Table 2: Communication in bytes for <span
+        class="math inline">\lambda = 128</span>, <span
+        class="math inline">T = 2{,}040</span> chain hashes per
+        validator, and <span class="math inline">n \ge 256</span>.</p>
+        </div>
+        <h2 id="other-results">Other Results</h2>
+        <p>Unsurprisingly, per-validator bandwidth can be reduced even
+        further by designing signature schemes from the ground up with
+        distributed verification in mind.</p>
         <p>For example, a <a
         href="https://faest.info/faest-spec-v3.0.pdf#page=15">FAEST-EM-128s
-        signature</a> is about 3.5 KB. Our variant uses hash functions
-        and AES. The signer sends a larger signature (under 15 KB) to
-        the proposer, but each validator downloads under <strong>650
-        bytes</strong>, less than the 666 bytes of a <a
+        signature</a> is about 3.5 KB. With a distributed-verification
+        variant built from hash functions and AES, the signer sends a
+        larger signature (under 15 KB) to the proposer, while each
+        validator downloads under <strong>650 bytes</strong>, less than
+        the 666 bytes of a <a
         href="https://falcon-sign.info/">Falcon-512 signature</a>.</p>
         <p>More generally, in our paper, we extend the notion of
         distributed verification to proof systems and give two compilers
@@ -259,7 +512,7 @@ Vamsi Policharla</a></div>
         prover uploads under 140 KB on average, and each validator
         downloads under <strong>2 KB</strong> of proof data.</p>
         <p>Both results are preliminary, and we will share polished
-        writeups soon.</p>
+        write-ups soon.</p>
         <div id="footer-placeholder"></div>
         <script src="/shared.js"></script>
 </body>
