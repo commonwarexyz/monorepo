@@ -6,7 +6,7 @@
 
 use crate::types::{Height, Round};
 use commonware_macros::select;
-use commonware_runtime::{Error, Handle, poll_once};
+use commonware_runtime::{Handle, poll_once};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, join_all},
@@ -48,7 +48,7 @@ pub(super) fn wait(
     handle
         .map(move |result| match result {
             Ok(()) => true,
-            Err(Error::Closed | Error::Aborted) => {
+            Err(err) if err.is_closed_or_aborted() => {
                 debug!(name, "runtime shutdown before sync completed");
                 false
             }
@@ -182,7 +182,7 @@ impl DispatchGate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_runtime::{Runner as _, deterministic, mocks::with_last_budget_unit};
+    use commonware_runtime::{Error, Runner as _, deterministic, mocks::with_last_budget_unit};
     use futures::{TryFutureExt as _, future::try_join};
 
     #[test]

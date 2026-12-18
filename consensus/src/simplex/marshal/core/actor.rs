@@ -38,7 +38,7 @@ use commonware_p2p::Recipients;
 use commonware_parallel::Strategy;
 use commonware_resolver::{Delivery, Outcome, Resolution, Resolver, TargetedResolver};
 use commonware_runtime::{
-    Clock, ContextCell, Error as RuntimeError, Handle, Metrics, Spawner, Storage, spawn_cell,
+    Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::{
         metrics::{Gauge, GaugeExt, MetricsExt as _},
         traces::TracedExt as _,
@@ -683,7 +683,7 @@ where
     async fn sync_stream(mut self: Box<Self>) -> Result<Box<Self>, Interrupted> {
         self.stream = match self.stream.sync().await {
             Ok(stream) => stream,
-            Err(metadata::Error::Runtime(RuntimeError::Closed | RuntimeError::Aborted)) => {
+            Err(metadata::Error::Runtime(err)) if err.is_closed_or_aborted() => {
                 return Err(Interrupted::default());
             }
             Err(e) => panic!("failed to sync stream metadata: {e}"),
@@ -867,10 +867,8 @@ where
                     let (notarization, block) = join(notarization_sync, block_sync).await;
 
                     // Report a failed write even if the other storage worker stopped.
-                    match notarization {
-                        Err(RuntimeError::Closed | RuntimeError::Aborted) => {
-                            block.and(notarization)
-                        }
+                    match &notarization {
+                        Err(err) if err.is_closed_or_aborted() => block.and(notarization),
                         _ => notarization.and(block),
                     }
                 });

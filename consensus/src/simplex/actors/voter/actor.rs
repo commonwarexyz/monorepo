@@ -30,8 +30,7 @@ use commonware_cryptography::Digest;
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Recipients, Sender, utils::codec::WrappedSender};
 use commonware_runtime::{
-    Clock, ContextCell, Error as RuntimeError, Handle, IoBufs, Metrics, ReadOptions, Spawner,
-    Storage,
+    Clock, ContextCell, Handle, IoBufs, Metrics, ReadOptions, Spawner, Storage,
     buffer::paged::CacheRef,
     iobuf::EncodeExt as _,
     spawn_cell,
@@ -52,6 +51,7 @@ use core::{
     future::{Future, pending},
     panic,
 };
+use futures::TryFutureExt as _;
 use rand_core::CryptoRng;
 use std::{
     collections::BTreeMap,
@@ -1152,18 +1152,16 @@ impl<
         vote_sender: impl Sender<Name = S::Name>,
         certificate_sender: impl Sender<Name = S::Name>,
     ) -> Handle<()> {
-        spawn_cell!(self.context, async move {
-            match self
-                .run(batcher, resolver, vote_sender, certificate_sender)
-                .await
-            {
-                Ok(()) => {}
-                Err(journal::Error::Runtime(RuntimeError::Closed | RuntimeError::Aborted)) => {
-                    debug!("journal sync interrupted, stopping voter");
-                }
-                Err(e) => panic!("unable to sync journal: {e}"),
-            }
-        })
+        spawn_cell!(
+            self.context,
+            self.run(batcher, resolver, vote_sender, certificate_sender)
+                .unwrap_or_else(|err| match err {
+                    journal::Error::Runtime(e) if e.is_closed_or_aborted() => {
+                        debug!("journal sync interrupted, stopping voter");
+                    }
+                    e => panic!("unable to sync journal: {e}"),
+                })
+        )
     }
 
     /// Core event loop that drives proposal, voting, networking, and recovery.
