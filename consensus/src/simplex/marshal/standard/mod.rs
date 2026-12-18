@@ -11460,7 +11460,8 @@ mod tests {
             let round = Round::new(Epoch::zero(), View::new(1));
             let block = CountedBlock::new::<Sha256>(DecodeCounter, parent, Height::new(1), 1);
             let proposal = Proposal::new(round, View::zero(), block.digest());
-            let deliver = |notarization: Notarization<S, D>| {
+            let deliver = |notarization: Notarization<S, D>, block: &CountedBlock| {
+                let round = notarization.proposal.round;
                 let (response, response_rx) = oneshot::channel();
                 assert!(
                     resolver
@@ -11484,16 +11485,42 @@ mod tests {
             mailbox.get_processed().await;
             let before = DECODES.load(Ordering::Relaxed);
             let forged = StandardHarness::make_notarization(proposal.clone(), &forged, QUORUM);
-            assert_eq!(deliver(forged).await.unwrap(), Outcome::Invalid);
+            assert_eq!(deliver(forged, &block).await.unwrap(), Outcome::Invalid);
             assert_eq!(DECODES.load(Ordering::Relaxed), before);
 
             // A verified notarization decodes the block.
             let notarization = StandardHarness::make_notarization(proposal, &schemes, QUORUM);
             assert_eq!(
-                deliver(notarization).await.unwrap(),
+                deliver(notarization, &block).await.unwrap(),
                 Outcome::Resolved(Resolution::Complete)
             );
             assert!(DECODES.load(Ordering::Relaxed) > before);
+
+            // A cached proof alone leaves the fetch live. Local certification supplies the block.
+            let next = Round::new(Epoch::zero(), View::new(2));
+            let next_block =
+                CountedBlock::new::<Sha256>(DecodeCounter, block.digest(), Height::new(2), 2);
+            let proof = StandardHarness::make_notarization(
+                Proposal::new(next, round.view(), next_block.digest()),
+                &schemes,
+                QUORUM,
+            );
+            mailbox.report_notarization(proof.clone(), false);
+            mailbox.hint_notarized(next, next_block.digest());
+            mailbox.get_processed().await;
+            assert!(
+                resolver
+                    .active_fetches()
+                    .iter()
+                    .any(|f| f.key == handler::Key::Notarized { round: next })
+            );
+            assert!(mailbox.certified(next, ready(next_block.clone())).await);
+            mailbox.get_processed().await;
+
+            // A queued response can race cancellation. Do not decode it or score the peer.
+            let before = DECODES.load(Ordering::Relaxed);
+            assert!(deliver(proof, &next_block).await.is_err());
+            assert_eq!(DECODES.load(Ordering::Relaxed), before);
         });
     }
 
