@@ -860,20 +860,21 @@ pub mod tests {
     pub(crate) fn fixed_config<T: Translator + Default>(
         partition_prefix: &str,
     ) -> Config<T, FConfig, Sequential> {
-        fixed_config_full(partition_prefix, NZUsize!(2))
+        fixed_config_full(partition_prefix, Sequential, NZUsize!(2))
     }
 
     /// Shared config construction for every fixed-value flavor.
-    pub(crate) fn fixed_config_full<T: Translator + Default>(
+    pub(crate) fn fixed_config_full<T: Translator + Default, S: Strategy>(
         partition_prefix: &str,
+        strategy: S,
         init_concurrency: NonZeroUsize,
-    ) -> Config<T, FConfig, Sequential> {
+    ) -> Config<T, FConfig, S> {
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
         Config {
             merkle: MerkleConfig {
                 partition: format!("{partition_prefix}-metadata-partition"),
                 replay_buffer: NZUsize!(1024),
-                strategy: Sequential,
+                strategy,
                 resident_height: crate::journal::authenticated::low_resident_height(),
             },
             log: FConfig {
@@ -931,7 +932,7 @@ pub mod tests {
     pub(crate) fn fixed_config_partitioned<T: Translator + Default>(
         partition_prefix: &str,
     ) -> Config<T, FConfig, Sequential> {
-        fixed_config_full(partition_prefix, NZUsize!(3))
+        fixed_config_full(partition_prefix, Sequential, NZUsize!(3))
     }
 
     /// Like [variable_config], but initializes serially.
