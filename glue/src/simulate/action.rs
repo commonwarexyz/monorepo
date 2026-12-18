@@ -69,6 +69,22 @@ impl<N: Array> Schedule<N> {
         Self { events: vec![] }
     }
 
+    /// Run network events independently of ordered validator and storage
+    /// changes. A validator may need a scheduled repair to finish restarting.
+    pub(super) fn independent_actions(&self) -> impl Iterator<Item = Self> {
+        let (local, network) = self
+            .events
+            .iter()
+            .cloned()
+            .partition::<Vec<_>, _>(|(_, event)| {
+                !matches!(event, Action::UpdateLink { .. } | Action::Heal(_))
+            });
+        [local, network]
+            .into_iter()
+            .filter(|events| !events.is_empty())
+            .map(|events| Self { events })
+    }
+
     /// Add an action at the given simulation time.
     ///
     /// Panics if `time` is earlier than the most recently added event.
