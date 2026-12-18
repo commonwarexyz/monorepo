@@ -9,7 +9,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     use commonware_utils::Widen;
     use std::{
         fs::{self, File, OpenOptions},
-        io::{self, Read as _, Seek as _, SeekFrom, Write as _},
+        io,
         ops::RangeInclusive,
         os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
         path::Path,
@@ -67,11 +67,113 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                 }
                 Ok(())
             }
+
+            /// Read into `buf` at `offset` with one `preadv2(2)` carrying `flags`, returning the
+            /// number of bytes read.
+            pub(crate) fn preadv2(
+                file: &File,
+                buf: &mut bytes::buf::UninitSlice,
+                offset: libc::off_t,
+                flags: libc::c_int,
+            ) -> io::Result<usize> {
+                let iovec = libc::iovec {
+                    iov_base: buf.as_mut_ptr().cast(),
+                    iov_len: buf.len(),
+                };
+
+                // SAFETY: `file` owns a valid fd for this call. `iovec` describes the exclusive
+                // writable slice borrowed for the duration of the syscall.
+                let read = unsafe { libc::preadv2(file.as_raw_fd(), &iovec, 1, offset, flags) };
+                usize::try_from(read).map_err(|_| io::Error::last_os_error())
+            }
+
+            /// Write `bufs` at `offset` with one `pwritev2(2)` carrying `flags`, returning the
+            /// number of bytes written.
+            pub(crate) fn pwritev2(
+                file: &File,
+                bufs: &[io::IoSlice<'_>],
+                offset: libc::off_t,
+                flags: libc::c_int,
+            ) -> io::Result<usize> {
+                let count = libc::c_int::try_from(bufs.len())
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+
+                // SAFETY: `IoSlice` is ABI-compatible with `libc::iovec` on Unix. `bufs` points to
+                // valid readable buffers held alive for this syscall.
+                let written = unsafe {
+                    libc::pwritev2(file.as_raw_fd(), bufs.as_ptr().cast(), count, offset, flags)
+                };
+                usize::try_from(written).map_err(|_| io::Error::last_os_error())
+            }
+
+            /// Read `file`'s leading `len` bytes, or all of them if the file is shorter.
+            ///
+            /// The read asks the kernel not to keep the pages in the OS page cache, and reads
+            /// normally where the request is unsupported.
+            fn read_prefix(file: &File, len: usize) -> io::Result<Vec<u8>> {
+                let mut buf = vec![0; len];
+                let mut flags = libc::RWF_DONTCACHE;
+                let mut read = 0;
+                while read < len {
+                    let offset = libc::off_t::try_from(read)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    match preadv2(file, bytes::buf::UninitSlice::new(&mut buf[read..]), offset, flags) {
+                        Ok(0) => break,
+                        Ok(n) => read += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if flags != 0 && e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                            flags = 0;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                buf.truncate(read);
+                Ok(buf)
+            }
+
+            /// Write `buf` at the start of `file`.
+            ///
+            /// The write asks the kernel not to keep the pages in the OS page cache once they are
+            /// written back, and writes normally where the request is unsupported.
+            fn write_prefix(file: &File, buf: &[u8]) -> io::Result<()> {
+                let mut flags = libc::RWF_DONTCACHE;
+                let mut written = 0;
+                while written < buf.len() {
+                    let offset = libc::off_t::try_from(written)
+                        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                    match pwritev2(file, &[io::IoSlice::new(&buf[written..])], offset, flags) {
+                        Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                        Ok(n) => written += n,
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                        Err(e) if flags != 0 && e.raw_os_error() == Some(libc::EOPNOTSUPP) => {
+                            flags = 0;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok(())
+            }
         } else {
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
             /// Make inherited partition entries durable before user code starts. Partition
             /// directories and existing blob contents are synchronized on their first access.
             pub(crate) fn sync(dir: &Path) -> io::Result<()> {
                 File::open(dir)?.sync_all()
+            }
+
+            /// Read `file`'s leading `len` bytes, or all of them if the file is shorter.
+            fn read_prefix(mut file: &File, len: usize) -> io::Result<Vec<u8>> {
+                let mut buf = Vec::with_capacity(len);
+                file.seek(SeekFrom::Start(0))?;
+                file.take(Widen::widen(len)).read_to_end(&mut buf)?;
+                Ok(buf)
+            }
+
+            /// Write `buf` at the start of `file`.
+            fn write_prefix(mut file: &File, buf: &[u8]) -> io::Result<()> {
+                file.seek(SeekFrom::Start(0))?;
+                file.write_all(buf)
             }
         }
     }
@@ -163,9 +265,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         name: &[u8],
     ) -> Result<Option<(u64, BlobVersion, u64)>, Error> {
         let requested = Header::resolve_len(raw_len);
-        let mut raw = Vec::with_capacity(requested);
-        file.seek(SeekFrom::Start(0))?;
-        file.take(Widen::widen(requested)).read_to_end(&mut raw)?;
+        let raw = read_prefix(file, requested)?;
 
         // V0's prefix includes mutable payload that may shrink after metadata was read.
         // A complete prefix must retain the original length, which yields the logical size.
@@ -190,13 +290,12 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
         // Clear any previous bytes so a partial write cannot splice them into a valid header.
         file.set_len(0)
             .map_err(|e| Error::BlobResizeFailed(partition.clone(), hex(name), e.into()))?;
-        file.seek(SeekFrom::Start(0))?;
         #[cfg(test)]
         if let Some(len) = generation.pending.test.fail_creation_after.lock().take() {
-            file.write_all(&region[..len.min(region.len())])?;
+            write_prefix(file, &region[..len.min(region.len())])?;
             return Err(Error::Closed);
         }
-        file.write_all(&region)?;
+        write_prefix(file, &region)?;
         file.sync_all()
             .map_err(|e| Error::BlobSyncFailed(partition.clone(), hex(name), e.into()))?;
         Ok((0, blob_version, data_offset))
