@@ -8,10 +8,11 @@
 //!
 //! # Prefetching
 //!
-//! Each call to [`Contiguous::prefetch`](super::Contiguous::prefetch) has a page budget of half
-//! the page cache's Main capacity (rounded down, with a minimum of one page). The journal warms
-//! pages in position order, skips ranges that exceed the budget, and logs a warning if it skips
-//! pages.
+//! [`Contiguous::prefetch`](super::Contiguous::prefetch) budgets half the page cache's Main
+//! capacity per call. [`Contiguous::prefetch_dense`](super::Contiguous::prefetch_dense) budgets
+//! half its Small capacity and admits missing pages like demand misses. Both budgets round down
+//! to a minimum of one page. The journal warms pages in position order, skips ranges that exceed
+//! the budget, and logs a warning if it skips pages.
 //!
 //! # Format
 //!
@@ -144,7 +145,7 @@
 
 use super::{
     Batch, Decoded,
-    blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
+    blobs::{Blob, Blobs, Expectation, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
 use crate::{
@@ -1932,14 +1933,17 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         self.metrics.prefetch.clone()
     }
 
-    /// See [super::Contiguous::prefetch].
-    pub(super) fn prefetch(
+    /// Warm the pages backing `positions` with the admission policy selected by `expectation`.
+    /// Fixed-size items have known offsets, so `prefetch_dense` warms individual items just as
+    /// `prefetch` does.
+    fn prefetch_as(
         &self,
         positions: &[u64],
+        expectation: Expectation,
     ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
         let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
-        let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone());
-        let mut budget = super::blobs::Budget::default();
+        let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone(), expectation);
+        let mut budget = super::blobs::Budget::new(expectation);
         for (run, blob, first) in self.immutable_runs(positions) {
             let ranges = positions[run]
                 .iter()
@@ -2202,7 +2206,14 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
         &self,
         positions: &[u64],
     ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
-        Reader::prefetch(self, positions)
+        self.prefetch_as(positions, Expectation::Soon)
+    }
+
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
+        self.prefetch_as(positions, Expectation::Once)
     }
 
     fn bounds(&self) -> Range<u64> {
@@ -2284,7 +2295,14 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
     }
 
     fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
-        self.0.reader().prefetch(positions)
+        self.0.reader().prefetch_as(positions, Expectation::Soon)
+    }
+
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+        self.0.reader().prefetch_as(positions, Expectation::Once)
     }
 
     async fn replay(
@@ -2721,6 +2739,59 @@ mod tests {
             assert_eq!(served[0], Some(test_digest(0)));
             // A sealed blob's partial last page stays in memory, so check items read from pages.
             assert!(served[100..190].iter().all(Option::is_none));
+
+            // One page in each of three blobs fits the budget of `prefetch` but not that of
+            // `prefetch_dense`, half of Small's 5 pages, which the three blobs share.
+            let firsts = [0, 100, 200];
+            cache.clear();
+            let before = counter(&context.encode(), "prefetched_pages");
+            journal.prefetch(&firsts).await;
+            assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 3);
+            cache.clear();
+            let before = counter(&context.encode(), "prefetched_pages");
+            journal.prefetch_dense(&firsts).await;
+            assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 2);
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_fixed_prefetch_dense_survives_full_cache() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 400-page cache admits demand-read pages, and pages prefetched once, through a
+            // 40-page probation queue.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(400));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..test_cfg(NZU64!(100))
+            };
+            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            for i in 0..1200u64 {
+                (journal, _) = journal.append(&test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // Fill the cache with other pages.
+            let filler: Vec<u64> = (0..700).collect();
+            journal.read_many(&filler).await.unwrap();
+
+            // Prefetched items spanning 19 pages, within the budget of `prefetch_dense` (half of
+            // Small's 40 pages), are all served from the cache.
+            let positions: Vec<u64> = (950..975).collect();
+            assert!(
+                journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            journal.prefetch_dense(&positions).await;
+            let served = journal.try_read_many_sync(&positions);
+            for (&pos, item) in positions.iter().zip(&served) {
+                assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");
+            }
 
             journal.destroy().await.unwrap();
         });

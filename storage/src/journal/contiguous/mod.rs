@@ -256,9 +256,9 @@ pub trait Contiguous: Send + Sync {
         std::future::ready(())
     }
 
-    /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
-    /// through the last costs less than locating each item. The items between them may be warmed
-    /// too.
+    /// Like [Self::prefetch], for a single pass over `positions` dense enough that warming the
+    /// bytes from the first through the last costs less than locating each item. The items
+    /// between them may be warmed too.
     ///
     /// The default implementation calls [Self::prefetch].
     fn prefetch_dense(
