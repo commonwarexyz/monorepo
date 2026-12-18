@@ -1,6 +1,6 @@
-//! Objective equivocation detection over authenticated protocol claims.
+//! Identifies faulty participants from conflicting verified claims.
 //!
-//! Each newly proven participant is reported once and quarantined through
+//! Each faulty participant is reported once and quarantined through
 //! [`Capability::Quarantine`](super::Capability::Quarantine), which the voter executes by blocking
 //! the participant at the network layer.
 
@@ -40,10 +40,11 @@ impl<D: Digest> Default for ViewClaims<D> {
 
 /// Bounded evidence retained only long enough to compare live authenticated claims.
 ///
-/// Faults are proven by two authenticated claims of one signer that cannot both be honest: two
+/// Quarantine requires two claims for one participant that cannot both be honest: two
 /// leader blocks, two votes, or a vote and a novote for one view, and two headers for one producer
-/// height or a header that does not extend its neighbor. Each newly proven participant is reported
-/// once, for the network blocker.
+/// height or a header that does not extend its neighbor. A verified BLS transcript suffices for
+/// quarantine even though cancelling keys can obscure which messages the colluders signed.
+/// Each faulty participant is reported once to the network blocker.
 pub(super) struct AccountabilityState<D: Digest> {
     views: BTreeMap<(View, Participant), ViewClaims<D>>,
     producer: BTreeMap<(ChainId, Height), TransactionBlockHeader<D>>,
@@ -65,7 +66,7 @@ impl<D: Digest> AccountabilityState<D> {
         }
     }
 
-    /// Records one verified artifact and any complete vote transcript authenticated with it.
+    /// Records one verified artifact and the votes in its verified transcript.
     pub(super) fn observe<H: Hasher<Digest = D>, S: Scheme>(
         &mut self,
         artifact: &Artifact<S, D>,

@@ -9,16 +9,19 @@
 //!   - [`Threshold`] (the default): an `n-2f` threshold sharing produces constant-size
 //!     certificates ([`da`]); or
 //!   - [`Aggregate`]: ordinary keys sign DA votes too, and a certificate aggregates them with a
-//!     signer bitmap ([`da_aggregate`]), so it can count `n-f` signers and serve as a payment
-//!     chain's receipt (the specification's one-signature-scheme variant); and
+//!     signer bitmap ([`da_aggregate`]). A certificate listing `n-f` participants can serve as a
+//!     payment receipt (see [Registration](#registration) for attribution limits); and
 //! - a `2f+1` threshold sharing produces constant-size nullifications ([`nullify`]).
 //!
 //! # Registration
 //!
-//! Aggregating BLS signatures over different messages is only sound when no participant chose
-//! its key as a function of others' keys. [`Roster`] verifies a proof of possession for every
-//! ordinary key, bound to the participant's identity, before any scheme can be constructed. The
-//! threshold sharings must be generated independently: constructors check their public
+//! [`Roster`] verifies a proof of possession for every ordinary key, bound to the participant's
+//! identity. This prevents a participant from registering a rogue key to forge an honest vote.
+//! Colluding participants can still register opposite keys. When both appear on the same
+//! subject, their contributions cancel and the aggregate cannot establish that either signed.
+//! Retain individual attestations when evidence of a particular signature is required.
+//!
+//! The threshold sharings must be generated independently. Constructors check their public
 //! structure, thresholds, and distinct group identities, but cannot prove how key material was
 //! generated.
 //!

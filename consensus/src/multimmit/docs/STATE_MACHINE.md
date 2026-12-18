@@ -90,7 +90,7 @@ All maps and queues below are bounded by the resource rules in this document.
   snapshot cursor.
 - **Admission:** monotonically increasing observation identities; decoded artifacts in observed,
   verifying, rejected, dependency-blocked, or admitted state; and async job identities.
-- **Accountability:** authenticated producer, leader, vote, novote, and candidate DA-share claims
+- **Accountability:** verified producer, leader, vote, novote, and candidate DA-share claims
   within the live retention window, plus the bounded set of identities already quarantined.
 - **Producer chains:** per-chain certified anchor and its DA certificate, retained signed headers,
   verified and custodied facts, one local DA-vote choice per `(chain, height)`, and the contiguous
@@ -561,10 +561,9 @@ finality, signing authority, or durable bytes.
 
 ### Objective equivocation
 
-Core compares claims only after their signatures or aggregate transcript have passed production
-verification. A V-QC or L-QC contributes every attributed vote in its validated transcript, and a
-V-QC also contributes its authenticated novoters. The following pairs identify one signer without
-depending on local timing or application policy:
+Core compares claims after verifying the individual signatures or the aggregate transcript.
+A V-QC or L-QC contributes the votes in its transcript, and a V-QC also contributes its novotes.
+Core checks for the following conflicts from the same participant:
 
 - two producer headers for the same chain and height, or adjacent producer headers whose parent link
   disagrees;
@@ -572,12 +571,21 @@ depending on local timing or application policy:
 - two different vote bodies for the same view, or a vote and novote for the same view;
 - two DA shares from the same participant for different headers at one chain and height.
 
+With BLS multisignatures, two colluding participants can register opposite keys even when both
+prove possession. Listing them on the same subject contributes zero to the aggregate. Anyone can
+add or remove the pair or change its shared subject without changing the signature. Under the
+roster assumptions, the aggregate still binds every honest participant to its subject. Conflicting
+verified claims therefore identify a faulty participant. Core can quarantine a colluder even if
+it never signed the messages in the transcript.
+Applications that need to prove which messages a participant signed must retain and verify
+individual attestations.
+
 DA ingress normally uses structural checks because quorum recovery authenticates the shares in one
 group operation. When a possible DA equivocation appears, the verification worker checks both shares
 against their individual public keys before Core treats the pair as proof. A malformed or forged half
 therefore cannot frame its claimed signer.
 
-During one Core lifetime, each proven participant is emitted at most once. The voter maps the
+During one Core lifetime, each faulty participant is reported at most once. The voter maps the
 participant to the committee identity and asks the network blocker to quarantine that
 identity. A relay that carries a signed claim is not substituted for its signer. Malformed,
 wrong-context, cryptographically invalid, stale, or mismatched traffic is rejected without

@@ -24,7 +24,7 @@ use std::sync::Arc;
 pub(crate) enum Capability<S: Scheme, D: Digest> {
     /// Cryptographically verify retained decoded artifacts.
     Verify(VerifyJob<S, D>),
-    /// Quarantine identities named by self-contained authenticated equivocation evidence.
+    /// Quarantine participants identified by conflicting verified claims.
     Quarantine(Vec<Participant>),
     /// Enqueue the journal append before installing resolver custody and sending forwards.
     Journal(PersistDirective<S, D>),
