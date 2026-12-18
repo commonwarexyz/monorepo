@@ -1050,13 +1050,17 @@ mod tests {
     use commonware_macros::{select, test_group, test_traced};
     use commonware_p2p::{
         Manager as _, Recipients, Sender as _, TrackedPeers, max_message_size,
-        simulated::{Config, Link, Network, Oracle, Receiver, Sender, SplitOrigin},
+        simulated::{Config, Control, Link, Network, Oracle, Receiver, Sender, SplitOrigin},
         utils::mocks::inert_channel,
     };
     use commonware_parallel::{Sequential, Strategy};
+    use commonware_resolver::p2p::mocks::{Message as WireMessage, Payload};
     use commonware_runtime::{
         Clock, IoBuf, Metrics as _, Quota, Runner, Spawner, Storage as _, Strategizer as _,
-        Supervisor as _, buffer::paged::CacheRef, deterministic,
+        Supervisor as _,
+        buffer::paged::CacheRef,
+        deterministic,
+        mocks::{DelayedReadContext, Gates},
         telemetry::metrics::count_running_tasks,
     };
     use commonware_utils::{
@@ -1065,6 +1069,7 @@ mod tests {
         non_empty,
         ordered::Set,
         probability,
+        sequence::U64,
         sync::Mutex,
         test_rng,
     };
@@ -6465,6 +6470,186 @@ mod tests {
         run_1k::<_, _, RoundRobin>(scheme_mocks::fixture, RoundRobin::default());
     }
 
+    type ShutdownConfig<S, L> = config::Config<
+        S,
+        L,
+        Control<PublicKey, deterministic::Context>,
+        D,
+        mocks::application::Mailbox<D, PublicKey>,
+        mocks::application::Mailbox<D, PublicKey>,
+        mocks::reporter::Reporter<deterministic::Context, S, L, D>,
+        Sequential,
+    >;
+
+    fn shutdown_config<S, L>(
+        context: &deterministic::Context,
+        fixture: &Fixture<S>,
+        elector: L,
+        blocker: Control<PublicKey, deterministic::Context>,
+    ) -> ShutdownConfig<S, L>
+    where
+        S: Scheme<D, Name = PublicKey>,
+        L: elector::Config<S>,
+    {
+        // The first validator owns the partition in every run.
+        let Fixture {
+            participants,
+            schemes,
+            ..
+        } = fixture;
+        let reporter_config = mocks::reporter::Config {
+            participants: participants.clone().try_into().unwrap(),
+            scheme: schemes[0].clone(),
+            elector: elector.clone(),
+        };
+        let reporter = mocks::reporter::Reporter::new(context.child("reporter"), reporter_config);
+        let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
+        let application_cfg = mocks::application::Config::<Sha256, _> {
+            relay,
+            me: participants[0].clone(),
+            propose_latency: (1.0, 0.0),
+            verify_latency: (1.0, 0.0),
+            certify_latency: (1.0, 0.0),
+            should_certify: mocks::application::Certifier::Always,
+        };
+        let (actor, application) =
+            mocks::application::Application::new(context.child("application"), application_cfg);
+        actor.start();
+
+        // Reopening the partition requires the same epoch and journal layout.
+        let epoch = Epoch::new(333);
+        config::Config {
+            scheme: schemes[0].clone(),
+            elector,
+            blocker,
+            automaton: application.clone(),
+            relay: application,
+            reporter,
+            strategy: Sequential,
+            partition: participants[0].to_string(),
+            mailbox_size: NZUsize!(64),
+            epoch,
+            floor: Floor::Genesis(mocks::application::genesis::<Sha256>(epoch)),
+            leader_timeout: NZDuration!(Duration::from_millis(50)),
+            certification_timeout: Duration::from_millis(100),
+            timeout_retry: NZDuration!(Duration::from_millis(250)),
+            fetch_timeout: NZDuration!(Duration::from_millis(50)),
+            fetch_retry_delay: Duration::from_millis(50),
+            view_retention: ViewDelta::new(4),
+            skip: SkipPolicy::Enabled {
+                timeout: Duration::from_secs(2),
+                budget: SkipBudget::Participants,
+            },
+            views_per_section: VIEWS_PER_SECTION,
+            replay_buffer: NZUsize!(1024 * 16),
+            write_buffer: NZUsize!(1024 * 16),
+            page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            forward: ForwardPolicy::Disabled,
+            track_historical_votes: false,
+        }
+    }
+
+    #[test_traced]
+    fn engine_releases_journal_before_returning() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // The peer sends one certificate and then asks for it by view.
+            let fixture = ed25519::fixture(&mut context, b"consensus", 4);
+            let holder = &fixture.participants[0];
+            let peer = &fixture.participants[1];
+            let mut oracle = start_test_network_with_peers::<ed25519::Scheme<PublicKey>, _>(
+                context.child("network"),
+                fixture.participants.clone(),
+                true,
+            )
+            .await;
+            let (_, (mut certificates, _), (mut requests, _)) =
+                register_validator(&mut oracle, peer.clone()).await;
+            oracle
+                .add_link(
+                    peer.clone(),
+                    holder.clone(),
+                    Link {
+                        latency: Duration::from_millis(1),
+                        jitter: Duration::ZERO,
+                        success_rate: probability!(1.0),
+                    },
+                )
+                .await
+                .unwrap();
+            let control = oracle.control(holder.clone());
+
+            // A full page can be evicted to force a journal read even in the active section.
+            let setup = |ctx: &deterministic::Context| {
+                let mut cfg = shutdown_config(
+                    ctx,
+                    &fixture,
+                    RoundRobin::<Sha256>::default(),
+                    control.clone(),
+                );
+                cfg.page_cache = CacheRef::new(NZU16!(64), NZUsize!(1));
+                cfg
+            };
+
+            // Wait until the voter has synced and published a real quorum certificate.
+            let (votes, certs, resolver) = register_validator(&mut oracle, holder.clone()).await;
+            let cfg = setup(&context.child("first"));
+            let epoch = cfg.epoch;
+            let reporter = cfg.reporter.clone();
+            let cache = cfg.page_cache.clone();
+            let gates = Gates::default();
+            let engine = Engine::new(
+                DelayedReadContext {
+                    inner: context.child("engine"),
+                    pending: gates.clone(),
+                },
+                cfg,
+            );
+            let handle = engine.start(votes, certs, resolver);
+            let schemes = &fixture.schemes;
+            let view = View::new(1);
+            let votes: Vec<_> = schemes[1..]
+                .iter()
+                .map(|s| TNullify::sign::<D>(s, Round::new(epoch, view)).unwrap())
+                .collect();
+            let proof =
+                TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
+                    .unwrap();
+            certificates.send(
+                Recipients::One(holder.clone()),
+                Certificate::<_, D>::Nullification(proof.clone()).encode(),
+                true,
+            );
+            while !reporter.nullifications.lock().contains_key(&view) {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+
+            // Replacing the vote channel stops the batcher while the resolver holds the section.
+            cache.clear();
+            let gate = gates.arm();
+            let request = WireMessage::<U64> {
+                id: 1,
+                payload: Payload::Request(view.into()),
+            };
+            requests.send(Recipients::One(holder.clone()), request.encode(), true);
+            gate.blocked.await.unwrap();
+            let certs = control.register(3, TEST_QUOTA).await.unwrap();
+            let resolver = control.register(4, TEST_QUOTA).await.unwrap();
+            let votes = control.register(0, TEST_QUOTA).await.unwrap();
+            handle.await.unwrap();
+            assert!(gate.release.is_closed(), "resolver still holds the journal");
+
+            // Restart immediately on fresh channels. Only replay can supply this proof.
+            let cfg = setup(&context.child("second"));
+            let restarted = cfg.reporter.clone();
+            let engine = Engine::new(context.child("restart"), cfg);
+            let _handle = engine.start(votes, certs, resolver);
+            while !restarted.nullifications.lock().contains_key(&view) {
+                context.sleep(Duration::from_millis(1)).await;
+            }
+            assert_eq!(restarted.nullifications.lock()[&view], proof);
+        });
+    }
+
     fn engine_shutdown<S, F, L>(seed: u64, mut fixture: F, elector: L, graceful: bool)
     where
         S: Scheme<Sha256Digest, Name = PublicKey>,
@@ -6478,87 +6663,21 @@ mod tests {
             .with_timeout(Some(Duration::from_secs(10)));
         let executor = deterministic::Runner::new(cfg);
         executor.start(|mut context| async move {
-            // Register a single participant
-            let Fixture {
-                participants,
-                schemes,
-                ..
-            } = fixture(&mut context, &namespace, n);
+            // Register a single participant.
+            let fixture = fixture(&mut context, &namespace, n);
             let mut oracle = start_test_network_with_peers::<S, _>(
                 context.child("network"),
-                participants.clone(),
+                fixture.participants.clone(),
                 true,
             )
             .await;
-            let mut registrations = register_validators(&mut oracle, &participants).await;
+            let holder = &fixture.participants[0];
+            let (votes, certs, resolver) = register_validator(&mut oracle, holder.clone()).await;
 
-            // Link the single validator to itself (no-ops for completeness)
-            let link = Link {
-                latency: Duration::from_millis(1),
-                jitter: Duration::from_millis(0),
-                success_rate: probability!(1.0),
-            };
-            link_validators(&mut oracle, &participants, Action::Link(link), None).await;
-
-            // Create engine
-            let reporter_config = mocks::reporter::Config {
-                participants: participants.clone().try_into().unwrap(),
-                scheme: schemes[0].clone(),
-                elector: elector.clone(),
-            };
-            let reporter =
-                mocks::reporter::Reporter::new(context.child("reporter"), reporter_config);
-            let relay = Arc::new(mocks::relay::Relay::<Sha256Digest, _>::new());
-            let application_cfg = mocks::application::Config::<Sha256, _> {
-                relay: relay.clone(),
-                me: participants[0].clone(),
-                propose_latency: (1.0, 0.0),
-                verify_latency: (1.0, 0.0),
-                certify_latency: (1.0, 0.0),
-                should_certify: mocks::application::Certifier::Always,
-            };
-            let (actor, application) =
-                mocks::application::Application::new(context.child("application"), application_cfg);
-            actor.start();
-            let blocker = oracle.control(participants[0].clone());
-            let cfg = config::Config {
-                scheme: schemes[0].clone(),
-                elector: elector.clone(),
-                blocker,
-                automaton: application.clone(),
-                relay: application.clone(),
-                reporter: reporter.clone(),
-                strategy: Sequential,
-                partition: participants[0].clone().to_string(),
-                mailbox_size: NZUsize!(64),
-                epoch: Epoch::new(333),
-                floor: config::Floor::Genesis(mocks::application::genesis::<Sha256>(Epoch::new(
-                    333,
-                ))),
-                leader_timeout: NZDuration!(Duration::from_millis(50)),
-                certification_timeout: Duration::from_millis(100),
-                timeout_retry: NZDuration!(Duration::from_millis(250)),
-                fetch_timeout: NZDuration!(Duration::from_millis(50)),
-                fetch_retry_delay: Duration::from_millis(50),
-                view_retention: ViewDelta::new(4),
-                skip: SkipPolicy::Enabled {
-                    timeout: Duration::from_secs(2),
-                    budget: SkipBudget::Participants,
-                },
-                views_per_section: VIEWS_PER_SECTION,
-                replay_buffer: NZUsize!(1024 * 16),
-                write_buffer: NZUsize!(1024 * 16),
-                page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
-                forward: ForwardPolicy::Disabled,
-                track_historical_votes: false,
-            };
+            // Start the engine with its own task prefix.
+            let cfg = shutdown_config(&context, &fixture, elector, oracle.control(holder.clone()));
             let engine = Engine::new(context.child("engine"), cfg);
-
-            // Start engine
-            let (pending, recovered, resolver) = registrations
-                .remove(&participants[0])
-                .expect("validator should be registered");
-            let handle = engine.start(pending, recovered, resolver);
+            let handle = engine.start(votes, certs, resolver);
 
             // Allow tasks to start
             context.sleep(Duration::from_millis(1000)).await;

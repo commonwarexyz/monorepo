@@ -6372,67 +6372,40 @@ mod tests {
 
     #[test]
     fn replay_restores_conflict_state() {
-        let runtime = deterministic::Runner::default();
-        runtime.start(|mut context| async move {
-            let namespace = b"ns".to_vec();
-            let Fixture {
-                schemes, verifier, ..
-            } = ed25519::fixture(&mut context, &namespace, 4);
-            let mut scheme_iter = schemes.into_iter();
-            let local_scheme = scheme_iter.next().unwrap();
-            let other_schemes: Vec<_> = scheme_iter.collect();
-            let epoch: Epoch = Epoch::new(3);
-            let mut state = State::new(
-                context.child("state"),
-                Config {
-                    scheme: local_scheme.clone(),
-                    elector: round_robin(&local_scheme),
-                    epoch: Epoch::new(1),
-                    view_retention: ViewDelta::new(5),
-                    leader_timeout: Duration::from_secs(1),
-                    certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(3),
-                    skip_budget: local_scheme.participants().len() as u64,
-                },
-            );
-            state.set_genesis(test_genesis());
-            let view = View::new(4);
-            let round = Rnd::new(epoch, view);
-            let proposal_a = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]));
-            let proposal_b = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
-            let local_vote = Notarize::sign(&local_scheme, proposal_a).unwrap();
+        for conflicts in [false, true] {
+            deterministic::Runner::default().start(move |mut context| async move {
+                // The other three validators can notarize without our vote.
+                let (fixture, mut state) = setup_state_with(
+                    &mut context,
+                    4,
+                    0,
+                    1,
+                    5,
+                    TermLength::ONE,
+                    ViewDelta::new(0),
+                    4,
+                );
+                let view = state.current_view();
+                let round = Rnd::new(Epoch::new(1), view);
+                let proposal = Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([22u8; 32]));
+                let proof = build_notarization(&fixture.verifier, &fixture.schemes[1..], &proposal);
 
-            // Replay local notarize vote
-            state.replay(&Vote::Notarize(local_vote.clone()));
+                // Replay the same successful certification with and without a conflicting vote.
+                let local = if conflicts {
+                    Proposal::new(round, GENESIS_VIEW, Sha256Digest::from([21u8; 32]))
+                } else {
+                    proposal.clone()
+                };
+                let vote = Notarize::sign(&fixture.schemes[0], local).unwrap();
+                state.replay(&Vote::Notarize(vote));
+                assert!(state.add_notarization(&proof).0);
+                state.certified(view, true);
 
-            // Apply a conflicting notarization.
-            let conflicting = build_notarization(&verifier, &other_schemes[..3], &proposal_b);
-            state.add_notarization(&conflicting);
-
-            // Shouldn't finalize the certificate's proposal (proposal_b)
-            assert!(state.construct_finalize(view).is_none());
-
-            // Restart state and replay
-            let mut restarted = State::new(
-                context.child("state_restarted"),
-                Config {
-                    scheme: local_scheme.clone(),
-                    elector: round_robin(&local_scheme),
-                    epoch: Epoch::new(1),
-                    view_retention: ViewDelta::new(5),
-                    leader_timeout: Duration::from_secs(1),
-                    certification_timeout: Duration::from_secs(2),
-                    timeout_retry: Duration::from_secs(3),
-                    skip_budget: local_scheme.participants().len() as u64,
-                },
-            );
-            restarted.set_genesis(test_genesis());
-            restarted.replay(&Vote::Notarize(local_vote));
-            restarted.add_notarization(&conflicting);
-
-            // Shouldn't finalize the certificate's proposal (proposal_b)
-            assert!(restarted.construct_finalize(view).is_none());
-        });
+                // Only the matching vote permits finalization.
+                let finalized = state.construct_finalize(view).map(|vote| vote.proposal);
+                assert_eq!(finalized, (!conflicts).then_some(proposal));
+            });
+        }
     }
 
     /// Reproduces the restart equivocation trace at the state level: our

@@ -1777,6 +1777,17 @@ mod tests {
     }
 
     #[test_traced("WARN")]
+    fn test_coding_shutdown_during_floor_cache_sync() {
+        harness::shutdown_during_floor_cache_sync::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_observes_archive_failure(#[values(false, true)] failed: bool) {
+        harness::shutdown_observes_archive_failure::<CodingHarness>(failed);
+    }
+
+    #[test_traced("WARN")]
     fn test_coding_late_notarized_reply_reuses_verified_block() {
         harness::late_notarized_reply_reuses_verified_block::<CodingHarness>();
     }

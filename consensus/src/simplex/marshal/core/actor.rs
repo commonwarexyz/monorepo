@@ -84,20 +84,25 @@ type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrup
 /// A stopped worker ends the actor. Its companion can still report a storage failure.
 struct Interrupted(Option<BoxFuture<'static, bool>>);
 
-impl Interrupted {
-    /// Check every report after the stores drop. The stream can yield with ready entries still
-    /// queued, so poll each observer directly before waiting for any unfinished companion.
-    async fn finish(self, syncs: SyncPool) {
-        let mut companions = Vec::new();
-        companions.extend(self.0);
-        for observer in syncs {
-            if let Some(Err(stopped)) = poll_once(observer) {
-                companions.extend(stopped.0);
-            }
+/// Check outstanding reports after the actor drops its stores.
+async fn finish_syncs(result: Result<(), Interrupted>, syncs: SyncPool) {
+    // The stream can yield with ready entries still queued. Check each observer directly.
+    let mut companions = Vec::new();
+    for observer in syncs {
+        if let Some(Err(stopped)) = poll_once(observer) {
+            companions.extend(stopped.0);
         }
+    }
 
-        // A slow companion cannot hold up a failure from another pair.
+    // When a worker stops, join the paired writes together so a slow write cannot hide
+    // another pair's failure. On normal shutdown, check only ready results.
+    if let Err(stopped) = result {
+        companions.extend(stopped.0);
         join_all(companions).await;
+    } else {
+        for companion in companions {
+            let _ = poll_once(companion);
+        }
     }
 }
 
@@ -535,9 +540,8 @@ where
             // Callers wait for their own verification and certification writes. Keep the
             // actor's remaining receipts here so a stopped worker cannot hide a write failure.
             let mut syncs = SyncPool::new();
-            if let Err(interrupted) = actor.run(application, buffer, resolver, &mut syncs).await {
-                interrupted.finish(syncs).await;
-            }
+            let result = actor.run(application, buffer, resolver, &mut syncs).await;
+            finish_syncs(result, syncs).await;
         })
     }
 
@@ -1556,12 +1560,15 @@ where
             "floor finalization must verify"
         );
 
+        // Keep the floor unchanged until its finalization is durable.
         let commitment = finalization.proposal.payload;
         let digest = V::commitment_to_inner(commitment);
-        self.cache = self
+        let sync;
+        (self.cache, sync) = self
             .cache
-            .put_finalization(round, digest, &finalization)
+            .start_finalization(round, digest, &finalization)
             .await;
+        observe(Some(round), (sync, "finalization"), None).await?;
 
         // Discard this request. The pending floor still routes height lookups to the actor.
         if let Some(pending) = self.floor.pending()
@@ -3232,7 +3239,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{Handle, Interrupted, Round, RuntimeError, SyncPool, observe};
+    use super::{Handle, Interrupted, Round, RuntimeError, SyncPool, finish_syncs, observe};
     use commonware_runtime::mocks::with_last_budget_unit;
     use futures::{FutureExt as _, TryFutureExt as _, future::try_join};
 
@@ -3253,7 +3260,30 @@ mod tests {
             );
 
             // A floor interruption leaves this report for the actor's final check.
-            Interrupted(None).finish(syncs).await;
+            finish_syncs(Err(Interrupted(None)), syncs).await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to sync finalizations")]
+    fn shutdown_observes_failure_paired_with_stopped_worker() {
+        with_last_budget_unit(async {
+            // The first receipt ends the report before it polls the second.
+            let blocks = Handle::ready(Err(RuntimeError::Closed));
+            let proofs = Handle::ready(Err(RuntimeError::WriteFailed));
+            let syncs = SyncPool::new();
+            syncs.push(
+                observe(
+                    Some(Round::zero()),
+                    (blocks, "finalized blocks"),
+                    Some((proofs, "finalizations")),
+                )
+                .map_ok(|()| None)
+                .boxed(),
+            );
+
+            // A simultaneous runtime stop leaves both receipts in the pool.
+            finish_syncs(Ok(()), syncs).await;
         });
     }
 }

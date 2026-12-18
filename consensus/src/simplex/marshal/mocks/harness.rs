@@ -8065,6 +8065,67 @@ pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
     });
 }
 
+/// Closing the floor's cache writer stops installation before it can advance the floor.
+pub fn shutdown_during_floor_cache_sync<H: TestHarness>() {
+    deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
+        // Stop the cache writer after the floor proof has reached it.
+        let (run, [(_, proof)]) =
+            HeldSyncRun::<H>::start::<1>(&mut context, "floor-cache-stop").await;
+        assert_eq!(
+            run.marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::zero()))
+        );
+        run.cache.arm();
+        let sync = next_pending_sync(&run.cache);
+        run.marshal.mailbox.set_floor(proof);
+        sync.blocked.await.unwrap();
+        drop(sync.release);
+
+        // The floor has no durable anchor to dispatch.
+        run.marshal.handle.await.unwrap();
+        assert!(run.application.pending_ack_heights().is_empty());
+    });
+}
+
+/// A cooperative stop checks ready failures without waiting for unfinished writes.
+pub fn shutdown_observes_archive_failure<H: TestHarness>(failed: bool) {
+    let runner = deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_catch_panics(true)
+            .with_timeout(Some(Duration::from_secs(15))),
+    );
+    runner.start(|mut context| async move {
+        // Leave the actor in its outer select with a pending archive receipt.
+        let (mut run, [(block, proof)]) =
+            HeldSyncRun::<H>::start::<1>(&mut context, "archive-stop").await;
+        let mailbox = &mut run.marshal.mailbox;
+        assert!(mailbox.verified(proof.round(), block.into()).await);
+        run.archives.arm();
+        let sync = next_pending_sync(&run.archives);
+        H::report_finalization(mailbox, proof).await;
+        sync.blocked.await.unwrap();
+        assert_eq!(
+            mailbox.get_processed().await,
+            Some(Processed::Block(Height::zero()))
+        );
+
+        // Signal shutdown in the same turn as the error, before the actor can poll again.
+        if failed {
+            sync.release
+                .send(Err(commonware_runtime::Error::WriteFailed))
+                .unwrap();
+        }
+        context.child("stop").stop(0, None).await.unwrap();
+        let result = run.marshal.handle.await;
+        if failed {
+            assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
+        } else {
+            result.expect("a pending archive write must not prevent shutdown");
+        }
+        assert!(run.application.pending_ack_heights().is_empty());
+    });
+}
+
 /// A peer can answer after a local candidate reaches the verified archive. Only an exact
 /// match can cover the reply, and its write may still be in flight.
 pub fn late_notarized_reply_reuses_verified_block<H: TestHarness>() {

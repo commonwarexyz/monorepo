@@ -594,6 +594,7 @@ where
     }
 
     /// Wait for the certificate to be durable before returning the cache.
+    #[cfg(test)]
     pub(crate) async fn put_finalization(
         self,
         round: Round,
