@@ -395,25 +395,26 @@ impl<V: Variant> IndexedClaims<V> {
     /// Returns the indexed pending claims together with the indices of structurally invalid claims
     /// (and cancelled claims with non-zero signatures).
     fn prepare(claims: &[Claim<'_, V>], strategy: &impl Strategy) -> (Self, Vec<usize>) {
-        let term_count: usize = claims.iter().map(|claim| claim.terms.len()).sum();
-        // Keys repeat across claims (committee members sign many claims), so distinct keys are
-        // usually bounded by the larger of the claim count and the widest claim.
-        let widest = claims.iter().map(|claim| claim.terms.len()).max();
-        let public_bound = widest.map_or(0, |widest| widest.max(claims.len()).min(term_count));
+        // Claims can borrow the same terms. Reserve for a typical roster and grow
+        // the signer index only as validated groups are retained.
+        let public_bound = claims
+            .iter()
+            .map(|claim| claim.terms.len())
+            .fold(claims.len(), usize::max);
 
         let mut invalid = Vec::new();
         let mut indices = Vec::with_capacity(claims.len());
         let mut signatures = Vec::with_capacity(claims.len());
         let mut message_indices: HashMap<(&[u8], &[u8]), usize, RandomState> =
-            HashMap::with_capacity_and_hasher(claims.len().min(term_count), RandomState::default());
-        let mut messages: Vec<(&[u8], &[u8])> = Vec::with_capacity(claims.len().min(term_count));
+            HashMap::with_capacity_and_hasher(claims.len(), RandomState::default());
+        let mut messages: Vec<(&[u8], &[u8])> = Vec::with_capacity(claims.len());
         let mut public_indices: HashMap<V::Public, usize, RandomState> =
             HashMap::with_capacity_and_hasher(public_bound, RandomState::default());
         let mut publics = Vec::with_capacity(public_bound);
         let mut public_seen = Vec::with_capacity(public_bound);
         let mut groups = Vec::with_capacity(claims.len());
         let mut group_offsets = Vec::with_capacity(claims.len() + 1);
-        let mut group_publics = Vec::with_capacity(term_count);
+        let mut group_publics = Vec::with_capacity(claims.len());
         let mut group_public_offsets = Vec::with_capacity(claims.len() + 1);
         group_offsets.push(0);
         group_public_offsets.push(0);
@@ -586,7 +587,7 @@ impl<V: Variant> IndexedClaims<V> {
         };
 
         // Fast path: check the whole batch before materializing per-claim scaled signatures.
-        if self.verify_batch(batch, &mut state, scalars, strategy) {
+        if self.verify_batch(batch, active_publics, &mut state, scalars, strategy) {
             return Vec::new();
         }
 
@@ -602,21 +603,7 @@ impl<V: Variant> IndexedClaims<V> {
             let signature = signatures[range.clone()]
                 .iter()
                 .fold(V::Signature::zero(), |sum, signature| sum + signature);
-            let group_range = self.group_offsets[range.start]..self.group_offsets[range.end];
-            let pk_range = self.group_public_offsets[group_range.start]
-                ..self.group_public_offsets[group_range.end];
-            let publics = state
-                .scratch
-                .count_distinct(self.group_publics[pk_range].iter().copied());
-            let messages = state
-                .scratch
-                .count_distinct(self.groups[group_range].iter().map(|&(message, _)| message));
-            let grouping = match publics.cmp(&messages) {
-                Ordering::Less => Grouping::ByPublic,
-                Ordering::Greater => Grouping::ByMessage,
-                Ordering::Equal => batch,
-            };
-            self.verify_range(grouping, range, &signature, &mut state, scalars, strategy)
+            self.verify_range(batch, range, &signature, &mut state, scalars, strategy)
         })
         .collect()
     }
@@ -625,6 +612,7 @@ impl<V: Variant> IndexedClaims<V> {
     fn verify_batch(
         &self,
         grouping: Grouping,
+        active_publics: usize,
         state: &mut VerifyState<V>,
         scalars: &[SmallScalar],
         strategy: &impl Strategy,
@@ -670,8 +658,12 @@ impl<V: Variant> IndexedClaims<V> {
                         )
                     },
                 );
-                let (publics, hms) =
-                    self.group_by_public(0..self.groups.len(), scaled, &mut state.scratch);
+                let (publics, hms) = self.group_by_public(
+                    0..self.groups.len(),
+                    active_publics,
+                    scaled,
+                    &mut state.scratch,
+                );
                 V::verify_pairing_product(&publics, &hms, &combined, strategy).is_ok()
             }
         }
@@ -681,12 +673,13 @@ impl<V: Variant> IndexedClaims<V> {
     fn group_by_public(
         &self,
         group_range: Range<usize>,
+        active_publics: usize,
         scaled: &[V::Signature],
         scratch: &mut DenseMap,
     ) -> (Vec<V::Public>, Vec<V::Signature>) {
         let epoch = scratch.next_gen();
-        let mut publics = Vec::with_capacity(self.publics.len());
-        let mut hms = Vec::with_capacity(self.publics.len());
+        let mut publics = Vec::with_capacity(active_publics);
+        let mut hms = Vec::with_capacity(active_publics);
         for (group, &point) in group_range.zip(scaled) {
             let pk_range = self.group_public_offsets[group]..self.group_public_offsets[group + 1];
             for &public in &self.group_publics[pk_range] {
@@ -704,10 +697,10 @@ impl<V: Variant> IndexedClaims<V> {
     }
 
     /// Returns whether `signature` matches the product of pairings over the claims in `claims`,
-    /// grouped as `grouping`.
+    /// breaking ties in favor of the full batch grouping.
     fn verify_range(
         &self,
-        grouping: Grouping,
+        on_tie: Grouping,
         claims: Range<usize>,
         signature: &V::Signature,
         state: &mut VerifyState<V>,
@@ -715,6 +708,21 @@ impl<V: Variant> IndexedClaims<V> {
         strategy: &impl Strategy,
     ) -> bool {
         let group_range = self.group_offsets[claims.start]..self.group_offsets[claims.end];
+        let pk_range = self.group_public_offsets[group_range.start]
+            ..self.group_public_offsets[group_range.end];
+        let public_count = state
+            .scratch
+            .count_distinct(self.group_publics[pk_range].iter().copied());
+        let message_count = state.scratch.count_distinct(
+            self.groups[group_range.clone()]
+                .iter()
+                .map(|&(message, _)| message),
+        );
+        let grouping = match public_count.cmp(&message_count) {
+            Ordering::Less => Grouping::ByPublic,
+            Ordering::Greater => Grouping::ByMessage,
+            Ordering::Equal => on_tie,
+        };
         let (publics, hms) = match grouping {
             Grouping::ByPublic => {
                 let scaled = state.weights.by_public.scale(
@@ -724,7 +732,7 @@ impl<V: Variant> IndexedClaims<V> {
                     |group| self.hms[self.groups[group].0],
                     strategy,
                 );
-                self.group_by_public(group_range, scaled, &mut state.scratch)
+                self.group_by_public(group_range, public_count, scaled, &mut state.scratch)
             }
             Grouping::ByMessage => {
                 let scaled = state.weights.by_message.scale(
@@ -735,9 +743,8 @@ impl<V: Variant> IndexedClaims<V> {
                     strategy,
                 );
                 let epoch = state.scratch.next_gen();
-                let cap = self.hms.len().min(group_range.len());
-                let mut publics = Vec::with_capacity(cap);
-                let mut hms = Vec::with_capacity(cap);
+                let mut publics = Vec::with_capacity(message_count);
+                let mut hms = Vec::with_capacity(message_count);
                 for (&(message, _), &point) in self.groups[group_range].iter().zip(scaled) {
                     if state.scratch.stamp[message] != epoch {
                         state.scratch.stamp[message] = epoch;
@@ -1313,6 +1320,20 @@ mod tests {
             verify_claims(&mut rng, &borrowed, &Sequential),
             (0..claim_count).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn rejected_claims_sharing_terms_do_not_reserve_every_signer() {
+        let (_, public) = keypair::<_, MinPk>(&mut test_rng());
+        let terms = vec![term::<MinPk>(public, b"duplicate"); 256];
+        let claim = Claim::<MinPk> {
+            signature: <MinPk as Variant>::Signature::generator(),
+            terms: &terms,
+        };
+        let claims = vec![claim; 64];
+        let (indexed, invalid) = IndexedClaims::prepare(&claims, &Sequential);
+        assert_eq!(invalid.len(), claims.len());
+        assert!(indexed.group_publics.capacity() <= claims.len());
     }
 
     #[test]
