@@ -383,6 +383,9 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
+    ///
+    /// Equal signatures must verify identically for the same key and subject.
+    /// A scheme that lists signatures can skip a signature equal to a verified one.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
     /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
@@ -622,6 +625,7 @@ where
 /// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
 /// Schemes use it only to skip work (see [`Aggregator`]).
 #[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Debug)]
 pub struct Term<'a, S: Scheme, D: Digest> {
     /// Index of the signer inside the participant set.
     pub signer: Participant,
@@ -632,30 +636,9 @@ pub struct Term<'a, S: Scheme, D: Digest> {
     pub known: Option<&'a Attestation<S>>,
 }
 
-#[commonware_macros::stability(ALPHA)]
-impl<S: Scheme, D: Digest> Clone for Term<'_, S, D> {
-    fn clone(&self) -> Self {
-        Self {
-            signer: self.signer,
-            subject: self.subject.clone(),
-            known: self.known,
-        }
-    }
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<S: Scheme, D: Digest> Debug for Term<'_, S, D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Term")
-            .field("signer", &self.signer)
-            .field("subject", &self.subject)
-            .field("known", &self.known)
-            .finish()
-    }
-}
-
 /// An attestation or aggregate to verify with [`Aggregator::verify_aggregates`].
 #[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Debug)]
 pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
     /// A standalone attestation. Its signature is always checked.
     Attestation {
@@ -671,43 +654,6 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
         /// Aggregate to verify.
         aggregate: &'i S::Aggregate,
     },
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<S: Aggregator, D: Digest> Clone for Claim<'_, '_, S, D> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::Attestation {
-                subject,
-                attestation,
-            } => Self::Attestation {
-                subject: subject.clone(),
-                attestation,
-            },
-            Self::Aggregate { terms, aggregate } => Self::Aggregate { terms, aggregate },
-        }
-    }
-}
-
-#[commonware_macros::stability(ALPHA)]
-impl<S: Aggregator, D: Digest> Debug for Claim<'_, '_, S, D> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Attestation {
-                subject,
-                attestation,
-            } => f
-                .debug_struct("Attestation")
-                .field("subject", subject)
-                .field("attestation", attestation)
-                .finish(),
-            Self::Aggregate { terms, aggregate } => f
-                .debug_struct("Aggregate")
-                .field("terms", terms)
-                .field("aggregate", aggregate)
-                .finish(),
-        }
-    }
 }
 
 /// A [`Scheme`] that aggregates attestations over different subjects.
@@ -734,10 +680,14 @@ impl<S: Aggregator, D: Digest> Debug for Claim<'_, '_, S, D> {
 /// verifying a listed signature equal to the known one and verify any other. A claim whose
 /// known attestation names another signer or carries a malformed signature is invalid.
 ///
-/// Schemes trust known attestations, so callers must attach only attestations they verified for
-/// this exact scheme configuration (derived namespace and participant-to-key mapping), signer,
-/// and subject. Under that condition a verdict does not depend on which terms carry one: a
-/// known attestation saves work but never makes an invalid claim valid.
+/// Verifying an additive aggregate authenticates the combined equation. Errors in the
+/// individual inputs to [`aggregate`](Self::aggregate) can cancel, so verify each input
+/// independently before reusing it as [`Term::known`]. The verdict must be the same
+/// for every subset of verified inputs.
+///
+/// A scheme may exclude the identity from its aggregate encoding even when valid
+/// signatures cancel. This restriction applies to the original aggregate. Subtracting
+/// known attestations can legitimately leave an identity remainder.
 ///
 /// # Example
 ///
@@ -829,14 +779,10 @@ pub trait Aggregator: Scheme {
     /// Verifies attestations and aggregates, possibly over many subjects, and returns one verdict
     /// per claim in input order.
     ///
-    /// An attestation claim is valid if its signature is valid for its signer and subject. An
-    /// aggregate claim is valid if it has at least one term, its terms name distinct participants,
-    /// and its aggregate combines a valid signature for every term (see the [trait
-    /// documentation](Aggregator) for known attestations). Claims are independent: an invalid claim
-    /// never fails a valid one. Empty input returns an empty result.
-    ///
-    /// Batchable schemes check every claim with one randomly weighted batch and bisect on failure.
-    /// Other schemes verify each claim individually.
+    /// An attestation must verify for its signer and subject. An aggregate must cover
+    /// at least one term, name distinct participants and satisfy the scheme's aggregate
+    /// verification rules (see [`Aggregator`]). An invalid claim must never cause a
+    /// valid claim to fail. Empty input returns an empty result.
     fn verify_aggregates<R, D>(
         &self,
         rng: &mut R,
@@ -921,6 +867,8 @@ where
                 return false;
             }
             for (term, listed) in terms.iter().zip(*aggregate) {
+                // Decode both signatures before comparing them. Equal deferred bytes
+                // can represent the same malformed signature.
                 let Some(signature) = listed.get() else {
                     return false;
                 };

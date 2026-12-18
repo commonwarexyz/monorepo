@@ -268,7 +268,7 @@ where
         return invalid;
     }
 
-    // Draw scalars before parallel work so RNG consumption is independent of the strategy.
+    // Assign weights in pending claim order, independent of the execution strategy.
     let scalars = if indexed.signatures.len() == 1 {
         Vec::new()
     } else {
@@ -289,9 +289,8 @@ where
 /// indices `group_publics[group_public_offsets[g]..group_public_offsets[g + 1]]`. Both groupings
 /// therefore scale at most one point per `(claim, message group)`.
 ///
-/// `publics` is append-only during indexing so each key is hashed at most once; keys from rejected
-/// or cancelled claims may remain in `publics` without appearing in `group_publics`, and every
-/// grouping decision and pairing considers only keys present in `group_publics`.
+/// Each distinct key has one slot in `publics`. Indexing hashes the key on every lookup.
+/// Bisection uses only the indices in `group_publics`, excluding rejected and cancelled terms.
 #[stability(ALPHA)]
 struct IndexedClaims<V: Variant> {
     /// Input index of each pending claim.
@@ -389,8 +388,7 @@ impl<V: Variant> VerifyState<V> {
 
 #[stability(ALPHA)]
 impl<V: Variant> IndexedClaims<V> {
-    /// Validates and indexes `claims` in one pass, hashing each public key once and hashing each
-    /// distinct active message once.
+    /// Indexes signing keys and hashes each distinct active message to the group once.
     ///
     /// Returns the indexed pending claims together with the indices of structurally invalid claims
     /// (and cancelled claims with non-zero signatures).
@@ -451,6 +449,7 @@ impl<V: Variant> IndexedClaims<V> {
                     indices.push(index);
                 }
                 terms => {
+                    // Zero marks unseen keys. Each claim gets a fresh nonzero stamp.
                     let stamp = index + 1;
                     scratch_pks.clear();
                     scratch_pks.reserve(terms.len());
@@ -478,6 +477,8 @@ impl<V: Variant> IndexedClaims<V> {
                         continue;
                     }
 
+                    // Each run signs one exact (namespace, message) pair. Its keys
+                    // can be summed before pairing with the shared message hash.
                     scratch_pks.sort_unstable_by(|&(left, _), &(right, _)| {
                         (terms[left].namespace, terms[left].message)
                             .cmp(&(terms[right].namespace, terms[right].message))
@@ -504,6 +505,7 @@ impl<V: Variant> IndexedClaims<V> {
                         run_start = run_end;
                     }
 
+                    // If all groups cancel, only an identity remainder can match.
                     if scratch_groups.is_empty() {
                         if claim.signature != V::Signature::zero() {
                             invalid.push(index);
@@ -563,9 +565,9 @@ impl<V: Variant> IndexedClaims<V> {
 
     /// Verifies the claims and returns the positions of invalid claims.
     ///
-    /// Fast path computes pairing inputs with one MSM per distinct key of the chosen grouping and
-    /// avoids filling per-entry caches unless bisection is needed. Bisection reuses the batch's
-    /// scalars and regroups each checked range using dense index scratch.
+    /// The full batch reduces each bucket with a multiplication or MSM. When grouping
+    /// by public key with shared messages, it instead caches one scaled hash per claim
+    /// and message group and adds it to every contributing key's bucket.
     fn verify(&self, scalars: &[SmallScalar], strategy: &impl Strategy) -> Vec<usize> {
         let claims = self.signatures.len();
         if claims == 1 {

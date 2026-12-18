@@ -378,8 +378,9 @@ impl<P: Array, V: Variant, N: Namespace> Generic<P, V, N> {
 
     /// Verifies attestations and aggregates over any subjects, returning one verdict per claim.
     ///
-    /// Known terms are subtracted from their aggregate before the batch, so they cost no
-    /// pairing.
+    /// Multisig rejects an identity aggregate, even if opposite keys signed the same
+    /// message. Subtracting known signatures saves pairings and may leave an identity
+    /// remainder when all remaining message groups cancel.
     #[commonware_macros::stability(ALPHA)]
     pub fn verify_aggregates<'a, S, R, D>(
         &self,
