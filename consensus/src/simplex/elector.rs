@@ -6,7 +6,7 @@
 //! # Built-in Electors
 //!
 //! - [`RoundRobin`]/[`RoundRobinElector`]: Deterministic rotation through participants
-//!   based on view number. Optionally shuffled using a seed. Works with any signing scheme.
+//!   based on view number. Optionally shuffled using a seed. Works with any roster.
 //!
 //! - [`Random`]/[`RandomElector`]: Uses randomness derived from BLS threshold VRF signatures
 //!   for unpredictable leader selection. Falls back to round-robin for the first view
@@ -42,7 +42,7 @@ use commonware_codec::Encode;
 use commonware_cryptography::{
     Hasher, Sha256,
     bls12381::primitives::variant::Variant,
-    certificate::{Scheme, Verifier},
+    certificate::{Roster, Scheme, Verifier},
 };
 use commonware_utils::{Array, NonZeroDuration, Widen, modulo, ordered::Set};
 use std::{
@@ -65,7 +65,7 @@ use std::{
 /// This is stronger than returning the same output for identical inputs because
 /// honest participants may call [`Elector::elect`] with different certificates for
 /// the same round. See [`Elector`] for the certificate handling requirements.
-pub trait Config<S: Scheme>: Clone + Send + 'static {
+pub trait Config<S: Roster>: Clone + Send + 'static {
     /// The initialized elector type.
     type Elector: Elector<S>;
 
@@ -278,7 +278,7 @@ pub type Input<'a, S, E> =
 /// recovered threshold seed signature, which is independent of vote type and quorum
 /// subset for a given round. [`Random`] does not support `term_length > 1` because
 /// certificates from different views carry different seed signatures.
-pub trait Elector<S: Scheme>: Clone + Send + 'static {
+pub trait Elector<S: Verifier>: Clone + Send + 'static {
     /// Whether [`Self::elect`] derives leaders from the unlocking certificate ([`Dynamic`])
     /// or from a schedule fixed when the elector is built ([`Scheduled`]).
     type Mode: Mode;
@@ -314,7 +314,7 @@ pub trait Elector<S: Scheme>: Clone + Send + 'static {
 /// stable-leader term containing the view.
 /// The rotation order can be shuffled at construction using a seed.
 ///
-/// Works with any signing scheme.
+/// Works with any [`Roster`].
 #[derive(Debug, Default)]
 pub struct RoundRobin<H: Hasher = Sha256> {
     seed: Option<Vec<u8>>,
@@ -368,7 +368,7 @@ impl<H: Hasher> RoundRobin<H> {
     }
 }
 
-impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
+impl<S: Roster, H: Hasher> Config<S> for RoundRobin<H> {
     type Elector = RoundRobinElector<S>;
 
     fn build(self, participants: &Set<S::Name>) -> RoundRobinElector<S> {
@@ -394,13 +394,13 @@ impl<S: Scheme, H: Hasher> Config<S> for RoundRobin<H> {
 ///
 /// Created via [`RoundRobin::build`].
 #[derive(Clone, Debug)]
-pub struct RoundRobinElector<S: Scheme> {
+pub struct RoundRobinElector<S: Verifier> {
     permutation: Vec<Participant>,
     terms: Terms,
     _phantom: PhantomData<S>,
 }
 
-impl<S: Scheme> Elector<S> for RoundRobinElector<S> {
+impl<S: Verifier> Elector<S> for RoundRobinElector<S> {
     type Mode = Scheduled;
 
     fn terms(&self) -> Terms {

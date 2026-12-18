@@ -1293,9 +1293,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
 
     /// Reports a certificate of consensus.
     ///
-    /// A marshal on the scheme of its engine is that engine's [Reporter] and receives the
-    /// certificates through it. A marshal on a type that only verifies cannot name the activity
-    /// of an engine, so it takes the certificates here.
+    /// A mailbox on a signing scheme implements [Reporter] for signed [Activity]. A certificate-only
+    /// reporter forwards [`CertificateActivity`] here. If you use a Marshal application wrapper,
+    /// call the wrapper's `report_certificate` so that it releases its gates.
     pub fn report_certificate(
         &mut self,
         activity: CertificateActivity<S, V::Commitment>,
