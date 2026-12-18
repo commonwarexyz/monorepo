@@ -23,7 +23,8 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, EncodeSize as _, Error as CodecError, FixedSize, Read, ReadExt as _, Write,
 };
-use commonware_cryptography::{Digest, Hasher, crc32};
+use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography_crc as crc32;
 use commonware_storage::{Context, journal::segmented::oversized::Record};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
