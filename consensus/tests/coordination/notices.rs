@@ -20,7 +20,7 @@ use commonware_utils::{
 use futures::{StreamExt as _, stream};
 use std::{
     convert::Infallible,
-    future::ready,
+    future::{pending, ready},
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
@@ -51,6 +51,11 @@ impl driver::Archive<Scheme, Digest> for NotifyingArchive<'_> {
 
 #[test]
 fn conflicting_execution_during_the_final_commit_prevents_completion() {
+    check_final_commit(false);
+    check_final_commit(true);
+}
+
+fn check_final_commit(delay_notice: bool) {
     runner().start(|mut context| async move {
         let committee = bls12381_threshold::fixture::<MinSig, _>(&mut context, EXACT, 4);
         let peers = &committee.participants[..2];
@@ -68,6 +73,13 @@ fn conflicting_execution_during_the_final_commit_prevents_completion() {
 
         let available = AtomicBool::new(false);
         let (sender, notices) = ring::channel(NZUsize!(1));
+        // A delayed notice leaves only the post-commit digest check to catch the conflict.
+        let notices = notices.then(move |height| async move {
+            if delay_notice {
+                pending::<()>().await;
+            }
+            height
+        });
         let archive = NotifyingArchive {
             archive: client.archive,
             available: &available,
