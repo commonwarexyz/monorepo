@@ -2830,7 +2830,7 @@ where
     /// `source` supplies under the [`Candidates`] contract.
     pub(crate) async fn walk_floor_and_merkleize<T: Candidates<F>, P>(
         self,
-        staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
+        mut staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
         source: T,
         policy: &mut P,
     ) -> MerkleizeResult<F, H, update::Ordered<K, V>, S>
@@ -2839,12 +2839,67 @@ where
     {
         let Self {
             db,
-            mut mutations,
+            mutations,
             metadata,
             merkleizer: m,
             prefetched,
         } = self;
 
+        // Ordered deletes also record a mutation to find their predecessors. With no
+        // mutations, every staged write replaces an existing value, so its cached
+        // successor is still correct. The floor walk handles any later evictions.
+        let mut walked = if mutations.is_empty() {
+            db.strategy()
+                .sort_unstable_by(&mut staged_updates, |a, b| a.0.cmp(&b.0));
+            let mut walked = Walked::new(m.base_state.size, staged_updates.len());
+            for (key, sloc, next_key, value) in staged_updates {
+                let value = value.expect("a staged delete also records a mutation");
+                walked.push_update(
+                    update::Ordered {
+                        key,
+                        value,
+                        next_key,
+                    },
+                    sloc.superseded(m.db_state.size),
+                );
+            }
+            walked
+        } else {
+            Self::merge_writes(&m, db, mutations, staged_updates).await?
+        };
+
+        // Database locations superseded by this batch, which the floor walk sorts itself. The walk
+        // appends one location.
+        let mut superseded_locs = Vec::with_capacity(walked.diff.len() + 1);
+        superseded_locs.extend(
+            walked
+                .diff
+                .iter()
+                .filter_map(|(_, entry)| entry.base_old_loc()),
+        );
+
+        // Remaining phases: floor walk, its decisions and link repairs, Commit, journal, diff
+        // merge.
+        let (floor, decided) = m
+            .walk(&mut walked, superseded_locs, policy, prefetched, source, db)
+            .await?;
+        let decided = m.repair_links(&walked, decided, db).await?;
+        walked.ops.reserve(decided.len() + 1);
+        walked.floor_diff.reserve(decided.len());
+        for decided in decided {
+            m.emit(&mut walked, decided);
+        }
+        m.finish(walked, floor, metadata, db).await
+    }
+
+    /// Resolve mutations and repair the links affected by creates and deletes.
+    #[allow(clippy::type_complexity)]
+    async fn merge_writes(
+        m: &Merkleizer<F, H, update::Ordered<K, V>, S>,
+        db: Compatible<'_, Db<F, E, C, I, H, update::Ordered<K, V>, S, N>>,
+        mut mutations: BTreeMap<K, Option<V::Value>>,
+        staged_updates: StagedUpdates<F, update::Ordered<K, V>>,
+    ) -> Result<Walked<F, update::Ordered<K, V>>, crate::qmdb::Error<F>> {
         // Resolve existing keys. Staged records already resolved their exact locations, so those
         // need no read. Other locations in their buckets still hold collision siblings.
         let mut locations = m.gather_existing_locations(&mutations, db);
@@ -3065,31 +3120,7 @@ where
             }
         }
 
-        // Release the candidate keys and values before the remaining phases run.
-        drop(neighbors);
-
-        // Database locations superseded by this batch, which the floor walk sorts itself. The walk
-        // appends one location.
-        let mut superseded_locs = Vec::with_capacity(walked.diff.len() + 1);
-        superseded_locs.extend(
-            walked
-                .diff
-                .iter()
-                .filter_map(|(_, entry)| entry.base_old_loc()),
-        );
-
-        // Remaining phases: floor walk, its decisions and link repairs, Commit, journal, diff
-        // merge.
-        let (floor, decided) = m
-            .walk(&mut walked, superseded_locs, policy, prefetched, source, db)
-            .await?;
-        let decided = m.repair_links(&walked, decided, db).await?;
-        walked.ops.reserve(decided.len() + 1);
-        walked.floor_diff.reserve(decided.len());
-        for decided in decided {
-            m.emit(&mut walked, decided);
-        }
-        m.finish(walked, floor, metadata, db).await
+        Ok(walked)
     }
 }
 
@@ -9562,6 +9593,39 @@ pub(crate) mod tests {
                                 .as_ref()
                                 .map_or_else(|| db.new_batch(), |p| p.new_batch())
                         };
+
+                        // The last put wins over the delete of a0, leaving only replacements.
+                        // The full walk evicts a0's successor and the last key and replaces b0.
+                        // Compare with explicit writes under the same policy.
+                        for entries in [1, 5, usize::MAX] {
+                            let keys = [&b0, &a0, &c1, &a0];
+                            let slots = vec![
+                                Slot::Put(value(103)),
+                                Slot::Delete,
+                                Slot::Put(value(104)),
+                                Slot::Put(value(105)),
+                            ];
+                            let (staged, _) = start().stage(&keys, &db).await.unwrap();
+                            let mut policy = Script::new(entries, u64::MAX, choose);
+                            let staged = staged
+                                .merkleize_with(slots, Vec::new(), &db, &mut policy)
+                                .await
+                                .unwrap();
+                            let mut twin = Script::new(entries, u64::MAX, choose);
+                            let written = start()
+                                .write(a0, Some(value(105)))
+                                .write(b0, Some(value(103)))
+                                .write(c1, Some(value(104)))
+                                .merkleize_with(&db, &mut twin)
+                                .await
+                                .unwrap();
+                            assert_eq!(policy.visited, twin.visited);
+                            assert_eq!(staged.root(), written.root());
+                            assert_eq!(
+                                staged.bounds().inactivity_floor,
+                                written.bounds().inactivity_floor
+                            );
+                        }
 
                         // Stage an update of a0, which collides with the evicted a1, and a delete
                         // of c0, whose predecessor bucket holds the replaced b0 and the evicted b1.
