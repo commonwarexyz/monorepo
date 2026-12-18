@@ -1893,11 +1893,11 @@ commonware_macros::stability_scope!(BETA, cfg(any(feature = "std", test)) {
         /// `futures::executor::block_on` panics if a nested job calls it on a thread that is
         /// already inside it.
         ///
-        /// An offloaded job's overhead is the caller's submission inside `spawn` plus its wait,
-        /// from the returned future's first poll until a poll observes the result, less whatever
-        /// of the job's wall time remained at that first poll. The job is taken to start when it
-        /// was queued, so work the caller finishes before that first poll overlaps the job, while
-        /// work it interleaves with polling, as `join!` does, counts as waiting.
+        /// An offloaded job's overhead is the caller's submission inside `spawn` plus the part of
+        /// its wait, from the returned future's first poll until a poll observes the result, beyond
+        /// whatever of the job's wall time remained at that first poll. The job is taken to start
+        /// when it was queued, so work the caller finishes before that first poll overlaps the job,
+        /// while work it interleaves with polling, as `join!` does, counts as waiting.
         #[track_caller]
         fn spawn<F, T>(
             &self,

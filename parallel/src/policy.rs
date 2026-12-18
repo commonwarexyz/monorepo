@@ -52,11 +52,11 @@
 //! # Spawned jobs
 //!
 //! A spawned job compares its estimated wall time against the overhead of offloading it: the
-//! caller's submission plus its wait, from the future's first poll until a poll observes the
-//! result, less whatever of the job's wall time remained at that first poll. The job is taken to
-//! start when it was queued, so work the caller finishes before its first poll overlaps the job.
-//! Callers outside the pool share one hand-off overhead estimate and cadence. A worker's round trip
-//! is not a hand-off, so workers keep their own.
+//! caller's submission plus the part of its wait, from the future's first poll until a poll
+//! observes the result, beyond whatever of the job's wall time remained at that first poll. The job
+//! is taken to start when it was queued, so work the caller finishes before its first poll overlaps
+//! the job. Callers outside the pool share one hand-off overhead estimate and cadence. A worker's
+//! round trip is not a hand-off, so workers keep their own.
 //!
 //! While an entry is unseeded, one in-flight call per resample interval measures the initial
 //! round trip so a concurrent cold burst does not seed the overhead estimate with its own queue
@@ -1212,11 +1212,11 @@ pub(super) struct InFlightGuard {
 ///
 /// The policy prefers inline only when the job's estimated wall time is no greater than both the
 /// caller's overhead EWMA and [`SPAWN_INLINE_BUDGET_NS`]. Each overhead sample is the caller's
-/// submission plus its wait, from the future's first poll until a poll observed the result, less
-/// whatever of the job's wall time remained at that first poll, taking the job to start when it was
-/// queued. For a caller that polls at once, that covers channel setup, queueing, worker wake,
-/// result send, task wake, and the observing poll. A result already waiting at the first poll
-/// costs only the submission.
+/// submission plus the part of its wait, from the future's first poll until a poll observed the
+/// result, beyond whatever of the job's wall time remained at that first poll, taking the job to
+/// start when it was queued. For a caller that polls at once, that covers channel setup, queueing,
+/// worker wake, result send, task wake, and the observing poll. A result already waiting at the
+/// first poll costs only the submission.
 ///
 /// A caller that first polls the future beside other work, as `join!` or `select!` can, counts
 /// that work as waiting. That biases the decision toward inline. The budget limits the estimated
@@ -1232,8 +1232,8 @@ struct SpawnEntry {
     /// Descendant placement, chosen and trained only by admitted external roots on grouped pools.
     placement: Choice,
     /// The hand-off overhead of a job offloaded from outside the pool: the caller's submission plus
-    /// its wait, from the future's first poll to the observed result, less whatever of the job's
-    /// wall time remained at that first poll.
+    /// the part of its wait, from the future's first poll to the observed result, beyond whatever
+    /// of the job's wall time remained at that first poll.
     overhead_ns: Estimate,
     /// The job's own wall time on a pool worker.
     job_ns: Estimate,
