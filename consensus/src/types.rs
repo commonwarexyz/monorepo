@@ -1053,6 +1053,8 @@ pub mod coding {
             .expect("fields are validated on decode and typed construction")
         }
 
+        /// A digest's byte view can differ from its wire encoding. The codec must
+        /// write exactly `T::SIZE` bytes even when the slot is wider.
         fn write_field<T: EncodeFixed>(slot: &mut [u8], value: &T) {
             let mut out = &mut slot[..T::SIZE];
             value.write(&mut out);
@@ -1197,7 +1199,7 @@ pub mod coding {
         ) -> Self {
             const { Self::assert_layout() };
 
-            // The codec can differ from the digest's byte view. Leave unused bytes zero.
+            // Short digest encodings need zero padding.
             let mut buf = [0u8; COMMITMENT_SIZE];
             Self::write_field(&mut buf[Self::BLOCK_OFFSET..Self::ROOT_OFFSET], &block);
             Self::write_field(&mut buf[Self::ROOT_OFFSET..Self::CONTEXT_OFFSET], &root);
