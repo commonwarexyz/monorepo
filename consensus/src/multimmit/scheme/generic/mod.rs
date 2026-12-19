@@ -28,6 +28,8 @@ mod batch;
 mod checks;
 mod closing;
 #[cfg(not(target_arch = "wasm32"))]
+mod refresh;
+#[cfg(not(target_arch = "wasm32"))]
 mod sign;
 mod transcript;
 

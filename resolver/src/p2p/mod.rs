@@ -240,6 +240,8 @@
 //! depends on the rate-limiting configuration of the underlying P2P network.
 
 use bytes::Bytes;
+#[commonware_macros::stability(ALPHA)]
+use commonware_codec::{DecodeExt as _, Input};
 use commonware_utils::{Span, channel::oneshot};
 
 mod config;
@@ -257,6 +259,20 @@ pub use wire::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD, max_message_size};
 
 #[cfg(feature = "mocks")]
 pub mod mocks;
+
+/// Returns the untrusted value of a response frame for dependency prefetch.
+/// This does not establish that a request is outstanding or the peer is its
+/// responder. The resolver still processes the complete original frame.
+#[commonware_macros::stability(ALPHA)]
+pub fn response_value(input: impl Input) -> Option<Bytes> {
+    match wire::Message::<commonware_utils::sequence::U64>::decode(input)
+        .ok()?
+        .payload
+    {
+        wire::Payload::Response(value) => Some(value),
+        _ => None,
+    }
+}
 
 /// Serves data requested by the network.
 pub trait Producer: Clone + Send + 'static {

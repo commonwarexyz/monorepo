@@ -1,0 +1,554 @@
+use super::*;
+use crate::{
+    multimmit::{
+        config::Parameters,
+        mocks::cluster::{BOUNDED_QUOTA, link_all, start_network},
+        scheme::{Scheme as _, wots_c as multi},
+        types::{Artifact, ChainId, PathLimits, TransactionBlockHeader},
+    },
+    simplex::{
+        scheme::wots_c::refresh as simplex,
+        types::{Nullify, Subject, Vote},
+    },
+    types::{Epoch, Height, Round, View},
+};
+use commonware_codec::{DecodeExt, Encode, FixedSize};
+use commonware_cryptography::{
+    Signer as _,
+    certificate::{Aggregator as _, Claim, Scheme as _, Term},
+    ed25519,
+    sha256::Digest,
+};
+use commonware_cryptography_wots_c::consensus::{Epoch2p4Roots2, Epoch2p23Roots16384};
+use commonware_p2p::{Receiver as _, Recipients, Sender as _};
+use commonware_parallel::Sequential;
+use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
+use commonware_utils::{NZUsize, Participant, TestRng, non_empty};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
+
+type P = ed25519::PublicKey;
+type E = Epoch2p4Roots2;
+type S = simplex::Scheme<P, E>;
+type M = multi::Scheme<P, E>;
+const NS: &[u8] = b"_COMMONWARE_CONSENSUS_REFRESH_TEST";
+const EPOCH: Epoch = Epoch::new(7);
+
+fn config(name: &str) -> Config {
+    Config {
+        partition: name.to_owned(),
+        capacity: NZUsize!(32),
+        retention: NZUsize!(32),
+        lease: NZUsize!(4),
+        control_reserve: 2,
+        retry: Duration::from_millis(50),
+    }
+}
+
+fn runner() -> deterministic::Runner {
+    deterministic::Runner::new(
+        deterministic::Config::new()
+            .with_seed(71)
+            .with_timeout(Some(Duration::from_secs(60))),
+    )
+}
+fn id(i: u64) -> P {
+    ed25519::PrivateKey::from_seed(i).public_key()
+}
+fn round(i: u64) -> Round {
+    Round::new(EPOCH, View::new(i))
+}
+
+#[test]
+fn refreshed_signature_and_manifest_sizes() {
+    assert_eq!(Signature::<Epoch2p23Roots16384>::SIZE, 420);
+    assert_eq!(Manifest::<Epoch2p23Roots16384>::SIZE, 270057);
+}
+
+#[test]
+fn missed_announcement_repairs_from_sender_after_two_rollovers() {
+    runner().start(|mut ctx| async move {
+        let a = id(1);
+        let b = id(2);
+        let peers = vec![a.clone(), b.clone()];
+        let oracle = start_network(&ctx, peers.clone(), 32768).await;
+        let control = oracle.control(a.clone());
+        let other = oracle.control(b.clone());
+        let net = control.register(0, BOUNDED_QUOTA).await.unwrap();
+        let reader = other.register(0, BOUNDED_QUOTA).await.unwrap();
+        let (mut send, _rx) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+        let (_tx, receive) = other.register(1, BOUNDED_QUOTA).await.unwrap();
+        let key = Authority::from_seed(1);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(a.clone(), initial.registration(&key))];
+        let local = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let remote = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let (actor, _) = Actor::open(ctx.child("signer"), config("a"), local, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let signer = S::signer(session).unwrap();
+        let _run = actor.start(net);
+        let mut seen = BTreeSet::new();
+        let mut votes = Vec::new();
+        for i in 1..=36 {
+            assert!(signer.signing_ready().await);
+            let vote = Nullify::<S>::sign::<Digest>(&signer, round(i)).unwrap();
+            let signature = vote.attestation.signature.get().unwrap();
+            assert!(seen.insert((signature.forest, signature.vote.slot)));
+            assert!(vote.verify::<_, Digest>(&mut ctx, &signer, &Sequential));
+            votes.push(vote);
+        }
+        let vote = votes.pop().unwrap();
+        let signature = vote.attestation.signature.get().unwrap();
+        assert!(signer.recover_signature(signature).unwrap() >> 32 >= 2);
+        let verifier = S::verifier(remote.clone()).unwrap();
+        assert!(!remote.contains(Participant::new(0), signature.forest));
+        // Start the reader only after every relevant announcement was lost.
+        let (observer, mailbox) =
+            Actor::open(ctx.child("reader"), config("b"), remote.clone(), Sequential)
+                .await
+                .unwrap();
+        let _read = observer.start(reader);
+        let mut gate = S::votes::<Digest, _>(&mailbox, receive);
+        assert!(matches!(
+            mailbox
+                .ensure(a.clone(), Participant::new(0), signature.forest)
+                .await,
+            Err(Error::Missing(_))
+        ));
+        link_all(&oracle, &peers).await;
+        ctx.sleep(Duration::from_millis(20)).await;
+        let encoded = Vote::<S, Digest>::Nullify(vote.clone()).encode();
+        send.send(Recipients::One(b), encoded.clone(), true);
+        let (source, bytes) = gate.recv().await.unwrap();
+        assert_eq!(source, a);
+        assert_eq!(Vote::<S, Digest>::decode(bytes).unwrap().encode(), encoded);
+        assert!(remote.contains(Participant::new(0), signature.forest));
+        assert!(vote.verify::<_, Digest>(&mut ctx, &verifier, &Sequential));
+        assert!(!verifier.verify_attestation::<_, Digest>(
+            &mut ctx,
+            Subject::Nullify { round: round(10) },
+            &vote.attestation,
+            &Sequential
+        ));
+    });
+}
+
+#[test]
+fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
+    runner().start(|mut ctx| async move {
+        let name = id(17);
+        let oracle = start_network(&ctx, vec![name.clone()], 32768).await;
+        let channel = oracle
+            .control(name.clone())
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let key = Authority::from_seed(51);
+        let catalog = Catalog::new(
+            Protocol::Multimmit,
+            NS,
+            EPOCH,
+            vec![(name, initial.registration(&key))],
+        )
+        .unwrap();
+        let (actor, _) = Actor::open(ctx.child("manager"), config("multi"), catalog, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let parameters = Arc::new(
+            Parameters::new(
+                EPOCH,
+                NS,
+                1,
+                vec![Participant::new(0)],
+                PathLimits::new(2, 0),
+            )
+            .unwrap(),
+        );
+        let scheme = M::signer(&parameters, session).unwrap();
+        let _run = actor.start(channel);
+        let cancelled = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
+        drop(cancelled);
+        let handle = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
+        let header = TransactionBlockHeader::new(
+            EPOCH,
+            ChainId::new(0),
+            Height::new(1),
+            Digest([0; 32]),
+            Digest([3; 32]),
+        )
+        .unwrap();
+        let block = handle.sign_transaction_block(header.clone()).unwrap();
+        let da = handle.sign_da_vote(header).unwrap();
+        assert_eq!(block.attestation().signature.get().unwrap().vote.slot, 2);
+        assert_eq!(da.attestation().signature.get().unwrap().vote.slot, 3);
+        assert!(handle.sign_novote(round(1)).is_err());
+        let nullify = M::reserve(&scheme, 1, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .sign_nullify(round(1))
+            .unwrap();
+        assert!(scheme.verify_nullify(&mut ctx, &nullify, &Sequential));
+        assert!(scheme.verify_da_vote(&mut ctx, &da, &Sequential));
+        let mut slots = BTreeSet::new();
+        for i in 1..=20 {
+            let batch = M::reserve(&scheme, 1, true).await.unwrap().unwrap();
+            let vote = batch.sign_novote(round(i)).unwrap();
+            let attestation = vote.attestation();
+            let sig = attestation.signature.get().unwrap();
+            assert!(slots.insert((sig.forest, sig.vote.slot)));
+            let terms = [Term {
+                signer: attestation.signer,
+                subject: crate::multimmit::scheme::OrdinarySubject::novote(round(i)),
+                known: Some(attestation),
+            }];
+            let aggregate = scheme
+                .ordinary()
+                .aggregate(non_empty![attestation])
+                .unwrap();
+            let claims = [Claim::Aggregate {
+                terms: &terms,
+                aggregate: &aggregate,
+            }];
+            assert_eq!(
+                scheme
+                    .ordinary()
+                    .verify_aggregates::<_, Digest>(&mut ctx, &claims, &Sequential),
+                [true]
+            );
+            let refs = scheme
+                .references::<commonware_cryptography::Sha256>(&Artifact::NoVote(vote))
+                .unwrap();
+            assert_eq!(refs.iter().len(), 1);
+        }
+    });
+}
+
+#[test]
+fn competing_delegations_are_addressed_by_id_and_reject_wrong_context() {
+    let mut rng = TestRng::new(42);
+    let key = Authority::from_seed(22);
+    let initial = Initial::<E>::generate(&mut rng, &Sequential);
+    let roster = vec![(id(1), initial.registration(&key))];
+    let a = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+    let b = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+    let other = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+    let mut build = || {
+        Manifest::sign(
+            &key,
+            a.context,
+            Participant::new(0),
+            1,
+            Initial::<E>::generate(&mut rng, &Sequential)
+                .registration(&key)
+                .roots,
+        )
+    };
+    let first = build();
+    let second = build();
+    assert_ne!(first.id(), second.id());
+    assert!(other.import(first.id(), first.clone()).is_err());
+    assert!(a.import(first.id(), second.clone()).is_err());
+    for (catalog, left, right) in [(&a, &first, &second), (&b, &second, &first)] {
+        catalog
+            .import(left.id(), Manifest::decode(left.encode()).unwrap())
+            .unwrap();
+        catalog.import(right.id(), right.clone()).unwrap();
+        assert!(catalog.contains(Participant::new(0), left.id()));
+        assert!(catalog.contains(Participant::new(0), right.id()));
+        assert!(!catalog.contains(Participant::new(1), left.id()));
+    }
+}
+
+#[test]
+fn crash_discards_unpublished_and_unissued_keys_in_the_synced_range() {
+    let ((registration, vote), checkpoint) = runner().start_and_recover(|ctx| async move {
+        let initial = Initial::<E>::generate(&mut TestRng::new(107), &Sequential);
+        let key = Authority::from_seed(95);
+        let registration = initial.registration(&key);
+        let catalog = Catalog::new(
+            Protocol::Simplex,
+            NS,
+            EPOCH,
+            vec![(id(0), registration.clone())],
+        )
+        .unwrap();
+        let (actor, _) = Actor::open(ctx.child("writer"), config("crash"), catalog, Sequential)
+            .await
+            .unwrap();
+        let (_actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let signer = S::signer(session).unwrap();
+        let vote = Nullify::<S>::sign::<Digest>(&signer, round(1)).unwrap();
+        assert_eq!(vote.attestation.signature.get().unwrap().vote.slot, 0);
+        // Drop the second signature, and never issue the last two prepaid slots.
+        drop(Nullify::<S>::sign::<Digest>(&signer, round(2)).unwrap());
+        (registration, vote)
+    });
+    deterministic::Runner::from(checkpoint).start(|ctx| async move {
+        let catalog =
+            Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(0), registration)]).unwrap();
+        let (actor, _) = Actor::open(ctx.child("reopen"), config("crash"), catalog, Sequential)
+            .await
+            .unwrap();
+        let (_actor, session) = actor.signer(Authority::from_seed(95), None).await.unwrap();
+        let signer = S::signer(session).unwrap();
+        assert_eq!(
+            signer.recover_signature(vote.attestation.signature.get().unwrap()),
+            Some(0)
+        );
+        let fresh = Nullify::<S>::sign::<Digest>(&signer, round(3)).unwrap();
+        let mut signature = fresh.attestation.signature.get().unwrap().clone();
+        assert_eq!(signature.vote.slot, 4);
+        signature.vote.slot = 7;
+        assert!(signer.recover_signature(&signature).is_none());
+    });
+}
+
+#[test]
+fn reopening_requires_the_original_private_record_and_context() {
+    runner().start(|ctx| async move {
+        let initial = Initial::<E>::generate(&mut TestRng::new(8), &Sequential);
+        let key = Authority::from_seed(95);
+        let roster = vec![(id(1), initial.registration(&key))];
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let (actor, _) = Actor::open(ctx.child("empty"), config("bound"), catalog, Sequential)
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.signer(key.clone(), None).await,
+            Err(Error::Fenced)
+        ));
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let (actor, _) = Actor::open(ctx.child("init"), config("bound"), catalog, Sequential)
+            .await
+            .unwrap();
+        drop(actor.signer(key.clone(), Some(initial)).await.unwrap());
+        let wrong = Catalog::new(Protocol::Simplex, NS, Epoch::new(8), roster).unwrap();
+        let (actor, _) = Actor::open(ctx.child("reopen"), config("bound"), wrong, Sequential)
+            .await
+            .unwrap();
+        assert!(matches!(actor.signer(key, None).await, Err(Error::Fenced)));
+    });
+}
+
+use crate::{
+    multimmit::{
+        self,
+        mocks::{MockApplication, RecordingReporter, keys},
+        types::Activity,
+    },
+    simplex::{self as consensus_simplex, elector::RoundRobin, mocks},
+    types::ViewDelta,
+};
+use commonware_cryptography::{Sha256, certificate::Roster as _};
+use commonware_runtime::buffer::paged::{self, CacheRef};
+use commonware_utils::{NZDuration, NZU64};
+
+fn committee(
+    protocol: Protocol,
+) -> (
+    Vec<P>,
+    Vec<(P, Registration<E>)>,
+    Vec<(Authority, Initial<E>)>,
+) {
+    let mut rng = TestRng::new(57);
+    let mut peers = vec![id(1), id(2)];
+    peers.sort();
+    let mut roster = Vec::new();
+    let mut keys = Vec::new();
+    for (i, name) in peers.iter().enumerate() {
+        let key = Authority::from_seed(i as u64 + 100 * protocol as u64);
+        let initial = Initial::generate(&mut rng, &Sequential);
+        roster.push((name.clone(), initial.registration(&key)));
+        keys.push((key, initial));
+    }
+    (peers, roster, keys)
+}
+
+#[test]
+fn live_multimmit_finalizes_across_refresh_without_announcements() {
+    runner().start(|ctx| async move {
+        let (peers, roster, keys) = committee(Protocol::Multimmit);
+        let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
+        let protocol = keys::test_config(
+            EPOCH.get(),
+            NS,
+            2,
+            vec![Participant::new(0)],
+            PathLimits::new(2, 0),
+        );
+        let mut engines = Vec::new();
+        let mut reports = Vec::new();
+        for (i, (authority, initial)) in keys.into_iter().enumerate() {
+            let node = ctx.child("validator").with_attribute("node", i);
+            let control = oracle.control(peers[i].clone());
+            let planes = multimmit::Planes {
+                data: control.register(0, BOUNDED_QUOTA).await.unwrap(),
+                consensus: control.register(1, BOUNDED_QUOTA).await.unwrap(),
+                certificates: control.register(2, BOUNDED_QUOTA).await.unwrap(),
+                resolver: control.register(3, BOUNDED_QUOTA).await.unwrap(),
+            };
+            let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+            let (service, mail) = Actor::open(
+                node.child("refresh"),
+                config(&format!("forests_{i}")),
+                catalog.clone(),
+                Sequential,
+            )
+            .await
+            .unwrap();
+            let (service, session) = service.signer(authority, Some(initial)).await.unwrap();
+            service.start(control.register(4, BOUNDED_QUOTA).await.unwrap());
+            let scheme = M::signer(protocol.parameters(), session).unwrap();
+            let planes = scheme.with_refresh::<Sha256, _, _>(&mail, planes).unwrap();
+            let app = MockApplication::new();
+            let reporter = RecordingReporter::<M, Digest>::default();
+            reports.push((reporter.clone(), catalog));
+            let engine = multimmit::Engine::open(
+                node.child("engine"),
+                multimmit::Config::<Sha256, _, _, _, _, _, _, _> {
+                    scheme,
+                    protocol: protocol.clone(),
+                    tuning: multimmit::config::Tuning {
+                        production_interval: Duration::from_millis(100),
+                        ..multimmit::config::Tuning::new(Duration::from_millis(500))
+                    },
+                    automaton: app.clone(),
+                    relay: app,
+                    reporter,
+                    strategy: Sequential,
+                    critical_strategy: Sequential,
+                    blocker: control,
+                    partition_prefix: format!("engine_{i}"),
+                    page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(16)),
+                    mailbox_size: NZUsize!(128),
+                },
+            )
+            .await
+            .unwrap();
+            engines.push(engine.start(planes));
+        }
+        for engine in &mut engines {
+            engine.ready().await.unwrap();
+        }
+        // Each node can prepare its first replacement while the network is partitioned.
+        ctx.sleep(Duration::from_millis(100)).await;
+        link_all(&oracle, &peers).await;
+        for (reporter, catalog) in reports {
+            let mut offset = 0;
+            loop {
+                let events = reporter.since(offset);
+                offset += events.len();
+                if events.iter().any(|event| {
+                    matches!(event,Activity::Proven{proof,..}
+                    if proof.lqc().signature().iter().all(|signature|
+                        catalog.manifest(signature.get().unwrap().forest).is_some()))
+                }) {
+                    break;
+                }
+                ctx.sleep(Duration::from_millis(20)).await;
+            }
+        }
+        for engine in engines {
+            engine.abort();
+        }
+    });
+}
+
+#[test]
+fn live_simplex_finalizes_across_refresh() {
+    runner().start(|ctx| async move {
+        let (peers, roster, keys) = committee(Protocol::Simplex);
+        let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
+        let relay = Arc::new(mocks::relay::Relay::<Digest, _>::new());
+        let mut reporters = Vec::new();
+        for (i, (authority, initial)) in keys.into_iter().enumerate() {
+            let node = ctx.child("validator").with_attribute("node", i);
+            let control = oracle.control(peers[i].clone());
+            let (vs, vr) = control.register(0, BOUNDED_QUOTA).await.unwrap();
+            let (cs, cr) = control.register(1, BOUNDED_QUOTA).await.unwrap();
+            let (rs, rr) = control.register(2, BOUNDED_QUOTA).await.unwrap();
+            let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+            let (actor, mailbox) = Actor::open(
+                node.child("refresh"),
+                config(&format!("simplex_keys_{i}")),
+                catalog,
+                Sequential,
+            )
+            .await
+            .unwrap();
+            let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+            actor.start(control.register(3, BOUNDED_QUOTA).await.unwrap());
+            let scheme = S::signer(session).unwrap();
+            let elector = RoundRobin::<Sha256>::default();
+            let reporter = mocks::reporter::Reporter::new(
+                node.child("reports"),
+                mocks::reporter::Config {
+                    participants: scheme.participants().clone(),
+                    scheme: S::verifier(mailbox.catalog().clone()).unwrap(),
+                    elector: elector.clone(),
+                },
+            );
+            reporters.push(reporter.clone());
+            let (application, app) = mocks::application::Application::new(
+                node.child("application"),
+                mocks::application::Config::<Sha256, _> {
+                    relay: relay.clone(),
+                    me: peers[i].clone(),
+                    propose_latency: (10.0, 1.0),
+                    verify_latency: (10.0, 1.0),
+                    certify_latency: (10.0, 1.0),
+                    should_certify: mocks::application::Certifier::Always,
+                },
+            );
+            application.start();
+            let engine = consensus_simplex::Engine::new(
+                node.child("engine"),
+                consensus_simplex::Config {
+                    scheme,
+                    elector,
+                    blocker: control,
+                    automaton: app.clone(),
+                    relay: app,
+                    reporter,
+                    strategy: Sequential,
+                    partition: format!("simplex_{i}"),
+                    mailbox_size: NZUsize!(128),
+                    epoch: EPOCH,
+                    floor: consensus_simplex::Floor::Genesis(
+                        mocks::application::genesis::<Sha256>(EPOCH),
+                    ),
+                    leader_timeout: NZDuration!(Duration::from_secs(1)),
+                    certification_timeout: Duration::from_secs(2),
+                    timeout_retry: NZDuration!(Duration::from_secs(2)),
+                    fetch_timeout: NZDuration!(Duration::from_millis(500)),
+                    fetch_retry_delay: Duration::from_millis(50),
+                    view_retention: ViewDelta::new(10),
+                    skip: consensus_simplex::SkipPolicy::Disabled,
+                    views_per_section: NZU64!(8),
+                    replay_buffer: NZUsize!(65536),
+                    write_buffer: NZUsize!(65536),
+                    page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(32)),
+                    forward: consensus_simplex::ForwardPolicy::Disabled,
+                    track_historical_votes: false,
+                },
+            );
+            engine.start(
+                (vs, S::votes::<Digest, _>(&mailbox, vr)),
+                (cs, S::certificates::<Digest, _>(&mailbox, cr)),
+                (rs, S::resolver::<Digest, _>(&mailbox, rr)),
+            );
+        }
+        link_all(&oracle, &peers).await;
+        for reporter in reporters {
+            while reporter.finalizations.lock().len() < 12 {
+                ctx.sleep(Duration::from_millis(20)).await;
+            }
+            reporter.assert_no_faults();
+            reporter.assert_no_invalid();
+        }
+    });
+}

@@ -80,6 +80,8 @@ mod individual;
 pub mod ml_dsa;
 #[cfg(test)]
 mod tests;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod wots_c;
 
 #[cfg(any(test, feature = "mocks"))]
 pub use generic::SignatureVerification;
@@ -394,6 +396,18 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     ///
     /// Use fixed protocol constants so the commitment is stable across compilers and builds.
     fn write_suite_id(hasher: &mut sha256::Sha256);
+
+    /// Obtains a private signing handle for one complete authorized job. A
+    /// stateful suite can wait for prepaid capacity without occupying a CPU
+    /// worker. Returning `None` uses the caller's ordinary signing handle.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn reserve(
+        _scheme: &Generic<Self>,
+        _count: usize,
+        _control: bool,
+    ) -> impl Future<Output = Result<Option<Generic<Self>>, Error>> + Send {
+        core::future::ready(Ok(None))
+    }
 }
 
 /// A message the caller has already verified under this epoch's namespaces and keys.

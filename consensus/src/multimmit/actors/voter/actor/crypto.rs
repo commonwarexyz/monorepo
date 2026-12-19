@@ -21,7 +21,7 @@ use crate::{
     },
     types::View,
 };
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::{Digest, Hasher, certificate::Scheme as _};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
@@ -186,6 +186,10 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
+        if scheme.ordinary().is_stateful() {
+            self.sign_reserved(permit, id, generation, requests, span, root);
+            return;
+        }
         self.submit(permit, wait, span, root, move |_| {
             requests[0]
                 .sign(&scheme)
@@ -209,6 +213,10 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
+        if scheme.ordinary().is_stateful() {
+            self.sign_reserved(permit, id, generation, requests, span, root);
+            return;
+        }
         self.submit(permit, wait, span, root, move |strategy| {
             strategy
                 .try_map_collect_vec(requests.iter(), |request| request.sign(&scheme))
@@ -217,6 +225,53 @@ impl<T: VoterTypes> CryptoExecutor<T> {
                     generation,
                     artifacts,
                 })
+        });
+    }
+
+    /// A released effect already owns bounded completion space. Wait for its
+    /// whole lease before submitting any private work to the critical pool.
+    fn sign_reserved(
+        &mut self,
+        permit: TaskPermit,
+        id: EffectId,
+        generation: Generation,
+        requests: Arc<[SignRequest<T::Scheme, DigestOf<T>>]>,
+        span: Span,
+        root: &Span,
+    ) {
+        let scheme = self.scheme.clone();
+        let strategy = self.critical.clone();
+        let root = root.clone();
+        self.pool.push(async move {
+            let control = requests.iter().all(|r| r.consensus_view().is_some());
+            let (span, outcome) = match T::Scheme::reserve(&scheme, requests.len(), control).await {
+                Ok(Some(batch)) => {
+                    offload(strategy, requests.len(), span, move |strategy| {
+                        if let [request] = requests.as_ref() {
+                            return request.sign(&batch).map(|artifact| CryptoOutcome::Signed {
+                                id,
+                                generation,
+                                artifact: Arc::new(artifact),
+                            });
+                        }
+                        strategy
+                            .try_map_collect_vec(requests.iter(), |r| r.sign(&batch))
+                            .map(|artifacts| CryptoOutcome::SignedBatch {
+                                id,
+                                generation,
+                                artifacts,
+                            })
+                    })
+                    .await
+                }
+                Ok(None) => (span, Ok(Err(SchemeError::VerifierOnly))),
+                Err(err) => (span, Ok(Err(err))),
+            };
+            Finished {
+                permit,
+                trace: TraceContext::new(span, root),
+                outcome,
+            }
         });
     }
 

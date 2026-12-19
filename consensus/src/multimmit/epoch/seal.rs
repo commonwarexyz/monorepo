@@ -613,7 +613,13 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
 
     // Complete lost native producer signatures only after the partition is durably fenced.
     for header in missing {
-        let block = scheme
+        // The authority fence is durable before any fresh leaf is acquired.
+        let reservation = S::reserve(scheme, 1, true)
+            .await
+            .map_err(|_| OpenError::SignerRequired)?;
+        let block = reservation
+            .as_ref()
+            .unwrap_or(scheme)
             .sign_transaction_block(header.clone())
             .map_err(|_| OpenError::InvalidArtifact)?;
         sealed

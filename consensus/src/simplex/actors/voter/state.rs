@@ -465,6 +465,32 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
     }
 
+    /// Only a voter polls its private signer. Pending capacity must leave
+    /// every vote latch intact so the voter can reconsider it after refill.
+    pub(super) fn signing_ready(
+        &self,
+    ) -> impl Future<Output = bool> + Send + 'static + use<E, S, L, D> {
+        let scheme = self.scheme.is_stateful().then(|| self.scheme.clone());
+        async move {
+            #[cfg(not(any(
+                commonware_stability_BETA,
+                commonware_stability_GAMMA,
+                commonware_stability_DELTA,
+                commonware_stability_EPSILON,
+                commonware_stability_RESERVED
+            )))]
+            if let Some(scheme) = &scheme {
+                return scheme.signing_ready().await;
+            }
+            drop(scheme);
+            true
+        }
+    }
+
+    pub(super) fn tracks(&self, view: View) -> bool {
+        self.views.contains_key(&view)
+    }
+
     /// Returns the next timeout deadline and its reason.
     pub fn next_timeout(&mut self) -> (SystemTime, TimeoutReason) {
         let now = self.context.current();

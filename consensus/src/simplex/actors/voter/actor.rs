@@ -51,10 +51,10 @@ use core::{
     future::{Future, pending},
     panic,
 };
-use futures::TryFutureExt as _;
+use futures::{FutureExt as _, TryFutureExt as _};
 use rand_core::CryptoRng;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     num::{NonZeroU64, NonZeroUsize},
     pin::Pin,
     task::{self, Poll},
@@ -181,6 +181,7 @@ pub struct Actor<
     journal: Option<Journal<E, Artifact<S, D>>>,
     dirty_view: Option<View>,
     last_signed: Option<(u64, View)>,
+    waiting_to_sign: BTreeSet<View>,
 
     // Keep the entry proof for timeout retries and one recent notarization for
     // certification. A late verdict can fetch the original proof by its offset.
@@ -276,6 +277,7 @@ impl<
                 journal: None,
                 dirty_view: None,
                 last_signed: None,
+                waiting_to_sign: BTreeSet::new(),
                 entry: None,
                 recent: None,
                 pending: BTreeMap::new(),
@@ -737,9 +739,21 @@ impl<
         }
     }
 
+    fn can_sign(&mut self, view: View) -> bool {
+        if self.state.signing_ready().now_or_never() == Some(true) {
+            return true;
+        }
+        if self.state.tracks(view) {
+            self.waiting_to_sign.insert(view);
+        }
+        false
+    }
+
     /// Builds and records a notarize vote if the round provides a candidate.
     async fn prepare_notarize(mut self, view: View) -> (Self, Option<Notarize<S, D>>) {
-        // Construct a notarize vote
+        if !self.can_sign(view) {
+            return (self, None);
+        }
         let Some(notarize) = self.state.construct_notarize(view) else {
             return (self, None);
         };
@@ -753,7 +767,9 @@ impl<
 
     /// Builds and records a finalize vote if the round provides a candidate.
     async fn prepare_finalize(mut self, view: View) -> (Self, Option<Finalize<S, D>>) {
-        // Construct the finalize vote.
+        if !self.can_sign(view) {
+            return (self, None);
+        }
         let Some(finalize) = self.state.construct_finalize(view) else {
             return (self, None);
         };
@@ -1401,6 +1417,20 @@ impl<
 
                 // Wait for a timeout to fire or for a message to arrive
                 let (deadline, reason) = self.state.next_timeout();
+                self.waiting_to_sign.retain(|v|self.state.tracks(*v));
+                let pending_view=self.waiting_to_sign.first().copied();
+                let readiness=self.state.signing_ready();
+                let wait_for_key=async move {
+                    if pending_view.is_none(){pending().await}
+                    readiness.await
+                };
+                let retry=self.state.voted_nullify(self.state.current_view());
+                let timer=self.context.sleep_until(deadline);
+                let readiness=self.state.signing_ready();
+                let timeout=async move {
+                    timer.await;
+                    if !retry && !readiness.await { pending::<()>().await; }
+                };
                 let start = self.state.current_view();
                 let mut nullify = None;
                 let mut certification = None;
@@ -1410,7 +1440,12 @@ impl<
             on_stopped => {
                 debug!("context shutdown, stopping voter");
             },
-            _ = self.context.sleep_until(deadline) => {
+            ready=wait_for_key=>{
+                if !ready { break; }
+                view=pending_view.expect("only pending views wait for a key");
+                self.waiting_to_sign.remove(&view);
+            },
+            _ = timeout => {
                 // Process the timeout (the constructed nullify is staged for the broadcast phase)
                 let current_view = self.state.current_view();
                 let span = info_span!(

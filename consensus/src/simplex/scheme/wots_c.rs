@@ -16,6 +16,9 @@ use crate::simplex::{scheme::Namespace, types::Subject};
 use commonware_cryptography_wots_c::impl_certificate_wots_c;
 use commonware_utils::N3f1;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod refresh;
+
 impl_certificate_wots_c!(Subject<'a, D>, Namespace, N3f1);
 
 #[cfg(feature = "mocks")]
