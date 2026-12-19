@@ -1,0 +1,42 @@
+//! Matched raw transforms and authenticated codewords for one-third thresholds.
+
+use commonware_allocator::mimalloc;
+use commonware_bench::Inputs;
+use commonware_utils::test_rng;
+use criterion::criterion_main;
+use rand::Rng;
+
+mod encode;
+mod recover;
+mod scheme;
+
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc::new(mimalloc::Config::DEFAULT);
+
+fn cases() -> impl Iterator<Item = (usize, usize)> {
+    let totals: &[usize] = match Inputs::current() {
+        Inputs::Smoke => &[10],
+        Inputs::Standard => &[10, 25, 50, 100, 250],
+        Inputs::Full => &[10, 25, 50, 100, 150, 200, 250, 255, 256],
+    };
+    totals.iter().map(|&n| {
+        let k = n.div_ceil(3);
+        (k, n - k)
+    })
+}
+
+fn sizes() -> &'static [usize] {
+    match Inputs::current() {
+        Inputs::Smoke => &[64],
+        Inputs::Standard => &[1024, 16384],
+        Inputs::Full => &[64, 1024, 4096, 16384, 65536],
+    }
+}
+
+fn input(len: usize) -> Vec<u8> {
+    let mut data = vec![0; len];
+    test_rng().fill_bytes(&mut data);
+    data
+}
+
+criterion_main!(encode::benches, recover::benches, scheme::benches);
