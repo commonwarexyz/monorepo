@@ -1,6 +1,8 @@
 //! Refreshable hash-based voting keys shared by Simplex and Multimmit.
 //!
-//! A committee binds each member to an SLH-DSA authority and an initial forest.
+//! A committee binds each member to an SLH-DSA-SHA2-128s authority and an
+//! initial BLAKE3 WOTS+C W512 forest. Changing the WOTS+C suite requires
+//! fresh signing material and a new registration at an epoch boundary.
 //! Each subsequent forest has an independently authenticated manifest. Signatures
 //! name the exact manifest, so verification does not depend on announcement order.
 //!
@@ -50,6 +52,9 @@
 //! An active forest and its replacement together cache at most 256 MiB of
 //! public leaves, plus root lists, current paths and worker scratch. Recovery
 //! rebuilds one subtree, then prepares the remaining pages in the background.
+//! [Initial::provision] and [Actor::open] accept a parallel strategy for
+//! subtree generation. A dedicated local worker pool can prepare the next
+//! forest independently of the engine's signing and verification pools.
 //! Size the lease for a typical burst and the control reserve for view traffic
 //! during preparation. A Multimmit batch can span multiple generations.
 //! Sustained progress requires preparation to outrun demand.
@@ -80,7 +85,7 @@ pub use catalog::{Catalog, Protocol, Registration};
 use commonware_cryptography::{Secret, sha256::Digest};
 use commonware_cryptography_slh_dsa::{self as slh, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
-    SEED_LEN, WotsCSha256W512,
+    SEED_LEN, WotsCBlake3W512,
     consensus::{EpochRoots, refresh::Forest},
 };
 pub use gate::{Gate, Preflight, References, both};
@@ -95,7 +100,7 @@ pub type AuthorityKey = slh::PublicKey<SlhDsaSha2_128s>;
 /// Hash of the canonical descriptor, independent of the SLH signature bytes.
 pub type ForestId = Digest;
 
-type Wots = WotsCSha256W512;
+type Wots = WotsCBlake3W512;
 type Roots<E> = EpochRoots<Wots, E>;
 type Tree<E> = Forest<Wots, E>;
 type Seed = Secret<[u8; SEED_LEN]>;

@@ -125,7 +125,7 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig> super::Scheme for Sc
 
     fn write_suite_id(hasher: &mut Sha256) {
         hasher
-            .update(b"wots-c-sha256-w512-slh-sha2-128s-v1")
+            .update(b"wots-c-blake3-w512-slh-sha2-128s-v1")
             .update(&(E::SLOTS as u64).to_be_bytes())
             .update(&(E::NUM_ROOTS as u64).to_be_bytes());
     }

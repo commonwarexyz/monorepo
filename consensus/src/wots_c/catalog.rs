@@ -15,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-const CONTEXT: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_SHA256_W512_SLH_SHA2_128S_CONTEXT";
+const CONTEXT: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_BLAKE3_W512_SLH_SHA2_128S_CONTEXT";
 
 /// Engine whose subjects are authorized by this committee.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
