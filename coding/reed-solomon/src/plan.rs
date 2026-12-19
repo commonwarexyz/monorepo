@@ -465,3 +465,10 @@ impl<'a> Output<'a> {
 pub struct Workspace {
     blocks: Vec<Chunk>,
 }
+
+#[cfg(all(test, feature = "std"))]
+impl Workspace {
+    pub(crate) const fn capacity_bytes(&self) -> usize {
+        self.blocks.capacity() * CHUNK_BYTES
+    }
+}

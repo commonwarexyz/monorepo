@@ -11,6 +11,15 @@ use std::{mem::MaybeUninit, ops::Range};
 
 commonware_utils::thread_local_cache!(static WORKSPACE: Workspace);
 
+/// Empty this thread's cache and return the capacity it held in bytes.
+#[cfg(test)]
+pub(super) fn drain_cached_bytes() -> usize {
+    WORKSPACE.with(|slot| {
+        let work = slot.borrow_mut().1.take();
+        work.map_or(0, |work| work.capacity_bytes())
+    })
+}
+
 /// Target working set for combining a worker's writes to each output shard.
 const MAX_STRIPE_WORK_BYTES: usize = 2 * 1024 * 1024;
 

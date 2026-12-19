@@ -280,13 +280,11 @@ fn checked_context() {
     );
 }
 
-/// All inclusion proofs can pass for an inconsistent codeword. Decode must reject
-/// the commitment even when the receiver never sees the bad parity shard.
-#[test]
-fn malicious_sender() {
+/// All seven proofs verify, but shard 6 disagrees with the other six.
+fn inconsistent_codeword(data: &[u8]) -> (Config, Digest, Vec<CheckedShard<Sha256>>) {
     // Corrupt only the last parity shard, leaving the original payload intact.
     let cfg = config(3, 4);
-    let (_, mut shards) = Code::encode(&cfg, &b"arbitrary"[..], &Sequential).unwrap();
+    let (_, mut shards) = Code::encode(&cfg, data, &Sequential).unwrap();
     let mut bytes = shards[6].data.to_vec();
     bytes[0] ^= 1;
     shards[6].data = bytes.into();
@@ -304,14 +302,45 @@ fn malicious_sender() {
         shard.proof = tree.proof(i as u32).unwrap();
         checked.push(Code::check(&cfg, &tree.root(), i as u16, shard, &Sequential).unwrap());
     }
+    (cfg, tree.root(), checked)
+}
 
+/// All inclusion proofs can pass for an inconsistent codeword. Decode must reject
+/// the commitment even when the receiver never sees the bad parity shard.
+#[test]
+fn malicious_sender() {
     // Shard 6 can be absent, surplus or one of the three inputs used for recovery.
+    let (cfg, root, checked) = inconsistent_codeword(b"arbitrary");
     for range in [0..3, 1..4, 1..7, 0..7, 4..7] {
         assert_eq!(
-            Code::decode(&cfg, &tree.root(), checked[range].iter(), &Sequential),
+            Code::decode(&cfg, &root, checked[range].iter(), &Sequential),
             Err(Error::Inconsistent)
         );
     }
+}
+
+/// A failed recovery must not leave full-width scratch in the worker's cache.
+#[test]
+fn failed_recovery_retains_less_than_one_shard() {
+    // One shard is wider than the entire working set of a single tile.
+    let width = 128 * 1024;
+    let (cfg, root, checked) = inconsistent_codeword(&vec![0; 3 * width - u32::SIZE]);
+
+    // Discard the encoder's scratch. The three intact parity shards recover the
+    // original payload, so only the rebuilt root reveals the bad fourth parity.
+    stripes::drain_cached_bytes();
+    assert_eq!(
+        Code::decode(&cfg, &root, checked[3..6].iter(), &Sequential),
+        Err(Error::Inconsistent)
+    );
+
+    // Sequential recovery must populate this thread's cache without retaining a full shard.
+    let retained = stripes::drain_cached_bytes();
+    assert!(retained > 0, "recovery must cache its workspace");
+    assert!(
+        retained < width,
+        "cached {retained} bytes for a {width}-byte shard"
+    );
 }
 
 /// The prefix, all padding and the canonical width must agree on one payload.
