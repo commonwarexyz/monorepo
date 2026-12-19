@@ -83,6 +83,8 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 ### `simplex` (`--fuzz-dir consensus/fuzz/experimental/simplex`)
 
 - `exp_simplex_cert_mock`
+- `exp_simplex_cert_mock_attributable_audit`
+- `exp_simplex_cert_mock_attributable_twins_campaign_audit`
 - `exp_simplex_cert_mock_audit`
 - `exp_simplex_cert_mock_audit_notarize_omission`
 - `exp_simplex_cert_mock_byzantine_first_leader`

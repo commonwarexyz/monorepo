@@ -4473,7 +4473,8 @@ mod tests {
         types::{Epoch, Round, View, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
-        N4F1C3, N4F3C1, simplex::SimplexCertificateMockAttributable,
+        N4F1C3, N4F3C1,
+        simplex::{SimplexCertificateMock, SimplexCertificateMockAttributable},
         simplex_certificate_mock as cert_mock,
     };
     use commonware_cryptography::{
@@ -8954,6 +8955,87 @@ mod tests {
     fn a_certificate_signer_with_a_conflicting_vote_is_rejected() {
         // Signer 2's vote for 0xA exists only inside the certificate.
         check_certificate_signer_vote(0xB);
+    }
+
+    /// Observer 1, the leader of view 5, proposes `proposal(5, 4, 0xB)`, and
+    /// observer 0 verifies it. Observer 1 then records participant 0's notarize
+    /// vote for `proposal(5, 4, 0xA)` and a notarization of 0xB by `signers`.
+    /// Participants 0 and 1 are the audited correct nodes; the log holds no vote
+    /// of participant 0 for 0xB.
+    fn check_certificate_signer_against_peer_vote<P>(signers: &[usize])
+    where
+        P: Simplex<Elector = RoundRobin>,
+        P::Scheme: certificate::Roster<Name = Ed25519PublicKey>,
+    {
+        let (participants, schemes) = deterministic::Runner::default()
+            .start(|mut context| async move { P::setup(&mut context, b"invariants-tests", N) });
+        let reporter = |observer: usize| {
+            RecordingReporter::<TestRng, P::Scheme, RoundRobin, Sha256Digest>::new(
+                test_rng(),
+                participants[observer].clone(),
+                0,
+                ReporterConfig {
+                    participants: Set::try_from(participants.clone()).expect("unique keys"),
+                    scheme: schemes[observer].clone(),
+                    elector: RoundRobin::default(),
+                },
+            )
+        };
+        let (peer, mut leader) = (reporter(0), reporter(1));
+        let conflicting = proposal(5, 4, 0xB);
+        assert_eq!(
+            usize::from(leader.elector().elect(conflicting.round, ())),
+            1
+        );
+        let context = Context {
+            round: conflicting.round,
+            leader: participants[1].clone(),
+            parent: (conflicting.parent, digest(0xF)),
+        };
+        leader
+            .audit()
+            .record(Event::Automaton(AutomatonEvent::ProposeCompleted {
+                context: context.clone(),
+                outcome: Completion::Returned(conflicting.payload),
+            }));
+        peer.audit()
+            .record(Event::Automaton(AutomatonEvent::VerifyCompleted {
+                context,
+                payload: conflicting.payload,
+                outcome: Completion::Returned(true),
+            }));
+        leader.report(Activity::Notarize(
+            Notarize::sign(&schemes[0], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        let votes: Vec<_> = signers
+            .iter()
+            .map(|&signer| Notarize::sign(&schemes[signer], conflicting.clone()).unwrap())
+            .collect();
+        leader.report(Activity::Notarization(
+            SimplexNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+                .unwrap(),
+        ));
+        check_fuzz_invariants(TermLength::ONE, &[peer, leader]);
+    }
+
+    #[test]
+    fn an_attributable_certificate_without_the_peer_voter_passes_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMockAttributable>(&[
+            1, 2, 3,
+        ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "notarized multiple exact proposals")]
+    fn an_attributable_certificate_signer_with_a_conflicting_peer_vote_fails_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMockAttributable>(&[
+            0, 2, 3,
+        ]);
+    }
+
+    #[test]
+    fn a_non_attributable_certificate_hides_its_signers_from_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMock>(&[0, 2, 3]);
     }
 
     #[test]
