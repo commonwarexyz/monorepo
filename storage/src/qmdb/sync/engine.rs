@@ -441,7 +441,7 @@ where
         let config = self.config.journal_config();
         while start < new_start {
             let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
-            let batches = self.journal.replay_prefix(&config, start..end);
+            let batches = self.journal.replay(&config, start..end);
             pin_mut!(batches);
             while let Some(ops) = batches.try_next().await? {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
@@ -897,7 +897,7 @@ pub(crate) mod tests {
             Location::new(self.size)
         }
 
-        fn replay_prefix(
+        fn replay(
             &self,
             _: &Self::Config,
             _range: Range<Location<MmrFamily>>,

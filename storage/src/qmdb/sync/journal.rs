@@ -55,7 +55,8 @@ pub trait Journal<F: Family>: Sized + Send {
     fn size(&self) -> Location<F>;
 
     /// Replay a non-empty prefix of the requested range in consecutive, non-empty batches.
-    fn replay_prefix(
+    /// The stream may stop at a blob boundary. Resume at the first unread operation.
+    fn replay(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
@@ -116,7 +117,7 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    fn replay_prefix(
+    fn replay(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
@@ -166,7 +167,7 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    fn replay_prefix(
+    fn replay(
         &self,
         config: &Self::Config,
         range: Range<Location<F>>,
@@ -236,7 +237,7 @@ where
         self.start + self.ops.len() as u64
     }
 
-    fn replay_prefix(
+    fn replay(
         &self,
         _: &Self::Config,
         range: Range<Location<F>>,
@@ -313,7 +314,7 @@ mod tests {
             assert_eq!(journal.size(), 13);
             assert_eq!(
                 journal
-                    .replay_prefix(&(), Location::new(11)..Location::new(13))
+                    .replay(&(), Location::new(11)..Location::new(13))
                     .try_concat()
                     .await
                     .unwrap(),

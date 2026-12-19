@@ -68,11 +68,19 @@ pub struct PruneConfig {
     /// node may fail to recover due to peers being unable to serve the blocks it needs to catch up.
     pub retained_marshal_blocks: usize,
 
-    /// Finalized blocks' worth of operations to retain in QMDB beyond marshal's
-    /// acknowledgement window plus one.
+    /// Extra blocks of QMDB history to keep for joining peers.
     ///
-    /// Size this for the lag and request latency of joining peers. With too little history,
-    /// pruning can overtake a joiner before it fetches the operations and proofs it needs.
+    /// Start with the last `max_pending_acks + 1` finalized blocks and include this many
+    /// older blocks. QMDB prunes to the sync target of the oldest block in that window.
+    ///
+    /// ```text
+    /// max_pending_acks = 2        finalized heights
+    /// retained_qmdb_blocks = 0          [98 99 100] -> prune to block 98's target
+    /// retained_qmdb_blocks = 2    [96 97 98 99 100] -> prune to block 96's target
+    /// ```
+    ///
+    /// Increase this if peers are still fetching operations when this node prunes them.
+    /// Keep [`Self::retained_marshal_blocks`] at least as large.
     pub retained_qmdb_blocks: usize,
 }
 
