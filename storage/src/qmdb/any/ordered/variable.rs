@@ -272,6 +272,19 @@ pub(crate) mod test {
                 );
                 drop(db);
             }
+
+            // A limit that rejects every value distinguishes key-only replay from decoding
+            // full updates. The log still commits to the value that the lookup rejects.
+            let mut cfg = create_test_config(77, NZUsize!(4));
+            cfg.log.codec_config = ((), ((..=0).into(), ()));
+            let db = PartDb::<Sequential>::init(context.child("keys_only"), cfg, None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            assert!(matches!(
+                db.get(&key(2)).await,
+                Err(Error::Journal(crate::journal::Error::Codec(_)))
+            ));
         });
     }
 

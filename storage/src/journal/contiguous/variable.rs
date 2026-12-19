@@ -1522,8 +1522,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
                 continue;
             }
 
-            // The floor's blob is scanned from the front: offset rebuild replays it from its
-            // start regardless, and a torn acknowledged page is clearer as corruption here.
+            // Check pages from the front even when frame recovery can seek past them.
             let writer = pending.get(&blob).expect("suspect blob is present");
             let valid = writer
                 .recoverable_prefix_len(0, cfg.replay_buffer, ReadOptions::default())
@@ -1535,7 +1534,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
 
             // The floor's blob must retain its acknowledged prefix: a cut at or below the last
             // acknowledged frame's start lost acknowledged data (a cut inside that frame is
-            // truncated, then rejected by replay in `align`). A floor at the blob boundary or
+            // truncated, then rejected during inspection). A floor at the blob boundary or
             // below the offsets pruning boundary acknowledges nothing here.
             if blob == floor_blob
                 && floor > blob_first_position(blob, items_per_blob)?
@@ -1736,8 +1735,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
         }
         let mut end = anchor;
         while let Some(writer) = self.pending.remove(&blob) {
-            // Scan one capacity-bounded blob from its retained start and rebuild every derived
-            // offset at or above the recovery anchor.
+            // Rebuild offsets at or above the anchor, up to the blob's capacity or the cap.
             let first = blob_first_position(blob, per_blob)?.max(start);
             let limit = super::blob_end_position(blob, per_blob, ceiling);
             let physical_size = writer.size();
@@ -1750,7 +1748,21 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
                 &self.cfg.codec_config,
                 self.cfg.compression.is_some(),
             );
+
+            // An unbounded open has recovered the offsets through the watermark. Recheck
+            // its last frame before scanning the uncertain suffix. A bounded open may
+            // have repaired only the offsets pages through its cap.
             let mut pos = first;
+            if !self.bounded && anchor > first {
+                let offset = self.offsets.item(anchor - 1).await?;
+                if offset < physical_size {
+                    scanner.replay.seek_to(offset)?;
+                    scanner.offset = offset;
+                    pos = anchor - 1;
+                }
+            }
+
+            // A short blob must still account for every acknowledged position.
             while pos < limit {
                 match scanner.next().await? {
                     Frame::Item { offset } => {
@@ -2966,6 +2978,60 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         let states = reader.replay_states(range, buffer, read_options).await?;
 
         Ok(super::replay_stream_from_states(states))
+    }
+
+    async fn try_replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        mut visit: impl FnMut(u64, &[u8]) -> Result<(), Error> + Send,
+    ) -> Result<bool, Error> {
+        if self.0.compression.is_some() {
+            return Ok(false);
+        }
+
+        // Advance the replay cursor once for all complete frames in a page. A split
+        // header or payload stays at the cursor for the reader below.
+        let reader = self.0.reader();
+        for mut state in reader.replay_states(range, buffer, read_options).await? {
+            let replay = &mut state.replay;
+            while state.pos < state.end_pos {
+                let mut cursor = Copying(replay.chunk());
+                let mut used = 0;
+                while state.pos < state.end_pos && cursor.has_remaining() {
+                    let Ok((len, header)) = decode_length_prefix(&mut cursor) else {
+                        break;
+                    };
+                    let Some(item) = cursor.chunk().get(..len) else {
+                        break;
+                    };
+                    visit(state.pos, item)?;
+                    cursor.advance(len);
+                    used += header + len;
+                    state.pos += 1;
+                }
+                if used > 0 {
+                    replay.advance(used);
+                    continue;
+                }
+
+                // A short final read can still contain a complete frame.
+                if replay.remaining() < MAX_U32_VARINT_SIZE {
+                    replay.ensure(MAX_U32_VARINT_SIZE).await?;
+                }
+                let (len, _) = replay.read_length()?;
+                if replay.remaining() < len && !replay.ensure(len).await? {
+                    return Err(Error::Corruption(format!(
+                        "incomplete frame in data blob {} at position {}",
+                        state.blob, state.pos
+                    )));
+                }
+                visit(state.pos, &replay.copy_to_bytes(len))?;
+                state.pos += 1;
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -4284,7 +4350,8 @@ mod tests {
     #[test]
     fn test_initialization_decodes_each_recovery_frame_once() {
         for (cap, watermark, expected) in [
-            (None, 13, 3),
+            (None, 13, 1),
+            (None, 12, 2),
             (Some(13), 13, 3),
             (Some(u64::MAX), 13, 3),
             (Some(12), 13, 2),
@@ -7294,8 +7361,58 @@ mod tests {
                     assert_eq!((pos, item), (i, i as u8), "range {start}..{stop}");
                 }
                 assert!(stream.next().await.is_none(), "range {start}..{stop}");
+
+                // A declined scan must not have visited a prefix of the range.
+                let mut next = start;
+                let visited = journal
+                    .try_replay_encoded(
+                        start..stop,
+                        NZUsize!(64),
+                        ReadOptions::DONT_CACHE,
+                        |pos, bytes| {
+                            assert_eq!(pos, next);
+                            assert_eq!(bytes, [pos as u8]);
+                            next += 1;
+                            Ok(())
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(visited, journal.0.compression.is_none());
+                assert_eq!(next, if visited { stop } else { start });
             }
         }
+    }
+
+    #[test]
+    fn encoded_replay_stops_at_visitor_error() {
+        deterministic::Runner::default().start(|context| async move {
+            // A 143-byte frame leaves one byte of its last 16-byte page for the
+            // next two-byte header.
+            let cfg = initialization_cfg("split-frames", 4);
+            let mut journal = Journal::init(context, cfg).await.unwrap();
+            for i in 0..3u8 {
+                (journal, _) = journal.append(&FixedBytes::new([i; 141])).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+
+            // The callback sees complete payloads and can stop before the third.
+            let mut next = 0;
+            let result = journal
+                .try_replay_encoded(0..3, NZUsize!(16), ReadOptions::default(), |pos, bytes| {
+                    assert_eq!(pos, next);
+                    assert_eq!(bytes, [pos as u8; 141]);
+                    next += 1;
+                    if pos == 1 {
+                        Err(Error::ReplayInterrupted)
+                    } else {
+                        Ok(())
+                    }
+                })
+                .await;
+            assert!(matches!(result, Err(Error::ReplayInterrupted)));
+            assert_eq!(next, 2);
+        });
     }
 
     /// A replay yields exactly the items of its range wherever the range ends: in the middle of

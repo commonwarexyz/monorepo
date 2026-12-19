@@ -1733,6 +1733,17 @@ mod tests {
                 assert_eq!(bufs.coalesce().as_ref(), &data[offset..offset + len]);
             }
 
+            // A single nonempty range keeps its index and shares the aligned read buffer.
+            let reads = blob
+                .start_read_many(&[(0, 0), (1, BLOCK)], ReadOptions::DONT_CACHE)
+                .await
+                .await
+                .unwrap();
+            let bytes = reads[1].as_single().unwrap().as_ref();
+            assert_eq!(bytes, &data[1..=BLOCK]);
+            let physical = blob.data_offset as usize + 1;
+            assert_eq!(bytes.as_ptr().addr() % BLOCK, physical % BLOCK);
+
             // A range ending one byte past the end fails as read_at does.
             let result = blob
                 .read_many(&[(LEN as u64 - 100, 101)], ReadOptions::DONT_CACHE)
