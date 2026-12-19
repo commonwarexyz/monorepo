@@ -28,6 +28,10 @@ pub const APPEND_CONTEXT: u8 = 4;
 ///
 /// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
 /// that two keys are equal exactly when their index bytes are equal.
+///
+/// Encoding a key decoded from bytes a database's log can hold, including bytes that earlier
+/// versions wrote, must reproduce those bytes. A database hashes some operations as stored and
+/// others as encoded again, and the two must agree.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
@@ -62,6 +66,18 @@ pub trait Operation<F: Family>: Committable<F> {
 
     /// If this operation deletes its key's value.
     fn is_delete(&self) -> bool;
+}
+
+/// An [Operation] whose key can be read from its encoding without decoding the rest of it.
+pub trait ReadKey<F: Family>: Operation<F> + Read {
+    /// Read the key of the operation `buf` holds, and whether the operation deletes it, with the
+    /// configuration the operation decodes with. Returns `None` for an operation without a key.
+    /// Fails if `buf` does not begin with a known tag, followed by a key if the tag is a keyed
+    /// operation's, and may succeed even if the rest of `buf` does not decode.
+    fn read_key(
+        buf: &mut impl Buf,
+        cfg: &<Self as Read>::Cfg,
+    ) -> Result<Option<(Self::Key, bool)>, CodecError>;
 }
 
 /// Unpadded size of a fixed-encoded commit operation, context byte included.

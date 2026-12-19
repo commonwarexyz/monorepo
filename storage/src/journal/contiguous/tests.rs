@@ -2,6 +2,8 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use bytes::Bytes;
+use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
@@ -23,6 +25,24 @@ use std::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
+
+/// Replay `range` of `journal` without decoding and collect one `(position, encoding)` entry per
+/// item.
+pub(crate) async fn collect_raw<J: Contiguous<Item: Encode>>(
+    journal: &J,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+) -> Result<Vec<(u64, Bytes)>, Error> {
+    let stream = journal
+        .replay_raw(range, buffer, ReadOptions::default())
+        .await?;
+    futures::pin_mut!(stream);
+    let mut items = Vec::new();
+    while let Some(batch) = stream.next().await {
+        items.extend(batch?);
+    }
+    Ok(items)
+}
 
 /// Replay `range` of `journal` and flatten the batches into one `(position, item)` entry per item,
 /// for tests that check items one at a time.
@@ -489,6 +509,8 @@ where
 /// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in
 /// position order, hold `expected(position)`, never cross a boundary between blobs of
 /// `items_per_blob` items, and exceed `buffer` by less than one item of `item_len` stored bytes.
+/// Then check that `journal.replay_raw(range)` tiles it in the same batches, holding each item's
+/// encoding.
 pub(super) async fn check_replay_batches<J>(
     journal: &J,
     range: Range<u64>,
@@ -497,7 +519,7 @@ pub(super) async fn check_replay_batches<J>(
     item_len: usize,
     expected: impl Fn(u64) -> J::Item,
 ) where
-    J: Contiguous<Item: PartialEq + Debug>,
+    J: Contiguous<Item: PartialEq + Debug + Encode>,
 {
     let stream = journal
         .replay(range.clone(), NZUsize!(buffer), ReadOptions::default())
@@ -506,6 +528,7 @@ pub(super) async fn check_replay_batches<J>(
     futures::pin_mut!(stream);
 
     let mut next = range.start;
+    let mut tiles = Vec::new();
     while let Some(batch) = stream.next().await {
         let Batch { start, items } = batch.unwrap();
         assert_eq!(start, next, "range {range:?} buffer {buffer}");
@@ -522,12 +545,29 @@ pub(super) async fn check_replay_batches<J>(
             (end - 1) / items_per_blob,
             "batch {start}..{end} crossed a blob boundary"
         );
+        tiles.push((start, items.len()));
         for (i, item) in items.into_iter().enumerate() {
             assert_eq!(item, expected(start + i as u64));
         }
         next = end;
     }
     assert_eq!(next, range.end, "range {range:?} buffer {buffer}");
+
+    let stream = journal
+        .replay_raw(range.clone(), NZUsize!(buffer), ReadOptions::default())
+        .await
+        .unwrap();
+    futures::pin_mut!(stream);
+    let mut raw_tiles = Vec::new();
+    while let Some(batch) = stream.next().await {
+        let Batch { start, items } = batch.unwrap();
+        raw_tiles.push((start, items.len()));
+        for (i, encoded) in items.into_iter().enumerate() {
+            let position = start + i as u64;
+            assert_eq!(encoded, expected(position).encode(), "raw item {position}");
+        }
+    }
+    assert_eq!(raw_tiles, tiles, "raw range {range:?} buffer {buffer}");
 }
 
 /// Test that replay tiles a range contiguously, stops at blob boundaries, and rejects ranges
@@ -565,11 +605,27 @@ where
         .map(|_| ());
     assert!(matches!(res, Err(Error::ItemOutOfRange(10))));
 
+    // Raw replays reject the same ranges.
+    #[allow(clippy::reversed_empty_ranges)]
+    let rejected = [(0..38u64, 38u64), (10..5, 10)];
+    for (range, position) in rejected {
+        let res = journal
+            .replay_raw(range, NZUsize!(40), ReadOptions::default())
+            .await
+            .map(|_| ());
+        assert!(matches!(res, Err(Error::ItemOutOfRange(p)) if p == position));
+    }
+
     // After pruning, batches start at the retained boundary and a pruned start is rejected.
     let (journal, _) = journal.prune(10).await.unwrap();
     check_replay_batches(&journal, 10..37, 40, 10, 9, |pos| pos * 10).await;
     let res = journal
         .replay(5..20, NZUsize!(40), ReadOptions::default())
+        .await
+        .map(|_| ());
+    assert!(matches!(res, Err(Error::ItemPruned(5))));
+    let res = journal
+        .replay_raw(5..20, NZUsize!(40), ReadOptions::default())
         .await
         .map(|_| ());
     assert!(matches!(res, Err(Error::ItemPruned(5))));

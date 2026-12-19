@@ -92,6 +92,19 @@ where
             e => Err(CodecError::InvalidEnum(e)),
         }
     }
+
+    fn read_key(
+        buf: &mut impl Buf,
+        _: &Self::ReadCfg,
+    ) -> Result<Option<(S::Key, bool)>, CodecError> {
+        at_least(buf, total_op_size::<S::Key, V, S>())?;
+        match u8::read(buf)? {
+            DELETE_CONTEXT => Ok(Some((S::Key::read(buf)?, true))),
+            UPDATE_CONTEXT => Ok(Some((S::Key::read(buf)?, false))),
+            COMMIT_CONTEXT => Ok(None),
+            e => Err(CodecError::InvalidEnum(e)),
+        }
+    }
 }
 
 // FixedSize for ordered fixed operations.
