@@ -1449,7 +1449,7 @@ mod tests {
                 "reader-floor-covered",
                 1,
                 application.clone(),
-                |config, chain, _, _| config.start = Start::Anchor(chain[9].0.clone().into()),
+                |config, chain, _, _| config.start = Start::Anchor(chain[9].0.clone()),
             )
             .await;
             run.mailbox().set_floor(run.chain[4].1.clone());
