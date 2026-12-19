@@ -107,6 +107,9 @@ use rand_core::CryptoRng;
 #[cfg(feature = "std")]
 use std::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 
+#[cfg(feature = "std")]
+pub mod refresh;
+
 /// Binds each subtree parent to its position and the epoch label.
 const DOMAIN_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_NODE";
 
@@ -304,6 +307,11 @@ impl_epoch_config!(Epoch2p6Roots4, 64, 4, 4);
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p4Roots2;
 impl_epoch_config!(Epoch2p4Roots2, 16, 2, 3);
+
+/// 131,072 slots across 64 roots, with eleven hashes per path.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p17Roots64;
+impl_epoch_config!(Epoch2p17Roots64, 1 << 17, 64, 11);
 
 #[inline(always)]
 const fn slots_per_root<E: EpochConfig>() -> usize {

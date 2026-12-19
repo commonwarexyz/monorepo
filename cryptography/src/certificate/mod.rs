@@ -504,6 +504,13 @@ pub trait Scheme: Roster {
         false
     }
 
+    /// Waits for temporary signing backpressure to clear. A closed private
+    /// service returns false. Stateless and fixed-budget schemes never wait.
+    #[commonware_macros::stability(ALPHA)]
+    fn signing_ready(&self) -> impl core::future::Future<Output = bool> + Send {
+        core::future::ready(true)
+    }
+
     /// Returns the slot of a local signature and advances the signer past it. Repeated or
     /// out-of-order signatures must never move the signer backwards. Stateless instances return
     /// `None`.
