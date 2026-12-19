@@ -38,8 +38,8 @@ fn subscriber<W>(logs: &Logs, traces: Option<Config>, writer: W) -> impl Subscri
 where
     W: for<'w> MakeWriter<'w> + Send + Sync + 'static,
 {
-    let level = logs.level;
     // Create fmt layer for logging
+    let level = logs.level;
     let log_layer = tracing_subscriber::fmt::layer()
         .with_line_number(true)
         .with_thread_ids(true)
