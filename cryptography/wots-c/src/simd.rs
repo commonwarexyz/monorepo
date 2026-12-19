@@ -569,60 +569,20 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     }
 }
 
-// Uneven-chain SIMD scheduler (LPT + lockstep bursts + width handoff).
+// Prepared keys record each chain in a fixed table column. Without a table, lanes can
+// take new jobs as they finish. Verification and stateless signing derive step counts
+// from public digits. Table-free key generation runs every chain for w - 1 steps.
 //
-// Verification and stateless signing (`table.is_none()`) advance `l` independent chains whose
-// public step counts come from the message digest. Key generation (`table.is_some()`) runs every
-// chain for `w - 1` steps in input column order and keeps the lockstep table paths directly.
+// Longest processing time first (LPT) leaves short jobs to fill gaps. Each burst
+// runs until the next completion. Only job indices move, so tips stay in input order.
 //
-// Uneven chains face two limits on a `W`-lane SIMD kernel:
-// 1. Fixed `W`-lane chunks wait for each chunk's longest chain. For `W` independent lengths drawn
-//    uniformly from `0..w`, expected lane utilization drops to `(W + 1) / (2 * W)` (53% at W=16).
-// 2. When `l < 2 * W - 1`, the expected longest chain `(l / (l + 1)) * (w - 1)` exceeds the
-//    expected average work per lane `(l / (2 * W)) * (w - 1)`, so no fixed-`W` schedule can keep
-//    all `W` lanes full. On x86-v4c SHA-256 (Zen 5), 16-lane AVX-512 takes ~216 ns/step while
-//    2-lane SHA-NI takes ~39 ns/step (~19.5 ns/hash). Below 12 live lanes, 16-lane AVX-512 costs
-//    more per useful hash than 2-lane SHA-NI.
+//   jobs     A = 5, B = 3, C = 2
+//   lane 0   A A A | A A
+//   lane 1   B B B | C C
+//                  ^ refill
 //
-// `run_gear_lpt` runs a kernel ladder ordered from highest peak throughput to lowest per-step
-// latency:
-// 1. `init_lpt_order` orders active jobs descending by `steps` (Longest Processing Time first) so
-//    short chains fill gaps left when long chains finish.
-// 2. Persistent lanes advance by `delta = min(rem[live])` in one `step_n(delta)` call, keeping
-//    vector state in registers across steps and checking refills only at completions.
-// 3. When the pending queue is empty and `live < min_live`, the kernel saves each live chain's
-//    intermediate `(val, start_pos, steps)` into `jobs`, re-sorts those indices descending, and
-//    returns them to the next narrower kernel. Each threshold is `ceil(W_narrow * t_wide /
-//    t_narrow)`: 22 for BLAKE3 `32x -> 16x` on AVX-512, 12 and 2 for SHA-256 `16x -> 2x -> 1x`
-//    on x86-v4c, and 3 and 2 for SHA-256 `4x -> 2x -> 1x` on NEON.
-//
-// ```text
-//   SHA-256 x86-v4c, W256Balanced (16 chains, sum 2040, max ~240):
-//
-//   16x AVX-512 (live 16..12)   flush at live=11   2x SHA-NI LPT (11 chains -> ~99% util) -> 1x
-//   [=========================|                    [===][===][===][===][===]               [=]
-// ```
-//
-// Entry heuristic: skip a wide kernel when `n_active < lanes + min_live` and the `min_live`-th
-// longest job has fewer than `MIN_WIDE_BURST` steps. This avoids paying a ~100-200 ns flush and
-// reload for a few wide ticks on short `W16` chains (for example, 32-chain `W16` on BLAKE3).
-//
-// On x86-v4c SHA-256, [Sha256WideGearOp] and [Sha256NarrowGearOp] run in separate `dispatch` calls
-// so the AVX-512 function returns through a normal ABI boundary (allowing `vzeroupper`) before
-// entering legacy-SSE SHA-NI code.
-//
-// Alternatives considered:
-// - Fixed-width LPT + bursts (`min_live = 1`): needs only one kernel width and reaches 92-99.8%
-//   lane utilization for `l >= 2 * W`, but cannot use a faster narrow tier when `l < 2 * W`
-//   (~52 us vs 34.5 us on SHA-256 `W256Balanced` verify; slower on BLAKE3 `W16` where 32-lane
-//   step latency outweighs 16-lane throughput).
-// - Static whole-workload width selection (`argmin_W max(ceil(R / W), M) * t_W`): avoids mid-chain
-//   flushes and stays within 1-2% on BLAKE3, but picks pure 2-lane SHA-NI (~40 us) on single
-//   SHA-256 `W256Balanced` instead of splitting into a 16-lane prefix plus a 2-lane tail (34.5 us).
-// - Per-tick LPT refill (`run_chains`): exits the vector loop every step, adding register reload
-//   overhead on wide kernels (~12% per step on 32-lane AVX-512 BLAKE3).
-// - Offline swap bin-packing: improves lane utilization by at most ~1% over greedy LPT while
-//   allocating per-lane queues that slow short `W16` chains by 10-18%.
+// A gear runs at one SIMD width. Once the queue empties, `min_live` estimates how
+// many busy lanes it needs to beat the next narrower gear.
 
 /// Maximum simultaneous SIMD lanes driven by one gear kernel (2x16 AVX-512 BLAKE3).
 const MAX_GEAR_LANES: usize = 2 * MAX_U32_LANES;
@@ -634,7 +594,7 @@ const STACK_SCHEDULE_JOBS: usize = 128;
 pub(crate) const KEYGEN_BATCH_CHAINS: usize = 3 * MAX_GEAR_LANES;
 const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
 
-/// Heuristic step floor on the `min_live`-th longest job before entering a wide gear with a short queue.
+/// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
@@ -708,12 +668,10 @@ fn init_lpt_order(jobs: &[ChainJob], active: &mut [usize]) -> usize {
     n_active
 }
 
-/// Runs `kernel` in LPT order using `min_remaining` bursts while `live >= min_live`.
-///
-/// When the pending queue empties and `live < min_live`, this flushes every live lane's
-/// intermediate `(val, start_pos, steps)` back into `jobs`, compacts those indices descending
-/// at the front of `active`, and returns their count for the next narrower gear. Returns `0`
-/// when all jobs finish.
+/// Returns the number of jobs left for the next narrower gear, or zero on completion.
+/// A skipped gear leaves the queue unchanged. A handoff saves each unfinished job's
+/// node, next position and remaining steps, then puts its index at the front of
+/// `active` in order of decreasing work.
 #[inline(always)]
 fn run_gear_lpt<K: GearKernel>(
     kernel: &mut K,
@@ -725,8 +683,7 @@ fn run_gear_lpt<K: GearKernel>(
     let lanes = kernel.lanes();
     debug_assert!((1..=MAX_GEAR_LANES).contains(&lanes));
 
-    // Entry heuristic: skip a wide gear when the queue is short and the `min_live`-th longest
-    // job has fewer than `MIN_WIDE_BURST` steps.
+    // Skip a width that would have too few busy lanes or too little work before a handoff.
     if n_active < min_live
         || (min_live > 1
             && n_active < lanes + min_live
@@ -754,7 +711,7 @@ fn run_gear_lpt<K: GearKernel>(
     let mut remaining_out = 0usize;
     while live > 0 {
         if next == n_active && live < min_live {
-            // Flush only the live lanes and keep them sorted descending for the next gear.
+            // With no pending jobs, the next gear can reuse the front of the queue.
             for l in 0..lanes {
                 let r = rem[l];
                 if r > 0 {
@@ -944,7 +901,7 @@ impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> GearKer
     }
 }
 
-/// Runs uneven BLAKE3 chains using LPT + lockstep bursts, shifting `32 -> 16` on AVX-512 `n == 16`.
+/// For 16-byte nodes on AVX-512, BLAKE3 can switch from 32 lanes to 16.
 struct Blake3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -1532,7 +1489,7 @@ impl<T: Copy> Sha256MidCache<T> {
     }
 }
 
-/// Persistent-lane word-parallel SHA-256 gear (16 lanes on AVX-512, 8 on AVX2, 1 on scalar).
+/// Word-parallel SHA-256 uses 16 lanes on AVX-512, eight on AVX2 and two on scalar.
 struct Sha256WordGear<S: Simd, C> {
     simd: S,
     n: usize,
@@ -1851,9 +1808,9 @@ fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
     run_gear_lpt(&mut gear, jobs, active, n_active, min_live)
 }
 
-/// First SHA-256 gear pass: wide word-parallel lanes (16x AVX-512 down to [SHA256_X16_MIN_LIVE],
-/// or portable word lanes to completion). Separate from [Sha256NarrowGearOp] so x86-v4c returns
-/// through an ABI boundary before entering legacy-SSE SHA-NI code.
+/// Runs word-parallel SHA-256 and returns the jobs left for [Sha256NarrowGearOp].
+/// Separate dispatches let the compiler clear the upper vector registers between
+/// AVX-512 and SHA-NI.
 struct Sha256WideGearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -1905,8 +1862,7 @@ impl<S: Simd> Operation<S> for Sha256WideGearOp<'_> {
     }
 }
 
-/// Second SHA-256 gear pass: hardware-instruction stream ladder (2x -> 1x SHA-NI on x86-v4c,
-/// 4x -> 2x -> 1x SHA2 on NEON).
+/// Finishes SHA-256 with up to two SHA-NI streams on x86-v4c or four SHA2 streams on NEON.
 struct Sha256NarrowGearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -2257,7 +2213,7 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 }
 
-/// Persistent-lane SHA3-256 gear keeping key and node words in SIMD registers across bursts.
+/// SHA3-256 keeps key and node words in vectors within each burst.
 struct Sha3PortableGear<S: Simd, const WORDS: usize> {
     simd: S,
     keys: [Sha3Words; 4],
@@ -2417,7 +2373,7 @@ impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
     }
 }
 
-/// Runs uneven SHA3-256 chains using LPT + persistent-lane bursts.
+/// SHA3-256 uses one width per backend and refills lanes until all chains finish.
 struct Sha3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
