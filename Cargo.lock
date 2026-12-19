@@ -2031,6 +2031,7 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "futures",
+ "num-traits",
  "paste",
  "pin-project",
  "rand 0.10.2",
@@ -2051,6 +2052,7 @@ dependencies = [
  "commonware-codec",
  "commonware-consensus",
  "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
  "commonware-math",
  "commonware-utils",
  "libfuzzer-sys",
@@ -2531,6 +2533,39 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "commonware-log-multimmit"
+version = "2026.11.0"
+dependencies = [
+ "bytes",
+ "clap",
+ "commonware-actor",
+ "commonware-allocator",
+ "commonware-broadcast",
+ "commonware-codec",
+ "commonware-consensus",
+ "commonware-cryptography",
+ "commonware-cryptography-fn-dsa",
+ "commonware-deployer",
+ "commonware-macros",
+ "commonware-math",
+ "commonware-p2p",
+ "commonware-parallel",
+ "commonware-resolver",
+ "commonware-runtime",
+ "commonware-storage",
+ "commonware-stream",
+ "commonware-utils",
+ "crossterm",
+ "ratatui",
+ "serde",
+ "serde_yaml",
+ "thiserror 2.0.18",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
