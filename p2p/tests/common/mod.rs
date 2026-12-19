@@ -1,7 +1,7 @@
 //! Helpers shared by the integration tests of authenticated networks: the handshake suites of a
 //! staged rollout, the upgraders that run them, and an upgrader that records every connection.
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Clock, IoBufs, Sink, Stream, deterministic};
@@ -22,18 +22,26 @@ pub type Suite = SakeCupsSuite;
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V0, and CUPS V0.
 pub fn legacy_suite() -> Suite {
-    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
+        sake::X25519,
+        sake::Legacy::V0,
+        cups::Version::V0,
+    )
 }
 
 /// Returns the suite of a peer named by its Ed25519 key, with X25519, SAKE V1, and CUPS V1.
 pub fn current_suite() -> Suite {
-    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
+        sake::X25519,
+        sake::Legacy::V1,
+        cups::Version::V1,
+    )
 }
 
 /// Returns the suite of a peer whose name is a label for the ML-DSA-65 `key`, with ML-KEM-768
 /// and CUPS V1. A labeled suite runs SAKE V2.
 pub fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
-    SakeCupsSuite::named(key, MlKem768, 0, cups::Version::V1)
+    SakeCupsSuite::named::<_, _, Blake3>(key, MlKem768, 0, cups::Version::V1)
 }
 
 /// Entry of a peer named by its Ed25519 key, with X25519.

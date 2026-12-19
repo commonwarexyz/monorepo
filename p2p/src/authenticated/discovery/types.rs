@@ -1147,7 +1147,7 @@ mod tests {
     };
     use commonware_codec::Decode;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, ed25519,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
@@ -1173,7 +1173,7 @@ mod tests {
 
     /// Returns the keyed secp256r1 suite for [TestUpgrader].
     fn keyed_suite() -> SakeCupsSuite {
-        SakeCupsSuite::keyed::<PublicKey, _>(X25519, sake::Legacy::V1, cups::Version::V1)
+        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(X25519, sake::Legacy::V1, cups::Version::V1)
     }
 
     /// Validates `infos` as the records of a `Peers` message.
@@ -2035,13 +2035,18 @@ mod tests {
                 );
                 Cups::new(handshake)
             };
-            let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,
             );
             let named_suite = |key: &MlDsa, scheme: u8| {
-                SakeCupsSuite::named(key.public_key(), X25519, scheme, cups::Version::V1)
+                SakeCupsSuite::named::<_, _, Blake3>(
+                    key.public_key(),
+                    X25519,
+                    scheme,
+                    cups::Version::V1,
+                )
             };
 
             let (ed25519_1, ml_dsa_1) = (ed25519::PrivateKey::from_seed(1), MlDsa::from_seed(1));
@@ -2203,8 +2208,9 @@ mod tests {
                 );
                 Cups::new(handshake)
             };
-            let named_suite =
-                |key: &MlDsa| SakeCupsSuite::named(key.public_key(), X25519, 1, cups::Version::V1);
+            let named_suite = |key: &MlDsa| {
+                SakeCupsSuite::named::<_, _, Blake3>(key.public_key(), X25519, 1, cups::Version::V1)
+            };
             let timestamp = context.current().epoch_millis();
             let sign = |keys: MultiUpgrader, suite| {
                 let signed = Myself {
@@ -2324,9 +2330,10 @@ mod tests {
             let handshake: MultiUpgrader = Cups::new(handshake);
             let verifier =
                 InfoVerifier::new(handshake, 4, Duration::from_secs(30), NAMESPACE.to_vec());
-            let named_suite =
-                |key: &MlDsa| SakeCupsSuite::named(key.public_key(), X25519, 1, cups::Version::V1);
-            let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            let named_suite = |key: &MlDsa| {
+                SakeCupsSuite::named::<_, _, Blake3>(key.public_key(), X25519, 1, cups::Version::V1)
+            };
+            let keyed_suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,
@@ -2436,7 +2443,12 @@ mod tests {
 
             // The record the peer signs for itself verifies over those bytes.
             let key = ed25519::PrivateKey::from_seed(1);
-            let suite = SakeCupsSuite::named(key.public_key(), X25519, SCHEME, cups::Version::V1);
+            let suite = SakeCupsSuite::named::<_, _, Blake3>(
+                key.public_key(),
+                X25519,
+                SCHEME,
+                cups::Version::V1,
+            );
             let handshake = |name: Name| -> Labeled {
                 Cups::new(Sake::new(
                     Identity::new(name).with(key.clone(), X25519),
@@ -2500,7 +2512,7 @@ mod tests {
 
             // The record the peer signs for itself verifies over those bytes.
             let key = ed25519::PrivateKey::from_seed(1);
-            let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            let suite = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,

@@ -3,13 +3,15 @@ use crate::hazmat::{HasherExt as _, Mode, merge_subtrees_non_root, merge_subtree
 use alloc::vec::Vec;
 use commonware_cryptography::{
     Hasher, StridedLayout,
-    blake3::{self, Digest},
+    blake3::{self, Digest, XofReader},
     hash::hash_many_bytes,
-    strided,
+    strided, transcript,
 };
 use commonware_parallel::Strategy;
 use commonware_simd::{ArmV9, Operation, Simd, X86V4C, dispatch};
 use core::num::NonZeroUsize;
+use rand_core::CryptoRng;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 // Two independent vectors share each round. Armv9 also runs one scalar compression.
 struct Layout(usize);
@@ -40,9 +42,40 @@ impl<S: Simd> Operation<S> for Layout {
 }
 
 /// Commonware BLAKE3 with parallel subtrees and batched messages up to one chunk long.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: crate::Hasher,
+}
+
+impl transcript::Hasher for Blake3 {
+    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+        // BLAKE3 keys each branch with its parent and absorbs the operation tag first.
+        let mut state = Self {
+            hasher: crate::Hasher::new_keyed(parent),
+        };
+        state.update(&[tag]);
+        state
+    }
+
+    fn snapshot(&self) -> [u8; 32] {
+        self.hasher.finalize().into()
+    }
+
+    fn noise(
+        tag: u8,
+        parent: &[u8; 32],
+        [label, length]: [&[u8]; 2],
+    ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
+        let mut state = Zeroizing::new(Self::derive(tag, parent));
+        state.update(label).update(length);
+        state.hasher.finalize_xof().into_rng()
+    }
+}
+
+impl XofReader for crate::OutputReader {
+    fn fill(&mut self, dest: &mut [u8]) {
+        crate::OutputReader::fill(self, dest);
+    }
 }
 
 impl blake3::Backend for Blake3 {
@@ -121,12 +154,52 @@ impl Hasher for Blake3 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CHUNK_LEN;
-    use commonware_cryptography::test;
+    use crate::{BLOCK_LEN, CHUNK_LEN};
+    use commonware_cryptography::{
+        test,
+        transcript::{Transcript, Version},
+    };
     use commonware_parallel::mocks::explore;
     use commonware_simd::emulated::{
         EmulatedArmV9, EmulatedNeon, EmulatedScalar, EmulatedX86V3, EmulatedX86V4C,
     };
+    use rand_core::Rng as _;
+    use rstest::rstest;
+
+    /// Both BLAKE3 backends must produce interchangeable summaries and noise in each framing.
+    #[rstest]
+    fn transcript_matches_reference(#[values(Version::V0, Version::V1)] version: Version) {
+        // A pending packet spans several chunks and needs a multi-byte length.
+        const DATA: &[u8] = &[0x42; 3 * CHUNK_LEN + 1];
+        const LABEL: &[u8] = &[0xa5; 128];
+        let mut native = Transcript::<Blake3>::with_hasher(b"ns", version);
+        native.append(&DATA[..17]).append(&DATA[17..]);
+        let mut reference = Transcript::new(b"ns", version);
+        reference.commit(DATA);
+        assert_eq!(native.summarize(), reference.summarize());
+
+        // Fork with a framed label and hash several chunks under the parent key.
+        let branch = native.fork(LABEL).commit(DATA).summarize();
+        let expected = reference.fork(LABEL).commit(DATA).summarize();
+        assert_eq!(branch, expected);
+
+        // Each backend can resume the other's summary.
+        let resumed = Transcript::<Blake3>::resume_with_hasher(expected, version);
+        let reference = Transcript::resume(branch, version);
+        assert_eq!(resumed.summarize(), reference.summarize());
+
+        // A word straddles the first output block. The final read also includes whole blocks.
+        let mut expected = [0; 4 * BLOCK_LEN + 1];
+        reference.noise(LABEL).fill_bytes(&mut expected);
+        let mut rng = resumed.noise(LABEL);
+        let mut actual = [0; 4 * BLOCK_LEN + 1];
+        rng.fill_bytes(&mut actual[..61]);
+        actual[61..65].copy_from_slice(&rng.next_u32().to_le_bytes());
+        rng.fill_bytes(&mut []);
+        actual[65..73].copy_from_slice(&rng.next_u64().to_le_bytes());
+        rng.fill_bytes(&mut actual[73..]);
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn strided_layouts() {

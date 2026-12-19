@@ -7,7 +7,7 @@ use crate::{
 };
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    Blake3, ChaCha20Poly1305, Signer as _,
     ed25519::{PrivateKey, PublicKey},
     handshake::sake::X25519,
 };
@@ -96,14 +96,14 @@ fn exchange(
         let suite = |upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>, peer: PublicKey| {
             let keyed = |sake| -> SakeCupsSuite {
                 upgrader
-                    .keyed::<PublicKey, _>(X25519, sake, cups)
+                    .keyed::<PublicKey, _, Blake3>(X25519, sake, cups)
                     .suite(&())
             };
             match sake {
                 sake::Version::V0 => keyed(sake::Legacy::V0),
                 sake::Version::V1 => keyed(sake::Legacy::V1),
                 sake::Version::V2(scheme) => upgrader
-                    .named::<PublicKey, _>(X25519, scheme, cups)
+                    .named::<PublicKey, _, Blake3>(X25519, scheme, cups)
                     .suite(&peer),
             }
         };

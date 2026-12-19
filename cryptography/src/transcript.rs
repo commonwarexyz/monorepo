@@ -1,10 +1,12 @@
-//! This module provides a [Transcript] abstraction.
+//! Commit to a sequence of packets and derive labeled randomness from it.
 //!
-//! This is useful for hashing data, committing to it, and extracting secure
-//! randomness from it. The API evades common footguns when doing these things
-//! in an ad hoc way.
-use crate::{Signer, Verifier};
-use blake3::BLOCK_LEN;
+//! [Transcript::new] and [Transcript::resume] use BLAKE3. To select another
+//! [Hasher], such as [crate::Sha3_256] or [crate::Keccak256], use
+//! [Transcript::with_hasher] and [Transcript::resume_with_hasher].
+//! The protocol fixes both the hasher and the framing [Version]. A [Summary]
+//! encodes only the 32 digest bytes.
+
+use crate::{Blake3, Signer, Verifier};
 use commonware_codec::{
     Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
@@ -15,85 +17,41 @@ use commonware_utils::NZU64;
 use commonware_utils::{Array, Span, Widen};
 #[commonware_macros::stability(ALPHA)]
 use core::num::NonZeroU64;
-use core::{convert::Infallible, fmt::Display, ops::Deref};
-use rand_core::{CryptoRng, TryCryptoRng, TryRng};
-use zeroize::ZeroizeOnDrop;
+use core::{fmt::Display, ops::Deref};
+use ctutils::CtEq;
+use rand_core::CryptoRng;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Provides an implementation of [CryptoRng].
+/// A streaming [crate::Hasher] that can link transcripts and derive randomness.
 ///
-/// We intentionally don't expose this struct, to make the impl returned by
-/// [Transcript::noise] completely opaque.
-#[derive(ZeroizeOnDrop)]
-struct Rng {
-    inner: blake3::OutputReader,
-    buf: [u8; BLOCK_LEN],
-    start: usize,
+/// A new transcript absorbs a one-byte tag and the framed namespace.
+/// Resume, fork and noise must each bind a distinct tag and the parent summary.
+pub trait Hasher: crate::Hasher + Clone + Zeroize {
+    /// Start a derived state. By default the tag precedes the fixed-size parent
+    /// summary. BLAKE3 uses the parent as its key and absorbs the tag.
+    fn derive(tag: u8, parent: &[u8; 32]) -> Self {
+        let mut hasher = Self::default();
+        hasher.update(&[tag]).update(parent);
+        hasher
+    }
+
+    /// Return the 32-byte digest without disturbing the running state.
+    fn snapshot(&self) -> [u8; 32];
+
+    /// Derive a deterministic stream from the tag, parent and framed label.
+    /// The two label slices are the payload and its encoded length, in that order.
+    /// The stream must be unpredictable for a secret, random parent summary.
+    /// Integer draws consume the next four or eight bytes in little-endian order.
+    fn noise(
+        tag: u8,
+        parent: &[u8; 32],
+        label: [&[u8]; 2],
+    ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self>;
 }
 
-impl Rng {
-    const fn new(inner: blake3::OutputReader) -> Self {
-        Self {
-            inner,
-            buf: [0u8; BLOCK_LEN],
-            start: BLOCK_LEN,
-        }
-    }
-}
-
-impl TryRng for Rng {
-    type Error = Infallible;
-
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut bytes = [0u8; 4];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u32::from_le_bytes(bytes))
-    }
-
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut bytes = [0u8; 8];
-        self.try_fill_bytes(&mut bytes)?;
-        Ok(u64::from_le_bytes(bytes))
-    }
-
-    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        let dest_len = dest.len();
-        let remaining = &self.buf[self.start..];
-        if remaining.len() >= dest_len {
-            dest.copy_from_slice(&remaining[..dest_len]);
-            self.start += dest_len;
-            return Ok(());
-        }
-
-        let (start, mut dest) = dest.split_at_mut(remaining.len());
-        start.copy_from_slice(remaining);
-        self.start = BLOCK_LEN;
-
-        while dest.len() >= BLOCK_LEN {
-            let (block, rest) = dest.split_at_mut(BLOCK_LEN);
-            self.inner.fill(block);
-            dest = rest;
-        }
-
-        let dest_len = dest.len();
-        if dest_len > 0 {
-            self.inner.fill(&mut self.buf[..]);
-            dest.copy_from_slice(&self.buf[..dest_len]);
-            self.start = dest_len;
-        }
-
-        Ok(())
-    }
-}
-
-impl TryCryptoRng for Rng {}
-
-fn flush(hasher: &mut blake3::Hasher, pending: u64, version: Version) {
-    let mut pending_bytes = [0u8; MAX_U64_VARINT_SIZE];
-    let pending = UInt(pending);
-    pending.write(&mut &mut pending_bytes[..]);
-    let length = &mut pending_bytes[..pending.encode_size()];
-    version.frame_length(length);
-    hasher.update(length);
+fn flush(hasher: &mut impl crate::Hasher, pending: u64, version: Version) {
+    let mut buf = [0; MAX_U64_VARINT_SIZE];
+    hasher.update(version.encode_length(pending, &mut buf));
 }
 
 /// Domain-separates transcript construction operations.
@@ -211,56 +169,33 @@ pub enum Version {
 }
 
 impl Version {
-    /// Transform a canonical varint into the version's suffix framing.
-    const fn frame_length(self, length: &mut [u8]) {
+    /// Encode the suffix shared by transcript packets and noise labels.
+    fn encode_length(self, len: u64, buf: &mut [u8; MAX_U64_VARINT_SIZE]) -> &[u8] {
+        let len = UInt(len);
+        len.write(&mut &mut buf[..]);
+        let length = &mut buf[..len.encode_size()];
         match self {
             Self::V0 => {}
             Self::V1 => length.reverse(),
         }
+        length
     }
 }
 
-/// Provides a convenient abstraction over hashing data and deriving randomness.
+/// A sequence of framed packets hashed with `H`, which defaults to [Blake3].
 ///
-/// It automatically takes care of details like:
-/// - segmenting packets according to the selected framing scheme,
-/// - domain separating different uses of tags and randomness,
-/// - making sure that secret state is zeroized as necessary.
+/// Operation tags separate summaries, forks and noise streams. The running
+/// hash state and noise readers are zeroized on drop.
 #[derive(ZeroizeOnDrop)]
-pub struct Transcript {
-    hasher: blake3::Hasher,
+pub struct Transcript<H: Hasher = Blake3> {
+    hasher: H,
     pending: u64,
     #[zeroize(skip)]
     version: Version,
 }
 
 impl Transcript {
-    fn start(tag: StartTag, summary: Option<Summary>, version: Version) -> Self {
-        // By starting with an optional key, we basically get to hash in 32 bytes
-        // for free, since they won't affect the number of bytes we can process without
-        // a call to the compression function. So, in many cases where we want to
-        // link a new transcript to a previous history, we take an optional summary.
-        let mut hasher = summary.map_or_else(blake3::Hasher::new, |s| {
-            blake3::Hasher::new_keyed(s.hash.as_bytes())
-        });
-        hasher.update(&[tag as u8]);
-        Self {
-            hasher,
-            pending: 0,
-            version,
-        }
-    }
-
-    fn flush(&mut self) {
-        flush(&mut self.hasher, self.pending, self.version);
-        self.pending = 0;
-    }
-
-    const fn unflushed(&self) -> bool {
-        self.pending != 0
-    }
-
-    /// Create a new transcript.
+    /// Create a BLAKE3 transcript.
     ///
     /// The namespace serves to disambiguate two transcripts, so that even if they record
     /// the same information, the results will be different:
@@ -271,12 +206,10 @@ impl Transcript {
     /// assert_ne!(s1, s2);
     /// ```
     pub fn new(namespace: &[u8], version: Version) -> Self {
-        let mut out = Self::start(StartTag::New, None, version);
-        out.commit(namespace);
-        out
+        Self::with_hasher(namespace, version)
     }
 
-    /// Start a transcript from a summary.
+    /// Resume a BLAKE3 transcript from a summary.
     ///
     /// Note that this will not produce the same result as if the transcript
     /// were never summarized to begin with.
@@ -287,7 +220,40 @@ impl Transcript {
     /// assert_ne!(s1, s2);
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::start(StartTag::Resume, Some(summary), version)
+        Self::resume_with_hasher(summary, version)
+    }
+}
+
+impl<H: Hasher> Transcript<H> {
+    /// Start a transcript under the protocol's chosen [Hasher] and [Version].
+    pub fn with_hasher(namespace: &[u8], version: Version) -> Self {
+        let mut hasher = H::default();
+        hasher.update(&[StartTag::New as u8]);
+        let mut out = Self {
+            hasher,
+            pending: 0,
+            version,
+        };
+        out.commit(namespace);
+        out
+    }
+
+    /// Resume with the same hasher and framing the protocol used to produce `summary`.
+    pub fn resume_with_hasher(summary: Summary, version: Version) -> Self {
+        Self::derive(StartTag::Resume, summary, version)
+    }
+
+    fn derive(tag: StartTag, summary: Summary, version: Version) -> Self {
+        Self {
+            hasher: H::derive(tag as u8, &summary.hash),
+            pending: 0,
+            version,
+        }
+    }
+
+    fn flush(&mut self) {
+        flush(&mut self.hasher, self.pending, self.version);
+        self.pending = 0;
     }
 
     /// Record data in this transcript.
@@ -304,7 +270,7 @@ impl Transcript {
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
     /// let s1 = Transcript::new(b"test", Version::V1).summarize();
-    /// let s2 = Transcript::new(b"testt", Version::V1).commit(b"".as_slice()).summarize();
+    /// let s2 = Transcript::new(b"test", Version::V1).commit(b"".as_slice()).summarize();
     /// assert_ne!(s1, s2);
     /// ```
     ///
@@ -318,8 +284,8 @@ impl Transcript {
     /// Like [Self::commit], except that subsequent calls to [Self::append] or [Self::commit] are
     /// considered part of the same message.
     ///
-    /// [Self::commit] needs to be called before calling any other method, besides [Self::append],
-    /// in order to avoid having uncommitted data.
+    /// Taking a summary, forking or deriving noise treats a nonempty pending packet as
+    /// complete for that operation. The packet stays open for subsequent appends.
     ///
     /// The packet length is checked before any bytes are hashed. This method panics without
     /// changing the transcript if the pending packet would exceed `u64::MAX` bytes.
@@ -357,23 +323,25 @@ impl Transcript {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = Self::start(StartTag::Fork, Some(self.summarize()), self.version);
+        let mut out = Self::derive(StartTag::Fork, self.summarize(), self.version);
         out.commit(label);
         out
     }
 
-    /// Pull out some noise from this transript.
+    /// Derive a deterministic byte stream from the current history and label.
     ///
-    /// This noise will depend on all of the messages committed to the transcript
-    /// so far, and can be used as a secure source of randomness, for generating
-    /// keys, and other things.
-    ///
-    /// The label will also affect the noise. Changing the label will change
-    /// the stream of bytes generated.
-    pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<> {
-        let mut out = Self::start(StartTag::Noise, Some(self.summarize()), self.version);
-        out.commit(label);
-        Rng::new(out.hasher.finalize_xof())
+    /// Anyone with the summary and label can reproduce the stream. Deriving
+    /// secret keys requires a secret, unpredictable summary.
+    pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
+        let mut buf = [0; MAX_U64_VARINT_SIZE];
+        let length = self
+            .version
+            .encode_length(Widen::widen(label.len()), &mut buf);
+        H::noise(
+            StartTag::Noise as u8,
+            &self.summarize().hash,
+            [label, length],
+        )
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
@@ -427,12 +395,13 @@ impl Transcript {
     /// assert_eq!(s1, s2);
     /// ```
     pub fn summarize(&self) -> Summary {
-        let hash = if self.unflushed() {
-            let mut hasher = self.hasher.clone();
-            flush(&mut hasher, self.pending, self.version);
-            hasher.finalize()
+        let hash = if self.pending == 0 {
+            self.hasher.snapshot()
         } else {
-            self.hasher.finalize()
+            // Frame the open packet on a copy so the caller can keep appending.
+            let mut hasher = Zeroizing::new(self.hasher.clone());
+            flush(&mut *hasher, self.pending, self.version);
+            hasher.snapshot()
         };
         Summary { hash }
     }
@@ -484,23 +453,28 @@ impl Summary {
     }
 }
 
-/// Represents a summary of a transcript.
-///
-/// This is the primary way to compare two transcripts for equality.
-/// You can think of this as a hash over the transcript, providing a commitment
-/// to the data it recorded.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, FixedArray)]
+/// A 32-byte commitment to a transcript. The protocol determines the hasher
+/// and packet framing used to produce it.
+#[derive(Debug, Clone, Copy, Eq, Hash, FixedArray)]
+#[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Summary {
-    hash: blake3::Hash,
+    hash: [u8; 32],
+}
+
+impl PartialEq for Summary {
+    fn eq(&self, other: &Self) -> bool {
+        // Handshakes compare summaries derived from shared secrets.
+        self.hash.ct_eq(&other.hash).into()
+    }
 }
 
 impl FixedSize for Summary {
-    const SIZE: usize = blake3::OUT_LEN;
+    const SIZE: usize = 32;
 }
 
 impl Write for Summary {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.hash.as_bytes().write(buf)
+        self.hash.write(buf)
     }
 }
 
@@ -509,14 +483,14 @@ impl Read for Summary {
 
     fn read_cfg(buf: &mut impl Buf, _cfg: &Self::Cfg) -> Result<Self, commonware_codec::Error> {
         Ok(Self {
-            hash: blake3::Hash::from_bytes(ReadExt::read(buf)?),
+            hash: ReadExt::read(buf)?,
         })
     }
 }
 
 impl AsRef<[u8]> for Summary {
     fn as_ref(&self) -> &[u8] {
-        self.hash.as_bytes().as_slice()
+        &self.hash
     }
 }
 
@@ -551,27 +525,22 @@ impl Span for Summary {}
 impl Array for Summary {}
 
 impl crate::Digest for Summary {
-    const EMPTY: Self = Self {
-        hash: blake3::Hash::from_bytes([0u8; blake3::OUT_LEN]),
-    };
+    const EMPTY: Self = Self { hash: [0; 32] };
 }
 
 impl Random for Summary {
     fn random(mut rng: impl CryptoRng) -> Self {
-        let mut bytes = [0u8; blake3::OUT_LEN];
-        rng.fill_bytes(&mut bytes[..]);
-        Self {
-            hash: blake3::Hash::from_bytes(bytes),
-        }
+        let mut hash = [0; 32];
+        rng.fill_bytes(&mut hash);
+        Self { hash }
     }
 }
 
 #[cfg(any(test, feature = "arbitrary"))]
 impl arbitrary::Arbitrary<'_> for Summary {
     fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
-        let bytes: [u8; blake3::OUT_LEN] = u.arbitrary()?;
         Ok(Self {
-            hash: blake3::Hash::from_bytes(bytes),
+            hash: u.arbitrary()?,
         })
     }
 }
@@ -583,6 +552,7 @@ mod test {
         BatchEntry, BatchVerifier,
         ed25519::{PrivateKey, PublicKey},
     };
+    use blake3::BLOCK_LEN;
     use bytes::Buf as _;
     use commonware_codec::{DecodeExt as _, Encode};
     use commonware_parallel::Sequential;
@@ -645,25 +615,19 @@ mod test {
         assert_ne!(split_v1, merged_v1);
     }
 
-    #[test]
-    fn test_flush_supports_maximum_packet_length() {
-        for version in [V0_VERSION, Version::V1] {
-            let mut actual = blake3::Hasher::new();
-            flush(&mut actual, u64::MAX, version);
-
-            let mut length = [0u8; MAX_U64_VARINT_SIZE];
-            let pending = UInt(u64::MAX);
-            pending.write(&mut &mut length[..]);
-            let length = &mut length[..pending.encode_size()];
-            match version {
-                Version::V0 => {}
-                Version::V1 => length.reverse(),
-            }
-
-            let mut expected = blake3::Hasher::new();
-            expected.update(length);
-            assert_eq!(actual.finalize(), expected.finalize());
-        }
+    /// The maximum packet length uses all ten bytes of a u64 varint.
+    #[rstest::rstest]
+    // V0 writes low groups first.
+    #[case::v0(Version::V0, [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1])]
+    // V1 reverses the length to make it suffix-free.
+    #[case::v1(Version::V1, [1, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])]
+    fn test_flush_supports_maximum_packet_length(
+        #[case] version: Version,
+        #[case] length: [u8; MAX_U64_VARINT_SIZE],
+    ) {
+        let mut actual = Blake3::default();
+        flush(&mut actual, u64::MAX, version);
+        assert_eq!(actual.snapshot(), *blake3::hash(&length).as_bytes());
     }
 
     #[test]
@@ -721,9 +685,9 @@ mod test {
 
     #[test]
     fn test_append_overflow_does_not_hash() {
-        let mut transcript = Transcript::start(StartTag::New, None, Version::V1);
+        let mut transcript = v1(b"test");
         transcript.pending = u64::MAX - 1;
-        let before = transcript.hasher.finalize();
+        let before = transcript.hasher.snapshot();
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             transcript.append(b"A".as_slice().chain(b"B".as_slice()));
@@ -731,7 +695,7 @@ mod test {
 
         assert!(result.is_err());
         assert_eq!(transcript.pending, u64::MAX - 1);
-        assert_eq!(transcript.hasher.finalize(), before);
+        assert_eq!(transcript.hasher.snapshot(), before);
     }
 
     #[test]
@@ -764,9 +728,7 @@ mod test {
         let t1 = v0(b"");
         let mut s1_bytes = [0u8; 32];
         t1.noise(b"foo").fill_bytes(&mut s1_bytes[..]);
-        let s1 = Summary {
-            hash: blake3::Hash::from_bytes(s1_bytes),
-        };
+        let s1 = Summary { hash: s1_bytes };
         let s2 = t1.summarize();
         assert_ne!(s1, s2);
     }
@@ -798,7 +760,7 @@ mod test {
     #[test]
     fn test_summarize_resume_is_different_than_new() {
         let s = v0(b"test").summarize();
-        let s1 = v0(s.hash.as_bytes()).summarize();
+        let s1 = v0(s.as_ref()).summarize();
         let s2 = Transcript::resume(s, V0_VERSION).summarize();
         assert_ne!(s1, s2);
     }

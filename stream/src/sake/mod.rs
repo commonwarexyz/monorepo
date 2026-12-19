@@ -6,8 +6,8 @@
 //!
 //! # Protocol
 //!
-//! A [Suite] selects a configuration of [Sake] by public key and KEM types and says which key
-//! a peer must hold. Under V0 and V1 ([Legacy]) the peer is named by that key. Under
+//! A [Suite] selects a public key type, KEM and transcript hasher and says which key a peer
+//! must hold. Under V0 and V1 ([Legacy]) the peer is named by that key. Under
 //! [Version::V2] the suite carries it. The dialer
 //! knows the listener's key from the listener's suite. It first sends its own name in a
 //! cleartext prelude. Under [Version::V2] the scheme byte and the hashes of two keys follow: the
@@ -50,11 +50,11 @@
 //!
 //! # Configuration
 //!
-//! An [Identity] holds the local name and its keys. A configuration is a public key
-//! type and a KEM, and holds every signer added to it with [Identity::with]. The signers are fixed
-//! once the handshake is built. A caller names the key of a handshake with an own [Suite], and
-//! each handshake returns the own suite it used. Peers must agree on an application-specific
-//! namespace, signature scheme, KEM, and SAKE [Version]. These are not negotiated.
+//! An [Identity] holds the local name and its keys. [Identity::with] registers a signer with
+//! a KEM and BLAKE3. [Identity::with_hasher] registers it with a different transcript hasher.
+//! The signers are fixed once the handshake is built. Each handshake returns the own [Suite]
+//! it used. Peers must agree on the application namespace, signature scheme, KEM, transcript
+//! hasher and SAKE [Version] before connecting.
 //!
 //! Each peer samples its local clock when constructing its SAKE context. The dialer does so
 //! before sending `Syn`, and the listener after receiving `Syn`. Peer timestamps must lie in

@@ -20,7 +20,7 @@
 #[path = "common/logged.rs"]
 mod logged;
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
@@ -112,18 +112,18 @@ impl Kind {
     /// Returns the suite this entry gives node `node` with its key `index`.
     fn suite(self, node: usize, index: usize) -> Suite {
         match self {
-            Self::Named(scheme) => SakeCupsSuite::named(
+            Self::Named(scheme) => SakeCupsSuite::named::<_, _, Blake3>(
                 key(node, index).public_key(),
                 sake::X25519,
                 scheme,
                 cups::Version::V1,
             ),
-            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::Legacy::V0,
                 cups::Version::V0,
             ),
-            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,
@@ -337,9 +337,9 @@ impl Net {
         let address = |member: usize| Address::Symmetric(socket(member));
         match set.kind {
             Kind::Named(scheme) => {
-                let entry = node
-                    .handshake
-                    .named(sake::X25519, scheme, cups::Version::V1);
+                let entry =
+                    node.handshake
+                        .named::<_, _, Blake3>(sake::X25519, scheme, cups::Version::V1);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()
@@ -361,9 +361,9 @@ impl Net {
                 } else {
                     (sake::Legacy::V1, cups::Version::V1)
                 };
-                let entry = node
-                    .handshake
-                    .keyed::<ed25519::PublicKey, _>(sake::X25519, sake, cups);
+                let entry =
+                    node.handshake
+                        .keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake, cups);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()

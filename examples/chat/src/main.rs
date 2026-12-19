@@ -155,8 +155,8 @@ fn main() {
         Duration::from_secs(5),
         Duration::from_secs(10),
     ));
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
     let suite = legacy.suite(&());

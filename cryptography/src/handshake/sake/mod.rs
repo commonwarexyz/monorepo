@@ -2,15 +2,17 @@
 //!
 //! SAKE establishes a shared secret [Transcript](crate::transcript::Transcript) from a signed
 //! ephemeral key exchange. Any key encapsulation mechanism ([Kem](crate::Kem)) can perform the
-//! exchange, and [X25519] is the default. SAKE uses BLAKE3 and identity signatures from any
-//! [Signer](crate::Signer).
+//! exchange. [Context] selects the KEM and [transcript hasher](crate::transcript::Hasher),
+//! which default to [X25519] and [BLAKE3](crate::Blake3). Any [Signer](crate::Signer)
+//! can provide the identity signatures.
 //!
 //! _This construction is unrelated to [EAP-SAKE] or the [symmetric-key SAKE] protocol._
 //!
 //! # Protocol
 //!
 //! Each peer supplies a [Context] with an application namespace, its signer, the expected peer
-//! identity, a local timestamp, an accepted peer timestamp range, a KEM, and a [Version].
+//! identity, a local timestamp, an accepted peer timestamp range, a KEM, a transcript hasher
+//! and a [Version].
 //! It starts the handshake with the [Names] of both peers, its own first.
 //! Timestamps are in milliseconds. Let `D` and `L` be the public identities, `t_D` and `t_L`
 //! their timestamps, `X` the dialer's fresh encapsulation key, and `Y` the listener's ciphertext.
@@ -61,8 +63,8 @@
 //!
 //! # Versions
 //!
-//! Both peers must use the same [Version]. Versions have identical message encodings but
-//! different signatures and secret transcripts. A mismatch fails signature verification.
+//! Both peers must agree on the [Version] and transcript hasher out of band. Changing either
+//! changes the signed summaries and secret transcript while preserving the message encodings.
 //!
 //! - [Version::V0] uses `_COMMONWARE_CRYPTOGRAPHY_HANDSHAKE` and
 //!   [transcript::Version::V0](crate::transcript::Version::V0). Its fixed packet schema makes
@@ -81,8 +83,8 @@
 //!   of both names, and a listener whose view differs rejects the [Syn] before it answers. The
 //!   caller chooses the bytes of a name and must give distinct names distinct bytes. A
 //!   disagreement on a name fails with the same error as a wrong key. The scheme byte names an
-//!   entry of the application's protocol registry (key type, KEM, and record protocol), so
-//!   distinct entries within one application cannot cross-authenticate (see [Version::V2]).
+//!   entry of the application's protocol registry (key type, KEM, transcript hasher and record
+//!   protocol), so distinct entries cannot cross-authenticate (see [Version::V2]).
 //!
 //! # Security
 //!
@@ -96,11 +98,10 @@
 //! dialer rejects the listener's confirmation. Protecting application messages requires a record
 //! protocol using keys derived from the transcript.
 //!
-//! The construction does not hide identities or provide 0-RTT data or resumption. SAKE does not
-//! encode identifiers for the KEM, cipher, or record format itself, so peers must agree on them
-//! out of band. V0 and V1 do not bind them in the transcript. Under [Version::V2], giving each
-//! registry entry its own scheme byte binds those choices to both signatures and the derived
-//! keys.
+//! The construction does not hide identities or provide 0-RTT data or resumption. Peers agree
+//! on the KEM, transcript hasher, cipher and record format out of band. V0 and V1 carry no
+//! identifier for these choices. Under [Version::V2], giving each registry entry its own scheme
+//! byte binds those choices to both signatures and the derived keys.
 //! Callers must enforce a handshake deadline separately from the accepted timestamp range.
 //!
 //! [EAP-SAKE]: https://www.rfc-editor.org/rfc/rfc4763

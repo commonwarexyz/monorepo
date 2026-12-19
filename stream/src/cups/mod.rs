@@ -7,6 +7,7 @@
 //! # Setup
 //!
 //! [Cups] runs its [handshake](crate::Handshake) to obtain a confirmed secret transcript `T`.
+//! Both directions use the transcript hasher of the handshake suite.
 //! [V0](Version::V0) uses `T` unchanged. [V1](Version::V1) replaces `T` with
 //! `T.fork(b"_COMMONWARE_STREAM_CUPS")`, then commits a single-byte mode packet containing `1`.
 //! `Cipher::random(T.noise(b"cipher_l2d"))` derives the listener-to-dialer cipher, and

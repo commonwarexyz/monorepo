@@ -129,7 +129,10 @@ pub(super) fn test_upgrader<S: Signer>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
+    use commonware_cryptography::{
+        Blake3,
+        ed25519::{PrivateKey, PublicKey},
+    };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{SakeCupsSuite, cups};
 
@@ -180,7 +183,7 @@ mod tests {
                         NAMESPACE,
                         LIMIT,
                         |_| async move {
-                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
@@ -195,7 +198,7 @@ mod tests {
                     .dial(
                         context.child("dialer"),
                         listener_key.clone(),
-                        SakeCupsSuite::keyed::<PublicKey, _>(
+                        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                             sake::X25519,
                             sake::Legacy::V1,
                             cups::Version::V1,

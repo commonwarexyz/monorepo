@@ -29,7 +29,7 @@ use commonware_consensus::{
     types::{Epoch, Epocher as _, Height},
 };
 use commonware_cryptography::{
-    Committable as _, Digest as DigestTrait, Digestible as _,
+    Blake3, Committable as _, Digest as DigestTrait, Digestible as _, Sha3_256,
     certificate::{Provider as _, indexed},
 };
 use commonware_cryptography_ml_kem::{MlKem768, MlKem1024};
@@ -297,17 +297,27 @@ impl World {
     }
 
     /// Returns the suite peers connect to the node at position `index` under in `era`: the
-    /// handshake, key exchange, key, scheme byte, and record protocol the README lists.
+    /// handshake, key exchange, key, transcript hasher, scheme byte and records in the README.
     fn suite(&self, index: u64, era: Era) -> Suite {
         let identity = self.identities[index as usize].clone();
         match era {
-            Era::Classical => {
-                Suite::keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+            Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
+                sake::X25519,
+                sake::Legacy::V0,
+                cups::Version::V0,
+            ),
+            Era::MlDsa => {
+                Suite::named::<_, _, Sha3_256>(identity.ml_dsa, MlKem768, 0, cups::Version::V1)
             }
-            Era::MlDsa => Suite::named(identity.ml_dsa, MlKem768, 0, cups::Version::V1),
-            Era::FnDsa => Suite::named(identity.fn_dsa, MlKem768, 1, cups::Version::V1),
-            Era::Rekeyed => Suite::named(identity.rekeyed, MlKem768, 1, cups::Version::V1),
-            Era::MlKem1024 => Suite::named(identity.rekeyed, MlKem1024, 2, cups::Version::V1),
+            Era::FnDsa => {
+                Suite::named::<_, _, Sha3_256>(identity.fn_dsa, MlKem768, 1, cups::Version::V1)
+            }
+            Era::Rekeyed => {
+                Suite::named::<_, _, Sha3_256>(identity.rekeyed, MlKem768, 1, cups::Version::V1)
+            }
+            Era::MlKem1024 => {
+                Suite::named::<_, _, Sha3_256>(identity.rekeyed, MlKem1024, 2, cups::Version::V1)
+            }
         }
     }
 

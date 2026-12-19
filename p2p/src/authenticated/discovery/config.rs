@@ -3,7 +3,7 @@ use crate::Ingress;
 #[cfg(test)]
 use crate::authenticated::stream::test_upgrader;
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
 use commonware_stream::Upgrader;
 #[cfg(test)]
@@ -299,7 +299,11 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
                 (
                     peer,
                     ingress,
-                    SakeCupsSuite::keyed::<P, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1),
+                    SakeCupsSuite::keyed::<P, _, Blake3>(
+                        sake::X25519,
+                        sake::Legacy::V1,
+                        cups::Version::V1,
+                    ),
                 )
             })
             .collect();

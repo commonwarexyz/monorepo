@@ -535,12 +535,10 @@
 //!         Duration::from_secs(10),
 //!     ),
 //! );
-//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-//!     sake::X25519,
-//!     sake::Legacy::V1,
-//!     cups::Version::V1,
-//! );
-//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+//! let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+//! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+//!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //!
 //! // Configure bootstrappers
 //! //
@@ -780,7 +778,7 @@ mod tests {
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, ed25519,
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
@@ -848,7 +846,7 @@ mod tests {
 
     /// Returns the suite [Config::test] gives a peer named by its Ed25519 key.
     fn keyed_suite() -> SakeCupsSuite {
-        SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
             sake::Legacy::V1,
             cups::Version::V1,
@@ -3233,13 +3231,14 @@ mod tests {
         // Give one public key both a legacy suite and a named suite.
         let signer = ed25519::PrivateKey::from_seed(0);
         let key = signer.public_key();
-        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
             sake::Legacy::V1,
             cups::Version::V1,
         );
-        let labeled = SakeCupsSuite::named(key.clone(), sake::X25519, 0, cups::Version::V1);
-        let other = SakeCupsSuite::named(
+        let labeled =
+            SakeCupsSuite::named::<_, _, Blake3>(key.clone(), sake::X25519, 0, cups::Version::V1);
+        let other = SakeCupsSuite::named::<_, _, Blake3>(
             ed25519::PrivateKey::from_seed(1).public_key(),
             sake::X25519,
             0,
@@ -3403,8 +3402,11 @@ mod tests {
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {
@@ -3479,8 +3481,9 @@ mod tests {
         /// Returns a set that registers every name as a label for the peer's secp256r1 key, under
         /// the entry every peer's handshake runs with both configurations.
         fn secp256r1_set(&self) -> PeerSet<ed25519::PublicKey, SakeCupsSuite> {
-            let entry = Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
-                .named::<standard::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+            let entry =
+                Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
+                    .named::<standard::PublicKey, _, Blake3>(sake::X25519, 1, cups::Version::V1);
             let keys = self.secp256r1.iter().map(|key| key.public_key());
             entry
                 .peers(Map::from_iter_dedup(self.names().into_iter().zip(keys)))
@@ -3841,8 +3844,11 @@ mod tests {
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {

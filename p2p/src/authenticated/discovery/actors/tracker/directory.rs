@@ -925,7 +925,7 @@ mod tests {
     use commonware_actor::mailbox;
     use commonware_codec::{Copying, DecodeExt as _, Encode as _, FixedSize};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, Verifier as _, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, Verifier as _, ed25519,
         secp256r1::standard::{PrivateKey, PublicKey, Signature},
     };
     use commonware_cryptography_ml_dsa as ml_dsa;
@@ -3014,8 +3014,9 @@ mod tests {
                 );
                 Cups::new(handshake)
             };
-            let suite =
-                |key: &MlDsa| SakeCupsSuite::named(key.public_key(), X25519, 1, cups::Version::V1);
+            let suite = |key: &MlDsa| {
+                SakeCupsSuite::named::<_, _, Blake3>(key.public_key(), X25519, 1, cups::Version::V1)
+            };
 
             // Sets 5 and 6 register the local node under its old and new key, which share scheme
             // byte 1. The local node holds one of them.

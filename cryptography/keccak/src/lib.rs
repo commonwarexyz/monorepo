@@ -18,6 +18,30 @@
 //! assert_eq!(out, [hash(b"abc"), hash(b"xyz")]);
 //! ```
 //!
+//! # Transcripts
+//!
+//! [Sha3_256] and [Keccak256] implement [commonware_cryptography::transcript::Hasher].
+//! Each uses its own digest for summaries and SHAKE256 for labeled noise.
+//! The first byte selects the operation. The parent is a 32-byte summary,
+//! and each packet includes its length according to the framing version.
+//!
+//! ```text
+//! new      0 | packet(namespace) | ...
+//! resume   1 | parent            | ...
+//! fork     2 | parent            | packet(label) | ...
+//! noise    3 | parent            | packet(label)
+//! ```
+//!
+//! ```
+//! use commonware_cryptography::transcript::{Transcript, Version};
+//! use commonware_cryptography_keccak::Sha3_256;
+//!
+//! let mut t = Transcript::<Sha3_256>::with_hasher(b"example", Version::V1);
+//! t.commit(b"message".as_slice());
+//! let resumed = Transcript::<Sha3_256>::resume_with_hasher(t.summarize(), Version::V1);
+//! assert_ne!(t.summarize(), resumed.summarize());
+//! ```
+//!
 //! # Batching SHA3-256 messages of different lengths
 //!
 //! `hash_many` advances a group together while every message has a full 136-byte block. Longer
@@ -85,7 +109,8 @@ commonware_macros::stability_scope!(ALPHA {
     mod sponge;
 
     pub use keccak256::Keccak256;
-    pub use scheme::{Digest as Sha3_256Digest, Sha3_256};
+    pub use commonware_cryptography::sha3_256::Digest as Sha3_256Digest;
+    pub use scheme::Sha3_256;
     pub use sha3_256::{Hasher, hash, hash_many, hash_pair_parts, keccak256_many};
     pub use sponge::sha3_256 as hash_parts;
     pub use sponge::{Permute, SHAKE128, SHAKE256, Sha3, Shake, Squeeze, sha3_256, shake256};
