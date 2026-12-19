@@ -692,7 +692,7 @@ trait ChunkVisitor<F: Family, Item>: Send + 'static {
     fn visit(&mut self, item: &Item);
 
     /// Visit a whole chunk from its encodings, or return false to request decoded items.
-    fn try_encoded<C: Contiguous<Item = Item>>(
+    fn try_visit_encoded<C: Contiguous<Item = Item>>(
         &mut self,
         _log: &C,
         _chunk: Range<u64>,
@@ -728,7 +728,7 @@ where
         Self::push(self, item);
     }
 
-    async fn try_encoded<C: Contiguous<Item = AnyOperation<F, U>>>(
+    async fn try_visit_encoded<C: Contiguous<Item = AnyOperation<F, U>>>(
         &mut self,
         log: &C,
         chunk: Range<u64>,
@@ -885,7 +885,7 @@ where
 
     // Init reads each operation once, so neither path needs to cache the replayed pages.
     if !visitor
-        .try_encoded(log, chunk.clone(), init_buffer, layout.floor, &mut push)
+        .try_visit_encoded(log, chunk.clone(), init_buffer, layout.floor, &mut push)
         .await?
     {
         let stream = log
