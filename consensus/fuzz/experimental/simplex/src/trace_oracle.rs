@@ -395,7 +395,7 @@ mod tests {
             );
             let _span = tracing::warn_span!(
                 target: "commonware_consensus::simplex::actors::voter::slot",
-                "ignoring verified proposal because slot already populated"
+                "simplex.voter.slot"
             )
             .entered();
         });
