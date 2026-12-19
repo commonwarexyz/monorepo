@@ -72,6 +72,8 @@
 //!   and holds the checks.
 //! - `liveness` implements the unified three-phase GST heal barrier and the
 //!   post-GST liveness gate (I16).
+//! - `trace_oracle` collects the `WARN` and `ERROR` events of an all-honest
+//!   cluster run and fails it on a forbidden processor event (I17).
 //! - `torn_crash` crashes a whole runtime so unsynced writes can tear, and
 //!   resumes the driver on what the storage kept.
 //! - `yielding_sync` wraps every engine's storage so the restart drivers can
@@ -113,6 +115,7 @@ pub(crate) mod stack;
 #[cfg(feature = "stateful-cert-mock-state-sync")]
 mod state_sync;
 mod torn_crash;
+mod trace_oracle;
 #[cfg(any(
     feature = "stateful-cert-mock-twins",
     feature = "stateful-cert-mock-twins-coding"
