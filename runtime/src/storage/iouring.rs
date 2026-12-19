@@ -509,7 +509,7 @@ impl Future for RangeRead {
                 Poll::Ready(result.take().expect("a completed read must not be polled"))
             }
             Self::Pending(operation) => operation.poll_unpin(cx).map(|output| {
-                let RequestOutput::ReadAt(result) = output.map_err(|_| Error::ReadFailed)? else {
+                let RequestOutput::ReadAt(result) = output? else {
                     unreachable!("read request returned another output kind");
                 };
                 result.map(Into::into).map_err(|(_, error)| error)
@@ -572,9 +572,7 @@ impl crate::Blob for Blob {
             }
         };
 
-        let output = Operation::register(Request::ReadAt(request))
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+        let output = Operation::register(Request::ReadAt(request)).await?;
         let RequestOutput::ReadAt(result) = output else {
             unreachable!("read request returned another output kind");
         };
@@ -2192,6 +2190,48 @@ mod tests {
     }
 
     #[test]
+    fn test_replay_rereads_batches_whose_worker_closed() {
+        const PAGE: u16 = 64;
+        let (storage, directory) = create_test_storage();
+        iouring::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(NZU16!(PAGE), NZUsize!(4));
+            let (blob, size) = storage.open("partition", b"replay").await.unwrap();
+            let physical = PAGE as usize + CHECKSUM_SIZE as usize;
+            let data: Vec<u8> = (0..64 * PAGE as usize).map(|i| (i % 251) as u8).collect();
+            let writer = Writer::new(blob, size, 2 * physical, cache).await.unwrap();
+            let (writer, _) = writer.append(&data).await.unwrap();
+            let (_, sealed) = writer.snapshot().await.unwrap();
+
+            // The dedicated worker closes with reads still queued for the next fill.
+            let replay = sealed
+                .replay(NZUsize!(16 * physical), ReadOptions::default())
+                .unwrap();
+            let mut replay = context
+                .child("first_fill")
+                .dedicated()
+                .spawn(move |_| async move {
+                    let mut replay = replay;
+                    assert!(replay.ensure(1).await.unwrap());
+                    replay
+                })
+                .await
+                .unwrap();
+
+            // Continue on a pool worker and verify the entire replay.
+            let mut read = Vec::new();
+            while replay.ensure(1).await.unwrap() {
+                let chunk = replay.chunk().len();
+                read.extend_from_slice(&replay.copy_to_bytes(chunk));
+            }
+            assert_eq!(read, data);
+            drop(replay);
+            drop(sealed);
+            drop(storage);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    #[test]
     fn test_pending_blob_operations_observe_worker_closure() {
         let (blob, read, write, sync, resize, directory) =
             iouring::Runner::default().start(|_| async {
@@ -2226,7 +2266,7 @@ mod tests {
 
         assert!(matches!(
             futures::executor::block_on(read),
-            Err(Error::ReadFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(write),
