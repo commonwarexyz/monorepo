@@ -10,7 +10,7 @@ use commonware_utils::{NZU16, NZUsize};
 use criterion::{BatchSize, Criterion, criterion_group};
 use std::hint::black_box;
 
-fn config(k: u16, m: u16) -> Config {
+const fn config(k: u16, m: u16) -> Config {
     Config {
         minimum_shards: NZU16!(k),
         extra_shards: NZU16!(m),

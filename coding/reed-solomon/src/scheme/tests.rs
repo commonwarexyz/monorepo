@@ -13,7 +13,7 @@ use rstest::rstest;
 type Code = ReedSolomon<Sha256>;
 type SimdCode = ReedSolomon<SimdSha256>;
 
-fn config(k: u16, m: u16) -> Config {
+const fn config(k: u16, m: u16) -> Config {
     Config {
         minimum_shards: NZU16!(k),
         extra_shards: NZU16!(m),
