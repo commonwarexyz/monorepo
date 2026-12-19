@@ -988,8 +988,7 @@ mod tests {
             assert!(!registered_ips.contains(&addr_1.ip()));
             assert!(registered_ips.contains(&addr_2.ip()));
 
-            // The first peer should have received a kill message because its
-            // peer set was removed when `tracked_peer_sets` is 1.
+            // With `tracked_peer_sets` set to one, the new set evicts the first peer.
             assert!((&mut peer_rx).await.is_ok());
         });
     }
@@ -1435,10 +1434,8 @@ mod tests {
             let (peer_mailbox, mut peer_rx) = peer::Mailbox::new();
             assert!(mailbox.connect(pk.clone(), (), peer_mailbox).await);
 
-            // Update address - should kill the connection
+            // Changing the address signals the old connection to close.
             oracle.overwrite([(pk.clone(), addr_2.into())].try_into().unwrap());
-
-            // Peer should receive kill message
             assert!((&mut peer_rx).await.is_ok());
         });
     }
@@ -1479,7 +1476,7 @@ mod tests {
                 Map::<_, crate::Address>::try_from([(pk.clone(), addr_b.into())]).unwrap(),
             );
 
-            // Peer should receive Kill message (connection severed due to address change)
+            // The tracker signals the connection at address A to close.
             assert!((&mut peer_rx).await.is_ok());
 
             // Verify listenable IPs updated to new address
@@ -1875,9 +1872,8 @@ mod tests {
         peer_rx
     }
 
-    /// Checks that `peer_rx` has no pending message, then that it receives `Kill` once peer sets
-    /// `index` and `index + 1` register suite 3 alone for `pk` at `addr`. Those sets evict every
-    /// suite registered before while the peer stays eligible.
+    /// Checks that evicting the current suite signals the connection to close. Registering only
+    /// suite 3 in both sets keeps the peer eligible at the same address.
     async fn assert_current(
         mailbox: &Mailbox<PublicKey, u8>,
         oracle: &mut Oracle<PublicKey, u8>,
@@ -2288,8 +2284,8 @@ mod tests {
         });
     }
 
-    /// Checks that the tracker drops the mailbox of a connected replacement, without sending it
-    /// `Kill`, once the replacement is released while the old reservation is still held.
+    /// Releasing the replacement while the old reservation is held closes the replacement's
+    /// mailbox without sending a kill signal.
     #[test]
     fn test_released_replacement_is_forgotten() {
         let executor = deterministic::Runner::default();
@@ -2527,8 +2523,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.acceptable(pk.clone(), addr.ip()).await.peer();
 
-            // The report sends no Kill. A connection the tracker still holds has nothing pending,
-            // and one it released or withdrew before the report has ended.
+            // The report leaves live connections open. For a connection that already ended,
+            // the kill channel must be closed without a signal.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
