@@ -2275,7 +2275,7 @@ pub mod tests {
 
         // Warming the key is enough: the graft input is already in memory.
         cache.clear();
-        db.prefetch(&[key]).await;
+        db.prefetch(&[key]).await.unwrap();
         let before = reads();
         drop(hold_batch(&db, db.new_batch(), &change).await);
         assert_eq!(reads(), before, "merkleizing must not read storage");

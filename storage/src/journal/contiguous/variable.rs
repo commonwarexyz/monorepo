@@ -40,13 +40,13 @@ use commonware_codec::{
 };
 use commonware_macros::boxed;
 use commonware_runtime::{
-    Blob as RBlob, Buf as _, Handle, IoBuf, ReadOptions,
+    Blob as RBlob, Buf as _, Error as RuntimeError, Handle, IoBuf, ReadOptions,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay, Sealed},
 };
 use commonware_utils::{MAX_ALLOCATION_BYTES, futures::try_join_all};
 use futures::{
     Stream,
-    future::{Either, join_all, try_join},
+    future::{Either, try_join},
 };
 #[cfg(test)]
 use std::future::pending;
@@ -624,7 +624,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     pub(super) fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, V> {
         let items_per_blob = self.items_per_blob.get();
         let Range { start, end } = super::within(positions, &self.bounds);
         let mut plan = PrefetchFrames {
@@ -685,9 +685,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                     runs.push((run, blob, first, ranges));
                 }
                 let warms = runs.iter().map(|(_, blob, _, ranges)| blob.warm(ranges));
-                for result in join_all(warms).await {
-                    offset_metrics.record(result);
-                }
+                super::blobs::warm_all(&offset_metrics, warms).await?;
                 for (run, blob, first, _) in &runs {
                     // Only offsets the view holds entirely can be read from it.
                     let written = first.saturating_add(blob.size() / item_size);
@@ -714,10 +712,12 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                         }
                     }
                 }
-                plan.warm(&offsets, &mut warmed, &mut budget).run().await;
+                let result = plan.warm(&offsets, &mut warmed, &mut budget).run().await;
                 budget.finish();
+                result
             };
-            futures::join!(early, late);
+            let (early, late) = futures::join!(early, late);
+            super::blobs::first_failure([early, late])
         }
     }
 
@@ -731,7 +731,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     pub(super) fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, V> {
         let items_per_blob = self.items_per_blob.get();
         let Range { start, end } = super::within(positions, &self.bounds);
         let mut rest = &positions[start..end];
@@ -777,7 +777,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         }
         let (spans, offset_spans) = (warm.run(), offsets_warm.run());
         Either::Right(async move {
-            futures::join!(spans, offset_spans);
+            let (spans, offset_spans) = futures::join!(spans, offset_spans);
+            super::blobs::first_failure([spans, offset_spans])
         })
     }
 
@@ -1338,14 +1339,14 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, V> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<'a, E, V> {
         Reader::prefetch(self, positions)
     }
 
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, V> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<'a, E, V> {
         Reader::prefetch_dense(self, positions)
     }
 
@@ -2938,14 +2939,17 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         self.0.reader().try_read_many_sync(positions)
     }
 
-    fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, V> {
         self.0.reader().prefetch(positions)
     }
 
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, V> {
         self.0.reader().prefetch_dense(positions)
     }
 
@@ -3304,7 +3308,8 @@ mod tests {
                 read_rate: Some(probability!(1.0)),
                 ..Default::default()
             });
-            journal.prefetch(&[1, 150]).await;
+            let result = journal.prefetch(&[1, 150]).await;
+            assert!(matches!(result, Err(RuntimeError::Io(_))), "{result:?}");
             context
                 .storage()
                 .set_config(deterministic::FaultConfig::default());
@@ -3351,7 +3356,7 @@ mod tests {
             cache.clear();
             let cold = journal.try_read_many_sync(&positions);
             assert!(cold[..6].iter().all(Option::is_none));
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let served = journal.try_read_many_sync(&positions);
             for (&pos, item) in positions.iter().zip(&served) {
                 assert_eq!(item.as_ref(), Some(&items[pos as usize]), "pos={pos}");
@@ -3369,7 +3374,7 @@ mod tests {
             };
             let read = prefetched();
             assert!(read > 0);
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             assert_eq!(prefetched(), read);
 
             // A prefetch outlives a prune that removes the blob it reads.
@@ -3377,7 +3382,7 @@ mod tests {
             let pending = journal.prefetch(&[1, 2]);
             let (journal, pruned) = journal.prune(10).await.unwrap();
             assert!(pruned);
-            pending.await;
+            pending.await.unwrap();
             assert_eq!(journal.read(12).await.unwrap(), items[12]);
 
             journal.destroy().await.unwrap();
@@ -3435,7 +3440,7 @@ mod tests {
                 let cold = journal.try_read_many_sync(&expected);
                 assert!(cold.iter().any(Option::is_none));
                 let read = prefetched();
-                journal.prefetch_dense(&positions).await;
+                journal.prefetch_dense(&positions).await.unwrap();
                 assert!(prefetched() > read);
                 let served = journal.try_read_many_sync(&expected);
                 for (&pos, item) in expected.iter().zip(&served) {
@@ -3447,7 +3452,7 @@ mod tests {
                 // warm a span the first did not.
                 if bounds_cached {
                     let read = prefetched();
-                    journal.prefetch_dense(&positions).await;
+                    journal.prefetch_dense(&positions).await.unwrap();
                     assert_eq!(prefetched(), read);
                 }
             }
@@ -3483,7 +3488,7 @@ mod tests {
             // the offsets' share of offset pages, and still warms its lowest frames.
             cache.clear();
             let positions: Vec<u64> = (0..150).map(|i| 13 * i).collect();
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let pages = |prefix: &str| -> u64 {
                 context
                     .encode()
@@ -3528,7 +3533,7 @@ mod tests {
             // reads at most the budget across both journals, and skips the rest.
             cache.clear();
             let positions: Vec<u64> = (0..60).map(|i| 13 * i).collect();
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let prefetched = || -> u64 {
                 context
                     .encode()
@@ -3550,7 +3555,7 @@ mod tests {
                 journal.read(position).await.unwrap();
             }
             assert!(journal.try_read_many_sync(&positions)[1].is_none());
-            journal.prefetch_dense(&positions).await;
+            journal.prefetch_dense(&positions).await.unwrap();
             let dense = prefetched() - read;
             assert!(dense > 0 && dense <= 22, "dense={dense}");
             assert!(journal.try_read_many_sync(&positions)[1].is_some());
@@ -3599,7 +3604,7 @@ mod tests {
             let positions: Vec<u64> = (700..1180).collect();
             assert!(journal.try_read_many_sync(&positions[..1])[0].is_none());
             let read = prefetched();
-            journal.prefetch_dense(&positions).await;
+            journal.prefetch_dense(&positions).await.unwrap();
             let dense = prefetched() - read;
             assert!(dense > 0 && dense <= 22, "dense={dense}");
             assert!(journal.try_read_many_sync(&positions[..1])[0].is_some());
@@ -3639,7 +3644,7 @@ mod tests {
             }
             let positions: Vec<u64> = (100..250).collect();
             assert!(journal.try_read_many_sync(&positions[13..14])[0].is_none());
-            journal.prefetch_dense(&positions).await;
+            journal.prefetch_dense(&positions).await.unwrap();
             let served = journal.try_read_many_sync(&positions[..14]);
             assert!(served.iter().all(Option::is_some));
 
@@ -3684,7 +3689,7 @@ mod tests {
                     .iter()
                     .all(Option::is_none)
             );
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let served = journal.try_read_many_sync(&positions);
             for (&pos, item) in positions.iter().zip(&served) {
                 assert_eq!(item.as_ref(), Some(&items[pos as usize]), "pos={pos}");
