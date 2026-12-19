@@ -764,7 +764,8 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// return before the actor handles earlier messages or the write becomes durable.
 /// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
 ///
-/// - On a miss or read error, the lookup joins the actor's queue behind earlier messages.
+/// - On a miss, or when the runtime interrupts the read, the lookup joins the actor's queue
+///   behind earlier messages. A failed read is fatal.
 /// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
 ///   still return a removed height.
 /// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies

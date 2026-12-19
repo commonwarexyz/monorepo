@@ -50,7 +50,7 @@ use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Error as RuntimeError, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
     mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
@@ -3501,7 +3501,8 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
 }
 
 /// QMDB staleness maps to [`ExecutionError::Stale`], refusals that depend only on the block to
-/// [`ExecutionError::Invalid`], and every other failure to [`ExecutionError::Fatal`].
+/// [`ExecutionError::Invalid`], a call the runtime interrupted to [`ExecutionError::Closed`], and
+/// every other failure to [`ExecutionError::Fatal`].
 #[test]
 fn qmdb_errors_map_to_execution_errors() {
     use commonware_storage::{mmr, qmdb};
@@ -3537,6 +3538,18 @@ fn qmdb_errors_map_to_execution_errors() {
     ));
     assert!(matches!(
         ExecutionError::from(Error::NotCommitBoundary(location)),
+        ExecutionError::Fatal(_)
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::Closed)),
+        ExecutionError::Closed
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::Aborted)),
+        ExecutionError::Closed
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::ReadFailed)),
         ExecutionError::Fatal(_)
     ));
 }

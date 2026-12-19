@@ -6220,6 +6220,7 @@ pub(crate) async fn seed_cache<H: TestHarness>(
         (),
     )
     .await
+    .unwrap()
 }
 
 /// Puts the finalization of `finalized` into marshal's cache under `partition_prefix` and
@@ -6247,9 +6248,14 @@ pub async fn assert_cached_finalization<H: TestHarness>(
     let cache = seed_cache::<H>(context, partition_prefix)
         .await
         .load_persisted_epochs()
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
-        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        cache
+            .get_finalization_for(H::digest(block))
+            .await
+            .unwrap()
+            .as_ref(),
         Some(finalization),
         "the finalization must be in the cache before marshal starts"
     );

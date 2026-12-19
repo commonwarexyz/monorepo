@@ -87,6 +87,7 @@ where
 /// extent. Pruning or dropping the store leaves the blob open until the last view drops.
 pub(crate) struct Reader<B: Blob, V> {
     snapshot: Snapshot<B>,
+    items_per_blob: u64,
     _phantom: PhantomData<V>,
 }
 
@@ -94,28 +95,26 @@ impl<B: Blob, V> Clone for Reader<B, V> {
     fn clone(&self) -> Self {
         Self {
             snapshot: self.snapshot.clone(),
+            items_per_blob: self.items_per_blob,
             _phantom: PhantomData,
         }
     }
 }
 
 impl<B: Blob, V: CodecFixed<Cfg = ()>> Reader<B, V> {
-    /// Read the value recorded in `slot` of the section, which must have held a record when
+    /// Read the value recorded at `index`, which must have held a record in the section when
     /// the view was captured.
     ///
-    /// Returns `None` for an invalid record or a slot whose byte offset overflows.
-    pub(crate) async fn get(&self, slot: u64) -> Result<Option<V>, Error> {
-        let size = Record::<V>::SIZE as u64;
-        let Some(offset) = slot.checked_mul(size) else {
-            return Ok(None);
-        };
+    /// Returns [Error::InvalidRecord] for a record that fails validation.
+    pub(crate) async fn get(&self, index: u64) -> Result<V, Error> {
+        let offset = (index % self.items_per_blob) * Record::<V>::SIZE as u64;
         let buf = self
             .snapshot
             .read_at(offset, Record::<V>::SIZE, ReadOptions::default())
             .await?
             .freeze()
             .coalesce();
-        Ok(Record::<V>::decode_valid(buf))
+        Record::<V>::decode_valid(buf).ok_or(Error::InvalidRecord(index))
     }
 }
 
@@ -436,6 +435,7 @@ impl<E: Context, V: CodecFixed<Cfg = ()>> Inner<E, V> {
     fn capture(&self, section: u64) -> Option<Reader<E::Blob, V>> {
         Some(Reader {
             snapshot: self.blobs.get(&section)?.try_snapshot()?,
+            items_per_blob: self.config.items_per_blob.get(),
             _phantom: PhantomData,
         })
     }

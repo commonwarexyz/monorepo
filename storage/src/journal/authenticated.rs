@@ -93,6 +93,17 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
+impl<F: Family> Error<F> {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+        }
+    }
+}
+
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
@@ -1339,7 +1350,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -1348,7 +1359,7 @@ where
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch_dense(&positions[first..])
@@ -1637,7 +1648,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, R, H, S> {
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, R, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -3598,9 +3609,9 @@ mod tests {
             assert_eq!(journal.bounds().start, 20);
             cache.clear();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[14]).await;
+            journal.prefetch(&[14]).await.unwrap();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[21]).await;
+            journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
             journal.destroy().await.unwrap();
         });
@@ -3666,7 +3677,7 @@ mod tests {
                     .iter()
                     .all(Option::is_none)
             );
-            snapshot.prefetch(&positions).await;
+            snapshot.prefetch(&positions).await.unwrap();
 
             // Positions the snapshot holds are served from the cache. The one below its start is
             // not read.

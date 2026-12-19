@@ -98,9 +98,24 @@
 //!
 //! # Failures
 //!
+//! Every storage call follows one rule, asked in this order:
+//!
+//! ```text
+//! error of a storage call
+//!   |-- closed or aborted by the runtime    stop without acting on the call
+//!   |-- data that is absent by design       a miss, handled by the caller
+//!   `-- anything else                       a storage failure, which panics
+//! ```
+//!
+//! The runtime interrupts storage calls when it stops, and the outcome of an interrupted call is
+//! unknown. [`StorageError`] tells the two kinds of error apart and
+//! [`settle`](commonware_storage::settle::settle) applies the rule.
+//!
 //! [`DatabaseSet`] panics if a database fails to open, apply, capture a snapshot, finalize or
-//! prune. [`Barrier::durable`] panics on deferred sync failure. These failures remain fatal during
-//! shutdown. [`StateSyncSet::sync`] reports state sync failures to its caller.
+//! prune. It never returns from such a call that was interrupted, so its caller ends at its stop
+//! signal with the set lost. [`Barrier::durable`] panics on a deferred sync failure and reports an
+//! interrupted sync as not durable. Storage failures remain fatal during shutdown.
+//! [`StateSyncSet::sync`] reports state sync failures and interruptions to its caller.
 //!
 //! Cancelling a mutation drops its [`Writer`]. Queued and future reads through that cell return
 //! [`Closed`].
@@ -113,6 +128,7 @@ use commonware_consensus::{
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
 use commonware_runtime::{Handle, Metrics, Spawner};
+use commonware_storage::settle::{StorageError, settle};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -124,13 +140,12 @@ use futures::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
-    fmt::Debug,
+    fmt::{self, Debug, Display, Formatter},
     future::{Future, poll_fn},
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
     task::Poll,
 };
-use tracing::debug;
 
 pub mod any;
 mod cell;
@@ -144,6 +159,19 @@ mod snapshot;
 
 pub use cell::{Closed, ReadGuard, Reader, Writer};
 pub use snapshot::{Publisher, Subscriber};
+
+/// [`settle`] for a caller that cannot report a shutdown, because it must return a value. It
+/// stays pending instead, so whoever awaits the call ends at its stop signal without acting on
+/// the call.
+pub(crate) async fn settled<T, E: StorageError>(
+    result: Result<T, E>,
+    operation: impl Display,
+) -> T {
+    match settle(result, operation) {
+        Ok(value) => value,
+        Err(_) => pending().await,
+    }
+}
 
 /// Mutable batch state before merkleization.
 ///
@@ -220,7 +248,7 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
 
     /// Error returned by [`Self::apply`], [`Self::finalize`], [`Self::snapshot`], and
     /// [`Self::prune`], and carried by [`InitError::Database`] from [`Self::init`].
-    type Error: Debug + Send;
+    type Error: Debug + StorageError;
 
     /// Configuration passed to [`Self::init`].
     type Config: Send;
@@ -304,9 +332,10 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// read when it raises the inactivity floor, so processing the child waits on fewer reads.
     ///
     /// The future does not borrow the database, so callers can release their read access before
-    /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
-    /// Callers must finish or drop it before reopening the database. The default implementation
-    /// reads nothing, for databases without an inactivity floor.
+    /// awaiting it. Warmed pages can be evicted before they are read, and the future can be
+    /// dropped at any point. A failed read panics, and a read cut off by shutdown ends the future
+    /// quietly. Callers must finish or drop it before reopening the database. The default
+    /// implementation reads nothing, for databases without an inactivity floor.
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
@@ -359,8 +388,8 @@ impl Barrier {
         }
     }
 
-    /// Returns `true` if every sync succeeds. A closed or aborted sync returns `false` unless
-    /// another sync fails.
+    /// Returns `true` if every sync succeeds. A sync the runtime interrupted returns `false`
+    /// unless another sync fails.
     ///
     /// # Panics
     ///
@@ -372,21 +401,15 @@ impl Barrier {
         let mut durable = true;
         poll_fn(|cx| {
             self.syncs.retain_mut(|(db_type, index, handle)| {
-                match handle.poll_sync(cx) {
-                    Poll::Pending => return true,
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(err)) if err.is_closed_or_aborted() => {
-                        debug!(
-                            db_type = *db_type,
-                            "runtime shutdown before database sync completed"
-                        );
-                        durable = false;
-                    }
-                    Poll::Ready(Err(err)) => {
-                        let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                        panic!("database sync failed ({index}type {db_type}): {err}");
-                    }
-                }
+                let Poll::Ready(result) = handle.poll_sync(cx) else {
+                    return true;
+                };
+                let operation = Operation {
+                    failure: "database sync failed",
+                    index: *index,
+                    db_type,
+                };
+                durable &= settle(result, operation).is_ok();
                 false
             });
 
@@ -403,8 +426,9 @@ impl Barrier {
 
 /// A group of [`ManagedDb`] instances executed and committed as one unit.
 ///
-/// Every method treats a database error as fatal and panics. Deferred flush
-/// failures surface later, through [`Barrier`].
+/// Every method treats a database error as fatal and panics, and never returns from a call the
+/// runtime interrupted (see [Failures](self#failures)). Deferred flush failures surface later,
+/// through [`Barrier`].
 pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
     /// One [`ManagedDb::Unmerkleized`] per database in the set.
     type Unmerkleized: Send;
@@ -556,13 +580,9 @@ where
     type SyncTargets = T::SyncTarget;
 
     async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
-        match T::init(context, config, expected).await {
-            Ok(database) => Self::from(database),
-            Err(err) => panic!(
-                "database initialization must succeed (type {}): {err:?}",
-                core::any::type_name::<T>(),
-            ),
-        }
+        let operation = describe::<T>("database initialization must succeed", None);
+        let database = settled(T::init(context, config, expected).await, operation).await;
+        Self::from(database)
     }
 
     fn initial_sync_targets() -> Self::SyncTargets {
@@ -637,7 +657,7 @@ pub struct SyncEngineConfig {
 /// A [`ManagedDb`] that can be built by syncing it from peers.
 pub trait StateSyncDb<E, R>: ManagedDb<E> {
     /// Error returned by [`Self::sync_db`].
-    type SyncError: Debug + Send;
+    type SyncError: Debug + StorageError;
 
     /// Syncs a new database from `source` to `target` and returns it.
     ///
@@ -667,6 +687,14 @@ pub trait StateSyncDb<E, R>: ManagedDb<E> {
         reached_target: Option<ring::Sender<Self::SyncTarget>>,
         sync_config: SyncEngineConfig,
     ) -> impl Future<Output = Result<Self, Self::SyncError>> + Send;
+
+    /// Returns whether `err` only reports that `finish` closed before it signaled.
+    ///
+    /// The caller closes `finish` to abandon a sync it no longer needs, so such an error has no
+    /// cause of its own. An error this does not recognize counts as the database's own.
+    fn finish_closed(_err: &Self::SyncError) -> bool {
+        false
+    }
 }
 
 /// The finalized block that carries a set of sync targets.
@@ -743,7 +771,7 @@ impl<D: Digest, T> TipUpdate<D, T> {
 /// A [`DatabaseSet`] that can be built by one-time state sync.
 pub trait StateSyncSet<E, R>: DatabaseSet<E> {
     /// Error returned if any database in the set fails state sync.
-    type Error: Debug + Send;
+    type Error: Debug + StorageError;
 
     /// Syncs every database from `sources` to `targets`, carried by `anchor`, and returns the
     /// synced set with an anchor whose targets every database reached.
@@ -777,6 +805,12 @@ pub enum InitError<E: Debug, T: Debug> {
         /// The target recovered from storage.
         recovered: T,
     },
+}
+
+impl<E: Debug + StorageError, T: Debug + Send> StorageError for InitError<E, T> {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Database(err) if err.is_closed_or_aborted())
+    }
 }
 
 /// Validates the requested sync target before returning the database.
@@ -966,22 +1000,24 @@ macro_rules! impl_database_set {
             async fn init(context: E, config: Self::Config, expected: Option<Self::SyncTargets>) -> Self {
                 join!($(
                     async {
-                        Single::new(
-                            concat!("stateful.db.", stringify!($idx)),
-                            $T::init(
-                                context.child(concat!("db_", stringify!($idx))),
-                                config.$idx,
-                                expected.as_ref().map(|targets| targets.$idx.clone()),
-                            )
-                            .await
-                            .expect(concat!(
+                        let database = $T::init(
+                            context.child(concat!("db_", stringify!($idx))),
+                            config.$idx,
+                            expected.as_ref().map(|targets| targets.$idx.clone()),
+                        )
+                        .await;
+                        let database = settled(
+                            database,
+                            concat!(
                                 "database init failed (index ",
                                 stringify!($idx),
                                 ", type ",
                                 stringify!($T),
                                 ")",
-                            )),
+                            ),
                         )
+                        .await;
+                        Single::new(concat!("stateful.db.", stringify!($idx)), database)
                     },
                 )+)
             }
@@ -1110,6 +1146,41 @@ struct CoordinatorSyncSenders<T> {
     generation_tx: ring::Sender<(usize, T)>,
 }
 
+/// Why one database of a set stopped syncing, from the least to the most significant reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SyncStop {
+    /// The set abandoned the sync after another database stopped (see
+    /// [`StateSyncDb::finish_closed`]).
+    Abandoned,
+    /// The runtime interrupted the sync.
+    Interrupted,
+    /// The sync failed.
+    Failed,
+}
+
+/// Why a set of several databases failed state sync.
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct SetSyncError {
+    message: String,
+    stop: SyncStop,
+}
+
+impl SetSyncError {
+    fn failed(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            stop: SyncStop::Failed,
+        }
+    }
+}
+
+impl StorageError for SetSyncError {
+    fn is_closed_or_aborted(&self) -> bool {
+        self.stop == SyncStop::Interrupted
+    }
+}
+
 /// Reports that database `index` reached the targets of `generation`.
 struct ReachedEvent {
     index: usize,
@@ -1138,7 +1209,7 @@ macro_rules! impl_state_sync_set {
                 $R: Send + 'static,
             )+
         {
-            type Error = String;
+            type Error = SetSyncError;
 
             async fn sync<D: Digest>(
                 context: E,
@@ -1167,7 +1238,7 @@ macro_rules! impl_state_sync_set {
                 let (completion_tx, mut completion_rx) = ring::channel(NZUsize!(1));
                 let coordinator_targets = targets.clone();
                 let initial_targets = targets.clone();
-                let first_db_error: Arc<commonware_utils::sync::Mutex<Option<String>>> =
+                let first_db_error: Arc<commonware_utils::sync::Mutex<Option<SetSyncError>>> =
                     Arc::new(commonware_utils::sync::Mutex::new(None));
 
                 // The coordinator applies the convergence rules and dispatches each generation.
@@ -1380,16 +1451,27 @@ macro_rules! impl_state_sync_set {
                                     }
                                 };
                                 let (sync_result, _) = join!(sync, forward_reached);
-                                let result = sync_result.map_err(|err| {
-                                    format!(
+                                let result = sync_result.map_err(|err| SetSyncError {
+                                    stop: if err.is_closed_or_aborted() {
+                                        SyncStop::Interrupted
+                                    } else if <$T as StateSyncDb<E, $R>>::finish_closed(&err) {
+                                        SyncStop::Abandoned
+                                    } else {
+                                        SyncStop::Failed
+                                    },
+                                    message: format!(
                                         "state sync failed (index {}, db {}): {err:?}",
                                         $idx,
                                         core::any::type_name::<$T>(),
-                                    )
+                                    ),
                                 });
+
+                                // The set reports its most significant stop. A failure outranks
+                                // an interruption of another database, and both outrank a sync
+                                // the set abandoned because of them.
                                 if let Err(err) = &result {
                                     let mut first = first_db_error.lock();
-                                    if first.is_none() {
+                                    if first.as_ref().is_none_or(|first| first.stop < err.stop) {
                                         *first = Some(err.clone());
                                     }
                                 }
@@ -1421,13 +1503,14 @@ macro_rules! impl_state_sync_set {
                     Single::new(concat!("stateful.db.", stringify!($idx)), synced.$idx?),
                 )+);
                 let Some((converged_anchor, converged_targets)) = converged_anchor else {
-                    return Err("state sync coordinator did not report a converged anchor".into());
+                    return Err(SetSyncError::failed(
+                        "state sync coordinator did not report a converged anchor",
+                    ));
                 };
                 if <Self as DatabaseSet<E>>::committed_targets(&synced).await != converged_targets {
-                    return Err(
-                        "state sync database targets do not match the coordinator target set"
-                            .into(),
-                    );
+                    return Err(SetSyncError::failed(
+                        "state sync database targets do not match the coordinator target set",
+                    ));
                 }
 
                 Ok((synced, converged_anchor))
@@ -1698,6 +1781,32 @@ impl<D: Digest, T: Clone> CoordinatorState<D, T> {
     }
 }
 
+/// Names a failed database call. The text is formatted only when a failure is reported.
+struct Operation<'a> {
+    failure: &'a str,
+    index: Option<usize>,
+    db_type: &'a str,
+}
+
+impl Display for Operation<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (", self.failure)?;
+        if let Some(index) = self.index {
+            write!(f, "index {index}, ")?;
+        }
+        write!(f, "type {})", self.db_type)
+    }
+}
+
+/// Names a failed call on database `T`, at `index` of its set if the set holds several.
+fn describe<T>(failure: &'static str, index: Option<usize>) -> Operation<'static> {
+    Operation {
+        failure,
+        index,
+        db_type: core::any::type_name::<T>(),
+    }
+}
+
 #[tracing::instrument(name = "stateful.db.apply", level = "info", skip_all, fields(index = index))]
 async fn apply<E, T: ManagedDb<E>>(
     member: Single<T>,
@@ -1709,16 +1818,8 @@ async fn apply<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, ()) = writer
         .mutate(|database| async move {
-            match database.apply(batch).await {
-                Ok(database) => (database, ()),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database apply failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
+            let operation = describe::<T>("database apply failed", index);
+            (settled(database.apply(batch).await, operation).await, ())
         })
         .await;
     Single { writer }
@@ -1732,16 +1833,8 @@ async fn snapshot<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, snapshot) = writer
         .mutate(|database| async move {
-            match database.snapshot().await {
-                Ok(result) => result,
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "snapshot capture must succeed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
+            let operation = describe::<T>("snapshot capture must succeed", index);
+            settled(database.snapshot().await, operation).await
         })
         .await;
     (Single { writer }, snapshot)
@@ -1755,16 +1848,9 @@ async fn finalize<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, (snapshot, handle)) = writer
         .mutate(|database| async move {
-            match database.finalize().await {
-                Ok((database, snapshot, handle)) => (database, (snapshot, handle)),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database finalize failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
+            let operation = describe::<T>("database finalize failed", index);
+            let (database, snapshot, handle) = settled(database.finalize().await, operation).await;
+            (database, (snapshot, handle))
         })
         .await;
     (Single { writer }, snapshot, handle)
@@ -1792,16 +1878,8 @@ async fn prune<E, T: ManagedDb<E>>(
     let Single { writer } = member;
     let (writer, ()) = writer
         .mutate(|database| async move {
-            match database.prune(target).await {
-                Ok(database) => (database, ()),
-                Err(err) => {
-                    let index = index.map_or(String::new(), |i| format!("index {i}, "));
-                    panic!(
-                        "database prune failed ({index}type {}): {err:?}",
-                        core::any::type_name::<T>(),
-                    );
-                }
-            }
+            let operation = describe::<T>("database prune failed", index);
+            (settled(database.prune(target).await, operation).await, ())
         })
         .await;
     Single { writer }
@@ -1811,8 +1889,9 @@ async fn prune<E, T: ManagedDb<E>>(
 mod tests {
     use super::{
         Anchor, Barrier, Closed, CoordinatorAction, CoordinatorState, DatabaseSet, InitError,
-        ManagedDb, ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, SyncEngineConfig,
-        TipUpdate, cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
+        ManagedDb, ReachedEvent, Reader, Single, StateSyncDb, StateSyncSet, StorageError,
+        SyncEngineConfig, TipUpdate, cell::tests::split, dispatch_queued_tips,
+        drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{
         TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
@@ -2554,10 +2633,103 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
+    /// Implements [`StorageError`] for mock errors that are never a shutdown.
+    macro_rules! storage_failures {
+        ($($error:ty),+) => {
+            $(
+                impl StorageError for $error {
+                    fn is_closed_or_aborted(&self) -> bool {
+                        false
+                    }
+                }
+            )+
+        };
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("apply failed")]
     struct TestApplyError;
 
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct StartupError(&'static str);
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("sync failed")]
+    struct TestSyncError;
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("finish channel closed")]
+    struct FinishClosedSyncError;
+
+    storage_failures!(
+        TestApplyError,
+        StartupError,
+        TestSyncError,
+        FinishClosedSyncError
+    );
+
     struct FailingApplyDb;
+
+    /// A database whose storage calls the runtime interrupts. Its configuration selects whether
+    /// that includes opening it.
+    struct InterruptedDb;
+
+    impl<E: Send> ManagedDb<E> for InterruptedDb {
+        test_batches!();
+        type Error = RuntimeError;
+        type Config = bool;
+        type SyncTarget = ();
+        type Snapshot = ();
+
+        async fn finalize(self) -> Result<(Self, Self::Snapshot, Handle<()>), Self::Error> {
+            Err(RuntimeError::Closed)
+        }
+
+        async fn snapshot(self) -> Result<(Self, Self::Snapshot), Self::Error> {
+            Err(RuntimeError::Aborted)
+        }
+
+        fn initial_sync_target() -> Self::SyncTarget {}
+
+        async fn init(
+            _context: E,
+            interrupted: Self::Config,
+            _expected: Option<Self::SyncTarget>,
+        ) -> Result<Self, InitError<Self::Error, Self::SyncTarget>> {
+            if interrupted {
+                return Err(InitError::Database(RuntimeError::Closed));
+            }
+            Ok(Self)
+        }
+
+        async fn apply(self, _batch: Self::Merkleized) -> Result<Self, Self::Error> {
+            Err(RuntimeError::Closed)
+        }
+
+        async fn prune(self, _target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+            Err(RuntimeError::Aborted)
+        }
+
+        fn sync_target(&self) -> Self::SyncTarget {}
+    }
+
+    impl<E: Send> StateSyncDb<E, ()> for InterruptedDb {
+        type SyncError = RuntimeError;
+
+        async fn sync_db(
+            _context: E,
+            _config: Self::Config,
+            _source: (),
+            _target: Self::SyncTarget,
+            _tip_updates: ring::Receiver<Self::SyncTarget>,
+            _finish: Option<mpsc::Receiver<()>>,
+            _reached_target: Option<ring::Sender<Self::SyncTarget>>,
+            _sync_config: SyncEngineConfig,
+        ) -> Result<Self, Self::SyncError> {
+            Err(RuntimeError::Closed)
+        }
+    }
 
     struct SlowSyncDb {
         final_target: u64,
@@ -2635,7 +2807,7 @@ mod tests {
 
     impl<E: Send> ManagedDb<E> for RecoverableStartupDb {
         test_batches!();
-        type Error = &'static str;
+        type Error = StartupError;
         type Config = (Arc<AtomicU64>, bool);
         type SyncTarget = u64;
         unit_snapshot!();
@@ -2652,13 +2824,13 @@ mod tests {
             let retained = state.load(Ordering::Relaxed);
             let selected = expected.unwrap_or(retained);
             if selected > retained {
-                return Err(InitError::Database("database is behind"));
+                return Err(InitError::Database(StartupError("database is behind")));
             }
             state.store(selected, Ordering::Relaxed);
             if fail {
-                return Err(InitError::Database(
+                return Err(InitError::Database(StartupError(
                     "initialization interrupted after durable repair",
-                ));
+                )));
             }
             Ok(Self(selected))
         }
@@ -3307,12 +3479,6 @@ mod tests {
         }
     }
 
-    #[derive(Debug)]
-    struct TestSyncError;
-
-    #[derive(Debug)]
-    struct FinishClosedSyncError;
-
     impl<E: Send> StateSyncDb<E, ()> for FailingStateSyncDb {
         type SyncError = TestSyncError;
 
@@ -3394,6 +3560,10 @@ mod tests {
                 }),
                 None => Err(FinishClosedSyncError),
             }
+        }
+
+        fn finish_closed(_err: &Self::SyncError) -> bool {
+            true
         }
     }
 
@@ -3699,6 +3869,130 @@ mod tests {
         deterministic::Runner::default().start(|_context| async move {
             let databases = (Single::from(TestDb), Single::from(FailingSnapshotDb));
             let _ = DatabaseSet::<deterministic::Context>::snapshot(databases).await;
+        });
+    }
+
+    /// A database call the runtime interrupts never returns, in a set of one or of several, so
+    /// the set is lost and its caller ends at its stop signal without acting on the call.
+    #[test]
+    fn interrupted_database_call_never_returns() {
+        deterministic::Runner::default().start(|context| async move {
+            type Set = (Single<TestDb>, Single<InterruptedDb>);
+            let set = || (Single::from(TestDb), Single::from(InterruptedDb));
+            let batches = (TestMerkleized, TestMerkleized);
+            assert!(
+                DatabaseSet::<deterministic::Context>::apply(set(), batches)
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::finalize(set())
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::snapshot(set())
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::prune(set(), &((), ()))
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                <Set as DatabaseSet<_>>::init(context.child("set"), ((), true), None)
+                    .now_or_never()
+                    .is_none()
+            );
+
+            let single = || Single::from(InterruptedDb);
+            assert!(
+                DatabaseSet::<deterministic::Context>::apply(single(), TestMerkleized)
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::finalize(single())
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::snapshot(single())
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                DatabaseSet::<deterministic::Context>::prune(single(), &())
+                    .now_or_never()
+                    .is_none()
+            );
+            assert!(
+                <Single<InterruptedDb> as DatabaseSet<_>>::init(
+                    context.child("single"),
+                    true,
+                    None
+                )
+                .now_or_never()
+                .is_none()
+            );
+        });
+    }
+
+    /// State sync reports an interruption to its caller as one, in a set of one or of several,
+    /// unless another database of the set failed.
+    #[test]
+    fn interrupted_state_sync_is_reported_as_interrupted() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let sync_config = SyncEngineConfig {
+                fetch_batch_size: NZU64!(1),
+                apply_batch_size: NZU64!(1),
+                max_outstanding_requests: NZUsize!(1),
+            };
+            let (_tips, tip_updates) = ring::channel(NZUsize!(1));
+            let result = <Single<InterruptedDb> as StateSyncSet<_, ()>>::sync(
+                context.child("single"),
+                false,
+                (),
+                anchor(0),
+                (),
+                tip_updates,
+                sync_config,
+            )
+            .await;
+            assert!(result.is_err_and(|err| err.is_closed_or_aborted()));
+
+            let (_tips, tip_updates) = ring::channel(NZUsize!(1));
+            let result = <(Single<ImmediateStateSyncDb>, Single<InterruptedDb>) as StateSyncSet<
+                _,
+                ((), ()),
+            >>::sync(
+                context.child("interrupted"),
+                ((), false),
+                ((), ()),
+                anchor(0),
+                (0, ()),
+                tip_updates,
+                sync_config,
+            )
+            .await;
+            assert!(result.is_err_and(|err| err.is_closed_or_aborted()));
+
+            let (_tips, tip_updates) = ring::channel(NZUsize!(1));
+            let result = <(Single<InterruptedDb>, Single<FailingStateSyncDb>) as StateSyncSet<
+                _,
+                ((), ()),
+            >>::sync(
+                context.child("failed"),
+                (false, ()),
+                ((), ()),
+                anchor(0),
+                ((), 0),
+                tip_updates,
+                sync_config,
+            )
+            .await;
+            assert!(result.is_err_and(|err| !err.is_closed_or_aborted()));
         });
     }
 
@@ -4324,7 +4618,7 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("database targets do not match"),
+                err.to_string().contains("database targets do not match"),
                 "error should identify the target mismatch, got: {err}"
             );
         });
@@ -4359,11 +4653,11 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("state sync failed (index 1, db"),
+                err.to_string().contains("state sync failed (index 1, db"),
                 "error should include failing database index: {err}"
             );
             assert!(
-                err.contains("FailingStateSyncDb"),
+                err.to_string().contains("FailingStateSyncDb"),
                 "error should include failing database type: {err}"
             );
         });
@@ -4399,13 +4693,43 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("state sync failed (index 1, db"),
+                err.to_string().contains("state sync failed (index 1, db"),
                 "error should include failing database index: {err}"
             );
             assert!(
-                err.contains("FailingStateSyncDb"),
+                err.to_string().contains("FailingStateSyncDb"),
                 "error should include failing database type: {err}"
             );
+        });
+    }
+
+    /// A database the runtime interrupted ends the set's sync as interrupted. The sibling it
+    /// leaves waiting reports only its closed finish channel, which is not a failure of its own.
+    #[test]
+    fn tuple_state_sync_stays_interrupted_when_peer_finish_channel_closes() {
+        deterministic::Runner::timed(Duration::from_secs(1)).start(|context| async move {
+            let (_tip_tx, tip_rx) = ring::channel(NZUsize!(1));
+            let result = <(Single<InterruptedDb>, Single<FinishClosedSyncDb>) as StateSyncSet<
+                deterministic::Context,
+                ((), ()),
+            >>::sync(
+                context,
+                (false, ()),
+                ((), ()),
+                anchor(0),
+                ((), 0),
+                tip_rx,
+                SyncEngineConfig {
+                    fetch_batch_size: NZU64!(1),
+                    apply_batch_size: NZU64!(1),
+                    max_outstanding_requests: NZUsize!(1),
+                },
+            )
+            .await;
+            let Err(err) = result else {
+                panic!("an interrupted state sync must not complete");
+            };
+            assert!(err.is_closed_or_aborted(), "{err}");
         });
     }
 
@@ -4438,11 +4762,11 @@ mod tests {
                 Err(err) => err,
             };
             assert!(
-                err.contains("state sync failed (index 1, db"),
+                err.to_string().contains("state sync failed (index 1, db"),
                 "error should include failing database index: {err}"
             );
             assert!(
-                err.contains("FailingStateSyncDb"),
+                err.to_string().contains("FailingStateSyncDb"),
                 "error should include failing database type: {err}"
             );
         });

@@ -284,7 +284,7 @@ where
                         &mut self.processor,
                     ).await
                 {
-                    return;
+                    break;
                 }
 
                 // Publish ready verdicts and proposals before admitting another message when
@@ -388,7 +388,7 @@ where
                     );
                     let pruned = verifications.drive(self.processor.prune(prune, &self.marshal));
                     if until_stopped(self.context.as_present(), pruned).await.is_none() {
-                        return;
+                        break;
                     }
 
                     // Publish the pruned view to release old snapshots. If a barrier is due, it
@@ -396,7 +396,7 @@ where
                     if !durability.needs_barrier() {
                         let published = verifications.drive(self.processor.publish_snapshot());
                         if until_stopped(self.context.as_present(), published).await.is_none() {
-                            return;
+                            break;
                         }
                     }
                 }
@@ -432,7 +432,7 @@ mod tests {
             mocks::{
                 FlushControl, GatedStrategy, TestApp, TestBlock, TestDatabases, TestDb,
                 TestMerkleized, TestScheme, TestUnmerkleized, TestVariant, anchor, digested,
-                test_databases,
+                signal_stop, test_databases,
             },
         },
     };
@@ -871,7 +871,7 @@ mod tests {
             >,
     {
         let (mailbox, guards, mut processing) =
-            application_processing(context, prefix, app, test_databases()).await;
+            application_processing(context, prefix, app, test_databases(), None).await;
         let actor = spawn_cell!(processing.context, processing.run());
         (mailbox, guards, actor)
     }
@@ -882,6 +882,7 @@ mod tests {
         prefix: &str,
         app: A,
         databases: TestDatabases,
+        prune_config: Option<PruneConfig>,
     ) -> (
         Mailbox<E, A>,
         Box<dyn std::any::Any>,
@@ -909,12 +910,14 @@ mod tests {
             false,
         )
         .await;
+        let pruning =
+            prune_config.map(|config| Pruning::new(config, marshal.mailbox.max_pending_acks(), 0));
         let processor = Processor::new(
             app,
             databases,
             anchor(0, 0),
             StatefulMetrics::new(context),
-            None,
+            pruning,
             crate::stateful::db::Publisher::new(context).0,
         );
         let (sender, receiver) = actor_mailbox::new(context.child("mailbox"), NZUsize!(8));
@@ -2818,7 +2821,7 @@ mod tests {
             };
             let observed = app.build_context.clone();
             let (mailbox, _guards, processing) =
-                application_processing(&context, "build-helper", app, test_databases()).await;
+                application_processing(&context, "build-helper", app, test_databases(), None).await;
             let mut actor = Box::pin(processing.run());
             let genesis = TestBlock::new(0, 0);
             let round = TestBlock::child(&genesis, 1).context().round.to_string();
@@ -2926,7 +2929,8 @@ mod tests {
                 panic!("injected build panic");
             });
             let (mut mailbox, _guards, processing) =
-                application_processing(&context, "build-failure", app, test_databases()).await;
+                application_processing(&context, "build-failure", app, test_databases(), None)
+                    .await;
 
             // Stop polling the actor as soon as the child has panicked.
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
@@ -3008,7 +3012,7 @@ mod tests {
             let control = FlushControl::default();
             let databases = Single::from(TestDb::gated(control.clone()));
             let (mut mailbox, _guards, processing) =
-                application_processing(&context, "build-cleanup", app, databases).await;
+                application_processing(&context, "build-cleanup", app, databases, None).await;
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
 
             // Hold the first flush and propose on its applied state.
@@ -3094,7 +3098,7 @@ mod tests {
             let control = FlushControl::default();
             let databases = Single::from(TestDb::gated(control.clone()));
             let (mut mailbox, _guards, processing) =
-                application_processing(&context, "build-flush", app, databases).await;
+                application_processing(&context, "build-flush", app, databases, None).await;
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
 
             // Hold a flush at height 1, then park a verification with a live caller.
@@ -3140,6 +3144,90 @@ mod tests {
             } else {
                 result.expect("an interrupted flush must stop cleanly");
             }
+        });
+    }
+
+    /// A build failure recorded while the actor is inside a prune surfaces even when the stop
+    /// signal fires before the actor runs again.
+    #[test]
+    fn stop_during_prune_observes_completed_build() {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // The build fails as soon as its application call runs.
+            let (started, entered) = oneshot::channel();
+            let started = Mutex::new(Some(started));
+            let app = TestApp::default().with_build_hook(move || {
+                started.lock().take().unwrap().send(()).unwrap();
+                Err(ExecutionError::Fatal("injected build failure".into()))
+            });
+            let control = FlushControl::default();
+            let databases = Single::from(TestDb::gated(control.clone()));
+            let prune = PruneConfig {
+                maintenance_interval: NZUsize!(1),
+                retained_marshal_blocks: 0,
+                retained_qmdb_blocks: 0,
+            };
+            let (mut mailbox, _guards, processing) = application_processing(
+                &context,
+                "prune-build-failure",
+                app,
+                databases,
+                Some(prune),
+            )
+            .await;
+            let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
+
+            // Apply blocks 1 and 2. The prune of block 1 waits for the flush that covers it.
+            let one = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let two = TestBlock::child(&one, 2);
+            let (ack, receipt) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(one), ack));
+            let (ack, _unflushed) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(two.clone()), ack));
+            select! {
+                _ = control.applied_at_least(2) => {},
+                _ = &mut actor => panic!("both blocks must apply before the actor exits"),
+            }
+            let flush = control.flushes.lock().remove(0);
+
+            // Park a build on block 2 before its application call.
+            let (batching, batch) = TestDb::gate_next_new_batch();
+            let three = TestBlock::child(&two, 3);
+            let mut proposal = Box::pin(mailbox.propose(
+                (context.child("propose"), three.context()),
+                ancestry::from_iter([digested(two)]),
+                (),
+            ));
+            assert!(poll!(&mut proposal).is_pending());
+            select! {
+                _ = batching => {},
+                _ = &mut actor => panic!("the build must start before the actor exits"),
+            }
+
+            // Hold the actor inside the prune that the flush of block 1 releases.
+            let (pruning, _held) = TestDb::gate_next_prune();
+            flush.send(Ok(())).expect("the flush must be pending");
+            select! {
+                _ = pruning => {},
+                _ = &mut actor => panic!("the prune must start before the actor exits"),
+            }
+            receipt.await.expect("block 1 must be acknowledged");
+
+            // Let the build fail, then stop before polling the actor again.
+            batch.send(()).expect("the build must be parked");
+            select! {
+                _ = entered => {},
+                _ = &mut actor => panic!("the build must run before the actor exits"),
+            }
+            signal_stop(&context).await;
+
+            // The exit from the prune still reports the completed failure.
+            let error = actor
+                .await
+                .expect_err("a completed build failure must surface when the actor stops");
+            let message = error
+                .downcast_ref::<String>()
+                .expect("build failure must carry a message");
+            assert!(message.contains("injected build failure"), "{message}");
         });
     }
 
@@ -5662,7 +5750,7 @@ mod tests {
             let (app, hooks) = TestApp::observe_finalization();
             let databases = Single::from(TestDb::with_sync(flush));
             let (mut mailbox, _guards, processing) =
-                application_processing(&context, "flush-budget", app, databases).await;
+                application_processing(&context, "flush-budget", app, databases, None).await;
             let mut actor = Box::pin(std::panic::AssertUnwindSafe(processing.run()).catch_unwind());
             let one = TestBlock::new(1, 1);
             let (ack, receipt) = Exact::handle();

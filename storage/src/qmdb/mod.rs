@@ -109,7 +109,7 @@ use crate::{
         contiguous::Contiguous,
     },
     merkle::{
-        Bagging, Family, Location,
+        Bagging, Error as MerkleError, Family, Location,
         hasher::{Hasher as MerkleHasher, Standard as StandardHasher},
     },
     qmdb::operation::Committable,
@@ -458,6 +458,53 @@ pub enum Error<F: Family> {
     /// The payload is the requested or selected operation count, not its inactivity floor.
     #[error("historical floor pruned for size: {0}")]
     HistoricalFloorPruned(Location<F>),
+}
+
+impl<F: Family> Error<F> {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    ///
+    /// This identifies an interruption and nothing else. An error for which it returns `false`
+    /// is a storage failure unless its variant reports absent data or a rejected request, such
+    /// as the variants [`Self::is_absent`] lists.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+
+    /// Returns whether the error is one a [sync source](sync::Source) returns for a request it
+    /// cannot serve: a location that is pruned, past the end or not a commit boundary, or a
+    /// commit whose floor is no longer retained.
+    ///
+    /// Most of these are decided from bounds held in memory. Two are decided after reads that
+    /// succeeded: whether a retained location is a commit boundary, which reads the operation
+    /// before it, and whether a compact source holds a witness of the requested size, which
+    /// searches its journal. A read that fails on the way is reported as that read's error.
+    ///
+    /// The list covers the errors of the serve path. Other variants that report a location
+    /// outside what a database holds, such as [`Error::LocationOutOfBounds`] and
+    /// [`Error::BelowInactivityFloor`], are not included. An absent error is never an
+    /// interruption (see [`Self::is_closed_or_aborted`]).
+    pub const fn is_absent(&self) -> bool {
+        matches!(
+            self,
+            Self::OperationPruned(_)
+                | Self::NotCommitBoundary(_)
+                | Self::HistoricalFloorPruned(_)
+                | Self::Journal(JournalError::ItemPruned(_) | JournalError::ItemOutOfRange(_))
+                | Self::Merkle(
+                    MerkleError::RangeOutOfBounds(_)
+                        | MerkleError::LocationOverflow(_)
+                        | MerkleError::ElementPruned(_)
+                        | MerkleError::Empty
+                )
+        )
+    }
 }
 
 impl<F: Family> From<authenticated::Error<F>> for Error<F> {

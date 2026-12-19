@@ -123,6 +123,14 @@ pub enum Error {
     MissingRecord(u64),
 }
 
+impl Error {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_closed_or_aborted())
+    }
+}
+
 /// Configuration for [Ordinal] storage.
 #[derive(Clone)]
 pub struct Config {
@@ -2204,6 +2212,34 @@ mod tests {
 
     impl FixedSize for DummyValue {
         const SIZE: usize = u64::SIZE;
+    }
+
+    /// A captured reader reports a record that fails validation as [Error::InvalidRecord], as
+    /// [Ordinal::get] does.
+    #[test_traced]
+    fn test_reader_reports_invalid_record() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                partition: "test-ordinal".into(),
+                items_per_blob: NZU64!(10),
+                write_buffer: NZUsize!(DEFAULT_WRITE_BUFFER),
+                replay_buffer: NZUsize!(DEFAULT_REPLAY_BUFFER),
+            };
+            let mut store = Ordinal::<_, DummyValue>::init(context.child("store"), cfg, None)
+                .await
+                .unwrap();
+            store = store.put(11, DummyValue { value: 11 }).await.unwrap();
+            store = store.put(12, DummyValue { value: 0 }).await.unwrap();
+            store = store.sync().await.unwrap();
+
+            let reader = store.capture(1).unwrap();
+            assert_eq!(reader.get(11).await.unwrap(), DummyValue { value: 11 });
+            assert!(matches!(
+                reader.get(12).await,
+                Err(Error::InvalidRecord(12))
+            ));
+            store.destroy().await.unwrap();
+        });
     }
 
     #[test_traced]

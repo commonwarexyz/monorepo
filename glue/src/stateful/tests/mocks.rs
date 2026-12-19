@@ -18,7 +18,9 @@ use commonware_cryptography::{
     Digest as _, Digested, Digestible, Signer as _, ed25519, sha256::Digest as Sha256Digest,
 };
 use commonware_parallel::{Sequential, Strategy};
-use commonware_runtime::{BufMut, Error as RuntimeError, Handle};
+use commonware_runtime::{
+    BufMut, Error as RuntimeError, Handle, Spawner as _, Supervisor as _, deterministic,
+};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use futures::task::AtomicWaker;
 use std::{
@@ -31,6 +33,15 @@ use std::{
     },
     task::Poll,
 };
+
+/// Fires the stop signal and returns once it is observable.
+pub(crate) async fn signal_stop(context: &deterministic::Context) {
+    let stopper = context.child("stopper");
+    let _stop = context.child("stop").spawn(|_| async move {
+        let _ = stopper.stop(0, None).await;
+    });
+    let _ = context.stopped().await;
+}
 
 pub(crate) type TestDatabases = Single<TestDb>;
 pub(crate) type TestScheme = scheme_mocks::Scheme<ed25519::PublicKey>;
@@ -113,6 +124,9 @@ thread_local! {
 
     /// Single-use gate consumed by the next [`TestDb`] batch creation over applied state.
     static NEW_BATCH_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
+
+    /// Single-use gate consumed by the next [`TestDb`] prune.
+    static PRUNE_GATE: RefCell<Option<CallGate>> = const { RefCell::new(None) };
 }
 
 /// Tracks flushes, applied batches, prunes and floor prefetches in a gated [`TestDb`].
@@ -209,6 +223,12 @@ impl TestDb {
     pub(crate) fn gate_next_new_batch() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         CallGate::install(&NEW_BATCH_GATE)
     }
+
+    /// Gates the next prune on this thread, like [`Self::gate_next_snapshot`]. The prune holds
+    /// the database until it is released or dropped.
+    pub(crate) fn gate_next_prune() -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        CallGate::install(&PRUNE_GATE)
+    }
 }
 
 impl<E: Send> ManagedDb<E> for TestDb {
@@ -275,6 +295,7 @@ impl<E: Send> ManagedDb<E> for TestDb {
     }
 
     async fn prune(mut self, target: &Self::SyncTarget) -> Result<Self, Self::Error> {
+        CallGate::pass(&PRUNE_GATE).await;
         if let Some(control) = &self.control {
             control.pruned.lock().push(*target);
             control.progress.wake();

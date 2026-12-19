@@ -156,6 +156,17 @@ fn push_node<F: Family>(levels: &mut Vec<Vec<Position<F>>>, height: u32, pos: Po
     levels[h].push(pos);
 }
 
+/// Grow `digests` to `len` digests, the new ones [Digest::EMPTY].
+///
+/// Out of line and written with `resize_with` so the fill compiles to one bulk fill wherever it
+/// is called from. Inlined into a large caller, or written as `resize`, it can stay a loop of
+/// small stores, which costs a large batch several times more on the thread that submits it.
+#[cfg(feature = "std")]
+#[inline(never)]
+fn grow_empty<D: Digest>(digests: &mut Vec<D>, len: usize) {
+    digests.resize_with(len, || D::EMPTY);
+}
+
 /// Return every internal node that needs hashing, once each, grouped by height.
 ///
 /// `unhashed` lists new internal nodes that still need hashing, ascending within each height.
@@ -767,7 +778,7 @@ impl<F: Family, D: Digest, S: Strategy> UnmerkleizedBatch<F, D, S> {
         let unhashed_nodes = &mut self.unhashed_nodes;
 
         strategy.run_batches(items.len(), NonZeroUsize::MIN, 1, |batches| {
-            appended.resize(new_len, D::EMPTY);
+            grow_empty(appended, new_len);
             let nodes = &mut appended[old_len..];
             let unhashed = batches.map_collect_vec(
                 |ranges| {

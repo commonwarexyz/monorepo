@@ -80,6 +80,14 @@ pub enum Error {
     Corruption(String),
 }
 
+impl Error {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_closed_or_aborted())
+    }
+}
+
 /// Configuration for [Metadata] storage.
 #[derive(Clone)]
 pub struct Config<C> {

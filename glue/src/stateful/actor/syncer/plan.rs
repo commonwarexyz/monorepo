@@ -1,4 +1,5 @@
 use super::SyncState;
+use crate::stateful::db::settled;
 use commonware_codec::Read;
 use commonware_consensus::{
     simplex::{
@@ -24,7 +25,8 @@ const SYNC_STATE_KEY: FixedBytes<1> = fixed_bytes!("C0");
 /// [`Config::plan`](crate::stateful::Config::plan)) both start from the persisted floor. See
 /// [Startup](crate::stateful#startup) for the sequence.
 ///
-/// Mutating functions consume the plan and return it only on success. Storage failures panic.
+/// Mutating functions consume the plan and return it only on success. Storage failures panic. A
+/// call the runtime interrupts as it stops never returns, so its caller ends at its stop signal.
 pub struct SyncPlan<E, S, V>
 where
     E: Context,
@@ -64,8 +66,8 @@ where
                 codec_config: certificate_codec_config,
             },
         )
-        .await
-        .expect("failed to load sync metadata");
+        .await;
+        let metadata = settled(metadata, "failed to load sync metadata").await;
         Self { metadata }
     }
 
@@ -123,11 +125,11 @@ where
             return self;
         }
 
-        self.metadata = self
+        let metadata = self
             .metadata
             .put_sync(SYNC_STATE_KEY, SyncState::InProgress(finalization))
-            .await
-            .expect("failed to set state sync state to in-progress");
+            .await;
+        self.metadata = settled(metadata, "failed to set state sync state to in-progress").await;
         self
     }
 
@@ -148,11 +150,11 @@ where
             );
         }
 
-        self.metadata = self
+        let metadata = self
             .metadata
             .put_sync(SYNC_STATE_KEY, SyncState::Complete(height))
-            .await
-            .expect("failed to set state sync state to complete");
+            .await;
+        self.metadata = settled(metadata, "failed to set state sync state to complete").await;
         self
     }
 

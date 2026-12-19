@@ -1242,6 +1242,79 @@ mod tests {
         });
     }
 
+    /// A location outside the published view misses. A read keeps the section it selected while
+    /// the journal appends, rolls to another section and destroys itself.
+    #[test_traced]
+    fn reader_misses_absent_locations() {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = Config {
+                partition: "absent".into(),
+                compression: None,
+                codec_config: (),
+                page_cache: CacheRef::new(NZU16!(16), NZUsize!(1)),
+                write_buffer: NZUsize!(512),
+                replay_buffer: NZUsize!(32),
+            };
+            let gates = Gates::default();
+            let open = DelayedReadContext {
+                inner: context.child("open"),
+                pending: gates.clone(),
+            };
+            let mut journal = init_journal::<_, [u8; 64]>(open, cfg.clone())
+                .await
+                .unwrap();
+            let reader = journal.reader().unwrap();
+
+            // An empty journal publishes no section.
+            for (section, offset) in [(0, 0), (3, 0), (u64::MAX, u64::MAX)] {
+                assert_eq!(reader.get(section, offset).await.unwrap(), None);
+            }
+
+            // A record misses until its section is published, synced or not.
+            let (journal, first, _) = journal.append(3, &[1; 64]).await.unwrap();
+            assert_eq!(reader.get(3, first).await.unwrap(), None);
+            let mut journal = journal.sync(3).await.unwrap();
+            assert_eq!(reader.get(3, first).await.unwrap(), None);
+            journal.publish(3).unwrap();
+            assert_eq!(reader.get(3, first).await.unwrap(), Some([1; 64]));
+
+            // The end of the published extent, an offset past it and sections that were never
+            // created all miss.
+            let end = journal.size(3).unwrap();
+            for (section, offset) in [
+                (3, end),
+                (3, u64::MAX),
+                (2, first),
+                (4, first),
+                (u64::MAX, first),
+            ] {
+                assert_eq!(reader.get(section, offset).await.unwrap(), None);
+            }
+
+            // Park a cold read after it selects the section.
+            cfg.page_cache.clear();
+            let gated = gates.arm();
+            let read = reader.get(3, first);
+            futures::pin_mut!(read);
+            assert!(futures::poll!(read.as_mut()).is_pending());
+            gated.blocked.await.unwrap();
+
+            // Records appended after the publication miss, in the same section and in a new one.
+            let (journal, second, _) = journal.append(3, &[2; 64]).await.unwrap();
+            let (journal, third, _) = journal.append(4, &[3; 64]).await.unwrap();
+            let journal = journal.sync_all().await.unwrap();
+            assert_eq!(reader.get(3, second).await.unwrap(), None);
+            assert_eq!(reader.get(4, third).await.unwrap(), None);
+
+            // Destroying the journal turns new reads into misses. The parked read finishes on
+            // the blob it holds.
+            journal.destroy().await.unwrap();
+            assert_eq!(reader.get(3, first).await.unwrap(), None);
+            gated.release.send(()).unwrap();
+            assert_eq!(read.await.unwrap(), Some([1; 64]));
+        });
+    }
+
     /// Writes sections whose section 1 has a torn interior page and returns their configuration.
     async fn torn_interior_page_config(
         context: &deterministic::Context,

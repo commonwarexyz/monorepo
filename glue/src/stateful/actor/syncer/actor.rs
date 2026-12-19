@@ -15,6 +15,7 @@ use commonware_consensus::simplex::{
 use commonware_cryptography::certificate::Roster;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
+use commonware_storage::settle::settle;
 use commonware_utils::{
     Array, NZUsize,
     channel::{fallible::OneshotExt, oneshot, ring},
@@ -138,13 +139,15 @@ where
 
         // A completed task has sent the artifact. Dropping the ring receiver releases
         // any unobserved update, so the caller can retry and learn that sync finished.
+        // The task returns whether sync completed. An interrupted sync sends no artifact.
         let mut task = OptionFuture::from(Some(Box::pin(async move {
             // Fetched operations are proof-verified. Bad peer data triggers a retry
             // through resolver feedback, so an engine error here is fatal.
-            let (databases, anchor) = sync
-                .await
-                .unwrap_or_else(|err| panic!("state sync task failed: {err:?}"));
+            let Ok((databases, anchor)) = settle(sync.await, "state sync task failed") else {
+                return false;
+            };
             self.completion.send_lossy(Artifact { databases, anchor });
+            true
         })));
 
         select_loop! {
@@ -152,7 +155,11 @@ where
             on_stopped => {
                 debug!("syncer received stop signal, shutting down");
             },
-            _ = &mut task => {
+            completed = &mut task => {
+                if !completed {
+                    debug!("state sync interrupted, shutting down syncer");
+                    break;
+                }
                 task = None.into();
             },
             Some(message) = self.mailbox.recv() else {
@@ -169,7 +176,12 @@ where
                     if !tip_updates_tx.send_lossy(update) {
                         select! {
                             _ = &mut shutdown => break,
-                            _ = &mut task => task = None.into(),
+                            completed = &mut task => {
+                                if !completed {
+                                    break;
+                                }
+                                task = None.into();
+                            },
                         }
                         response.send_lossy(UpdateOutcome::SyncCompleted);
                         continue;

@@ -209,12 +209,16 @@
 //! Once forwarded, their reads can finish while the actor writes or waits for a sync.
 //!
 //! ```text
-//!  lookup by height --> reader task --hit--------------------------> caller
+//!  lookup by height --> reader task --hit-------------> caller
 //!                            |
-//!                            +--miss, failed read, pending floor--> actor --> caller
+//!                            +--miss, pending floor--> actor --> caller
 //!
-//!  peer request     --> actor --> reader task --hit--> peer    (anything else is dropped)
+//!  peer request     --> actor --> reader task --hit--> peer    (a miss is dropped)
 //! ```
+//!
+//! Only a read that returns `Ok(None)` is a miss. A failed read is fatal in the reader task as
+//! it is in the actor. A read the runtime interrupts sends a lookup to the actor like a miss
+//! and drops a peer request.
 //!
 //! Each store publishes writes by the time their sync completes. A hit can precede durability.
 //! Unanswered lookups join the actor's queue behind earlier messages.
@@ -253,8 +257,9 @@
 //! before it delivers the block in an [`Update::Block`]. When consensus reports a finalization,
 //! marshal first syncs it into its cache.
 //!
-//! If a storage worker stops during a sync, Marshal withholds deliveries that depend on
-//! that sync. A write failure is fatal even if another worker stops.
+//! If the runtime closes or aborts a storage call while shutting down, Marshal stops without
+//! delivering, acknowledging or replying on the strength of that call. Any other storage error
+//! is fatal, even if another worker stops.
 //!
 //! ```text
 //!                                 marshal waits    both syncs in flight

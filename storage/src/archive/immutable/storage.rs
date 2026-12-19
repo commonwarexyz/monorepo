@@ -594,9 +594,8 @@ impl<E: Context, V: CodecShared> Reader<E, V> {
             .cursors
             .get(index / self.items_per_section)
             .expect("the section of a listed index must be captured")
-            .get(index % self.items_per_section)
-            .await?
-            .ok_or(ordinal::Error::InvalidRecord(index))?;
+            .get(index)
+            .await?;
         let values = view
             .values
             .get(cursor.section())

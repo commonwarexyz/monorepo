@@ -15,9 +15,14 @@
 //!
 //! Serving is best effort. A full queue can drop a peer request before the actor reads a
 //! snapshot. A request also fails if no snapshot is available, an operations request exceeds
-//! [`Config::max_serve_ops`], or the snapshot cannot serve it. If an apply was pending when
-//! the read began, a failed serve releases its snapshot and retries once on the latest set
-//! after a publication.
+//! [`Config::max_serve_ops`], or the snapshot does not hold what it asks for (see
+//! [`ServeError::is_absent`](commonware_storage::qmdb::sync::ServeError::is_absent)). If an apply
+//! was pending when the read began, such a serve releases its snapshot and retries once on the
+//! latest set after a publication.
+//!
+//! No request makes the actor panic. A snapshot read that fails for any other reason is a
+//! [storage failure](crate::stateful::db#failures) and panics, and a read the runtime interrupts
+//! as it stops ends without a reply.
 //!
 //! # Message Sizes
 //!

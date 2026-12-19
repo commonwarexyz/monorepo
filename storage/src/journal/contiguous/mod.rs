@@ -246,14 +246,17 @@ pub trait Contiguous: Send + Sync {
     /// The default implementation does nothing.
     ///
     /// The future does not borrow the journal, so it can run alongside any journal operation, and
-    /// it can be dropped at any point. Prefetching is best effort. Positions outside `bounds()`
-    /// are skipped, and failures are logged. A prefetch may hold backing blobs open before it
-    /// is first polled. Finish or drop outstanding prefetches before reopening the same journal.
+    /// it can be dropped at any point. Positions outside `bounds()` are skipped. Residency is best
+    /// effort, as a warmed page can be evicted before it is read. The future resolves once every
+    /// read it started has finished: to `Ok(())` when all of them succeeded, and otherwise to the
+    /// error of one of the failed reads. A failure takes precedence over a read cut off by
+    /// shutdown. A prefetch may hold backing blobs open before it is first polled. Finish or drop
+    /// outstanding prefetches before reopening the same journal.
     fn prefetch(
         &self,
         _positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
-        std::future::ready(())
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<Self> {
+        std::future::ready(Ok(()))
     }
 
     /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
@@ -264,7 +267,7 @@ pub trait Contiguous: Send + Sync {
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+    ) -> impl Future<Output = Result<(), Error>> + Send + 'static + use<Self> {
         self.prefetch(positions)
     }
 

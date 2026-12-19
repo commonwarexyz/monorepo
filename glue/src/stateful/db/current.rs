@@ -320,7 +320,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,
@@ -375,7 +375,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,

@@ -49,6 +49,20 @@ pub enum Error {
     RecordCorrupted,
 }
 
+impl Error {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Ordinal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Freezer(err) => err.is_closed_or_aborted(),
+            Self::RecordCorrupted => false,
+        }
+    }
+}
+
 // Preserve the archive's error classification for journal-owned metadata operations.
 impl From<crate::journal::Error> for Error {
     fn from(error: crate::journal::Error) -> Self {

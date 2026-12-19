@@ -78,6 +78,22 @@ pub enum Error {
     EmptyAppend,
 }
 
+impl Error {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    ///
+    /// This identifies an interruption and nothing else. An error for which it returns `false`
+    /// is a storage failure unless its variant reports absent data, as [`Error::ItemPruned`],
+    /// [`Error::ItemOutOfRange`] and [`Error::SectionOutOfRange`] do.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+}
+
 // Reusable scratch for [`decode_sync`] on items larger than [`SYNC_READ_STACK_SIZE`], grown to
 // the largest item served on the thread.
 commonware_utils::thread_local_cache!(static SYNC_READ_SCRATCH: Vec<u8>);

@@ -165,8 +165,10 @@
 //! When a checkpoint is provided, [Freezer::init] rewinds the journals to the checkpoint, truncates
 //! a longer table to the checkpointed table size, and clears invalid or newer table entries. A
 //! table shorter than the checkpointed size cannot back the checkpointed entries and fails
-//! initialization. Passing `None` or an empty checkpoint to [Freezer::init] deletes any existing
-//! freezer data and starts empty.
+//! initialization. Each epoch changes at most one slot of an entry, so a crash after the latest
+//! checkpoint leaves the other slot empty or committed. An entry without such a slot, or with two
+//! slots of the same epoch, is damage and fails initialization. Passing `None` or an empty
+//! checkpoint to [Freezer::init] deletes any existing freezer data and starts empty.
 //!
 //! # Example
 //!
@@ -238,6 +240,21 @@ pub enum Error {
     Codec(#[from] commonware_codec::Error),
     #[error("checkpoint does not match stored data")]
     CheckpointMismatch,
+    /// A table slot at the index is neither empty nor valid after recovery.
+    #[error("invalid table entry: {0}")]
+    InvalidTableEntry(u32),
+}
+
+impl Error {
+    /// Returns whether the runtime closed the resource or aborted the wait before the operation
+    /// finished. The outcome of the operation is unknown.
+    pub const fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
 }
 
 /// Configuration for [Freezer].
