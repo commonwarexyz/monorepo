@@ -109,7 +109,9 @@ impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
                 &catalog.members.len(),
             )
             .ok()?;
-            if proof.epoch() != catalog.epoch {
+            if proof.epoch() != catalog.epoch
+                || matches!(key, Key::Notarized { round } if *round != proof.round())
+            {
                 return None;
             }
             let mut refs = References::default();

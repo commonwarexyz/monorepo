@@ -15,7 +15,8 @@
 
 use super::store::blocks::Block;
 use crate::multimmit::types::{
-    BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
+    ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, Lqc, TipRecord, TransactionBlock,
+    artifact_digest,
 };
 use bytes::{BufMut, Bytes};
 use commonware_codec::{Buf, EncodeSize, Error, RangeCfg, Read, ReadExt as _, Write};
@@ -290,6 +291,17 @@ pub(crate) fn authenticate_records<H: Hasher>(
 pub(crate) struct Proof<S: crate::multimmit::scheme::Scheme, D: Digest> {
     pub(crate) lqc: Arc<Lqc<S, D>>,
     pub(crate) record: Arc<TipRecord<D>>,
+}
+
+/// Identify the canonical L-QC bytes before resolving any external evidence.
+pub(super) fn lqc_id<H: Hasher>(value: &[u8]) -> CertificateId<H::Digest> {
+    CertificateId::new(artifact_digest::<H>(ArtifactKind::Lqc, value))
+}
+
+impl<S: crate::multimmit::scheme::Scheme, D: Digest> Proof<S, D> {
+    pub(super) fn matches_history<H: Hasher<Digest = D>>(&self) -> bool {
+        self.record.commitment::<H>() == self.lqc.leader().history()
+    }
 }
 
 impl<S: crate::multimmit::scheme::Scheme, D: Digest> Write for Proof<S, D> {

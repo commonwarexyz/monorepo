@@ -3,7 +3,7 @@
 
 use super::{
     boundary::Request,
-    wire::{Key, Proof},
+    wire::{Key, Proof, lqc_id},
 };
 use crate::{
     Epochable,
@@ -68,9 +68,17 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
                         let proof =
                             Proof::<Scheme<P, E>, H::Digest>::decode_cfg(value.clone(), &codec)
                                 .ok()?;
+                        if !proof.matches_history::<H>() {
+                            return None;
+                        }
                         Arc::unwrap_or_clone(proof.lqc)
                     }
-                    Key::Lqc { .. } => Lqc::decode_cfg(value.clone(), &codec).ok()?,
+                    Key::Lqc { id } => {
+                        if lqc_id::<H>(value) != *id {
+                            return None;
+                        }
+                        Lqc::decode_cfg(value.clone(), &codec).ok()?
+                    }
                 };
                 mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(lqc)).ok()?)
             },

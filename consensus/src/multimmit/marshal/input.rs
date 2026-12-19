@@ -10,8 +10,8 @@ use crate::{
         actors::BudgetMetrics,
         scheme::Scheme,
         types::{
-            Activity, ArtifactKind, BlockRef, Body, CertificateId, CodecConfig, FinalityFact, Lqc,
-            LqcProof, Placement, TipRecord, artifact_digest,
+            Activity, BlockRef, Body, CertificateId, CodecConfig, FinalityFact, Lqc, LqcProof,
+            Placement, TipRecord,
         },
     },
     types::Height,
@@ -391,13 +391,10 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
             Key::Proofs { after } => {
                 match wire::Proof::<S, H::Digest>::decode_cfg(value, &self.codec) {
                     Ok(proof) => {
-                        if proof.record.commitment::<H>() != proof.lqc.leader().history() {
+                        if !proof.matches_history::<H>() {
                             return Err(verdict);
                         }
-                        let id = CertificateId::new(artifact_digest::<H>(
-                            ArtifactKind::Lqc,
-                            &proof.lqc.encode(),
-                        ));
+                        let id = wire::lqc_id::<H>(&proof.lqc.encode());
                         Ok(Delivered::Proof {
                             after,
                             id,
@@ -412,7 +409,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Bridge<H, S, B> {
             Key::Lqc { id } => {
                 // The value is the certificate's canonical encoding, so its identifier is the
                 // digest of the value itself.
-                if CertificateId::new(artifact_digest::<H>(ArtifactKind::Lqc, &value)) != id {
+                if wire::lqc_id::<H>(&value) != id {
                     return Err(verdict);
                 }
                 match Lqc::<S, H::Digest>::decode_cfg(value, &self.codec) {
