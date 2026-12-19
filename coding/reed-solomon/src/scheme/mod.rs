@@ -59,11 +59,13 @@ fn counts(config: &Config) -> Result<(usize, usize), Error> {
     Ok((k, m))
 }
 
+/// Round the prefixed payload up to a whole number of two-byte symbols per original.
 const fn width(len: usize, k: usize) -> usize {
     let symbols = len.saturating_add(u32::SIZE).div_ceil(k * 2);
     symbols.saturating_mul(2)
 }
 
+/// Both lengths must fit their wire prefixes and the codeword must fit the allocation limit.
 fn checked_width(len: usize, k: usize, m: usize) -> Result<usize, Error> {
     let width = width(len, k);
     if len > Widen::widen(u32::MAX)
@@ -85,6 +87,7 @@ fn read_original(input: &mut impl bytes::Buf, width: usize) -> Bytes {
 /// Validate the canonical width and all padding, including padding that spans
 /// several shards when the payload is shorter than the original count.
 fn extract(originals: &[&[u8]]) -> Result<Vec<u8>, Error> {
+    // Read the prefix across shard boundaries and check the implied width before allocating.
     let shard_len = originals[0].len();
     let mut prefix = [0; u32::SIZE];
     let mut bytes = originals.iter().copied().flatten();
@@ -96,7 +99,7 @@ fn extract(originals: &[&[u8]]) -> Result<Vec<u8>, Error> {
         return Err(Error::Inconsistent);
     }
 
-    // The prefix may straddle shard boundaries. Copy only the live payload.
+    // Copy only the live payload. Every byte after it must be zero, even in later shards.
     let mut data = Vec::with_capacity(len);
     let mut skip = u32::SIZE;
     for &shard in originals {
@@ -117,12 +120,17 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
     type CheckedShard = CheckedShard<H>;
     type Error = Error;
 
+    /// Bounds the serialized shard, including its index and longest possible proof.
+    ///
     /// # Panics
     ///
     /// Panics if the configuration or payload length cannot be encoded.
     fn max_shard_size(config: &Config, data: usize) -> usize {
-        let (k, m) = counts(config).expect("supported shard counts");
-        let width = checked_width(data, k, m).expect("representable codeword");
+        // Use the same count and allocation limits as the encoder.
+        let (k, m) = counts(config).expect("shard counts must be supported");
+        let width = checked_width(data, k, m).expect("codeword must fit size limits");
+
+        // The leftmost leaf has a sibling at every level, even in an incomplete tree.
         let siblings = Widen::widen((k + m).next_power_of_two().trailing_zeros());
         max_items_size(width, u8::SIZE)
             + u16::SIZE
@@ -134,6 +142,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         data: impl bytes::Buf,
         strategy: &impl Strategy,
     ) -> Result<(Self::Commitment, Vec<Self::Shard>), Error> {
+        // Bound the codeword size before consuming the input or narrowing its length.
         let (k, m) = counts(config)?;
         let width = checked_width(data.remaining(), k, m)?;
         let plan = Plan::encode(k, m)?;
@@ -150,9 +159,11 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         // Borrow whole shards directly from the input. Padding can span
         // more than one shard, so assemble the entire suffix.
         //
-        //   inputs    [ head | borrowed middle | tail ]
-        //   workers          [ copies          | parity ]
-        //   wire      [ head | copies          | tail | parity ]
+        // ```text
+        // inputs    [ head | borrowed middle | tail ]
+        // workers          [ copies          | parity ]
+        // wire      [ head | copies          | tail | parity ]
+        // ```
         let middle = input.chunk().chunks_exact(width);
         let start = shards.len();
         let end = start + middle.len();
@@ -180,6 +191,8 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
             builder.add(&digest);
         }
         let tree = builder.build();
+
+        // Attach each proof to the shard at the corresponding leaf index.
         let mut output = Vec::with_capacity(k + m);
         for (i, data) in shards.into_iter().enumerate() {
             output.push(Shard {
@@ -235,6 +248,7 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         shards: impl Iterator<Item = &'a Self::CheckedShard>,
         strategy: &impl Strategy,
     ) -> Result<Vec<u8>, Error> {
+        // Index by wire position so the choice of inputs is independent of arrival order.
         let (k, m) = counts(config)?;
         let mut supplied = vec![None; k + m];
         let mut width = None;
@@ -254,8 +268,8 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
             }
         }
 
-        // Only the first k distinct shards constrain the interpolant. Discard
-        // every surplus digest so the root check also authenticates its bytes.
+        // Keep the first k shards in wire order. Rebuild surplus positions so a valid
+        // inclusion proof cannot hide parity inconsistent with the chosen inputs.
         let mut inputs = Vec::with_capacity(k);
         for slot in &mut supplied {
             if inputs.len() == k {
@@ -290,22 +304,23 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
                 || {
                     missing
                         .next()
-                        .expect("plan restores every missing original")
+                        .expect("plan must restore every missing original")
                         .as_slice()
                 },
                 |shard| shard.data.as_ref(),
             ));
         }
 
-        // Assemble the bounded payload while hashing. Release it only
-        // after the full codeword matches the commitment.
+        // Payload extraction and hashing can run independently on the rebuilt shards.
         let (digests, data) =
             strategy.join(|| H::hash_many(&rebuilt, strategy), || extract(&originals));
+
+        // Merge digests in wire order and verify the full codeword before releasing the payload.
         let mut recovered = digests.into_iter();
         let mut builder = Builder::<H>::new(k + m);
         for slot in supplied {
             let digest = slot.map_or_else(
-                || recovered.next().expect("plan restores every missing shard"),
+                || recovered.next().expect("each shard must have a digest"),
                 |shard| shard.digest,
             );
             builder.add(&digest);

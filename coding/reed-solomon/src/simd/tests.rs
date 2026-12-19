@@ -16,7 +16,7 @@ impl<S: Simd> Operation<S> for Check<'_> {
     type Output = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
     fn portable(self, simd: S) -> Self::Output {
-        // Reuse the same workspace for both passes on this backend.
+        // Give each backend fresh scratch and save the output before the next pass reuses it.
         let mut work = Workspace::default();
         let mut apply = |plan: &Plan, shards: &[&[u8]]| {
             simd.execute(Apply {
@@ -40,8 +40,8 @@ impl<S: Simd> Operation<S> for Check<'_> {
     }
 }
 
-/// Check both directions on every emulated backend and the selected native
-/// backend. Comparing parity prevents self-consistent round trips from hiding drift.
+/// A backend can decode its own parity even if it disagrees with other encoders.
+/// Compare the parity bytes as well as the recovered shards across backends.
 #[rstest]
 // Multiple high-rate original blocks feed one parity block.
 #[case::high(11, 3, 62)]
@@ -50,18 +50,21 @@ impl<S: Simd> Operation<S> for Check<'_> {
 // Positions and coefficients use both bytes.
 #[case::wide(84, 166, 1026)]
 fn backends(#[case] k: usize, #[case] m: usize, #[case] width: usize) {
+    // Every backend gets the same plans, input bytes and erasure pattern.
     let encoder = Plan::encode(k, m).unwrap();
     let decoder = Plan::decode(k, m, 1..=k).unwrap();
     let mut bytes = vec![0; k * width];
     test_rng().fill_bytes(&mut bytes);
     let input: Vec<_> = bytes.chunks_exact(width).collect();
 
-    // Recovered data and all unprovided parity must agree with the encoder.
+    // Check the dispatched backend and every emulated backend against scalar emulation.
     let (parity, restored) = check_dispatch(Check {
         encoder: &encoder,
         decoder: &decoder,
         input: &input,
     });
+
+    // Indices 1 through k omit original zero and all but the first parity shard.
     assert_eq!(restored[0], input[0]);
     assert_eq!(restored[1..], parity[1..]);
 }

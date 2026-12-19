@@ -25,12 +25,15 @@ pub fn xor<S: Simd>(simd: S, dest: &mut [Chunk], src: &[Chunk]) {
 /// ```
 #[inline(always)]
 pub fn derivative<S: Simd>(simd: S, data: &mut [Chunk], stride: usize) {
+    // Two shards need only the contribution from the low bit.
     let n = data.len() / stride;
     if n == 2 {
         let (a, b) = data.split_at_mut(stride);
         xor(simd, a, b);
         return;
     }
+
+    // Handle the low two bits together and the higher bits at group boundaries.
     for start in (0..n).step_by(4) {
         // Read the unmodified right half before applying its inner passes.
         let (left, right) = data.split_at_mut(start * stride);
@@ -110,6 +113,7 @@ fn pair<S: Simd, M: Multiply<S>, const INVERSE: bool>(simd: S, data: &mut [Chunk
 /// ```
 #[inline(always)]
 fn four<S: Simd, M: Multiply<S>, const INVERSE: bool>(simd: S, data: &mut [Chunk], point: usize) {
+    // The two butterflies at distance 2d share a coefficient.
     let ab = M::new(simd, point);
     let cd = M::new(simd, point + 2);
     let ac = M::new(simd, point / 2);
@@ -125,6 +129,8 @@ fn four<S: Simd, M: Multiply<S>, const INVERSE: bool>(simd: S, data: &mut [Chunk
             let mut y = M::Value::load(simd, b, group);
             let mut z = M::Value::load(simd, c, group);
             let mut w = M::Value::load(simd, d, group);
+
+            // The inverse visits distance d first. The forward transform visits it last.
             if INVERSE {
                 (x, y) = butterfly::<S, M, true>(simd, ab, zero, x, y);
                 (z, w) = butterfly::<S, M, true>(simd, cd, false, z, w);
@@ -165,6 +171,8 @@ pub fn fft<S: Simd, M: Multiply<S>, const INVERSE: bool>(
             remaining - step
         };
         remaining -= step;
+
+        // Include whole butterfly groups at both edges of the active range.
         let span = 1 << (layer + step);
         let groups = active.start / span..active.end.div_ceil(span);
         for (i, part) in data

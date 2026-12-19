@@ -35,7 +35,7 @@ pub enum Error {
 pub const CHUNK_BYTES: usize = 64;
 pub type Chunk = [u8; CHUNK_BYTES];
 
-/// Largest multiple of a cache tile processed without joining smaller transforms.
+/// Maximum number of tiles decoded together before switching to separate transforms.
 pub(crate) const DIRECT_TILES: usize = 8;
 
 /// Positions in an additive transform. The rounded block has size b.
@@ -99,9 +99,9 @@ impl Layout {
 
 /// A fixed set of input positions, reusable across shard widths and threads.
 ///
-/// Indices `0..k` identify the originals and `k..k+m` identify the recovery shards.
-/// Every set of `k` distinct shards of a valid codeword determines the other `m`.
-/// A plan provides erasure recovery only. Authenticate inputs before using them.
+/// Indices `0..k` identify originals and `k..k+m` identify recovery shards. Any `k` distinct
+/// shards of a valid codeword determine the other `m`. The plan does not authenticate them.
+/// Verify the inputs before use.
 ///
 /// # Examples
 ///
@@ -138,6 +138,7 @@ pub struct Interpolation {
     pub missing: Vec<Missing>,
 }
 
+/// A missing shard's wire index, transform position and final scale factor.
 #[derive(Debug)]
 pub struct Missing {
     pub index: usize,
@@ -174,6 +175,7 @@ impl Plan {
         m: usize,
         indices: impl IntoIterator<Item = usize>,
     ) -> Result<Self, Error> {
+        // Reserve a counter for every point in the padded domain, including fixed zeros.
         let mut plan = Self::encode(k, m)?;
         let layout = plan.layout;
         let size = layout.end().next_power_of_two();
@@ -209,7 +211,11 @@ impl Plan {
         // Keep the common high bits of the input points. The varying bits
         // determine the smallest additive coset containing them all.
         //
-        //   points 32..49 -> 1xxxxx -> block 32..64
+        // ```text
+        // first = 32    100000
+        // last  = 48    110000
+        // block         1xxxxx    32..64
+        // ```
         let block = ((first ^ last) + 1).next_power_of_two();
         let start = first & !(block - 1);
 
@@ -218,13 +224,15 @@ impl Plan {
         for count in &mut counts[start..start + block] {
             *count -= 1;
         }
+
+        // Only received points get nonzero weights. All other slots start at zero.
         let products = field::products(counts);
         let mut weights = vec![0; block];
         for &point in &inputs {
             weights[point - start] = field::reciprocal(products[point]);
         }
 
-        // Every point outside the input block is missing.
+        // Walk in wire order so the decoder can merge missing shards with the supplied ones.
         let mut missing = Vec::with_capacity(m);
         for index in 0..k + m {
             let point = layout.point(index);
@@ -258,6 +266,7 @@ impl Plan {
         shards: &[T],
         work: &'a mut Workspace,
     ) -> Result<impl ExactSizeIterator<Item = (usize, &'a [u8])> + 'a, Error> {
+        // Each planned position needs one shard, and every shard must cover the same columns.
         if shards.len() != self.layout.k {
             return Err(Error::InputCount(self.layout.k));
         }
@@ -302,7 +311,14 @@ impl Plan {
     ) {
         let width = range.len();
 
-        // Pack only the final partial block. Unused lanes operate independently.
+        // A short chunk splits at half its wire width. The transform splits at byte 32.
+        // Unused lanes are independent, so gaps can retain bytes from earlier calls.
+        //
+        // ```text
+        // wire (6 bytes)   [L0 L1 L2 H0 H1 H2]
+        // work (64 bytes)  [L0 L1 L2 ... | H0 H1 H2 ...]
+        //                                  ^ byte 32
+        // ```
         let tail = width % CHUNK_BYTES;
         for (i, shard) in shards.iter().enumerate() {
             let position = self.interpolation.as_ref().map_or(i, |p| p.inputs[i]);
@@ -318,7 +334,7 @@ impl Plan {
             }
         }
 
-        // Run the field-specific transform once for the whole tile.
+        // All columns of this tile share the same input positions and weights.
         simd.execute(Transform {
             plan: self,
             data: blocks,
@@ -356,6 +372,7 @@ impl<'a, S: Simd, T: AsRef<[u8]>> Operation<S> for Apply<'a, '_, T> {
     type Output = Result<Output<'a>, Error>;
 
     fn portable(self, simd: S) -> Self::Output {
+        // Every column must contain a complete two-byte symbol from each shard.
         let Self {
             plan,
             shards,
@@ -385,8 +402,8 @@ impl<'a, S: Simd, T: AsRef<[u8]>> Operation<S> for Apply<'a, '_, T> {
             return Err(Error::InvalidShardSize(width));
         }
 
-        // A single tile exposes the transform directly. Wider shards reserve
-        // space for the completed outputs and reuse the same scratch slice.
+        // Only tiled recovery needs a separate prefix for completed outputs.
+        // The remaining space holds one transform at a time.
         if work.blocks.len() < len {
             work.blocks.resize(len, [0; CHUNK_BYTES]);
         }
@@ -439,10 +456,11 @@ impl<'a> Output<'a> {
     }
 }
 
-/// Scratch storage reusable across plans, widths, and fields.
+/// Scratch storage reusable across plans and shard widths.
 ///
-/// The allocation grows as needed. Each call overwrites the input block, including
-/// missing positions, before interpolation. Unused bytes can retain earlier data.
+/// The allocation grows as needed. Before interpolation, the plan overwrites received
+/// symbols and clears missing positions in the input block. Unused bytes can retain
+/// earlier data.
 #[derive(Default)]
 pub struct Workspace {
     blocks: Vec<Chunk>,

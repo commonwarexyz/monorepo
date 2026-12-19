@@ -3,13 +3,14 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-/// In a Cantor basis, `b[0] = 1` and `b[i + 1]^2 + b[i + 1] = b[i]`.
-/// The subspace polynomial `x^2 + x` therefore shifts a point index right by one.
+/// The Cantor basis satisfies `b[0] = 1` and `b[i + 1]^2 + b[i + 1] = b[i]`.
+/// Applying `x^2 + x` therefore shifts the point index right by one bit.
 const BASIS: [u16; 16] = [
     0x0001, 0xacca, 0x3c0e, 0x163e, 0xc582, 0xed2e, 0x914c, 0x4012, 0x6c98, 0x10d8, 0x6a72, 0xb900,
     0xfdb8, 0xfb34, 0xff38, 0x991e,
 ];
 
+/// Number of field points, including zero.
 pub const ORDER: usize = 1 << 16;
 
 struct Tables {
@@ -31,8 +32,8 @@ static TABLES: Tables = {
         i += 1;
     }
 
-    // Convert both directions to point indices. log[0] = 0 omits the self
-    // factor from a product of point differences.
+    // Consecutive Gray codes differ in one bit, so each step adds just one basis vector.
+    // Leaving log[0] at zero omits the self factor from products of point differences.
     let mut log = [0; ORDER];
     let mut exp = [0; ORDER];
     let mut point = 0;
@@ -45,6 +46,8 @@ static TABLES: Tables = {
         exp[exponent as usize] = index as u16;
         i += 1;
     }
+
+    // The reciprocal of one uses exponent ORDER - 1, equivalent to zero.
     exp[ORDER - 1] = 1;
     Tables { log, exp }
 };
@@ -77,6 +80,7 @@ fn walsh(values: &mut [i64]) {
 /// log(product[i]) = sum_j multiplicity[j] * log[i XOR j]
 /// ```
 pub fn products(mut multiplicity: Vec<i64>) -> Vec<u16> {
+    // The power-of-two domain contains every XOR of two point indices in it.
     let n = multiplicity.len();
     let modulus = (ORDER - 1) as i64;
     let mut kernel: Vec<_> = TABLES.log[..n].iter().copied().map(i64::from).collect();
@@ -90,8 +94,7 @@ pub fn products(mut multiplicity: Vec<i64>) -> Vec<u16> {
     }
     walsh(&mut multiplicity);
 
-    // The inverse Walsh transform divides by n. In the exponent group the
-    // field order is one, so order / n is the multiplicative inverse of n.
+    // Undo the Walsh scale. Since n divides ORDER, n * (ORDER / n) is 1 modulo ORDER - 1.
     let inverse = (ORDER / n) as i64;
     multiplicity
         .into_iter()

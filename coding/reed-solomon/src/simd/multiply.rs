@@ -8,7 +8,9 @@ use commonware_simd::{Simd, X86V4C};
 
 /// One independent group of symbols within a 64-byte chunk.
 pub trait Register<S: Simd>: Copy {
+    /// Number of groups needed to cover one chunk without a scalar tail.
     const GROUPS: usize;
+
     fn zero(simd: S) -> Self;
     fn load(simd: S, bytes: &Chunk, group: usize) -> Self;
     fn store(self, simd: S, bytes: &mut Chunk, group: usize);
@@ -18,7 +20,10 @@ pub trait Register<S: Simd>: Copy {
 /// A coefficient is the index of its point in the Cantor basis.
 pub trait Multiply<S: Simd>: Copy {
     type Value: Register<S>;
+
+    /// Number of FFT layers that can share a single load and store of each value.
     const LAYERS: u32;
+
     fn new(simd: S, point: usize) -> Self;
     fn mul_add(self, simd: S, acc: Self::Value, value: Self::Value) -> Self::Value;
 }
@@ -103,6 +108,7 @@ static MATRICES: [[[u64; 4]; 256]; 2] = {
     let mut table = [[[0; 4]; 256]; 2];
     let mut i = 0;
     while i < 16 {
+        // For coefficient bit i, input bit j contributes column j of the product matrix.
         let mut rows = [[0u8; 8]; 4];
         let mut j = 0;
         while j < 16 {
@@ -115,6 +121,8 @@ static MATRICES: [[[u64; 4]; 256]; 2] = {
             }
             j += 1;
         }
+
+        // Extend every smaller coefficient in this byte by setting bit i.
         let width = 1 << (i % 8);
         let mut j = 0;
         while j < width {
@@ -130,6 +138,7 @@ static MATRICES: [[[u64; 4]; 256]; 2] = {
     table
 };
 
+/// GFNI applies the diagonal maps to the input and the cross maps to its swapped halves.
 #[derive(Clone, Copy)]
 pub struct Gfni<S: Simd> {
     diagonal: S::U64,
@@ -159,6 +168,10 @@ impl<S: X86V4C> Multiply<S> for Gfni<S> {
 
     #[inline(always)]
     fn mul_add(self, simd: S, acc: Packed<S>, value: Packed<S>) -> Packed<S> {
+        // ```text
+        // input    [ low  | high ]    diagonal    [ A low  | D high ]
+        // swapped  [ high | low  ]    cross       [ B high | C low  ]
+        // ```
         let words = simd.u8_as_u32(value.0);
         let swapped = simd.u32_as_u8(simd.u32_shuffle_groups::<0x4e>(words, words));
         Packed(xor3(
@@ -170,12 +183,13 @@ impl<S: X86V4C> Multiply<S> for Gfni<S> {
     }
 }
 
-/// Each of the four input nibbles contributes to both output bytes. Pack
-/// the 16 entries into a u128 so two coefficient halves combine with one XOR.
+/// Each input nibble contributes to both output bytes. Packing 16 entries into
+/// a u128 lets one XOR combine the low and high coefficient bytes.
 static NIBBLES: [[[u128; 8]; 256]; 2] = {
     let mut table = [[[0; 8]; 256]; 2];
     let mut i = 0;
     while i < 16 {
+        // Each new bit of a nibble doubles the entries filled for both output bytes.
         let mut bytes = [[0u8; 16]; 8];
         let mut j = 0;
         while j < 16 {
@@ -189,6 +203,8 @@ static NIBBLES: [[[u128; 8]; 256]; 2] = {
             }
             j += 1;
         }
+
+        // Combine coefficient bits independently in each byte, as for the GFNI matrices.
         let width = 1 << (i % 8);
         let mut j = 0;
         while j < width {
@@ -204,6 +220,7 @@ static NIBBLES: [[[u128; 8]; 256]; 2] = {
     table
 };
 
+/// Tables 0 through 3 produce the low byte and tables 4 through 7 produce the high byte.
 #[derive(Clone, Copy)]
 pub struct Lookup<S: Simd>([S::U8Table; 8]);
 

@@ -1,4 +1,4 @@
-//! Matched SHA-256 benchmarks for the authenticated coding schemes.
+//! Use the same SHA-256 implementation for both authenticated schemes.
 
 use super::{cases, input};
 use commonware_bench::Inputs;
@@ -17,6 +17,7 @@ const fn config(k: u16, m: u16) -> Config {
     }
 }
 
+/// Time encoding and recovery separately with one worker.
 fn sequential<C: Scheme>(c: &mut Criterion, implementation: &str, cfg: &Config, data: &[u8]) {
     let name = |op| {
         format!(
@@ -27,13 +28,15 @@ fn sequential<C: Scheme>(c: &mut Criterion, implementation: &str, cfg: &Config, 
             data.len()
         )
     };
+
+    // The sender builds the commitment and a proof for every shard.
     c.bench_function(&name("encode"), |b| {
         b.iter(|| {
             black_box(C::encode(cfg, data, &Sequential).unwrap());
         })
     });
 
-    // Isolate decode by verifying the first k parity shards before timing.
+    // Verify the first k parity shards once. Decode still has to rebuild and check the root.
     let k = cfg.minimum_shards.get();
     let (root, shards) = C::encode(cfg, data, &Sequential).unwrap();
     let checked: Vec<_> = (k..2 * k)
@@ -46,6 +49,7 @@ fn sequential<C: Scheme>(c: &mut Criterion, implementation: &str, cfg: &Config, 
     });
 }
 
+/// Time a full round trip from parity and a separate decode from checked originals.
 fn parallel<C: Scheme>(
     c: &mut Criterion,
     implementation: &str,
@@ -63,12 +67,16 @@ fn parallel<C: Scheme>(
         )
     };
 
-    // Include all proofs, batch verification and recovery with no originals.
+    // At 50 shards, raising the threshold from 16 to 17 doubles the FFT block size.
+    // The 250-shard round trip and the originals-only case use the same layout.
     for cfg in [config(16, 34), config(17, 33), config(83, 167)] {
         let k = cfg.minimum_shards.get();
         c.bench_function(&name("round_trip", &cfg), |b| {
             b.iter(|| {
+                // Time the sender's proof generation as part of the round trip.
                 let (root, shards) = C::encode(&cfg, data, strategy).unwrap();
+
+                // The receiver checks a batch of k parity shards and recovers all originals.
                 let parity: Vec<_> = (k..2 * k).map(|i| (i, &shards[usize::from(i)])).collect();
                 let checked: Vec<_> = C::check_many(&cfg, &root, &parity, strategy)
                     .into_iter()
@@ -84,6 +92,7 @@ fn parallel<C: Scheme>(
     c.bench_function(&name("originals", &cfg), |b| {
         b.iter_batched(
             || {
+                // Prepare fresh checked originals outside the timed decode.
                 let (root, shards) = C::encode(&cfg, data, strategy).unwrap();
                 let checked: Vec<_> = (0..cfg.minimum_shards.get())
                     .map(|i| C::check(&cfg, &root, i, &shards[usize::from(i)], strategy).unwrap())
@@ -97,6 +106,7 @@ fn parallel<C: Scheme>(
 }
 
 fn benchmark(c: &mut Criterion) {
+    // Vary payload size and shard count independently in the single-worker cases.
     let sizes: &[usize] = match Inputs::current() {
         Inputs::Smoke => &[1024],
         Inputs::Standard => &[1 << 20],

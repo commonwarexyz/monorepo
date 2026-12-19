@@ -798,9 +798,12 @@ mod tests {
     #[commonware_macros::test_group("miri")]
     #[test]
     fn gfni_affine() {
+        // Rotate the identity matrix by one more row for each group of eight bytes.
         let simd = EmulatedX86V4C;
         let input = core::array::from_fn(|i| (i as u8).wrapping_mul(37));
         let rows = core::array::from_fn(|i| 0x0102_0408_1020_4080u64.rotate_left(8 * i as u32));
+
+        // Rotating rows left rotates the bits of each result byte right, before the final XOR.
         let expected = core::array::from_fn(|i| input[i].rotate_right((i / 8) as u32) ^ 0x63);
         assert_eq!(simd.u8_gf_affine::<0x63>(input, rows), expected);
     }

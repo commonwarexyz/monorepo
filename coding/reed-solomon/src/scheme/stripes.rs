@@ -14,7 +14,7 @@ commonware_utils::thread_local_cache!(static WORKSPACE: Workspace);
 /// Target working set for combining a worker's writes to each output shard.
 const MAX_STRIPE_WORK_BYTES: usize = 2 * 1024 * 1024;
 
-/// A stride one cache line short of a page spreads adjacent rows across cache sets.
+/// A stride 64 bytes short of 4 KiB spreads adjacent rows across cache sets.
 const COPY_TILE_BYTES: usize = 4096 - CHUNK_BYTES;
 
 type Stripe<'a> = (Range<usize>, Vec<&'a mut [MaybeUninit<u8>]>);
@@ -28,6 +28,7 @@ type Stripe<'a> = (Range<usize>, Vec<&'a mut [MaybeUninit<u8>]>);
 /// output 1  [columns[0][1] | columns[1][1]]
 /// ```
 fn columns(shards: &mut [Vec<u8>], width: usize, ranges: Vec<Range<usize>>) -> Vec<Stripe<'_>> {
+    // Convert chunk ranges to byte ranges and give the final stripe any trailing bytes.
     let mut stripes: Vec<_> = ranges
         .into_iter()
         .map(|range| {
@@ -50,7 +51,7 @@ fn columns(shards: &mut [Vec<u8>], width: usize, ranges: Vec<Range<usize>>) -> V
             parts.push(
                 remaining
                     .split_off_mut(..range.len())
-                    .expect("stripe fits shard"),
+                    .expect("stripe must fit in the remaining shard"),
             );
         }
     }
@@ -81,8 +82,8 @@ fn write<S: Simd>(
     // Only the allocation is cached. The plan supplies all input positions and weights.
     let mut work = Cached::take(&WORKSPACE, || Ok(Workspace::default()), |_| Ok(()))?;
 
-    // The borrowed originals occupy the first outputs. Each copy fills a
-    // complete column and leaves only the recovery columns for the transform.
+    // Copies of borrowed originals come first. The transform fills the remaining outputs
+    // with parity during encoding and with all missing shards during recovery.
     let mut written = 0;
     let (originals, outputs) = parts.split_at_mut(copies.len());
     for (part, source) in originals.iter_mut().zip(copies) {
@@ -101,7 +102,7 @@ fn write<S: Simd>(
         for (part, (_, bytes)) in outputs.iter_mut().zip(output.shards()) {
             written += part
                 .split_off_mut(..bytes.len())
-                .expect("tile fits stripe")
+                .expect("tile must fit in the remaining stripe")
                 .write_copy_of_slice(bytes)
                 .len();
         }
@@ -121,6 +122,7 @@ impl<S: Simd, P: Strategy> Operation<S> for Stripes<'_, P> {
     type Output = Result<Vec<Vec<u8>>, Error>;
 
     fn portable(self, simd: S) -> Self::Output {
+        // The plan produces m missing shards in addition to any borrowed originals to copy.
         let Self {
             plan,
             inputs,
@@ -138,7 +140,7 @@ impl<S: Simd, P: Strategy> Operation<S> for Stripes<'_, P> {
         )?;
 
         // Check complete coverage before exposing any initialized bytes.
-        let total = count.checked_mul(width).expect("validated codeword size");
+        let total = count.checked_mul(width).expect("size must fit usize");
         assert_eq!(written.into_iter().sum::<usize>(), total);
         for shard in &mut shards {
             // SAFETY: Each write counts a disjoint prefix within the first

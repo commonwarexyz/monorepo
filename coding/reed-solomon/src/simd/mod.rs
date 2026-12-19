@@ -1,8 +1,8 @@
 //! Additive FFTs and interpolation on the backend selected for the plan.
 //!
-//! The butterfly loop reuses a coefficient across all columns of a shard.
-//! GFNI packs a chunk in one register. Portable GF(2^16) keeps the low and high
-//! bytes in separate registers, so the two loops use different register types.
+//! Each butterfly reuses one coefficient across all columns of a shard. GFNI holds
+//! a chunk in one register. The portable loop keeps low and high bytes in separate
+//! registers, so the transform selects the register type before entering the loop.
 
 use crate::{
     Plan,
@@ -53,12 +53,13 @@ impl Transform<'_> {
     }
 }
 
+/// Interpolate the originals and evaluate the polynomial on the parity blocks.
 #[inline(always)]
 fn encode<S: Simd, M: Multiply<S>>(simd: S, data: &mut [Chunk], stride: usize, layout: Layout) {
     let Layout { k, m, block, .. } = layout;
     let width = block * stride;
     if layout.high {
-        // The parity block makes the sum of all block interpolants zero.
+        // Multiple original blocks can feed one parity block. Pad the last block with zeros.
         data[k * stride..].fill([0; CHUNK_BYTES]);
         for (i, part) in data.chunks_exact_mut(width).enumerate() {
             fft::<S, M, true>(
@@ -70,7 +71,8 @@ fn encode<S: Simd, M: Multiply<S>>(simd: S, data: &mut [Chunk], stride: usize, l
             );
         }
 
-        // Sum each coefficient across blocks, then evaluate the parity block.
+        // All blocks, including parity, sum to zero in coefficient form.
+        // XOR the original blocks to obtain the parity coefficients.
         let (first, rest) = data.split_at_mut(width);
         for part in rest.chunks_exact(width) {
             xor(simd, first, part);
@@ -119,13 +121,14 @@ fn interpolate<S: Simd, M: Multiply<S>>(
     }
     fft::<S, M, true>(simd, source, stride, plan.start, plan.active.clone());
 
-    // All other blocks evaluate the same polynomial. Only the input
-    // block needs its derivative, and only when it contains an erasure.
+    // Copy the coefficients before the in-place transforms overwrite them.
     for dest in (0..data.len()).step_by(width) {
         if dest != start {
             data.copy_within(start..start + width, dest);
         }
     }
+
+    // Only the input block needs the derivative. Skip it entirely when every point is known.
     for (i, part) in data.chunks_exact_mut(width).enumerate() {
         let offset = i * block;
         if offset == plan.start {

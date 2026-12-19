@@ -6,9 +6,12 @@ use commonware_cryptography::reed_solomon::Encoder;
 use criterion::{Criterion, criterion_group};
 use std::hint::black_box;
 
+/// Time input loading and parity generation. Both encoders reuse scratch space
+/// and return borrowed parity. The timers exclude copying it into owned shards.
 fn benchmark(c: &mut Criterion) {
     for (k, m) in cases() {
         for &bytes in sizes() {
+            // Give both encoders the same shard boundaries and bytes.
             let data = input(k * bytes);
             let shards: Vec<_> = data.chunks_exact(bytes).collect();
             let name = |implementation| {
@@ -18,7 +21,7 @@ fn benchmark(c: &mut Criterion) {
                 )
             };
 
-            // Both encoders reuse their scratch allocation between iterations.
+            // Dropping the reference result resets the input count for the next round.
             let mut encoder = Encoder::new(k, m, bytes).unwrap();
             c.bench_function(&name("cryptography"), |b| {
                 b.iter(|| {
@@ -28,6 +31,8 @@ fn benchmark(c: &mut Criterion) {
                     black_box(encoder.encode().unwrap());
                 })
             });
+
+            // Build the plan once. Each application loads all k originals into the workspace.
             let plan = Plan::encode(k, m).unwrap();
             let mut work = Workspace::default();
             c.bench_function(&name("simd"), |b| {

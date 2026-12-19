@@ -32,6 +32,7 @@ impl<D: Digest> Shard<D> {
         Ok(())
     }
 
+    /// Bind the cached digest to its root and configuration only after verifying inclusion.
     pub(super) fn verify<H: Hasher<Digest = D>>(
         &self,
         config: &Config,
@@ -83,6 +84,7 @@ impl<D: Digest> Read for Shard<D> {
         reader: &mut impl Buf,
         (config, maximum): &Self::Cfg,
     ) -> Result<Self, commonware_codec::Error> {
+        // Limit the data to the widest allowed shard and the proof to one leaf's siblings.
         let bound = width(
             (*maximum).min(Widen::widen(u32::MAX)),
             config.minimum_shards.widen(),

@@ -9,9 +9,9 @@
 //! their size. Each 64-byte block holds 32 low bytes followed by 32 high bytes. A shorter
 //! final block splits into equal halves in the same order.
 //!
-//! With the default `std` feature, `ReedSolomon<H>` implements `commonware_coding::Scheme`
-//! for up to 65535 total shards, subject to the field limit. For the same counts and hasher,
-//! it produces the same serialized shards, proofs and commitment as `commonware_coding::ReedSolomon`.
+//! With the default `std` feature, `ReedSolomon<H>` implements `commonware_coding::Scheme` for up
+//! to 65535 shards, subject to the field limit. Given the same payload, counts and hasher, it
+//! matches the serialized shards, proofs and commitment of `commonware_coding::ReedSolomon`.
 //!
 //! # Example
 //!
@@ -58,7 +58,7 @@
 //!
 //! Each encoded shard owns its payload, so a queued shard keeps only its own bytes alive.
 //! Workers reuse a thread-local [Workspace] for the transform. Raw [Plan::apply] results
-//! borrow the caller's workspace instead. Neither path securely erases scratch memory.
+//! borrow the caller's workspace. Neither path securely erases scratch memory.
 
 #![doc(
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",

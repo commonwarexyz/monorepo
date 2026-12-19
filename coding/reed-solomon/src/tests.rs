@@ -33,6 +33,7 @@ fn samples(k: usize, width: usize) -> Vec<Vec<u8>> {
 // Both coefficient bytes contribute on the last recovery block.
 #[case::large(333, 667, 128)]
 fn wire(#[case] k: usize, #[case] m: usize, #[case] width: usize) {
+    // Use the reference encoder as the source of the expected parity bytes.
     let data = samples(k, width);
     let mut reference = Encoder::new(k, m, width).unwrap();
     for shard in &data {
@@ -40,15 +41,14 @@ fn wire(#[case] k: usize, #[case] m: usize, #[case] width: usize) {
     }
     let parity = reference.encode().unwrap();
 
-    // Compare the entire ordered output, including its cardinality.
+    // Parity starts at wire index k. Iterator equality checks order, bytes and count.
     let plan = Plan::encode(k, m).unwrap();
     let mut work = Workspace::default();
     let output = plan.apply(&data, &mut work).unwrap();
     assert!(output.eq((k..k + m).zip(parity.recovery_iter())));
 }
 
-/// Every threshold-sized subset reconstructs all other positions. Reverse
-/// the inputs so the plan must preserve caller order and sort only outputs.
+/// Every choice of k shards must reconstruct the remaining m shards in wire order.
 #[rstest]
 // A pair can occupy any one of four complete input blocks.
 #[case::pairs(2, 6)]
@@ -57,6 +57,7 @@ fn wire(#[case] k: usize, #[case] m: usize, #[case] width: usize) {
 // The parity block has one unused position.
 #[case::high(5, 3)]
 fn every_subset(#[case] k: usize, #[case] m: usize) {
+    // Keep the entire codeword as the expected result for every erasure pattern.
     let mut work = Workspace::default();
     let mut data = samples(k, 66);
     let encoder = Plan::encode(k, m).unwrap();
@@ -68,11 +69,14 @@ fn every_subset(#[case] k: usize, #[case] m: usize) {
             .collect::<Vec<_>>(),
     );
 
-    // The same scratch space holds every possible input pattern in succession.
+    // Each set bit marks a received shard. Reuse the workspace across all masks.
     for mask in (0u32..1 << (k + m)).filter(|mask| mask.count_ones() as usize == k) {
+        // Supply indices and bytes in reverse order to separate input order from wire order.
         let (known, missing): (Vec<_>, Vec<_>) = (0..k + m).partition(|&i| mask & (1 << i) != 0);
         let decoder = Plan::decode(k, m, known.iter().rev().copied()).unwrap();
         let inputs: Vec<_> = known.iter().rev().map(|&i| &data[i]).collect();
+
+        // The unset bits give the expected output indices in ascending order.
         let restored = decoder.apply(&inputs, &mut work).unwrap();
         assert!(restored.eq(missing.into_iter().map(|i| (i, data[i].as_slice()))));
     }
@@ -86,11 +90,12 @@ fn every_subset(#[case] k: usize, #[case] m: usize) {
 #[case::single(255, 1)]
 // The recovery domain starts on a 16-point boundary.
 #[case::aligned(16, 34)]
-// Here the rounded counts tie and the original count is smaller.
+// Equal block sizes and fewer originals place parity first.
 #[case::tie(9, 16)]
 // The recovery coefficients span both bytes.
 #[case::large(333, 667)]
 fn reuse(#[case] k: usize, #[case] m: usize) {
+    // Omit original zero so every width exercises recovery with the same plan.
     let mut indices: Vec<_> = (1..k + m).collect();
     indices.shuffle(&mut test_rng());
     indices.truncate(k);
@@ -100,6 +105,7 @@ fn reuse(#[case] k: usize, #[case] m: usize) {
     // Vary the live width across block boundaries without replacing the workspace.
     let mut work = Workspace::default();
     for width in [130, 2, 64, 66] {
+        // Retain the parity bytes before decoding overwrites the workspace.
         let mut data = samples(k, width);
         let parity: Vec<_> = encode
             .apply(&data, &mut work)
@@ -107,6 +113,8 @@ fn reuse(#[case] k: usize, #[case] m: usize) {
             .map(|(_, s)| s.to_vec())
             .collect();
         data.extend(parity);
+
+        // Check both the missing originals and the parity outside the chosen subset.
         let inputs: Vec<_> = indices.iter().map(|&i| &data[i]).collect();
         let restored = decode.apply(&inputs, &mut work).unwrap();
         assert_eq!(restored.len(), m);
@@ -134,12 +142,15 @@ fn reuse_after_larger_codeword() {
     assert!(output.eq((0..50).filter(|i| i % 3 != 0).map(|i| (i, zero))));
 }
 
-/// Validate the padded domain before allocating or rounding oversized counts.
+/// Both counts must be positive and the padded layout must fit the field.
 #[test]
 fn count_limits() {
+    // All three totals are 65536. Rounding the smaller side up adds a point in each uneven split.
     assert!(Plan::supports(32768, 32768));
     assert!(!Plan::supports(32767, 32769));
     assert!(!Plan::supports(32769, 32767));
+
+    // Reject extreme counts before rounding can overflow, in either argument order.
     assert!(!Plan::supports(usize::MAX, 1));
     assert!(!Plan::supports(1, usize::MAX));
     assert!(!Plan::supports(0, 1));
@@ -149,6 +160,7 @@ fn count_limits() {
 /// Malformed plans and inputs fail before they can expose workspace contents.
 #[test]
 fn invalid_inputs() {
+    // Reject duplicate and out-of-range indices even when the count is correct.
     assert_eq!(
         Plan::decode(2, 3, [1, 1]).unwrap_err(),
         Error::DuplicateIndex(1)
@@ -157,10 +169,12 @@ fn invalid_inputs() {
         Plan::decode(2, 3, [1, 5]).unwrap_err(),
         Error::InvalidIndex(5)
     );
+
+    // Reject too few indices and stop at the first surplus index even on an infinite input.
     assert_eq!(Plan::decode(2, 3, [1]).unwrap_err(), Error::InputCount(2));
     assert_eq!(Plan::decode(2, 3, 0..).unwrap_err(), Error::InputCount(2));
 
-    // Check the width and count contracts separately.
+    // A valid plan still needs exactly k inputs of equal, positive, whole-symbol width.
     let mut work = Workspace::default();
     let plan = Plan::encode(2, 3).unwrap();
     assert!(matches!(
@@ -181,8 +195,8 @@ fn invalid_inputs() {
     ));
 }
 
-/// At k = 1 every field point carries the same constant. Recover from the
-/// largest 16-bit index to exercise all Walsh layers and the final table entry.
+/// With one original the polynomial is constant. The last field point alone
+/// must recover the other 65535 positions through the full Walsh transform.
 #[test]
 fn last_field_point() {
     let mut work = Workspace::default();
@@ -195,6 +209,7 @@ fn last_field_point() {
 /// independent transforms split at chunk boundaries, including the final tail.
 #[test]
 fn wide_shards() {
+    // Leave one symbol after the final full chunk so recovery must rejoin a partial tile.
     let (k, m) = (17, 33);
     let width = 16 * 1024 + 2;
     let mut data = samples(k, width);
@@ -202,7 +217,7 @@ fn wide_shards() {
     let mut work = Workspace::default();
     let mut parity = vec![Vec::new(); m];
 
-    // Encode small tiles with an independent view of every input column.
+    // Build expected parity one 512-byte slice at a time, including the two-byte tail.
     for start in (0..width).step_by(512) {
         let end = (start + 512).min(width);
         let columns: Vec<_> = data.iter().map(|s| &s[start..end]).collect();
@@ -210,14 +225,18 @@ fn wide_shards() {
             parity[i - k].extend_from_slice(bytes);
         }
     }
+
+    // A single wide encode must preserve the concatenated bytes at every position.
     let wide = encoder.apply(&data, &mut work).unwrap();
     assert!(wide.eq((k..k + m).zip(parity.iter().map(Vec::as_slice))));
 
-    // Interleave known original and recovery positions across the entire domain.
+    // Every third position gives exactly 17 inputs spanning originals and parity.
     data.extend(parity);
     let indices: Vec<_> = (0..k + m).step_by(3).collect();
     let decoder = Plan::decode(k, m, indices.iter().copied()).unwrap();
     let inputs: Vec<_> = indices.iter().map(|&i| &data[i]).collect();
+
+    // Compare the joined recovery tiles with the missing full-width shards.
     let restored = decoder.apply(&inputs, &mut work).unwrap();
     assert!(
         restored.eq((0..k + m)
