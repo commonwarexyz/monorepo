@@ -60,24 +60,39 @@ fn superset(offset: u64, len: usize) -> Option<(u64, usize, usize)> {
 /// blob page, and the allocation is returned narrowed to the range. A caller that retains the
 /// bytes retains the whole allocation.
 ///
-/// `None` when the range must be read buffered instead: its superset ends beyond the largest
-/// signed file offset or no allocation holds it, the blob has no direct descriptor, or a read
-/// fails, reads nothing, or ends short of the range at a length that is not a multiple of a
-/// blob page. A read that ends short at such a multiple continues from there.
-pub(super) fn read_direct(file: &Shared, offset: u64, len: usize) -> Option<IoBufMut> {
+/// Returns `Ok(None)` when direct I/O is unavailable, the aligned range cannot be
+/// represented or a short read cannot continue at a page boundary. Other read errors
+/// reach the caller.
+pub(super) fn read_direct(
+    file: &Shared,
+    offset: u64,
+    len: usize,
+) -> Result<Option<IoBufMut>, Error> {
+    // The aligned range can exceed the allocation or file limit even when the request fits.
     let block: usize = Widen::widen(BLOB_PAGE_SIZE);
-    let (aligned_offset, skip, aligned_len) = superset(offset, len)?;
+    let Some((aligned_offset, skip, aligned_len)) = superset(offset, len) else {
+        return Ok(None);
+    };
     let end = skip + len;
-    aligned_offset
+    if aligned_offset
         .checked_add(Widen::widen(aligned_len))
-        .filter(|superset_end| *superset_end <= i64::MAX as u64)?;
-    let direct = direct(file)?;
-    let mut buf = IoBufMut::try_with_alignment(aligned_len, NZUsize!(block))?;
+        .is_none_or(|superset_end| superset_end > i64::MAX as u64)
+    {
+        return Ok(None);
+    }
+    let Some(direct) = direct(file) else {
+        return Ok(None);
+    };
+    let Some(mut buf) = IoBufMut::try_with_alignment(aligned_len, NZUsize!(block)) else {
+        return Ok(None);
+    };
 
     // Only the kernel writes the allocation, and only the bytes it reported become readable.
     let mut filled = 0;
     while filled < end {
-        let position = libc::off_t::try_from(aligned_offset + Widen::widen(filled)).ok()?;
+        let Ok(position) = libc::off_t::try_from(aligned_offset + Widen::widen(filled)) else {
+            return Ok(None);
+        };
         // SAFETY: `filled < end <= aligned_len`, so the `aligned_len - filled` bytes at
         // `filled` lie within the allocation. This call owns the allocation, and nothing else
         // accesses it until the read returns.
@@ -90,22 +105,24 @@ pub(super) fn read_direct(file: &Shared, offset: u64, len: usize) -> Option<IoBu
             )
         };
         if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS) => return Ok(None),
+                _ => return Err(err.into()),
             }
-            return None;
         }
         let n = n as usize;
         filled += n;
         if filled < end && (n == 0 || !n.is_multiple_of(block)) {
-            return None;
+            return Ok(None);
         }
     }
 
     // SAFETY: the kernel initialized the first `filled >= end` bytes of the allocation.
     unsafe { buf.set_len(end) };
     buf.advance(skip);
-    Some(buf)
+    Ok(Some(buf))
 }
 
 /// Kernel ABI (`struct iocb`, little-endian layout).
@@ -371,11 +388,17 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
     // buffer directly. Keep small results from retaining a whole page.
     if let [read] = reads.as_slice()
         && read.len >= Widen::widen(BLOB_PAGE_SIZE)
-        && let Some(buf) = read_direct(file, read.offset, read.len)
     {
-        #[cfg(test)]
-        file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
-        let _ = tx.send(Ok((read.index, buf.into())));
+        let item = match read_direct(file, read.offset, read.len) {
+            Ok(Some(buf)) => {
+                #[cfg(test)]
+                file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
+                Ok((read.index, buf.into()))
+            }
+            Ok(None) => read_positioned(file, read),
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(item);
         return;
     }
 
@@ -774,7 +797,7 @@ mod tests {
         let served = |blob: &Blob, offset: u64, len: usize| {
             let attempts = if cfg!(miri) { 64 } else { 1 };
             (0..attempts)
-                .find_map(|_| read_direct(&blob.shared, offset, len))
+                .find_map(|_| read_direct(&blob.shared, offset, len).unwrap())
                 .expect("the file must serve the range")
         };
 
@@ -798,14 +821,22 @@ mod tests {
             (0, usize::MAX - 10),
             (i64::MAX as u64 - 10, 1),
         ] {
-            assert!(read_direct(&unaligned.shared, offset, len).is_none());
+            assert!(
+                read_direct(&unaligned.shared, offset, len)
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         // A file ending at a block boundary ends a longer read short there, and continuing reads
         // nothing, so that range is left to a buffered read. A range whose superset ends at the
         // file's end is served.
         let aligned = open(b"aligned", 2 * block);
-        assert!(read_direct(&aligned.shared, 100, 2 * block).is_none());
+        assert!(
+            read_direct(&aligned.shared, 100, 2 * block)
+                .unwrap()
+                .is_none()
+        );
         let buf = served(&aligned, 100, block);
         assert_eq!(buf.as_ref(), &data[100..100 + block]);
 
