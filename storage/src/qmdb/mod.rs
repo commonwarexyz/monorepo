@@ -338,22 +338,22 @@ where
     F: Family,
     R: Contiguous<Item: Committable<F>>,
 {
-    // The commit can still be readable after the first requested operation was pruned.
     let bounds = reader.bounds();
     if *size > bounds.end {
         return Err(MerkleError::RangeOutOfBounds(size).into());
     }
-    if size == 0 {
-        return Err(Error::NotCommitBoundary(size));
-    }
-    if start >= size {
-        return Err(MerkleError::RangeOutOfBounds(start).into());
-    }
-    if *start < bounds.start {
-        return Err(JournalError::ItemPruned(*start).into());
+
+    // Only a retained boundary needs a read. Reject an invalid start before issuing it.
+    if *size > bounds.start {
+        if start >= size {
+            return Err(MerkleError::RangeOutOfBounds(start).into());
+        }
+        if *start < bounds.start {
+            return Err(JournalError::ItemPruned(*start).into());
+        }
     }
 
-    // Only the retained operation can confirm that the size is a commit boundary.
+    // An empty or pruned boundary determines the error regardless of the requested start.
     let floor = commit_floor_at(reader, size)
         .await?
         .ok_or(Error::NotCommitBoundary(size))?;
