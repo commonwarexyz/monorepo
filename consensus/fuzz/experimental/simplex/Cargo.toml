@@ -163,6 +163,14 @@ bench = false
 required-features = ["twins"]
 
 [[bin]]
+name = "exp_simplex_cert_mock_attributable_twins_campaign_audit"
+path = "fuzz_targets/exp_simplex_cert_mock_attributable_twins_campaign_audit.rs"
+test = false
+doc = false
+bench = false
+required-features = ["twins"]
+
+[[bin]]
 name = "exp_simplex_cert_mock"
 path = "fuzz_targets/exp_simplex_cert_mock.rs"
 test = false
@@ -237,6 +245,14 @@ required-features = ["base"]
 [[bin]]
 name = "exp_simplex_cert_mock_audit"
 path = "fuzz_targets/exp_simplex_cert_mock_audit.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
+name = "exp_simplex_cert_mock_attributable_audit"
+path = "fuzz_targets/exp_simplex_cert_mock_attributable_audit.rs"
 test = false
 doc = false
 bench = false

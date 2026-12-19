@@ -59,7 +59,7 @@ use commonware_consensus_fuzz_core::{
 };
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus_fuzz_core::{
-    SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
     SimplexCertificateMockByzantineFirstLeader, SimplexCertificateMockCustomRoundRobin,
 };
 use commonware_cryptography::{Sha256, certificate::Verifier, sha256::Digest as Sha256Digest};
@@ -6879,6 +6879,37 @@ mod tests {
         assert!(checked_as_quiet(&quiet, false));
     }
 
+    /// The runs of the two attributable audit targets end in the same auditor
+    /// state when they run again: an audited Standard run with its Disrupter
+    /// and an audited Twins campaign.
+    #[test]
+    fn attributable_audit_runs_are_reproducible() {
+        type P = simplex::SimplexCertificateMockAttributable;
+        let input = test_input(SEED, 3, TermLength::ONE);
+        let audited = || {
+            let run = run_audited_standard_once_with::<P>(input.clone(), None, None);
+            assert!(run.valid, "audit run was not checked");
+            run.auditor
+        };
+        let twins = || {
+            twin_config::observe::start();
+            let _ = run_twins::<P>(
+                input.clone(),
+                TwinsRole::Campaign,
+                false,
+                false,
+                true,
+                None,
+                None,
+            );
+            twin_config::observe::take()
+                .auditor
+                .expect("a Twins run records its end state")
+        };
+        assert_eq!(audited(), audited());
+        assert_eq!(twins(), twins());
+    }
+
     /// An empty plan, and a plan with class 0 on every pair and no spell, run
     /// exactly as the plain run does.
     #[test]
@@ -7587,6 +7618,22 @@ mod tests {
             assert_acted(disrupter::ACTOR, || {
                 fuzz_audit::<SimplexCertificateMock>(input)
             });
+        }
+
+        #[test]
+        fn simplex_cert_mock_attributable_audit() {
+            let mut input = smoke_input(SEED);
+            // As in `simplex_cert_mock_audit`, a leading byte that is not a
+            // multiple of four keeps the Disrupter.
+            input.raw_bytes[0] = 1;
+            fuzz_audit::<SimplexCertificateMockAttributable>(input);
+        }
+
+        #[test]
+        fn simplex_cert_mock_attributable_twins_campaign_audit() {
+            fuzz_twins_audit::<SimplexCertificateMockAttributable, TwinsCampaign>(smoke_input(
+                SEED,
+            ));
         }
 
         #[test]

@@ -78,7 +78,7 @@ use commonware_utils::{
 };
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
-    SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
     SimplexCertificateMockByzantineFirstLeader, SimplexCertificateMockCustomRoundRobin,
 };
 use std::{
