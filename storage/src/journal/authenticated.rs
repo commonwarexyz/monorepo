@@ -93,6 +93,15 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
+impl<F: Family> crate::settle::StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+        }
+    }
+}
+
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 
@@ -1339,7 +1348,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -1348,7 +1357,7 @@ where
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch_dense(&positions[first..])
@@ -1634,6 +1643,15 @@ where
         items
     }
 
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<F, R, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,
@@ -1915,6 +1933,7 @@ mod tests {
         qmdb::{
             any::operation::{Unordered as Op, update::Unordered as Update},
             operation::Committable,
+            sync::{Request, Source as _},
             value::FixedEncoding,
         },
         utils::{
@@ -3589,10 +3608,82 @@ mod tests {
             assert_eq!(journal.bounds().start, 20);
             cache.clear();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[14]).await;
+            journal.prefetch(&[14]).await.unwrap();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[21]).await;
+            journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/issues/6105.
+    ///
+    /// Prefetching through a snapshot warms the positions it holds and skips those below its
+    /// start, as prefetching through its journal does.
+    #[test]
+    fn issue_6105_regression() {
+        deterministic::Runner::default().start(|context| async move {
+            // Import operations from 20 onward. Until the import records its boundary, the
+            // operation journal keeps the operations below it readable.
+            let suffix = "prefetch-snapshot";
+            let cfg = journal_config(suffix);
+            let cache = cfg.page_cache.clone();
+            let merkle = merkle_config(suffix);
+            let mut source = TestJournal::<mmr::Family>::new(
+                context.child("source"),
+                merkle.clone(),
+                cfg,
+                |op: &TestOp<mmr::Family>| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..50 {
+                (source, _) = source.append(&create_operation(i)).await.unwrap();
+            }
+            let source = source.sync().await.unwrap();
+            let start = Location::new(20);
+            let pins = source.pinned_nodes_at(start).await.unwrap();
+            let Journal {
+                journal: ops,
+                frontier,
+                hasher,
+                ..
+            } = source;
+            drop(frontier);
+            let journal = TestJournal::<mmr::Family>::from_components(
+                context.child("import"),
+                &merkle,
+                ops,
+                hasher,
+                start,
+                pins,
+                NZU64!(7),
+            )
+            .await
+            .unwrap();
+
+            // Prefetch through a snapshot, from a cold cache.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            assert_eq!(snapshot.journal.bounds().start, 0);
+            assert_eq!(snapshot.bounds().start, 20);
+            cache.clear();
+            let positions = [14, 21, 28, 35];
+            assert!(
+                snapshot
+                    .journal
+                    .try_read_many_sync(&positions)
+                    .iter()
+                    .all(Option::is_none)
+            );
+            snapshot.prefetch(&positions).await.unwrap();
+
+            // Positions the snapshot holds are served from the cache. The one below its start is
+            // not read.
+            let served = snapshot.journal.try_read_many_sync(&positions);
+            assert!(served[0].is_none());
+            assert!(served[1..].iter().all(Option::is_some));
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
@@ -3697,6 +3788,54 @@ mod tests {
         // An import above the durable range must leave the existing state recoverable.
         deterministic::Runner::default()
             .start(|context| from_components_rejects_outside_bounds::<mmb::Family>(context, false));
+    }
+
+    /// A pruned sync request must not read the retained commit to discover its floor.
+    #[test]
+    fn pruned_request_skips_commit_read() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seal a blob of seven operations with a commit in the last slot.
+            let (context, reads) = RecordingContext::new(context);
+            let config = journal_config("pruned-request");
+            let cache = config.page_cache.clone();
+            let mut journal = RecordingTestJournal::<mmr::Family>::new(
+                context,
+                merkle_config("pruned-request"),
+                config,
+                |op| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..6 {
+                (journal, _) = journal.append(&create_operation(i)).await.unwrap();
+            }
+            let floor = Location::new(3);
+            (journal, _) = journal.append(&TestOp::Commit(None, floor)).await.unwrap();
+            let size = journal.size();
+            (journal, _) = journal.append(&create_operation(7)).await.unwrap();
+            let (journal, _) = journal.prune(floor).await.unwrap();
+            let (_journal, snapshot) = journal.snapshot().await.unwrap();
+
+            // Move just below the retained range with a cold cache.
+            cache.clear();
+            reads.clear();
+            assert!(snapshot.try_read_sync(*size - 1).is_none());
+            let request = |start| Request::Operations {
+                size,
+                start,
+                max_ops: NZU64!(1),
+            };
+            assert!(matches!(
+                snapshot.serve(request(floor - 1)).await,
+                Err(crate::qmdb::Error::Journal(JournalError::ItemPruned(2)))
+            ));
+            assert!(reads.snapshot().reads.is_empty());
+
+            // The same commit is readable at the floor and requires a backing read.
+            snapshot.serve(request(floor)).await.unwrap();
+            assert!(!reads.snapshot().reads.is_empty());
+        });
     }
 
     /// A prune that stays within the oldest blob raises the boundary and writes no frontier.

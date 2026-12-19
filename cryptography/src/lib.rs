@@ -275,8 +275,11 @@ commonware_macros::stability_scope!(BETA {
             F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync;
     }
 
-    /// Specializes the [commonware_utils::Array] trait with the Copy trait for cryptographic digests
-    /// (which should be cheap to clone).
+    /// A fixed-width cryptographic digest.
+    ///
+    /// For every value, including [`Self::EMPTY`], `AsRef<[u8]>` and `Deref` must agree and
+    /// expose exactly [`SIZE`](commonware_codec::FixedSize::SIZE) bytes. The codec may change
+    /// the representation while preserving that length.
     ///
     /// # Warning
     ///

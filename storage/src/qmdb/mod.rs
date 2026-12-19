@@ -109,7 +109,7 @@ use crate::{
         contiguous::Contiguous,
     },
     merkle::{
-        Bagging, Family, Location,
+        Bagging, Error as MerkleError, Family, Location,
         hasher::{Hasher as MerkleHasher, Standard as StandardHasher},
     },
     qmdb::operation::Committable,
@@ -328,15 +328,32 @@ where
         .ok_or(Error::HistoricalFloorPruned(size))
 }
 
-/// Compute the inactive peak count for a proof at the requested commit boundary.
+/// Check the proof range before reading the commit that determines the inactive peaks.
 pub(crate) async fn inactive_peaks_at<F, R>(
     reader: &R,
     size: Location<F>,
+    start: Location<F>,
 ) -> Result<usize, Error<F>>
 where
     F: Family,
     R: Contiguous<Item: Committable<F>>,
 {
+    let bounds = reader.bounds();
+    if *size > bounds.end {
+        return Err(MerkleError::RangeOutOfBounds(size).into());
+    }
+
+    // Only a retained boundary needs a read. Reject an invalid start before issuing it.
+    if *size > bounds.start {
+        if start >= size {
+            return Err(MerkleError::RangeOutOfBounds(start).into());
+        }
+        if *start < bounds.start {
+            return Err(JournalError::ItemPruned(*start).into());
+        }
+    }
+
+    // An empty or pruned boundary determines the error regardless of the requested start.
     let floor = commit_floor_at(reader, size)
         .await?
         .ok_or(Error::NotCommitBoundary(size))?;
@@ -460,6 +477,40 @@ pub enum Error<F: Family> {
     HistoricalFloorPruned(Location<F>),
 }
 
+impl<F: Family> crate::settle::StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+}
+
+impl<F: Family> Error<F> {
+    /// Whether a sync source lacks the requested range, commit or witness.
+    ///
+    /// A retained operation can turn out not to be a commit. Reading it successfully
+    /// distinguishes that refusal from a storage failure.
+    pub const fn is_absent(&self) -> bool {
+        matches!(
+            self,
+            Self::OperationPruned(_)
+                | Self::NotCommitBoundary(_)
+                | Self::HistoricalFloorPruned(_)
+                | Self::Journal(JournalError::ItemPruned(_) | JournalError::ItemOutOfRange(_))
+                | Self::Merkle(
+                    MerkleError::RangeOutOfBounds(_)
+                        | MerkleError::LocationOverflow(_)
+                        | MerkleError::ElementPruned(_)
+                        | MerkleError::Empty
+                )
+        )
+    }
+}
+
 impl<F: Family> From<authenticated::Error<F>> for Error<F> {
     fn from(e: authenticated::Error<F>) -> Self {
         match e {
@@ -475,6 +526,7 @@ impl<F: Family> From<authenticated::Error<F>> for Error<F> {
 /// # Panics
 ///
 /// Panics if `key` is not found in the index or if `old_loc` is not found in the cursor.
+#[inline]
 fn update_known_loc<F: Family, I: Index<Value = Location<F>>>(
     index: &mut I,
     key: &[u8],

@@ -1,7 +1,7 @@
 use crate::{
     Heightable,
     simplex::{
-        marshal::store::{BlockReader, Blocks, CertificateReader, Certificates},
+        marshal::store::{BlockReader, Blocks, CertificateReader, Certificates, StorageError},
         types::Finalization,
     },
     types::Height,
@@ -395,6 +395,8 @@ pub(crate) struct Controls {
     pub(crate) block_lookup: Gate,
     /// Fails the next reader `get`.
     pub(crate) fail_read: Arc<AtomicBool>,
+    /// Interrupts the next reader `get` as a runtime shutdown does.
+    pub(crate) close_read: Arc<AtomicBool>,
     /// Counts the reader `get` calls.
     pub(crate) reads: Arc<AtomicUsize>,
     /// Counts the readers that are alive.
@@ -427,8 +429,20 @@ impl<T> Held<T> {
 pub(crate) enum ReadError<E: Error> {
     #[error("injected read failure")]
     Injected,
+    #[error("injected shutdown")]
+    Closed,
     #[error(transparent)]
     Store(E),
+}
+
+impl<E: StorageError> StorageError for ReadError<E> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Injected => false,
+            Self::Closed => true,
+            Self::Store(err) => err.is_closed_or_aborted(),
+        }
+    }
 }
 
 /// Reads through a [`Held`] store's reader under its [`Controls`].
@@ -443,10 +457,13 @@ impl<R> HeldReader<R> {
         Self { inner, controls }
     }
 
-    /// Takes the injected failure, if one is armed.
+    /// Takes the injected failure or shutdown, if one is armed.
     fn fail<E: Error>(&self) -> Result<(), ReadError<E>> {
         if self.controls.fail_read.swap(false, Ordering::AcqRel) {
             return Err(ReadError::Injected);
+        }
+        if self.controls.close_read.swap(false, Ordering::AcqRel) {
+            return Err(ReadError::Closed);
         }
         Ok(())
     }

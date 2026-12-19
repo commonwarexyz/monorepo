@@ -319,10 +319,13 @@ where
                 return;
             };
             let mut flush = std::pin::pin!(barrier.durable());
-            let Some(durable) = until_stopped(context, &mut flush).await else {
+            let durable = select! {
                 // Shutdown cancels the acknowledgements but cannot hide a ready failure.
-                let _ = flush.now_or_never();
-                return;
+                _ = context.stopped() => {
+                    let _ = flush.now_or_never();
+                    return;
+                },
+                durable = &mut flush => durable,
             };
             if !durable {
                 return;
@@ -611,7 +614,9 @@ mod tests {
                     application: TestApp::default(),
                     provider: (),
                     marshal,
-                    plan: SyncPlan::init(context.child("plan"), "syncing-test", ()).await,
+                    plan: SyncPlan::init(context.child("plan"), "syncing-test", ())
+                        .await
+                        .unwrap(),
                     syncer: syncer::Mailbox::new(syncer_sender),
                     deferred_verifications: Vec::new(),
                     database_subscribers: Vec::new(),
@@ -882,7 +887,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -928,7 +934,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), None);
         });
     }
@@ -985,7 +992,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), None);
         });
     }
@@ -1055,7 +1063,12 @@ mod tests {
             // Start syncing from block 1.
             let (mut harness, _mailbox, mut coordinator, completion) =
                 TestHarness::new_syncing(context.child("harness"), marshal.mailbox.clone()).await;
-            harness.syncing.plan = harness.syncing.plan.set_floor(first_finalization).await;
+            harness.syncing.plan = harness
+                .syncing
+                .plan
+                .set_floor(first_finalization)
+                .await
+                .unwrap();
             assert!(harness.syncing.plan.floor().is_some());
 
             // The interrupted sync has a recoverable artifact at 1, but has not recorded Complete.
@@ -1157,7 +1170,8 @@ mod tests {
                     "syncing-test",
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 assert!(plan.floor().is_some());
                 assert_eq!(plan.completed(), None);
                 restarted.abort().await;
@@ -1315,7 +1329,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1352,7 +1367,12 @@ mod tests {
             };
             let (mut harness, mut mailbox, _syncer_receiver, completion) =
                 TestHarness::new_syncing_on(syncing_context, marshal).await;
-            harness.syncing.plan = harness.syncing.plan.set_floor(initial.clone()).await;
+            harness.syncing.plan = harness
+                .syncing
+                .plan
+                .set_floor(initial.clone())
+                .await
+                .unwrap();
             let actor = context
                 .child("syncing_actor")
                 .spawn(move |_| harness.syncing.run());
@@ -1412,7 +1432,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), Some(Height::new(9)));
         });
     }
@@ -1457,7 +1478,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(reopened.completed(), Some(Height::new(10)));
         });
     }
@@ -1484,7 +1506,12 @@ mod tests {
             .await;
             let (mut harness, _mailbox, mut syncer_receiver, _completion) =
                 TestHarness::new_syncing(context.child("harness"), marshal).await;
-            harness.syncing.plan = harness.syncing.plan.set_floor(initial.clone()).await;
+            harness.syncing.plan = harness
+                .syncing
+                .plan
+                .set_floor(initial.clone())
+                .await
+                .unwrap();
             let harness = harness
                 .advance_full_ack_window(&context, &mut syncer_receiver)
                 .await;
@@ -1498,7 +1525,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
                 plan.should_sync(false),
                 "an interrupted sync must restart peer state sync",
@@ -1528,7 +1556,12 @@ mod tests {
             let marshal = harness_marshal(context.child("marshal"), NZUsize!(1)).await;
             let (mut harness, mut mailbox, syncer, completion) =
                 TestHarness::new_syncing(context.child("state"), marshal).await;
-            harness.syncing.plan = harness.syncing.plan.set_floor(selected.clone()).await;
+            harness.syncing.plan = harness
+                .syncing
+                .plan
+                .set_floor(selected.clone())
+                .await
+                .unwrap();
             let one = TestBlock::child(&TestBlock::new(0, 0), 1);
             let two = digested(TestBlock::child(&one, 2));
 
@@ -1561,7 +1594,8 @@ mod tests {
                 "syncing-test",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(plan.floor(), Some(&selected));
         });
     }
@@ -1588,7 +1622,12 @@ mod tests {
             .await;
             let (mut harness, _mailbox, mut syncer_receiver, _completion) =
                 TestHarness::new_syncing(context.child("harness"), marshal).await;
-            harness.syncing.plan = harness.syncing.plan.set_floor(initial.clone()).await;
+            harness.syncing.plan = harness
+                .syncing
+                .plan
+                .set_floor(initial.clone())
+                .await
+                .unwrap();
 
             let (acknowledgement, mut waiter) = Exact::handle();
             let process = context

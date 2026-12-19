@@ -21,7 +21,7 @@
 
 use super::{
     Closed, InitError, ManagedDb, Merkleized as MerkleizedTrait, Reader, StateSyncDb,
-    SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
+    SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, describe, validate_initialization,
 };
 use commonware_cryptography::Digest;
 use commonware_runtime::Handle;
@@ -32,6 +32,7 @@ use commonware_storage::{
         chain::Bounds,
         sync::{self, MerkleizedBatch as _},
     },
+    settle::{StorageError, settle},
 };
 use commonware_utils::channel::{mpsc, ring};
 use std::{future::Future, ops::Deref, sync::Arc};
@@ -92,12 +93,13 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     ) -> impl Future<Output = Result<(Self, Self::Snapshot), Error<Self::Family>>> + Send;
 
     /// Warm what a child of `batch` reads to raise the inactivity floor (see
-    /// [`ManagedDb::prefetch_floor`]). The default implementation reads nothing.
+    /// [`ManagedDb::prefetch_floor`]), returning a failure if a read failed. The default
+    /// implementation reads nothing.
     fn prefetch_floor(
         &self,
         _batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send + 'static {
+        async { Ok(()) }
     }
 }
 
@@ -253,7 +255,11 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     }
 
     fn prefetch_floor(&self, batch: &Merkleized<D>) -> impl Future<Output = ()> + Send + 'static {
-        Qmdb::prefetch_floor(self, &batch.inner)
+        let prefetch = Qmdb::prefetch_floor(self, &batch.inner);
+        async move {
+            let operation = describe::<D>("database prefetch failed", None);
+            let _ = settle(prefetch.await, operation);
+        }
     }
 
     fn sync_target(&self) -> Self::SyncTarget {
@@ -264,7 +270,7 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
 impl<D, R> StateSyncDb<D::Context, R> for D
 where
     D: Qmdb,
-    R: sync::SourceFor<D>,
+    R: sync::SourceFor<D, Error: StorageError>,
 {
     type SyncError = sync::Error<D::Family, R::Error, D::Digest>;
 
@@ -291,5 +297,12 @@ where
             reached_target_tx: reached_target,
         })
         .await
+    }
+
+    fn finish_closed(err: &Self::SyncError) -> bool {
+        matches!(
+            err,
+            sync::Error::Engine(sync::EngineError::FinishChannelClosed)
+        )
     }
 }

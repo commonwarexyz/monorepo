@@ -10,7 +10,7 @@
 //!     | <------------------------------------------- +-------------+
 //!     |                                                    ^
 //!     |   every other message, and lookups                 | forwarded peer
-//!     v   the reader task did not answer                   | requests
+//!     v   the reader deferred                              | requests
 //!  +-------+                                               |
 //!  | actor | ----------------------------------------------+
 //!  +-------+ --> stores (the only writer)
@@ -18,10 +18,9 @@
 //!
 //! # Lookups
 //!
-//! A local lookup by height falls back to the actor on a miss, a read error, reader shutdown or a
-//! pending floor. Dropping the reply tells the mailbox to enqueue the lookup behind the caller's
-//! earlier messages. The actor's mailbox can drop an overflowed lookup below a queued prune. The
-//! caller then receives `None`.
+//! A miss (`Ok(None)`) or a pending floor sends the lookup to the actor behind earlier messages.
+//! A dropped reply ends the lookup without a retry. The actor's mailbox can drop an overflowed
+//! lookup below a queued prune.
 //!
 //! Each store publishes its own prune. A read that already selected a section can still return a
 //! height the prune removes. Concurrent reads of a cold page can share one fetch.
@@ -60,8 +59,7 @@
 //! readable even if the actor prunes them while the request waits in the queue.
 //!
 //! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
-//! limit, even during a floor update. A miss lets the peer retry. The reader logs and counts a
-//! failure once per request, even if both reads fail.
+//! limit, even during a floor update. A miss or an interrupted read drops the reply.
 //!
 //! # Cancellation
 //!
@@ -85,20 +83,16 @@ use commonware_cryptography::{Digestible, certificate::Verifier};
 use commonware_macros::select_loop;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    ContextCell, Handle, Metrics, Spawner, spawn_cell,
-    telemetry::{
-        metrics::{Counter, MetricsExt as _},
-        traces::TracedExt as _,
-    },
+    ContextCell, Handle, Metrics, Spawner, spawn_cell, telemetry::traces::TracedExt as _,
 };
+use commonware_storage::settle::{Shutdown, settle};
 use commonware_utils::{
-    BoxedError,
     channel::{fallible::OneshotExt as _, oneshot},
     futures::Pool,
 };
 use futures::{future::BoxFuture, join};
 use std::{collections::VecDeque, future::Future};
-use tracing::{Instrument as _, Span, debug, debug_span, warn};
+use tracing::{Instrument as _, Span, debug, debug_span};
 
 /// Messages sent to the [Reader].
 pub(crate) enum Message<S: Verifier, V: Variant> {
@@ -108,8 +102,8 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         span: Span,
         /// The height to look up.
         height: Height,
-        /// A channel that receives a hit and is dropped otherwise.
-        response: oneshot::Sender<(Height, <V::Block as Digestible>::Digest)>,
+        /// A hit answers the lookup. A miss defers to the actor.
+        response: oneshot::Sender<Option<(Height, <V::Block as Digestible>::Digest)>>,
     },
     /// A request for the finalized block at a height.
     GetBlock {
@@ -117,8 +111,8 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         span: Span,
         /// The height to look up.
         height: Height,
-        /// A channel that receives a hit and is dropped otherwise.
-        response: oneshot::Sender<V::Block>,
+        /// A hit answers the lookup. A miss defers to the actor.
+        response: oneshot::Sender<Option<V::Block>>,
     },
     /// A request for the finalization at a height.
     GetFinalization {
@@ -126,8 +120,8 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         span: Span,
         /// The height to look up.
         height: Height,
-        /// A channel that receives a hit and is dropped otherwise.
-        response: oneshot::Sender<Finalization<S, V::Commitment>>,
+        /// A hit answers the lookup. A miss defers to the actor.
+        response: oneshot::Sender<Option<Finalization<S, V::Commitment>>>,
     },
     /// A floor request is about to be sent to the actor.
     FloorStarted,
@@ -141,7 +135,7 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
         /// The span carried with this request.
         span: Span,
         /// Reads the selected records and encodes a matching reply.
-        read: BoxFuture<'static, Result<Option<Bytes>, BoxedError>>,
+        read: BoxFuture<'static, Result<Option<Bytes>, Shutdown>>,
         /// A channel that receives the encoded response and is dropped otherwise.
         response: oneshot::Sender<Bytes>,
     },
@@ -165,7 +159,6 @@ impl<S: Verifier, V: Variant> Policy for Message<S, V> {
     }
 }
 
-/// The stores' readers and the counter of failed peer requests.
 struct Readers<C, B, T> {
     // Reads finalizations by height
     finalizations: C,
@@ -173,9 +166,6 @@ struct Readers<C, B, T> {
     blocks: B,
     // Strategy for restoring blocks
     strategy: T,
-
-    // Peer requests whose read failed
-    failed: Counter,
 }
 
 /// The [actor's](super::Actor) child task for local and peer reads.
@@ -192,7 +182,7 @@ where
     // Mailbox
     mailbox: mailbox::Receiver<Message<C::Verifier, V>>,
 
-    // Readers and counter shared by the reads in flight
+    // Readers shared by the reads in flight
     readers: Readers<C, B, T>,
 }
 
@@ -205,16 +195,13 @@ where
     T: Strategy,
 {
     /// Create a new reader task over the stores' readers.
-    pub(super) fn new(
+    pub(super) const fn new(
         context: E,
         mailbox: mailbox::Receiver<Message<C::Verifier, V>>,
         finalizations: C,
         blocks: B,
         strategy: T,
     ) -> Self {
-        // Create metrics
-        let failed = context.counter("failed", "Peer requests whose read failed");
-
         Self {
             context: ContextCell::new(context),
             mailbox,
@@ -222,7 +209,6 @@ where
                 finalizations,
                 blocks,
                 strategy,
-                failed,
             },
         }
     }
@@ -279,6 +265,7 @@ where
     ) where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
     {
+        let defer = *pending_floors > 0;
         let lookup = |operation: &'static str, span: &Span, height: Height| {
             debug_span!(
                 parent: span,
@@ -317,28 +304,25 @@ where
                 response,
             } => {
                 let span = debug_span!(parent: &span, "marshal.reader.serve");
-                let read = async move {
-                    match read.await {
-                        Ok(reply) => reply,
-                        Err(err) => {
-                            self.failed.inc();
-                            warn!(?err, "prepared peer read failed");
-                            None
+                reads.push(
+                    async move {
+                        if !response.is_closed()
+                            && let Ok(Some(bytes)) = read.await
+                        {
+                            response.send_lossy(bytes);
                         }
                     }
-                };
-                reads.push(answer(response, read).instrument(span));
+                    .instrument(span),
+                );
             }
 
-            // Only local lookups fall back to the actor.
-            _ if *pending_floors > 0 => {}
             Message::GetInfo {
                 span,
                 height,
                 response,
             } => {
                 let span = lookup("get_info", &span, height);
-                reads.push(answer(response, self.get_info::<V>(height)).instrument(span));
+                reads.push(answer(defer, response, self.get_info::<V>(height)).instrument(span));
             }
             Message::GetBlock {
                 span,
@@ -346,7 +330,7 @@ where
                 response,
             } => {
                 let span = lookup("get_block", &span, height);
-                reads.push(answer(response, self.get_block::<V>(height)).instrument(span));
+                reads.push(answer(defer, response, self.get_block::<V>(height)).instrument(span));
             }
             Message::GetFinalization {
                 span,
@@ -354,71 +338,52 @@ where
                 response,
             } => {
                 let span = lookup("get_finalization", &span, height);
-                reads.push(answer(response, self.get_finalization(height)).instrument(span));
+                reads.push(answer(defer, response, self.get_finalization(height)).instrument(span));
             }
         }
     }
 
-    /// Reads the finalization at `height`. A failed read is logged and reported as a miss.
     async fn get_finalization(
         &self,
         height: Height,
-    ) -> Option<Finalization<C::Verifier, C::Commitment>> {
-        match self.finalizations.get(height).await {
-            Ok(finalization) => finalization,
-            Err(err) => {
-                warn!(%height, ?err, "failed to read finalization");
-                None
-            }
-        }
+    ) -> Result<Option<Finalization<C::Verifier, C::Commitment>>, Shutdown> {
+        settle(
+            self.finalizations.get(height).await,
+            "failed to get finalization",
+        )
     }
 
-    /// Reads and restores the finalized block at `height`. A failed read is logged and
-    /// reported as a miss.
-    async fn get_block<V>(&self, height: Height) -> Option<V::Block>
+    async fn get_block<V>(&self, height: Height) -> Result<Option<V::Block>, Shutdown>
     where
         V: Variant<StoredBlock = B::Block>,
     {
-        match self.blocks.get(height).await {
-            Ok(Some(stored)) => Some(V::restore_across(stored, &self.strategy).await),
-            Ok(None) => None,
-            Err(err) => {
-                warn!(%height, ?err, "failed to read finalized block");
-                None
-            }
-        }
+        let Some(stored) = settle(self.blocks.get(height).await, "failed to get block")? else {
+            return Ok(None);
+        };
+        Ok(Some(V::restore_across(stored, &self.strategy).await))
     }
 
-    /// Reads the height and digest of the finalized block at `height`, from its finalization
-    /// or, when the readers hold none, from the block.
+    /// Only a confirmed miss permits falling back to the block.
     async fn get_info<V>(
         &self,
         height: Height,
-    ) -> Option<(Height, <V::Block as Digestible>::Digest)>
+    ) -> Result<Option<(Height, <V::Block as Digestible>::Digest)>, Shutdown>
     where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
     {
-        match self.finalizations.get(height).await {
-            Ok(Some(finalization)) => {
-                return Some((
-                    height,
-                    V::commitment_to_inner(finalization.proposal.payload),
-                ));
-            }
-            Ok(None) => {}
-
-            // Only a confirmed miss permits falling back to the block.
-            Err(err) => {
-                warn!(%height, ?err, "failed to read finalization");
-                return None;
-            }
+        if let Some(finalization) = self.get_finalization(height).await? {
+            return Ok(Some((
+                height,
+                V::commitment_to_inner(finalization.proposal.payload),
+            )));
         }
-        let block = self.get_block::<V>(height).await?;
-        Some((block.height(), block.digest()))
+        Ok(self
+            .get_block::<V>(height)
+            .await?
+            .map(|block| (block.height(), block.digest())))
     }
 
-    /// Reply with the finalization and block at `height`. Drop the reply if either is missing or
-    /// unreadable.
+    /// Reply only if both stores have a record at `height`.
     async fn serve<V>(&self, height: Height, response: oneshot::Sender<Bytes>)
     where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
@@ -427,30 +392,29 @@ where
             return;
         }
 
-        // A block recovered from a later finalization can lack its own certificate. Wait for both
-        // reads so a miss on one side cannot hide a failure on the other.
-        let (finalization, stored) =
-            match join!(self.finalizations.get(height), self.blocks.get(height)) {
-                (Ok(Some(finalization)), Ok(Some(stored))) => (finalization, stored),
-                (Err(err), _) => {
-                    self.failed.inc();
-                    warn!(%height, ?err, "failed to read finalization");
-                    return;
-                }
-                (_, Err(err)) => {
-                    self.failed.inc();
-                    warn!(%height, ?err, "failed to read finalized block");
-                    return;
-                }
-                (Ok(None), _) => {
-                    debug!(%height, "finalization missing on request");
-                    return;
-                }
-                (_, Ok(None)) => {
-                    debug!(%height, "finalized block missing on request");
-                    return;
-                }
-            };
+        // A block recovered from a later finalization can lack its own certificate. Join both
+        // reads so a miss or interruption cannot hide a failure. Settle each read inside the
+        // join so a failure surfaces even if the other read stalls.
+        let (finalization, stored) = join!(
+            async {
+                settle(
+                    self.finalizations.get(height).await,
+                    "failed to get finalization",
+                )
+            },
+            async { settle(self.blocks.get(height).await, "failed to get block") },
+        );
+        let (Ok(finalization), Ok(stored)) = (finalization, stored) else {
+            return;
+        };
+        let Some(finalization) = finalization else {
+            debug!(%height, "finalization missing on request");
+            return;
+        };
+        let Some(stored) = stored else {
+            debug!(%height, "finalized block missing on request");
+            return;
+        };
 
         // The block at a height is stored under the digest its finalization commits to.
         let digest = V::commitment_to_inner(finalization.proposal.payload);
@@ -459,12 +423,18 @@ where
     }
 }
 
-/// Send a hit or drop the reply. Skip the read if the caller has left.
-async fn answer<T>(response: oneshot::Sender<T>, read: impl Future<Output = Option<T>>) {
+/// A pending floor and a miss both defer to the actor. Shutdown drops the reply.
+async fn answer<T>(
+    defer: bool,
+    response: oneshot::Sender<Option<T>>,
+    read: impl Future<Output = Result<Option<T>, Shutdown>>,
+) {
     if response.is_closed() {
         return;
     }
-    if let Some(value) = read.await {
+    if defer {
+        response.send_lossy(None);
+    } else if let Ok(value) = read.await {
         response.send_lossy(value);
     }
 }
@@ -493,7 +463,7 @@ mod tests {
                 store::{Blocks, Certificates},
             },
             scheme::bls12381_threshold::vrf as bls12381_threshold_vrf,
-            types::Activity,
+            types::{Activity, Notarization},
         },
         types::{FixedEpocher, Height},
     };
@@ -505,11 +475,11 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Metrics as _, Runner as _, Supervisor as _, deterministic,
+        Runner as _, Supervisor as _, deterministic,
         mocks::{DelayedReadContext, Gates},
         utils::reschedule,
     };
-    use commonware_utils::{NZU64, NZUsize, channel::oneshot};
+    use commonware_utils::{NZU64, NZUsize, channel::oneshot, probability};
     use std::{
         future::Future,
         pin::{Pin, pin},
@@ -778,16 +748,6 @@ mod tests {
                 .accepted()
         );
         receiver
-    }
-
-    /// Returns the number of peer requests the reader task counted as failed.
-    fn failed(context: &deterministic::Context) -> u64 {
-        let name = "reader_failed_total ";
-        context
-            .encode()
-            .lines()
-            .find_map(|line| line.split_once(name)?.1.trim().parse().ok())
-            .expect("the reader task must export the counter")
     }
 
     fn runner() -> deterministic::Runner {
@@ -1112,10 +1072,9 @@ mod tests {
         });
     }
 
-    /// A miss and a failed read both fall back to the actor, and a failed certificate read is
-    /// not answered from the block.
+    /// A miss falls back to the actor. An interrupted lookup ends without another read.
     #[test]
-    fn missed_and_failed_lookups_fall_back_to_the_actor() {
+    fn only_missed_lookups_fall_back_to_the_actor() {
         runner().start(|mut context| async move {
             // Store three blocks and the finalizations of the first and third. The
             // finalization of the second is only in the actor's cache.
@@ -1129,9 +1088,9 @@ mod tests {
             )
             .await;
             run.processed(3).await;
-            let [one, two, three] = &run.chain;
+            let [_, two, _] = &run.chain;
             let mailbox = run.mailbox();
-            let failing = |controls: &Controls| controls.fail_read.load(Ordering::Acquire);
+            let closing = |controls: &Controls| controls.close_read.load(Ordering::Acquire);
 
             // The certificate reader misses height two, and the actor answers from its cache.
             let before = run.reads();
@@ -1141,37 +1100,23 @@ mod tests {
             );
             assert_eq!(run.reads(), (before.0 + 1, before.1));
 
-            // A failed certificate read is answered by the actor. The block reader, which
-            // holds the block, is not asked.
+            // Both stores hold height one. Neither may answer an interrupted lookup.
             let before = run.reads();
-            run.certificates.fail_read.store(true, Ordering::Release);
-            assert_eq!(
-                mailbox.get_info(Height::new(1)).await,
-                Some((Height::new(1), H::digest(&one.0)))
-            );
-            assert!(!failing(&run.certificates));
+            run.certificates.close_read.store(true, Ordering::Release);
+            assert!(mailbox.get_info(Height::new(1)).await.is_none());
+            assert!(!closing(&run.certificates));
             assert_eq!(run.reads(), (before.0 + 1, before.1));
             let before = run.reads();
-            run.certificates.fail_read.store(true, Ordering::Release);
-            assert_eq!(
-                mailbox.get_finalization(Height::new(1)).await.as_ref(),
-                Some(&one.1)
-            );
-            assert!(!failing(&run.certificates));
+            run.certificates.close_read.store(true, Ordering::Release);
+            assert!(mailbox.get_finalization(Height::new(1)).await.is_none());
+            assert!(!closing(&run.certificates));
             assert_eq!(run.reads(), (before.0 + 1, before.1));
 
-            // A failed block read is answered by the actor. The reader task reads once and
-            // does not try again.
+            // The actor also holds block three, so a retry would return that block.
             let before = run.reads();
-            run.blocks.fail_read.store(true, Ordering::Release);
-            assert_eq!(
-                mailbox
-                    .get_block(Height::new(3))
-                    .await
-                    .map(|block| block.digest()),
-                Some(H::digest(&three.0))
-            );
-            assert!(!failing(&run.blocks));
+            run.blocks.close_read.store(true, Ordering::Release);
+            assert!(mailbox.get_block(Height::new(3)).await.is_none());
+            assert!(!closing(&run.blocks));
             assert_eq!(run.reads(), (before.0, before.1 + 1));
 
             // A height neither store holds misses in both places.
@@ -1181,16 +1126,77 @@ mod tests {
         });
     }
 
-    /// The proof and both block reads can wait on storage while Marshal persists another block.
-    #[test]
-    fn prepared_peer_reads_leave_the_writer_free() {
+    #[derive(Clone, Copy, Debug)]
+    enum HeightLookup {
+        Info,
+        Block,
+        Finalization,
+    }
+
+    /// Both stores hold the requested height, so an unintended retry could succeed.
+    fn lookup_with_failed_read(lookup: HeightLookup, certificate: bool) {
         runner().start(|mut context| async move {
-            // Start with a verified block and its notarization in the cache.
+            let run = Run::<1>::start(
+                &mut context,
+                "reader-failed-lookup",
+                1,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(1).await;
+            let controls = if certificate {
+                &run.certificates
+            } else {
+                &run.blocks
+            };
+            controls.fail_read.store(true, Ordering::Release);
+            let one = Height::new(1);
+            match lookup {
+                HeightLookup::Info => drop(run.mailbox().get_info(one).await),
+                HeightLookup::Block => drop(run.mailbox().get_block(one).await),
+                HeightLookup::Finalization => drop(run.mailbox().get_finalization(one).await),
+            }
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::info(HeightLookup::Info)]
+    #[case::finalization(HeightLookup::Finalization)]
+    #[should_panic(expected = "failed to get finalization: injected read failure")]
+    fn failed_certificate_lookup_panics(#[case] lookup: HeightLookup) {
+        lookup_with_failed_read(lookup, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to get block: injected read failure")]
+    fn failed_block_lookup_panics() {
+        lookup_with_failed_read(HeightLookup::Block, false);
+    }
+
+    /// A coding marshal whose cache holds a verified block and its notarization.
+    struct Cached {
+        /// The running actor.
+        marshal: Marshal<CodingHarness>,
+        /// Holds the reads of the cache archives.
+        reads: Gates,
+        /// The schemes of the validators.
+        schemes: Vec<S>,
+        /// A chain of two blocks. The cache holds the first one.
+        chain: [Finalized<CodingHarness>; 2],
+        /// The notarization of the first block.
+        proof: Notarization<S, <CodingHarness as TestHarness>::Commitment>,
+    }
+
+    impl Cached {
+        /// Starts marshal with its cache behind read gates, verifies the first block of a chain
+        /// and reports its notarization.
+        async fn start(context: &mut deterministic::Context, prefix: &str) -> Self {
             let Fixture { schemes, .. } =
-                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let [(one, first), (two, second)] = finalized_chain::<CodingHarness, 2>(&schemes);
+                bls12381_threshold_vrf::fixture::<V, _>(&mut *context, NAMESPACE, NUM_VALIDATORS);
+            let chain = finalized_chain::<CodingHarness, 2>(&schemes);
+            let (one, first) = &chain[0];
             let proof = CodingHarness::make_notarization(first.proposal.clone(), &schemes, QUORUM);
-            let prefix = "peer-reads";
             let stores = context.child("stores");
             let (certificates, blocks) =
                 <Prunable as Stores<CodingHarness>>::open(&stores, prefix).await;
@@ -1216,6 +1222,69 @@ mod tests {
             assert!(marshal.mailbox.verified(first.round(), one.clone()).await);
             CodingHarness::report_notarization(&mut marshal.mailbox, proof.clone()).await;
             marshal.mailbox.get_processed().await.unwrap();
+            Self {
+                marshal,
+                reads,
+                schemes,
+                chain,
+                proof,
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to get cached block")]
+    fn failed_prepared_peer_read_panics() {
+        runner().start(|mut context| async move {
+            let Cached { marshal, chain, .. } =
+                Cached::start(&mut context, "peer-read-failed").await;
+            let [(_, first), _] = &chain;
+
+            // The actor selects the record in memory, so the block read hits the fault.
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let _ = request(&marshal, handler::Key::Block(first.proposal.payload)).await;
+        });
+    }
+
+    #[test]
+    fn interrupted_actor_read_stops_marshal() {
+        runner().start(|mut context| async move {
+            let Cached {
+                marshal,
+                reads,
+                chain,
+                ..
+            } = Cached::start(&mut context, "actor-read-closed").await;
+            let [(_, first), _] = &chain;
+
+            // Interrupt the lookup after the actor starts reading the block.
+            let closed = reads.arm();
+            let mut lookup = pin!(marshal.mailbox.get_verified(first.round()));
+            assert!(futures::poll!(&mut lookup).is_pending());
+            closed.blocked.await.unwrap();
+            drop(closed.release);
+
+            // The actor ends without answering.
+            assert!(lookup.await.is_none());
+            marshal
+                .handle
+                .await
+                .expect("marshal must stop without a panic");
+        });
+    }
+
+    /// The proof and both block reads can wait on storage while Marshal persists another block.
+    #[test]
+    fn prepared_peer_reads_leave_the_writer_free() {
+        runner().start(|mut context| async move {
+            // Start with a verified block and its notarization in the cache.
+            let Cached {
+                mut marshal,
+                reads,
+                schemes,
+                chain: [(one, first), (two, second)],
+                proof,
+            } = Cached::start(&mut context, "peer-reads").await;
 
             // Both reads of the pair must start before either one completes.
             let a = reads.arm();
@@ -1259,15 +1328,13 @@ mod tests {
                 .into();
             assert_ne!(payload, wrong);
             assert!(request(&marshal, handler::Key::Block(wrong)).await.is_err());
-            assert_eq!(failed(&context), 0);
 
-            // A failed read drops only this reply. The next request still succeeds.
-            let failure = reads.arm();
+            // A read the runtime closes drops only this reply. The next request still succeeds.
+            let closed = reads.arm();
             let response = request(&marshal, key);
-            failure.blocked.await.unwrap();
-            drop(failure.release);
+            closed.blocked.await.unwrap();
+            drop(closed.release);
             assert!(response.await.is_err());
-            assert_eq!(failed(&context), 1);
             assert_eq!(request(&marshal, key).await.unwrap(), one.encode());
 
             // A second candidate wins this view. Resolve the proof's exact commitment.
@@ -1318,7 +1385,7 @@ mod tests {
         });
     }
 
-    /// A peer request the readers cannot answer is dropped, and only a failed read is counted.
+    /// A miss or an interrupted read drops the reply to the peer.
     #[test]
     fn unanswered_peer_requests_are_dropped() {
         runner().start(|mut context| async move {
@@ -1344,65 +1411,24 @@ mod tests {
             assert!(run.request(2).await.is_err());
             assert_eq!(run.reads(), (before.0 + 1, before.1 + 1));
 
-            // A height neither store holds is dropped the same way. A miss is not a failure.
+            // A height neither store holds is dropped the same way.
             let before = run.reads();
             assert!(run.request(9).await.is_err());
             assert_eq!(run.reads(), (before.0 + 1, before.1 + 1));
-            assert_eq!(failed(&context), 0);
 
-            // A failed read of the finalization is dropped as failed. The block was read.
+            // An interrupted read of the finalization drops the reply. The block was read.
             let before = run.reads();
-            run.certificates.read.close();
-            let response = run.request(3);
-            while run.certificates.read.held() != 1 {
-                reschedule().await;
-            }
-            run.certificates.fail_read.store(true, Ordering::Release);
-            run.certificates.read.open();
-            assert!(response.await.is_err());
-            assert_eq!(failed(&context), 1);
+            run.certificates.close_read.store(true, Ordering::Release);
+            assert!(run.request(3).await.is_err());
             assert_eq!(run.reads(), (before.0 + 1, before.1 + 1));
 
-            // A failed read of the block is dropped as failed. The finalization was read.
+            // An interrupted read of the block drops the reply. The finalization was read.
             let before = run.reads();
-            run.blocks.fail_read.store(true, Ordering::Release);
+            run.blocks.close_read.store(true, Ordering::Release);
             assert!(run.request(4).await.is_err());
-            assert_eq!(failed(&context), 2);
             assert_eq!(run.reads(), (before.0 + 1, before.1 + 1));
 
-            // A failed read next to a miss is a failure, whichever store fails. Height two
-            // has no finalization and height nine has no block.
-            run.blocks.fail_read.store(true, Ordering::Release);
-            assert!(run.request(2).await.is_err());
-            assert_eq!(failed(&context), 3);
-            run.certificates.fail_read.store(true, Ordering::Release);
-            assert!(run.request(9).await.is_err());
-            assert_eq!(failed(&context), 4);
-
-            // A request whose reads both fail is counted once.
-            run.certificates.fail_read.store(true, Ordering::Release);
-            run.blocks.fail_read.store(true, Ordering::Release);
-            assert!(run.request(1).await.is_err());
-            assert_eq!(failed(&context), 5);
-
-            // A block read that fails at once does not close the reply while the read of the
-            // finalization is held. The request is dropped and counted once both returned.
-            let before = run.reads();
-            run.certificates.read.close();
-            run.blocks.fail_read.store(true, Ordering::Release);
-            let mut response = run.request(3);
-            while run.certificates.read.held() != 1 {
-                reschedule().await;
-            }
-            assert_eq!(run.reads(), (before.0 + 1, before.1 + 1));
-            assert!(!run.blocks.fail_read.load(Ordering::Acquire));
-            assert!(futures::poll!(&mut response).is_pending());
-            assert_eq!(failed(&context), 5);
-            run.certificates.read.open();
-            assert!(response.await.is_err());
-            assert_eq!(failed(&context), 6);
-
-            // A requester that leaves during the reads is not a failure, and the reader task
+            // A requester that leaves during the reads does not stop the reader task, which
             // keeps answering.
             run.certificates.read.close();
             let response = run.request(4);
@@ -1412,7 +1438,56 @@ mod tests {
             drop(response);
             run.certificates.read.open();
             assert_eq!(run.request(4).await.ok(), Some(run.response(4)));
-            assert_eq!(failed(&context), 6);
+        });
+    }
+
+    /// Height 1 has both records, height 2 lacks a finalization and height 9 lacks a block.
+    #[rstest::rstest]
+    #[case::certificate(1, true)]
+    #[case::block(1, false)]
+    #[case::block_beside_a_missing_certificate(2, false)]
+    #[case::certificate_beside_a_missing_block(9, true)]
+    #[should_panic(expected = "injected read failure")]
+    fn failed_peer_read_panics(#[case] height: u64, #[case] certificate: bool) {
+        runner().start(|mut context| async move {
+            let run = Run::<4>::seeded(
+                &mut context,
+                "reader-serve-failed",
+                4,
+                &[2],
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(4).await;
+            let controls = if certificate {
+                &run.certificates
+            } else {
+                &run.blocks
+            };
+            controls.fail_read.store(true, Ordering::Release);
+            let _ = run.request(height).await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "failed to get block: injected read failure")]
+    fn failed_peer_read_does_not_wait_for_the_other_store() {
+        runner().start(|mut context| async move {
+            let run = Run::<1>::start(
+                &mut context,
+                "reader-serve-failed-held",
+                1,
+                Application::default(),
+                |_, _, _, _| {},
+            )
+            .await;
+            run.processed(1).await;
+
+            // The certificate read is held until the test ends and the block read fails at once.
+            run.certificates.read.close();
+            run.blocks.fail_read.store(true, Ordering::Release);
+            let _ = run.request(1).await;
         });
     }
 

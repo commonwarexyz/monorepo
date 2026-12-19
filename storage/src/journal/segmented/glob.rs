@@ -99,6 +99,24 @@ fn decode<V: Codec>(mut frame: Viewing<'_>, compressed: bool, cfg: &V::Cfg) -> R
     }
 }
 
+/// Check that `offset` and `size` name a frame within the first `extent` bytes of a section.
+///
+/// A range that ends past `extent` names bytes the section does not hold and fails with
+/// [Error::ItemOutOfRange]. The check reads no storage, so a short read below `extent` stays
+/// a runtime error.
+fn check_range(extent: u64, offset: u64, size: u32) -> Result<(), Error> {
+    let end = offset
+        .checked_add(u64::from(size))
+        .ok_or(Error::OffsetOverflow)?;
+    if (size as usize) < CHECKSUM_SIZE {
+        return Err(Error::Runtime(RError::BlobInsufficientLength));
+    }
+    if end > extent {
+        return Err(Error::ItemOutOfRange(offset));
+    }
+    Ok(())
+}
+
 /// Split `locations` into consecutive runs of byte-adjacent frames spanning at most `max_bytes`.
 ///
 /// A frame larger than `max_bytes` forms its own run. Every location must already be range
@@ -186,22 +204,13 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
         self.snapshot.size()
     }
 
-    fn check_range(&self, offset: u64, size: u32) -> Result<(), Error> {
-        let end = offset
-            .checked_add(u64::from(size))
-            .ok_or(Error::OffsetOverflow)?;
-        if end > self.snapshot.size() || (size as usize) < CHECKSUM_SIZE {
-            return Err(Error::Runtime(RError::BlobInsufficientLength));
-        }
-        Ok(())
-    }
-
     /// Read a value at the byte offset and frame size returned by [Glob::append].
     ///
-    /// Rejects ranges outside the captured extent before reading storage. Each read verifies
-    /// the frame's checksum and decodes using the glob's compression and codec configuration.
+    /// Rejects a range past the captured extent with [Error::ItemOutOfRange] before reading
+    /// storage. Each read verifies the frame's checksum and decodes using the glob's compression
+    /// and codec configuration.
     pub async fn get(&self, offset: u64, size: u32) -> Result<V, Error> {
-        self.check_range(offset, size)?;
+        check_range(self.snapshot.size(), offset, size)?;
         let buf = self
             .snapshot
             .read_at(offset, size as usize, ReadOptions::default())
@@ -219,8 +228,8 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
     ///
     /// Each location is the `(offset, size)` returned by [Glob::append]. Locations need not
     /// be sorted or unique; only consecutive, byte-adjacent entries share a read. Gaps are
-    /// never read. Every range is checked against the captured extent before any I/O, and
-    /// each value's checksum and codec are checked independently.
+    /// never read. Every range is checked against the captured extent before any I/O, as
+    /// [Self::get] does, and each value's checksum and codec are checked independently.
     ///
     /// Coalesced reads are limited to `max_batch_bytes`. A single frame larger than this
     /// budget is read alone.
@@ -231,7 +240,7 @@ impl<B: Blob, V: CodecShared> Reader<B, V> {
         max_batch_bytes: NonZeroUsize,
     ) -> Result<Vec<V>, Error> {
         for &(offset, size) in locations {
-            self.check_range(offset, size)?;
+            check_range(self.snapshot.size(), offset, size)?;
         }
 
         let mut values = Vec::with_capacity(locations.len());
@@ -400,6 +409,7 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
             .manager
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
+        check_range(writer.size(), offset, size)?;
 
         // Read via buffered writer (handles read-through for buffered data)
         let buf = writer.read_at(offset, size as usize).await?.coalesce();
@@ -586,6 +596,12 @@ impl<E: Context, V: CodecShared> Glob<E, V> {
     ///
     /// The offset should be the byte offset returned by `append()`.
     /// Reads directly from blob without any caching.
+    ///
+    /// # Errors
+    ///
+    /// - [Error::AlreadyPrunedToSection] if the section has been pruned.
+    /// - [Error::SectionOutOfRange] if the section doesn't exist.
+    /// - [Error::ItemOutOfRange] if the range ends past the end of the section.
     pub async fn get(&self, section: u64, offset: u64, size: u32) -> Result<V, Error> {
         self.0.get(section, offset, size).await
     }
@@ -1040,7 +1056,7 @@ mod tests {
                 let glob = glob.sync(1).await.unwrap();
                 assert!(matches!(
                     reader.get(next_offset, next_size).await,
-                    Err(Error::Runtime(RError::BlobInsufficientLength))
+                    Err(Error::ItemOutOfRange(offset)) if offset == next_offset
                 ));
 
                 // A clone must outlive the original and the removal and recreation of its section.
@@ -1098,7 +1114,7 @@ mod tests {
             assert_eq!(reader.get(offset, size).await.unwrap(), 42);
             assert!(matches!(
                 reader.get(next_offset, next_size).await,
-                Err(Error::Runtime(RError::BlobInsufficientLength))
+                Err(Error::ItemOutOfRange(offset)) if offset == next_offset
             ));
             drop(glob);
         });
@@ -1165,7 +1181,13 @@ mod tests {
                 reader.get(u64::MAX, size).await,
                 Err(Error::OffsetOverflow)
             ));
-            for (offset, size) in [(1, size), (0, 0), (0, 3)] {
+            // A range past the captured extent holds no frame. A size below the checksum
+            // trailer names none.
+            assert!(matches!(
+                reader.get(1, size).await,
+                Err(Error::ItemOutOfRange(1))
+            ));
+            for (offset, size) in [(0, 0), (0, 3)] {
                 assert!(matches!(
                     reader.get(offset, size).await,
                     Err(Error::Runtime(RError::BlobInsufficientLength))
@@ -1386,7 +1408,13 @@ mod tests {
                     .await,
                 Err(Error::OffsetOverflow)
             ));
-            for invalid in [(offset + 1, size), (0, 0), (0, 3)] {
+            assert!(matches!(
+                reader
+                    .get_many(&[(offset, size), (offset + 1, size)], NZUsize!(64))
+                    .await,
+                Err(Error::ItemOutOfRange(past)) if past == offset + 1
+            ));
+            for invalid in [(0, 0), (0, 3)] {
                 assert!(matches!(
                     reader
                         .get_many(&[(offset, size), invalid], NZUsize!(64))
@@ -1887,8 +1915,20 @@ mod tests {
                 .await
                 .expect("Failed to init glob");
 
-            let (glob, offset, _size) = glob.append(1, &42).await.expect("Failed to append");
+            let (glob, offset, size) = glob.append(1, &42).await.expect("Failed to append");
             let glob = glob.sync(1).await.expect("Failed to sync");
+
+            // A range past the end of the section holds no frame.
+            for (offset, size) in [(offset + 1, size), (offset + u64::from(size), size)] {
+                assert!(matches!(
+                    glob.get(1, offset, size).await,
+                    Err(Error::ItemOutOfRange(past)) if past == offset
+                ));
+            }
+            assert!(matches!(
+                glob.get(1, u64::MAX, size).await,
+                Err(Error::OffsetOverflow)
+            ));
 
             // Size 0 - should fail
             assert!(glob.get(1, offset, 0).await.is_err());

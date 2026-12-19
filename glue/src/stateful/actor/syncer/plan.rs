@@ -11,6 +11,7 @@ use commonware_cryptography::certificate::{ScopeCfg, Verifier};
 use commonware_storage::{
     Context,
     metadata::{self, Metadata},
+    settle::{Shutdown, settle},
 };
 use commonware_utils::{fixed_bytes, sequence::FixedBytes};
 use tracing::warn;
@@ -24,7 +25,7 @@ const SYNC_STATE_KEY: FixedBytes<1> = fixed_bytes!("C0");
 /// [`Config::plan`](crate::stateful::Config::plan)) both start from the persisted floor. See
 /// [Startup](crate::stateful#startup) for the sequence.
 ///
-/// Mutating functions consume the plan and return it only on success. Storage failures panic.
+/// Mutations consume the plan. An interruption returns [`Shutdown`] and a storage failure panics.
 pub struct SyncPlan<E, S, V>
 where
     E: Context,
@@ -46,16 +47,13 @@ where
     /// `provider.certificate_codec_config_unbounded()`). For multi-era verifiers, the schedule must
     /// already cover the persisted floor's epoch before calling `init`.
     ///
-    /// # Panics
-    ///
-    /// Panics if the metadata store cannot be opened. A node that cannot
-    /// determine whether state sync already completed cannot safely choose a
-    /// startup path.
+    /// Returns [`Shutdown`] if the runtime interrupts the open. Without the metadata,
+    /// the caller cannot safely choose a startup path.
     pub async fn init(
         context: E,
         partition_prefix: impl AsRef<str>,
         certificate_codec_config: <S::Certificate as Read>::Cfg,
-    ) -> Self {
+    ) -> Result<Self, Shutdown> {
         let partition_prefix = partition_prefix.as_ref();
         let metadata = Metadata::init(
             context.child("metadata"),
@@ -64,9 +62,9 @@ where
                 codec_config: certificate_codec_config,
             },
         )
-        .await
-        .expect("failed to load sync metadata");
-        Self { metadata }
+        .await;
+        let metadata = settle(metadata, "failed to load sync metadata")?;
+        Ok(Self { metadata })
     }
 
     /// Returns whether peer state sync can still run on this node.
@@ -103,13 +101,13 @@ where
     /// it is requested. Has no effect once completion is recorded. A floor that is not at a later
     /// round than the persisted floor is ignored, so a lagging selection cannot move it backward.
     ///
-    /// # Panics
-    ///
-    /// Panics if the floor cannot be persisted.
-    #[must_use]
-    pub async fn set_floor(mut self, finalization: Finalization<S, V::Commitment>) -> Self {
+    /// Returns [`Shutdown`] if the runtime interrupts the write.
+    pub async fn set_floor(
+        mut self,
+        finalization: Finalization<S, V::Commitment>,
+    ) -> Result<Self, Shutdown> {
         if !self.may_sync() {
-            return self;
+            return Ok(self);
         }
 
         if let Some(persisted) = self.floor()
@@ -120,15 +118,15 @@ where
                 persisted = ?persisted.round(),
                 "state sync floor not updated, finalization is not newer",
             );
-            return self;
+            return Ok(self);
         }
 
-        self.metadata = self
+        let metadata = self
             .metadata
             .put_sync(SYNC_STATE_KEY, SyncState::InProgress(finalization))
-            .await
-            .expect("failed to set state sync state to in-progress");
-        self
+            .await;
+        self.metadata = settle(metadata, "failed to set state sync state to in-progress")?;
+        Ok(self)
     }
 
     /// Records completion at `height`, which permanently disables peer state sync.
@@ -138,9 +136,8 @@ where
     ///
     /// # Panics
     ///
-    /// Panics if `height` is below the recorded completion height or completion cannot be
-    /// persisted.
-    pub(crate) async fn set_completed(mut self, height: Height) -> Self {
+    /// Panics if `height` is below the recorded completion height.
+    pub(crate) async fn set_completed(mut self, height: Height) -> Result<Self, Shutdown> {
         if let Some(existing) = self.completed() {
             assert!(
                 height >= existing,
@@ -148,12 +145,12 @@ where
             );
         }
 
-        self.metadata = self
+        let metadata = self
             .metadata
             .put_sync(SYNC_STATE_KEY, SyncState::Complete(height))
-            .await
-            .expect("failed to set state sync state to complete");
-        self
+            .await;
+        self.metadata = settle(metadata, "failed to set state sync state to complete")?;
+        Ok(self)
     }
 
     /// Returns marshal's startup anchor for this plan.
@@ -192,8 +189,11 @@ mod tests {
     };
     use commonware_cryptography::sha256::{Digest as Sha256Digest, Sha256};
     use commonware_parallel::Sequential;
-    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_runtime::{
+        Runner as _, Supervisor as _, deterministic, mocks::DelayedOpenContext,
+    };
     use commonware_utils::non_empty;
+    use std::time::Duration;
 
     fn finalization(
         schemes: &[TestScheme],
@@ -211,6 +211,23 @@ mod tests {
             .collect::<Vec<_>>();
         Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)
             .expect("recover finalization")
+    }
+
+    /// An interrupted metadata open returns control without choosing a startup path.
+    #[test]
+    fn interrupted_plan_open_releases_the_caller() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let plan = DelayedOpenContext {
+                inner: context,
+                pending: Default::default(),
+            };
+            let gate = plan.pending.arm();
+            drop(gate.release);
+            let opened =
+                SyncPlan::<_, TestScheme, TestVariant>::init(plan, "interrupted-plan", ()).await;
+            assert!(opened.is_err());
+            gate.blocked.await.unwrap();
+        });
     }
 
     /// A selected floor is durable before marshal or Stateful starts, so every restart without a
@@ -235,7 +252,8 @@ mod tests {
                     "selected_floor_before_actor_start",
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 if let Some(previous) = previous {
                     assert!(plan.should_sync(false));
                     assert_eq!(plan.floor(), Some(&previous));
@@ -243,7 +261,7 @@ mod tests {
 
                 // Select a newer floor for marshal, then stop before either actor starts.
                 let selected = finalization(&schemes, 7 + boot, 7 + boot as u8);
-                let plan = plan.set_floor(selected.clone()).await;
+                let plan = plan.set_floor(selected.clone()).await.unwrap();
                 assert!(matches!(
                     plan.marshal_start(()),
                     Start::Floor(ref floor) if floor == &selected
@@ -266,26 +284,31 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(plan.may_sync());
             assert!(plan.should_sync(true));
             assert!(!plan.should_sync(false));
             assert_eq!(plan.completed(), None);
-            plan.set_completed(Height::new(7)).await;
+            plan.set_completed(Height::new(7)).await.unwrap();
 
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(!plan.may_sync());
             assert!(!plan.should_sync(true));
             assert_eq!(plan.completed(), Some(Height::new(7)));
             assert!(plan.floor().is_none());
 
             // A completed sync ignores a later selection instead of persisting it.
-            let plan = plan.set_floor(finalization(&fixture.schemes, 8, 8)).await;
+            let plan = plan
+                .set_floor(finalization(&fixture.schemes, 8, 8))
+                .await
+                .unwrap();
             assert!(plan.floor().is_none());
             assert_eq!(plan.completed(), Some(Height::new(7)));
         });
@@ -301,9 +324,10 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
-            let plan = plan.set_completed(Height::new(7)).await;
-            plan.set_completed(Height::new(6)).await;
+            .await
+            .unwrap();
+            let plan = plan.set_completed(Height::new(7)).await.unwrap();
+            plan.set_completed(Height::new(6)).await.unwrap();
         });
     }
 
@@ -318,21 +342,23 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
-            drop(plan.set_floor(stored.clone()).await);
+            .await
+            .unwrap();
+            drop(plan.set_floor(stored.clone()).await.unwrap());
 
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(plan.may_sync());
             assert!(plan.floor().is_some());
             assert!(plan.should_sync(false));
-            let plan = plan.set_floor(stored).await;
+            let plan = plan.set_floor(stored).await.unwrap();
             let newer = finalization(&fixture.schemes, 9, 9);
-            let plan = plan.set_floor(newer.clone()).await;
+            let plan = plan.set_floor(newer.clone()).await.unwrap();
             assert_eq!(plan.floor(), Some(&newer));
         });
     }
@@ -349,15 +375,17 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
-            drop(plan.set_floor(stored.clone()).await);
+            .await
+            .unwrap();
+            drop(plan.set_floor(stored.clone()).await.unwrap());
 
             let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
                 context.child("plan"),
                 partition_prefix,
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(plan.should_sync(false));
             assert_eq!(
                 plan.floor().expect("interrupted sync must have a floor"),
@@ -374,8 +402,12 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
-            let plan = plan.set_floor(finalization(&fixture.schemes, 6, 6)).await;
+            .await
+            .unwrap();
+            let plan = plan
+                .set_floor(finalization(&fixture.schemes, 6, 6))
+                .await
+                .unwrap();
             assert_eq!(
                 plan.floor().expect("interrupted sync must have a floor"),
                 &stored,
@@ -389,8 +421,9 @@ mod tests {
                 partition_prefix,
                 (),
             )
-            .await;
-            let plan = plan.set_floor(newer.clone()).await;
+            .await
+            .unwrap();
+            let plan = plan.set_floor(newer.clone()).await.unwrap();
             assert_eq!(plan.floor(), Some(&newer));
         });
     }
@@ -406,12 +439,15 @@ mod tests {
                 "set_floor_does_not_replace_newer_selection",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let plan = plan
                 .set_floor(newer.clone())
                 .await
+                .unwrap()
                 .set_floor(finalization(&fixture.schemes, 8, 8))
-                .await;
+                .await
+                .unwrap();
 
             assert_eq!(plan.floor(), Some(&newer));
         });
@@ -430,11 +466,15 @@ mod tests {
                 "set_floor_ignores_selection_at_persisted_round",
                 (),
             )
-            .await;
-            let plan = plan.set_floor(stored.clone()).await;
+            .await
+            .unwrap();
+            let plan = plan.set_floor(stored.clone()).await.unwrap();
 
             // A selection at round 7 with another payload leaves the persisted floor unchanged.
-            let plan = plan.set_floor(finalization(&fixture.schemes, 7, 8)).await;
+            let plan = plan
+                .set_floor(finalization(&fixture.schemes, 7, 8))
+                .await
+                .unwrap();
             assert_eq!(plan.floor(), Some(&stored));
         });
     }

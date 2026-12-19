@@ -1,5 +1,6 @@
 //! Metrics for contiguous journals.
 
+use crate::journal::Error;
 use commonware_runtime::{
     Clock, Metrics as RuntimeMetrics,
     buffer::paged::WarmError,
@@ -9,13 +10,11 @@ use commonware_runtime::{
     },
 };
 use std::sync::Arc;
-use tracing::warn;
 
-/// Pages read into the page cache by a journal's prefetches, and the prefetch reads that failed.
+/// Pages read into the page cache by a journal's prefetches.
 #[derive(Clone)]
 pub(super) struct PrefetchMetrics {
     pages: Counter,
-    failures: Counter,
 }
 
 impl PrefetchMetrics {
@@ -25,21 +24,17 @@ impl PrefetchMetrics {
                 "prefetched_pages",
                 "Number of pages read into the page cache by completed prefetch reads, including partial failures",
             ),
-            failures: context.counter("prefetch_failures", "Number of prefetch reads that failed"),
         }
     }
 
-    /// Record pages read from storage, even on failure. Also count and log any failure.
-    pub(super) fn record(&self, result: Result<usize, WarmError>) {
-        let pages = match result {
-            Ok(pages) => pages,
-            Err(err) => {
-                self.failures.inc();
-                warn!(?err, "prefetch failed");
-                err.pages_read
-            }
+    /// Record pages read from storage, even on failure, and return the read's error.
+    pub(super) fn record(&self, result: Result<usize, WarmError>) -> Result<(), Error> {
+        let (pages, result) = match result {
+            Ok(pages) => (pages, Ok(())),
+            Err(err) => (err.pages_read, Err(Error::Runtime(err.source))),
         };
         self.pages.inc_by(pages as u64);
+        result
     }
 }
 
@@ -217,5 +212,30 @@ impl<E: Clock> Metrics<E> {
             size - retained_start.max(tail_start)
         };
         let _ = self.tail_items.try_set(tail_items);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_runtime::{Error as RError, Runner as _, deterministic};
+
+    /// A failed warm counts the pages it read before failing and returns its error.
+    #[test]
+    fn test_record_counts_pages_of_failed_warm() {
+        deterministic::Runner::default().start(|context| async move {
+            let metrics = PrefetchMetrics::new(&context);
+            let result = metrics.record(Err(WarmError {
+                pages_read: 3,
+                source: RError::ReadFailed,
+            }));
+            assert!(matches!(result, Err(Error::Runtime(RError::ReadFailed))));
+            let encoded = context.encode();
+            let pages = encoded
+                .lines()
+                .find(|line| line.starts_with("prefetched_pages"))
+                .expect("prefetched pages are registered");
+            assert!(pages.ends_with(" 3"), "{pages}");
+        });
     }
 }

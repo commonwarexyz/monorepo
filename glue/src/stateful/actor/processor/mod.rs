@@ -36,9 +36,9 @@ use commonware_macros::{boxed, select};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock, Spawner,
-    signal::Signal,
     telemetry::metrics::{GaugeExt, histogram::Timer},
 };
+use commonware_storage::settle::{Shutdown, settle};
 use commonware_utils::{
     Array, Widen,
     sync::{Mutex, Notify},
@@ -332,8 +332,8 @@ pub(super) enum PrepareBatchesError {
     /// The anchor advanced beyond the requested state. A verification can still
     /// compare its block with canonical history. A build needs forkable state.
     Stale,
-    /// A read found the database closed, or the application task ended on
-    /// cancellation or shutdown. The request ends without an answer.
+    /// A read found the database closed, the runtime interrupted a storage call, or the
+    /// application task ended on cancellation or shutdown. The request ends without an answer.
     Closed,
 }
 
@@ -344,16 +344,6 @@ pub(super) struct Applied<T> {
 
     /// Prune that became due with this finalization.
     pub(super) prune: Option<Prune<T>>,
-}
-
-/// Panics with `failure` during normal operation. Shutdown can interrupt storage, so log the
-/// failure and stay pending if `stopped` has fired.
-async fn fail_unless_stopped<T>(stopped: Signal, failure: String) -> T {
-    if stopped.now_or_never().is_some() {
-        warn!(failure, "abandoning a failed operation during shutdown");
-        return std::future::pending().await;
-    }
-    panic!("{failure}");
 }
 
 /// Marshal and database prune targets selected from finalized history.
@@ -370,16 +360,20 @@ impl<T> Prune<T> {
     ///
     /// The caller must ensure a completed database barrier covers `barrier_height` and that no
     /// database barrier is active.
-    async fn run<E, DBs, S, V, N>(self, databases: DBs, marshal: &MarshalMailbox<S, V, N>) -> DBs
+    async fn run<E, DBs, S, V, N>(
+        self,
+        databases: DBs,
+        marshal: &MarshalMailbox<S, V, N>,
+    ) -> Result<DBs, Shutdown>
     where
         DBs: DatabaseSet<E, SyncTargets = T>,
         S: CertificateVerifier,
         V: MarshalVariant,
         N: Array,
     {
-        let databases = databases.prune(&self.qmdb_target).await;
+        let databases = databases.prune(&self.qmdb_target).await?;
         marshal.prune(self.marshal_height);
-        databases
+        Ok(databases)
     }
 }
 
@@ -489,10 +483,9 @@ impl BuildFailure {
         }
     }
 
-    pub(super) fn check(&self, context: &impl Spawner) {
-        if let Some(message) = self.message.get()
-            && context.stopped().now_or_never().is_none()
-        {
+    /// Panics with the first recorded failure, whether or not the actor is stopping.
+    pub(super) fn check(&self) {
+        if let Some(message) = self.message.get() {
             panic!("{message}");
         }
     }
@@ -581,13 +574,15 @@ where
         &mut self,
         prune: Prune<SyncTargets<A, E>>,
         marshal: &MarshalMailbox<S, V, N>,
-    ) where
+    ) -> Result<(), Shutdown>
+    where
         S: CertificateVerifier,
         V: MarshalVariant,
         N: Array,
     {
         let databases = self.take_databases();
-        self.databases = Some(prune.run(databases, marshal).await);
+        self.databases = Some(prune.run(databases, marshal).await?);
+        Ok(())
     }
 
     /// Returns the current branch anchor.
@@ -598,23 +593,24 @@ where
     /// Capture a snapshot of the database set's applied state and publish it at the branch
     /// anchor's height.
     #[boxed]
-    pub(super) async fn publish_snapshot(&mut self) {
-        let (databases, snapshots) = self.take_databases().snapshot().await;
+    pub(super) async fn publish_snapshot(&mut self) -> Result<(), Shutdown> {
+        let (databases, snapshots) = self.take_databases().snapshot().await?;
         self.databases = Some(databases);
         self.publisher
             .publish(self.execution.branch_anchor().height, snapshots);
+        Ok(())
     }
 
     /// Capture and publish applied state, and start the barrier that makes it durable.
     ///
     /// The caller must await the previous barrier before starting another.
     #[boxed]
-    pub(super) async fn start_sync(&mut self) -> Barrier {
-        let (databases, snapshots, barrier) = self.take_databases().finalize().await;
+    pub(super) async fn start_sync(&mut self) -> Result<Barrier, Shutdown> {
+        let (databases, snapshots, barrier) = self.take_databases().finalize().await?;
         self.databases = Some(databases);
         self.publisher
             .publish(self.execution.branch_anchor().height, snapshots);
-        barrier
+        Ok(barrier)
     }
 
     #[cfg(test)]
@@ -677,7 +673,8 @@ where
     /// state remains cached through the application's `finalized` hook.
     ///
     /// Panics if `block` does not have the next height and the branch anchor as its parent, or if
-    /// an uncached block fails to process or match its commitments.
+    /// an uncached block fails to process or match its commitments. Shutdown leaves the block
+    /// unacknowledged for replay.
     #[boxed]
     pub(super) async fn finalize<P>(
         &mut self,
@@ -685,7 +682,7 @@ where
         provider: &P,
         block: &Digested<A::Block>,
         start_barrier: bool,
-    ) -> Applied<SyncTargets<A, E>>
+    ) -> Result<Applied<SyncTargets<A, E>>, Shutdown>
     where
         P: BlockProvider<Block = A::Block> + Clone,
     {
@@ -774,27 +771,9 @@ where
                     self.execution.prefetch_floors(&batch);
                     batch
                 }
-                Ok(Some(_)) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        "finalize reconstruction must match block commitments".into(),
-                    )
-                    .await
-                }
-                Ok(None) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        "finalize reconstruction must process the block".into(),
-                    )
-                    .await
-                }
-                Err(err) => {
-                    fail_unless_stopped(
-                        context.stopped(),
-                        format!("finalize reconstruction failed: {err}"),
-                    )
-                    .await
-                }
+                Ok(Some(_)) => panic!("finalize reconstruction must match block commitments"),
+                Ok(None) => panic!("finalize reconstruction must process the block"),
+                Err(err) => settle(Err(err), "finalize reconstruction failed")?,
             }
         };
 
@@ -810,14 +789,14 @@ where
             .await;
 
         // A build can fail during reconstruction or capture. Check before any member mutates.
-        self.build_failure.check(context);
+        self.build_failure.check();
 
         // A request can arrive while one member is still applying the block.
         self.publisher.begin_apply();
-        let databases = self.take_databases().apply(batch).await;
+        let databases = self.take_databases().apply(batch).await?;
         self.databases = Some(databases);
         let barrier = if start_barrier {
-            Some(self.start_sync().await)
+            Some(self.start_sync().await?)
         } else {
             None
         };
@@ -848,7 +827,7 @@ where
         advanced.notify_waiters();
         timer.observe(context);
 
-        Applied { barrier, prune }
+        Ok(Applied { barrier, prune })
     }
 }
 
@@ -1242,7 +1221,6 @@ where
                 PrepareBatchesError::Stale => PrepareBatchesError::Invalid,
                 other => other,
             })?;
-        let stopped = context.stopped();
         let merkleized = match app
             .process(
                 (context, consensus_context),
@@ -1265,12 +1243,11 @@ where
                 debug!(block = ?digest, "block execution lost its branch");
                 return Err(PrepareBatchesError::Invalid);
             }
-            Err(ExecutionError::Closed) => {
+            Err(err) => {
+                // Only a closed database or a shutdown returns.
+                let _ = settle(Err::<(), _>(err), "process failed");
                 debug!(block = ?digest, "block execution found the databases closed");
                 return Err(PrepareBatchesError::Closed);
-            }
-            Err(err @ ExecutionError::Fatal(_)) => {
-                fail_unless_stopped(stopped, format!("process failed: {err}")).await
             }
         };
 
@@ -1525,15 +1502,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning,
-        fail_unless_stopped,
-    };
+    use super::{Applied, Execution, Flight, PrepareBatchesError, Processor, Prune, Pruning};
     use crate::stateful::{
         Application, ExecutionError, Finality, Input, Proposed, PruneConfig,
         actor::{core::Proposal, metrics::Metrics as StatefulMetrics},
         db::{Anchor, Barrier, DatabaseSet, Merkleized as _, Single, Unmerkleized as _},
-        tests::mocks::digested,
+        tests::mocks::{digested, signal_stop},
     };
     use commonware_codec::{Encode, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
     use commonware_consensus::{
@@ -1551,15 +1525,16 @@ mod tests {
     use commonware_macros::{boxed, select};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
-        ContextCell, Runner as _, Spawner as _, Supervisor as _, buffer::paged::CacheRef,
-        deterministic,
+        ContextCell, Error as RuntimeError, Runner as _, Spawner as _, Supervisor as _,
+        buffer::paged::CacheRef, deterministic,
     };
     use commonware_storage::{
         journal::{
-            authenticated::Config as MerkleConfig, contiguous::fixed::Config as FixedLogConfig,
+            Error as JournalError, authenticated::Config as MerkleConfig,
+            contiguous::fixed::Config as FixedLogConfig,
         },
         mmr::{self, Location},
-        qmdb::{any, sync::Target},
+        qmdb::{Error as QmdbError, any, sync::Target},
         translator::TwoCap,
     };
     use commonware_utils::{
@@ -2231,7 +2206,8 @@ mod tests {
             let databases = <DbSet<deterministic::Context> as DatabaseSet<
                 deterministic::Context,
             >>::init(context.child("databases"), config.clone(), None)
-            .await;
+            .await
+            .unwrap();
             let metrics = StatefulMetrics::new(&context);
             let (publisher, _) = crate::stateful::db::Publisher::new(&context);
             Self {
@@ -2303,7 +2279,8 @@ mod tests {
             let Applied { barrier, .. } = self
                 .processor
                 .finalize(self.context_cell.as_present(), &self.provider, &block, true)
-                .await;
+                .await
+                .unwrap();
             assert_durable(barrier).await;
             true
         }
@@ -2352,7 +2329,8 @@ mod tests {
             let Applied { barrier, prune } = self
                 .processor
                 .finalize(self.context_cell.as_present(), &self.provider, &block, true)
-                .await;
+                .await
+                .unwrap();
             assert_durable(barrier).await;
             prune
         }
@@ -2645,7 +2623,8 @@ mod tests {
                 config,
                 None,
             )
-            .await;
+            .await
+            .unwrap();
         });
     }
 
@@ -2753,7 +2732,7 @@ mod tests {
             release
                 .send(())
                 .expect("finalized hook should remain active");
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
         });
     }
@@ -2893,7 +2872,7 @@ mod tests {
 
             // The root leaves the cache once the hook returns.
             hook_release.send(()).unwrap();
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
             assert!(!execution.pending_contains(&winner.digest()));
             assert_eq!(execution.metrics.pending_blocks.get(), 0);
@@ -2990,7 +2969,7 @@ mod tests {
             assert!(forked.is_ok(), "finalizing winner must remain forkable");
 
             drop(read);
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
         });
     }
@@ -3058,7 +3037,7 @@ mod tests {
             finalized_release
                 .send(())
                 .expect("finalized hook should remain active");
-            let Applied { barrier, .. } = finalize.await;
+            let Applied { barrier, .. } = finalize.await.unwrap();
             assert_durable(barrier).await;
             assert!(matches!(
                 observations.lock().as_slice(),
@@ -4719,33 +4698,127 @@ mod tests {
         });
     }
 
-    /// A failed operation panics while the actor runs.
-    #[test]
-    #[should_panic(expected = "process failed: injected")]
-    fn failure_panics_while_running() {
+    /// The step of a request or finalization that an application failure reaches.
+    #[derive(Clone, Copy)]
+    enum Step {
+        Candidate,
+        Build,
+        Finalize,
+    }
+
+    /// Runs `step` for a child of genesis whose application call returns `failure`, after
+    /// the stop signal if `stopped`.
+    async fn fail_step(
+        context: deterministic::Context,
+        step: Step,
+        failure: fn() -> ExecutionError,
+        stopped: bool,
+    ) {
+        let mut harness = Harness::new(context.child("harness")).await;
+        let genesis = Block::genesis();
+        let block = harness.stage_pending_child(&genesis, View::new(1)).await;
+        harness.processor.clear_pending();
+        harness.processor.app.failure = Some(failure);
+        if stopped {
+            signal_stop(&context).await;
+        }
+        match step {
+            Step::Candidate => {
+                let flight = join_flight(
+                    &harness.processor.execution,
+                    &harness.processor.app,
+                    harness.context_cell.as_present(),
+                    marshal_ancestry::from_iter([digested(block), digested(genesis)]),
+                );
+                assert_eq!(flight.await.map(drop), Err(PrepareBatchesError::Closed));
+            }
+            Step::Build => {
+                let built = harness.build(&genesis, View::new(1), false).await;
+                assert!(matches!(built, Err(PrepareBatchesError::Closed)));
+            }
+            Step::Finalize => {
+                let result = harness
+                    .processor
+                    .finalize(
+                        harness.context_cell.as_present(),
+                        &harness.provider,
+                        &digested(block),
+                        true,
+                    )
+                    .await;
+                assert!(result.is_err());
+                assert_eq!(harness.processor.branch_anchor().height, Height::zero());
+            }
+        }
+    }
+
+    /// A fatal application error panics whether or not the actor is stopping.
+    #[rstest::rstest]
+    #[should_panic(expected = "failed: storage failure: injected")]
+    fn fatal_error_panics(
+        #[values(Step::Candidate, Step::Build, Step::Finalize)] step: Step,
+        #[values(false, true)] stopped: bool,
+    ) {
         deterministic::Runner::default().start(|context| async move {
-            let () =
-                fail_unless_stopped(context.stopped(), "process failed: injected".into()).await;
+            fail_step(
+                context,
+                step,
+                || ExecutionError::Fatal("injected".into()),
+                stopped,
+            )
+            .await;
         });
     }
 
-    /// After shutdown a failed operation stays pending until the actor drops it.
-    #[test]
-    fn failure_is_abandoned_after_shutdown() {
+    /// A storage call the runtime interrupts leaves a request unanswered and a finalized block
+    /// unapplied, without a panic.
+    #[rstest::rstest]
+    fn interrupted_storage_call_is_not_a_failure(
+        #[values(Step::Candidate, Step::Build, Step::Finalize)] step: Step,
+        #[values(false, true)] stopped: bool,
+    ) {
         deterministic::Runner::default().start(|context| async move {
-            let stopped = context.stopped();
-            let stopper = context.child("stopper");
-            let stop = context.child("stop").spawn(|_| async move {
-                stopper.stop(0, None).await.expect("runtime must stop");
-            });
-            let _ = context.stopped().await;
-            let mut failed = Box::pin(fail_unless_stopped::<()>(
-                stopped,
-                "process failed: injected".into(),
-            ));
-            assert!(futures::poll!(&mut failed).is_pending());
-            drop(failed);
-            stop.await.expect("stop task must finish");
+            let interrupted = || {
+                ExecutionError::from(QmdbError::<mmr::Family>::Journal(JournalError::Runtime(
+                    RuntimeError::Closed,
+                )))
+            };
+            fail_step(context.child("step"), step, interrupted, stopped).await;
+        });
+    }
+
+    /// A recorded build failure panics whether or not the actor is stopping.
+    #[rstest::rstest]
+    #[should_panic(expected = "build failed: injected")]
+    fn build_failure_panics(#[values(false, true)] stopped: bool) {
+        deterministic::Runner::default().start(|context| async move {
+            let harness = Harness::new(context.child("harness")).await;
+            harness
+                .processor
+                .build_failure
+                .record("build failed: injected".into());
+            if stopped {
+                signal_stop(&context).await;
+            }
+            harness.processor.build_failure.check();
+        });
+    }
+
+    /// A recorded build failure stops a finalization after the stop signal, before the block
+    /// is applied.
+    #[test]
+    #[should_panic(expected = "build failed: injected")]
+    fn build_failure_stops_finalize_after_stop() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut harness = Harness::new(context.child("harness")).await;
+            let genesis = Block::genesis();
+            let block = harness.stage_pending_child(&genesis, View::new(1)).await;
+            harness
+                .processor
+                .build_failure
+                .record("build failed: injected".into());
+            signal_stop(&context).await;
+            harness.finalize(block).await;
         });
     }
 }

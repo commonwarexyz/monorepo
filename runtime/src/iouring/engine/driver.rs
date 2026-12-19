@@ -2689,7 +2689,10 @@ pub mod tests {
                     (10, Err(Error::Timeout)),
                     (0, Err(Error::Timeout)),
                     (-libc::EINVAL, Err(Error::Timeout)),
-                    (-libc::EIO, Err(Error::Timeout)),
+                    (
+                        -libc::EIO,
+                        Err(std::io::Error::from_raw_os_error(libc::EIO).into()),
+                    ),
                     (-libc::ECANCELED, Err(Error::ReadFailed)),
                     (3 * DIRECT_ALIGN as i32, Ok(())),
                 ] {
@@ -2717,9 +2720,8 @@ pub mod tests {
                     assert_eq!(harness.driver.state.waiters.in_flight(), 1);
                     assert!(harness.completed.is_empty());
 
-                    // The simulated operation CQE ends the read without a successor. A covering
-                    // completion succeeds, ECANCELED fails, and any other result times out,
-                    // including one that would otherwise continue the read or fall back.
+                    // A terminal completion keeps its result even after cancellation.
+                    // Only a read that would need another submission times out.
                     harness.simulated_completion(id, result);
                     assert!(harness.driver.is_empty());
                     assert!(harness.driver.state.ready_queue.queue.is_empty());
@@ -2731,6 +2733,9 @@ pub mod tests {
                         (Ok(buf), Ok(())) => assert_eq!(buf.len(), len),
                         (Err((_, Error::Timeout)), Err(Error::Timeout))
                         | (Err((_, Error::ReadFailed)), Err(Error::ReadFailed)) => {}
+                        (Err((_, Error::Io(error))), Err(Error::Io(expected))) => {
+                            assert_eq!(error.raw_os_error(), expected.raw_os_error());
+                        }
                         (output, outcome) => panic!("{result}: {output:?} must match {outcome:?}"),
                     }
 

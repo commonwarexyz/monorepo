@@ -50,7 +50,7 @@ use commonware_macros::{select, test_group, test_traced};
 use commonware_p2p::simulated::Link;
 use commonware_parallel::Sequential;
 use commonware_runtime::{
-    Clock as _, Runner as _, Spawner as _, Supervisor as _,
+    Clock as _, Error as RuntimeError, Runner as _, Spawner as _, Supervisor as _,
     buffer::paged::CacheRef,
     deterministic,
     mocks::{DelayedSyncContext, PendingSyncs, drive_pending_syncs, release_pending_syncs},
@@ -1286,7 +1286,8 @@ async fn build_chain(context: &deterministic::Context, blocks: u64) -> (Block, V
         qmdb_config("certify-chain-builder", page_cache),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let mut batches = <SingleDatabaseSet<deterministic::Context> as DatabaseSet<
         deterministic::Context,
     >>::new_batches(&databases.readers())
@@ -1346,7 +1347,8 @@ async fn build_multi_chain(
         multi_qmdb_config("certify-multi-chain-builder", page_cache),
         None,
     )
-    .await;
+    .await
+    .unwrap();
     let mut batches = <MultiDatabaseSet<deterministic::Context> as DatabaseSet<
         deterministic::Context,
     >>::new_batches(&databases.readers())
@@ -1436,7 +1438,8 @@ fn out_of_order_certifications_complete_on_qmdb() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -1449,7 +1452,8 @@ fn out_of_order_certifications_complete_on_qmdb() {
             "certify-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1562,7 +1566,8 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let (dispatched_sender, mut dispatched) = mpsc::unbounded_channel();
@@ -1576,7 +1581,8 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
             "deferred-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -1759,7 +1765,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -1780,7 +1786,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                 Standard<Block>,
             >::init(delayed.child("metadata"), "stable-leader-qmdb-stateful", ()),
         )
-        .await;
+        .await.unwrap();
         let mut db_config = qmdb_config("stable-leader-qmdb-stateful", page_cache);
         db_config.log.items_per_blob = NZU64!(1024);
         let publication_context = delayed.child("publication");
@@ -1940,7 +1946,8 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -1956,7 +1963,8 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
             "certify-multi-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -2430,7 +2438,7 @@ macro_rules! start_qmdb_node {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, resolver_handler) =
             handler::init($context.child("marshal_resolver"), NZUsize!(8));
         let plan = SyncPlan::init(
@@ -2438,7 +2446,7 @@ macro_rules! start_qmdb_node {
             concat!($prefix, "-stateful").to_string(),
             (),
         )
-        .await;
+        .await.unwrap();
         let publication_context = $context.child("publication");
         let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -3274,7 +3282,8 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -3290,7 +3299,8 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
             "prune-overlap-multi-qmdb-stateful".to_string(),
             (),
         )
-        .await;
+        .await
+        .unwrap();
         let publication_context = context.child("publication");
         let (snapshot_publisher, _snapshot_subscriber) = Publisher::new(&publication_context);
         let (stateful, stateful_mailbox) = StatefulActor::new(
@@ -3478,7 +3488,8 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
 }
 
 /// QMDB staleness maps to [`ExecutionError::Stale`], refusals that depend only on the block to
-/// [`ExecutionError::Invalid`], and every other failure to [`ExecutionError::Fatal`].
+/// [`ExecutionError::Invalid`], a call the runtime interrupted to [`ExecutionError::Closed`], and
+/// every other failure to [`ExecutionError::Fatal`].
 #[test]
 fn qmdb_errors_map_to_execution_errors() {
     use commonware_storage::{mmr, qmdb};
@@ -3514,6 +3525,18 @@ fn qmdb_errors_map_to_execution_errors() {
     ));
     assert!(matches!(
         ExecutionError::from(Error::NotCommitBoundary(location)),
+        ExecutionError::Fatal(_)
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::Closed)),
+        ExecutionError::Closed
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::Aborted)),
+        ExecutionError::Closed
+    ));
+    assert!(matches!(
+        ExecutionError::from(Error::Runtime(RuntimeError::ReadFailed)),
         ExecutionError::Fatal(_)
     ));
 }

@@ -47,8 +47,8 @@ fn probe_index<'a, F: Family, K: Key + 'a, I: UnorderedIndex<Value = Location<F>
     std::hint::black_box(probed);
 }
 
-/// Apply a single diff entry to the key index and activity bitmap in lockstep:
-/// install the entry's `Active` location and clear the key's prior location.
+/// Apply a diff entry to the key index and activity bitmap together.
+#[inline]
 fn apply_diff<F: Family, I: UnorderedIndex<Value = Location<F>>, const N: usize>(
     index: &mut I,
     bitmap: &mut bitmap::Prunable<N>,

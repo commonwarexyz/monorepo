@@ -280,7 +280,7 @@ where
     .await
     .expect("standard blocks archive must open");
     let genesis = Digested::compute(Block::genesis(), &Sequential).await;
-    let (standard_actor, standard_marshal, _) = MarshalActor::init(
+    let Ok((standard_actor, standard_marshal, _)) = MarshalActor::init(
         context.child("standard_marshal"),
         std_finalizations,
         std_blocks,
@@ -302,7 +302,10 @@ where
             strategy: Sequential,
         },
     )
-    .await;
+    .await
+    else {
+        return;
+    };
 
     // Start the orchestrator and standard application at genesis or their durable position.
     let application = Application::new();
@@ -376,7 +379,8 @@ where
                 strategy: Sequential,
             },
         )
-        .await;
+        .await
+        .ok()?;
 
         // Publish the mailbox once the coding marshal can answer requests.
         let coding_application = Marshaled::new(
@@ -393,7 +397,7 @@ where
         let reporters = Reporters::from((coding_app, coding_orchestrator));
         let handle = coding_actor.start(reporters, shards_mailbox, coding_resolver);
         ready.send_lossy(coding_marshal.clone());
-        (coding_marshal, coding_application, handle)
+        Some((coding_marshal, coding_application, handle))
     };
     let orchestrator_handle = orchestrator_actor.start(
         vote_network,

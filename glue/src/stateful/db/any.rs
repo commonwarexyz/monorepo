@@ -315,7 +315,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
@@ -370,7 +370,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static {
         let bounds = batch.bounds();
         Db::prefetch_floor(
             self,
@@ -395,8 +395,8 @@ mod tests {
         buffer::paged::CacheRef,
         deterministic,
         mocks::{
-            DelayedSyncContext, PendingSyncs, RecordingContext, drive_pending_syncs,
-            release_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, PendingSyncs, RecordingContext,
+            drive_pending_syncs, release_pending_syncs,
         },
         telemetry::metrics::metric_samples,
     };
@@ -408,7 +408,8 @@ mod tests {
         qmdb::{self, any::unordered::fixed},
         translator::TwoCap,
     };
-    use commonware_utils::{NZU16, NZU64, NZUsize};
+    use commonware_utils::{NZU16, NZU64, NZUsize, probability};
+    use futures::join;
     use std::num::{NonZeroU16, NonZeroUsize};
 
     /// Ordered databases get the same [`Qmdb`] support as unordered ones.
@@ -430,6 +431,16 @@ mod tests {
 
     type UnorderedFixedDb =
         fixed::Db<mmr::Family, deterministic::Context, Digest, Digest, Sha256, TwoCap, Sequential>;
+
+    type GatedFixedDb = fixed::Db<
+        mmr::Family,
+        DelayedReadContext<deterministic::Context>,
+        Digest,
+        Digest,
+        Sha256,
+        TwoCap,
+        Sequential,
+    >;
 
     const PAGE_SIZE: NonZeroU16 = NZU16!(101);
     const PAGE_CACHE_SIZE: NonZeroUsize = NZUsize!(11);
@@ -583,7 +594,7 @@ mod tests {
             // With only its keys prefetched, the child reads its floor candidates from storage.
             cache.clear();
             let prefetch = reader.read().await.unwrap().prefetch(&child_keys);
-            prefetch.await;
+            prefetch.await.unwrap();
             let before = misses();
             drop(
                 crate::stateful::db::Unmerkleized::merkleize(child())
@@ -599,7 +610,7 @@ mod tests {
             // the operations the parent's raise passed do not exhaust the budget first.
             cache.clear();
             let prefetch = reader.read().await.unwrap().prefetch(&child_keys);
-            prefetch.await;
+            prefetch.await.unwrap();
             Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
             let before = misses();
             drop(
@@ -612,6 +623,85 @@ mod tests {
             // A closed database skips the prefetch.
             drop(db);
             Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "database prefetch failed")]
+    fn failed_floor_prefetch_panics() {
+        deterministic::Runner::default().start(|context| async move {
+            // Leave active operations above the pending batch's floor for prefetch to read.
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let mut config = fixed_config("unordered-fixed-prefetch-floor-failed");
+            config.log.page_cache = cache.clone();
+            let db = <UnorderedFixedDb as ManagedDb<_>>::init(context.child("db"), config, None)
+                .await
+                .unwrap();
+            let db = Single::from(db);
+            let reader = db.reader();
+            let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+            let seed = ManagedDb::new_batch(reader.clone()).await.unwrap();
+            let seed = (0..300).fold(seed, |batch, i| batch.write(key(i), Some(key(i + 1000))));
+            let seed = crate::stateful::db::Unmerkleized::merkleize(seed)
+                .await
+                .unwrap();
+            let _db = db.apply(seed).await;
+            let parent = ManagedDb::new_batch(reader.clone()).await.unwrap();
+            let parent =
+                (150..210).fold(parent, |batch, i| batch.write(key(i), Some(key(i + 2000))));
+            let parent = crate::stateful::db::Unmerkleized::merkleize(parent)
+                .await
+                .unwrap();
+
+            // Force the prefetch to read from storage.
+            cache.clear();
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
+        });
+    }
+
+    #[test]
+    fn closed_floor_prefetch_ends_quietly() {
+        deterministic::Runner::default().start(|context| async move {
+            // Gate reads so the test can interrupt the prefetch after it starts.
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("db"),
+                pending: gates.clone(),
+            };
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let mut config = fixed_config("unordered-fixed-prefetch-floor-closed");
+            config.log.page_cache = cache.clone();
+            let db = <GatedFixedDb as ManagedDb<_>>::init(storage, config, None)
+                .await
+                .unwrap();
+            let db = Single::from(db);
+            let reader = db.reader();
+            let key = |i: u64| Sha256::hash(&[&i.to_be_bytes()]);
+            let seed = ManagedDb::new_batch(reader.clone()).await.unwrap();
+            let seed = (0..300).fold(seed, |batch, i| batch.write(key(i), Some(key(i + 1000))));
+            let seed = crate::stateful::db::Unmerkleized::merkleize(seed)
+                .await
+                .unwrap();
+            let _db = db.apply(seed).await;
+            let parent = ManagedDb::new_batch(reader.clone()).await.unwrap();
+            let parent =
+                (150..210).fold(parent, |batch, i| batch.write(key(i), Some(key(i + 2000))));
+            let parent = crate::stateful::db::Unmerkleized::merkleize(parent)
+                .await
+                .unwrap();
+
+            // Evict the cached pages so the prefetch reaches the gate.
+            cache.clear();
+            let closed = gates.arm();
+            let close = async move {
+                closed.blocked.await.unwrap();
+                drop(closed.release);
+            };
+            join!(
+                Single::<GatedFixedDb>::prefetch_floors(&reader, &parent),
+                close
+            );
         });
     }
 
@@ -747,7 +837,7 @@ mod tests {
             // Apply makes the parent visible without starting durability.
             let end = merkleized.target().range.end();
             let starts = pending.starts();
-            let db = db.apply(merkleized).await;
+            let db = db.apply(merkleized).await.unwrap();
             assert_eq!(pending.starts(), starts, "apply must not start durability");
             {
                 let guard = reader.read().await.unwrap();
@@ -756,7 +846,7 @@ mod tests {
 
             // The snapshot and the barrier share one write, including the partial page.
             recordings.clear();
-            let (_db, snapshot, barrier) = db.finalize().await;
+            let (_db, snapshot, barrier) = db.finalize().await.unwrap();
             assert_eq!(recordings.snapshot().writes.len(), 1);
             assert!(
                 pending.starts() > pending.completions(),

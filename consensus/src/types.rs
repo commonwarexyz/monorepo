@@ -2282,26 +2282,26 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_fallible_digest() {
-        // The codec prefixes the digest bytes with a reserved zero byte.
+        // The codec moves the reserved zero byte from the end to the front.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        struct Digest([u8; 31]);
+        struct Digest([u8; 32]);
 
         impl Random for Digest {
             fn random(mut rng: impl rand_core::CryptoRng) -> Self {
-                let mut buf = [0u8; 31];
-                rng.fill_bytes(&mut buf);
+                let mut buf = [0u8; 32];
+                rng.fill_bytes(&mut buf[..31]);
                 Self(buf)
             }
         }
 
         impl commonware_cryptography::Digest for Digest {
-            const EMPTY: Self = Self([0u8; 31]);
+            const EMPTY: Self = Self([0u8; 32]);
         }
 
         impl Write for Digest {
             fn write(&self, buf: &mut impl BufMut) {
                 buf.put_u8(0);
-                buf.put_slice(&self.0);
+                buf.put_slice(&self.0[..31]);
             }
         }
 
@@ -2317,7 +2317,9 @@ mod tests {
                 _: &Self::Cfg,
             ) -> Result<Self, commonware_codec::Error> {
                 commonware_codec::util::ensure_zeros(buf, 1)?;
-                Ok(Self(<[u8; 31]>::read(buf)?))
+                let mut bytes = [0; 32];
+                bytes[..31].copy_from_slice(&<[u8; 31]>::read(buf)?);
+                Ok(Self(bytes))
             }
         }
 

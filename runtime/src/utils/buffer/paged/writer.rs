@@ -179,6 +179,10 @@ impl<B: Blob> Recovery<B> {
     /// checksum slot that an interrupted write or shrink left behind. Earlier pages are not
     /// scanned.
     ///
+    /// The trim does not know how much of the blob the caller acknowledged as durable. A caller
+    /// must treat a recovered size below its acknowledged prefix as a failure, not as a torn
+    /// tail. A failed read returns its error and trims nothing.
+    ///
     /// Before appending, the tail-page contents must be durable: either pass a blob with no writes
     /// since it was opened or call [Self::sync]. Until then, recovery may read or truncate the
     /// blob. The discovered checksum slot seeds durable-slot tracking, so appending over a

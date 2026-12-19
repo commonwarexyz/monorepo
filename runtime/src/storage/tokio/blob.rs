@@ -1,3 +1,4 @@
+use super::{blocking, contained};
 use crate::{
     Buf, Error, Handle, IoBufMut, IoBufs, IoBufsMut, ReadOptions, WriteOptions,
     storage::{
@@ -48,6 +49,9 @@ const READ_LIMIT: usize = if cfg!(target_vendor = "apple") {
 } else {
     libc::ssize_t::MAX as usize
 };
+
+// The error message of a resize or sync whose blocking task panicked.
+const PANICKED: &str = "blocking task panicked";
 
 // Linux rejects more than IOV_MAX (1024) iovecs with EINVAL. Use the maximum so storage writes
 // span as few submissions as possible.
@@ -247,6 +251,16 @@ impl Shared {
         result
     }
 
+    /// The error of a sync of this open whose blocking task panicked.
+    fn sync_panicked(&self) -> Error {
+        let (partition, name) = &self.key;
+        Error::BlobSyncFailed(
+            partition.clone(),
+            hex(name),
+            std::io::Error::other(PANICKED).into(),
+        )
+    }
+
     /// Flush this open's mutations, crediting the tracker on success and poisoning it on failure.
     /// A poisoned open rejects every later durability claim.
     fn flush(&self, seen: u64) -> Result<(), Error> {
@@ -310,24 +324,26 @@ impl Blob {
         let shared = self.shared.clone();
         let identity = Arc::downgrade(&self.generation);
         let offset = self.data_offset;
-        task::spawn_blocking(move || {
-            #[cfg(test)]
-            {
-                let hook = shared.pending.test.before_metadata.lock().take();
-                if let Some((entered, release)) = hook {
-                    let _ = entered.send(());
-                    let _ = release.recv();
+        blocking(
+            move || {
+                #[cfg(test)]
+                {
+                    let hook = shared.pending.test.before_metadata.lock().take();
+                    if let Some((entered, release)) = hook {
+                        let _ = entered.send(());
+                        let _ = release.recv();
+                    }
                 }
-            }
-            if shared.pending.debt(&shared.key, &identity)? {
-                let result = shared.complete();
-                shared.pending.clear(&shared.key, &identity, &result);
-                result?;
-            }
-            Ok(shared.metadata()?.len() - offset)
-        })
+                if shared.pending.debt(&shared.key, &identity)? {
+                    let result = shared.complete();
+                    shared.pending.clear(&shared.key, &identity, &result);
+                    result?;
+                }
+                Ok(shared.metadata()?.len() - offset)
+            },
+            || Error::ReadFailed,
+        )
         .await
-        .map_err(|_| Error::ReadFailed)?
     }
 
     pub(crate) fn new(
@@ -613,17 +629,11 @@ impl crate::Blob for Blob {
         #[cfg(target_os = "linux")]
         if options.contains(ReadOptions::DONT_CACHE) && len > 0 {
             let file = self.shared.clone();
-            return task::spawn_blocking(move || {
-                if let Some(buf) = aio::read_direct(&file, physical, len) {
-                    return Ok(buf.into());
-                }
-
-                // Otherwise read the range through the page cache into a new buffer, with the
-                // RWF_DONTCACHE hint until the kernel or filesystem rejects it.
-                Ok(Self::read_owned_at(Cache::Disabled, &file, physical, len)?.into())
-            })
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+            return blocking(
+                move || Ok(aio::read_uncached(&file, physical, len)?.into()),
+                || Error::ReadFailed,
+            )
+            .await;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = physical;
@@ -653,12 +663,12 @@ impl crate::Blob for Blob {
         } else {
             Cache::Enabled
         };
-        task::spawn_blocking(move || {
+        let read = move || {
             // An uncached read first tries a direct read of the range's aligned superset, then
             // copies the range into the caller's buffers.
             #[cfg(target_os = "linux")]
             if matches!(cache, Cache::Disabled)
-                && let Some(buf) = aio::read_direct(&file, offset, len)
+                && let Some(buf) = aio::read_direct(&file, offset, len)?
             {
                 bufs.copy_from_slice(buf.as_ref());
                 return Ok(bufs);
@@ -677,9 +687,8 @@ impl crate::Blob for Blob {
                 bufs.copy_from_slice(temp.as_ref());
             }
             Ok(bufs)
-        })
-        .await
-        .map_err(|_| Error::ReadFailed)?
+        };
+        blocking(read, || Error::ReadFailed).await
     }
 
     fn read_many(
@@ -741,7 +750,10 @@ impl crate::Blob for Blob {
                 let (tx, rx) = oneshot::channel();
                 let file = self.shared.clone();
                 task::spawn_blocking(move || {
-                    let result = Self::read_owned_at(cache, &file, offset, len);
+                    let result = contained(
+                        || Self::read_owned_at(cache, &file, offset, len),
+                        || Error::ReadFailed,
+                    );
                     let _ = tx.send(result.map(Into::into));
                 });
                 Handle::from_receiver(rx)
@@ -805,7 +817,7 @@ impl crate::Blob for Blob {
         if !fused {
             self.shared.tracker.write();
         }
-        task::spawn_blocking(move || {
+        let write = move || {
             // Preserve the single-buffer fast path when no option requires per-write flags.
             let mut bufs = if !sync && !cache.is_disabled(&file.dont_cache_supported) {
                 match bufs.try_into_single() {
@@ -859,9 +871,8 @@ impl crate::Blob for Blob {
                 file.flush(seen)?;
             }
             Ok(())
-        })
-        .await
-        .map_err(|_| Error::WriteFailed)?
+        };
+        blocking(write, || Error::WriteFailed).await
     }
 
     async fn resize(&self, len: u64) -> Result<(), Error> {
@@ -872,21 +883,23 @@ impl crate::Blob for Blob {
             .filter(|len| *len <= i64::MAX as u64)
             .ok_or(Error::OffsetOverflow)?;
         self.shared.tracker.write();
-        task::spawn_blocking(move || {
+        let resize = move || {
             #[cfg(test)]
             file.wait_before_mutation();
             file.set_len(len)?;
             file.tracker.complete();
             Ok(())
-        })
-        .await
-        .map_err(|e| e.into())
-        .and_then(|r: std::io::Result<()>| r)
-        .map_err(|e| {
+        };
+
+        // A failure keeps the kernel's error code, and a panic becomes an I/O error of its own.
+        let panicked = || std::io::Error::other(PANICKED).into();
+        blocking(resize, panicked).await.map_err(|error| {
+            let Error::Io(error) = error else {
+                return error;
+            };
             let (partition, name) = &self.shared.key;
-            Error::BlobResizeFailed(partition.clone(), hex(name), e.into())
-        })?;
-        Ok(())
+            Error::BlobResizeFailed(partition.clone(), hex(name), error)
+        })
     }
 
     async fn sync(&self) -> Result<(), Error> {
@@ -900,13 +913,7 @@ impl crate::Blob for Blob {
         }
         let file = self.shared.clone();
         let seen = self.shared.tracker.begin_sync();
-        task::spawn_blocking(move || file.flush(seen))
-            .await
-            .map_err(|e| {
-                let err: std::io::Error = e.into();
-                let (partition, name) = &self.shared.key;
-                Error::BlobSyncFailed(partition.clone(), hex(name), err.into())
-            })?
+        blocking(move || file.flush(seen), || self.shared.sync_panicked()).await
     }
 
     async fn start_sync(&self) -> Handle<()> {
@@ -925,7 +932,7 @@ impl crate::Blob for Blob {
         let after_start_sync = file.test.after_start_sync.lock().take();
         task::spawn_blocking(move || {
             // Release this operation's blob ownership before publishing its completion.
-            let result = file.flush(seen);
+            let result = contained(|| file.flush(seen), || file.sync_panicked());
             drop(file);
             let _ = tx.send(result);
             #[cfg(test)]
@@ -1553,35 +1560,30 @@ mod tests {
         std::fs::remove_dir_all(directory).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
+    /// Operations that the shut-down runtime never runs report [Error::Closed].
     #[test]
-    fn test_read_many_retired_runtime_reports_error() {
+    fn test_operations_after_shutdown_are_closed() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        let (storage, directory) = storage_for_reopen_test("read_many_retired", Layout::ALL);
+        let (storage, directory) = storage_for_reopen_test("retired_runtime", Layout::ALL);
         let blob = runtime.block_on(async {
             let (blob, _) = storage.open("partition", b"blob").await.unwrap();
-            blob.write_at(0, b"data", WriteOptions::SYNC).await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
             blob
         });
-        if aio::direct(&blob.shared).is_none() {
-            drop(blob);
-            runtime.block_on(storage.remove("partition", None)).unwrap();
-            drop(storage);
-            std::fs::remove_dir_all(directory).unwrap();
-            return;
-        }
 
         let handle = runtime.handle().clone();
         drop(runtime);
         let entered = handle.enter();
-        let result = futures::executor::block_on(
-            blob.read_many(&[(0, 4)], ReadOptions::DONT_CACHE)
-                .try_collect::<Vec<_>>(),
-        );
-        assert!(matches!(result, Err(Error::ReadFailed)));
+        futures::executor::block_on(crate::storage::shared::check_stopped(
+            &storage,
+            "partition",
+            &blob,
+        ));
         drop(entered);
         drop(blob);
         drop(storage);
@@ -2024,9 +2026,10 @@ mod tests {
     }
 
     /// An uncached read falls back to a buffered read in the same call when its open has no direct
-    /// descriptor or its direct read fails, reads nothing, ends short of the range at a length that
-    /// is not a multiple of a blob page, or ends at a blob page and then reads nothing. A failed
-    /// direct read leaves later reads direct, and an empty read opens no descriptor.
+    /// descriptor or its direct read reads nothing, ends short of the range at a length that is not
+    /// a multiple of a blob page, or ends at a blob page and then reads nothing. A fallback leaves
+    /// later reads direct, and an empty read opens no descriptor. A direct read the kernel fails is
+    /// covered by [crate::storage::shared::check_kernel_errors].
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn test_read_at_falls_back_to_buffered_reads() {
@@ -2038,22 +2041,16 @@ mod tests {
             storage_for_reopen_test("read_at_fallback", Layout::V1..=Layout::V1);
 
         // The range's superset is the two blocks after the header. The first open has no direct
-        // descriptor, as after a rejected open. The others are write-only or read files that are
-        // empty, end inside the range at an unaligned length, or end at the block boundary inside
-        // it. None of these files holds the blob's bytes, so only a buffered read returns them.
+        // descriptor, as after a rejected open. The others read files that are empty, end inside
+        // the range at an unaligned length, or end at the block boundary inside it. None of these
+        // files holds the blob's bytes, so only a buffered read returns them.
         let header = Layout::V1.data_offset() as usize;
         let path = |name: &str| directory.join(name);
         std::fs::write(path("empty"), b"").unwrap();
         std::fs::write(path("short"), vec![0xEE; header + 150]).unwrap();
         std::fs::write(path("boundary"), vec![0xEE; header + BLOCK]).unwrap();
-        let unreadable = File::options()
-            .write(true)
-            .custom_flags(libc::O_DIRECT)
-            .open(path("empty"))
-            .expect("temporary directory must support O_DIRECT");
         let cases = [
             ("rejected", None, false),
-            ("unreadable", Some(unreadable), false),
             ("empty", Some(open_direct(&path("empty"))), false),
             ("short", Some(open_direct(&path("short"))), true),
             ("boundary", Some(open_direct(&path("boundary"))), true),
@@ -2273,12 +2270,18 @@ mod tests {
             )
         };
         let path = directory.join("file");
-        crate::storage::shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
-            (
-                blob.shared.tracker.is_dirty(),
-                blob.shared.tracker.failure(),
-            )
-        })
+        crate::storage::shared::check_kernel_errors(
+            &path,
+            IOVEC_BATCH_SIZE,
+            open,
+            |blob, file| assert!(blob.shared.direct.set(Some(file)).is_ok()),
+            |blob| {
+                (
+                    blob.shared.tracker.is_dirty(),
+                    blob.shared.tracker.failure(),
+                )
+            },
+        )
         .await;
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();

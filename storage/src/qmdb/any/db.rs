@@ -408,9 +408,11 @@ where
     /// the inactivity floor.
     ///
     /// The future does not borrow the database, so it can run alongside any database operation,
-    /// and it can be dropped at any point. Prefetching is best effort. Failures are logged.
-    /// A prefetch may hold backing blobs open before it is first polled. Finish or drop
-    /// outstanding prefetches before reopening the same database.
+    /// and it can be dropped at any point. Residency is best effort, as a warmed page can be
+    /// evicted before it is read. The future resolves once every read it started has finished,
+    /// and returns a failure if one occurred (see [Contiguous::prefetch]). A prefetch may hold backing
+    /// blobs open before it is first polled. Finish or drop outstanding prefetches before
+    /// reopening the same database.
     ///
     /// With the built-in [fixed](crate::journal::contiguous::fixed) and
     /// [variable](crate::journal::contiguous::variable) journals, each call to `prefetch`,
@@ -424,7 +426,8 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         let mut positions = Vec::with_capacity(keys.len());
         self.index
             .get_many(keys.iter().map(Borrow::borrow), |_, &loc| {
@@ -432,7 +435,8 @@ where
             });
         positions.sort_unstable();
         positions.dedup();
-        self.log.prefetch(&positions)
+        let prefetch = self.log.prefetch(&positions);
+        async move { prefetch.await.map_err(Error::Journal) }
     }
 
     /// Return a future that reads the first `candidates` operations at or above `floor` that this
@@ -451,7 +455,8 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         let candidates = candidates.min(self.active_keys);
         let mut positions = Vec::with_capacity(candidates);
         fill_from(
@@ -461,7 +466,8 @@ where
             candidates,
             &mut positions,
         );
-        self.log.prefetch_dense(&positions)
+        let prefetch = self.log.prefetch_dense(&positions);
+        async move { prefetch.await.map_err(Error::Journal) }
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
@@ -611,13 +617,8 @@ where
         start_loc: Location<F>,
         max_ops: NonZeroU64,
     ) -> Result<(Proof<F, H::Digest>, Vec<Operation<F, U>>), crate::qmdb::Error<F>> {
-        if historical_size > self.log.size() {
-            return Err(crate::qmdb::Error::Merkle(
-                crate::merkle::Error::RangeOutOfBounds(historical_size),
-            ));
-        }
-
-        let inactive_peaks = crate::qmdb::inactive_peaks_at(&self.log, historical_size).await?;
+        let inactive_peaks =
+            crate::qmdb::inactive_peaks_at(&self.log, historical_size, start_loc).await?;
         self.log
             .historical_proof(historical_size, start_loc, max_ops, inactive_peaks)
             .await

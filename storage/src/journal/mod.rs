@@ -78,6 +78,16 @@ pub enum Error {
     EmptyAppend,
 }
 
+impl crate::settle::StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+}
+
 // Reusable scratch for [`decode_sync`] on items larger than [`SYNC_READ_STACK_SIZE`], grown to
 // the largest item served on the thread.
 commonware_utils::thread_local_cache!(static SYNC_READ_SCRATCH: Vec<u8>);

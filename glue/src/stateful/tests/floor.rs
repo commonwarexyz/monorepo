@@ -116,7 +116,9 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                     .unwrap();
 
             // Every boot recovers from marshal. No state sync floor is configured.
-            let plan = SyncPlan::init(context.child("plan"), "floor-stateful", ()).await;
+            let plan = SyncPlan::init(context.child("plan"), "floor-stateful", ())
+                .await
+                .unwrap();
             if boot > 0 {
                 assert!(!plan.should_sync(true));
             }
@@ -144,7 +146,8 @@ fn live_floor_preserves_application_recovery(#[case] floor_height: u64) {
                         strategy: Sequential,
                     },
                 )
-                .await;
+                .await
+                .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut application) = Stateful::new(
                 context.child("stateful"),

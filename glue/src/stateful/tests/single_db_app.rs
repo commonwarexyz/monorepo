@@ -542,7 +542,8 @@ where
             partition_prefix.clone(),
             provider.certificate_codec_config_unbounded(),
         )
-        .await;
+        .await
+        .unwrap();
         let requested = self.enable_state_sync && delayed;
         let should_state_sync = plan.should_sync(requested);
 
@@ -572,7 +573,7 @@ where
                 node.wait_for_crossing(&context).await;
             }
             let selected = finalization.proposal.payload;
-            plan = plan.set_floor(finalization).await;
+            plan = plan.set_floor(finalization).await.unwrap();
             if let Some(node) = &node {
                 node.observations
                     .lock()
@@ -624,7 +625,8 @@ where
                 finalized_blocks,
                 marshal_config,
             )
-            .await;
+            .await
+            .unwrap();
         let sync_floor = plan.floor().cloned();
 
         // Snapshot publication channel and the QMDB state-sync resolver serving from it.

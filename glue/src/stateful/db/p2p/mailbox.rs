@@ -5,6 +5,7 @@ use commonware_cryptography::Digest;
 use commonware_storage::{
     merkle::Family,
     qmdb::sync::{Feedback, Request, Response, Source, source},
+    settle::StorageError,
 };
 use commonware_utils::channel::{mpsc, oneshot};
 use std::collections::VecDeque;
@@ -13,6 +14,14 @@ use std::collections::VecDeque;
 #[derive(Debug, thiserror::Error)]
 #[error("response dropped before completion")]
 pub struct ResponseDropped;
+
+// A live resolver holds the reply channel until the caller leaves. If the caller
+// sees it close, the resolver has stopped.
+impl StorageError for ResponseDropped {
+    fn is_closed_or_aborted(&self) -> bool {
+        true
+    }
+}
 
 /// Candidate responses and the channels through which callers judge them.
 pub(super) type Reply<R> = mpsc::Sender<(R, oneshot::Sender<bool>)>;
@@ -166,10 +175,16 @@ mod tests {
     use super::*;
     use commonware_cryptography::sha256;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
-    use commonware_storage::mmr;
+    use commonware_storage::{mmr, qmdb::sync::Error as SyncError};
     use commonware_utils::{NZU64, NZUsize};
 
     type TestResponse = Response<mmr::Family, u64, sha256::Digest>;
+
+    #[test]
+    fn dropped_response_interrupts_the_sync() {
+        let err = SyncError::<mmr::Family, _, sha256::Digest>::Source(ResponseDropped);
+        assert!(err.is_closed_or_aborted(), "{err}");
+    }
 
     #[test]
     fn overflow_orders_live_requests() {

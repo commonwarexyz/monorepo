@@ -388,7 +388,7 @@ pub(crate) mod test {
     use commonware_codec::{Codec, CodecShared, Encode as _};
     use commonware_cryptography::{Hasher, Sha256, sha256::Digest};
     use commonware_runtime::{Supervisor as _, buffer::paged::CacheRef, deterministic::Context};
-    use commonware_utils::{NZU16, NZU64, NZUsize, Widen, bitmap::Prunable};
+    use commonware_utils::{NZU16, NZU64, NZUsize, Widen, bitmap::Prunable, probability};
     use core::{fmt::Debug, future::Future, ops::RangeInclusive, pin::Pin};
     use std::{
         collections::{BTreeMap, BTreeSet, HashMap},
@@ -2604,7 +2604,7 @@ pub(crate) mod test {
         let (tail_key, tail_value) = fillers[fillers.len() - 1];
         let absent = Sha256::hash(&[b"absent"]);
         let warm = [&keys[0], &tail_key, &absent];
-        db.prefetch(&warm).await;
+        db.prefetch(&warm).await.unwrap();
         let before = misses();
         assert_eq!(
             db.get_many(&warm).await.unwrap(),
@@ -2620,6 +2620,13 @@ pub(crate) mod test {
         );
         assert!(misses() > before, "unprefetched keys must miss");
 
+        // Evict the prefetched pages so the next request reaches the faulty storage.
+        cache.clear();
+        context.storage().set_read_rate(Some(probability!(1.0)));
+        let result = db.prefetch(&[&keys[0]]).await;
+        context.storage().set_read_rate(None);
+        assert!(result.is_err(), "a failed prefetch read must be returned");
+
         // A prefetch outlives the database handle it came from across a floor raise and a prune,
         // which may remove the blobs it reads, and completes harmlessly.
         let pending = assert_send_static(db.prefetch(&[&keys[4], &keys[5]]));
@@ -2629,8 +2636,8 @@ pub(crate) mod test {
         let db = db.commit().await.unwrap();
         let boundary = db.sync_boundary();
         let db = db.prune(boundary).await.unwrap();
-        pending.await;
-        db.prefetch(&[&keys[4], &keys[5]]).await;
+        pending.await.unwrap();
+        db.prefetch(&[&keys[4], &keys[5]]).await.unwrap();
         assert_eq!(
             db.get_many(&[&keys[4], &keys[5]]).await.unwrap(),
             [Some(values[4]), Some(values[5])]
@@ -2677,16 +2684,17 @@ pub(crate) mod test {
 
         // With only the keys prefetched, the walk reads its candidates from storage.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(&keys).await.unwrap();
         let before = misses();
         drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
         assert!(misses() > before, "the walk must read cold candidates");
 
         // Prefetching from a floor past the window leaves the window to be read from storage.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(&keys).await.unwrap();
         db.prefetch_floor(db.bounds().end, entries + keys.len())
-            .await;
+            .await
+            .unwrap();
         let before = misses();
         drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
         assert!(
@@ -2696,9 +2704,10 @@ pub(crate) mod test {
 
         // With the floor window prefetched too, merkleizing reads nothing from storage.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(&keys).await.unwrap();
         db.prefetch_floor(db.inactivity_floor(), entries + keys.len())
-            .await;
+            .await
+            .unwrap();
         let before = misses();
         drop(merkleize(&db, batch(&db), &mut Proportional).await.unwrap());
         assert_eq!(misses(), before, "a prefetched batch must not miss");
@@ -2717,7 +2726,7 @@ pub(crate) mod test {
         prefetch_neighbors: impl Fn(&D, &[Digest], &[Digest]) -> W,
     ) where
         D: DbAny<Family = F, Key = Digest, Value = Digest>,
-        W: Future<Output = ()>,
+        W: Future<Output = Result<(), QmdbError<F>>>,
     {
         // Seed keys, then pick creates whose first two bytes no seeded key shares, so the index
         // holds no candidates for them under a two-byte translator or partition prefix.
@@ -2747,15 +2756,15 @@ pub(crate) mod test {
 
         // With only the keys prefetched, relinking reads cold neighbors.
         cache.clear();
-        db.prefetch(&keys).await;
+        db.prefetch(&keys).await.unwrap();
         let before = misses();
         drop(hold_batch(&db, db.new_batch(), &changes).await);
         assert!(misses() > before, "relinking must read cold neighbors");
 
         // With the neighbors prefetched too, merkleizing reads nothing from storage.
         cache.clear();
-        db.prefetch(&keys).await;
-        prefetch_neighbors(&db, writes, deletes).await;
+        db.prefetch(&keys).await.unwrap();
+        prefetch_neighbors(&db, writes, deletes).await.unwrap();
         let before = misses();
         drop(hold_batch(&db, db.new_batch(), &changes).await);
         assert_eq!(misses(), before, "a prefetched batch must not miss");

@@ -8,7 +8,7 @@ use crate::{
     index::Ordered as Index,
     journal::contiguous::Contiguous,
     merkle::{Family, Location},
-    qmdb::{any::db::Db, operation::Key, value::ValueEncoding},
+    qmdb::{Error, any::db::Db, operation::Key, value::ValueEncoding},
 };
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
@@ -205,7 +205,8 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, K, V, C, I, H, N, S, W, D>
+    {
         let creates = writes
             .iter()
             .map(Borrow::borrow)
@@ -218,7 +219,8 @@ where
         }
         positions.sort_unstable();
         positions.dedup();
-        self.log.prefetch(&positions)
+        let prefetch = self.log.prefetch(&positions);
+        async move { prefetch.await.map_err(Error::Journal) }
     }
 
     /// Streams active (key, value) pairs in ascending key order within `range`. Read errors are
@@ -2027,7 +2029,7 @@ mod test {
         fn prefetch(
             &self,
             positions: &[u64],
-        ) -> impl Future<Output = ()> + Send + 'static + use<C> {
+        ) -> impl Future<Output = Result<(), JournalError>> + Send + 'static + use<C> {
             self.inner.prefetch(positions)
         }
 

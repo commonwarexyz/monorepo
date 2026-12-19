@@ -2197,7 +2197,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), buffer.clone(), resolver);
 
         ValidatorSetup {
@@ -2377,7 +2378,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<B>::default();
         actor.start(application.clone(), buffer.clone(), resolver);
 
@@ -2948,7 +2950,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
         ValidatorSetup {
@@ -3151,7 +3154,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<CodingB>::default();
         actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
@@ -6028,7 +6032,8 @@ where
         blocks,
         config,
     )
-    .await;
+    .await
+    .unwrap();
     let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
     let handle = match buffer {
         Some(buffer) => actor.start(application, buffer, (resolver_rx, resolver.clone())),
@@ -6220,6 +6225,7 @@ pub(crate) async fn seed_cache<H: TestHarness>(
         (),
     )
     .await
+    .unwrap()
 }
 
 /// Puts the finalization of `finalized` into marshal's cache under `partition_prefix` and
@@ -6247,9 +6253,14 @@ pub async fn assert_cached_finalization<H: TestHarness>(
     let cache = seed_cache::<H>(context, partition_prefix)
         .await
         .load_persisted_epochs()
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
-        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        cache
+            .get_finalization_for(H::digest(block))
+            .await
+            .unwrap()
+            .as_ref(),
         Some(finalization),
         "the finalization must be in the cache before marshal starts"
     );
@@ -8034,32 +8045,47 @@ pub fn dispatch_while_next_finalization_syncs<H: TestHarness>() {
     });
 }
 
-/// A stopped archive worker must not hide a failure from the concurrent certificate write.
-pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
+/// Neither a stopped archive worker nor a clean reader exit can hide a failed certificate write.
+pub fn shutdown_during_finalization_sync<H: TestHarness>(failed: bool, stop_runtime: bool) {
+    // This schedule runs the reader before the actor when shutdown wakes both.
     let runner = deterministic::Runner::new(
         deterministic::Config::new()
+            .with_seed(2)
             .with_catch_panics(true)
             .with_timeout(Some(Duration::from_secs(15))),
     );
     runner.start(|mut context| async move {
-        // Both writes are waiting when the archive worker stops.
+        // The actor awaits the second certificate while the first block's sync is pending.
         let (mut run, [one, two]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "archive-shutdown").await;
         let (archive, cache) = run.hold_overlapping_syncs(&one, &two).await;
 
-        // Leave the cache pending or make its error ready before the actor runs.
-        drop(archive);
+        // Make the failure ready before either shutdown path can run. Otherwise, leave
+        // the cache pending for an archive stop or close it alongside the reader.
         if failed {
             cache
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
+        } else if stop_runtime {
+            drop(cache);
         }
-        let result = run.marshal.handle.await;
-        if failed {
-            assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
+        if stop_runtime {
+            context.child("stop").stop(0, None).await.unwrap();
         } else {
-            result.expect("a pending cache write must not prevent shutdown");
+            drop(archive);
         }
+
+        // Neither shutdown path may publish the second block.
+        let result = (&mut run.marshal.handle).await;
+        if failed {
+            assert!(
+                matches!(result, Err(commonware_runtime::Error::Exited)),
+                "{result:?}"
+            );
+        } else {
+            result.expect("an unrelated pending write must not prevent shutdown");
+        }
+        assert!(!run.wrote_block(H::height(&two.0)));
         assert!(run.application.pending_ack_heights().is_empty());
         assert_eq!(run.application.tip().unwrap().0, H::height(&one.0));
     });

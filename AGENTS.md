@@ -15,6 +15,16 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 - Namespace strings must be globally unique and have the form `_COMMONWARE_<CRATE>_<OPERATION>`. Changing one is a breaking change.
 - Keep unsafe code minimal, prefer safe abstractions, and document every unsafe block with `// SAFETY:`.
 
+## Storage failure invariants
+
+Apply these rules at every storage boundary. Raise any proposed exception with a maintainer.
+
+- **Storage failures are fatal.** When a read, write, sync or validation fails, return the error unchanged to the data owner. The owner panics. This includes cache fills, prefetches and peer requests. Never hide the error by retrying another way, reporting a miss or logging and continuing.
+- **Expected absence is a result.** Use in-memory bounds to report pruned, unwritten or unpublished data, data outside a reader's view and out-of-range peer requests as `Ok(None)` or a dedicated variant. Never panic or return a runtime error for these cases.
+- **Shutdown stops the owner.** Every backend returns `Error::Closed` or `Error::Aborted` when shutdown interrupts a call. Use `is_closed_or_aborted` to recognize it. Stop without panicking, voting, delivering, acknowledging or replying. An interruption cannot hide another operation's failure.
+- **Recovery repairs only unacknowledged data.** At open, truncate a torn tail above the durable boundary. Any other damage is a storage failure.
+- **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
@@ -29,6 +39,8 @@ All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stabili
 Document public APIs clearly. Use `//!` for module docs, `///` for items, and include `# Examples` or `# Safety` where relevant. Keep comments concise, above the code they explain, and use plain ASCII characters. Do not write comments that narrate a change (e.g. "used to call bar() here") or describe implementation-specific behavior on a trait definition.
 
 ## Tests and validation
+
+Native tests run only on 64-bit targets. Assume a 64-bit `usize` in tests and omit pointer-width guards.
 
 ### Toolchain policy
 
@@ -61,7 +73,7 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Label runtime actors with `context.child(...)`; use `context.shared(true).spawn()` for CPU-intensive work in async code.
 - Per-peer gauges report current state, so remove a peer's entry when that state ends, such as when it leaves the tracked set, disconnects, or is unblocked. Per-peer counters record history and keep their entries.
 - Benchmark names use `module_path!()` and the format `module::operation/key=value key=value`.
-- When diagnosing a bug, add a failing test before claiming the cause. Mutable storage-operation failures are fatal: do not keep using that database instance or report its inconsistent state as a defect.
+- When diagnosing a bug, add a failing test before claiming the cause.
 - Storage handles and runtime writers take `self` on asynchronous methods that mutate storage and return it on success, so an error or a dropped future destroys it. A method may borrow instead when a failure leaves its receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow.
 
 ## Task-specific guides

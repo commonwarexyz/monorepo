@@ -49,6 +49,18 @@ pub enum Error {
     RecordCorrupted,
 }
 
+impl crate::settle::StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Ordinal(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Freezer(err) => err.is_closed_or_aborted(),
+            Self::RecordCorrupted => false,
+        }
+    }
+}
+
 // Preserve the archive's error classification for journal-owned metadata operations.
 impl From<crate::journal::Error> for Error {
     fn from(error: crate::journal::Error) -> Self {

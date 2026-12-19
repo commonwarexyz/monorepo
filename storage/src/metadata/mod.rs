@@ -80,6 +80,12 @@ pub enum Error {
     Corruption(String),
 }
 
+impl crate::settle::StorageError for Error {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Runtime(err) if err.is_closed_or_aborted())
+    }
+}
+
 /// Configuration for [Metadata] storage.
 #[derive(Clone)]
 pub struct Config<C> {

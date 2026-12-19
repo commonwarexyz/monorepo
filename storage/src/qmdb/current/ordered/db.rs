@@ -77,7 +77,8 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, K, V, I, H, N, S, W, D> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, C, K, V, I, H, N, S, W, D>
+    {
         self.any.prefetch_neighbors(writes, deletes)
     }
 

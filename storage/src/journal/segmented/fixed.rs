@@ -62,24 +62,20 @@ pub struct Config {
     pub replay_buffer: NonZeroUsize,
 }
 
-/// Returns the byte offset of the item at `position`.
-fn item_offset<A: CodecFixed>(position: u64) -> Result<u64, Error> {
+/// Returns the byte offset of the item at `position` in a section of `size` bytes, or
+/// [Error::ItemOutOfRange] if the item does not end within it.
+fn item_offset<A: CodecFixed>(position: u64, size: u64) -> Result<u64, Error> {
+    let item_size = A::SIZE as u64;
     position
-        .checked_mul(A::SIZE as u64)
+        .checked_mul(item_size)
+        .filter(|offset| offset.checked_add(item_size).is_some_and(|end| end <= size))
         .ok_or(Error::ItemOutOfRange(position))
 }
 
-/// Decodes the item at `position` from the outcome of reading its bytes. A read past the end
-/// of the section reports the position as out of range.
-fn decode_item<A: CodecFixedShared>(
-    position: u64,
-    read: Result<IoBufs, RError>,
-) -> Result<A, Error> {
-    let buf = read.map_err(|err| match err {
-        RError::BlobInsufficientLength | RError::OffsetOverflow => Error::ItemOutOfRange(position),
-        err => Error::Runtime(err),
-    })?;
-    A::decode(buf.coalesce()).map_err(Error::Codec)
+/// Decodes an item from the outcome of reading its bytes. The caller has checked the item lies
+/// within the section, so every read error, a short blob included, is a failure.
+fn decode_item<A: CodecFixedShared>(read: Result<IoBufs, RError>) -> Result<A, Error> {
+    A::decode(read?.coalesce()).map_err(Error::Codec)
 }
 
 /// An owned read-only view of one section with a fixed extent.
@@ -94,8 +90,8 @@ pub(super) struct Reader<B: Blob, A> {
 impl<B: Blob, A: CodecFixedShared> Reader<B, A> {
     /// Read the item at `position`, or fail with [Error::ItemOutOfRange] past the view.
     pub(super) async fn get(&self, position: u64) -> Result<A, Error> {
-        let offset = item_offset::<A>(position)?;
-        decode_item(position, self.sealed.read_at(offset, A::SIZE).await)
+        let offset = item_offset::<A>(position, self.sealed.size())?;
+        decode_item(self.sealed.read_at(offset, A::SIZE).await)
     }
 }
 
@@ -318,9 +314,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
 
-        // The read validates bounds against the blob's logical size.
-        let offset = item_offset::<A>(position)?;
-        decode_item(position, blob.read_at(offset, Self::CHUNK_SIZE).await)
+        let offset = item_offset::<A>(position, blob.size())?;
+        decode_item(blob.read_at(offset, Self::CHUNK_SIZE).await)
     }
 
     /// See [Journal::capture].
@@ -361,12 +356,11 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
             .get(section)?
             .ok_or(Error::SectionOutOfRange(section))?;
 
-        let mut offsets = positions.to_vec();
-        for offset in &mut offsets {
-            *offset = offset
-                .checked_mul(Self::CHUNK_SIZE_U64)
-                .ok_or(Error::ItemOutOfRange(*offset))?;
-        }
+        let size = blob.size();
+        let offsets = positions
+            .iter()
+            .map(|&position| item_offset::<A>(position, size))
+            .collect::<Result<Vec<_>, _>>()?;
 
         let hits = blob
             .read_many_into(buf, &offsets, NZUsize!(Self::CHUNK_SIZE))
@@ -383,11 +377,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
     /// See [Journal::try_get_sync].
     fn try_get_sync(&self, section: u64, position: u64) -> Option<A> {
         let blob = self.manager.get(section).ok()??;
-        let offset = position.checked_mul(Self::CHUNK_SIZE_U64)?;
-        let remaining = blob.size().checked_sub(offset)?;
-        if remaining < Self::CHUNK_SIZE_U64 {
-            return None;
-        }
+        let offset = item_offset::<A>(position, blob.size()).ok()?;
         decode_sync::<A>(|buf| blob.try_read_sync_into(buf, offset))
     }
 
@@ -405,8 +395,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Inner<E, A> {
 
         let last_position = (size / Self::CHUNK_SIZE_U64) - 1;
         let offset = last_position * Self::CHUNK_SIZE_U64;
-        let buf = blob.read_at(offset, Self::CHUNK_SIZE).await?;
-        A::decode(buf.coalesce()).map_err(Error::Codec).map(Some)
+        decode_item(blob.read_at(offset, Self::CHUNK_SIZE).await).map(Some)
     }
 
     /// See [Journal::sync].
@@ -629,7 +618,7 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     ///
     /// - [Error::AlreadyPrunedToSection] if the section has been pruned.
     /// - [Error::SectionOutOfRange] if the section doesn't exist.
-    /// - [Error::ItemOutOfRange] if the position is beyond the blob size.
+    /// - [Error::ItemOutOfRange] if the item does not end within the section.
     pub async fn get(&self, section: u64, position: u64) -> Result<A, Error> {
         self.0.get(section, position).await
     }
@@ -645,7 +634,8 @@ impl<E: Storage + Metrics, A: CodecFixedShared> Journal<E, A> {
     /// Read multiple items from the same section into a caller buffer.
     ///
     /// `buf` must be at least `positions.len() * CHUNK_SIZE` bytes. All positions must be
-    /// strictly increasing and within the section's bounds.
+    /// strictly increasing. Fails with [Error::ItemOutOfRange] for the first position whose
+    /// item does not end within the section, before reading anything.
     ///
     /// Returns the decoded items and the number served without a blob read (page cache or tip
     /// buffer hits).
@@ -3000,6 +2990,47 @@ mod tests {
 
             journal.destroy().await.expect("failed to destroy");
         });
+    }
+
+    /// Positions past a section's end are out of range for point and batched reads alike, decided
+    /// from the section's size before any read.
+    #[test_traced]
+    fn test_get_past_section_end_is_out_of_range() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut journal = init_journal(context.child("journal"), test_cfg())
+                .await
+                .unwrap();
+            for i in 0u64..2 {
+                (journal, _) = journal.append(1, &test_digest(i)).await.unwrap();
+            }
+            let journal = journal.sync_all().await.unwrap();
+
+            assert!(matches!(
+                journal.get(1, 2).await,
+                Err(Error::ItemOutOfRange(2))
+            ));
+            let mut buf = vec![0u8; 2 * Digest::SIZE];
+            assert!(matches!(
+                journal.get_many(1, &[1, 2], &mut buf).await,
+                Err(Error::ItemOutOfRange(2))
+            ));
+            assert!(matches!(
+                journal.capture(1).unwrap().get(2).await,
+                Err(Error::ItemOutOfRange(2))
+            ));
+
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    /// A runtime length error on a position the journal holds means the blob is shorter than
+    /// the journal's record of it, which is damage, not absence.
+    #[test]
+    fn test_decode_keeps_runtime_length_errors() {
+        for err in [RError::BlobInsufficientLength, RError::OffsetOverflow] {
+            let result = decode_item::<Digest>(Err(err));
+            assert!(matches!(result, Err(Error::Runtime(_))), "{result:?}");
+        }
     }
 
     #[test_traced]

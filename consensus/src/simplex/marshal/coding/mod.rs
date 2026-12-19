@@ -547,7 +547,8 @@ mod tests {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let actor_handle = actor.start(
             Application::<CodingB>::default(),
@@ -2016,8 +2017,11 @@ mod tests {
 
     #[rstest]
     #[test_traced("WARN")]
-    fn test_coding_archive_shutdown_during_finalization_sync(#[values(false, true)] failed: bool) {
-        harness::archive_shutdown_during_finalization_sync::<CodingHarness>(failed);
+    fn test_coding_shutdown_during_finalization_sync(
+        #[values(false, true)] failed: bool,
+        #[values(false, true)] stop_runtime: bool,
+    ) {
+        harness::shutdown_during_finalization_sync::<CodingHarness>(failed, stop_runtime);
     }
 
     #[test_traced("WARN")]
@@ -2123,7 +2127,8 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             drop(
                 cache
                     .put_finalization(round, block.digest(), &finalization)
@@ -2144,7 +2149,8 @@ mod tests {
                 blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -2183,7 +2189,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _actor_handle = actor.start(
@@ -5118,7 +5125,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<CodingB>::manual_ack();
             let _actor_handle = actor.start(

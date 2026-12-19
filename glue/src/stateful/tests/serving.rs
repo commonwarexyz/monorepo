@@ -74,6 +74,7 @@ use commonware_storage::{
         immutable,
         sync::{Request, Source as QmdbSource, Target, source},
     },
+    settle::Shutdown,
 };
 use commonware_utils::{
     NZDuration, NZU64, NZUsize, channel::ring, non_empty_range, range::NonEmptyRange, sync::Mutex,
@@ -332,10 +333,10 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
         context: Ctx,
         (config, slow): Self::Config,
         expected: Option<Self::SyncTargets>,
-    ) -> Self {
+    ) -> Result<Self, Shutdown> {
         let clock = Arc::new(context.child("slow_set"));
-        let inner = L::Set::init(context, config, expected).await;
-        Self { inner, clock, slow }
+        let inner = L::Set::init(context, config, expected).await?;
+        Ok(Self { inner, clock, slow })
     }
 
     fn initial_sync_targets() -> Self::SyncTargets {
@@ -360,16 +361,16 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
         self.inner.readers()
     }
 
-    async fn apply(mut self, batches: Self::Merkleized) -> Self {
-        self.inner = self.inner.apply(batches).await;
-        self
+    async fn apply(mut self, batches: Self::Merkleized) -> Result<Self, Shutdown> {
+        self.inner = self.inner.apply(batches).await?;
+        Ok(self)
     }
 
-    async fn finalize(mut self) -> (Self, Self::Snapshots, Barrier) {
-        let (inner, snapshots, barrier) = self.inner.finalize().await;
+    async fn finalize(mut self) -> Result<(Self, Self::Snapshots, Barrier), Shutdown> {
+        let (inner, snapshots, barrier) = self.inner.finalize().await?;
         self.inner = inner;
         if self.slow.delay.is_zero() {
-            return (self, snapshots, barrier);
+            return Ok((self, snapshots, barrier));
         }
         let clock = self.clock.clone();
         let delay = self.slow.delay;
@@ -380,18 +381,18 @@ impl<L: Layout> DatabaseSet<Ctx> for SlowSet<L> {
             }
             Ok(())
         });
-        (self, snapshots, Barrier::from_handles::<Self>([slowed]))
+        Ok((self, snapshots, Barrier::from_handles::<Self>([slowed])))
     }
 
-    async fn snapshot(mut self) -> (Self, Self::Snapshots) {
-        let (inner, snapshots) = self.inner.snapshot().await;
+    async fn snapshot(mut self) -> Result<(Self, Self::Snapshots), Shutdown> {
+        let (inner, snapshots) = self.inner.snapshot().await?;
         self.inner = inner;
-        (self, snapshots)
+        Ok((self, snapshots))
     }
 
-    async fn prune(mut self, targets: &Self::SyncTargets) -> Self {
-        self.inner = self.inner.prune(targets).await;
-        self
+    async fn prune(mut self, targets: &Self::SyncTargets) -> Result<Self, Shutdown> {
+        self.inner = self.inner.prune(targets).await?;
+        Ok(self)
     }
 
     fn committed_targets(&self) -> impl Future<Output = Self::SyncTargets> + Send {
@@ -711,7 +712,7 @@ macro_rules! serving_engine {
                 let genesis_block = <$layout as Layout>::genesis();
                 let startup = context.child("stateful_startup");
                 let mut plan =
-                    SyncPlan::init(startup.child("plan"), partition_prefix.clone(), ()).await;
+                    SyncPlan::init(startup.child("plan"), partition_prefix.clone(), ()).await.unwrap();
                 let should_state_sync = plan.should_sync(delayed);
                 let provider = ConstantProvider::new(scheme.clone());
                 let (probe, probe_mailbox) = Probe::new(ProbeConfig {
@@ -726,7 +727,7 @@ macro_rules! serving_engine {
                 probe.start(probe_network);
                 if should_state_sync {
                     let finalization = probe_mailbox.subscribe().await.expect("probe must deliver a finalization");
-                    plan = plan.set_floor(finalization).await;
+                    plan = plan.set_floor(finalization).await.unwrap();
                 }
 
                 let (marshal_actor, marshal_mailbox, floor) =
@@ -752,7 +753,7 @@ macro_rules! serving_engine {
                             strategy: Sequential,
                         },
                     )
-                    .await;
+                    .await.unwrap();
                 let sync_floor = plan.floor().cloned();
 
                 let publication_context = context.child("publication");

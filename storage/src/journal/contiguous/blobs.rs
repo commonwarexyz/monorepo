@@ -8,6 +8,7 @@ use crate::{
         durability::sync_handle,
         frame::{FrameReader, Limited, decode_item, decode_length_prefix},
     },
+    settle::StorageError as _,
 };
 use bytes::Bytes;
 use commonware_codec::{Buf, Codec, EncodeSize, Error as CodecError, OwnedBytes, ReadExt, Write};
@@ -520,16 +521,39 @@ impl<B: RBlob> Warm<B> {
     }
 
     /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Sealed::warm]), recording each read.
-    pub(super) async fn run(self) {
+    /// read per blob (see [warm_all]).
+    pub(super) async fn run(self) -> Result<(), Error> {
         let reads = self
             .groups
-            .into_iter()
-            .map(|(blob, ranges)| async move { blob.warm(&ranges).await });
-        for result in future::join_all(reads).await {
-            self.metrics.record(result);
-        }
+            .iter()
+            .map(|(blob, ranges)| (blob, ranges.as_slice()));
+        warm_all(&self.metrics, reads).await
     }
+}
+
+/// Warm each blob's `(offset, len)` byte ranges with one concurrent read per blob (see
+/// [Sealed::warm]), recording each read in `metrics` as it finishes. Every read runs to completion
+/// even when another fails. Returns the first failure in `reads` order (see [first_failure]).
+pub(super) async fn warm_all<'r, B: RBlob>(
+    metrics: &PrefetchMetrics,
+    reads: impl IntoIterator<Item = (&'r Sealed<B>, &'r [(u64, u64)])>,
+) -> Result<(), Error> {
+    let reads = reads
+        .into_iter()
+        .map(|(blob, ranges)| async move { metrics.record(blob.warm(ranges).await) });
+    first_failure(future::join_all(reads).await)
+}
+
+/// Returns the first error in `results`, or `Ok` if there is none. A failure takes precedence
+/// over an error that only reports shutdown.
+pub(super) fn first_failure(
+    results: impl IntoIterator<Item = Result<(), Error>>,
+) -> Result<(), Error> {
+    results
+        .into_iter()
+        .filter_map(Result::err)
+        .min_by_key(Error::is_closed_or_aborted)
+        .map_or(Ok(()), Err)
 }
 
 /// How many of the page cache's Main pages one logical prefetch may warm, as a divisor of Main's

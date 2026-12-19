@@ -180,8 +180,10 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
-        /// The resource is closed. Network and storage operations return this
-        /// error when the runtime revokes the local handle.
+        /// The runtime is stopping, the handle was revoked, or the worker, pool
+        /// or channel serving the operation is gone. The operation's outcome is
+        /// unknown. The runtime reports worker failures separately (see [`Blob`]
+        /// for storage).
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -893,9 +895,11 @@ stability_scope!(BETA {
         /// partition and removes nothing. It completes with `after`'s result, so it acts as a
         /// barrier for that lineage.
         ///
-        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
-        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
-        /// blob of the batch is removed.
+        /// A batch with an invalid partition or blob name (see Names) fails at submission. Names
+        /// are checked one pair at a time, in batch order, so its [Removal] reports the first
+        /// invalid pair's error ([Error::PartitionNameInvalid], or [Error::Io] with
+        /// [std::io::ErrorKind::InvalidInput]) without waiting for `after`, and no blob of the
+        /// batch is removed.
         ///
         /// # Ordering
         ///
@@ -930,8 +934,8 @@ stability_scope!(BETA {
         /// covers must not depend on this one. While `after` is pending, this batch waits, and
         /// later directory operations through this instance may wait behind it.
         ///
-        /// The default implementation checks every partition name, waits for `after`, then
-        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        /// The default implementation checks every name, waits for `after`, then removes each blob
+        /// with [Self::remove] before returning a finished [Removal].
         // Submission returns a separately awaitable completion.
         #[allow(clippy::async_yields_async)]
         fn start_remove_many(
@@ -1079,8 +1083,13 @@ stability_scope!(BETA {
     /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
     /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
     /// or [`Error::Io`]. Operations that fail without an operating system error (such as
-    /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
-    /// [`Error::WriteFailed`], or [`Error::Closed`].
+    /// cancellation, a zero-progress write, or a panic in the operation's work) return
+    /// [`Error::ReadFailed`] or [`Error::WriteFailed`], or a resize or sync error of their own.
+    ///
+    /// An operation cut off because the runtime is stopping, or because the worker, pool or
+    /// channel serving it has gone away, returns [`Error::Closed`], and no other failure does.
+    /// The runtime may be stopping because a worker failed, in which case the runtime reports
+    /// that failure itself (see each runtime's docs).
     ///
     /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
     /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with

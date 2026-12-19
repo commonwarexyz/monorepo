@@ -116,24 +116,26 @@ pub trait DbAny: BatchableDb<Key: Key, Value: CodecShared + Clone> + Send + Sync
     /// operation. A prefetch may hold backing blobs open before it is first polled. Finish or
     /// drop outstanding prefetches before reopening the same database.
     ///
-    /// Prefetching is best effort and candidate-based. Keys absent from the index are skipped.
-    /// An absent key whose translated key collides with an indexed key's may cause reads of
-    /// unrelated operations. Failures are logged.
+    /// Prefetching is candidate-based. Keys absent from the index are skipped. An absent key
+    /// whose translated key collides with an indexed key's may cause reads of unrelated
+    /// operations. Residency is best effort, as a warmed page can be evicted before it is read.
+    /// The future resolves once every read it started has finished, and returns a
+    /// failure if one occurred.
     fn prefetch<Q: Borrow<Self::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static;
+    ) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send + 'static;
 
     /// Return a future that reads the first `candidates` operations at or above `floor` that the
     /// store counts as active into the page cache, so a later batch building on a state whose
     /// inactivity floor is `floor` can raise it without storage I/O. The future does not borrow
     /// the database, so it can run alongside any database operation. The same reopen restriction
-    /// as [Self::prefetch] applies. Failures are logged.
+    /// and failure rules as [Self::prefetch] apply.
     fn prefetch_floor(
         &self,
         floor: Location<Self::Family>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static;
+    ) -> impl Future<Output = Result<(), Error<Self::Family>>> + Send + 'static;
 
     /// Returns the root digest of the authenticated store.
     fn root(&self) -> Self::Digest;
