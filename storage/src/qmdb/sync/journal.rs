@@ -73,7 +73,7 @@ fn replay_blob<F: Family, J: Contiguous>(
     buffer: NonZeroUsize,
 ) -> impl Stream<Item = Result<Vec<J::Item>, journal::Error>> + Send {
     let start = *range.start;
-    let remaining = items_per_blob.get() - start % items_per_blob.get();
+    let remaining = items_per_blob.get() - start % items_per_blob;
     let end = start.saturating_add(remaining).min(*range.end);
     stream::once(journal.replay(start..end, buffer, ReadOptions::DONT_CACHE))
         .try_flatten()
