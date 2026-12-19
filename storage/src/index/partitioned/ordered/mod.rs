@@ -24,13 +24,15 @@ use self::{
 };
 use crate::{
     index::{
-        Cursor as CursorTrait, Factory, Ordered, Unordered,
+        Cursor as CursorTrait, Factory, Ordered, SortedUpdate, Unordered,
         partitioned::{
-            PartitionRange, Partitioned, partition_index_and_sub_key, sub_keys_of_partition,
+            PartitionRange, Partitioned, apply_sorted_by_partition, partition_index_and_sub_key,
+            sub_keys_of_partition,
         },
     },
     translator::{OrderedTranslator, Translator},
 };
+use commonware_parallel::Strategy;
 use commonware_runtime::{
     Metrics,
     telemetry::metrics::{Batched, Counter, Gauge, GaugeValue, MetricsExt as _, raw},
@@ -66,6 +68,7 @@ pub struct Index<T: Translator, V: Send + Sync, const P: usize, G = Gauge, C = C
 /// Shared by direct mutations and cursors, including cursors that recreate a deleted key.
 /// Worker gauges publish in batches. The full index is exclusively borrowed during
 /// the build, so navigation sees the final counts after all ranges are installed.
+#[derive(Default)]
 struct IndexState<G, C> {
     keys: G,
     items: G,
@@ -95,6 +98,39 @@ impl<G: GaugeHandle, C: CounterHandle> IndexState<G, C> {
         if let Err((_, value)) = self.insert_unique(partition, key, value) {
             partition.tail_mut(key).push_back(value);
             self.items.inc();
+        }
+    }
+
+    /// Apply `update` to the translated `key` in `partition`: replace its old value with its new
+    /// one, add its new value, or remove its old value.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the update's old value is not among the key's values.
+    fn apply<K: Ord + Copy + Send + Sync + 'static, V: Copy + PartialEq + Send + Sync>(
+        &mut self,
+        partition: &mut Partition<K, V>,
+        key: K,
+        update: &SortedUpdate<'_, V>,
+    ) {
+        match (update.old, update.new) {
+            (Some(old), new) => {
+                let (slot, _) = partition
+                    .heads()
+                    .get_with_slot(&key)
+                    .expect("key should be known to exist");
+                let mut cursor = Cursor::new(partition, self, key, slot);
+                assert!(
+                    cursor.find(|value| *value == old),
+                    "known key with given old value should have been found"
+                );
+                match new {
+                    Some(new) => cursor.update(new),
+                    None => cursor.delete(),
+                }
+            }
+            (None, Some(new)) => self.insert(partition, key, new),
+            (None, None) => {}
         }
     }
 }
@@ -343,6 +379,40 @@ impl<T: Translator, V: Send + Sync, const P: usize, G: GaugeHandle, C: CounterHa
         self.cursor(key, None)
     }
 
+    const APPLIES_SORTED_IN_PARALLEL: bool = true;
+
+    /// Applies the strategy's batches to disjoint runs of whole partitions.
+    fn apply_sorted<S: Strategy>(&mut self, updates: &[SortedUpdate<'_, V>], strategy: &S)
+    where
+        V: Copy + PartialEq,
+    {
+        let translator = &*self.translator;
+        let batches = apply_sorted_by_partition::<P, _, _, _, _>(
+            &mut self.partitions,
+            updates,
+            strategy,
+            |partitions, offset, updates| {
+                // Each batch counts its own changes, so batches never share a metric.
+                let mut counts = IndexState::<GaugeValue, u64>::default();
+                for update in updates {
+                    let (i, sub) = partition_index_and_sub_key::<P>(update.key);
+                    counts.apply(
+                        &mut partitions[i - offset],
+                        translator.transform(sub),
+                        update,
+                    );
+                }
+                counts
+            },
+        );
+        for counts in batches {
+            self.state.keys.inc_by(counts.keys);
+            self.state.items.inc_by(counts.items);
+            self.state.pruned.inc_by(counts.pruned);
+            self.state.splits.inc_by(counts.splits);
+        }
+    }
+
     fn get_mut_or_insert<'a>(
         &'a mut self,
         key: &[u8],
@@ -496,11 +566,15 @@ impl<T: OrderedTranslator, V: Send + Sync, const P: usize, G: GaugeHandle, C: Co
 mod tests {
     use super::*;
     use crate::{
-        index::tests::{WideOneCap, new_partitioned_ordered_split as new_split_index},
+        index::{
+            partitioned::tests::assert_apply_sorted_matches_one_at_a_time,
+            tests::{WideOneCap, new_partitioned_ordered_split as new_split_index},
+        },
         translator::{EightCap, FourCap, OneCap, TwoCap},
     };
     use commonware_formatting::hex;
     use commonware_macros::test_traced;
+    use commonware_parallel::mocks;
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
     use commonware_utils::GOLDEN_RATIO;
     use std::{
@@ -516,6 +590,26 @@ mod tests {
     fn test_partition_header() {
         // At P=3 even one extra word per partition costs 128 MiB on a 64-bit host.
         assert_eq!(size_of::<Partition<u32, u64>>(), 2 * size_of::<Vec<u8>>());
+    }
+
+    /// Batches applied in parallel leave every partition as one-at-a-time updates would, including
+    /// trees whose leaves split and merge.
+    #[test]
+    fn test_apply_sorted_matches_one_at_a_time() {
+        mocks::explore(|strategy| {
+            deterministic::Runner::default().start(|context| async move {
+                let mut parallel = new_index(context.child("parallel"));
+                let mut serial = new_index(context.child("serial"));
+                assert_apply_sorted_matches_one_at_a_time(&mut parallel, &mut serial, strategy);
+
+                let mut parallel = new_split_index(context.child("split_parallel"));
+                let mut serial = new_split_index(context.child("split_serial"));
+                assert_apply_sorted_matches_one_at_a_time(&mut parallel, &mut serial, strategy);
+                assert!(parallel.split_partitions() > 0);
+                assert_eq!(parallel.split_partitions(), serial.split_partitions());
+                assert_eq!(parallel.state.splits.get(), serial.state.splits.get());
+            })
+        });
     }
 
     #[test_traced]
