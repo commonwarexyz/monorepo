@@ -1479,8 +1479,8 @@ where
             .enqueue(reader::Message::FloorsFinished { request_count });
     }
 
-    /// Verify the floor and install it if its anchor is available. Otherwise keep the request count
-    /// with the pending floor until the anchor arrives or a newer floor supersedes it.
+    /// Install a verified floor or discard one that durable progress supersedes. A floor whose
+    /// position is still unknown keeps its request count until resolved or superseded.
     async fn install_floor<Buf, R>(
         mut self: Box<Self>,
         finalization: Finalization<P::Verifier, V::Commitment>,
@@ -1538,6 +1538,31 @@ where
             (self, anchored) = self.ingest(block, buffer, application, resolver).await?;
             assert!(anchored, "failed to ingest pending floor anchor");
             return Ok(self);
+        }
+
+        // A floor at a lower round than the finalization of block 13 cannot be above it.
+        // The failed commitment lookup rules out every stored block from 11 through 13.
+        //
+        //   processed | stored blocks | gap
+        //      10     | 11   12   13  | 14
+        //                         ^ finalization
+        //
+        // Cover only the floor's round. Block 11 still needs delivery.
+        if let Some(height) = self.contiguous_finalization() {
+            let proof = self
+                .get_finalization_by_height(height)
+                .await?
+                .expect("finalization missing from stored range");
+            if round < proof.round() {
+                let processed = self.floor.processed_height();
+                self = self
+                    .witness_round(processed, round, buffer, application, resolver)
+                    .await?
+                    .sync_stream()
+                    .await?;
+                self.finish_floors(request_count);
+                return Ok(self);
+            }
         }
 
         // The pending floor owns the next application sync point. Drop any
@@ -2965,6 +2990,20 @@ where
             .max()
     }
 
+    /// Returns a finalized height reachable from the processed position without a gap.
+    fn contiguous_finalization(&self) -> Option<Height> {
+        let processed = self.floor.processed()?.height();
+        if processed >= self.tip {
+            return None;
+        }
+        let next = processed.next();
+        let end = self.finalized_blocks.next_gap(next).0?;
+        self.finalizations_by_height
+            .ranges_from(next)
+            .map(|(start, _)| start.max(next))
+            .find(|&height| height <= end)
+    }
+
     /// Returns the round floor that the archives and `epocher` justify, and the newest archived
     /// finalization round of a processed block or its durable successor.
     ///
@@ -3157,8 +3196,7 @@ where
         self.try_dispatch_blocks(application).await
     }
 
-    /// Prunes finalized blocks below `height` and finalization certificates below the lower of
-    /// `height` and the newest finalization at or below the processed height.
+    /// Prunes below `height` while keeping the evidence needed to recognize stale floors.
     async fn prune_finalized_archives(
         mut self: Box<Self>,
         height: Height,
@@ -3168,16 +3206,34 @@ where
         // witnessed round and to raise the persisted round floor when it is missing or lower.
         // Blocks repaired by walking back from a later finalization may be stored without
         // certificates, so the retained finalization can sit far below the processed height.
-        let certificate_height = Self::latest_finalization_height(
+        let latest = Self::latest_finalization_height(
             &self.finalizations_by_height,
             self.floor.processed_height(),
-        )
-        .map_or(height, |retained| retained.min(height));
+        );
+        let certificate_height = latest.map_or(height, |retained| retained.min(height));
+
+        // A gap can hide a future floor. Until a durable run of blocks reaches a finalization,
+        // keep walkback blocks whose rounds the processed cutoff might not cover.
+        let closed = match self.floor.cutoff() {
+            Cutoff::Epoch(epoch) => self.epocher.last(epoch),
+            Cutoff::Round(round) => self.epocher.first(round.epoch()).and_then(Height::previous),
+        };
+        let covered = latest.max(closed).unwrap_or(Height::zero());
+        let block_height = if covered >= height
+            || self.contiguous_finalization().is_some_and(|proof| {
+                self.dispatch_gate
+                    .barrier()
+                    .is_none_or(|barrier| proof < barrier)
+            }) {
+            height
+        } else {
+            covered.next()
+        };
 
         // Prune the finalized block and finalization certificate archives in parallel.
         let (blocks, certificates) = join!(
             self.finalized_blocks
-                .prune(height)
+                .prune(block_height)
                 .map(|result| settle(result, "failed to prune finalized archives")),
             self.finalizations_by_height
                 .prune(certificate_height)

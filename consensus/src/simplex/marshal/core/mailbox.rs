@@ -230,6 +230,8 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
     /// The block at the given height is kept, and storage may keep some older blocks.
+    /// Marshal may retain older walkback blocks when a gap or an unfinished write
+    /// would otherwise prevent a restart from recognizing a stale floor.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Message::SetFloor], this does
@@ -237,7 +239,7 @@ pub(crate) enum Message<S: Verifier, V: Variant, N: Array> {
     Prune {
         /// The span carried with this request.
         span: Span,
-        /// The minimum height to keep (blocks below this are pruned).
+        /// The requested lower bound for retained blocks.
         height: Height,
     },
     /// A notarization from the consensus engine.
@@ -1245,6 +1247,8 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Requests pruning finalized blocks and certificates below the given height.
     ///
     /// The block at the given height is kept, and storage may keep some older blocks.
+    /// Marshal may retain older walkback blocks when a gap or an unfinished write
+    /// would otherwise prevent a restart from recognizing a stale floor.
     /// Requests above the processed height are ignored, so the processed block is never
     /// pruned. The newest finalization at or below the processed height is also kept, so its
     /// height stays queryable after its block is gone. Unlike [Self::set_floor], this does not

@@ -1211,6 +1211,17 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn issue_5831_regression<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] gap: bool,
+    ) {
+        harness::issue_5831_regression::<H>(gap);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {
@@ -10945,11 +10956,8 @@ mod tests {
                 bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
             let partition_prefix = "round-floor-releases-pending-floor";
 
-            // Models a prunable deployment after section pruning: the application
-            // processed through height 3, the section holding earlier heights was
-            // pruned, and heights 3 and 4 were repaired by walkback from height 5
-            // without direct finalizations, so the recovered round floor lags every
-            // finalization on the chain.
+            // Heights 3 and 4 have no direct finalization. The gap at 5 separates
+            // them from the first higher finalization at 6.
             let anchor_round = Round::new(Epoch::zero(), View::new(2));
             let anchor = make_raw_block(Sha256::hash(&[b"anchor-parent"]), Height::new(2), 200);
             let anchor_finalization = StandardHarness::make_finalization(
@@ -10973,11 +10981,12 @@ mod tests {
                 QUORUM,
             );
             let next = make_raw_block(processed.digest(), Height::new(4), 400);
-            let tip = make_raw_block(next.digest(), Height::new(5), 500);
+            let missing = make_raw_block(next.digest(), Height::new(5), 500);
+            let tip = make_raw_block(missing.digest(), Height::new(6), 600);
             let tip_finalization = StandardHarness::make_finalization(
                 Proposal::new(
-                    Round::new(Epoch::zero(), View::new(5)),
-                    View::new(4),
+                    Round::new(Epoch::zero(), View::new(6)),
+                    View::new(5),
                     tip.digest(),
                 ),
                 &schemes,
@@ -10994,7 +11003,7 @@ mod tests {
                 context.child("storage"),
                 partition_prefix,
                 &[processed.clone(), next.clone(), tip],
-                &[(Height::new(5), tip_finalization)],
+                &[(Height::new(6), tip_finalization)],
             )
             .await;
 
