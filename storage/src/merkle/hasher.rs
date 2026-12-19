@@ -1,6 +1,7 @@
 //! Shared hasher trait and standard implementation for Merkle-family data structures.
 
 use crate::merkle::{Bagging, Error, Family, Location, Position};
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Digest, Hasher as CHasher, StridedLayout};
 use commonware_parallel::Sequential;
 use core::marker::PhantomData;
@@ -336,15 +337,12 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
     }
 
     fn node_layout(&self) -> Option<StridedLayout> {
-        // A node hashes the child byte slices. Their codec can include extra framing.
-        let child = H::Digest::EMPTY.len();
-        let message = POSITION_LEN.checked_add(child.checked_mul(2)?)?;
+        let message = POSITION_LEN.checked_add(H::Digest::SIZE.checked_mul(2)?)?;
         H::strided_pair_layout(message)
     }
 
     /// Hash groups of up to `layout.width()` nodes with [`CHasher::hash_strided`].
-    /// Short tails and groups whose child slices differ in length from the empty
-    /// digest use [`Hasher::node_digest_pair`] and a single hash for any odd node.
+    /// Short tails use [`Hasher::node_digest_pair`] and a single hash for any odd node.
     fn node_digest_many(
         &self,
         nodes: &[(Position<F>, Self::Digest, Self::Digest)],
@@ -362,7 +360,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             return;
         }
 
-        let digest_len = H::Digest::EMPTY.len();
+        let digest_len = H::Digest::SIZE;
         let message_len = POSITION_LEN + 2 * digest_len;
         let stride = layout.stride();
         let group_bytes = width * stride;
@@ -379,12 +377,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         };
 
         for (node_chunk, out_chunk) in nodes.chunks(width).zip(out.chunks_mut(width)) {
-            // A fixed codec size does not guarantee a fixed child byte width.
-            if node_chunk.len() < min_width
-                || node_chunk
-                    .iter()
-                    .any(|(_, left, right)| left.len() != digest_len || right.len() != digest_len)
-            {
+            if node_chunk.len() < min_width {
                 node_digest_pairs(self, node_chunk, out_chunk);
                 continue;
             }
