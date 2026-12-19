@@ -321,17 +321,32 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         let Some(tip) = ancestry.next().await else {
             return Ok(None);
         };
+        #[cfg(test)]
+        let planted = super::trace_oracle::plant::candidate(_finality);
+        let bump = CORRECT_BUMP;
+        #[cfg(test)]
+        let bump = if planted == Some(super::trace_oracle::plant::Candidate::Unmatched) {
+            bump + 1
+        } else {
+            bump
+        };
         let merkleized = B::execute(
             Transition {
                 view: tip.inner().context.round.view(),
                 parent: tip.inner().parent,
                 height: tip.height(),
-                bump: CORRECT_BUMP,
+                bump,
             },
             batches,
         )
         .await?;
         let accepted = B::commitment(&merkleized) == tip.inner().commitment;
+        #[cfg(test)]
+        let accepted = match planted {
+            Some(super::trace_oracle::plant::Candidate::Unmatched) => true,
+            Some(super::trace_oracle::plant::Candidate::Declined) => false,
+            None => accepted,
+        };
         let recorded = accepted;
         #[cfg(test)]
         let recorded = super::backend::plant::verdict(recorded);

@@ -478,6 +478,8 @@ and is not itself a requirement. The target names in §5.2 are normative (R1, R2
   database-adapter, and rollback targets.
 - `liveness.rs` — the unified three-phase GST heal barrier, fresh `Application::finalized`
   baseline capture, target policy, timer-aware post-GST recovery window, and I16 progress gate.
+- `trace_oracle.rs` — the forbidden processor events of I17, the scoped collector that gathers
+  each all-correct run's `WARN` and `ERROR` events, and their exact-match check.
 - `invariants.rs` — the checks in §8.
 
 ### 5.2 Fuzz targets
@@ -828,7 +830,9 @@ adapters support no historical reads (R19), so they read nothing. I15 applies to
 of the clogged database-adapter target. I16 applies to all four correct nodes of the restart,
 database-adapter, and state-sync targets when `prune == None` and no clogs or slow links are
 armed, and to `rollback_db` on every run (all four nodes when `prune == None` or `!plan.crash`;
-the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.crash`).
+the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.crash`). I17
+applies to every run of the restart, database-adapter, clogged database-adapter, rollback, and
+state-sync targets.
 
 - **I1 — Chain of blocks.** The finalized chains observed at the correct nodes MUST be consistent
   in the sense of the chain-of-blocks method: at most one distinct block per height across all
@@ -1042,8 +1046,8 @@ the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.cr
     `I16 violated: glue: no progress after GST within <window>: phase=<name>;` followed by each
     watched node's `node<i>={baseline=.. target=.. current=..}` and the run's pipeline (and
     rollback) configuration. The panic is raised only after end-of-run safety checks (I9, I10,
-    I13, I1-I3, I14, and I15 where armed) complete, so any safety violation on a stalled run fails
-    with its own invariant ID first. Passing runs record
+    I13, I1-I3, I14, I15 where armed, and I17) complete, so any safety violation on a stalled run
+    fails with its own invariant ID first. Passing runs record
     `LivenessOutcome::Checked { watched, target, elapsed }`. Runs excluded by contract
     (safety-only targets, `prune == Some(_)` on restarts/state-sync, armed clogs or slow links,
     skipped runs, or an empty watch set) MUST record `LivenessOutcome::Skipped(reason)` on
@@ -1053,6 +1057,40 @@ the surviving 3-node quorum `P`, `O1`, `O2` when `prune == Some(_)` and `plan.cr
   runs (all four nodes on unpruned restarts/state-sync and unpruned or non-crashing rollback;
   surviving 3-node quorum on pruned crashing rollback) while keeping Twins, degraded clogged/slow
   runs, and pruned restarts/state-sync safety-only.
+
+- **I17 — No forbidden processor event.** In the restart, database-adapter, clogged
+  database-adapter, rollback, and state-sync targets, on every run, an engine MUST NOT emit a
+  tracing event at any of the sites below. Every engine of these targets runs the correct application, so
+  each site is reachable only through a defect in the stack beneath it. A site is matched exactly
+  on level, target (`commonware_glue::stateful::actor::processor`), and message; a prefix,
+  substring, or field match is not a match.
+  - `WARN` `application rejected block`: the correct application declines a candidate only when
+    executing it yields a commitment other than the one the block carries, and every proposer runs
+    the same deterministic execution over the same parent.
+  - `WARN` `block execution is invalid`: the correct application raises no
+    `ExecutionError::Invalid` itself, and the databases raise it only for a floor or location
+    misuse (a regressed floor, a floor beyond the commit, a read below the inactivity floor, an
+    out-of-bounds or out-of-order location), which correct execution over a correctly linked
+    parent does not make.
+  - `WARN` `processed state must match block commitments`: the correct application accepts a
+    candidate only when its commitment matches, and the sync targets are derived from that
+    commitment.
+  - `WARN` `received non-contiguous ancestry`: the standard marshal fetches a parent by the digest
+    its child commits to, and every correct block carries the height after its parent's.
+
+  The run collects every `WARN` and `ERROR` event through a dispatcher scoped to the thread that
+  runs the deterministic runtime, which polls every task there, and checks them at the
+  measurement point after I15 (where armed) and before I9, I10, I13, I1-I3, and I14. A run that
+  emitted a forbidden event panics with
+  `I17 violated: forbidden tracing event [<level>] <target>: <message> (fields=<fields>)`. Other
+  warnings of the stateful actor, such as `stopped mid-finalization` and
+  `candidate processing failed`, are legal in correct runs and are not checked. The Twins and
+  probe targets, whose faulty application or adversarial peers may cause these events, and the
+  database-set target, which runs no processor, do not check I17.
+
+  Decision, 2026-12-19: added I17 over the all-correct cluster targets with four forbidden
+  processor sites, each calibrated by at least 60 s of fuzzing per target with no hit; a site
+  that fires in a correct run leaves the list rather than being matched more loosely.
 
 An invariant MUST NOT be disabled, weakened, or narrowed to make a configuration pass. A
 configuration that cannot satisfy one is either a reportable defect or an exclusion recorded in §9;
@@ -1230,6 +1268,11 @@ should confirm. `cargo fuzz` requires a nightly toolchain; set it as a directory
      `restarts::execute` and is covered by both the restart control and live equivalence tests. On
      a pruned crashing rollback run, isolating the crashed leader `L` at GST still passes with
      `LivenessOutcome::Checked { watched: 3, .. }` while isolating `P` panics with `I16 violated`.
+   - I17: the correct application declines the first candidate it processes, whose commitment
+     matches, on restart, state-sync, and rollback runs; on a restart run it executes that
+     candidate with its bump one above the correct one and hands it on as accepted, so the
+     processor finds its state off the block's sync targets. Each run panics with
+     `I17 violated` naming the processor site the fault reaches.
    - I7, I8, I12: the probe records a finalization floor one view above the one it sampled,
      leaves the first block it places unrecorded, or records the first message it takes as
      blocked as well; the probe and the database resolver each measure one payload one byte over

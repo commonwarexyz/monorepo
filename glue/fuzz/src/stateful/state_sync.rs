@@ -29,12 +29,14 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RunReport},
     stack::{PipelineConfig, SYNC_CONFIG, round_robin},
-    yielding_sync,
+    trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
 use commonware_glue::stateful::db::SyncEngineConfig;
 use commonware_macros::select;
-use commonware_runtime::{Clock, Runner as _, deterministic};
+use commonware_runtime::{
+    Clock, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
+};
 use commonware_utils::FuzzRng;
 use std::time::Duration;
 
@@ -80,8 +82,10 @@ pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
     // Restarts may interrupt the joiner, so every sync waits and a crash can
     // land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config)
-        .start(|context| run(context, input, entropy, pipeline, mode, window))
+    trace_oracle::run_with_oracle(|trace| {
+        deterministic::Runner::new(config)
+            .start(|context| run(context, input, entropy, pipeline, mode, window, trace))
+    })
 }
 
 async fn run(
@@ -91,6 +95,7 @@ async fn run(
     pipeline: PipelineConfig,
     mode: HealMode,
     window: Duration,
+    trace: TraceStorage,
 ) -> RunReport {
     let cluster = runner::setup::<Any, Standard>(&mut context).await;
     let elector = round_robin(input.term_length, pipeline.optimistic_views);
@@ -211,6 +216,7 @@ async fn run(
     )
     .await;
 
+    trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<Any, Standard>(TARGET, pipeline, outcome, liveness, counts)
@@ -477,6 +483,20 @@ mod tests {
         let message = runner::failure(|| run_stateful_state_sync(input(3, 4, 16, 0, None, 0)));
         assert!(
             message.starts_with("I12 violated: the database resolver of "),
+            "{message}"
+        );
+    }
+
+    /// A live control of I17 on the late-joiner driver: the correct
+    /// application declines the first candidate it processes, whose
+    /// commitment matches.
+    #[test]
+    fn a_declined_candidate_fails_the_trace_oracle() {
+        use crate::stateful::trace_oracle::plant::{self, Candidate};
+        let _planted = plant::arm(Candidate::Declined);
+        let message = runner::failure(|| run_stateful_state_sync(input(3, 4, 16, 0, None, 0)));
+        assert!(
+            message.starts_with(&plant::violation("application rejected block")),
             "{message}"
         );
     }

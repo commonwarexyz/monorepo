@@ -53,7 +53,7 @@ use super::{
     },
     runner::{self, CorrectEngine, NodeConfig, Reportable, RunReport},
     stack::{EngineChannels, PipelineConfig, RawChannels, round_robin},
-    yielding_sync,
+    trace_oracle, yielding_sync,
 };
 use commonware_codec::DecodeExt as _;
 use commonware_consensus::{
@@ -64,7 +64,9 @@ use commonware_consensus::{
 use commonware_cryptography::certificate::Verifier;
 use commonware_macros::select;
 use commonware_p2p::{Recipients, Sender as SenderTrait, simulated::SplitOrigin};
-use commonware_runtime::{Clock as _, IoBuf, Runner as _, deterministic};
+use commonware_runtime::{
+    Clock as _, IoBuf, Runner as _, deterministic, telemetry::traces::collector::TraceStorage,
+};
 use commonware_utils::{
     FuzzRng, TryCollect as _,
     channel::oneshot,
@@ -629,8 +631,10 @@ fn execute<B: Backend>(input: StatefulRollbackDbFuzzInput) -> RollbackReport {
         .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // `L`'s engine may crash, so its syncs wait and the crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config)
-        .start(|context| run::<B>(context, input, plan, pipeline, mode, window))
+    trace_oracle::run_with_oracle(|trace| {
+        deterministic::Runner::new(config)
+            .start(|context| run::<B>(context, input, plan, pipeline, mode, window, trace))
+    })
 }
 
 async fn run<B: Backend>(
@@ -640,6 +644,7 @@ async fn run<B: Backend>(
     pipeline: PipelineConfig,
     mode: HealMode,
     window: Duration,
+    trace: TraceStorage,
 ) -> RollbackReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let term_length = input.term_length;
@@ -735,6 +740,7 @@ async fn run<B: Backend>(
     )
     .await;
 
+    trace_oracle::check(&trace);
     let counts = runner::check_invariants(&nodes, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     let run = runner::build_report::<B, Standard>(TARGET, pipeline, outcome, liveness, counts);
@@ -1278,6 +1284,20 @@ mod tests {
         let first = run_stateful_rollback_db(input(DatabaseKind::Current, 3, 2, None, 7));
         let second = run_stateful_rollback_db(input(DatabaseKind::Current, 3, 2, None, 7));
         assert_eq!(first, second, "replaying an input changed what it measured");
+    }
+
+    /// A live control of I17 on the rollback driver: the correct application
+    /// declines the first candidate it processes, whose commitment matches.
+    #[test]
+    fn a_declined_candidate_fails_the_trace_oracle() {
+        use crate::stateful::trace_oracle::plant::{self, Candidate};
+        let _planted = plant::arm(Candidate::Declined);
+        let message =
+            runner::failure(|| run_stateful_rollback_db(input(DatabaseKind::Any, 3, 2, None, 7)));
+        assert!(
+            message.starts_with(&plant::violation("application rejected block")),
+            "{message}"
+        );
     }
 
     /// P5: the byte tape never reaches `Debug` output; its length may.
