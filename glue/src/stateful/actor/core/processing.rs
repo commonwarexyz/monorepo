@@ -263,6 +263,8 @@ where
         verifications.check_builds();
     }
 
+    /// Handles requests inside the boxed [`Self::run`] future. Borrowing the state lets `run`
+    /// check for sync and proposal failures if shutdown interrupts a floor prefetch.
     async fn serve(
         &mut self,
         durability: &mut Durability,
