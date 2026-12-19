@@ -52,11 +52,11 @@ use commonware_utils::{
     Acknowledgement, Array,
     acknowledgement::Exact,
     channel::{fallible::OneshotExt, oneshot},
-    futures::{AbortablePool, OptionFuture},
+    futures::{AbortablePool, OptionFuture, try_join_all},
 };
 use futures::{
     FutureExt as _, StreamExt as _, TryFutureExt as _,
-    future::{self, join, try_join_all},
+    future::{self, join},
     join,
 };
 use rand_core::CryptoRng;
@@ -2984,15 +2984,14 @@ where
         let processed_round = match processed_height
             .and_then(|height| Self::latest_finalization_height(finalizations_by_height, height))
         {
-            Some(finalization_height) => match settle(
+            Some(finalization_height) => settle(
                 finalizations_by_height
                     .get(ArchiveID::Index(finalization_height.get()))
                     .await,
                 "failed to get processed finalization",
-            )? {
-                Some(finalization) => finalization.round(),
-                None => panic!("processed finalization missing from stored range"),
-            },
+            )?
+            .expect("stored range must contain the processed finalization")
+            .round(),
             None => Round::zero(),
         };
 

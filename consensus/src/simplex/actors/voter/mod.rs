@@ -14623,8 +14623,9 @@ mod tests {
                 start_test_network_with_peers(context.child("network"), participants.clone(), true)
                     .await;
             let handle = Arc::new(Mutex::new(None));
+            let voter = context.child("voter");
             let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
-                &context.child("voter"),
+                &voter,
                 &oracle,
                 &participants,
                 &schemes,

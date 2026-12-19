@@ -1510,13 +1510,14 @@ mod tests {
         peer: TestChannel,
         /// The nullification the holder serves.
         proof: TestCertificate,
-        /// Keeps the holder, its journal and its voter mailbox alive.
-        _alive: (
-            Handle<()>,
-            TestMailbox<E>,
-            TestJournal<E>,
-            mailbox::Receiver<voter::Message<TestScheme, Sha256Digest>>,
-        ),
+        /// Keeps the resolver running while the peer requests proofs.
+        _task: Handle<()>,
+        /// Holds the sender to the resolver.
+        _mailbox: TestMailbox<E>,
+        /// Owns the storage behind the resolver's reader.
+        _journal: TestJournal<E>,
+        /// Keeps the voter's delivery channel open.
+        _deliveries: mailbox::Receiver<voter::Message<TestScheme, Sha256Digest>>,
     }
 
     impl<E: Clock + CryptoRng + Metrics + Spawner + Storage> Holder<E> {
@@ -1545,7 +1546,10 @@ mod tests {
                 name,
                 peer: peers.remove(0),
                 proof,
-                _alive: (handle, mailbox, journal, delivered),
+                _task: handle,
+                _mailbox: mailbox,
+                _journal: journal,
+                _deliveries: delivered,
             }
         }
     }

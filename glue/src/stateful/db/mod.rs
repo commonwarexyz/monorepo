@@ -1818,6 +1818,7 @@ async fn snapshot<E, T: ManagedDb<E>>(
     Ok((Single { writer }, snapshot))
 }
 
+#[allow(clippy::type_complexity)]
 #[tracing::instrument(name = "stateful.db.finalize", level = "info", skip_all, fields(index = index))]
 async fn finalize<E, T: ManagedDb<E>>(
     member: Single<T>,

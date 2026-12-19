@@ -200,7 +200,7 @@ where
     T: Strategy,
 {
     /// Create a new reader task over the stores' readers.
-    pub(super) fn new(
+    pub(super) const fn new(
         context: E,
         mailbox: mailbox::Receiver<Message<C::Verifier, V>>,
         finalizations: C,
