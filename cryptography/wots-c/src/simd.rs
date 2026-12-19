@@ -2489,7 +2489,12 @@ mod tests {
     use super::*;
     use crate::scheme::{Blake3, MAX_L, Sha3, Sha256, private::HashSuite as _};
     use commonware_invariants::minifuzz;
-    use commonware_simd::check_dispatch;
+    use commonware_simd::{
+        check_dispatch,
+        emulated::{EmulatedNeon, EmulatedX86V4C},
+    };
+    use commonware_utils::TestRng;
+    use rand_core::Rng as _;
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
     use sha3::Sha3_256;
 
@@ -3038,8 +3043,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn gear_schedulers_match_scalar_across_all_backends() {
+    fn check_gear_schedulers(init: &[ChainJob], n: usize) {
         struct RunBlake3Gear<'a>(&'a [ChainJob], usize);
         impl<S: Simd> Operation<S> for &RunBlake3Gear<'_> {
             type Output = Vec<([u8; MAX_N], u32, u32)>;
@@ -3105,9 +3109,37 @@ mod tests {
             }
         }
 
-        // Cover single-signature critical-path tails (16 chains), short W16 chains hitting the
-        // entry heuristic (35 chains), multi-key batches (64 chains, 16 keys), heap-scheduled
-        // batches (> 128 chains), and zero-step jobs.
+        // Compare the native and emulated schedules before checking the scalar reference.
+        let b3 = check_dispatch(&RunBlake3Gear(init, n));
+        let s2 = check_dispatch(&RunSha256Gear(init, n));
+        let s3 = check_dispatch(&RunSha3Gear(init, n));
+
+        // Replay the original chains independently, including jobs that start at their tips.
+        for (idx, orig) in init.iter().enumerate() {
+            let (mut c3, mut c2, mut ck) = (orig.val, orig.val, orig.val);
+            let mut next = [0u8; MAX_N];
+            for step in 0..orig.steps {
+                let pos = orig.start_pos + step;
+                blake3_chain_step_scalar(&orig.key, &c3, pos, n, &mut next);
+                c3 = next;
+                sha256_chain_step_scalar(&orig.key, &c2, pos, n, &mut next);
+                c2 = next;
+                sha3_chain_step_scalar(&orig.key, &ck, pos, n, &mut next);
+                ck = next;
+            }
+            let exp_pos = orig.start_pos + orig.steps;
+            assert_eq!(&b3[idx].0[..n], &c3[..n]);
+            assert_eq!((b3[idx].1, b3[idx].2), (exp_pos, 0));
+            assert_eq!(&s2[idx].0[..n], &c2[..n]);
+            assert_eq!((s2[idx].1, s2[idx].2), (exp_pos, 0));
+            assert_eq!(&s3[idx].0[..n], &ck[..n]);
+            assert_eq!((s3[idx].1, s3[idx].2), (exp_pos, 0));
+        }
+    }
+
+    #[test]
+    fn gear_schedulers_match_scalar_across_all_backends() {
+        // Vary lane occupancy, key reuse and the size of the schedule.
         for &(count, max_steps, same_key) in &[
             (16usize, 32u32, true),
             (35, 15, true),
@@ -3129,32 +3161,65 @@ mod tests {
                         ((i * 7 + 3) as u32) % (max_steps + 1)
                     };
                 }
-
-                let b3 = check_dispatch(&RunBlake3Gear(&init, n));
-                let s2 = check_dispatch(&RunSha256Gear(&init, n));
-                let s3 = check_dispatch(&RunSha3Gear(&init, n));
-                for (idx, orig) in init.iter().enumerate() {
-                    let (mut c3, mut c2, mut ck) = (orig.val, orig.val, orig.val);
-                    let mut next = [0u8; MAX_N];
-                    for step in 0..orig.steps {
-                        let pos = orig.start_pos + step;
-                        blake3_chain_step_scalar(&orig.key, &c3, pos, n, &mut next);
-                        c3 = next;
-                        sha256_chain_step_scalar(&orig.key, &c2, pos, n, &mut next);
-                        c2 = next;
-                        sha3_chain_step_scalar(&orig.key, &ck, pos, n, &mut next);
-                        ck = next;
-                    }
-                    let exp_pos = orig.start_pos + orig.steps;
-                    assert_eq!(&b3[idx].0[..n], &c3[..n]);
-                    assert_eq!((b3[idx].1, b3[idx].2), (exp_pos, 0));
-                    assert_eq!(&s2[idx].0[..n], &c2[..n]);
-                    assert_eq!((s2[idx].1, s2[idx].2), (exp_pos, 0));
-                    assert_eq!(&s3[idx].0[..n], &ck[..n]);
-                    assert_eq!((s3[idx].1, s3[idx].2), (exp_pos, 0));
-                }
+                check_gear_schedulers(&init, n);
             }
         }
+    }
+
+    #[test]
+    fn sha256_width_handoffs() {
+        // W256Balanced verification starts at the signed digit of each chain.
+        //
+        //   [180, 152, 14 x 122]  --16x or 4x-->  [58, 30]  --2x-->  [28]  --1x-->  []
+        let mut init = make_jobs(16, 16, true);
+        for (i, job) in init.iter_mut().enumerate() {
+            job.steps = match i {
+                0 => 180,
+                1 => 152,
+                _ => 122,
+            };
+            job.start_pos = ((i as u32) << 16) | (255 - job.steps);
+        }
+
+        // Inspect each handoff before the next width overwrites the active indices.
+        for neon in [false, true] {
+            let jobs = &mut init.clone()[..];
+            let active = &mut [0; 16];
+            let count = init_lpt_order(jobs, active);
+            let cache = &mut Sha256MidCache::new([[0; 4]; 2]);
+            let count = if neon {
+                run_sha256_neon_gear::<_, 4>(
+                    EmulatedNeon,
+                    16,
+                    cache,
+                    jobs,
+                    active,
+                    count,
+                    SHA256_NEON4_MIN_LIVE,
+                )
+            } else {
+                EmulatedX86V4C.execute(Sha256WideGearOp {
+                    jobs,
+                    active,
+                    n_active: count,
+                    n: 16,
+                })
+            };
+            assert_eq!(count, 2);
+            assert_eq!([active[0], active[1]].map(|i| jobs[i].steps), [58, 30]);
+
+            // Two streams finish the shorter chain and leave the difference for one stream.
+            let count = if neon {
+                run_sha256_neon_gear::<_, 2>(EmulatedNeon, 16, cache, jobs, active, count, 2)
+            } else {
+                run_sha256_shani_gear::<_, 2>(EmulatedX86V4C, 16, cache, jobs, active, count, 2)
+            };
+            assert_eq!(count, 1);
+            assert_eq!(jobs[active[0]].steps, 28);
+        }
+
+        // Run the complete dispatch paths and compare each final node and position.
+        check_gear_schedulers(&init, 16);
     }
 
     #[test]
@@ -3163,63 +3228,34 @@ mod tests {
             .with_seed(0)
             .with_search_limit(32)
             .test(|u| {
-                // Generate chains with either a common key or independent keys.
+                // Expand a short fuzz input into a full batch, including the heap schedule.
                 let n = *u.choose(&[16usize, 24, 32])?;
-                let count = u.int_in_range(1usize..=18)?;
+                let w = if n == 16 { 512 } else { 256 };
+                let count = u.int_in_range(0usize..=132)?;
                 let same_key: bool = u.arbitrary()?;
+                let mut rng = TestRng::new(u.arbitrary()?);
                 let mut shared_key = [0u8; 32];
-                u.fill_buffer(&mut shared_key)?;
+                rng.fill_bytes(&mut shared_key);
                 let mut jobs = Vec::with_capacity(count);
-                for _ in 0..count {
+                for i in 0..count {
                     let mut key = shared_key;
                     if !same_key {
-                        u.fill_buffer(&mut key)?;
+                        rng.fill_bytes(&mut key);
                     }
                     let mut val = [0u8; MAX_N];
-                    u.fill_buffer(&mut val[..n])?;
+                    rng.fill_bytes(&mut val[..n]);
+                    let steps = rng.next_u32() % 33;
+                    let pos = rng.next_u32() % (w - steps);
                     jobs.push(ChainJob {
                         key,
                         val,
-                        start_pos: u.int_in_range(0u32..=12)?,
-                        steps: u.int_in_range(0u32..=6)?,
+                        start_pos: (((i % MAX_L) as u32) << 16) | pos,
+                        steps,
                     });
                 }
 
-                // Run all three hash families on the same initial jobs.
-                let (b3_vals, _) = check_dispatch(&RunBlake3Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-                let (s2_vals, _) = check_dispatch(&RunSha256Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-                let (s3_vals, _) = check_dispatch(&RunSha3Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-
-                // Replay each job one step at a time using its own starting position.
-                for i in 0..count {
-                    let job = &jobs[i];
-                    let (mut c3, mut c2, mut ck) = (job.val, job.val, job.val);
-                    let mut next = [0u8; MAX_N];
-                    for step in 0..job.steps {
-                        let pos = job.start_pos + step;
-                        blake3_chain_step_scalar(&job.key, &c3, pos, n, &mut next);
-                        c3 = next;
-                        sha256_chain_step_scalar(&job.key, &c2, pos, n, &mut next);
-                        c2 = next;
-                        sha3_chain_step_scalar(&job.key, &ck, pos, n, &mut next);
-                        ck = next;
-                    }
-                    assert_eq!(&b3_vals[i][..n], &c3[..n]);
-                    assert_eq!(&s2_vals[i][..n], &c2[..n]);
-                    assert_eq!(&s3_vals[i][..n], &ck[..n]);
-                }
+                // Use the same scheduler and scalar checks as the fixed cases.
+                check_gear_schedulers(&jobs, n);
                 Ok(())
             });
     }
