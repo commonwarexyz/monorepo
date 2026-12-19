@@ -86,6 +86,29 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         }
     }
 
+    /// Restores a registered forest at a durable exclusive lease end.
+    ///
+    /// Rebuild and check just the current subtree. Other unspent subtrees
+    /// are checked as they are reached. Never supply a cursor from a backup
+    /// that may precede a signing attempt.
+    pub fn resume(seed: [u8; SEED_LEN], roots: Arc<EpochRoots<V, E>>, next: usize) -> Option<Self> {
+        if next > E::SLOTS {
+            return None;
+        }
+        let index = next.min(E::SLOTS - 1) / slots_per_root::<E>();
+        let tree = FlatSubtree::build(&seed, roots.label, index);
+        if tree.root() != roots.roots[index] {
+            return None;
+        }
+        Some(Self {
+            seed: Arc::new(Secret::new(seed)),
+            roots,
+            pages: Vec::new(),
+            current: Some(tree),
+            next,
+        })
+    }
+
     /// The validator's public registration.
     pub const fn roots(&self) -> &Arc<EpochRoots<V, E>> {
         &self.roots
@@ -118,8 +141,13 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
             .as_ref()
             .is_none_or(|tree| tree.root_idx != index)
         {
-            let leaves = core::mem::take(&mut self.pages[index]);
-            let tree = FlatSubtree::from_leaves(&self.roots.label, index, leaves);
+            let tree = if self.pages.is_empty() {
+                self.seed
+                    .expose(|seed| FlatSubtree::build(seed, self.roots.label, index))
+            } else {
+                let leaves = core::mem::take(&mut self.pages[index]);
+                FlatSubtree::from_leaves(&self.roots.label, index, leaves)
+            };
             if tree.root() != self.roots.roots[index] {
                 self.next = E::SLOTS;
                 return None;
@@ -195,6 +223,25 @@ mod tests {
         let mut expected = vec![true; batch.len()];
         expected[2] = false;
         assert_eq!(verify(&batch, &Sequential), expected);
+    }
+
+    #[test]
+    fn restart_checks_each_rebuilt_subtree_before_signing() {
+        let built = Forest::<W, E>::build([9; 32], [17; 16], &Sequential);
+        let roots = built.roots().clone();
+        assert!(Forest::<W, E>::resume([0; 32], roots.clone(), 7).is_none());
+        assert!(Forest::<W, E>::resume([9; 32], roots.clone(), E::SLOTS + 1).is_none());
+        let mut resumed = Forest::<W, E>::resume([9; 32], roots.clone(), 7).unwrap();
+        assert!(resumed.pages.is_empty());
+        for slot in 7..E::SLOTS {
+            let vote = resumed.take(E::SLOTS).unwrap().sign(&[0; 32]);
+            assert_eq!(vote.slot as usize, slot);
+            assert_eq!(
+                verify(&[(roots.as_ref(), [0; 32], &vote)], &Sequential),
+                [true]
+            );
+        }
+        assert!(resumed.take(E::SLOTS).is_none());
     }
 
     #[test]

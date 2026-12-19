@@ -499,7 +499,7 @@ pub trait Scheme: Roster {
     /// Returns whether this instance has signing state that must survive restarts and pruning.
     ///
     /// Clones must share the same state so they cannot spend a slot twice. Wrappers must forward
-    /// both `is_stateful` and `recover_signature` to the underlying scheme.
+    /// `is_stateful`, `signing_ready` (when available), and `recover_signature` to the underlying scheme.
     fn is_stateful(&self) -> bool {
         false
     }
