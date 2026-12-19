@@ -68,6 +68,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 | C15 | Twin config | `consensus/fuzz/experimental/simplex/src/twin_config.rs` |
 | C16 | Ghost cluster | `consensus/fuzz/experimental/simplex/src/ghost.rs` |
 | C17 | Simplex gray-failure runs | `consensus/fuzz/experimental/simplex/src/gray.rs` |
+| C18 | Clean-profile tracing oracle | `consensus/fuzz/experimental/simplex/src/trace_oracle.rs` |
 | D1 | Marshal store harness | `consensus/fuzz/experimental/marshal/src/marshal/store.rs` |
 | D2 | Marshal end-to-end drivers | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/` |
 | D3 | Marshal coding stack and faults | `consensus/fuzz/experimental/marshal/src/marshal/end_to_end/` |
@@ -154,7 +155,7 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **Goal:** An in-memory tracing layer that collects spans and events.
 - **Path:** `runtime/src/telemetry/traces/collector.rs` (`CollectingLayer`, `TraceStorage`)
 - **When to use:** Turning WARN/DEBUG traces into coverage tokens, or asserting that an event was logged.
-- **Example:** `consensus/fuzz/experimental/simplex/src/lib.rs` (`warn_trace_dispatch`, `run_with_warn_trace_collection`)
+- **Example:** `consensus/fuzz/experimental/simplex/src/lib.rs` (`warn_trace_dispatch`, `run_with_warn_trace_collection`); `consensus/fuzz/experimental/simplex/src/trace_oracle.rs` (C18)
 - **Gotchas:** Needs the `commonware-runtime` feature `test-utils`, which the fuzz crates already enable.
 
 ### A13. Fuzz and test RNGs
@@ -523,6 +524,13 @@ A harness for a new protocol is usually A1 + A2 + A13 + B3 + B4 + an oracle.
 - **When to use:** Target `exp_simplex_cert_mock_gray_failure` (`required-features = ["base"]`). The base stream draws the target (2 to 12), the term length (1 to 5), the forwarding policy, the mailbox size, the reporter wiring and the runtime seed; the rest is fixed: every validator certifies, no block is withheld, no lookahead, handoff `Wait`, and the runner's 1 s and 2 s timeouts.
 - **Example:** `consensus/fuzz/experimental/simplex/fuzz_targets/exp_simplex_cert_mock_gray_failure.rs`; the tests of `gray.rs` (every plan dimension, the empty input, replay, and two planted faults: a healthy validator cut in phase 1 fails `phase=gray-1`, the victim cut again after the heal fails `phase=gray-2`)
 - **Gotchas:** Each phase waits `post_gst_window` and fails as `simplex: no progress` (B18); the runtime deadline is two windows plus 60 s. The run ends with the Standard safety checks over all four engines and requires that no validator blocked another. The quiet-run check is off in a gray-failure run.
+
+### C18. Clean-profile tracing oracle
+- **Goal:** Fails a clean all-honest run that emitted a `WARN` the voter can only emit after a misbehaving proposer or application. A run is clean and all honest when its configuration is valid, `faults == 0`, `certify` is `CertifyChoice::Always`, no node omits notarize votes and it is not a trusted continuation (`is_clean_all_honest`); network faults do not exclude it. Three sites are forbidden, each matched exactly on level, target and message: `[WARN] commonware_consensus::simplex::actors::voter::actor: proposal failed verification`, `[WARN] commonware_consensus::simplex::actors::voter::actor: proposal failed certification` and `[WARN] commonware_consensus::simplex::actors::voter::slot: ignoring verified proposal because slot already populated`. A hit panics with `TRACING-ORACLE violated: forbidden tracing event [<level>] <target>: <message> (fields=<fields>)`.
+- **Path:** `consensus/fuzz/experimental/simplex/src/trace_oracle.rs` (`FORBIDDEN_SITES`, `is_clean_all_honest`, `oracle_dispatch`, `check_events`, `run_checked`); `consensus/fuzz/experimental/simplex/src/lib.rs` (`run`, `run_with_trace_collection`, `run_audited_standard_once`); design: `consensus/fuzz/experimental/specs/clean-profile-tracing-oracle.md`
+- **When to use:** It is on for every Standard-mode run through `fuzz` (all coverage signals) and every `fuzz_audit` run of the clean profile. Faulty-Net, Twins, gray-failure, knobs, prefix and the other dedicated runners do not arm it. A new site joins `FORBIDDEN_SITES` only with an argument that a clean all-honest run cannot reach it and a calibration of at least 60 s of fuzzing per Standard target with no hit. Only `exp_simplex_cert_mock_fast` forces the clean profile; the targets that draw their configuration reach it only in long inputs (about 6% of them), so calibrate those with `-len_control=0` and count the clean executions in the `CONSENSUS_FUZZ_LOG` output.
+- **Example:** the tests of `trace_oracle.rs` (exact matching and the profile predicate); `lib.rs` tests `a_rejected_certification_fails_the_tracing_oracle` (one honest engine's automaton answers every certification with false, with and without state coverage and happens-before) and `a_failed_verification_fails_the_tracing_oracle` (every verification), both through the test-only `plant::Faulty` reporter wrapper
+- **Gotchas:** The check runs after the run's own invariants, so it never masks them. A state-coverage run checks the events the A12 collector already gathers (its filter keeps `WARN` and `ERROR` events; the state-coverage tokens still read `WARN` only); otherwise the oracle installs its own collector. Happens-before runs install per-node subscribers that shadow the collector, so the collector's dispatch is teed into them. Other voter warnings are legal in clean runs and stay off the list: `proposal failed verification` under the voter state's target (a parent not yet finalized), `proposal failed certification precheck`, `entry certificate not found` and `dropped our proposal`.
 
 ## D. Marshal harness (`consensus/fuzz/experimental/marshal`)
 

@@ -1,0 +1,447 @@
+//! The tracing oracle of clean all-honest Standard and audit runs.
+//!
+//! A run with a valid configuration, no Byzantine participant, the
+//! always-certifying application, no notarize omission and no trusted
+//! continuation runs honest engines only, over the fuzz block relay. Its
+//! network faults (partitions, degraded links, clogs, slow links, withheld
+//! blocks) delay or drop messages but never change one. In such a run a few
+//! `WARN` events of the voter can only follow a misbehaving proposer or
+//! application, so each Standard or audit run of that profile collects its
+//! `WARN` and `ERROR` events and fails if one of them is a [`FORBIDDEN_SITES`]
+//! entry. An event matches an entry only when its level, target, and message
+//! all equal the entry's: no prefix, substring, or field matching.
+//!
+//! See `consensus/fuzz/experimental/specs/clean-profile-tracing-oracle.md`.
+
+use commonware_consensus_fuzz_core::{CertifyChoice, Configuration};
+use commonware_runtime::telemetry::traces::collector::{
+    CollectingLayer, RecordedEvent, TraceStorage,
+};
+use tracing::{Dispatch, Level, dispatcher, level_filters::LevelFilter};
+use tracing_subscriber::{Layer as _, filter::filter_fn, layer::SubscriberExt as _};
+
+/// A `WARN` or `ERROR` event a clean all-honest run never emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ForbiddenSite {
+    pub(crate) level: Level,
+    pub(crate) target: &'static str,
+    pub(crate) message: &'static str,
+}
+
+impl ForbiddenSite {
+    /// Whether `event` is this site: level, target, and message all equal.
+    fn matches(&self, event: &RecordedEvent) -> bool {
+        event.level == self.level
+            && event.target == self.target
+            && event.metadata.content == self.message
+    }
+}
+
+/// The module path the voter actor's events carry as their target.
+const VOTER_ACTOR: &str = "commonware_consensus::simplex::actors::voter::actor";
+
+/// The module path the voter's per-view slot events carry as their target.
+const VOTER_SLOT: &str = "commonware_consensus::simplex::actors::voter::slot";
+
+/// The sites the oracle forbids.
+pub(crate) const FORBIDDEN_SITES: &[ForbiddenSite] = &[
+    // The application answered a verification with false. The fuzz block
+    // relay does so only for contents that do not decode or name another
+    // round or parent than the proposal, and every proposer is honest.
+    ForbiddenSite {
+        level: Level::WARN,
+        target: VOTER_ACTOR,
+        message: "proposal failed verification",
+    },
+    // The application answered a certification with false, which the
+    // always-certifying application never does.
+    ForbiddenSite {
+        level: Level::WARN,
+        target: VOTER_ACTOR,
+        message: "proposal failed certification",
+    },
+    // A view's slot already held another verified proposal. With no
+    // equivocating proposer and no restarted engine, a view has one proposal.
+    ForbiddenSite {
+        level: Level::WARN,
+        target: VOTER_SLOT,
+        message: "ignoring verified proposal because slot already populated",
+    },
+];
+
+/// Whether a run is clean and all honest, so the oracle applies: its
+/// configuration is valid, it has no Byzantine participant, every engine
+/// certifies with [`CertifyChoice::Always`], no node omits notarize votes
+/// (`notarize_omission`), and it is not a trusted continuation (`hooked`).
+pub(crate) fn is_clean_all_honest(
+    configuration: &Configuration,
+    certify: CertifyChoice,
+    notarize_omission: bool,
+    hooked: bool,
+) -> bool {
+    configuration.is_valid()
+        && configuration.faults == 0
+        && matches!(certify, CertifyChoice::Always)
+        && !notarize_omission
+        && !hooked
+}
+
+/// A dispatcher that stores every `WARN` and `ERROR` event in `store`.
+pub(crate) fn oracle_dispatch(store: TraceStorage) -> Dispatch {
+    let filter = filter_fn(|metadata| metadata.is_event() && *metadata.level() <= Level::WARN)
+        .with_max_level_hint(LevelFilter::WARN);
+    Dispatch::new(
+        tracing_subscriber::registry().with(CollectingLayer::new(store).with_filter(filter)),
+    )
+}
+
+/// Panics on the first of `events` that is one of `sites`.
+pub(crate) fn check_events(events: &[RecordedEvent], sites: &[ForbiddenSite]) {
+    for event in events {
+        if let Some(site) = sites.iter().find(|site| site.matches(event)) {
+            panic!(
+                "TRACING-ORACLE violated: forbidden tracing event [{}] {}: {} (fields={:?})",
+                site.level, site.target, site.message, event.metadata.fields
+            );
+        }
+    }
+}
+
+/// Run `run`, then check what it emitted when `armed`; unarmed, `run` runs
+/// with no collector.
+///
+/// Armed, the oracle collects on this thread while `run` runs, and `run` gets
+/// its dispatcher to tee per-node subscribers into.
+pub(crate) fn run_checked<T>(armed: bool, run: impl FnOnce(Option<&Dispatch>) -> T) -> T {
+    if !armed {
+        return run(None);
+    }
+    let store = TraceStorage::default();
+    let dispatch = oracle_dispatch(store.clone());
+    let output = dispatcher::with_default(&dispatch, || run(Some(&dispatch)));
+    check_events(&store.get_all(), FORBIDDEN_SITES);
+    output
+}
+
+/// Test-only faults in one honest engine's application, which make its voter
+/// emit a forbidden event in a live run.
+#[cfg(test)]
+pub(crate) mod plant {
+    use commonware_actor::Feedback;
+    use commonware_consensus::{
+        Automaton, CertifiableAutomaton, Handoff, Reporter,
+        simplex::{elector::Config as ElectorConfig, mocks::reporter},
+        types::Round,
+    };
+    use commonware_consensus_fuzz_core::{HarnessReporter, PublicKeyOf, simplex::Simplex};
+    use commonware_runtime::deterministic;
+    use commonware_utils::channel::{fallible::OneshotExt as _, oneshot};
+    use futures::future::Either;
+    use std::{
+        cell::Cell,
+        future::{Future, Ready, ready},
+    };
+
+    /// The requests the faulty engine's automaton answers with false at once,
+    /// without asking the application.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Fault {
+        /// Every verification.
+        Verify,
+        /// Every certification.
+        Certify,
+    }
+
+    thread_local! {
+        static PLANTED: Cell<Option<(usize, Fault)>> = const { Cell::new(None) };
+    }
+
+    /// Plant `fault` in the application of the honest engine at participant
+    /// `index` until the returned guard drops, which restores what was
+    /// planted before, also when the test unwinds.
+    pub(crate) fn fail(index: usize, fault: Fault) -> Armed {
+        Armed {
+            previous: PLANTED.replace(Some((index, fault))),
+        }
+    }
+
+    /// Guard of [`fail`].
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(crate) struct Armed {
+        previous: Option<(usize, Fault)>,
+    }
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            PLANTED.set(self.previous);
+        }
+    }
+
+    /// The fault planted in the honest engine at participant `index`, if any.
+    pub(crate) fn fault(index: usize) -> Option<Fault> {
+        PLANTED
+            .get()
+            .and_then(|(planted, fault)| (planted == index).then_some(fault))
+    }
+
+    /// A reporter whose automaton answers false at once where the planted
+    /// [`Fault`] says and otherwise passes through to `R`'s.
+    #[derive(Clone)]
+    pub(crate) struct Faulty<R>(pub(crate) R);
+
+    impl<R: Reporter> Reporter for Faulty<R> {
+        type Activity = R::Activity;
+
+        fn report(&mut self, activity: Self::Activity) -> Feedback {
+            self.0.report(activity)
+        }
+    }
+
+    impl<P, EC, M, R> HarnessReporter<P, EC, M> for Faulty<R>
+    where
+        P: Simplex,
+        EC: ElectorConfig<P::Scheme>,
+        R: HarnessReporter<P, EC, M>,
+    {
+        type Automaton = Failing<R::Automaton>;
+
+        fn create(
+            context: deterministic::Context,
+            observer: PublicKeyOf<P>,
+            config: reporter::Config<P::Scheme, EC>,
+        ) -> Self {
+            Self(R::create(context, observer, config))
+        }
+
+        // Built while the plant is armed: the engine is spawned for it.
+        fn automaton(&self, context: &deterministic::Context, application: M) -> Self::Automaton {
+            let (_, fault) = PLANTED
+                .get()
+                .expect("a faulty engine is spawned for a plant");
+            Failing {
+                inner: self.0.automaton(context, application),
+                fault,
+            }
+        }
+
+        fn new_incarnation(&self, generation: u32) {
+            self.0.new_incarnation(generation);
+        }
+    }
+
+    /// An automaton that answers false at once where `fault` says.
+    #[derive(Clone)]
+    pub(crate) struct Failing<A> {
+        inner: A,
+        fault: Fault,
+    }
+
+    /// A receiver that already holds false.
+    fn rejected() -> Ready<oneshot::Receiver<bool>> {
+        let (sender, receiver) = oneshot::channel();
+        sender.send_lossy(false);
+        ready(receiver)
+    }
+
+    impl<A: Automaton> Automaton for Failing<A> {
+        type Context = A::Context;
+        type Digest = A::Digest;
+
+        fn propose(
+            &mut self,
+            context: Self::Context,
+        ) -> impl Future<Output = oneshot::Receiver<Self::Digest>> + Send {
+            self.inner.propose(context)
+        }
+
+        fn verify(
+            &mut self,
+            context: Self::Context,
+            payload: Self::Digest,
+        ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+            match self.fault {
+                Fault::Verify => Either::Left(rejected()),
+                Fault::Certify => Either::Right(self.inner.verify(context, payload)),
+            }
+        }
+    }
+
+    impl<A: CertifiableAutomaton> CertifiableAutomaton for Failing<A> {
+        fn prepare(
+            &mut self,
+            context: Self::Context,
+        ) -> impl Future<Output = oneshot::Receiver<Handoff<Self::Digest>>> + Send {
+            self.inner.prepare(context)
+        }
+
+        fn certify(
+            &mut self,
+            round: Round,
+            payload: Self::Digest,
+        ) -> impl Future<Output = oneshot::Receiver<bool>> + Send {
+            match self.fault {
+                Fault::Certify => Either::Left(rejected()),
+                Fault::Verify => Either::Right(self.inner.certify(round, payload)),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_consensus::types::View;
+    use commonware_consensus_fuzz_core::{N4F0C4, N4F1C3};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    /// The events `emit` produces under the oracle's dispatcher.
+    fn collected(emit: impl FnOnce()) -> Vec<RecordedEvent> {
+        let store = TraceStorage::default();
+        let dispatch = oracle_dispatch(store.clone());
+        dispatcher::with_default(&dispatch, emit);
+        store.get_all().to_vec()
+    }
+
+    /// The panic message of [`check_events`] over `events`, if it panics.
+    fn violation(events: &[RecordedEvent]) -> Option<String> {
+        catch_unwind(AssertUnwindSafe(|| check_events(events, FORBIDDEN_SITES)))
+            .err()
+            .map(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .expect("the oracle panics with a formatted message")
+            })
+    }
+
+    #[test]
+    fn every_site_fires_on_an_exact_match() {
+        for site in FORBIDDEN_SITES {
+            let events = collected(|| match site.message {
+                "proposal failed verification" => tracing::warn!(
+                    target: "commonware_consensus::simplex::actors::voter::actor",
+                    round = 3,
+                    "proposal failed verification"
+                ),
+                "proposal failed certification" => tracing::warn!(
+                    target: "commonware_consensus::simplex::actors::voter::actor",
+                    round = 3,
+                    "proposal failed certification"
+                ),
+                "ignoring verified proposal because slot already populated" => tracing::warn!(
+                    target: "commonware_consensus::simplex::actors::voter::slot",
+                    "ignoring verified proposal because slot already populated"
+                ),
+                other => panic!("no emitter for site {other:?}"),
+            });
+            let message = violation(&events).expect("an exact match fires");
+            assert!(
+                message.starts_with(&format!(
+                    "TRACING-ORACLE violated: forbidden tracing event [WARN] {}: {}",
+                    site.target, site.message
+                )),
+                "{message}"
+            );
+        }
+    }
+
+    #[test]
+    fn near_misses_do_not_fire() {
+        let events = collected(|| {
+            // Same message, the voter state's target: legal on a parent the
+            // engine has not finalized yet.
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                "proposal failed verification"
+            );
+            // Same target and message, a level the oracle does not forbid.
+            tracing::error!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed certification"
+            );
+            // Same target, a message that only extends or abbreviates a site.
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed verification twice"
+            );
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::slot",
+                "ignoring verified proposal"
+            );
+            // Unlisted warnings an honest run may emit.
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "dropped our proposal"
+            );
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::state",
+                "entry certificate not found"
+            );
+        });
+        assert_eq!(events.len(), 6, "every WARN and ERROR event is collected");
+        assert_eq!(violation(&events), None);
+    }
+
+    #[test]
+    fn info_and_debug_events_are_not_collected() {
+        let events = collected(|| {
+            tracing::info!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed verification"
+            );
+            tracing::debug!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed certification"
+            );
+            let _span = tracing::warn_span!(
+                target: "commonware_consensus::simplex::actors::voter::slot",
+                "simplex.voter.slot"
+            )
+            .entered();
+        });
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn no_events_pass() {
+        assert_eq!(violation(&[]), None);
+    }
+
+    #[test]
+    fn only_clean_all_honest_runs_are_checked() {
+        let always = CertifyChoice::Always;
+        assert!(is_clean_all_honest(&N4F0C4, always, false, false));
+        // A Byzantine participant.
+        assert!(!is_clean_all_honest(&N4F1C3, always, false, false));
+        // An invalid configuration.
+        assert!(!is_clean_all_honest(
+            &Configuration::new(4, 0, 3),
+            always,
+            false,
+            false
+        ));
+        // A certifier other than the always-certifying one.
+        for certify in [
+            CertifyChoice::SingleCancel { target_idx: 0 },
+            CertifyChoice::SinglePending { target_idx: 0 },
+            CertifyChoice::RejectView { view: View::new(2) },
+        ] {
+            assert!(!is_clean_all_honest(&N4F0C4, certify, false, false));
+        }
+        // A notarize omission.
+        assert!(!is_clean_all_honest(&N4F0C4, always, true, false));
+        // A trusted continuation.
+        assert!(!is_clean_all_honest(&N4F0C4, always, false, true));
+    }
+
+    #[test]
+    fn unarmed_runs_install_no_collector() {
+        run_checked(false, |dispatch| {
+            assert!(dispatch.is_none());
+            tracing::warn!(
+                target: "commonware_consensus::simplex::actors::voter::actor",
+                "proposal failed verification"
+            );
+        });
+    }
+}
