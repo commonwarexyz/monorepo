@@ -372,7 +372,6 @@ pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     height: u32,
     min_height: u32,
     hasher: H,
-    /// Each leaf reserves its slot before its group hashes.
     leaves: Vec<H::Digest>,
     encoded: Vec<u8>,
     buffer: batch::LeafBuffer<F, H::Digest>,
