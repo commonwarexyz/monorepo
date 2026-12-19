@@ -67,8 +67,8 @@
 //! # Aggregating Different Subjects
 //!
 //! The ALPHA `Aggregator` trait combines attestations from distinct signers over different
-//! subjects. It verifies individual attestations and aggregates in the same batch. Callers
-//! can supply attestations they have already verified to avoid repeating that work.
+//! subjects. Callers can submit individual attestations and aggregates together and supply
+//! previously verified attestations to avoid repeating that work.
 //!
 //! # Names vs Signing Keys
 //!
@@ -85,6 +85,7 @@
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
 
+use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -92,7 +93,6 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
-use crate::{Digest, bisect_ranges};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -338,10 +338,34 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// halves, left half first, down to single items. Empty input returns an empty result without
 /// a call of `all_valid`.
 pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
-    let mut valid = vec![true; items.len()];
-    for index in bisect_ranges(items.len(), |range| all_valid(&items[range])) {
-        valid[index] = false;
+    let len = items.len();
+    let mut valid = vec![false; len];
+    if len == 0 {
+        return valid;
     }
+
+    // Iterative bisection: try the full range first. If the check passes,
+    // mark the entire range valid. If it fails, split in half and retry
+    // each half. Singletons that fail remain false.
+    //
+    //       [0..8) fail
+    //      /            \
+    //   [0..4) pass   [4..8) fail
+    //                /          \
+    //            [4..6) pass  [6..8) fail
+    //                        /        \
+    //                    [6..7) pass  [7..8) fail
+    let mut stack = vec![(0, len)];
+    while let Some((start, end)) = stack.pop() {
+        if all_valid(&items[start..end]) {
+            valid[start..end].fill(true);
+        } else if end - start > 1 {
+            let mid = start + (end - start) / 2;
+            stack.push((mid, end));
+            stack.push((start, mid));
+        }
+    }
+
     valid
 }
 
@@ -380,9 +404,6 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
-    ///
-    /// Equal signatures must verify identically for the same key and subject.
-    /// A scheme that lists signatures can skip a signature equal to a verified one.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
     /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
@@ -680,9 +701,12 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///
 /// A [`Term`] may carry an attestation the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), signer, and subject.
-/// Schemes that list signatures skip verification of a listed signature equal to the
-/// known one and verify any other. A claim whose known attestation names another
-/// signer or carries a malformed signature is invalid.
+/// A claim is invalid if a known attestation names another signer or its signature
+/// fails to decode.
+///
+/// For schemes that list signatures, equal signatures must verify identically for
+/// the same key and subject. These schemes skip verification when the listed
+/// signature equals the known one and verify any other signature.
 ///
 /// Verify each input independently before reusing it as [`Term::known`]. The verdict
 /// must be the same for every subset of verified inputs.
@@ -833,17 +857,13 @@ where
     Ok(signatures)
 }
 
-/// Stages every signature of a claim whose aggregate lists signatures in term order, skipping
-/// listed signatures equal to their term's known attestation.
-///
-/// `stage` receives an in-roster signer, subject, and signature for each remaining term.
-/// Returns `false`, possibly after staging earlier signatures, if the claim is structurally
-/// invalid or `stage` rejects a term.
+/// Verifies a standalone attestation or an ordered signature list, skipping listed
+/// signatures that match a known attestation.
 #[commonware_macros::stability(ALPHA)]
-pub(crate) fn stage_listed<'r, 'a, P, S, D>(
+pub(crate) fn verify_listed<'a, P, S, D>(
     participants: &Set<P>,
-    claim: &'r Claim<'_, 'a, S, D>,
-    mut stage: impl FnMut(Participant, &'r S::Subject<'a, D>, &'r S::Signature) -> bool,
+    claim: &Claim<'_, 'a, S, D>,
+    verify: impl Fn(Participant, &S::Subject<'a, D>, &S::Signature) -> bool,
 ) -> bool
 where
     S: Aggregator<Aggregate = Vec<Lazy<<S as Scheme>::Signature>>>,
@@ -858,7 +878,7 @@ where
                 && attestation
                     .signature
                     .get()
-                    .is_some_and(|signature| stage(attestation.signer, subject, signature))
+                    .is_some_and(|signature| verify(attestation.signer, subject, signature))
         }
         Claim::Aggregate { terms, aggregate } => {
             if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
@@ -881,7 +901,7 @@ where
                         continue;
                     }
                 }
-                if !stage(term.signer, &term.subject, signature) {
+                if !verify(term.signer, &term.subject, signature) {
                     return false;
                 }
             }

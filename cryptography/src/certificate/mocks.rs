@@ -1,9 +1,9 @@
-//! Mocks for certificate signing schemes and the tests every `Aggregator` implementation shares.
+//! Mocks for certificate schemes and shared tests for ordered signature lists.
 
 #[commonware_macros::stability(ALPHA)]
 use super::{
     Aggregator, Claim, Term, Verifier, list_signatures, listed_codec_config, max_listed_size,
-    stage_listed,
+    verify_listed,
 };
 use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
 use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
@@ -481,7 +481,7 @@ where
         claims
             .iter()
             .map(|claim| {
-                stage_listed(&self.participants, claim, |signer, subject, signature| {
+                verify_listed(&self.participants, claim, |signer, subject, signature| {
                     self.matches_signature(signer, subject.clone(), signature)
                 }) || Self::invalid("aggregate claim invalid")
             })
@@ -966,7 +966,10 @@ pub fn malformed<S: Scheme>() -> Lazy<S::Signature> {
     Lazy::deferred(&mut bytes, ())
 }
 
-/// Signing schemes, a verifier, and distinct subjects for one [`Aggregator`].
+/// Tests for [`Aggregator`] implementations that list one signature per term in order.
+///
+/// The suite checks that reversing the terms invalidates the list and that the
+/// decoder rejects lists longer than the supplied term limit.
 #[commonware_macros::stability(ALPHA)]
 pub struct Suite<'s, S, T> {
     /// Signing schemes of at least three participants.
@@ -983,7 +986,7 @@ where
     S: Aggregator + for<'a> Verifier<Subject<'a, Sha256Digest> = T>,
     T: Subject,
 {
-    /// Runs every shared test.
+    /// Runs the signature list tests.
     pub fn run(&self) {
         assert!(self.schemes.len() >= 3);
         self.valid();
