@@ -15,6 +15,18 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 - Namespace strings must be globally unique and have the form `_COMMONWARE_<CRATE>_<OPERATION>`. Changing one is a breaking change.
 - Keep unsafe code minimal, prefer safe abstractions, and document every unsafe block with `// SAFETY:`.
 
+## Storage failure invariants
+
+Every decision about a storage error follows these rules. Do not add a site-specific exception. If a site seems to need one, raise it with a maintainer.
+
+- **A storage failure is fatal.** When a read, write, or sync fails, or data fails validation outside startup recovery, return the error unchanged to the owner of the data, and the owner panics. Do not log it and continue, retry it another way, or report it as absent. This holds whatever the read was for: a cache, a prefetch, or a reply to a peer.
+- **Absence is a result, not an error.** Report data that is pruned, never written, not yet published, outside a reader's view, or outside what a peer may request as `Ok(None)` or a dedicated variant, decided from in-memory state. Never report it through a runtime error variant, and never panic on it.
+- **Shutdown is not a failure.** A call cut off because the runtime is stopping returns `Error::Closed` or `Error::Aborted` on every backend. Its owner stops without a panic and without claiming progress: no vote, delivery, acknowledgement, or reply.
+- **Recovery repairs only what was never acknowledged.** At open, truncate a torn tail above the durable boundary. Any other damage is a storage failure.
+- **A failed mutation consumes its handle.** Do not keep using that instance or report its inconsistent state as a defect.
+
+Handle a storage result by asking, in order: is it a shutdown, is it absence, otherwise it is a failure. Classify shutdown with `is_closed_or_aborted` on the runtime and storage error types instead of matching variants at each site.
+
 ## Public API and compatibility
 
 All public APIs need a stability annotation. Use `#[stability(LEVEL)]`, `stability_scope!`, or `stability_mod!`; exported macros require the manual `cfg(not(any(..., commonware_stability_RESERVED)))` form (`WIP` also requires `commonware_stability_WIP`).
@@ -61,7 +73,7 @@ Async protocol tests must use the deterministic runtime. Use `commonware_utils::
 - Label runtime actors with `context.child(...)`; use `context.shared(true).spawn()` for CPU-intensive work in async code.
 - Per-peer gauges report current state, so remove a peer's entry when that state ends, such as when it leaves the tracked set, disconnects, or is unblocked. Per-peer counters record history and keep their entries.
 - Benchmark names use `module_path!()` and the format `module::operation/key=value key=value`.
-- When diagnosing a bug, add a failing test before claiming the cause. Mutable storage-operation failures are fatal: do not keep using that database instance or report its inconsistent state as a defect.
+- When diagnosing a bug, add a failing test before claiming the cause.
 - Storage handles and runtime writers take `self` on asynchronous methods that mutate storage and return it on success, so an error or a dropped future destroys it. A method may borrow instead when a failure leaves its receiver unchanged or permanently failed. Synchronous methods that perform no I/O borrow.
 
 ## Task-specific guides
