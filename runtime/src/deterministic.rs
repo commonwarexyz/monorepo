@@ -2394,7 +2394,10 @@ mod tests {
         Blob, IoBuf, Listener as _, Metrics as _, Network as _, ReadOptions, Resolver, Runner as _,
         Sink as _, Spawner as _, Storage, Strategizer, Stream as _, Supervisor as _, WriteOptions,
         deterministic, reschedule,
-        storage::faulty::{PartialWriteMode, WriteConfig},
+        storage::{
+            faulty::{PartialWriteMode, WriteConfig},
+            shared,
+        },
         telemetry::metrics::Counter,
     };
     use bytes::Bytes;
@@ -5543,6 +5546,7 @@ mod tests {
             assert!(matches!(old.resize(0).await, Err(Error::Closed)));
             assert!(matches!(old.sync().await, Err(Error::Closed)));
             assert!(matches!(old.start_sync().await.await, Err(Error::Closed)));
+            shared::check_stopped(&ctx, "p", &old).await;
             assert_eq!(world.auditor().state(), before);
         });
     }

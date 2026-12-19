@@ -53,6 +53,44 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
                     .as_ref()
             }
 
+            /// How a direct read handles an error the kernel reported for it.
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            pub(crate) enum DirectFailure {
+                /// The read was interrupted or found nothing ready. Issue it again.
+                Retry,
+                /// Direct I/O is unavailable or unsuitable for this request. Read the range
+                /// through the page cache instead.
+                Buffered,
+                /// The read failed. Return the error to the caller.
+                Fail,
+            }
+
+            /// Classify `errno`, the error of a direct read or of the `io_submit` that issues one.
+            ///
+            /// Only errors that reject the mechanism fall back to a buffered read, so a device or
+            /// filesystem failure such as `EIO` reaches the caller:
+            ///
+            /// - `EINVAL`: read(2) and pread(2) report a descriptor unsuitable for reading, or an
+            ///   `O_DIRECT` buffer, count or offset that is not suitably aligned. io_submit(2)
+            ///   reports an operation invalid for the descriptor.
+            /// - `EOPNOTSUPP`: the file does not support the operation.
+            /// - `ENOSYS`: io_submit(2) is not implemented.
+            ///
+            /// A filesystem that does not support `O_DIRECT` at all fails the open with `EINVAL`
+            /// (open(2)), which [open_direct] handles.
+            pub(crate) const fn direct_failure(errno: i32) -> DirectFailure {
+                if errno == libc::EINTR || errno == libc::EAGAIN || errno == libc::EWOULDBLOCK {
+                    DirectFailure::Retry
+                } else if errno == libc::EINVAL
+                    || errno == libc::EOPNOTSUPP
+                    || errno == libc::ENOSYS
+                {
+                    DirectFailure::Buffered
+                } else {
+                    DirectFailure::Fail
+                }
+            }
+
             /// Make what a prior process wrote crash-durable before any storage structure reads by
             /// flushing the whole filesystem containing `dir` with `syncfs(2)`.
             ///
@@ -276,6 +314,8 @@ pub(crate) mod shared;
 #[cfg(test)]
 pub(crate) mod tests {
     pub(crate) use super::header::tests::v0_blob_bytes;
+    #[cfg(target_os = "linux")]
+    use super::{DirectFailure, direct_failure};
     use crate::{
         Blob, BlobVersion, Buf, Error, IoBuf, IoBufMut, IoBufs, IoBufsMut, ReadOptions, Spawner,
         Storage, WriteOptions,
@@ -2210,5 +2250,28 @@ pub(crate) mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A direct read retries transient errors, reads buffered only when the kernel rejects direct
+    /// I/O for the request, and reports every other error, device failures included.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_direct_failure_reports_device_errors() {
+        for errno in [libc::EINTR, libc::EAGAIN, libc::EWOULDBLOCK] {
+            assert_eq!(direct_failure(errno), DirectFailure::Retry, "{errno}");
+        }
+        for errno in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS] {
+            assert_eq!(direct_failure(errno), DirectFailure::Buffered, "{errno}");
+        }
+        for errno in [
+            libc::EIO,
+            libc::ENODATA,
+            libc::EBADF,
+            libc::EFAULT,
+            libc::ENOMEM,
+            libc::ECANCELED,
+        ] {
+            assert_eq!(direct_failure(errno), DirectFailure::Fail, "{errno}");
+        }
     }
 }

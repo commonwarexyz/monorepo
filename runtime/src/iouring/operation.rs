@@ -73,7 +73,8 @@ impl Operation {
     /// handle is awaited. A blocking worker has no driver and hands the
     /// request to the blocking I/O worker. If the current worker is closing, or
     /// the blocking I/O worker has failed, the handle resolves to
-    /// [`Error::Closed`].
+    /// [`Error::Closed`]. That is its only error: every other outcome is in
+    /// its [`RequestOutput`], so a closed worker is reported in this one place.
     pub fn register(request: Request) -> Self {
         let owner = Local::current().expect("io_uring I/O requires a current worker");
         let mut local = owner.borrow_mut();

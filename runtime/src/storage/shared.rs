@@ -1,12 +1,12 @@
 //! Lifecycle checks shared by the filesystem storage backends.
 
 use crate::{
-    Blob as _, BlobVersion, Error, ReadOptions, WriteOptions,
+    Blob as _, BlobVersion, Error, IoBufMut, ReadOptions, WriteOptions,
     buffer::Write,
     storage::{Header, Pending},
 };
 use commonware_utils::{NZUsize, channel::oneshot};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use std::sync::{Arc, mpsc};
 
 /// An untouched creation leaves no debt for a later open.
@@ -423,21 +423,80 @@ pub(crate) async fn check_recreate_clean<S: crate::Storage>(storage: &S, pending
     }
 }
 
+/// Assert that `result` reports the stopped runtime, naming `operation` if it does not.
+fn closed(result: Result<(), Error>, operation: &str) {
+    assert!(
+        matches!(result, Err(Error::Closed)),
+        "{operation}: {result:?}"
+    );
+}
+
+/// Every operation that needs the stopped runtime returns [Error::Closed], on a storage instance
+/// and on a blob. `blob` is an open of `partition` with unsynced writes, so its syncs have work to
+/// do.
+pub(crate) async fn check_stopped<S: crate::Storage>(storage: &S, partition: &str, blob: &S::Blob) {
+    closed(storage.open(partition, b"other").await.map(drop), "open");
+    closed(storage.scan(partition).await.map(drop), "scan");
+    closed(storage.remove(partition, Some(b"other")).await, "remove");
+    closed(storage.remove(partition, None).await, "remove partition");
+    let removal = vec![(partition.to_string(), b"other".to_vec())];
+    closed(
+        storage.start_remove_many(removal, None).await.await,
+        "start_remove_many",
+    );
+    check_stopped_blob(blob).await;
+}
+
+/// Every operation on a blob whose runtime has stopped returns [Error::Closed], as
+/// [check_stopped] describes, for a backend whose namespace operations do not depend on the
+/// stopped runtime.
+pub(crate) async fn check_stopped_blob<B: crate::Blob>(blob: &B) {
+    // Reads, through the page cache and around it.
+    for options in [ReadOptions::default(), ReadOptions::DONT_CACHE] {
+        closed(blob.read_at(0, 1, options).await.map(drop), "read_at");
+        let buf = IoBufMut::with_capacity(1);
+        closed(
+            blob.read_at_buf(0, 1, buf, options).await.map(drop),
+            "read_at_buf",
+        );
+        let first = Box::pin(blob.read_many(&[(0, 1)], options)).next().await;
+        closed(first.expect("a batch yields").map(drop), "read_many");
+        closed(
+            blob.start_read_many(&[(0, 1)], options)
+                .await
+                .await
+                .map(drop),
+            "start_read_many",
+        );
+    }
+
+    // Mutations and syncs.
+    for options in [WriteOptions::default(), WriteOptions::SYNC] {
+        closed(blob.write_at(0, b"x", options).await, "write_at");
+    }
+    closed(blob.resize(0).await, "resize");
+    closed(blob.sync().await, "sync");
+    closed(blob.start_sync().await.await, "start_sync");
+}
+
 /// Reads, writes, resizes, and syncs keep the kernel's error code, and short reads report
-/// insufficient length.
+/// insufficient length. An uncached read whose direct read fails for a reason other than the
+/// kernel's rejection of direct I/O keeps that error rather than reading buffered.
 ///
 /// Plain writes that fail record no durability failure. A failed durable write (fused or
 /// multi-batch data phase) keeps its errno and poisons later durability operations. A failed
 /// trailing sync is named like `sync` and poisons later durability operations.
 ///
-/// `open` wraps a descriptor as a blob named after its second argument, and `durability` reports
-/// whether a blob is dirty and its retained failure. Linux devices supply the failures: `/dev/full`
-/// rejects writes with `ENOSPC`, and `/dev/null` accepts writes but rejects syncs with `EINVAL`.
+/// `open` wraps a descriptor as a blob named after its second argument, `direct` installs a
+/// descriptor as a blob's direct descriptor, and `durability` reports whether a blob is dirty and
+/// its retained failure. Linux devices supply the failures: `/dev/full` rejects writes with
+/// `ENOSPC`, and `/dev/null` accepts writes but rejects syncs with `EINVAL`.
 #[cfg(target_os = "linux")]
 pub(crate) async fn check_kernel_errors<B: crate::Blob>(
     path: &std::path::Path,
     batch: usize,
     open: impl Fn(std::fs::File, &[u8]) -> B,
+    direct: impl Fn(&B, std::fs::File),
     durability: impl Fn(&B) -> (bool, Option<Error>),
 ) {
     let options = std::fs::File::options;
@@ -487,6 +546,36 @@ pub(crate) async fn check_kernel_errors<B: crate::Blob>(
             Err(Error::BlobInsufficientLength)
         ));
     }
+
+    // A direct read the kernel fails, here on a write-only descriptor standing in for the direct
+    // one, fails the uncached read with its error code.
+    let direct_fails = open(options().read(true).open(path).unwrap(), b"direct_fails");
+    direct(&direct_fails, options().write(true).open(path).unwrap());
+    let uncached = ReadOptions::DONT_CACHE;
+    io(
+        direct_fails.read_at(0, 2, uncached).await.map(drop),
+        libc::EBADF,
+    );
+    let buf = IoBufMut::with_capacity(2);
+    io(
+        direct_fails
+            .read_at_buf(0, 2, buf, uncached)
+            .await
+            .map(drop),
+        libc::EBADF,
+    );
+    let first = Box::pin(direct_fails.read_many(&[(0, 2)], uncached))
+        .next()
+        .await;
+    io(first.expect("a batch yields").map(drop), libc::EBADF);
+    io(
+        direct_fails
+            .start_read_many(&[(0, 2)], uncached)
+            .await
+            .await
+            .map(drop),
+        libc::EBADF,
+    );
 
     // Resizes keep the kernel's error code.
     let result = read_only.resize(1).await;

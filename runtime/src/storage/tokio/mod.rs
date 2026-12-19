@@ -26,6 +26,33 @@ use std::{sync::mpsc, thread};
 
 mod blob;
 
+/// Run `f` on the blocking pool and wait for its result.
+///
+/// A task the runtime drops unstarted at shutdown returns [Error::Closed]. A panic in `f` returns
+/// the error `panicked` builds, so it is never mistaken for a shutdown.
+async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, Error> + Send + 'static,
+    panicked: impl FnOnce() -> Error,
+) -> Result<T, Error> {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(result) => result,
+        Err(error) if error.is_cancelled() => Err(Error::Closed),
+        Err(_) => Err(panicked()),
+    }
+}
+
+/// Run `f`, returning the error `panicked` builds if it panics.
+///
+/// A blocking task that publishes its result through a channel runs its work through this, so its
+/// receiver finds the channel closed only when the runtime dropped the task unstarted at shutdown,
+/// and reports [Error::Closed].
+fn contained<T>(
+    f: impl FnOnce() -> Result<T, Error>,
+    panicked: impl FnOnce() -> Error,
+) -> Result<T, Error> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(panicked()))
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub storage_directory: PathBuf,
@@ -55,7 +82,11 @@ impl Config {
 /// holds their superset aligned to 4096 bytes, so a caller that retains them retains the whole
 /// allocation.
 ///
-/// A read that cannot use direct I/O falls back to a buffered read with the `RWF_DONTCACHE` hint.
+/// A read that cannot use direct I/O falls back to a buffered read with the `RWF_DONTCACHE` hint:
+/// its superset is not representable, the kernel rejects direct I/O for it (`EINVAL`,
+/// `EOPNOTSUPP` or `ENOSYS`), native AIO is unavailable, or the direct read reads nothing or ends
+/// short of the range at an unaligned length. Any other error of the direct read, such as `EIO`,
+/// fails the read with the kernel's error code, as a buffered read's would.
 /// An open stops trying direct I/O once its filesystem rejects `O_DIRECT`. While opening the
 /// descriptor fails for another reason, such as the descriptor limit, uncached reads keep retrying
 /// the open on their blocking threads before reading buffered.
@@ -79,7 +110,7 @@ impl Config {
 /// partitions and closes the blob on the blocking pool, which frees the blob's space unless another
 /// handle or link to the file remains. A batch holds a bounded number of removed blobs open, and a
 /// successor [Storage::new] on the same directory waits for their closes. A panic in a removal
-/// batch is reported through its [Removal] as [Error::Closed].
+/// batch is reported through its [Removal] as [Error::WriteFailed].
 ///
 /// The last owner closes the blob on the opening runtime's blocking pool, even if its name
 /// is still registered. Both descriptors retain the directory hold until they close. An open
@@ -89,6 +120,11 @@ impl Config {
 ///
 /// Directory work submitted before the runtime shuts down finishes before shutdown completes,
 /// including the closes that follow removals.
+///
+/// An operation whose blocking work the runtime drops unstarted at shutdown returns
+/// [Error::Closed]. A panic in an operation's blocking work resumes in the caller of an open, a
+/// scan or a partition removal, and every other operation reports it as its own failure. No panic
+/// is reported as [Error::Closed].
 #[derive(Clone)]
 pub struct Storage {
     /// Orders each partition's namespace operations and records partition durability.
@@ -651,14 +687,15 @@ impl crate::Storage for Storage {
             Ok(())
         });
 
-        // A batch has no single caller to unwind, so its panic is reported as closed. Tokio's
-        // receiver reports pending to a task that has used up its cooperative budget. The
-        // completion polls it exempt from that budget, so an exhausted budget cannot hide a
-        // result that has already been delivered.
+        // A batch has no single caller to unwind, so its panic is reported as a failed write, and
+        // a batch the runtime dropped at shutdown as closed. Tokio's receiver reports pending to a
+        // task that has used up its cooperative budget. The completion polls it exempt from that
+        // budget, so an exhausted budget cannot hide a result that has already been delivered.
         Removal::submitted(tokio::task::unconstrained(async move {
             match batch.await {
                 Ok(Ok(result)) => result,
-                Ok(Err(_)) | Err(_) => Err(Error::Closed),
+                Ok(Err(_)) => Err(Error::WriteFailed),
+                Err(_) => Err(Error::Closed),
             }
         }))
     }
@@ -720,6 +757,7 @@ mod tests {
         env,
         future::Future,
         io::Read as _,
+        mem,
         os::unix::fs::{MetadataExt as _, PermissionsExt as _},
         pin::Pin,
         sync::mpsc::{self, RecvTimeoutError},
@@ -736,6 +774,8 @@ mod tests {
         fail: Option<Error>,
         /// Error returned in place of the next partition directory open of a blob removal.
         fail_open: Option<Error>,
+        /// Panic in place of the next partition directory open of a blob removal.
+        panic_open: bool,
     }
 
     impl SyncHook {
@@ -756,6 +796,8 @@ mod tests {
 
         /// Return the error armed in `hook` for the next directory open of a blob removal.
         pub(super) fn open(hook: &Mutex<Self>) -> Result<(), Error> {
+            let panic = mem::take(&mut hook.lock().panic_open);
+            assert!(!panic, "injected panic in a blob removal");
             hook.lock().fail_open.take().map_or(Ok(()), Err)
         }
     }
@@ -1377,6 +1419,33 @@ mod tests {
         drop(guard);
         drop(storage);
         fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    /// A removal batch whose blocking work panics fails without reporting a shutdown.
+    #[tokio::test]
+    async fn test_start_remove_many_panic_is_not_closed() {
+        let storage_directory =
+            env::temp_dir().join(format!("storage_tokio_remove_panic_{}", random_suffix()));
+        let storage = Storage::new(Config::new(storage_directory.clone(), Layout::ALL));
+        drop(storage.open("partition", b"a").await.unwrap());
+        storage.partitions.sync_hook.lock().panic_open = true;
+        let result = storage
+            .start_remove_many(vec![("partition".to_string(), b"a".to_vec())], None)
+            .await
+            .await;
+        assert!(matches!(result, Err(Error::WriteFailed)), "{result:?}");
+        storage.remove("partition", None).await.unwrap();
+        drop(storage);
+        fs::remove_dir_all(storage_directory).unwrap();
+    }
+
+    /// Blocking work that publishes its result through a channel reports a panic as the error
+    /// its caller names, so the receiver never mistakes it for the channel a shutdown closes.
+    #[test]
+    fn test_contained_reports_panic_as_its_error() {
+        let result: Result<(), Error> =
+            contained(|| panic!("contained work panicked"), || Error::ReadFailed);
+        assert!(matches!(result, Err(Error::ReadFailed)), "{result:?}");
     }
 
     /// A blob removal opens its partition directory before it unlinks the blob, so the removal

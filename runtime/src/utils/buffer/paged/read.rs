@@ -58,10 +58,10 @@ impl Inflight {
 /// buffer, each rounded up to whole pages, so they exceed it by less than one page each.
 ///
 /// The decoder's position advances only after a batch passes checksum validation, so a corrupt
-/// page fails the fill that reaches it and no later page is yielded. When the batch at that
-/// position is missing from the queue or its read failed, the queue is discarded and the batch
-/// is read on demand. A failed or dropped fill therefore costs the reads ahead of it and nothing
-/// else.
+/// page or a failed read fails the fill that reaches it and no later page is yielded. When the
+/// batch at that position is missing from the queue, or its read ended without reading because
+/// whoever started it is gone, the queue is discarded and the batch is read on demand. A failed or
+/// dropped fill therefore costs the reads ahead of it and nothing else.
 pub(super) struct PageReader<B: Blob> {
     /// The underlying blob to read from.
     blob: Arc<B>,
@@ -223,10 +223,12 @@ impl<B: Blob> PageReader<B> {
     /// Read the batch at the decoder's position, taking the one read ahead for it when its read
     /// lands and reading on demand otherwise.
     ///
-    /// A batch read ahead whose read failed, or a queue that does not start at the decoder's
-    /// position, is discarded before the demand read is started and the queue topped up again.
-    /// The read ahead may have failed because whoever started it is gone, and nothing queued may
-    /// stand between the decoder and the bytes it needs.
+    /// A batch read ahead whose read failed fails the fill with its error. One that ended with
+    /// [Error::Closed] or [Error::Aborted] did not fail as a read: whoever started it may be gone
+    /// while the runtime runs on. It is discarded with the rest of the queue, as is a queue that
+    /// does not start at the decoder's position, before the demand read is started and the queue
+    /// topped up again, so nothing queued stands between the decoder and the bytes it needs. A
+    /// demand read cut off by shutdown reports it itself.
     async fn read_batch(&mut self) -> Result<(usize, IoBufsMut), Error> {
         if let Some(batch) = self
             .inflight
@@ -234,8 +236,10 @@ impl<B: Blob> PageReader<B> {
         {
             let pages = batch.pages;
             self.top_up(batch.end()).await?;
-            if let Ok(bufs) = batch.wait().await {
-                return Ok((pages, bufs));
+            match batch.wait().await {
+                Ok(bufs) => return Ok((pages, bufs)),
+                Err(error) if !error.is_closed_or_aborted() => return Err(error),
+                Err(_) => {}
             }
         }
 
@@ -658,8 +662,9 @@ mod tests {
         /// Serve started reads only while holding one of these permits, in request order, and
         /// fail the first read at offset 0. The counter records the attempts at that offset.
         admission: Option<(Arc<tokio::sync::Semaphore>, Arc<AtomicUsize>)>,
-        /// Fail the first read at this offset only. The counter records the attempts there.
-        fail_once: Option<(u64, Arc<AtomicUsize>)>,
+        /// Fail the first read at this offset only, with this error. The counter records the
+        /// attempts there.
+        fail_once: Option<(u64, Error, Arc<AtomicUsize>)>,
     }
 
     /// The offset of a read held by a [GroupingBlob] and the release that completes it.
@@ -711,15 +716,11 @@ mod tests {
 
         fn record(&self, many: bool, ranges: &[(u64, usize)]) -> Result<(), Error> {
             self.calls.lock().push((many, ranges.to_vec()));
-            if self
-                .reads
-                .fail_once
-                .as_ref()
-                .is_some_and(|(offset, attempts)| {
-                    ranges[0].0 == *offset && attempts.fetch_add(1, Ordering::SeqCst) == 0
-                })
+            if let Some((offset, error, attempts)) = &self.reads.fail_once
+                && ranges[0].0 == *offset
+                && attempts.fetch_add(1, Ordering::SeqCst) == 0
             {
-                return Err(Error::ReadFailed);
+                return Err(error.clone());
             }
             if self
                 .reads
@@ -924,12 +925,21 @@ mod tests {
         assert_sync::<Replay<<deterministic::Context as crate::Storage>::Blob>>();
     }
 
-    /// A read ahead that fails is read again on demand, so the replay sees every byte.
-    #[test]
-    fn test_failed_read_ahead_is_read_again_on_demand() {
+    /// A read ahead that failed as a read fails the fill that reaches it, and a later fill reads
+    /// the batch again on demand. One that ended without reading, because whoever started it is
+    /// gone, is read again on demand at once, so the replay sees every byte.
+    #[rstest::rstest]
+    #[case::failed(Error::ReadFailed, true)]
+    #[case::closed(Error::Closed, false)]
+    #[case::aborted(Error::Aborted, false)]
+    fn test_failed_read_ahead(#[case] error: Error, #[case] fails: bool) {
         deterministic::Runner::default().start(|context| async move {
             let reads = Reads {
-                fail_once: Some((PIPE_BATCH_BYTES as u64, Arc::new(AtomicUsize::new(0)))),
+                fail_once: Some((
+                    PIPE_BATCH_BYTES as u64,
+                    error.clone(),
+                    Arc::new(AtomicUsize::new(0)),
+                )),
                 ..Reads::default()
             };
             let (sealed, calls, data, _) =
@@ -938,6 +948,10 @@ mod tests {
                 .replay(NZUsize!(PIPE_BUFFER_BYTES), ReadOptions::default())
                 .unwrap();
             take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
+            if fails {
+                let result = replay.ensure(1).await;
+                assert!(matches!(result, Err(Error::ReadFailed)), "{result:?}");
+            }
             take(&mut replay, &data[PIPE_BATCH_LOGICAL..]).await;
             assert!(!replay.ensure(1).await.unwrap());
             assert_eq!(
@@ -1271,14 +1285,14 @@ mod tests {
                 .unwrap();
             take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
 
-            // A failed speculative read is reissued on demand. Persistent errors leave the
-            // decoder's position unchanged for a subsequent fill.
+            // A failed read ahead fails the fill that reaches it, and the next fill reads the
+            // batch again on demand. Persistent errors leave the decoder's position unchanged for
+            // a subsequent fill.
             for _ in 0..2 {
                 assert!(matches!(replay.ensure(1).await, Err(Error::ReadFailed)));
             }
             let ahead = MAX_READ_AHEAD;
             let mut expected = piped_calls(0..ahead + 2);
-            expected.extend(piped_calls(1..ahead + 2));
             expected.extend(piped_calls(1..ahead + 2));
             assert_eq!(*calls.lock(), expected);
         });
