@@ -864,7 +864,6 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// Like [Self::get_block], distinguishing a confirmed miss from a dropped reply.
     ///
     /// The reply can be dropped on shutdown or when a queued prune supersedes the lookup.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn try_get_block(
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
@@ -936,7 +935,6 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// marshal can prove it was already processed. Use [`Self::get_processed`] to
     /// read the current position without waiting for the anchor. Returns `None`
     /// if marshal stops before replying.
-    #[commonware_macros::stability(ALPHA)]
     pub async fn wait_for_floor(&self) -> Option<Floor> {
         self.get_floor(info_span!("marshal.mailbox.wait_for_floor"), true)
             .await
