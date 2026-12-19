@@ -1421,10 +1421,13 @@ impl<
                 let pending_view = self.waiting_to_sign.first().copied();
                 let readiness = self.state.signing_ready();
                 let wait_for_key = async move {
+                    if !readiness.await {
+                        return false;
+                    }
                     if pending_view.is_none() {
                         pending().await
                     }
-                    readiness.await
+                    true
                 };
                 // A retry reuses the journaled vote and needs no fresh slot.
                 let retry = self.state.voted_nullify(self.state.current_view());
@@ -1444,12 +1447,18 @@ impl<
                 debug!("context shutdown, stopping voter");
             },
             ready = wait_for_key => {
-                if !ready { break; }
+                if !ready {
+                    warn!("signing service closed, stopping voter");
+                    break;
+                }
                 view = pending_view.expect("only pending views wait for a key");
                 self.waiting_to_sign.remove(&view);
             },
             ready = timeout => {
-                if !ready { break; }
+                if !ready {
+                    warn!("signing service closed, stopping voter");
+                    break;
+                }
                 // Process the timeout (the constructed nullify is staged for the broadcast phase)
                 let current_view = self.state.current_view();
                 let span = info_span!(

@@ -223,7 +223,6 @@ struct Active<E: EpochConfig> {
     id: ForestId,
     tree: Tree<E>,
     end: usize,
-    requested: usize,
     reserve: usize,
     low: usize,
     retired: std::collections::BTreeMap<ForestId, u32>,
@@ -255,20 +254,15 @@ impl<E: EpochConfig> Issuer<E> {
         }
         let reserve = if control { 0 } else { active.reserve };
         let limit = E::SLOTS - reserve;
-        if count == 0 || count > limit {
+        if count == 0 {
             return Err(Error::Config);
         }
+        // Make progress even if a control vote spent the first slot of
+        // every forest. A batch may span leases, pages and generations.
         let next = active.tree.next();
-        let end = active.end;
-        if next + count > end.min(limit) {
-            // A data job that fits only needs a lease extension. Ask for
-            // promotion when the job would enter the control reserve.
-            let requested = if next + count > limit {
-                count + reserve
-            } else {
-                count
-            };
-            active.requested = active.requested.max(requested);
+        let end = active.end.min(limit).min(active.tree.prepared());
+        let count = count.min(end.saturating_sub(next));
+        if count == 0 {
             self.refill.send_replace(());
             return Ok(None);
         }
@@ -281,7 +275,7 @@ impl<E: EpochConfig> Issuer<E> {
             };
             permits.push((id, key));
         }
-        if end - next - count <= active.low || limit - next - count < active.low {
+        if end - next - count <= active.low {
             self.refill.send_replace(());
         }
         Ok(Some(permits))
@@ -290,15 +284,10 @@ impl<E: EpochConfig> Issuer<E> {
     pub(crate) async fn reserve(&self, count: usize, control: bool) -> Result<Vec<Key<E>>, Error> {
         // One authorized job can span a forest boundary. Acquire all
         // its keys before releasing the job, including on outbox replay.
-        let limit = if control {
-            E::SLOTS
-        } else {
-            E::SLOTS - self.active.lock().reserve
-        };
         let mut progress = self.progress.clone();
         let mut keys = Vec::new();
         while keys.len() < count {
-            let chunk = (count - keys.len()).min(limit);
+            let chunk = count - keys.len();
             if let Some(batch) = self.take(chunk, control)? {
                 if keys.is_empty() {
                     keys = batch;
@@ -320,7 +309,7 @@ impl<E: EpochConfig> Issuer<E> {
                 if active.stopped || self.refill.is_closed() {
                     return false;
                 }
-                if active.tree.next() < active.end {
+                if active.tree.next() < active.end.min(active.tree.prepared()) {
                     return true;
                 }
                 self.refill.send_replace(());
@@ -443,7 +432,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                 tree,
                 end,
                 retired,
-                requested: 0,
                 reserve: config.control_reserve,
                 low: (lease / 4).max(1),
                 stopped: false,
@@ -486,10 +474,26 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                 .state
                 .put_sync(Unit, Private::Active(cursor.clone()))
                 .await?;
+            let issuer = self.issuer.clone();
+            let progress = self.progress.clone();
             let build = context
                 .child("prepare")
                 .shared(true)
                 .spawn(move |mut rng| async move {
+                    // Rebuild the unspent part of a resumed forest before
+                    // preparing its successor. Keep the lock out of keygen.
+                    // Start small so the second subtree is ready promptly.
+                    let mut batch = 4;
+                    loop {
+                        let job = issuer.active.lock().tree.rebuild(batch, strategy.clone());
+                        let Some(job) = job else { break };
+                        let pages = job();
+                        if !issuer.active.lock().tree.install(pages) {
+                            return Err(Error::Fenced);
+                        }
+                        progress.send_replace(());
+                        batch = 64;
+                    }
                     let initial = Initial::<E>::generate(&mut rng, &strategy);
                     let manifest = Manifest::sign(
                         &authority,
@@ -498,12 +502,12 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                         serial,
                         initial.tree.roots().clone(),
                     );
-                    (initial, manifest)
+                    Ok((initial, manifest))
                 });
             // The active forest can extend its lease even while the
             // public journal is syncing the next manifest.
             let mut preparing = std::pin::pin!(async {
-                let (initial, manifest) = build.await.map_err(|_| Error::Closed)?;
+                let (initial, manifest) = build.await.map_err(|_| Error::Closed)??;
                 let id = manifest.id();
                 mailbox.publish(manifest).await?;
                 Ok::<_, Error>((id, initial))
@@ -522,17 +526,11 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                         result.map_err(|_| Error::Closed)?;
                     },
                 }
-                let (next, requested, low, reserve) = {
+                let (next, low, reserve) = {
                     let active = self.issuer.active.lock();
-                    (
-                        active.tree.next(),
-                        active.requested,
-                        active.low,
-                        active.reserve,
-                    )
+                    (active.tree.next(), active.low, active.reserve)
                 };
-                let need = next.saturating_add(requested.max(low));
-                if need.max(next + reserve + low) >= E::SLOTS
+                if next >= E::SLOTS - reserve
                     && let Some((id, initial)) = standby.take()
                 {
                     let prior = (cursor.id, cursor.end);
@@ -541,7 +539,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                     cursor.serial = serial;
                     cursor.label = initial.tree.roots().label;
                     cursor.seed = initial.seed;
-                    let end = self.lease.max(requested).min(E::SLOTS);
+                    let end = self.lease;
                     cursor.end = end as u32;
                     self.state = self.state.put_sync(Unit, Private::Active(cursor)).await?;
                     {
@@ -550,24 +548,19 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                         active.retired.insert(prior.0, prior.1);
                         active.id = id;
                         active.end = end;
-                        active.requested = 0;
                     }
                     self.progress.send_replace(());
                     break;
                 }
                 let old = cursor.end as usize;
-                if old < E::SLOTS && need >= old {
-                    let end = old.saturating_add(self.lease).max(need).min(E::SLOTS);
+                if old < E::SLOTS && next + low >= old {
+                    let end = old.saturating_add(self.lease).min(E::SLOTS);
                     cursor.end = end as u32;
                     self.state = self
                         .state
                         .put_sync(Unit, Private::Active(cursor.clone()))
                         .await?;
-                    let mut active = self.issuer.active.lock();
-                    active.end = end;
-                    if active.tree.next() + active.requested <= end {
-                        active.requested = 0;
-                    }
+                    self.issuer.active.lock().end = end;
                     self.progress.send_replace(());
                 }
             }

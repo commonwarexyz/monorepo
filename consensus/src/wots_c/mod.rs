@@ -20,7 +20,7 @@
 //!    engine on service failure. Configure the channel for one [Manifest] plus
 //!    a tag. Provision storage and memory through epoch retirement.
 //!    Each installed forest holds one root list for synchronous verification.
-//!    Each issuer can cost up to one burst per admission interval in addition
+//!    Each member and the shared archive pool can cost one burst per interval in addition
 //!    to local imports and any new window opened by a restart. Choose the
 //!    interval to support the expected rate of honest replacement.
 //! 4. Consume the session in the engine's refresh scheme. Give only a public
@@ -49,7 +49,7 @@
 //! signatures occupy 420 bytes and a manifest occupies 270,057 bytes.
 //! An active forest and its replacement together cache at most 256 MiB of
 //! public leaves, plus root lists, current paths and worker scratch. Recovery
-//! rebuilds one subtree, then checks later subtrees on first use.
+//! rebuilds one subtree, then prepares the remaining pages in the background.
 //! Size the lease for a typical burst and the control reserve for view traffic
 //! during preparation. A Multimmit batch can span multiple generations.
 //! Sustained progress requires preparation to outrun demand.

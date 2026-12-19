@@ -28,11 +28,15 @@ use commonware_runtime::{
     telemetry::metrics::{Histogram, HistogramExt as _},
 };
 use commonware_utils::{Array, futures::Pool};
-use futures::{FutureExt as _, future::BoxFuture};
+use futures::{
+    FutureExt as _,
+    future::{BoxFuture, MaybeDone, maybe_done},
+};
 use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
 use std::{
     collections::BTreeMap,
+    pin::Pin,
     sync::Arc,
     task::{Context, Poll},
     time::SystemTime,
@@ -144,7 +148,7 @@ struct Waiting<S: Scheme, D: Digest> {
     requests: Arc<[SignRequest<S, D>]>,
     span: Span,
     root: Span,
-    reservation: BoxFuture<'static, Result<Option<Generic<S>>, SchemeError>>,
+    reservation: MaybeDone<BoxFuture<'static, Result<Option<Generic<S>>, SchemeError>>>,
 }
 
 /// Runs local cryptography on the critical pool and collects the results.
@@ -253,8 +257,8 @@ impl<T: VoterTypes> CryptoExecutor<T> {
                 requests,
                 span,
                 root: root.clone(),
-                reservation: Box::pin(
-                    async move { T::Scheme::reserve(&scheme, count, control).await },
+                reservation: maybe_done(
+                    async move { T::Scheme::reserve(&scheme, count, control).await }.boxed(),
                 ),
             });
     }
@@ -274,31 +278,36 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         cx: &mut Context<'_>,
         tasks: &mut TaskReservations,
     ) -> Result<(), Fatal> {
-        while let Some((key, batch)) = self.waiting.iter_mut().find_map(|(&key, job)| {
-            match job.reservation.as_mut().poll(cx) {
-                Poll::Ready(result) => Some((key, result)),
-                Poll::Pending => None,
+        while let Some((key, permit)) = self.waiting.iter_mut().find_map(|(&key, job)| {
+            let mut reservation = Pin::new(&mut job.reservation);
+            if reservation.as_mut().poll(cx).is_pending() {
+                return None;
+            }
+            if reservation
+                .output_mut()
+                .expect("completed reservation")
+                .is_err()
+            {
+                return Some((key, None));
+            }
+            // Leave the keys with the job while workers are busy. Smaller
+            // ready jobs may still fit in the remaining signing capacity.
+            match tasks.reserve_units(TaskClass::LocalSigning, job.requests.len()) {
+                Err(TaskError::ClassFull) => None,
+                result => Some((key, Some(result))),
             }
         }) {
-            let batch = batch?;
-            let workers = self.waiting[&key].requests.len();
-            let permit = match tasks.reserve_units(TaskClass::LocalSigning, workers) {
-                Ok(permit) => permit,
-                Err(TaskError::ClassFull) => {
-                    // Completion of another task will make this runnable again.
-                    self.waiting.get_mut(&key).expect("ready job").reservation =
-                        Box::pin(std::future::ready(Ok(batch)));
-                    return Ok(());
-                }
-                Err(error) => return Err(error.into()),
-            };
             let Waiting {
                 generation,
                 requests,
                 span,
                 root,
-                ..
+                mut reservation,
             } = self.waiting.remove(&key).expect("ready job");
+            let batch = Pin::new(&mut reservation)
+                .take_output()
+                .expect("completed reservation")?;
+            let permit = permit.expect("successful reservation")?;
             let scheme = batch.map_or_else(|| self.scheme.clone(), Arc::new);
             let id = key.1;
             self.submit(

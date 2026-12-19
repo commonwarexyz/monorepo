@@ -37,13 +37,13 @@ pub struct Config {
     /// Deployment-unique private partition prefix for this epoch.
     pub partition: String,
     /// Shared waiting slots and mailbox depth. Each committee member
-    /// also has one reserved request when the shared slots are occupied.
+    /// also has one parallel repair batch when shared slots are occupied.
     pub capacity: NonZeroUsize,
-    /// Maximum new remote manifests admitted per issuer in one window.
-    /// This paces cold discovery. Local publication and explicit archive
-    /// imports bypass this network limit.
+    /// New remote discovery attempts per source in one window. Committee
+    /// members have independent budgets. Other suppliers share one budget.
+    /// Local publication and explicit archive imports bypass this limit.
     pub burst: NonZeroUsize,
-    /// Window for replenishing each issuer's independent admission budget.
+    /// Window for replenishing each source's discovery budget.
     pub interval: Duration,
     /// How many new leaves to prepay per lease sync.
     pub lease: NonZeroUsize,
@@ -126,6 +126,28 @@ impl<E: EpochConfig> Publisher<E> {
     }
 }
 
+// Charge the source before a GET. A faulty issuer cannot spend the
+// budget an honest relay needs to supply a certificate from that issuer.
+#[derive(Clone)]
+struct Budget {
+    start: SystemTime,
+    used: usize,
+}
+
+impl Budget {
+    fn reserve(&mut self, now: SystemTime, config: &Config) -> Result<(), SystemTime> {
+        if now.duration_since(self.start).unwrap_or_default() >= config.interval {
+            self.start = now;
+            self.used = 0;
+        }
+        if self.used == config.burst.get() {
+            return Err(self.start.checked_add(config.interval).unwrap_or(now));
+        }
+        self.used += 1;
+        Ok(())
+    }
+}
+
 struct Pending {
     issuer: Participant,
     replies: Vec<Reply>,
@@ -150,7 +172,7 @@ pub struct Actor<C: Context, P: PublicKey, E: EpochConfig, T: Strategy> {
     strategy: T,
     pending: BTreeMap<(P, ForestId), Pending>,
     waiting: usize,
-    admitted: Vec<(SystemTime, usize)>,
+    budgets: Vec<Budget>,
     previews: BTreeMap<Participant, (ForestId, Manifest<E>)>,
 }
 
@@ -188,7 +210,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             },
         )
         .await?;
-        let admitted = vec![(context.current(), 0); catalog.members.len()];
+        let budgets = vec![
+            Budget {
+                start: context.current(),
+                used: 0
+            };
+            catalog.members.len() + 1
+        ];
         for position in 0..public.size() {
             let manifest = public.read(position).await?;
             let id = manifest.id();
@@ -212,7 +240,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 strategy,
                 pending: BTreeMap::new(),
                 waiting: 0,
-                admitted,
+                budgets,
                 previews: BTreeMap::new(),
             },
             mailbox,
@@ -302,22 +330,6 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         })
     }
 
-    // Never turn a local resource limit into a permanent validity rule.
-    // In particular a member may sign two different manifests at one serial.
-    fn admit(&mut self, issuer: Participant) -> bool {
-        let now = self.context.current();
-        let (start, count) = &mut self.admitted[usize::from(issuer)];
-        if now.duration_since(*start).unwrap_or_default() >= self.config.interval {
-            *start = now;
-            *count = 0;
-        }
-        if *count >= self.config.burst.get() {
-            return false;
-        }
-        *count += 1;
-        true
-    }
-
     async fn retain(mut self, id: ForestId, manifest: Manifest<E>) -> Result<Self, Error> {
         if self.mailbox.catalog.manifest(id).is_none() {
             let (journal, _) = self.public.append(&manifest).await?;
@@ -380,20 +392,31 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 }
             }
             Message::Ensure(peer, issuer, id, reply) => {
+                let members = &self.mailbox.catalog.members;
+                let source = members.position(&peer);
                 if self.mailbox.catalog.contains(issuer, id) {
                     reply.send_lossy(Ok(()));
                 } else if self.waiting >= self.config.capacity.get()
-                    && (self.mailbox.catalog.members.position(&peer).is_none()
-                        || self.pending.keys().any(|(source, _)| source == &peer))
+                    && (source.is_none()
+                        || self
+                            .pending
+                            .iter()
+                            .filter(|((p, _), _)| p == &peer)
+                            .map(|(_, pending)| pending.replies.len())
+                            .sum::<usize>()
+                            >= self.mailbox.parallelism)
                 {
                     reply.send_lossy(Err(Error::Busy));
                 } else if self
                     .previews
                     .get(&issuer)
                     .is_some_and(|(key, _)| *key == id)
+                    && self.budgets[source.unwrap_or(members.len())]
+                        .reserve(self.context.current(), &self.config)
+                        .is_ok()
                 {
                     let (_, manifest) = self.previews.remove(&issuer).expect("matched preview");
-                    if self.mailbox.catalog.check(id, &manifest).is_ok() && self.admit(issuer) {
+                    if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
                         reply.send_lossy(Ok(()));
                     } else {
@@ -451,16 +474,17 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 let id = manifest.id();
                 let issuer = manifest.issuer;
                 if self.mailbox.catalog.manifest(id).is_some()
-                    || usize::from(issuer) >= self.admitted.len()
+                    || usize::from(issuer) >= self.mailbox.catalog.members.len()
                 {
                     return Ok(self);
                 }
-                let expected = self
-                    .pending
-                    .get(&(peer.clone(), id))
-                    .is_some_and(|p| p.issuer == issuer);
+                let expected = self.pending.get(&(peer.clone(), id)).is_some_and(|p| {
+                    p.issuer == issuer
+                        && p.attempts > 0
+                        && p.replies.iter().any(|tx| !tx.is_closed())
+                });
                 if expected {
-                    if self.mailbox.catalog.check(id, &manifest).is_ok() && self.admit(issuer) {
+                    if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
                     } else if let Some(pending) = self.pending.remove(&(peer, id)) {
                         // Consume the attempt. Replaying a bad signature over
@@ -518,6 +542,14 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 return false;
             }
             self.waiting += p.replies.len();
+            if p.attempts == 0 {
+                let members = &self.mailbox.catalog.members;
+                let index = members.position(peer).unwrap_or(members.len());
+                if let Err(next) = self.budgets[index].reserve(now, &self.config) {
+                    p.deadline = next;
+                    return true;
+                }
+            }
             sender.send(Recipients::One(peer.clone()), (GET, *id).encode(), true);
             p.attempts += 1;
             p.deadline = now.checked_add(self.config.retry).unwrap_or(now);
