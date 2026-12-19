@@ -810,14 +810,18 @@ pub struct Notarize<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Notarize<S, D> {
-    /// Signs a notarize vote for the provided proposal.
-    pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
+    /// Signs a notarize vote. The last finalized view guides local key selection.
+    /// Pass [View::zero] when no finalization is known.
+    pub fn sign(scheme: &S, finalized: View, proposal: Proposal<D>) -> Option<Self>
     where
         S: scheme::Scheme<D>,
     {
-        let attestation = scheme.sign::<D>(Subject::Notarize {
-            proposal: &proposal,
-        })?;
+        let attestation = scheme.sign_after::<D>(
+            Subject::Notarize {
+                proposal: &proposal,
+            },
+            finalized.get(),
+        )?;
 
         Some(Self {
             proposal,
@@ -1135,12 +1139,13 @@ impl<S: Scheme> Hash for Nullify<S> {
 }
 
 impl<S: Scheme> Nullify<S> {
-    /// Signs a nullify vote for the given round.
-    pub fn sign<D: Digest>(scheme: &S, round: Round) -> Option<Self>
+    /// Signs a nullify vote. The last finalized view guides local key selection.
+    /// Pass [View::zero] when no finalization is known.
+    pub fn sign<D: Digest>(scheme: &S, finalized: View, round: Round) -> Option<Self>
     where
         S: scheme::Scheme<D>,
     {
-        let attestation = scheme.sign::<D>(Subject::Nullify { round })?;
+        let attestation = scheme.sign_after::<D>(Subject::Nullify { round }, finalized.get())?;
 
         Some(Self { round, attestation })
     }
@@ -1383,14 +1388,18 @@ pub struct Finalize<S: Scheme, D: Digest> {
 }
 
 impl<S: Scheme, D: Digest> Finalize<S, D> {
-    /// Signs a finalize vote for the provided proposal.
-    pub fn sign(scheme: &S, proposal: Proposal<D>) -> Option<Self>
+    /// Signs a finalize vote. The last finalized view guides local key selection.
+    /// Pass [View::zero] when no finalization is known.
+    pub fn sign(scheme: &S, finalized: View, proposal: Proposal<D>) -> Option<Self>
     where
         S: scheme::Scheme<D>,
     {
-        let attestation = scheme.sign::<D>(Subject::Finalize {
-            proposal: &proposal,
-        })?;
+        let attestation = scheme.sign_after::<D>(
+            Subject::Finalize {
+                proposal: &proposal,
+            },
+            finalized.get(),
+        )?;
 
         Some(Self {
             proposal,
@@ -2464,7 +2473,7 @@ mod tests {
     use commonware_cryptography_fn_dsa::FnDsa512;
     use commonware_cryptography_ml_dsa::MlDsa65;
     use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
-    use commonware_cryptography_wots_c::{WotsCBlake3W16, consensus::Epoch2p4Roots2};
+    use commonware_cryptography_wots_c::{TreeLayout, WotsCBlake3W16};
     use commonware_parallel::Sequential;
     use commonware_utils::{Faults, N3f1, TestRng, test_rng};
 
@@ -2504,15 +2513,15 @@ mod tests {
         // Certify the proposal and the round with the votes of every participant.
         let notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let nullifies: Vec<_> = schemes
             .iter()
-            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, View::zero(), round).unwrap())
             .collect();
         let finalizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let notarization =
             Notarization::from_notarizes(&schemes[0], non_empty![@notarizes.iter()], &Sequential)
@@ -2574,7 +2583,7 @@ mod tests {
         let fixture = fixture(&mut rng, NAMESPACE, 5);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
 
         let encoded = notarize.encode();
         let decoded = Notarize::decode(encoded).unwrap();
@@ -2591,7 +2600,7 @@ mod tests {
         notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
         notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2615,7 +2624,7 @@ mod tests {
         let notarizes: Vec<_> = fixture
             .schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let notarization =
             Notarization::from_notarizes(&fixture.schemes[0], non_empty![@&notarizes], &Sequential)
@@ -2635,7 +2644,7 @@ mod tests {
         notarization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         notarization_encode_decode(faest::fixture::<FaestEm128f, _>);
         notarization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         notarization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         notarization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2652,7 +2661,7 @@ mod tests {
         let mut rng = test_rng();
         let fixture = fixture(&mut rng, NAMESPACE, 5);
         let round = Round::new(Epoch::new(0), View::new(10));
-        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], round).unwrap();
+        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], View::zero(), round).unwrap();
         let encoded = nullify.encode();
         let decoded = Nullify::decode(encoded).unwrap();
         assert_eq!(nullify, decoded);
@@ -2667,7 +2676,7 @@ mod tests {
         nullify_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullify_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullify_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2687,7 +2696,7 @@ mod tests {
         let nullifies: Vec<_> = fixture
             .schemes
             .iter()
-            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, View::zero(), round).unwrap())
             .collect();
         let nullification = Nullification::from_nullifies(
             &fixture.schemes[0],
@@ -2710,7 +2719,7 @@ mod tests {
         nullification_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullification_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullification_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullification_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullification_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullification_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullification_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2728,7 +2737,7 @@ mod tests {
         let fixture = fixture(&mut rng, NAMESPACE, 5);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let finalize = Finalize::sign(&fixture.schemes[0], proposal).unwrap();
+        let finalize = Finalize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
         let encoded = finalize.encode();
         let decoded = Finalize::decode(encoded).unwrap();
         assert_eq!(finalize, decoded);
@@ -2743,7 +2752,7 @@ mod tests {
         finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2764,7 +2773,7 @@ mod tests {
         let finalizes: Vec<_> = fixture
             .schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let finalization =
             Finalization::from_finalizes(&fixture.schemes[0], non_empty![@&finalizes], &Sequential)
@@ -2784,7 +2793,7 @@ mod tests {
         finalization_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         finalization_encode_decode(faest::fixture::<FaestEm128f, _>);
         finalization_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalization_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalization_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         finalization_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         finalization_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2810,8 +2819,8 @@ mod tests {
             View::new(5),
             sample_digest(2),
         );
-        let notarize1 = Notarize::sign(&fixture.schemes[0], proposal1).unwrap();
-        let notarize2 = Notarize::sign(&fixture.schemes[0], proposal2).unwrap();
+        let notarize1 = Notarize::sign(&fixture.schemes[0], View::zero(), proposal1).unwrap();
+        let notarize2 = Notarize::sign(&fixture.schemes[0], View::zero(), proposal2).unwrap();
         let conflicting = ConflictingNotarize::new(notarize1, notarize2);
 
         let encoded = conflicting.encode();
@@ -2829,7 +2838,7 @@ mod tests {
         conflicting_notarize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_notarize_encode_decode(faest::fixture::<FaestEm128f, _>);
         conflicting_notarize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_notarize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2855,8 +2864,8 @@ mod tests {
             View::new(5),
             sample_digest(2),
         );
-        let finalize1 = Finalize::sign(&fixture.schemes[0], proposal1).unwrap();
-        let finalize2 = Finalize::sign(&fixture.schemes[0], proposal2).unwrap();
+        let finalize1 = Finalize::sign(&fixture.schemes[0], View::zero(), proposal1).unwrap();
+        let finalize2 = Finalize::sign(&fixture.schemes[0], View::zero(), proposal2).unwrap();
         let conflicting = ConflictingFinalize::new(finalize1, finalize2);
 
         let encoded = conflicting.encode();
@@ -2874,7 +2883,7 @@ mod tests {
         conflicting_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         conflicting_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2892,8 +2901,8 @@ mod tests {
         let fixture = fixture(&mut rng, NAMESPACE, 5);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], round).unwrap();
-        let finalize = Finalize::sign(&fixture.schemes[0], proposal).unwrap();
+        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], View::zero(), round).unwrap();
+        let finalize = Finalize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
         let conflict = NullifyFinalize::new(nullify, finalize);
 
         let encoded = conflict.encode();
@@ -2911,7 +2920,7 @@ mod tests {
         nullify_finalize_encode_decode(fn_dsa::fixture::<FnDsa512, _>);
         nullify_finalize_encode_decode(faest::fixture::<FaestEm128f, _>);
         nullify_finalize_encode_decode(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_finalize_encode_decode(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_encode_decode(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_encode_decode(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2931,7 +2940,7 @@ mod tests {
         let wrong_fixture = setup_seeded_ns(5, 0, b"wrong_namespace", &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(1));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
 
         assert!(notarize.verify(&mut rng, &fixture.schemes[0], &Sequential));
         assert!(!notarize.verify(&mut rng, &wrong_fixture.schemes[0], &Sequential));
@@ -2945,7 +2954,7 @@ mod tests {
         notarize_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
         notarize_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
         notarize_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -2964,7 +2973,7 @@ mod tests {
         let wrong_fixture = setup_seeded(5, 1, &f);
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(2));
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
 
         assert!(notarize.verify(&mut rng, &fixture.schemes[0], &Sequential));
         assert!(!notarize.verify(&mut rng, &wrong_fixture.verifier, &Sequential));
@@ -2978,7 +2987,7 @@ mod tests {
         notarize_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         notarize_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         notarize_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarize_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarize_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarize_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarize_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3002,7 +3011,7 @@ mod tests {
             .schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =
@@ -3020,7 +3029,7 @@ mod tests {
         notarization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         notarization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         notarization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3045,7 +3054,7 @@ mod tests {
             .schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =
@@ -3064,7 +3073,7 @@ mod tests {
         notarization_verify_wrong_namespace(fn_dsa::fixture::<FnDsa512, _>);
         notarization_verify_wrong_namespace(faest::fixture::<FaestEm128f, _>);
         notarization_verify_wrong_namespace(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        notarization_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        notarization_verify_wrong_namespace(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinPk, _>);
         notarization_verify_wrong_namespace(bls12381_multisig::fixture::<MinSig, _>);
         notarization_verify_wrong_namespace(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3091,7 +3100,7 @@ mod tests {
             .schemes
             .iter()
             .take(subquorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         assert_eq!(
@@ -3113,7 +3122,7 @@ mod tests {
         notarization_recover_insufficient_signatures(faest::fixture::<FaestEm128f, _>);
         notarization_recover_insufficient_signatures(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
         notarization_recover_insufficient_signatures(
-            wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>,
+            wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>,
         );
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinPk, _>);
         notarization_recover_insufficient_signatures(bls12381_multisig::fixture::<MinSig, _>);
@@ -3137,8 +3146,8 @@ mod tests {
         let proposal1 = Proposal::new(round, View::new(5), sample_digest(6));
         let proposal2 = Proposal::new(round, View::new(5), sample_digest(7));
 
-        let notarize1 = Notarize::sign(&fixture.schemes[0], proposal1).unwrap();
-        let notarize2 = Notarize::sign(&fixture.schemes[0], proposal2).unwrap();
+        let notarize1 = Notarize::sign(&fixture.schemes[0], View::zero(), proposal1).unwrap();
+        let notarize2 = Notarize::sign(&fixture.schemes[0], View::zero(), proposal2).unwrap();
         let conflict = ConflictingNotarize::new(notarize1, notarize2);
 
         assert!(conflict.verify(&mut rng, &fixture.schemes[0], &Sequential));
@@ -3154,7 +3163,7 @@ mod tests {
         conflicting_notarize_detection(fn_dsa::fixture::<FnDsa512, _>);
         conflicting_notarize_detection(faest::fixture::<FaestEm128f, _>);
         conflicting_notarize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        conflicting_notarize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        conflicting_notarize_detection(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinPk, _>);
         conflicting_notarize_detection(bls12381_multisig::fixture::<MinSig, _>);
         conflicting_notarize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3176,8 +3185,8 @@ mod tests {
         let round = Round::new(Epoch::new(0), View::new(10));
         let proposal = Proposal::new(round, View::new(5), sample_digest(8));
 
-        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], round).unwrap();
-        let finalize = Finalize::sign(&fixture.schemes[0], proposal).unwrap();
+        let nullify = Nullify::sign::<Sha256>(&fixture.schemes[0], View::zero(), round).unwrap();
+        let finalize = Finalize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
         let conflict = NullifyFinalize::new(nullify, finalize);
 
         assert!(conflict.verify(&mut rng, &fixture.schemes[0], &Sequential));
@@ -3193,7 +3202,7 @@ mod tests {
         nullify_finalize_detection(fn_dsa::fixture::<FnDsa512, _>);
         nullify_finalize_detection(faest::fixture::<FaestEm128f, _>);
         nullify_finalize_detection(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        nullify_finalize_detection(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        nullify_finalize_detection(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinPk, _>);
         nullify_finalize_detection(bls12381_multisig::fixture::<MinSig, _>);
         nullify_finalize_detection(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3217,7 +3226,7 @@ mod tests {
             .schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let finalization =
@@ -3235,7 +3244,7 @@ mod tests {
         finalization_verify_wrong_scheme(fn_dsa::fixture::<FnDsa512, _>);
         finalization_verify_wrong_scheme(faest::fixture::<FaestEm128f, _>);
         finalization_verify_wrong_scheme(slh_dsa::fixture::<SlhDsaBlake3_128f, _>);
-        finalization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, Epoch2p4Roots2, _>);
+        finalization_verify_wrong_scheme(wots_c::fixture::<WotsCBlake3W16, TreeLayout<2, 3>, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinPk, _>);
         finalization_verify_wrong_scheme(bls12381_multisig::fixture::<MinSig, _>);
         finalization_verify_wrong_scheme(bls12381_threshold_vrf::fixture::<MinPk, _>);
@@ -3274,15 +3283,15 @@ mod tests {
         let proposal = Proposal::new(round, View::new(5), sample_digest(7));
         let notarizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let nullifies: Vec<_> = schemes
             .iter()
-            .map(|scheme| Nullify::sign::<Sha256>(scheme, round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256>(scheme, View::zero(), round).unwrap())
             .collect();
         let finalizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let certificates = [
             Certificate::Notarization(
@@ -3422,7 +3431,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
         let _ = ConflictingNotarize::new(notarize.clone(), notarize);
     }
 
@@ -3435,7 +3444,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let notarize = Notarize::sign(&fixture.schemes[0], proposal).unwrap();
+        let notarize = Notarize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
 
         // Manually encode two identical notarizes
         let mut buf = Vec::new();
@@ -3457,7 +3466,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let finalize = Finalize::sign(&fixture.schemes[0], proposal).unwrap();
+        let finalize = Finalize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
         let _ = ConflictingFinalize::new(finalize.clone(), finalize);
     }
 
@@ -3470,7 +3479,7 @@ mod tests {
             View::new(5),
             sample_digest(1),
         );
-        let finalize = Finalize::sign(&fixture.schemes[0], proposal).unwrap();
+        let finalize = Finalize::sign(&fixture.schemes[0], View::zero(), proposal).unwrap();
 
         // Manually encode two identical finalizes
         let mut buf = Vec::new();

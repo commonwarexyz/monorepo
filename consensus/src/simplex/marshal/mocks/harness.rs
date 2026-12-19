@@ -551,7 +551,7 @@ pub trait TestHarness: 'static + Sized {
         let finalizes: Vec<_> = schemes
             .iter()
             .take(quorum as usize)
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Finalization::from_finalizes(&schemes[0], non_empty![@&finalizes], &Sequential).unwrap()
     }
@@ -565,7 +565,7 @@ pub trait TestHarness: 'static + Sized {
         let notarizes: Vec<_> = schemes
             .iter()
             .take(quorum as usize)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Notarization::from_notarizes(&schemes[0], non_empty![@&notarizes], &Sequential).unwrap()
     }

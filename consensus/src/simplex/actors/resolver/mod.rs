@@ -153,7 +153,7 @@ mod test_helpers {
         let round = Round::new(epoch, view);
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, View::zero(), round).unwrap())
             .collect();
         Nullification::from_nullifies(verifier, non_empty![@&votes], &Sequential)
             .expect("nullification quorum")
@@ -172,7 +172,7 @@ mod test_helpers {
         );
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Notarization::from_notarizes(verifier, non_empty![@&votes], &Sequential)
             .expect("notarization quorum")
@@ -191,7 +191,7 @@ mod test_helpers {
         );
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Finalization::from_finalizes(verifier, non_empty![@&votes], &Sequential)
             .expect("finalization quorum")

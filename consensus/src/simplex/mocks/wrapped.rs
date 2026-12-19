@@ -62,6 +62,31 @@ impl<S> Scheme<S> {
         }
     }
 
+    fn apply_behavior<D: Digest>(
+        &self,
+        subject: <S as Verifier>::Subject<'_, D>,
+        attestation: Attestation<S>,
+    ) -> Attestation<Self>
+    where
+        S: CertificateScheme,
+    {
+        let signature = match self.behavior {
+            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
+            Behavior::CorruptSignature => {
+                let signature = attestation
+                    .signature
+                    .get()
+                    .expect("fresh signature should decode");
+                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
+            }
+        };
+
+        Attestation {
+            signer: attestation.signer,
+            signature,
+        }
+    }
+
     fn corrupt_signature<D>(
         inner: &S,
         subject: <S as Verifier>::Subject<'_, D>,
@@ -213,23 +238,19 @@ where
 {
     type Signature = S::Signature;
 
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        finalized: u64,
+    ) -> Option<Attestation<Self>> {
+        self.inner
+            .sign_after(subject.clone(), finalized)
+            .map(|a| self.apply_behavior(subject, a))
+    }
+
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
         let attestation = self.inner.sign(subject.clone())?;
-        let signature = match self.behavior {
-            Behavior::Honest | Behavior::RecoveryFailure => attestation.signature,
-            Behavior::CorruptSignature => {
-                let signature = attestation
-                    .signature
-                    .get()
-                    .expect("fresh signature should decode");
-                Self::corrupt_signature(&self.inner, subject, attestation.signer, signature)
-            }
-        };
-
-        Some(Attestation {
-            signer: attestation.signer,
-            signature,
-        })
+        Some(self.apply_behavior(subject, attestation))
     }
 
     fn verify_attestation<R, D>(
@@ -395,7 +416,7 @@ mod tests {
         let finalizes: Vec<_> = right
             .schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let finalization =
             Finalization::from_finalizes(&right.schemes[0], non_empty![@&finalizes], &Sequential)

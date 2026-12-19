@@ -2033,7 +2033,7 @@ mod tests {
         let notarizes: Vec<_> = schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =
@@ -2043,7 +2043,7 @@ mod tests {
         let finalizes: Vec<_> = schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let finalization =
@@ -2374,7 +2374,7 @@ mod tests {
         let notarizes: Vec<_> = schemes
             .iter()
             .take(quorum)
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
 
         let notarization =

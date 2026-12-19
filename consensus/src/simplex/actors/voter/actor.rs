@@ -354,8 +354,8 @@ impl<
         self
     }
 
-    /// Tracks the view that spent the highest local slot. A late vote can spend a higher slot in an
-    /// earlier view, so journal order alone cannot identify it.
+    /// Tracks the view that pruning must retain to recover the highest counter slot.
+    /// A late vote can spend a higher slot in an earlier view, so replay can see slots out of order.
     ///
     /// ```text
     /// signing order     nullify(2)    finalize(1)

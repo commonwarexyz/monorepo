@@ -260,7 +260,7 @@ mod indexed_tests {
         );
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Finalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
             .unwrap()
@@ -280,7 +280,7 @@ mod indexed_tests {
         );
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Notarize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Notarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
             .unwrap()
@@ -295,7 +295,7 @@ mod indexed_tests {
         let round = Round::new(Epoch::new(epoch), View::new(view));
         let votes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, round).unwrap())
+            .map(|scheme| Nullify::sign::<Sha256Digest>(scheme, View::zero(), round).unwrap())
             .collect();
         Nullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
             .unwrap()

@@ -4,9 +4,12 @@
 //! `Notarize` proposal for some round, it broadcasts a signed `Nullify` for that
 //! same round. It does not emit any `Finalize` messages.
 
-use crate::simplex::{
-    scheme::Scheme,
-    types::{Nullify, Vote},
+use crate::{
+    simplex::{
+        scheme::Scheme,
+        types::{Nullify, Vote},
+    },
+    types::View,
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{Hasher, certificate};
@@ -52,7 +55,9 @@ impl<E: Spawner, S: Scheme<H::Digest>, H: Hasher> NullifyOnly<E, S, H> {
 
             // Respond with only a `Nullify` vote when a proposal is observed.
             if let Vote::Notarize(notarize) = msg {
-                let nullify = Nullify::sign::<H::Digest>(&self.scheme, notarize.round()).unwrap();
+                let nullify =
+                    Nullify::sign::<H::Digest>(&self.scheme, View::zero(), notarize.round())
+                        .unwrap();
                 let msg = Vote::<S, H::Digest>::Nullify(nullify).encode();
                 sender.send(Recipients::All, msg, true);
             }

@@ -2,9 +2,12 @@
 //! in all outgoing votes (notarize/finalize/nullify). This helps ensure peers
 //! reject messages from an unexpected epoch.
 
-use crate::simplex::{
-    scheme,
-    types::{Finalize, Notarize, Nullify, Vote},
+use crate::{
+    simplex::{
+        scheme,
+        types::{Finalize, Notarize, Nullify, Vote},
+    },
+    types::View,
 };
 use commonware_codec::{DecodeExt, Encode};
 use commonware_cryptography::{Hasher, certificate::Scheme};
@@ -63,7 +66,7 @@ where
                     proposal.round = (new_epoch, old_round.view()).into();
 
                     // Sign and broadcast
-                    let n = Notarize::sign(&self.scheme, proposal).unwrap();
+                    let n = Notarize::sign(&self.scheme, View::zero(), proposal).unwrap();
                     let msg = Vote::Notarize(n).encode();
                     sender.send(Recipients::All, msg, true);
                 }
@@ -75,7 +78,7 @@ where
                     proposal.round = (new_epoch, old_round.view()).into();
 
                     // Sign and broadcast
-                    let f = Finalize::sign(&self.scheme, proposal).unwrap();
+                    let f = Finalize::sign(&self.scheme, View::zero(), proposal).unwrap();
                     let msg = Vote::Finalize(f).encode();
                     sender.send(Recipients::All, msg, true);
                 }
@@ -85,7 +88,7 @@ where
                     let new_epoch = old_round.epoch().next();
                     let new_round = (new_epoch, old_round.view()).into();
 
-                    let n = Nullify::sign(&self.scheme, new_round).unwrap();
+                    let n = Nullify::sign(&self.scheme, View::zero(), new_round).unwrap();
                     let msg = Vote::<S, H::Digest>::Nullify(n).encode();
                     sender.send(Recipients::All, msg, true);
                 }

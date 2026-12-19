@@ -91,8 +91,8 @@ pub use crate::secp256r1::certificate as secp256r1;
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, MaxEncodeSize, RangeCfg, Read,
+    ReadExt, Write, types::lazy::Lazy, util::max_items_size,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -135,6 +135,21 @@ impl Membership {
     }
 }
 
+/// Decodes one bounded signature without consuming the next field.
+///
+/// Fixed-size signatures can defer decoding the entire field. Variable-size
+/// signatures must first determine their boundary from the encoding.
+pub trait AttestationSignature: Codec<Cfg = ()> + MaxEncodeSize {
+    /// Reads exactly one signature, optionally deferring its decoding.
+    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError>;
+}
+
+impl<T: CodecFixed<Cfg = ()>> AttestationSignature for T {
+    fn read_lazy(buf: &mut impl Buf) -> Result<Lazy<Self>, CodecError> {
+        Lazy::read(buf)
+    }
+}
+
 /// A participant's attestation for a certificate.
 #[derive(Clone, Debug)]
 pub struct Attestation<S: Scheme> {
@@ -173,7 +188,7 @@ impl<S: Scheme> EncodeSize for Attestation<S> {
 }
 
 impl<S: Scheme> MaxEncodeSize for Attestation<S> {
-    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::SIZE;
+    const MAX_ENCODE_SIZE: usize = Participant::MAX_ENCODE_SIZE + S::Signature::MAX_ENCODE_SIZE;
 }
 
 impl<S: Scheme> Read for Attestation<S> {
@@ -181,7 +196,7 @@ impl<S: Scheme> Read for Attestation<S> {
 
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         let signer = Participant::read(reader)?;
-        let signature = ReadExt::read(reader)?;
+        let signature = S::Signature::read_lazy(reader)?;
 
         Ok(Self { signer, signature })
     }
@@ -398,11 +413,21 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
-    type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
+    type Signature: Clone + Debug + Eq + Hash + Send + Sync + AttestationSignature;
 
-    /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
-    /// stateful signer that has exhausted its slots.
+    /// Signs a subject. Returns `None` if there is no signing key available.
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>>;
+
+    /// Signs with the caller's last finalized position, or zero if none is known.
+    /// This local bound lets a signer reserve keys for outstanding votes.
+    /// Wrappers must forward it. Verifiers use only the signed subject.
+    fn sign_after<D: Digest>(
+        &self,
+        subject: Self::Subject<'_, D>,
+        _finalized: u64,
+    ) -> Option<Attestation<Self>> {
+        self.sign(subject)
+    }
 
     /// Verifies a single attestation against the participant material managed by the scheme.
     fn verify_attestation<R, D>(
@@ -498,10 +523,13 @@ pub trait Scheme: Roster {
         false
     }
 
-    /// Returns the slot of a local signature and advances the signer past it. Repeated or
-    /// out-of-order signatures must never move the signer backwards. Stateless instances return
-    /// `None`.
+    /// Restores a local signature and returns its counter slot, if it used one.
+    /// Repeated or out-of-order signatures must never move the counter backwards.
     fn recover_signature(&self, _signature: &Self::Signature) -> Option<u64> {
+        assert!(
+            !self.is_stateful(),
+            "stateful signers must restore local signatures"
+        );
         None
     }
 
@@ -1081,7 +1109,7 @@ mod tests {
         ed25519::{PrivateKey, Signature},
         sha256::Digest as Sha256Digest,
     };
-    use commonware_codec::{Decode, Encode, RangeCfg, varint::MAX_U32_VARINT_SIZE};
+    use commonware_codec::{Decode, Encode, FixedSize, RangeCfg, varint::MAX_U32_VARINT_SIZE};
     use commonware_math::algebra::Random;
     use commonware_parallel::Sequential;
     use commonware_utils::{
@@ -2026,6 +2054,14 @@ mod tests {
     #[cfg(feature = "bls12381")]
     impl<S: Scheme> Scheme for Recording<S> {
         type Signature = S::Signature;
+
+        fn sign_after<D: Digest>(
+            &self,
+            subject: Self::Subject<'_, D>,
+            finalized: u64,
+        ) -> Option<Attestation<Self>> {
+            self.inner.sign_after(subject, finalized).map(Self::outer)
+        }
 
         fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
             self.inner.sign(subject).map(Self::outer)

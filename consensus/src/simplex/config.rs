@@ -255,7 +255,7 @@ where
     /// Number of views behind the finalized tip to track for recent activity.
     ///
     /// The [journal](crate::simplex#persistence) keeps the section containing the oldest active
-    /// view and all later sections. A stateful signer also retains the prefix back to the vote that
+    /// view and all later sections. A counter signer also retains the prefix back to the vote that
     /// spent its highest slot if that vote is older.
     pub view_retention: ViewDelta,
 
