@@ -78,6 +78,7 @@ Available fuzz targets (standard mode):
 - `simplex_fn_dsa` (runs wait for at most 15 finalized containers)
 - `simplex_wots_c` (a run that spends a correct validator's last one-time slot ends early, see `Outcome::SlotsExhausted`)
 - `simplex_slh_dsa` (runs wait for at most 5 finalized containers)
+- `simplex_faest` (runs wait for at most 5 finalized containers: in a sanitizer build a FAEST run costs about as much as an SLH-DSA run of the same length)
 
 Available fuzz targets (twin mode with mutating adversary):
 - `simplex_ed25519_twin`
@@ -90,6 +91,7 @@ Available fuzz targets (twin mode with mutating adversary):
 - `simplex_fn_dsa_twin` (runs wait for at most 15 finalized containers)
 - `simplex_wots_c_twin` (a run that spends a correct validator's last one-time slot ends early, see `Outcome::SlotsExhausted`)
 - `simplex_slh_dsa_twin` (runs wait for at most 5 finalized containers)
+- `simplex_faest_twin` (runs wait for at most 5 finalized containers, as `simplex_faest`)
 
 Reproduce a failure from a crash file:
 ```bash

@@ -78,8 +78,8 @@ use commonware_utils::{
 };
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
-    SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
-    SimplexCertificateMockCustomRoundRobin,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock, SimplexCertificateMockAttributable,
+    SimplexCertificateMockByzantineFirstLeader, SimplexCertificateMockCustomRoundRobin,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -439,8 +439,8 @@ pub struct FuzzInput {
     pub term_length: TermLength,
     /// Optimistic lookahead every honest engine's elector is built with (a
     /// no-op for single-view terms); zero for half the inputs. A nonzero value
-    /// under a multi-view term skips the entry-evidence invariants for
-    /// intra-term views, which assume non-optimistic view entry.
+    /// under a multi-view term lets the entry-evidence invariants accept an
+    /// intra-term notarize vote inside the optimistic issuance window.
     pub optimistic_views: ViewDelta,
     /// Selects slow certifiers: in a standard run with no Byzantine
     /// participant, no network fault, no failing certifier and no withheld
@@ -780,8 +780,8 @@ fn max_optimistic_views(term_length: TermLength) -> u64 {
 }
 
 /// Samples the optimistic lookahead: zero (optimistic validation disabled) for
-/// half the inputs, so the entry-evidence invariants skipped under optimism
-/// keep their coverage, otherwise uniform over `[1, max_optimistic_views]`.
+/// half the inputs, so the entry-evidence invariants keep their stricter
+/// non-optimistic rule, otherwise uniform over `[1, max_optimistic_views]`.
 /// One draw over a doubled range keeps the byte consumption of the plain
 /// `[0, max]` domain.
 pub fn sample_optimistic_views(
@@ -803,10 +803,11 @@ fn fold_optimistic_views(raw: u64, max: u64) -> u64 {
 /// and the [`TwinsBackend::optimistic_views`] default.
 ///
 /// Zero keeps the entry-evidence invariants (contiguous certificate
-/// progression, certified notarization parents, per-vote entry evidence)
-/// active: they assume non-optimistic view entry and skip themselves when any
-/// engine runs a nonzero lookahead. The simplex and marshal end-to-end drivers
-/// build their engines with their inputs' lookahead instead.
+/// progression, certified notarization parents, per-vote entry evidence) on
+/// their non-optimistic rule; a nonzero lookahead relaxes them to the
+/// optimistic issuance window for intra-term notarizations and notarize votes.
+/// The simplex and marshal end-to-end drivers build their engines with their
+/// inputs' lookahead instead.
 pub const PINNED_OPTIMISTIC_VIEWS: ViewDelta = ViewDelta::zero();
 
 pub type NetworkChannels<P> = (

@@ -13,12 +13,13 @@
 //! Both plans come from the input's tail, from disjoint bytes: the slow plan
 //! from the last [`PLAN_TAIL_BYTES`], the clog plan from the
 //! [`PLAN_TAIL_BYTES`] before them. The input itself decodes from all bytes,
-//! exactly as the database-adapter target's does. The clogs are drawn for the
-//! consensus fuzzers' 30 s fault phase, and a restart run here ends within
-//! about 10 s, so every clog's start and length are divided by
-//! [`CLOG_SCALE`]. No clog holds anything before the cluster's first applied
-//! height, or before [`clog::ONSET_FALLBACK`] when it comes later
-//! ([`clog::gated`]); each clog keeps its drawn end.
+//! exactly as the database-adapter target's does. The clogs and the spells are
+//! drawn for the consensus fuzzers' 30 s fault phase, and a restart run here
+//! ends within about 10 s, so both fit into [`FAULT_WINDOW`]: every clog's
+//! start and length are divided by [`CLOG_SCALE`], and the spells are fitted
+//! with [`SlowPlan::fit_spells`]. No clog holds anything before the cluster's
+//! first applied height, or before [`clog::ONSET_FALLBACK`] when it comes
+//! later ([`clog::gated`]); each clog keeps its drawn end.
 
 use super::{
     PublicKey,
@@ -38,8 +39,13 @@ use commonware_runtime::{Metrics as _, Supervisor as _, deterministic};
 use std::{fmt, time::Duration};
 
 /// Every drawn clog starts and lasts this many times sooner and shorter, so
-/// that it lands within the first 10 s of the run.
+/// that it lands within [`FAULT_WINDOW`].
 pub const CLOG_SCALE: u32 = 3;
+
+/// Every drawn clog and slow spell ends within this window from the network's
+/// start: the clogs' window divided by [`CLOG_SCALE`], 10 s, about the length
+/// of a restart run.
+pub const FAULT_WINDOW: Duration = clog::CLOG_WINDOW.checked_div(CLOG_SCALE).unwrap();
 
 /// The input of the clogged database-adapter target.
 pub type StatefulDbRestartsClogFuzzInput = NetFaults<StatefulDbRestartsFuzzInput>;
@@ -60,7 +66,8 @@ impl<'a, I: Arbitrary<'a>> NetFaults<I> {
     /// minimum size of `I` has neither plan, and one no longer than that size
     /// plus [`PLAN_TAIL_BYTES`] has no clog plan, so the empty and minimal
     /// inputs keep the fault-free baseline and the two plans never read the
-    /// same byte.
+    /// same byte. Both plans end within the first 10 s of the run
+    /// (`FAULT_WINDOW`).
     pub fn plans_of(data: &[u8]) -> (ClogPlan, SlowPlan) {
         let minimum = I::size_hint(0).0;
         let clogs = if data.len() <= minimum + PLAN_TAIL_BYTES {
@@ -71,7 +78,9 @@ impl<'a, I: Arbitrary<'a>> NetFaults<I> {
         let slow = if data.len() <= minimum {
             SlowPlan::default()
         } else {
-            SlowPlan::draw(data)
+            let mut slow = SlowPlan::draw(data);
+            slow.fit_spells(FAULT_WINDOW);
+            slow
         };
         (clogs, slow)
     }
@@ -486,19 +495,57 @@ mod tests {
         ]
     }
 
+    /// Checks that `slow`, the slow plan of `data`, is the drawn plan with its
+    /// spells fitted into [`FAULT_WINDOW`]: the drawn classes, and each spell
+    /// a drawn spell of its pair with its extra latency, starting no later
+    /// than the drawn start divided by [`CLOG_SCALE`], with a length, ending
+    /// within the window and overlapping no other spell of its pair. Returns
+    /// the number of spells.
+    fn assert_fitted(slow: &SlowPlan, data: &[u8]) -> usize {
+        let drawn = SlowPlan::draw(data);
+        for sender in 0..NODES {
+            for receiver in 0..NODES {
+                assert_eq!(
+                    slow.class(sender, receiver),
+                    drawn.class(sender, receiver),
+                    "{sender}->{receiver}"
+                );
+            }
+        }
+        for spell in slow.spells() {
+            assert!(
+                !spell.length.is_zero() && spell.end() <= FAULT_WINDOW,
+                "{spell:?}"
+            );
+            assert!(
+                drawn.spells().iter().any(|from| {
+                    (from.sender, from.receiver, from.extra)
+                        == (spell.sender, spell.receiver, spell.extra)
+                        && spell.start <= from.start / CLOG_SCALE
+                }),
+                "{spell:?}"
+            );
+        }
+        // A valid plan: sorted, with no overlap on a pair.
+        let _ = SlowPlan::default().with_spells(slow.spells().to_vec());
+        slow.spells().len()
+    }
+
     /// The slow plan reads the last [`PLAN_TAIL_BYTES`] bytes and the clog
-    /// plan the [`PLAN_TAIL_BYTES`] before them, scaled by [`CLOG_SCALE`] into
-    /// the first 10 s; an input of at most [`PLAN_TAIL_BYTES`] bytes has a slow
-    /// plan only, and the empty input neither.
+    /// plan the [`PLAN_TAIL_BYTES`] before them, both fitted into
+    /// [`FAULT_WINDOW`] (the clogs scaled by [`CLOG_SCALE`]); an input of at
+    /// most [`PLAN_TAIL_BYTES`] bytes has a slow plan only, and the empty
+    /// input neither.
     #[test]
     fn the_plans_read_disjoint_tail_bytes() {
         let none = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&[]);
         assert_eq!(none, (ClogPlan::default(), SlowPlan::default()));
+        let mut spells = 0;
         for len in 1..=PLAN_TAIL_BYTES {
             let data = bytes(1, len as u32);
             let (clogs, slow) = NetFaults::<StatefulDbRestartsFuzzInput>::plans_of(&data);
             assert!(clogs.is_empty(), "{len} bytes drew a clog plan");
-            assert_eq!(slow, SlowPlan::draw(&data));
+            spells += assert_fitted(&slow, &data);
             assert!(!slow.is_empty(), "{len} bytes drew no slow plan");
         }
         let mut clogged = 0;
@@ -517,7 +564,7 @@ mod tests {
                     "{clog:?}"
                 );
             }
-            assert_eq!(slow, SlowPlan::draw(&data));
+            spells += assert_fitted(&slow, &data);
             clogged += usize::from(!clogs.is_empty());
 
             // A byte of the last tail moves only the slow plan, and a byte of
@@ -535,6 +582,7 @@ mod tests {
             }
         }
         assert!(clogged > 0, "no input drew a clog plan");
+        assert!(spells > 0, "no input drew a spell");
     }
 
     /// The empty input runs the database-adapter target's baseline: no clog,

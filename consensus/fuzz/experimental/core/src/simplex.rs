@@ -5,7 +5,10 @@ use crate::{BYZANTINE_IDX, Configuration};
 use crate::{attributable_mock, simplex_certificate_mock as cert_mock};
 use commonware_codec::Read;
 #[cfg(any(feature = "mocks", test))]
-use commonware_consensus::simplex::scheme::{ed25519, secp256r1};
+use commonware_consensus::simplex::{
+    elector::{Random, RandomVersion},
+    scheme::{bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519, secp256r1},
+};
 use commonware_consensus::{
     simplex::{
         elector::{Config as ElectorConfig, Elector, Input, RoundRobin, Terms},
@@ -13,6 +16,8 @@ use commonware_consensus::{
     },
     types::{Participant, Round, TermLength, View, ViewDelta},
 };
+#[cfg(any(feature = "mocks", test))]
+use commonware_cryptography::bls12381::primitives::variant::MinSig;
 use commonware_cryptography::{
     Sha256, Signer as _,
     certificate::{self, Roster as _},
@@ -296,6 +301,65 @@ impl Simplex for SimplexSecp256r1 {
     }
 }
 
+/// The production BLS12-381 threshold VRF scheme (`MinSig`) with [`Random`] leader election:
+/// the leader of each view after the first comes from the seed of the certificate that
+/// unlocks it. Not attributable, batchable.
+///
+/// [`Random`] always rotates the leader every view with no optimistic lookahead, whatever term
+/// length the input draws, so [`Simplex::effective_term_length`] is one view. View 1 falls back
+/// to round robin, which under the fuzzed epoch and validator count does not elect the
+/// configured Byzantine participant, and no later view has a leader known before the run, so
+/// [`Simplex::audit_rejection_view`] keeps its `None`.
+#[cfg(any(feature = "mocks", test))]
+pub struct SimplexBls12381ThresholdVrf;
+
+#[cfg(any(feature = "mocks", test))]
+impl Simplex for SimplexBls12381ThresholdVrf {
+    type Scheme = bls12381_threshold_vrf::Scheme<Ed25519PublicKey, MinSig>;
+    type Elector = Random<Sha256>;
+
+    fn elector(_term_length: TermLength, _optimistic_views: ViewDelta) -> Self::Elector {
+        Random::new(RandomVersion::V1)
+    }
+
+    fn effective_term_length(_term_length: TermLength) -> TermLength {
+        TermLength::ONE
+    }
+
+    /// The dealing comes from a seed fixed by the validator count, not from the input, and is
+    /// made once per process, namespace and validator count, so a replay of one input in a
+    /// fresh process runs with the same shares.
+    fn setup(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> (
+        Vec<<Self::Scheme as certificate::Roster>::Name>,
+        Vec<Self::Scheme>,
+    ) {
+        type Fixtures = BTreeMap<
+            (Vec<u8>, u32),
+            (
+                Vec<Ed25519PublicKey>,
+                Vec<<SimplexBls12381ThresholdVrf as Simplex>::Scheme>,
+            ),
+        >;
+        static FIXTURES: Mutex<Fixtures> = Mutex::new(BTreeMap::new());
+        FIXTURES
+            .lock()
+            .entry((namespace.to_vec(), n))
+            .or_insert_with(|| {
+                let fixture = bls12381_threshold_vrf::fixture::<MinSig, _>(
+                    &mut TestRng::new(u64::from(n)),
+                    namespace,
+                    n,
+                );
+                (fixture.participants, fixture.schemes)
+            })
+            .clone()
+    }
+}
+
 #[cfg(any(feature = "mocks", test))]
 pub struct SimplexCertificateMockCustomRoundRobin;
 
@@ -548,6 +612,133 @@ mod tests {
         );
         assert_eq!(wots_c_slots_left(&rebuilt), Some(16));
         assert_eq!(wots_c_slots_left(&signers[1]), Some(10));
+    }
+
+    /// The threshold VRF dealing comes from a seed fixed by the validator count, whether or not
+    /// it was cached, and setup draws nothing from the input's randomness, so a replay in a
+    /// fresh process runs as in a long fuzzing process.
+    #[test]
+    fn a_threshold_vrf_setup_ignores_the_input() {
+        use commonware_consensus::simplex::types::Subject;
+        use commonware_cryptography::certificate::{Attestation, Scheme as _};
+        use commonware_parallel::Sequential;
+        use commonware_runtime::Runner as _;
+        use commonware_utils::test_rng;
+
+        type S = <SimplexBls12381ThresholdVrf as Simplex>::Scheme;
+        const N: u32 = 4;
+        const NAMESPACE: &[u8] = b"threshold-vrf-setup";
+        let fresh = bls12381_threshold_vrf::fixture::<MinSig, _>(
+            &mut TestRng::new(u64::from(N)),
+            NAMESPACE,
+            N,
+        );
+        let subject = Subject::<Sha256Digest>::Nullify {
+            round: Round::new(Epoch::new(crate::EPOCH), View::new(1)),
+        };
+        let verifies = |verifier: &S, attestation: &Attestation<S>| {
+            verifier.verify_attestation::<_, Sha256Digest>(
+                &mut test_rng(),
+                subject,
+                attestation,
+                &Sequential,
+            )
+        };
+
+        // The first seed may make the fixture, the second takes it from the cache
+        for seed in [0, 1] {
+            let ((participants, schemes), next) =
+                deterministic::Runner::seeded(seed).start(|mut context| async move {
+                    let setup = SimplexBls12381ThresholdVrf::setup(&mut context, NAMESPACE, N);
+                    (setup, context.next_u64())
+                });
+            let untouched = deterministic::Runner::seeded(seed)
+                .start(|mut context| async move { context.next_u64() });
+            assert_eq!(next, untouched, "setup drew from the input's randomness");
+            assert_eq!(participants, fresh.participants);
+            assert_eq!(schemes.len(), fresh.schemes.len());
+            for (scheme, expected) in schemes.iter().zip(&fresh.schemes) {
+                assert_eq!(scheme.identity(), fresh.verifier.identity());
+                let attestation = scheme
+                    .sign::<Sha256Digest>(subject)
+                    .expect("a signer signs");
+                assert_eq!(
+                    Some(&attestation),
+                    expected.sign::<Sha256Digest>(subject).as_ref()
+                );
+                assert!(verifies(&fresh.verifier, &attestation));
+            }
+        }
+
+        // Another namespace has its own fixture: its signatures do not verify under this one
+        let (_, other) = deterministic::Runner::seeded(0).start(|mut context| async move {
+            SimplexBls12381ThresholdVrf::setup(&mut context, b"other", N)
+        });
+        let attestation = other[0]
+            .sign::<Sha256Digest>(subject)
+            .expect("a signer signs");
+        assert!(!verifies(&fresh.verifier, &attestation));
+        assert!(verifies(&other[1], &attestation));
+    }
+
+    /// The threshold VRF variant elects with [`Random`] whatever term length and lookahead the
+    /// input draws: every view is its own term, no leader is known before the certificate that
+    /// unlocks its view, and the seeds of fixed synthetic notarizations elect leaders that
+    /// round robin does not. Under a correct VRF each seeded leader equals round robin's with
+    /// probability 1/4, so all of them do with probability 4^-16 for any fixture.
+    #[test]
+    fn a_threshold_vrf_elects_from_certificate_seeds() {
+        use commonware_consensus::simplex::{
+            elector::Mode as _,
+            types::{Notarization, Notarize, Proposal},
+        };
+        use commonware_parallel::Sequential;
+        use commonware_runtime::Runner as _;
+        use commonware_utils::non_empty;
+
+        type P = SimplexBls12381ThresholdVrf;
+        type S = <P as Simplex>::Scheme;
+        type Built = <<P as Simplex>::Elector as ElectorConfig<S>>::Elector;
+        type Certificate = <S as certificate::Verifier>::Certificate;
+        const VIEWS: u64 = 16;
+
+        let (participants, schemes) =
+            deterministic::Runner::seeded(0).start(|mut context| async move {
+                P::setup(&mut context, b"threshold-vrf-election", 4)
+            });
+        let participants: Set<_> = participants
+            .into_iter()
+            .try_collect()
+            .expect("participants are unique");
+        let vrf = ElectorConfig::<S>::build(
+            P::elector(TermLength::new(NZU32!(5)), ViewDelta::new(2)),
+            &participants,
+        );
+        let round_robin = ElectorConfig::<S>::build(RoundRobin::<Sha256>::default(), &participants);
+        assert_eq!(vrf.terms(), Terms::rotating());
+        assert!(<Built as Elector<S>>::Mode::early::<Certificate>().is_none());
+
+        let round = |view: u64| Round::new(Epoch::new(crate::EPOCH), View::new(view));
+        let seeded = (1..=VIEWS).filter(|&view| {
+            let proposal = Proposal::new(
+                round(view),
+                View::new(view - 1),
+                Sha256Digest([u8::try_from(view).expect("few views"); 32]),
+            );
+            let votes: Vec<_> = schemes
+                .iter()
+                .map(|scheme| Notarize::sign(scheme, proposal.clone()).expect("a signer signs"))
+                .collect();
+            let notarization =
+                Notarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+                    .expect("every signer forms a quorum");
+            let next = round(view + 1);
+            vrf.elect(next, Some(&notarization.certificate)) != round_robin.elect(next, ())
+        });
+        assert!(
+            seeded.count() > 0,
+            "every seeded leader after views 1 to {VIEWS} is round robin's"
+        );
     }
 
     #[test]

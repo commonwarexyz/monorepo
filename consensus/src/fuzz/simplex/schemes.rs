@@ -3,7 +3,7 @@ use crate::{
         elector::{self, RoundRobin},
         scheme::{
             Scheme, bls12381_multisig, bls12381_threshold::vrf as bls12381_threshold_vrf, ed25519,
-            fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
+            faest, fn_dsa, ml_dsa, secp256r1, slh_dsa, wots_c,
         },
     },
     types::{TermLength, ViewDelta},
@@ -16,6 +16,7 @@ use commonware_cryptography::{
     ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
     sha256::Digest as Sha256Digest,
 };
+use commonware_cryptography_faest::FaestEm128f;
 use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_cryptography_ml_dsa::MlDsa44;
 use commonware_cryptography_slh_dsa::SlhDsaBlake3_128f;
@@ -259,6 +260,36 @@ impl Simplex for SimplexSlhDsa {
     }
 }
 
+pub struct SimplexFaest;
+
+impl Simplex for SimplexFaest {
+    type Scheme = faest::Scheme<Ed25519PublicKey, FaestEm128f>;
+    type Elector = RoundRobin;
+
+    fn elector(term_length: TermLength, optimistic_views: ViewDelta) -> Self::Elector {
+        round_robin(term_length, optimistic_views)
+    }
+
+    /// FAEST keys come from a seed fixed by the validator count, not from the input, and each
+    /// fixture is made once per process, as for FN-DSA. A replay of one input in a fresh process
+    /// runs with the same keys.
+    fn fixture(
+        _context: &mut deterministic::Context,
+        namespace: &[u8],
+        n: u32,
+    ) -> Fixture<Self::Scheme> {
+        type Fixtures = BTreeMap<(Vec<u8>, u32), Fixture<<SimplexFaest as Simplex>::Scheme>>;
+        static FIXTURES: Mutex<Fixtures> = Mutex::new(BTreeMap::new());
+        FIXTURES
+            .lock()
+            .entry((namespace.to_vec(), n))
+            .or_insert_with(|| {
+                faest::fixture::<FaestEm128f, _>(&mut TestRng::new(u64::from(n)), namespace, n)
+            })
+            .clone()
+    }
+}
+
 /// The WOTS+C epoch tree of the fuzz committee.
 type WotsCEpoch = Epoch2p10Roots4;
 
@@ -386,9 +417,9 @@ mod tests {
             run_simulation,
             strategy::StrategyChoice,
         },
-        Ed25519PublicKey, FnDsa512, RoundRobin, Sha256Digest, Simplex, SimplexFnDsa, SimplexSlhDsa,
-        SimplexWotsC, SlhDsaBlake3_128f, WotsCBlake3W16, WotsCEpoch, fn_dsa, round_robin, slh_dsa,
-        wots_c, wots_c_slots_left,
+        Ed25519PublicKey, FaestEm128f, FnDsa512, RoundRobin, Sha256Digest, Simplex, SimplexFaest,
+        SimplexFnDsa, SimplexSlhDsa, SimplexWotsC, SlhDsaBlake3_128f, WotsCBlake3W16, WotsCEpoch,
+        faest, fn_dsa, round_robin, slh_dsa, wots_c, wots_c_slots_left,
     };
     use crate::{
         Handoff,
@@ -550,6 +581,41 @@ mod tests {
             let (fixture, next) =
                 deterministic::Runner::seeded(seed).start(|mut context| async move {
                     let fixture = SimplexSlhDsa::fixture(&mut context, NAMESPACE, N);
+                    (fixture, context.next_u64())
+                });
+            let untouched = deterministic::Runner::seeded(seed)
+                .start(|mut context| async move { context.next_u64() });
+            assert_eq!(
+                next, untouched,
+                "the fixture drew from the input's randomness"
+            );
+            assert_eq!(fixture.participants, fresh.participants);
+            let attestation = fixture.schemes[0]
+                .sign::<Sha256Digest>(subject)
+                .expect("a signer signs");
+            assert!(fresh.verifier.verify_attestation::<_, Sha256Digest>(
+                &mut test_rng(),
+                subject,
+                &attestation,
+                &Sequential,
+            ));
+        }
+    }
+
+    /// FAEST fixtures come from a seed fixed by the validator count, whatever the input's
+    /// randomness and whether the fixture was cached, and draw nothing from the input's
+    /// randomness.
+    #[test]
+    fn test_faest_fixture_ignores_input() {
+        const N: u32 = 4;
+        let fresh = faest::fixture::<FaestEm128f, _>(&mut TestRng::new(u64::from(N)), NAMESPACE, N);
+        let subject = Subject::<Sha256Digest>::Nullify {
+            round: Round::new(Epoch::new(0), View::new(1)),
+        };
+        for seed in [0, 1] {
+            let (fixture, next) =
+                deterministic::Runner::seeded(seed).start(|mut context| async move {
+                    let fixture = SimplexFaest::fixture(&mut context, NAMESPACE, N);
                     (fixture, context.next_u64())
                 });
             let untouched = deterministic::Runner::seeded(seed)

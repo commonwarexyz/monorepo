@@ -17,6 +17,7 @@ arbitrary = { workspace = true, features = ["derive"] }
 commonware-codec.workspace = true
 commonware-cryptography.workspace = true
 commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
+commonware-macros.workspace = true
 commonware-runtime.workspace = true
 commonware-stream = { workspace = true, features = ["arbitrary"] }
 commonware-stream-wots-c.workspace = true
@@ -63,6 +64,13 @@ bench = false
 [[bin]]
 name = "wots_c_stream"
 path = "fuzz_targets/wots_c_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_rotation"
+path = "fuzz_targets/key_rotation.rs"
 test = false
 doc = false
 bench = false

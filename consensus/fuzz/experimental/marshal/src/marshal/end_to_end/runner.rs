@@ -933,6 +933,16 @@ where
     )
 }
 
+/// Whether a disrupter run starts the spells of its slow plan
+/// ([`slow::spells`]): every run without a `continuation`, a run that
+/// `crashes` a node included, since spells commute with the crash's cut and
+/// restart. A continuation, which applies its partition at its release,
+/// starts none. Both disrupter runners decide with it.
+fn starts_spells(continuation: bool, crashes: bool) -> bool {
+    let _ = crashes;
+    !continuation
+}
+
 /// [run_standard_disrupter_with] that runs `workload`: each honest node runs the
 /// application `workload` makes around the basic one, the dissemination actor
 /// takes the workload's stamps, the certify observer reports each verify to
@@ -1076,9 +1086,7 @@ where
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
-        // Spells swap links that nothing else changes before GST: not in a
-        // continuation or a crash run, which cut the network later.
-        if runner.is_none() && crash.is_none() {
+        if starts_spells(runner.is_some(), crash.is_some()) {
             slow::spells(&context, &oracle, &participants);
         }
 
@@ -2328,9 +2336,7 @@ where
         {
             apply_partition(&oracle, &participants, Some(partition), &LINK).await;
         }
-        // Spells swap links that nothing else changes before GST, as in the
-        // standard runner.
-        if runner.is_none() && crash.is_none() {
+        if starts_spells(runner.is_some(), crash.is_some()) {
             slow::spells(&context, &oracle, &participants);
         }
 
@@ -2994,6 +3000,16 @@ mod tests {
             .filter(|event| matches!(event, seams::Event::Restarted(..)))
             .collect();
         (honest, end, restarts)
+    }
+
+    /// Both disrupter runners start the spells of a run without a
+    /// continuation, with or without a crash, and none in a continuation.
+    #[test]
+    fn spells_start_in_crash_runs_and_never_in_continuations() {
+        for crashes in [false, true] {
+            assert!(starts_spells(false, crashes), "crashes={crashes}");
+            assert!(!starts_spells(true, crashes), "crashes={crashes}");
+        }
     }
 
     #[test]
