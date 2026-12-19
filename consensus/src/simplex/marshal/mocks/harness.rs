@@ -15,8 +15,8 @@ use crate::{
             },
             config::{Config, Start},
             core::{
-                Actor, Buffer, CheckPayload, CommitmentFallback, DigestFallback, Floor, Mailbox,
-                Message, Processed, Variant, cache,
+                Actor, Buffer, CheckPayload, CommitmentFallback, Cutoff, DigestFallback, Floor,
+                Mailbox, Message, Processed, Variant, cache,
             },
             mocks::{
                 application::{Application, ApplicationReporter},
@@ -98,6 +98,7 @@ use std::{
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic::AssertUnwindSafe,
+    pin::pin,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -6774,6 +6775,266 @@ pub fn restart_restores_reported_finalization_after_interrupted_sync<H: TestHarn
     const PREFIX: &str = "interrupted-sync-reported";
     restores_finalization_after_interrupted_sync::<H, Prunable>(PREFIX);
     restores_finalization_after_interrupted_sync::<H, Immutable>(PREFIX);
+}
+
+/// Regression test for https://github.com/commonwarexyz/monorepo/issues/5831.
+///
+/// A prune followed by a restart with a walkback block as the floor preserves ordered delivery.
+pub fn issue_5831_regression<H: TestHarness>(gap: bool) {
+    const PREFIX: &str = "pruned-walkback-floor";
+    let runner = deterministic::Runner::timed(Duration::from_secs(30));
+    let ((provider, chain), mut checkpoint) = runner.start_and_recover(|mut context| async move {
+        // Only block 13 has a certificate. With a gap at 12, walkback starts at block 11,
+        // which survived an interrupted sync without its certificate.
+        let Fixture { schemes, .. } =
+            bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let provider = ConstantProvider::new(schemes[0].clone());
+        let chain = finalized_chain::<H, 14>(&schemes);
+        let buffer = HeldBlocks::<H>::default();
+        for (block, _) in &chain[..11] {
+            buffer.insert(block.clone());
+        }
+        if gap {
+            seed_uncached_block::<H>(&context.child("seed"), PREFIX, &chain[10].0).await;
+        } else {
+            buffer.insert(chain[11].0.clone());
+        }
+        buffer.insert(chain[12].0.clone());
+
+        // Deliver blocks under the finalization of block 13.
+        let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+        let application = Application::manual_ack();
+        let mut marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1)),
+            application.clone(),
+            Some(buffer),
+        )
+        .await;
+        assert_eq!(application.acknowledged().await, Height::zero());
+        H::report_finalization(&mut marshal.mailbox, chain[12].1.clone()).await;
+
+        // Acknowledge through 10 and request pruning of the section containing block 4.
+        for height in 1..=10 {
+            assert_eq!(application.acknowledged().await, Height::new(height));
+        }
+        let processed = Some(Processed::Block(Height::new(10)));
+        assert_eq!(marshal.mailbox.get_processed().await, processed);
+        assert!(marshal.mailbox.get_block(Height::new(4)).await.is_some());
+        assert_eq!(marshal.mailbox.get_finalization(Height::new(4)).await, None);
+        assert_eq!(
+            marshal.mailbox.get_block(Height::new(12)).await.is_none(),
+            gap
+        );
+        marshal.mailbox.prune(Height::new(10));
+        assert_eq!(marshal.mailbox.get_processed().await, processed);
+        (provider, chain)
+    });
+
+    // The certificate for 11 is visible to prune but can still be lost.
+    //
+    //   put(11) -> start_sync -> prune(10) -> crash before the sync completes
+    if gap {
+        let (_, recovered) =
+            deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
+                let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+                assert!(has_block(&blocks, Height::new(4)).await);
+                let certificates = WithheldSync::new(certificates);
+                let syncing = certificates.sync_started();
+                let mut marshal = start_actor::<H, _, _, _>(
+                    &context,
+                    certificates,
+                    blocks,
+                    actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1)),
+                    Application::manual_ack(),
+                    None,
+                )
+                .await;
+                H::report_finalization(&mut marshal.mailbox, chain[10].1.clone()).await;
+                wait_until(&context, Duration::from_secs(5), "certificate sync", || {
+                    syncing.load(Ordering::Acquire)
+                })
+                .await;
+                marshal.mailbox.prune(Height::new(10));
+                assert_eq!(
+                    marshal.mailbox.get_processed().await,
+                    Some(Processed::Block(Height::new(10)))
+                );
+            });
+        checkpoint = recovered;
+    }
+
+    // Restart without peers or a buffer. Leave block 11 unacknowledged so only the
+    // floor's own round can advance the cutoff. Then request the missing block at
+    // height 12 in the gap or at height 14 above the tip.
+    let floor = &chain[3].1;
+    let future = if gap { &chain[11].1 } else { &chain[13].1 };
+    let covered = Cutoff::Round(floor.round());
+    for (start, cutoff) in [(floor, Cutoff::zero()), (floor, covered), (future, covered)] {
+        let (_, recovered) =
+            deterministic::Runner::from(checkpoint).start_and_recover(async |context| {
+                let (certificates, blocks) = <Prunable as Stores<H>>::open(&context, PREFIX).await;
+                assert_eq!(has_block(&blocks, Height::new(4)).await, gap);
+                assert!(!certificates.has(Height::new(11)).await.unwrap());
+                let config = Config {
+                    start: Start::Floor(start.clone()),
+                    ..actor_config::<H>(PREFIX, provider.clone(), NZUsize!(1))
+                };
+                let application = Application::manual_ack();
+                let marshal = start_actor::<H, _, _, _>(
+                    &context,
+                    certificates,
+                    blocks,
+                    config,
+                    application.clone(),
+                    None,
+                )
+                .await;
+                assert_eq!(marshal.floor.cutoff(), cutoff);
+
+                // The actor answers after its startup pass over repair and dispatch.
+                assert_eq!(
+                    marshal.mailbox.get_processed().await,
+                    Some(Processed::Block(Height::new(10)))
+                );
+                let fetches = marshal.resolver.fetches();
+                let requested = |commitment| {
+                    fetches
+                        .iter()
+                        .any(|f| f.key == handler::Key::Block(commitment))
+                };
+                if start == floor {
+                    assert_eq!(application.pending_ack_heights(), [Height::new(11)]);
+                    assert!(!requested(floor.proposal.payload));
+                    assert_eq!(requested(future.proposal.payload), gap);
+                } else {
+                    assert!(application.pending_ack_heights().is_empty());
+                    assert!(requested(future.proposal.payload));
+                }
+            });
+        checkpoint = recovered;
+    }
+}
+
+/// An unavailable floor below a local anchor must not strand its successor, whichever
+/// arrives first. A floor above the successor must still hold delivery.
+pub fn live_floor_after_anchor<H: TestHarness>(proof_first: bool) {
+    const PREFIX: &str = "live-floor-after-anchor";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Only block 10 is local. Its finalization and earlier blocks are unavailable.
+        let Fixture {
+            schemes,
+            participants,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 13>(&schemes);
+        let config = Config {
+            start: Start::Anchor(chain[9].0.clone().into()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let archives = PendingSyncs::default();
+        archives.unblock();
+        let (certificates, blocks) = <Prunable as Stores<H, _>>::open(
+            &DelayedSyncContext {
+                inner: context.child("archives"),
+                pending: archives.clone(),
+            },
+            PREFIX,
+        )
+        .await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let peer = participants[1].clone();
+        let floor = &chain[3].1;
+        let successor = &chain[10];
+
+        // A late request must preserve the outstanding acknowledgement. An early
+        // request must release its hold as soon as the successor proves it stale.
+        if proof_first {
+            hint_and_deliver_finalization(&context, &marshal, peer.clone(), successor).await;
+            wait_until(
+                &context,
+                Duration::from_secs(5),
+                "successor dispatch",
+                || application.pending_ack_heights() == [Height::new(11)],
+            )
+            .await;
+        }
+        marshal.mailbox.set_floor(floor.clone());
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(10)))
+        );
+        assert_eq!(
+            marshal
+                .resolver
+                .fetches()
+                .iter()
+                .any(|fetch| fetch.key == handler::Key::Block(floor.proposal.payload)),
+            !proof_first
+        );
+
+        // Learning that the old floor is stale does not make the successor durable.
+        if !proof_first {
+            assert!(futures::poll!(&mut settled).is_pending());
+            archives.arm();
+            let sync = next_pending_sync(&archives);
+            hint_and_deliver_finalization(&context, &marshal, peer.clone(), successor).await;
+            sync.blocked.await.unwrap();
+            assert_eq!(
+                marshal.mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(10)))
+            );
+            assert!(application.pending_ack_heights().is_empty());
+            sync.release.send(Ok(())).unwrap();
+        }
+        let settled = settled.await.expect("the successor must settle the floor");
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        assert_eq!(settled.cutoff(), Cutoff::Round(floor.round()));
+        assert_processed_block_is_covered(&context, &marshal, &application, successor).await;
+        assert!(application.pending_ack_heights().is_empty());
+
+        // Block 12 cannot supersede a request for 13. Only the exact anchor may resume delivery.
+        marshal.mailbox.set_floor(chain[12].1.clone());
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(11)))
+        );
+        hint_and_deliver_finalization(&context, &marshal, peer.clone(), &chain[11]).await;
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(Height::new(12))
+                .await
+                .as_ref(),
+            Some(&chain[11].1)
+        );
+        assert!(futures::poll!(&mut settled).is_pending());
+        hint_and_deliver_finalization(&context, &marshal, peer, &chain[12]).await;
+        let settled = settled.await.expect("the anchor must settle the floor");
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(12))));
+        assert_eq!(settled.cutoff(), Cutoff::Round(chain[12].1.round()));
+        assert_processed_block_is_covered(&context, &marshal, &application, &chain[12]).await;
+        assert!(!application.blocks().contains_key(&Height::new(12)));
+    });
 }
 
 /// A crash between the two finalized-archive syncs leaves a block durable without its
