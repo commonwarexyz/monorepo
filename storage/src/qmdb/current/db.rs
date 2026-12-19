@@ -28,7 +28,7 @@ use commonware_cryptography::{Digest, DigestOf, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
-    Handle,
+    Error as RuntimeError, Handle,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
         histogram::{ScopedTimer, Timed},
@@ -335,7 +335,8 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         self.any.prefetch(keys)
     }
 
@@ -346,7 +347,8 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         self.any.prefetch_floor(floor, candidates)
     }
 

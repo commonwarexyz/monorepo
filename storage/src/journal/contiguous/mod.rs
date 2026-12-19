@@ -12,7 +12,7 @@
 //! recoverable.
 
 use super::Error;
-use commonware_runtime::{Handle, ReadOptions};
+use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
 
@@ -246,14 +246,15 @@ pub trait Contiguous: Send + Sync {
     /// The default implementation does nothing.
     ///
     /// The future does not borrow the journal, so it can run alongside any journal operation, and
-    /// it can be dropped at any point. Prefetching is best effort. Positions outside `bounds()`
-    /// are skipped, and failures are logged. A prefetch may hold backing blobs open before it
-    /// is first polled. Finish or drop outstanding prefetches before reopening the same journal.
+    /// it can be dropped at any point. Positions outside `bounds()` are skipped. Cache residency
+    /// is best effort. The first read error ends the prefetch.
+    /// Finish or drop outstanding prefetches before reopening the same journal. They can hold
+    /// blobs open before the first poll.
     fn prefetch(
         &self,
         _positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
-        std::future::ready(())
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<Self> {
+        std::future::ready(Ok(()))
     }
 
     /// Like [Self::prefetch], for `positions` dense enough that warming the bytes from the first
@@ -264,7 +265,7 @@ pub trait Contiguous: Send + Sync {
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<Self> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<Self> {
         self.prefetch(positions)
     }
 

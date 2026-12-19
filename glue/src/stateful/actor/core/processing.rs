@@ -233,15 +233,18 @@ where
     /// The floor prefetch the processor starts reads throughout, including while a proposal
     /// builds or a block finalizes.
     pub async fn run(self) {
-        // The floor prefetch never completes, so serving decides when this returns.
         let warm = self.processor.warm();
         select! {
-            _ = warm => {},
+            error = warm => {
+                if !error.is_closed_or_aborted() {
+                    panic!("floor prefetch failed: {error}");
+                }
+            },
             _ = self.serve() => {},
         }
     }
 
-    /// Serves requests for [`Self::run`].
+    /// [`Self::run`] drives floor prefetches alongside this request loop.
     #[boxed]
     async fn serve(mut self) {
         let mut pending_prune = None;
@@ -2563,6 +2566,31 @@ mod tests {
                 .expect("proposal should remain active");
             assert!(proposal.await.is_none());
             actor.abort();
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(RuntimeError::Closed)]
+    #[case::aborted(RuntimeError::Aborted)]
+    #[should_panic(expected = "floor prefetch failed")]
+    #[case::failed(RuntimeError::ReadFailed)]
+    fn floor_prefetch_error_stops_processing(#[case] error: RuntimeError) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            // Hold the block's sync open while the floor read runs.
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "prefetch-error", None).await;
+            let (release, read) = oneshot::channel();
+            *control.prefetch.lock() = Some(Handle::from_receiver(read));
+            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let (ack, waiter) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(block), ack));
+            control.prefetched_at_least(1).await;
+            let _flush = control.next_flush().await;
+
+            // An interruption stops processing without acknowledging the block.
+            release.send(Err(error)).unwrap();
+            actor.await.unwrap();
+            assert!(waiter.await.is_err());
         });
     }
 

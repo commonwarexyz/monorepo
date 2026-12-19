@@ -61,7 +61,7 @@ use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
-use commonware_runtime::{Handle, ReadOptions, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner};
 use commonware_utils::{NZU64, channel::mpsc};
 use core::{
     borrow::Borrow,
@@ -1339,7 +1339,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -1348,7 +1348,7 @@ where
     fn prefetch_dense(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, E, C, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch_dense(&positions[first..])
@@ -1637,7 +1637,7 @@ where
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, R, H, S> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<F, R, H, S> {
         let start = self.bounds().start;
         let first = positions.partition_point(|&position| position < start);
         self.journal.prefetch(&positions[first..])
@@ -3598,9 +3598,9 @@ mod tests {
             assert_eq!(journal.bounds().start, 20);
             cache.clear();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[14]).await;
+            journal.prefetch(&[14]).await.unwrap();
             assert!(journal.journal.try_read_sync(14).is_none());
-            journal.prefetch(&[21]).await;
+            journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
             journal.destroy().await.unwrap();
         });
@@ -3666,7 +3666,7 @@ mod tests {
                     .iter()
                     .all(Option::is_none)
             );
-            snapshot.prefetch(&positions).await;
+            snapshot.prefetch(&positions).await.unwrap();
 
             // Positions the snapshot holds are served from the cache. The one below its start is
             // not read.

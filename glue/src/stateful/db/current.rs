@@ -10,7 +10,7 @@ use crate::stateful::db::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
     Context,
     index::{Ordered as OrderedIndex, Unordered as UnorderedIndex},
@@ -320,7 +320,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,
@@ -375,7 +375,7 @@ where
     fn prefetch_floor(
         &self,
         batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         let bounds = batch.bounds();
         Self::prefetch_floor(
             self,

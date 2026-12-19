@@ -24,7 +24,7 @@ use super::{
     SyncEngineConfig, Unmerkleized as UnmerkleizedTrait, validate_initialization,
 };
 use commonware_cryptography::Digest;
-use commonware_runtime::Handle;
+use commonware_runtime::{Error as RuntimeError, Handle};
 use commonware_storage::{
     merkle::{Family, Location},
     qmdb::{
@@ -96,8 +96,8 @@ pub trait Qmdb: sync::Database<Config: Send> + Sync {
     fn prefetch_floor(
         &self,
         _batch: &Arc<Self::MerkleizedBatch>,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
     }
 }
 
@@ -252,7 +252,10 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
         sync::Database::prune_to_target(self, target).await
     }
 
-    fn prefetch_floor(&self, batch: &Merkleized<D>) -> impl Future<Output = ()> + Send + 'static {
+    fn prefetch_floor(
+        &self,
+        batch: &Merkleized<D>,
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         Qmdb::prefetch_floor(self, &batch.inner)
     }
 
