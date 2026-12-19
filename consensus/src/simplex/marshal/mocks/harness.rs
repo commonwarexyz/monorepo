@@ -6795,7 +6795,8 @@ pub fn issue_5831_regression<H: TestHarness>(gap: bool) {
             buffer.insert(block.clone());
         }
         if gap {
-            seed_uncached_block::<H>(&context.child("seed"), PREFIX, &chain[10].0).await;
+            let seed = context.child("seed");
+            seed_uncached_block::<H>(&seed, PREFIX, &chain[10].0).await;
         } else {
             buffer.insert(chain[11].0.clone());
         }
