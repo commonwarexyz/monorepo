@@ -17,15 +17,15 @@ use crate::{
 };
 use commonware_codec::Decode;
 use commonware_cryptography::{Digest, Hasher, PublicKey};
-use commonware_cryptography_wots_c::consensus::EpochConfig;
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_p2p::Receiver;
 
-impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     /// Collects dependencies after structural checks. The engine must still
     /// verify the artifact after resolving these IDs.
     pub fn references<H: Hasher>(
         &self,
-        artifact: &Artifact<Scheme<P, E>, H::Digest>,
+        artifact: &Artifact<Scheme<P, E, V>, H::Digest>,
     ) -> Result<References, Error> {
         let extracted = self
             .artifact_checks::<H, _>(artifact, &[])
@@ -103,7 +103,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
                         .pipeline_window() as usize,
                 )
             });
-        ClosingReport::<Scheme<P, E>, D>::read_chains(
+        ClosingReport::<Scheme<P, E, V>, D>::read_chains(
             &mut bytes.clone(),
             cfg,
             windows,
@@ -123,15 +123,15 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
     /// frames wait. Outgoing frames and the resolver protocol keep their codecs.
     pub fn with_refresh<H: Hasher, Sn, R: Receiver<Name = P>>(
         &self,
-        mailbox: &Mailbox<P, E>,
+        mailbox: &Mailbox<P, E, V>,
         planes: Planes<Sn, R>,
-    ) -> Result<Planes<Sn, Gate<R, E>>, Error> {
+    ) -> Result<Planes<Sn, Gate<R, E, V>>, Error> {
         if !std::sync::Arc::ptr_eq(self.ordinary().catalog(), mailbox.catalog()) {
             return Err(Error::Config);
         }
         let cfg = self.codec_config();
         let sizes = cfg
-            .encoded_bounds::<Scheme<P, E>, H::Digest>()
+            .encoded_bounds::<Scheme<P, E, V>, H::Digest>()
             .ok_or(Error::Config)?;
         let epoch = self.parameters.epoch();
         let envelope = move |max_frame_bytes| EnvelopeConfig {
@@ -148,7 +148,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             data: (
                 planes.data.0,
                 mailbox.gate(planes.data.1, move |bytes| {
-                    let m = Envelope::<DataMessage<Scheme<P, E>, H::Digest>>::decode_cfg(
+                    let m = Envelope::<DataMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_data_frame_bytes()),
                     )
@@ -159,7 +159,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             consensus: (
                 planes.consensus.0,
                 mailbox.gate(planes.consensus.1, move |bytes| {
-                    let m = Envelope::<ConsensusMessage<Scheme<P, E>, H::Digest>>::decode_cfg(
+                    let m = Envelope::<ConsensusMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_consensus_frame_bytes()),
                     )
@@ -176,7 +176,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             certificates: (
                 planes.certificates.0,
                 mailbox.gate(planes.certificates.1, move |bytes| {
-                    let m = Envelope::<CertificateMessage<Scheme<P, E>, H::Digest>>::decode_cfg(
+                    let m = Envelope::<CertificateMessage<Scheme<P, E, V>, H::Digest>>::decode_cfg(
                         bytes,
                         &envelope(sizes.max_certificate_frame_bytes()),
                     )
@@ -195,12 +195,12 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
                     }
                     let mut refs = References::default();
                     if let Ok(proof) =
-                        ViewProof::<Scheme<P, E>, H::Digest>::decode_cfg(value.clone(), &cfg)
+                        ViewProof::<Scheme<P, E, V>, H::Digest>::decode_cfg(value.clone(), &cfg)
                     {
                         refs = public.references::<H>(&proof.into_artifact())?;
                     }
                     if let Ok(cert) =
-                        DaCertificate::<Scheme<P, E>, H::Digest>::decode_cfg(value, &cfg)
+                        DaCertificate::<Scheme<P, E, V>, H::Digest>::decode_cfg(value, &cfg)
                     {
                         refs.certificate(cert.certificate())?;
                     }

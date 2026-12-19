@@ -1,10 +1,30 @@
 //! Refreshable hash-based voting keys shared by Simplex and Multimmit.
 //!
 //! A committee binds each member to an SLH-DSA-SHA2-128s authority and an
-//! initial BLAKE3 WOTS+C W512 forest. Changing the WOTS+C suite requires
-//! fresh signing material and a new registration at an epoch boundary.
+//! initial WOTS+C forest. The committee selects one hash family, chain profile
+//! and forest geometry per epoch. Changing any of them requires fresh signing
+//! material and a new registration at an epoch boundary.
 //! Each subsequent forest has an independently authenticated manifest. Signatures
 //! name the exact manifest, so verification does not depend on announcement order.
+//!
+//! # Selecting a variant
+//!
+//! The final type parameter of both schemes selects a WOTS+C variant. It
+//! defaults to BLAKE3 with W256Balanced. Supply the same variant to [Initial]
+//! when provisioning the signer. The registration determines the types of the
+//! [Catalog], [Actor] and [Mailbox] through inference.
+//!
+//! ```
+//! use commonware_consensus::{multimmit, simplex, wots_c::Initial};
+//! use commonware_cryptography_wots_c::{
+//!     WotsCSha256W512, consensus::Epoch2p23Roots16384,
+//! };
+//!
+//! type Geometry = Epoch2p23Roots16384;
+//! type Keys = Initial<Geometry, WotsCSha256W512>;
+//! type Multimmit<P> = multimmit::scheme::wots_c::Scheme<P, Geometry, WotsCSha256W512>;
+//! type Simplex<P> = simplex::scheme::wots_c::refresh::Scheme<P, Geometry, WotsCSha256W512>;
+//! ```
 //!
 //! # Lifecycle
 //!
@@ -47,10 +67,12 @@
 //!
 //! # Capacity
 //!
-//! The Multimmit profile uses 16,384 roots with 512 leaves each. Its updated
-//! signatures occupy 420 bytes and a manifest occupies 270,057 bytes.
-//! An active forest and its replacement together cache at most 256 MiB of
-//! public leaves, plus root lists, current paths and worker scratch. Recovery
+//! With the defaults, Multimmit uses 16,384 roots with 512 leaves each. Its signatures
+//! occupy 452 bytes and a manifest occupies 270,057 bytes. The Simplex profile
+//! uses 64 roots with 2,048 leaves each and 484-byte signatures.
+//! Each forest caches up to `E::SLOTS * V::N` bytes of public leaves. The
+//! default active and standby Multimmit forests together use up to 256 MiB
+//! for leaves, plus root lists, current paths and worker scratch. Recovery
 //! rebuilds one subtree, then prepares the remaining pages in the background.
 //! [Initial::provision] and [Actor::open] accept a parallel strategy for
 //! subtree generation. A dedicated local worker pool can prepare the next
@@ -85,7 +107,7 @@ pub use catalog::{Catalog, Protocol, Registration};
 use commonware_cryptography::{Secret, sha256::Digest};
 use commonware_cryptography_slh_dsa::{self as slh, SlhDsaSha2_128s};
 use commonware_cryptography_wots_c::{
-    SEED_LEN, WotsCBlake3W512,
+    SEED_LEN, WotsCBlake3W256Balanced,
     consensus::{EpochRoots, refresh::Forest},
 };
 pub use gate::{Gate, Preflight, References, both};
@@ -100,9 +122,11 @@ pub type AuthorityKey = slh::PublicKey<SlhDsaSha2_128s>;
 /// Hash of the canonical descriptor, independent of the SLH signature bytes.
 pub type ForestId = Digest;
 
-type Wots = WotsCBlake3W512;
-type Roots<E> = EpochRoots<Wots, E>;
-type Tree<E> = Forest<Wots, E>;
+/// Default WOTS+C variant for both refreshable consensus schemes.
+pub type DefaultVariant = WotsCBlake3W256Balanced;
+
+type Roots<E, V> = EpochRoots<V, E>;
+type Tree<E, V> = Forest<V, E>;
 type Seed = Secret<[u8; SEED_LEN]>;
 type Proof = slh::Signature<SlhDsaSha2_128s>;
 

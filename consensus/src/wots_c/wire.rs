@@ -1,12 +1,15 @@
 //! Fixed-width signature envelopes and independently verifiable forest descriptors.
 
-use super::{Authority, ForestId, Proof, Roots, Wots};
+use super::{Authority, ForestId, Proof, Roots};
 use bytes::BufMut;
 use commonware_codec::{
     Buf, Encode, EncodeSize, Error, FixedSize, Read, ReadExt, Write, util::read_fixed_vec,
 };
 use commonware_cryptography::{Hasher, Sha256, Signer, certificate::Signers};
-use commonware_cryptography_wots_c::consensus::{EpochConfig, VoteSignature};
+use commonware_cryptography_wots_c::{
+    Variant,
+    consensus::{EpochConfig, VoteSignature},
+};
 use commonware_utils::Participant;
 use std::sync::Arc;
 
@@ -16,19 +19,19 @@ const VERSION: u8 = 1;
 
 /// Signed replacement roots for a single member of an authenticated roster.
 #[derive(Clone, Debug)]
-pub struct Manifest<E: EpochConfig> {
+pub struct Manifest<E: EpochConfig, V: Variant = super::DefaultVariant> {
     pub(super) context: ForestId,
     pub(super) issuer: Participant,
     pub(super) serial: u32,
-    pub(super) roots: Arc<Roots<E>>,
+    pub(super) roots: Arc<Roots<E, V>>,
     pub(super) signature: Proof,
 }
 
-pub(super) fn forest_id<E: EpochConfig>(
+pub(super) fn forest_id<E: EpochConfig, V: Variant>(
     context: ForestId,
     issuer: Participant,
     serial: u32,
-    roots: &Roots<E>,
+    roots: &Roots<E, V>,
 ) -> ForestId {
     Sha256::hash(&[
         ID,
@@ -40,13 +43,13 @@ pub(super) fn forest_id<E: EpochConfig>(
     ])
 }
 
-impl<E: EpochConfig> Manifest<E> {
+impl<E: EpochConfig, V: Variant> Manifest<E, V> {
     pub(super) fn sign(
         authority: &Authority,
         context: ForestId,
         issuer: Participant,
         serial: u32,
-        roots: Arc<Roots<E>>,
+        roots: Arc<Roots<E, V>>,
     ) -> Self {
         let id = forest_id(context, issuer, serial, &roots);
         Self {
@@ -74,11 +77,11 @@ impl<E: EpochConfig> Manifest<E> {
     }
 }
 
-impl<E: EpochConfig> FixedSize for Manifest<E> {
-    const SIZE: usize = 1 + ForestId::SIZE + 2 * u32::SIZE + Roots::<E>::SIZE + Proof::SIZE;
+impl<E: EpochConfig, V: Variant> FixedSize for Manifest<E, V> {
+    const SIZE: usize = 1 + ForestId::SIZE + 2 * u32::SIZE + Roots::<E, V>::SIZE + Proof::SIZE;
 }
 
-impl<E: EpochConfig> Write for Manifest<E> {
+impl<E: EpochConfig, V: Variant> Write for Manifest<E, V> {
     fn write(&self, out: &mut impl BufMut) {
         VERSION.write(out);
         self.context.write(out);
@@ -89,7 +92,7 @@ impl<E: EpochConfig> Write for Manifest<E> {
     }
 }
 
-impl<E: EpochConfig> Read for Manifest<E> {
+impl<E: EpochConfig, V: Variant> Read for Manifest<E, V> {
     type Cfg = ();
     fn read_cfg(input: &mut impl Buf, _: &()) -> Result<Self, Error> {
         if u8::read(input)? != VERSION {
@@ -116,22 +119,22 @@ impl<E: EpochConfig> Read for Manifest<E> {
 
 /// A 32-byte forest reference followed by a fixed-tree signature.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Signature<E: EpochConfig> {
+pub struct Signature<E: EpochConfig, V: Variant = super::DefaultVariant> {
     /// The authenticated forest used by the issuer.
     pub forest: ForestId,
     /// The original one-time signature and authentication path.
-    pub vote: VoteSignature<Wots, E>,
+    pub vote: VoteSignature<V, E>,
 }
-impl<E: EpochConfig> FixedSize for Signature<E> {
-    const SIZE: usize = ForestId::SIZE + VoteSignature::<Wots, E>::SIZE;
+impl<E: EpochConfig, V: Variant> FixedSize for Signature<E, V> {
+    const SIZE: usize = ForestId::SIZE + VoteSignature::<V, E>::SIZE;
 }
-impl<E: EpochConfig> Write for Signature<E> {
+impl<E: EpochConfig, V: Variant> Write for Signature<E, V> {
     fn write(&self, out: &mut impl BufMut) {
         self.forest.write(out);
         self.vote.write(out);
     }
 }
-impl<E: EpochConfig> Read for Signature<E> {
+impl<E: EpochConfig, V: Variant> Read for Signature<E, V> {
     type Cfg = ();
     fn read_cfg(input: &mut impl Buf, _: &()) -> Result<Self, Error> {
         Ok(Self {
@@ -143,18 +146,18 @@ impl<E: EpochConfig> Read for Signature<E> {
 
 /// A signer bitmap and exactly one signature per set bit, in ascending roster order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Certificate<E: EpochConfig> {
+pub struct Certificate<E: EpochConfig, V: Variant = super::DefaultVariant> {
     /// Signers in the registered committee.
     pub signers: Signers,
     /// Each signature selects its own forest.
-    pub signatures: Vec<Signature<E>>,
+    pub signatures: Vec<Signature<E, V>>,
 }
-impl<E: EpochConfig> EncodeSize for Certificate<E> {
+impl<E: EpochConfig, V: Variant> EncodeSize for Certificate<E, V> {
     fn encode_size(&self) -> usize {
-        self.signers.encode_size() + self.signatures.len() * Signature::<E>::SIZE
+        self.signers.encode_size() + self.signatures.len() * Signature::<E, V>::SIZE
     }
 }
-impl<E: EpochConfig> Write for Certificate<E> {
+impl<E: EpochConfig, V: Variant> Write for Certificate<E, V> {
     fn write(&self, out: &mut impl BufMut) {
         self.signers.write(out);
         for signature in &self.signatures {
@@ -162,7 +165,7 @@ impl<E: EpochConfig> Write for Certificate<E> {
         }
     }
 }
-impl<E: EpochConfig> Read for Certificate<E> {
+impl<E: EpochConfig, V: Variant> Read for Certificate<E, V> {
     type Cfg = usize;
     fn read_cfg(input: &mut impl Buf, max: &usize) -> Result<Self, Error> {
         let signers = Signers::read_cfg(input, max)?;

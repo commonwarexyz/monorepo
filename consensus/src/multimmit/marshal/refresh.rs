@@ -17,11 +17,11 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{Decode, DecodeExt, RangeCfg, ReadExt};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
-use commonware_cryptography_wots_c::consensus::EpochConfig;
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_utils::sequence::U64;
 use std::sync::Arc;
 
-impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     /// Collect the exact public evidence for this origin's producer envelopes.
     /// Call on each retained origin verifier, including for repeated carries.
     /// Send the descriptors alongside the envelopes and install them before
@@ -29,7 +29,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
     pub fn sealed_manifests<D: Digest>(
         &self,
         seal: &Sealed<D>,
-    ) -> Result<Vec<Arc<Manifest<E>>>, Error> {
+    ) -> Result<Vec<Arc<Manifest<E, V>>>, Error> {
         let mut refs = References::default();
         for bytes in seal.signed_blocks() {
             let epoch =
@@ -37,7 +37,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             if epoch != self.epoch() {
                 continue;
             }
-            let block = SignedTransactionBlock::<Scheme<P, E>, D>::decode(bytes.clone())
+            let block = SignedTransactionBlock::<Scheme<P, E, V>, D>::decode(bytes.clone())
                 .map_err(|_| Error::Invalid)?;
             refs.attestation(block.attestation())?;
         }
@@ -48,13 +48,13 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
     /// segment's resolver. Block and tip-record responses pass through.
     pub fn marshal_preflight<H: Hasher>(
         &self,
-        mailbox: &Mailbox<P, E>,
+        mailbox: &Mailbox<P, E, V>,
     ) -> Result<Preflight<P, Key<H::Digest>>, Error> {
         let scheme = self.public_for(mailbox)?;
         let mailbox = mailbox.clone();
         let codec = scheme.codec_config();
         let max = codec
-            .max_proof_bytes::<Scheme<P, E>, H::Digest>()
+            .max_proof_bytes::<Scheme<P, E, V>, H::Digest>()
             .ok_or(Error::Config)?
             .get();
         Ok(Box::new(
@@ -66,7 +66,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
                     Key::Blocks { .. } | Key::Records { .. } => return None,
                     Key::Proofs { .. } => {
                         let proof =
-                            Proof::<Scheme<P, E>, H::Digest>::decode_cfg(value.clone(), &codec)
+                            Proof::<Scheme<P, E, V>, H::Digest>::decode_cfg(value.clone(), &codec)
                                 .ok()?;
                         if !proof.matches_history::<H>() {
                             return None;
@@ -85,7 +85,7 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
         ))
     }
 
-    fn public_for(&self, mailbox: &Mailbox<P, E>) -> Result<Self, Error> {
+    fn public_for(&self, mailbox: &Mailbox<P, E, V>) -> Result<Self, Error> {
         if !Arc::ptr_eq(self.ordinary().catalog(), mailbox.catalog()) {
             return Err(Error::Config);
         }
@@ -93,9 +93,14 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
     }
 }
 
-impl<H: Hasher, P: PublicKey, E: EpochConfig, N: Suite> Request<'_, H, Scheme<P, E>, N> {
+impl<H: Hasher, P: PublicKey, E: EpochConfig, V: Variant, N: Suite>
+    Request<'_, H, Scheme<P, E, V>, N>
+{
     /// Resolve the closing L-QC under the outgoing committee.
-    pub fn closing_preflight(&self, mailbox: &Mailbox<P, E>) -> Result<Preflight<P, U64>, Error> {
+    pub fn closing_preflight(
+        &self,
+        mailbox: &Mailbox<P, E, V>,
+    ) -> Result<Preflight<P, U64>, Error> {
         let scheme = self.current.public_for(mailbox)?;
         let closing = self.closing_limit;
         let witness = self.witness_limit;
@@ -112,10 +117,15 @@ impl<H: Hasher, P: PublicKey, E: EpochConfig, N: Suite> Request<'_, H, Scheme<P,
     }
 }
 
-impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig> Request<'_, H, S, Scheme<P, E>> {
+impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig, V: Variant>
+    Request<'_, H, S, Scheme<P, E, V>>
+{
     /// Decode with the successor parameters derived by this request, even
     /// before the returning node has opened the successor epoch.
-    pub fn witness_preflight(&self, mailbox: &Mailbox<P, E>) -> Result<Preflight<P, U64>, Error> {
+    pub fn witness_preflight(
+        &self,
+        mailbox: &Mailbox<P, E, V>,
+    ) -> Result<Preflight<P, U64>, Error> {
         let scheme = self.next.public_for(mailbox)?;
         let closing = self.closing_limit;
         let witness = self.witness_limit;

@@ -2,11 +2,11 @@
 //! metadata sync. Private signing can therefore run independently of an engine's
 //! journal, including speculative work whose result is never exposed.
 
-use super::{Authority, Catalog, Error, ForestId, Manifest, Registration, Seed, Tree, Wots};
+use super::{Authority, Catalog, Error, ForestId, Manifest, Registration, Seed, Tree};
 use commonware_codec::{Buf, EncodeSize, Error as CodecError, FixedSize, Read, ReadExt, Write};
 use commonware_cryptography::{PublicKey, Secret, Signer};
 use commonware_cryptography_wots_c::{
-    Label, SEED_LEN,
+    Label, SEED_LEN, Variant,
     consensus::{EpochConfig, refresh::Permit},
 };
 use commonware_parallel::Strategy;
@@ -20,12 +20,12 @@ use rand_core::CryptoRng;
 use std::sync::Arc;
 
 /// Fresh secret material for a single registration. Consumed at first open.
-pub struct Initial<E: EpochConfig> {
+pub struct Initial<E: EpochConfig, V: Variant = super::DefaultVariant> {
     seed: Seed,
-    tree: Tree<E>,
+    tree: Tree<E, V>,
 }
 
-impl<E: EpochConfig> Initial<E> {
+impl<E: EpochConfig, V: Variant> Initial<E, V> {
     /// Persists the initial secret before returning its registration material.
     /// Repeat with the same authority after a crash before activation. Once
     /// activated, only the lease recovery path can reopen this partition.
@@ -35,7 +35,7 @@ impl<E: EpochConfig> Initial<E> {
         authority: &Authority,
         strategy: impl Strategy,
     ) -> Result<Self, Error> {
-        let store = private_store::<C, E>(&context, config).await?;
+        let store = private_store::<C, E, V>(&context, config).await?;
         match store.get(&Unit) {
             None => {
                 let initial = context
@@ -73,7 +73,7 @@ impl<E: EpochConfig> Initial<E> {
     }
 
     /// The application authenticates this public registration in its roster.
-    pub fn registration(&self, authority: &Authority) -> Registration<E> {
+    pub fn registration(&self, authority: &Authority) -> Registration<E, V> {
         Registration {
             authority: authority.public_key(),
             roots: self.tree.roots().clone(),
@@ -138,12 +138,12 @@ impl Read for Cursor {
 // The pending registration and the first lease share a single atomic
 // record. A crash can never leave an independently reusable seed file.
 #[derive(Clone)]
-enum Private<E: EpochConfig> {
-    Registered(Seed, Registration<E>),
+enum Private<E: EpochConfig, V: Variant> {
+    Registered(Seed, Registration<E, V>),
     Active(Cursor),
 }
 
-impl<E: EpochConfig> Write for Private<E> {
+impl<E: EpochConfig, V: Variant> Write for Private<E, V> {
     fn write(&self, out: &mut impl bytes::BufMut) {
         match self {
             Self::Registered(seed, entry) => {
@@ -159,16 +159,16 @@ impl<E: EpochConfig> Write for Private<E> {
     }
 }
 
-impl<E: EpochConfig> EncodeSize for Private<E> {
+impl<E: EpochConfig, V: Variant> EncodeSize for Private<E, V> {
     fn encode_size(&self) -> usize {
         1 + match self {
-            Self::Registered(..) => SEED_LEN + Registration::<E>::SIZE,
+            Self::Registered(..) => SEED_LEN + Registration::<E, V>::SIZE,
             Self::Active(cursor) => cursor.encode_size(),
         }
     }
 }
 
-impl<E: EpochConfig> Read for Private<E> {
+impl<E: EpochConfig, V: Variant> Read for Private<E, V> {
     type Cfg = ();
     fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         match u8::read(reader)? {
@@ -185,10 +185,10 @@ impl<E: EpochConfig> Read for Private<E> {
     }
 }
 
-async fn private_store<C: Context, E: EpochConfig>(
+async fn private_store<C: Context, E: EpochConfig, V: Variant>(
     context: &C,
     config: &super::Config,
-) -> Result<Metadata<C, Unit, Private<E>>, Error> {
+) -> Result<Metadata<C, Unit, Private<E, V>>, Error> {
     if config.partition.is_empty() {
         return Err(Error::Config);
     }
@@ -202,12 +202,12 @@ async fn private_store<C: Context, E: EpochConfig>(
     .await?)
 }
 
-async fn restore<C: Context + Spawner, E: EpochConfig>(
+async fn restore<C: Context + Spawner, E: EpochConfig, V: Variant>(
     context: &C,
     seed: Seed,
-    roots: Arc<super::Roots<E>>,
+    roots: Arc<super::Roots<E, V>>,
     next: usize,
-) -> Result<Tree<E>, Error> {
+) -> Result<Tree<E, V>, Error> {
     context
         .child("restore")
         .shared(true)
@@ -217,11 +217,11 @@ async fn restore<C: Context + Spawner, E: EpochConfig>(
         .ok_or(Error::Fenced)
 }
 
-pub(super) type Key<E> = (ForestId, Permit<Wots, E>);
+pub(super) type Key<E, V> = (ForestId, Permit<V, E>);
 
-struct Active<E: EpochConfig> {
+struct Active<E: EpochConfig, V: Variant> {
     id: ForestId,
-    tree: Tree<E>,
+    tree: Tree<E, V>,
     end: usize,
     reserve: usize,
     low: usize,
@@ -229,14 +229,14 @@ struct Active<E: EpochConfig> {
     stopped: bool,
 }
 
-pub(crate) struct Issuer<E: EpochConfig> {
+pub(crate) struct Issuer<E: EpochConfig, V: Variant> {
     pub(super) owner: Participant,
-    active: Mutex<Active<E>>,
+    active: Mutex<Active<E, V>>,
     refill: watch::Sender<()>,
     progress: watch::Receiver<()>,
 }
 
-impl<E: EpochConfig> Issuer<E> {
+impl<E: EpochConfig, V: Variant> Issuer<E, V> {
     // A journal entry may refer to any earlier generation. Never move the
     // local cursor based on an untrusted peer signature.
     pub(crate) fn issued(&self, id: ForestId, slot: u32) -> bool {
@@ -247,7 +247,11 @@ impl<E: EpochConfig> Issuer<E> {
         active.retired.get(&id).is_some_and(|end| slot < *end)
     }
 
-    pub(crate) fn take(&self, count: usize, control: bool) -> Result<Option<Vec<Key<E>>>, Error> {
+    pub(crate) fn take(
+        &self,
+        count: usize,
+        control: bool,
+    ) -> Result<Option<Vec<Key<E, V>>>, Error> {
         let mut active = self.active.lock();
         if active.stopped || self.refill.is_closed() {
             return Err(Error::Closed);
@@ -281,7 +285,11 @@ impl<E: EpochConfig> Issuer<E> {
         Ok(Some(permits))
     }
 
-    pub(crate) async fn reserve(&self, count: usize, control: bool) -> Result<Vec<Key<E>>, Error> {
+    pub(crate) async fn reserve(
+        &self,
+        count: usize,
+        control: bool,
+    ) -> Result<Vec<Key<E, V>>, Error> {
         // One authorized job can span a forest boundary. Acquire all
         // its keys before releasing the job, including on outbox replay.
         let mut progress = self.progress.clone();
@@ -322,28 +330,28 @@ impl<E: EpochConfig> Issuer<E> {
 }
 
 /// Signing capability for one voter. Consumed when constructing the role handles.
-pub struct Session<P: PublicKey, E: EpochConfig> {
-    pub(crate) catalog: Arc<Catalog<P, E>>,
-    pub(super) issuer: Arc<Issuer<E>>,
+pub struct Session<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVariant> {
+    pub(crate) catalog: Arc<Catalog<P, E, V>>,
+    pub(super) issuer: Arc<Issuer<E, V>>,
 }
 
-pub(super) struct Writer<C: Context, E: EpochConfig> {
-    state: Metadata<C, Unit, Private<E>>,
-    issuer: Arc<Issuer<E>>,
+pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
+    state: Metadata<C, Unit, Private<E, V>>,
+    issuer: Arc<Issuer<E, V>>,
     authority: Authority,
     refill: watch::Receiver<()>,
     progress: watch::Sender<()>,
     lease: usize,
 }
 
-impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
+impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, V> {
     pub(super) async fn open<P: PublicKey>(
         context: C,
         config: &super::Config,
-        catalog: Arc<Catalog<P, E>>,
+        catalog: Arc<Catalog<P, E, V>>,
         authority: Authority,
-        initial: Option<Initial<E>>,
-    ) -> Result<(Self, Session<P, E>), Error> {
+        initial: Option<Initial<E, V>>,
+    ) -> Result<(Self, Session<P, E, V>), Error> {
         let key = authority.public_key();
         let index = catalog
             .keys
@@ -351,7 +359,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
             .position(|r| r.authority == key)
             .ok_or(Error::Config)?;
         let owner = Participant::from_usize(index);
-        let store = private_store::<C, E>(&context, config).await?;
+        let store = private_store::<C, E, V>(&context, config).await?;
         let private = store.get(&Unit);
         let initial = match (private, initial) {
             (Some(Private::Registered(seed, entry)), None) if *entry == catalog.keys[index] => {
@@ -454,7 +462,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
     pub(super) async fn run(
         mut self,
         context: C,
-        mailbox: super::actor::Publisher<E>,
+        mailbox: super::actor::Publisher<E, V>,
         strategy: impl Strategy,
     ) -> Result<(), Error> {
         let mut standby = None;
@@ -494,7 +502,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                         progress.send_replace(());
                         batch = 64;
                     }
-                    let initial = Initial::<E>::generate(&mut rng, &strategy);
+                    let initial = Initial::<E, V>::generate(&mut rng, &strategy);
                     let manifest = Manifest::sign(
                         &authority,
                         binding,

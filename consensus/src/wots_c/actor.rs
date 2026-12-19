@@ -6,7 +6,11 @@ use bytes::Buf as _;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
 use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt};
 use commonware_cryptography::PublicKey;
-use commonware_cryptography_wots_c::consensus::EpochConfig;
+use commonware_cryptography_wots_c::{
+    Variant,
+    consensus::{EpochConfig, suite_id},
+};
+use commonware_formatting::hex;
 use commonware_macros::select;
 use commonware_p2p::{Receiver, Recipients, Sender};
 use commonware_parallel::Strategy;
@@ -58,12 +62,12 @@ const FOUND: u8 = 1;
 const ANNOUNCE: u8 = 2;
 
 type Reply = oneshot::Sender<Result<(), Error>>;
-type Prepared<E> = commonware_utils::channel::mpsc::Receiver<(Manifest<E>, Reply)>;
-enum Message<P: PublicKey, E: EpochConfig> {
+type Prepared<E, V> = commonware_utils::channel::mpsc::Receiver<(Manifest<E, V>, Reply)>;
+enum Message<P: PublicKey, E: EpochConfig, V: Variant> {
     Ensure(P, Participant, ForestId, Reply),
-    Install(Box<Manifest<E>>, Reply),
+    Install(Box<Manifest<E, V>>, Reply),
 }
-impl<P: PublicKey, E: EpochConfig> UnreliablePolicy for Message<P, E> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> UnreliablePolicy for Message<P, E, V> {
     type Overflow = VecDeque<Self>;
     fn handle(_: &mut Self::Overflow, _: Self) -> bool {
         false
@@ -72,19 +76,19 @@ impl<P: PublicKey, E: EpochConfig> UnreliablePolicy for Message<P, E> {
 
 /// Bounded access to the public archive. Clones have no private signing rights.
 #[derive(Clone)]
-pub struct Mailbox<P: PublicKey, E: EpochConfig> {
-    sender: mailbox::UnreliableSender<Message<P, E>>,
-    pub(super) catalog: Arc<Catalog<P, E>>,
+pub struct Mailbox<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVariant> {
+    sender: mailbox::UnreliableSender<Message<P, E, V>>,
+    pub(super) catalog: Arc<Catalog<P, E, V>>,
     pub(super) parallelism: usize,
 }
 
-impl<P: PublicKey, E: EpochConfig> Mailbox<P, E> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// The local verifier's authenticated inventory.
-    pub const fn catalog(&self) -> &Arc<Catalog<P, E>> {
+    pub const fn catalog(&self) -> &Arc<Catalog<P, E, V>> {
         &self.catalog
     }
 
-    async fn request(&self, make: impl FnOnce(Reply) -> Message<P, E>) -> Result<(), Error> {
+    async fn request(&self, make: impl FnOnce(Reply) -> Message<P, E, V>) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         if !self.sender.enqueue(make(tx)).accepted() {
             return Err(Error::Busy);
@@ -106,17 +110,17 @@ impl<P: PublicKey, E: EpochConfig> Mailbox<P, E> {
     }
 
     /// Validates and syncs an imported manifest before the caller exposes its object.
-    pub async fn install(&self, manifest: Manifest<E>) -> Result<(), Error> {
+    pub async fn install(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
         self.request(|tx| Message::Install(Box::new(manifest), tx))
             .await
     }
 }
 
-pub(super) struct Publisher<E: EpochConfig>(
-    commonware_utils::channel::mpsc::Sender<(Manifest<E>, Reply)>,
+pub(super) struct Publisher<E: EpochConfig, V: Variant>(
+    commonware_utils::channel::mpsc::Sender<(Manifest<E, V>, Reply)>,
 );
-impl<E: EpochConfig> Publisher<E> {
-    pub(super) async fn publish(&self, manifest: Manifest<E>) -> Result<(), Error> {
+impl<E: EpochConfig, V: Variant> Publisher<E, V> {
+    pub(super) async fn publish(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
         self.0
             .send((manifest, tx))
@@ -162,31 +166,37 @@ struct Pending {
 /// Start before the engine. Keep the public archive available for the entire
 /// lifetime of every dependent object. A read-only archive needs only the
 /// authenticated roster, the public partition and the network.
-pub struct Actor<C: Context, P: PublicKey, E: EpochConfig, T: Strategy> {
+pub struct Actor<
+    C: Context,
+    P: PublicKey,
+    E: EpochConfig,
+    T: Strategy,
+    V: Variant = super::DefaultVariant,
+> {
     context: C,
     config: Config,
-    mailbox: Mailbox<P, E>,
-    inbox: mailbox::UnreliableReceiver<Message<P, E>>,
-    public: fixed::Journal<C, Manifest<E>>,
-    writer: Option<Writer<C, E>>,
+    mailbox: Mailbox<P, E, V>,
+    inbox: mailbox::UnreliableReceiver<Message<P, E, V>>,
+    public: fixed::Journal<C, Manifest<E, V>>,
+    writer: Option<Writer<C, E, V>>,
     strategy: T,
     pending: BTreeMap<(P, ForestId), Pending>,
     waiting: usize,
     budgets: Vec<Budget>,
-    previews: BTreeMap<Participant, (ForestId, Manifest<E>)>,
+    previews: BTreeMap<Participant, (ForestId, Manifest<E, V>)>,
 }
 
-impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy>
-    Actor<C, P, E, T>
+impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy, V: Variant>
+    Actor<C, P, E, T, V>
 {
     /// Opens and authenticates retained public material. Call [Self::signer]
     /// once for a validator, or start directly as an archive.
     pub async fn open(
         context: C,
         config: Config,
-        catalog: Arc<Catalog<P, E>>,
+        catalog: Arc<Catalog<P, E, V>>,
         strategy: T,
-    ) -> Result<(Self, Mailbox<P, E>), Error> {
+    ) -> Result<(Self, Mailbox<P, E, V>), Error> {
         if config.partition.is_empty()
             || config.retry.is_zero()
             || config.interval.is_zero()
@@ -197,12 +207,17 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             return Err(Error::Config);
         }
         catalog.bind()?;
-        // Each record is large. Appending a new descriptor must not rewrite
-        // the preceding root lists. Rebuild the verified index before serving.
-        let public = fixed::Journal::<_, Manifest<E>>::init(
+        // Fixed journal recovery can truncate a partial record. Isolate suites
+        // before opening it, since their root lists can have different widths.
+        // The private lease partition stays shared to fence a change of suite.
+        let public = fixed::Journal::<_, Manifest<E, V>>::init(
             context.child("manifests"),
             fixed::Config {
-                partition: format!("{}_wots_public", config.partition),
+                partition: format!(
+                    "{}_wots_public_{}",
+                    config.partition,
+                    hex(&suite_id::<V, E>())
+                ),
                 items_per_blob: NZU64!(256),
                 page_cache: CacheRef::new(paged::page_size(4096), NZUsize!(32)),
                 write_buffer: NZUsize!(262144),
@@ -252,8 +267,8 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     pub async fn signer(
         mut self,
         authority: Authority,
-        initial: Option<Initial<E>>,
-    ) -> Result<(Self, Session<P, E>), Error> {
+        initial: Option<Initial<E, V>>,
+    ) -> Result<(Self, Session<P, E, V>), Error> {
         if self.writer.is_some() {
             return Err(Error::Fenced);
         }
@@ -302,7 +317,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
 
     fn supervise<F>(
         mut self,
-        run: impl FnOnce(Self, Prepared<E>) -> F + Send + 'static,
+        run: impl FnOnce(Self, Prepared<E, V>) -> F + Send + 'static,
     ) -> Handle<Result<(), Error>>
     where
         F: Future<Output = Result<(), Error>> + Send + 'static,
@@ -330,7 +345,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         })
     }
 
-    async fn retain(mut self, id: ForestId, manifest: Manifest<E>) -> Result<Self, Error> {
+    async fn retain(mut self, id: ForestId, manifest: Manifest<E, V>) -> Result<Self, Error> {
         if self.mailbox.catalog.manifest(id).is_none() {
             let (journal, _) = self.public.append(&manifest).await?;
             self.public = journal.sync().await?;
@@ -343,7 +358,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     async fn run(
         mut self,
         (mut sender, mut receiver): (impl Sender<Name = P>, impl Receiver<Name = P>),
-        mut prepared: Prepared<E>,
+        mut prepared: Prepared<E, V>,
     ) -> Result<(), Error> {
         loop {
             let next = self.pending.values().map(|p| p.deadline).min();
@@ -380,7 +395,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         }
     }
 
-    async fn handle(mut self, message: Message<P, E>) -> Result<Self, Error> {
+    async fn handle(mut self, message: Message<P, E, V>) -> Result<Self, Error> {
         match message {
             Message::Install(manifest, reply) => {
                 let id = manifest.id();
@@ -467,8 +482,8 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     );
                 }
             }
-            FOUND | ANNOUNCE if bytes.remaining() == Manifest::<E>::SIZE => {
-                let Ok(manifest) = Manifest::<E>::decode(bytes) else {
+            FOUND | ANNOUNCE if bytes.remaining() == Manifest::<E, V>::SIZE => {
+                let Ok(manifest) = Manifest::<E, V>::decode(bytes) else {
                     return Ok(self);
                 };
                 let id = manifest.id();

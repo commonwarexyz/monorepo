@@ -3,11 +3,11 @@
 use super::{AuthorityKey, Certificate, Manifest, Proof, Registration, Roots, Signature};
 use arbitrary::{Arbitrary, Result, Unstructured};
 use commonware_cryptography::certificate::Signers;
-use commonware_cryptography_wots_c::consensus::EpochConfig;
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_utils::Participant;
 use std::sync::Arc;
 
-impl<E: EpochConfig> Arbitrary<'_> for Registration<E> {
+impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Registration<E, V> {
     fn arbitrary(u: &mut Unstructured<'_>) -> Result<Self> {
         Ok(Self {
             authority: AuthorityKey::arbitrary(u)?,
@@ -16,7 +16,7 @@ impl<E: EpochConfig> Arbitrary<'_> for Registration<E> {
     }
 }
 
-impl<E: EpochConfig> Arbitrary<'_> for Manifest<E> {
+impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Manifest<E, V> {
     fn arbitrary(u: &mut Unstructured<'_>) -> Result<Self> {
         Ok(Self {
             context: u.arbitrary()?,
@@ -28,7 +28,7 @@ impl<E: EpochConfig> Arbitrary<'_> for Manifest<E> {
     }
 }
 
-impl<E: EpochConfig> Arbitrary<'_> for Signature<E> {
+impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Signature<E, V> {
     fn arbitrary(u: &mut Unstructured<'_>) -> Result<Self> {
         Ok(Self {
             forest: u.arbitrary()?,
@@ -37,7 +37,7 @@ impl<E: EpochConfig> Arbitrary<'_> for Signature<E> {
     }
 }
 
-impl<E: EpochConfig> Arbitrary<'_> for Certificate<E> {
+impl<E: EpochConfig, V: Variant> Arbitrary<'_> for Certificate<E, V> {
     fn arbitrary(u: &mut Unstructured<'_>) -> Result<Self> {
         let n = u.int_in_range(1..=16)?;
         let mask = u.int_in_range(1..=((1u32 << n) - 1))?;

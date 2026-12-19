@@ -19,7 +19,10 @@ use commonware_cryptography::{
     ed25519,
     sha256::Digest,
 };
-use commonware_cryptography_wots_c::consensus::{Epoch2p4Roots2, Epoch2p23Roots16384};
+use commonware_cryptography_wots_c::{
+    WotsCBlake3_256, WotsCBlake3W256, WotsCSha256W256Balanced, WotsCSha256W512,
+    consensus::{Epoch2p4Roots2, Epoch2p17Roots64, Epoch2p23Roots16384},
+};
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
@@ -61,12 +64,62 @@ fn round(i: u64) -> Round {
 
 #[test]
 fn refreshed_signature_and_manifest_sizes() {
-    assert_eq!(Signature::<Epoch2p23Roots16384>::SIZE, 420);
+    assert_eq!(Signature::<Epoch2p17Roots64>::SIZE, 484);
+    assert_eq!(Signature::<Epoch2p23Roots16384>::SIZE, 452);
+    assert_eq!(Signature::<Epoch2p23Roots16384, WotsCSha256W512>::SIZE, 420);
     assert_eq!(Manifest::<Epoch2p23Roots16384>::SIZE, 270057);
 }
 
 #[test]
+fn same_width_variants_cannot_reinterpret_a_registration_or_reopen_a_signer() {
+    runner().start(|mut ctx| async move {
+        let key = Authority::from_seed(95);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let registration = initial.registration(&key);
+        let encoded = registration.encode();
+        assert_eq!(
+            Registration::<E>::decode(encoded.clone()).unwrap(),
+            registration
+        );
+        assert!(Registration::<E, WotsCSha256W256Balanced>::decode(encoded.clone()).is_err());
+        assert!(Registration::<E, WotsCBlake3W256>::decode(encoded).is_err());
+
+        // Hold the authority, root bytes and geometry fixed. Only the target
+        // digit sum differs between W256 and W256Balanced.
+        let other = Registration::<E, WotsCBlake3W256> {
+            authority: registration.authority.clone(),
+            roots: Arc::new(Roots::decode(registration.roots.encode()).unwrap()),
+        };
+        let roster = vec![(id(1), registration)];
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let wrong = Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(1), other)]).unwrap();
+        assert_ne!(catalog.commitment(), wrong.commitment());
+        let cfg = config("suite");
+        let (actor, _) = Actor::open(ctx.child("init"), cfg.clone(), catalog, Sequential)
+            .await
+            .unwrap();
+        drop(actor.signer(key.clone(), Some(initial)).await.unwrap());
+        let (actor, _) = Actor::open(ctx.child("wrong"), cfg.clone(), wrong, Sequential)
+            .await
+            .unwrap();
+        assert!(matches!(
+            actor.signer(key.clone(), None).await,
+            Err(Error::Fenced)
+        ));
+
+        let original = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let (actor, _) = Actor::open(ctx.child("original"), cfg, original, Sequential)
+            .await
+            .unwrap();
+        let (_actor, session) = actor.signer(key, None).await.unwrap();
+        let vote = Nullify::<S>::sign::<Digest>(&S::signer(session).unwrap(), round(1)).unwrap();
+        assert_eq!(vote.attestation.signature.get().unwrap().vote.slot, 4);
+    });
+}
+
+#[test]
 fn missed_announcement_repairs_from_sender_after_two_rollovers() {
+    type S = simplex::Scheme<P, E, WotsCSha256W512>;
     runner().start(|mut ctx| async move {
         let a = id(1);
         let b = id(2);
@@ -79,7 +132,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         let (mut send, _rx) = control.register(1, BOUNDED_QUOTA).await.unwrap();
         let (_tx, receive) = other.register(1, BOUNDED_QUOTA).await.unwrap();
         let key = Authority::from_seed(1);
-        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let initial = Initial::<E, WotsCSha256W512>::generate(&mut ctx, &Sequential);
         let roster = vec![(a.clone(), initial.registration(&key))];
         let local = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
         let remote = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
@@ -167,6 +220,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
 
 #[test]
 fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
+    type M = multi::Scheme<P, E, WotsCBlake3_256>;
     runner().start(|mut ctx| async move {
         let name = id(17);
         let oracle = start_network(&ctx, vec![name.clone()], 32768).await;
@@ -175,7 +229,7 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
             .register(0, BOUNDED_QUOTA)
             .await
             .unwrap();
-        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let initial = Initial::<E, WotsCBlake3_256>::generate(&mut ctx, &Sequential);
         let key = Authority::from_seed(51);
         let catalog = Catalog::new(
             Protocol::Multimmit,
@@ -830,6 +884,11 @@ fn provisional_registration_survives_crash_but_cannot_reset_a_signer() {
     deterministic::Runner::from(checkpoint).start(|ctx| async move {
         let key = Authority::from_seed(427);
         let cfg = config("pre");
+        assert!(
+            Initial::<E, WotsCBlake3W256>::provision(ctx.child("wrong"), &cfg, &key, Sequential)
+                .await
+                .is_err()
+        );
         let initial = Initial::<E>::provision(ctx.child("load"), &cfg, &key, Sequential)
             .await
             .unwrap();

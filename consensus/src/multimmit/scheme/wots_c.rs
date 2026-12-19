@@ -10,7 +10,10 @@ use crate::{
     wots_c::{self, Catalog, Protocol, Session},
 };
 use commonware_cryptography::{Digest, Hasher, Sha256};
-use commonware_cryptography_wots_c::consensus::{Epoch2p23Roots16384, EpochConfig};
+use commonware_cryptography_wots_c::{
+    Variant,
+    consensus::{Epoch2p23Roots16384, EpochConfig, suite_id},
+};
 use commonware_utils::{N5f1, sync::Mutex};
 use std::{marker::PhantomData, sync::Arc};
 
@@ -58,21 +61,23 @@ impl wots_c::Role for Timeout {
     type Faults = NullifyFaults;
 }
 
-/// Multimmit suite over a registered identity type and forest geometry.
+/// Multimmit suite over identity `P`, forest geometry `E` and WOTS+C variant `V`.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
-pub struct Scheme<P, E = Epoch2p23Roots16384>(PhantomData<(P, E)>);
+pub struct Scheme<P, E = Epoch2p23Roots16384, V = wots_c::DefaultVariant>(PhantomData<(P, E, V)>);
 
-impl<P, E> Default for Scheme<P, E> {
+impl<P, E, V> Default for Scheme<P, E, V> {
     fn default() -> Self {
         Self(PhantomData)
     }
 }
 
-impl<P: commonware_cryptography::PublicKey, E: EpochConfig> super::Scheme for Scheme<P, E> {
+impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> super::Scheme
+    for Scheme<P, E, V>
+{
     type Name = P;
-    type Ordinary = wots_c::Scheme<P, E, Ordinary>;
-    type Da = wots_c::Scheme<P, E, Availability>;
-    type Nullify = wots_c::Scheme<P, E, Timeout>;
+    type Ordinary = wots_c::Scheme<P, E, Ordinary, V>;
+    type Da = wots_c::Scheme<P, E, Availability, V>;
+    type Nullify = wots_c::Scheme<P, E, Timeout, V>;
     fn da_certificate_config(n: usize) -> usize {
         n
     }
@@ -125,14 +130,13 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig> super::Scheme for Sc
 
     fn write_suite_id(hasher: &mut Sha256) {
         hasher
-            .update(b"wots-c-blake3-w512-slh-sha2-128s-v1")
-            .update(&(E::SLOTS as u64).to_be_bytes())
-            .update(&(E::NUM_ROOTS as u64).to_be_bytes());
+            .update(b"wots-c-slh-sha2-128s-v1")
+            .update(&suite_id::<V, E>());
     }
 }
 
-impl<P: commonware_cryptography::PublicKey, E: EpochConfig> Scheme<P, E> {
-    fn check(parameters: &Parameters, catalog: &Catalog<P, E>) -> Result<(), Error> {
+impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
+    fn check(parameters: &Parameters, catalog: &Catalog<P, E, V>) -> Result<(), Error> {
         if parameters.epoch() != catalog.epoch || parameters.namespace() != catalog.namespace {
             return Err(Error::Context);
         }
@@ -141,7 +145,7 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig> Scheme<P, E> {
     /// Creates a validator, consuming its unique local session.
     pub fn signer(
         parameters: &Arc<Parameters>,
-        session: Session<P, E>,
+        session: Session<P, E, V>,
     ) -> Result<Generic<Self>, Error> {
         Self::check(parameters, &session.catalog)?;
         Generic::new(
@@ -155,7 +159,7 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig> Scheme<P, E> {
     /// Creates a verifier over the same authenticated roster and public archive.
     pub fn verifier(
         parameters: &Arc<Parameters>,
-        catalog: Arc<Catalog<P, E>>,
+        catalog: Arc<Catalog<P, E, V>>,
     ) -> Result<Generic<Self>, Error> {
         Self::check(parameters, &catalog)?;
         Generic::new(

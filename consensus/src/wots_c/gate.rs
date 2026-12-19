@@ -6,7 +6,7 @@ use commonware_cryptography::{
     PublicKey,
     certificate::{Attestation, Scheme},
 };
-use commonware_cryptography_wots_c::consensus::EpochConfig;
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
@@ -29,7 +29,7 @@ impl References {
     }
 
     /// Include a single signature.
-    pub fn attestation<E: EpochConfig, S: Scheme<Signature = Signature<E>>>(
+    pub fn attestation<E: EpochConfig, V: Variant, S: Scheme<Signature = Signature<E, V>>>(
         &mut self,
         a: &Attestation<S>,
     ) -> Result<(), Error> {
@@ -39,7 +39,10 @@ impl References {
     }
 
     /// Include the complete signer bitmap and list, possibly spanning generations.
-    pub fn certificate<E: EpochConfig>(&mut self, c: &Certificate<E>) -> Result<(), Error> {
+    pub fn certificate<E: EpochConfig, V: Variant>(
+        &mut self,
+        c: &Certificate<E, V>,
+    ) -> Result<(), Error> {
         if c.signers.count() != c.signatures.len() {
             return Err(Error::Invalid);
         }
@@ -81,18 +84,18 @@ type Inspect = Box<dyn Fn(IoBuf) -> Result<References, Error> + Send + Sync>;
 /// A bounded input stage. Unresolved jobs survive cancellation of `recv`.
 /// A cold frame cannot block unrelated warm traffic. A dropped pull leaves
 /// the normal protocol retry in charge of retransmission.
-pub struct Gate<R: Receiver, E: EpochConfig>
+pub struct Gate<R: Receiver, E: EpochConfig, V: Variant = super::DefaultVariant>
 where
     R::Name: PublicKey,
 {
     inner: R,
-    mailbox: Mailbox<R::Name, E>,
+    mailbox: Mailbox<R::Name, E, V>,
     inspect: Inspect,
     pending: Pool<'static, (Message<R::Name>, bool)>,
     by_peer: BTreeMap<R::Name, usize>,
 }
 
-impl<R: Receiver, E: EpochConfig> fmt::Debug for Gate<R, E>
+impl<R: Receiver, E: EpochConfig, V: Variant> fmt::Debug for Gate<R, E, V>
 where
     R::Name: PublicKey,
 {
@@ -103,14 +106,14 @@ where
     }
 }
 
-impl<P: PublicKey, E: EpochConfig> Mailbox<P, E> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// Attaches a typed dependency collector to a network plane. The collector
     /// must apply the plane's normal byte limits before decoding.
     pub fn gate<R: Receiver<Name = P>>(
         &self,
         inner: R,
         inspect: impl Fn(IoBuf) -> Result<References, Error> + Send + Sync + 'static,
-    ) -> Gate<R, E> {
+    ) -> Gate<R, E, V> {
         Gate {
             inner,
             mailbox: self.clone(),
@@ -151,7 +154,7 @@ impl<P: PublicKey, E: EpochConfig> Mailbox<P, E> {
     }
 }
 
-impl<R: Receiver, E: EpochConfig> Receiver for Gate<R, E>
+impl<R: Receiver, E: EpochConfig, V: Variant> Receiver for Gate<R, E, V>
 where
     R::Name: PublicKey,
 {

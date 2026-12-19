@@ -11,7 +11,10 @@ use crate::{
 };
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_cryptography::{Digest, PublicKey};
-use commonware_cryptography_wots_c::consensus::{Epoch2p17Roots64, EpochConfig};
+use commonware_cryptography_wots_c::{
+    Variant,
+    consensus::{Epoch2p17Roots64, EpochConfig},
+};
 use commonware_p2p::Receiver;
 use commonware_utils::N3f1;
 
@@ -33,19 +36,20 @@ impl wots_c::Role for Vote {
 }
 
 /// Opt-in alternative to the fixed-tree [super::Scheme].
-pub type Scheme<P, E = Epoch2p17Roots64> = wots_c::Scheme<P, E, Vote>;
+pub type Scheme<P, E = Epoch2p17Roots64, V = wots_c::DefaultVariant> =
+    wots_c::Scheme<P, E, Vote, V>;
 
-impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
     /// Consumes the local session. Give the returned handle to just one voter.
-    pub fn signer(session: Session<P, E>) -> Result<Self, wots_c::Error> {
+    pub fn signer(session: Session<P, E, V>) -> Result<Self, wots_c::Error> {
         Self::with_session(&session)
     }
 
     /// Installs the dependency gate on a Simplex vote channel.
     pub fn votes<D: Digest, R: Receiver<Name = P>>(
-        mailbox: &Mailbox<P, E>,
+        mailbox: &Mailbox<P, E, V>,
         receiver: R,
-    ) -> Gate<R, E> {
+    ) -> Gate<R, E, V> {
         let epoch = mailbox.catalog().epoch;
         mailbox.gate(receiver, move |bytes| {
             let vote = Ballot::<Self, D>::decode(bytes).map_err(|_| Error::Invalid)?;
@@ -65,9 +69,9 @@ impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
 
     /// Installs the dependency gate on the certificate channel.
     pub fn certificates<D: Digest, R: Receiver<Name = P>>(
-        mailbox: &Mailbox<P, E>,
+        mailbox: &Mailbox<P, E, V>,
         receiver: R,
-    ) -> Gate<R, E> {
+    ) -> Gate<R, E, V> {
         let catalog = mailbox.catalog().clone();
         mailbox.gate(receiver, move |bytes| {
             let certificate = Certificate::<Self, D>::decode_cfg(bytes, &catalog.members.len())
@@ -77,9 +81,9 @@ impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
     }
     /// Installs the dependency gate on the Simplex engine resolver channel.
     pub fn resolver<D: Digest, R: Receiver<Name = P>>(
-        mailbox: &Mailbox<P, E>,
+        mailbox: &Mailbox<P, E, V>,
         receiver: R,
-    ) -> Gate<R, E> {
+    ) -> Gate<R, E, V> {
         let catalog = mailbox.catalog().clone();
         mailbox.gate(receiver, move |bytes| {
             let Some(value) = commonware_resolver::p2p::response_value(bytes) else {
@@ -94,7 +98,7 @@ impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
     /// callback to `marshal::resolver::p2p::init_with_preflight`. For a
     /// multi-epoch archive, route by the requested height or round.
     pub fn marshal<D: Digest>(
-        mailbox: Mailbox<P, E>,
+        mailbox: Mailbox<P, E, V>,
     ) -> impl Fn(&P, &Key<D>, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
     {
         move |peer, key, value| {

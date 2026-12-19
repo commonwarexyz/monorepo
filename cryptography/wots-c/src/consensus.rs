@@ -141,7 +141,7 @@ const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
 /// Encodes the hash family, chain parameters and tree dimensions in a fixed order.
-const fn consensus_suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
+pub const fn suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
     assert!(V::L <= u8::MAX as usize);
@@ -179,7 +179,7 @@ fn vote_message_digest<P: IdentityPublicKey, V: Variant, E: EpochConfig>(
     msg: &[u8],
     signer: &P,
 ) -> [u8; 32] {
-    let suite = const { consensus_suite_id::<V, E>() };
+    let suite = const { suite_id::<V, E>() };
     let mut prefix = [0u8; 10];
     let prefix_len = {
         let mut cursor: &mut [u8] = &mut prefix;
@@ -641,7 +641,7 @@ impl<P: IdentityPublicKey, V: Variant, E: EpochConfig> EpochRegistration<P, V, E
     fn registration_payload(epoch_id: u64, roots: &EpochRoots<V, E>) -> Vec<u8> {
         // The signed epoch uses little-endian bytes. The wire encoding of the registration is
         // separate.
-        let suite = const { consensus_suite_id::<V, E>() };
+        let suite = const { suite_id::<V, E>() };
         let mut payload = Vec::with_capacity(
             DOMAIN_REGISTRATION.len() + suite.len() + 8 + EpochRoots::<V, E>::SIZE,
         );
@@ -1873,7 +1873,7 @@ fn hash_super_root<V: Variant, E: EpochConfig>(
     participants: u32,
     validator_tree_root: &[u8; 32],
 ) -> EpochSuperRoot {
-    let suite = const { consensus_suite_id::<V, E>() };
+    let suite = const { suite_id::<V, E>() };
     EpochSuperRoot(V::Suite::hash_32(&[
         DOMAIN_LC_SUPER_ROOT,
         &suite,
