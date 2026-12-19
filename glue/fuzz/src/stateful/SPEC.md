@@ -366,6 +366,11 @@ produces, and on whether a block verifies.
     dropping in-flight messages, adding extra latency for the duration of the spell and then
     restoring the pair's class link.
 
+  Both are drawn over the consensus fuzzers' 30 s fault phase and fitted into the first 10 s of
+  the run (`FAULT_WINDOW`): the clogs scaled by `CLOG_SCALE = 3`, the spells by
+  `SlowPlan::fit_spells(FAULT_WINDOW)`, with a 1 ms minimum spell length and without overlapping
+  spells on a pair.
+
   These are the only faults that change delivery by time rather than by the view a message names.
   No other target arms them: the Twins targets and the rollback target keep their view-derived
   routing (§11). R8, R12 and R16's exception apply:
@@ -791,8 +796,10 @@ Twins observations MUST be keyed by engine because the compromised halves share 
      and every clog keeps its drawn end, so one drawn to end before then holds nothing.
    - The slow plan gives each directed pair one of four classes of added latency and jitter (the
      marshal classes, up to 300 ms / 59 ms more than the 10 ms / 1 ms link), for the whole run.
-     It also gives some pairs spells of up to 5 s more latency, each lasting 5 to 100 ms and
-     starting within 30 s.
+     It also gives some pairs spells of up to 5 s more latency, drawn over 30 s with lengths of 5
+     to 100 ms and fitted via `SlowPlan::fit_spells` into the first 10 s of the run: each start
+     and length is scaled by 1/3 (a length is at least 1 ms), each spell ends by 10 s, and a spell
+     that the 1 ms floor makes overlap an earlier spell on its pair is dropped.
 
    There is no GST: nothing heals, and nothing is required to progress. A restart re-registers
    the node's channels behind the same clogs. No other link change happens in the run, so a

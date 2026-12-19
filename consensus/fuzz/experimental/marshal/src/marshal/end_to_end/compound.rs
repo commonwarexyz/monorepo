@@ -260,7 +260,7 @@ mod tests {
     };
     use commonware_utils::TestRng;
     use rand::Rng as _;
-    use std::{collections::BTreeMap, panic};
+    use std::{collections::BTreeMap, panic, time::Duration};
 
     fn decode(data: &[u8]) -> FaultEnvelope<MarshalDisrupterInput> {
         FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
@@ -362,6 +362,55 @@ mod tests {
             for seed in PINNED {
                 assert_eq!(checked_run(seed, coding), checked_run(seed, coding));
             }
+        }
+    }
+
+    /// A crash run of the checked input with a slow spell on every pair, from
+    /// before its cut to after its restart, ends with the same links and the
+    /// same end-of-run steps when it runs again, on either stack.
+    #[test]
+    fn a_crash_run_with_spells_is_reproducible() {
+        let ms = Duration::from_millis;
+        let spells = (0..slow::NODES)
+            .flat_map(|sender| {
+                (0..slow::NODES)
+                    .filter(move |receiver| *receiver != sender)
+                    .map(move |receiver| slow::Spell {
+                        sender,
+                        receiver,
+                        start: ms(200),
+                        length: ms(7_800),
+                        extra: ms(300),
+                    })
+            })
+            .collect();
+        let plan = slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]).with_spells(spells);
+        let crash = Crash {
+            node: 0,
+            cut: 0,
+            start: ms(1_000),
+            isolate: ms(500),
+            down: ms(1_000),
+            ack_delay: Duration::ZERO,
+        };
+        let run = |coding| {
+            seams::reset();
+            let links = slow::Slowed {
+                inner: checked(bytes(0, 64), 3),
+                plan: plan.clone(),
+            }
+            .run(|input| {
+                Crashed {
+                    inner: input,
+                    crash: Some(crash),
+                }
+                .run(|input| stack(input, coding));
+                slow::log()
+            });
+            (links, seams::take_trace())
+        };
+        for coding in [false, true] {
+            assert_eq!(run(coding), run(coding), "coding={coding}");
         }
     }
 
