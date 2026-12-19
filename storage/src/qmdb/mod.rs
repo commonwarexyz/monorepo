@@ -328,15 +328,32 @@ where
         .ok_or(Error::HistoricalFloorPruned(size))
 }
 
-/// Compute the inactive peak count for a proof at the requested commit boundary.
+/// Check the proof range before reading the commit that determines the inactive peaks.
 pub(crate) async fn inactive_peaks_at<F, R>(
     reader: &R,
     size: Location<F>,
+    start: Location<F>,
 ) -> Result<usize, Error<F>>
 where
     F: Family,
     R: Contiguous<Item: Committable<F>>,
 {
+    // The commit can still be readable after the first requested operation was pruned.
+    let bounds = reader.bounds();
+    if *size > bounds.end {
+        return Err(MerkleError::RangeOutOfBounds(size).into());
+    }
+    if size == 0 {
+        return Err(Error::NotCommitBoundary(size));
+    }
+    if start >= size {
+        return Err(MerkleError::RangeOutOfBounds(start).into());
+    }
+    if *start < bounds.start {
+        return Err(JournalError::ItemPruned(*start).into());
+    }
+
+    // Only the retained operation can confirm that the size is a commit boundary.
     let floor = commit_floor_at(reader, size)
         .await?
         .ok_or(Error::NotCommitBoundary(size))?;

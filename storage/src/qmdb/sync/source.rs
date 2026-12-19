@@ -536,12 +536,8 @@ impl_locked_source!(TracedAsyncRwLock);
 /// prove and read through inherent methods of the same names.
 macro_rules! serve_log {
     ($log:expr, $request:ident) => {{
-        // Reject before the floor lookup so the error carries the requested size and the
-        // floor read never touches out-of-range locations.
-        if $request.size() > $log.size() {
-            return Err(crate::merkle::Error::RangeOutOfBounds($request.size()).into());
-        }
-        let inactive_peaks = qmdb::inactive_peaks_at::<F, _>($log, $request.size()).await?;
+        let inactive_peaks =
+            qmdb::inactive_peaks_at($log, $request.size(), $request.start()).await?;
         let response = match $request {
             Request::Operations {
                 size,

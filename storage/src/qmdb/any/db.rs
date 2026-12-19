@@ -617,13 +617,8 @@ where
         start_loc: Location<F>,
         max_ops: NonZeroU64,
     ) -> Result<(Proof<F, H::Digest>, Vec<Operation<F, U>>), crate::qmdb::Error<F>> {
-        if historical_size > self.log.size() {
-            return Err(crate::qmdb::Error::Merkle(
-                crate::merkle::Error::RangeOutOfBounds(historical_size),
-            ));
-        }
-
-        let inactive_peaks = crate::qmdb::inactive_peaks_at(&self.log, historical_size).await?;
+        let inactive_peaks =
+            crate::qmdb::inactive_peaks_at(&self.log, historical_size, start_loc).await?;
         self.log
             .historical_proof(historical_size, start_loc, max_ops, inactive_peaks)
             .await

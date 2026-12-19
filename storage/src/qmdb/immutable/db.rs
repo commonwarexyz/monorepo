@@ -420,12 +420,8 @@ where
         start_loc: Location<F>,
         max_ops: NonZeroU64,
     ) -> Result<(Proof<F, H::Digest>, Vec<Operation<F, K, V>>), Error<F>> {
-        if historical_size > self.journal.size() {
-            return Err(crate::merkle::Error::RangeOutOfBounds(historical_size).into());
-        }
-
         let inactive_peaks =
-            crate::qmdb::inactive_peaks_at::<F, _>(&self.journal, historical_size).await?;
+            crate::qmdb::inactive_peaks_at(&self.journal, historical_size, start_loc).await?;
 
         Ok(self
             .journal

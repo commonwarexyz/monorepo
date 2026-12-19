@@ -1933,6 +1933,7 @@ mod tests {
         qmdb::{
             any::operation::{Unordered as Op, update::Unordered as Update},
             operation::Committable,
+            sync::{Request, Source as _},
             value::FixedEncoding,
         },
         utils::{
@@ -3787,6 +3788,54 @@ mod tests {
         // An import above the durable range must leave the existing state recoverable.
         deterministic::Runner::default()
             .start(|context| from_components_rejects_outside_bounds::<mmb::Family>(context, false));
+    }
+
+    /// A pruned sync request must not read the retained commit to discover its floor.
+    #[test]
+    fn pruned_request_skips_commit_read() {
+        deterministic::Runner::default().start(|context| async move {
+            // Seal a blob of seven operations with a commit in the last slot.
+            let (context, reads) = RecordingContext::new(context);
+            let config = journal_config("pruned-request");
+            let cache = config.page_cache.clone();
+            let mut journal = RecordingTestJournal::<mmr::Family>::new(
+                context,
+                merkle_config("pruned-request"),
+                config,
+                |op| op.is_commit(),
+                ForwardFold,
+            )
+            .await
+            .unwrap();
+            for i in 0..6 {
+                (journal, _) = journal.append(&create_operation(i)).await.unwrap();
+            }
+            let floor = Location::new(3);
+            (journal, _) = journal.append(&TestOp::Commit(None, floor)).await.unwrap();
+            let size = journal.size();
+            (journal, _) = journal.append(&create_operation(7)).await.unwrap();
+            let (journal, _) = journal.prune(floor).await.unwrap();
+            let (_journal, snapshot) = journal.snapshot().await.unwrap();
+
+            // Move just below the retained range with a cold cache.
+            cache.clear();
+            reads.clear();
+            assert!(snapshot.try_read_sync(*size - 1).is_none());
+            let request = |start| Request::Operations {
+                size,
+                start,
+                max_ops: NZU64!(1),
+            };
+            assert!(matches!(
+                snapshot.serve(request(floor - 1)).await,
+                Err(crate::qmdb::Error::Journal(JournalError::ItemPruned(2)))
+            ));
+            assert!(reads.snapshot().reads.is_empty());
+
+            // The same commit is readable at the floor and requires a backing read.
+            snapshot.serve(request(floor)).await.unwrap();
+            assert!(!reads.snapshot().reads.is_empty());
+        });
     }
 
     /// A prune that stays within the oldest blob raises the boundary and writes no frontier.
