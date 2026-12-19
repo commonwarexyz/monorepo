@@ -15,12 +15,14 @@ use commonware_formatting::hex;
 use commonware_runtime::{
     Blob as RBlob, Buf as _, Error as RError, Handle, IoBuf, IoBufMut, IoBufs, ReadOptions,
     SyncCompletion,
-    buffer::paged::{CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, Writer},
+    buffer::paged::{
+        CacheRef, Recovery as PagedRecovery, Replay as PagedReplay, Sealed, WarmError, Writer,
+    },
     telemetry::metrics::{Counter, Gauge, GaugeExt as _, MetricsExt as _},
 };
 use commonware_utils::{futures::try_join_all, radix::Map};
-use futures::future;
-use std::{borrow::Cow, collections::BTreeMap, num::NonZeroUsize, ops::Range};
+use futures::future::join_all;
+use std::{borrow::Cow, collections::BTreeMap, future::Future, num::NonZeroUsize, ops::Range};
 use tracing::{debug, warn};
 
 /// Metrics for a journal's blobs.
@@ -519,17 +521,31 @@ impl<B: RBlob> Warm<B> {
         }
     }
 
-    /// Read every page the ranges cover that is not already cached or being read, one batched
-    /// read per blob (see [Sealed::warm]), recording each read.
-    pub(super) async fn run(self) {
-        let reads = self
-            .groups
-            .into_iter()
-            .map(|(blob, ranges)| async move { blob.warm(&ranges).await });
-        for result in future::join_all(reads).await {
-            self.metrics.record(result);
-        }
+    /// Read the missing pages in one batch per blob.
+    pub(super) async fn run(self) -> Result<(), RError> {
+        let reads = self.groups.iter().map(|(blob, ranges)| blob.warm(ranges));
+        warm_all(&self.metrics, reads).await
     }
+}
+
+/// Record each completed read even if the caller drops the remaining work.
+pub(super) async fn warm_all(
+    metrics: &PrefetchMetrics,
+    reads: impl Iterator<Item = impl Future<Output = Result<usize, WarmError>>>,
+) -> Result<(), RError> {
+    let reads = reads.map(|read| async move { metrics.record(read.await) });
+    first_failure(join_all(reads).await)
+}
+
+/// Prefer a failed read over a read interrupted by shutdown.
+pub(super) fn first_failure(
+    results: impl IntoIterator<Item = Result<(), RError>>,
+) -> Result<(), RError> {
+    results
+        .into_iter()
+        .filter_map(Result::err)
+        .min_by_key(RError::is_closed_or_aborted)
+        .map_or(Ok(()), Err)
 }
 
 /// How many of the page cache's Main pages one logical prefetch may warm, as a divisor of Main's

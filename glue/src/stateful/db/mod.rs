@@ -112,7 +112,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
-use commonware_runtime::{Handle, Metrics, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -304,14 +304,14 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// read when it raises the inactivity floor, so processing the child waits on fewer reads.
     ///
     /// The future does not borrow the database, so callers can release their read access before
-    /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
+    /// awaiting it. The future returns read errors and can be dropped at any point.
     /// Callers must finish or drop it before reopening the database. The default implementation
     /// reads nothing, for databases without an inactivity floor.
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
     }
 
     /// Returns the target of the latest applied checkpoint (which need not be durable yet).
@@ -469,12 +469,13 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
 
     /// Choose storage for the next floor raise without waiting for database access.
     /// Skip busy or closed members. The returned reads hold no guards and can be
-    /// dropped at any time (see [`ManagedDb::prefetch_floor`]).
+    /// dropped at any time (see [`ManagedDb::prefetch_floor`]). A failed read takes
+    /// precedence over an interruption in another database.
     fn prefetch_floors(
         _readers: &Self::Readers,
         _batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
     }
 
     /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
@@ -588,7 +589,7 @@ where
     fn prefetch_floors(
         readers: &Self::Readers,
         batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         prefetch_floor::<E, T>(readers, batches)
     }
 
@@ -1012,10 +1013,15 @@ macro_rules! impl_database_set {
             fn prefetch_floors(
                 readers: &Self::Readers,
                 batches: &Self::Merkleized,
-            ) -> impl Future<Output = ()> + Send + 'static {
+            ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
                 let prefetches = ($(prefetch_floor::<E, $T>(&readers.$idx, &batches.$idx),)+);
                 async move {
-                    join!($(prefetches.$idx,)+);
+                    let results = join!($(prefetches.$idx,)+);
+                    [$(results.$idx,)+]
+                        .into_iter()
+                        .filter_map(Result::err)
+                        .min_by_key(RuntimeError::is_closed_or_aborted)
+                        .map_or(Ok(()), Err)
                 }
             }
 
@@ -1774,9 +1780,9 @@ async fn finalize<E, T: ManagedDb<E>>(
 fn prefetch_floor<E, T: ManagedDb<E>>(
     reader: &Reader<T>,
     batch: &T::Merkleized,
-) -> BoxFuture<'static, ()> {
+) -> BoxFuture<'static, Result<(), RuntimeError>> {
     reader.try_read().map_or_else(
-        || async {}.boxed(),
+        || async { Ok(()) }.boxed(),
         |database| T::prefetch_floor(&database, batch).boxed(),
     )
 }
@@ -1815,7 +1821,7 @@ mod tests {
         TipUpdate, cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{
-        TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
+        FlushControl, TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
     };
     use commonware_cryptography::sha256;
     use commonware_macros::select;
@@ -1862,7 +1868,7 @@ mod tests {
             },
             translator::TwoCap,
         };
-        use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+        use commonware_utils::{NZU16, NZU64, NZUsize, probability, sequence::U64};
         use rstest::rstest;
         use std::{fmt::Debug, marker::PhantomData};
 
@@ -2141,15 +2147,23 @@ mod tests {
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
         {
             let initial = T::initial_sync_target();
+            let faults = context.storage();
             let db = T::init(context, config, None).await.unwrap();
             assert_eq!(initial, db.sync_target());
             let (writer, reader) = split(db);
-            let batch = T::new_batch(reader)
+            let batch = T::new_batch(reader.clone())
                 .await
                 .unwrap()
                 .merkleize()
                 .await
                 .expect("empty batch must merkleize");
+
+            // A new database has no active keys. Prefetch must succeed even if every read fails.
+            faults.set_read_rate(Some(probability!(1.0)));
+            <Single<T> as DatabaseSet<Context>>::prefetch_floors(&reader, &batch)
+                .await
+                .unwrap();
+            faults.set_read_rate(None);
             let _writer = apply_durably(writer, batch).await;
         }
 
@@ -3610,6 +3624,32 @@ mod tests {
 
             Ok(Self { final_target })
         }
+    }
+
+    #[rstest::rstest]
+    #[case::closed_first(RuntimeError::Closed, RuntimeError::ReadFailed)]
+    #[case::aborted_last(RuntimeError::ReadFailed, RuntimeError::Aborted)]
+    fn tuple_prefetch_reports_a_failed_read(
+        #[case] left: RuntimeError,
+        #[case] right: RuntimeError,
+    ) {
+        deterministic::Runner::default().start(|_| async move {
+            // The middle database has no floor. The other two start independent reads.
+            type Set = (Single<GatedDb>, Single<TestDb>, Single<GatedDb>);
+            let member = |error| {
+                let control = FlushControl::default();
+                *control.prefetch.lock() = Some(Handle::ready(Err(error)));
+                Single::from(GatedDb::gated(control))
+            };
+            let databases = (member(left), Single::from(TestDb), member(right));
+            let readers = DatabaseSet::<deterministic::Context>::readers(&databases);
+            let batches = (TestMerkleized, TestMerkleized, TestMerkleized);
+
+            let result =
+                <Set as DatabaseSet<deterministic::Context>>::prefetch_floors(&readers, &batches)
+                    .await;
+            assert!(matches!(result, Err(RuntimeError::ReadFailed)));
+        });
     }
 
     #[test]

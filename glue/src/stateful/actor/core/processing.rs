@@ -232,31 +232,43 @@ where
     ///
     /// The floor prefetch the processor starts reads throughout, including while a proposal
     /// builds or a block finalizes.
-    pub async fn run(self) {
-        // The floor prefetch never completes, so serving decides when this returns.
-        let warm = self.processor.warm();
-        select! {
-            _ = warm => {},
-            _ = self.serve() => {},
-        }
-    }
-
-    /// Serves requests for [`Self::run`].
     #[boxed]
-    async fn serve(mut self) {
-        let mut pending_prune = None;
+    pub async fn run(mut self) {
+        // Keep the barrier and proposal results observable if a floor read stops processing.
         let mut verifications = Verifications::new(
             self.marshal.clone(),
             self.processor.verifier(),
-            self.provider,
-            self.strategy,
+            self.provider.clone(),
+            self.strategy.clone(),
             self.context.as_present().child("verifications"),
         );
         for request in std::mem::take(&mut self.deferred_verifications) {
             verifications.verify(request);
         }
-
         let mut durability = Durability::new(self.processor.branch_anchor().height);
+
+        // Warm the floor even while serving a long-running request.
+        let warm = self.processor.warm();
+        select! {
+            error = warm => {
+                if !error.is_closed_or_aborted() {
+                    panic!("floor prefetch failed: {error}");
+                }
+            },
+            _ = self.serve(&mut durability, &mut verifications) => {},
+        }
+
+        // Observe ready failures without waiting or releasing any receipts.
+        let _ = durability.completion().now_or_never();
+        verifications.check_builds();
+    }
+
+    async fn serve(
+        &mut self,
+        durability: &mut Durability,
+        verifications: &mut Verifications<E, A, V, T, N>,
+    ) {
+        let mut pending_prune = None;
         select_loop! {
             self.context,
             on_start => {
@@ -279,8 +291,8 @@ where
                     && durability.needs_barrier()
                     && !start_barrier(
                         self.context.as_present(),
-                        &mut durability,
-                        &mut verifications,
+                        durability,
+                        verifications,
                         &mut self.processor,
                     ).await
                 {
@@ -300,7 +312,7 @@ where
                 } else {
                     let pruning = pending_prune.is_some();
                     let mailbox = &mut self.mailbox;
-                    let durability = &mut durability;
+                    let durability = &mut *durability;
                     let receive = async move {
                         match mailbox.recv().await {
                             None if pruning => pending().await,
@@ -408,11 +420,6 @@ where
                 }
             },
         }
-
-        // Shutdown and mailbox closure can race the last flush or proposal.
-        // Observe ready failures without waiting or releasing any receipts.
-        let _ = durability.completion().now_or_never();
-        verifications.check_builds();
     }
 }
 
@@ -2563,6 +2570,40 @@ mod tests {
                 .expect("proposal should remain active");
             assert!(proposal.await.is_none());
             actor.abort();
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(RuntimeError::Closed, false)]
+    #[case::aborted(RuntimeError::Aborted, false)]
+    #[should_panic(expected = "floor prefetch failed")]
+    #[case::failed(RuntimeError::ReadFailed, false)]
+    #[should_panic(expected = "database sync failed")]
+    #[case::failed_flush(RuntimeError::Closed, true)]
+    fn floor_prefetch_error_stops_processing(
+        #[case] error: RuntimeError,
+        #[case] fail_flush: bool,
+    ) {
+        deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
+            let (mut mailbox, control, _subscriber, _marshal, actor) =
+                spawn_processing(&context, "prefetch-error", None).await;
+            let (release, read) = oneshot::channel();
+            *control.prefetch.lock() = Some(Handle::from_receiver(read));
+
+            // Rebuilding the finalized block starts a floor read with its write still pending.
+            let block = TestBlock::child(&TestBlock::new(0, 0), 1);
+            let (ack, waiter) = Exact::handle();
+            let _ = mailbox.report(Update::Block(digested(block), ack));
+            control.prefetched_at_least(1).await;
+            let flush = control.next_flush().await;
+
+            // Make both results visible on the same poll.
+            if fail_flush {
+                flush.send(Err(RuntimeError::WriteFailed)).unwrap();
+            }
+            release.send(Err(error)).unwrap();
+            actor.await.unwrap();
+            assert!(waiter.await.is_err());
         });
     }
 
