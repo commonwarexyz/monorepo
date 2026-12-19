@@ -4729,6 +4729,61 @@ mod tests {
         });
     }
 
+    /// A read keeps the record it selected while the archive appends to the section, hides the
+    /// record, deletes the section and destroys itself. Indices that hold no record miss.
+    #[test_traced]
+    fn test_selected_reads_outlive_prune_and_destroy() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let cfg = test_config("outlive", NZU64!(8), FourCap);
+            let archive = Archive::init(context.child("storage"), cfg)
+                .await
+                .expect("test archive must open");
+            let mut archive = fill(archive, 0..6).await;
+            let reader = archive.reader();
+
+            // An index in a gap, above the last record or past every section misses.
+            for index in [6, 8, 1 << 40, u64::MAX] {
+                assert_eq!(reader.get(index).await.unwrap(), None, "{index}");
+                assert!(!reader.has(index), "{index}");
+                assert!(archive.prepare_read_by_index(index).is_none(), "{index}");
+            }
+
+            // Select index 1 through both prepared reads, and park a reader at its value read.
+            let Lookup::Read(by_key) = archive.prepare_read_by_key(test_key("1")) else {
+                panic!("one flushed candidate must yield a read");
+            };
+            let (_, by_index) = archive.prepare_read_by_index(1).unwrap();
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Extend the section and open the next one. Hide index 1 inside its section, delete
+            // the section, then destroy the archive.
+            archive = fill(archive, 6..10).await;
+            archive = archive.prune(3).await.expect("prune must succeed");
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            archive = archive.prune(8).await.expect("prune must succeed");
+            assert_eq!(reader.get(1).await.unwrap(), None);
+            assert_eq!(reader.get(9).await.unwrap(), Some(9));
+            archive.destroy().await.expect("destroy must succeed");
+            assert_eq!(reader.get(9).await.unwrap(), None);
+
+            // Each read still returns the record it selected.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+            assert_eq!(by_key.await.unwrap(), Some(1));
+            assert_eq!(by_index.await.unwrap(), 1);
+        });
+    }
+
     #[test_traced]
     fn test_reader_after_restart() {
         deterministic::Runner::default().start(|context| async move {

@@ -383,11 +383,10 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
         let prune_loc = Location::try_from(effective_prune_pos)?;
         let mut mem = Self::pinned(&metadata, Some(&journal), leaves, prune_loc).await?;
 
-        // An intact orphan leaf can reconstruct missing parents within the leaf cap.
-        if retained_size != journal_size
-            && max_leaves.is_none_or(|cap| leaves < cap)
-            && let Ok(leaf) = journal.read(*retained_size).await
-        {
+        // An orphan leaf reconstructs its missing parents within the leaf cap. The journal holds
+        // it, so a failed read fails initialization before any truncation can discard it.
+        if retained_size != journal_size && max_leaves.is_none_or(|cap| leaves < cap) {
+            let leaf = journal.read(*retained_size).await?;
             let batch = mem
                 .new_batch()
                 .add_leaf_digest(leaf)
@@ -1103,7 +1102,7 @@ mod tests {
     use commonware_parallel::Sequential;
     use commonware_runtime::{
         Blob as _, Runner, Storage as _, Supervisor as _,
-        buffer::paged::CacheRef,
+        buffer::paged::{CacheRef, corrupt_page},
         deterministic,
         mocks::{
             DelayedSyncContext, PendingSyncs, RecordingContext, drive_pending_syncs,
@@ -2113,8 +2112,6 @@ mod tests {
     /// Generates a stateful structure, simulates a crash that wrote a leaf but not its parent
     /// nodes, and confirms we appropriately recover to a valid state.
     async fn full_recovery_inner<F: Family>(context: deterministic::Context) {
-        use crate::journal::contiguous::fixed::{Config as JConfig, Journal};
-
         let hasher: Standard<Sha256> = Standard::new(ForwardFold);
         let mut mmr = Merkle::<F, _, Digest, Sequential>::init(
             context.child("first"),
@@ -2200,6 +2197,84 @@ mod tests {
     fn test_full_recovery_mmb() {
         let executor = deterministic::Runner::default();
         executor.start(full_recovery_inner::<mmb::Family>);
+    }
+
+    /// A failed read of an orphan leaf fails initialization and leaves the journal as it was.
+    #[test_traced]
+    fn test_full_recovery_reports_unreadable_orphan_leaf() {
+        deterministic::Runner::default().start(|context| async move {
+            // Two digests fill a page and one blob holds every node.
+            const LOGICAL_PAGE_SIZE: u64 = 64;
+            let cfg = Config {
+                items_per_blob: NZU64!(1024),
+                page_cache: CacheRef::new(NZU16!(LOGICAL_PAGE_SIZE as u16), PAGE_CACHE_SIZE),
+                ..test_config()
+            };
+            let journal_cfg = JConfig {
+                partition: cfg.journal_partition.clone(),
+                items_per_blob: cfg.items_per_blob,
+                write_buffer: cfg.write_buffer,
+                replay_buffer: cfg.replay_buffer,
+                page_cache: cfg.page_cache.clone(),
+            };
+
+            // Persist a tree of 255 leaves, whose 502 nodes end on a page boundary.
+            let hasher: Standard<Sha256> = Standard::new(ForwardFold);
+            let mut mmr = Merkle::<mmr::Family, _, Digest, Sequential>::init(
+                context.child("first"),
+                &hasher,
+                cfg.clone(),
+            )
+            .await
+            .unwrap();
+            let mut batch = mmr.new_batch();
+            for i in 0..255 {
+                batch = batch.add(&hasher, test_digest(i).as_ref());
+            }
+            let batch = batch.merkleize(mmr.mem(), &hasher);
+            mmr = mmr.apply_batch(&batch).unwrap();
+            assert_eq!(*mmr.size(), 502);
+            let mmr = mmr.sync().await.unwrap();
+            drop(mmr);
+
+            // The next leaf needs eight parents. Persist the leaf and seven of them, as an
+            // interrupted append can.
+            let mut journal: Journal<_, Digest> =
+                Journal::init(context.child("orphan"), journal_cfg.clone())
+                    .await
+                    .unwrap();
+            for i in 0..8 {
+                (journal, _) = journal.append(&test_digest(1000 + i)).await.unwrap();
+            }
+            let journal = journal.sync().await.unwrap();
+            assert_eq!(journal.size(), 510);
+            drop(journal);
+
+            // Damage the page that holds the orphan leaf. The pages after it stay valid.
+            corrupt_page(
+                &context,
+                &format!("{}-blobs", cfg.journal_partition),
+                &0u64.to_be_bytes(),
+                502 * 32 / LOGICAL_PAGE_SIZE,
+                LOGICAL_PAGE_SIZE,
+            )
+            .await;
+
+            // Initialization reports the failed read.
+            let result = Merkle::<mmr::Family, _, Digest, Sequential>::init(
+                context.child("second"),
+                &hasher,
+                cfg.clone(),
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Journal(_))));
+
+            // The journal still holds the leaf and the nodes after it.
+            let journal: Journal<_, Digest> = Journal::init(context.child("check"), journal_cfg)
+                .await
+                .unwrap();
+            assert_eq!(journal.size(), 510);
+        });
     }
 
     async fn full_pruning_inner<F: Family>(context: deterministic::Context) {

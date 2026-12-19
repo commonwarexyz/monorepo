@@ -2329,7 +2329,7 @@ mod tests {
             assert_eq!(reader.get(offset, size).await.unwrap(), [7; 16]);
             assert!(matches!(
                 reader.get(next_offset, next_size).await,
-                Err(Error::Runtime(RError::BlobInsufficientLength))
+                Err(Error::ItemOutOfRange(offset)) if offset == next_offset
             ));
 
             // The reader must outlive the journal.

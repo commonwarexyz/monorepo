@@ -12,7 +12,7 @@ use commonware_codec::{
 use commonware_cryptography::Hasher;
 use commonware_cryptography_crc::{self as crc32, Crc32};
 use commonware_runtime::{
-    Blob, BufMut, IoBuf, IoBufMut, ReadOptions, WriteOptions, buffer,
+    Blob, BufMut, IoBuf, IoBufMut, IoBufs, ReadOptions, WriteOptions, buffer,
     telemetry::metrics::{Counter, MetricsExt as _},
 };
 use commonware_utils::{Array, Span};
@@ -252,6 +252,11 @@ impl Entry {
     fn is_valid(&self) -> bool {
         Self::compute_crc(self.epoch, self.section, self.position, self.added) == self.crc
     }
+
+    /// Check if this entry is empty, or valid and written no later than `epoch`.
+    fn is_committed(&self, epoch: u64) -> bool {
+        self.is_empty() || (self.is_valid() && self.epoch <= epoch)
+    }
 }
 
 impl FixedSize for Entry {
@@ -462,18 +467,13 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         Self::parse_entries(read_buf.freeze())
     }
 
-    /// Clear a non-empty table entry that is invalid or newer than `max_valid_epoch`.
-    ///
-    /// Returns whether the entry was cleared.
-    async fn recover_entry(
+    /// Clear a table entry that is invalid or newer than `max_valid_epoch`.
+    async fn clear_entry(
         blob: &E::Blob,
         entry: &mut Entry,
         entry_offset: u64,
         max_valid_epoch: u64,
-    ) -> Result<bool, Error> {
-        if entry.is_empty() || (entry.is_valid() && entry.epoch <= max_valid_epoch) {
-            return Ok(false);
-        }
+    ) -> Result<(), Error> {
         debug!(
             valid_epoch = max_valid_epoch,
             entry_epoch = entry.epoch,
@@ -483,10 +483,13 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         let zero_buf = IoBuf::from(&[0u8; Entry::SIZE]);
         blob.write_at(entry_offset, zero_buf, WriteOptions::default())
             .await?;
-        Ok(true)
+        Ok(())
     }
 
     /// Clear every non-empty table entry that is invalid or newer than `max_valid_epoch`.
+    ///
+    /// An interrupted epoch can replace only one slot. Fail if neither slot is empty or
+    /// committed, or if two committed slots have the same epoch.
     ///
     /// Returns (modified, resizable) where:
     /// - modified: whether any entries were cleared
@@ -502,30 +505,46 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         let blob_size = Self::table_offset(table_size);
         let mut reader = buffer::Read::new(Arc::clone(blob), blob_size, table_replay_buffer);
 
-        // Iterate over all table entries and overwrite invalid ones
+        // Read whole buckets in batches, even when the budget is smaller than one bucket.
+        let run = (table_replay_buffer.get() / Entry::FULL_SIZE).max(1);
+        let mut run_buf = IoBufs::default();
         let mut modified = false;
         let mut resizable = 0u32;
         for table_index in 0..table_size {
             let offset = Self::table_offset(table_index);
 
-            // Read both entries from the buffer.
-            let entry_buf = reader.read(Entry::FULL_SIZE).await?;
-            let (mut entry1, mut entry2) = Self::parse_entries(entry_buf)?;
+            // Read the next run of entries once the last one is used up.
+            if run_buf.is_empty() {
+                let entries = run.min((table_size - table_index) as usize);
+                run_buf = reader.read(entries * Entry::FULL_SIZE).await?;
+            }
+            let (mut entry1, mut entry2) = Self::parse_entries(&mut run_buf)?;
 
-            // Check both entries
-            let entry1_cleared =
-                Self::recover_entry(blob, &mut entry1, offset, max_valid_epoch).await?;
-            let entry2_cleared = Self::recover_entry(
-                blob,
-                &mut entry2,
-                offset + Entry::SIZE as u64,
-                max_valid_epoch,
-            )
-            .await?;
-            modified |= entry1_cleared || entry2_cleared;
+            // An epoch changes at most one slot of an entry, so a crash after the checkpoint
+            // leaves the other slot empty or committed. An entry without such a slot is damage.
+            let committed1 = entry1.is_committed(max_valid_epoch);
+            let committed2 = entry2.is_committed(max_valid_epoch);
+            if !committed1 && !committed2 {
+                return Err(Error::InvalidTableEntry(table_index));
+            }
 
-            // If the latest entry has reached the resize frequency, increment the resizable entries
-            if let Some((_, _, added)) = Self::read_latest_entry(&entry1, &entry2)
+            // Clear the slot written after the checkpoint, if any.
+            if !committed1 {
+                Self::clear_entry(blob, &mut entry1, offset, max_valid_epoch).await?;
+                modified = true;
+            }
+            if !committed2 {
+                let offset = offset + Entry::SIZE as u64;
+                Self::clear_entry(blob, &mut entry2, offset, max_valid_epoch).await?;
+                modified = true;
+            }
+
+            // If the latest entry has reached the resize frequency, increment the resizable
+            // entries. Both slots are now empty or committed, so neither needs its checksum
+            // again.
+            let live = |entry| (!Entry::is_empty(entry)).then_some(entry);
+            if let Some((_, _, added)) =
+                Self::latest_entry(table_index, live(&entry1), live(&entry2))?
                 && added >= table_resize_frequency
             {
                 resizable += 1;
@@ -559,23 +578,47 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         }
     }
 
-    /// Read the latest valid entry from two table slots.
-    fn read_latest_entry(entry1: &Entry, entry2: &Entry) -> Option<(u64, u64, u8)> {
-        match (
-            !entry1.is_empty() && entry1.is_valid(),
-            !entry2.is_empty() && entry2.is_valid(),
-        ) {
-            (true, true) => match entry1.epoch.cmp(&entry2.epoch) {
-                Ordering::Greater => Some((entry1.section, entry1.position, entry1.added)),
-                Ordering::Less => Some((entry2.section, entry2.position, entry2.added)),
-                Ordering::Equal => {
-                    unreachable!("two valid entries with the same epoch")
-                }
+    /// Read the latest entry from the two table slots at `table_index`.
+    ///
+    /// Recovery leaves every slot empty or valid, and later writes replace a whole slot, so a slot
+    /// that is neither is damage and fails with [Error::InvalidTableEntry]. So do two valid slots
+    /// with the same epoch.
+    fn read_latest_entry(
+        table_index: u32,
+        entry1: &Entry,
+        entry2: &Entry,
+    ) -> Result<Option<(u64, u64, u8)>, Error> {
+        let live = |entry| {
+            if Entry::is_empty(entry) {
+                Ok(None)
+            } else if Entry::is_valid(entry) {
+                Ok(Some(entry))
+            } else {
+                Err(Error::InvalidTableEntry(table_index))
+            }
+        };
+        Self::latest_entry(table_index, live(entry1)?, live(entry2)?)
+    }
+
+    /// Pick the entry with the later epoch among the slots that hold a valid one.
+    ///
+    /// Fails with [Error::InvalidTableEntry] when both hold the same epoch, since an epoch
+    /// changes at most one slot of an entry.
+    fn latest_entry(
+        table_index: u32,
+        entry1: Option<&Entry>,
+        entry2: Option<&Entry>,
+    ) -> Result<Option<(u64, u64, u8)>, Error> {
+        let latest = match (entry1, entry2) {
+            (Some(entry1), Some(entry2)) => match entry1.epoch.cmp(&entry2.epoch) {
+                Ordering::Greater => entry1,
+                Ordering::Less => entry2,
+                Ordering::Equal => return Err(Error::InvalidTableEntry(table_index)),
             },
-            (true, false) => Some((entry1.section, entry1.position, entry1.added)),
-            (false, true) => Some((entry2.section, entry2.position, entry2.added)),
-            (false, false) => None,
-        }
+            (Some(entry), None) | (None, Some(entry)) => entry,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some((latest.section, latest.position, latest.added)))
     }
 
     /// Write a table entry to the appropriate slot based on epoch.
@@ -810,7 +853,7 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         // Get head of the chain from table
         let table_index = self.table_index(&key);
         let (entry1, entry2) = Self::read_table(&self.table, table_index).await?;
-        let head = Self::read_latest_entry(&entry1, &entry2);
+        let head = Self::read_latest_entry(table_index, &entry1, &entry2)?;
 
         // Create key entry with pointer to previous head (value location set by oversized.append)
         let key_entry = Record::new(
@@ -884,7 +927,9 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
         // Get head of the chain from table
         let table_index = self.table_index(key);
         let (entry1, entry2) = Self::read_table(&self.table, table_index).await?;
-        let Some((mut section, mut position, _)) = Self::read_latest_entry(&entry1, &entry2) else {
+        let Some((mut section, mut position, _)) =
+            Self::read_latest_entry(table_index, &entry1, &entry2)?
+        else {
             return Ok(None);
         };
 
@@ -992,12 +1037,12 @@ impl<E: Context, K: Array, V: CodecShared> Inner<E, K, V> {
 
         // Process each entry in the chunk
         let mut writes = IoBufMut::with_capacity(chunk_bytes);
-        for _ in 0..chunk_size {
+        for table_index in current_index..chunk_end {
             // Parse the next two slots directly from the read stream.
             let (entry1, entry2) = Self::parse_entries(&mut read_buf)?;
 
             // Get the current head
-            let head = Self::read_latest_entry(&entry1, &entry2);
+            let head = Self::read_latest_entry(table_index, &entry1, &entry2)?;
 
             // Get the reset entry (may be empty)
             let reset_entry = match head {
@@ -1297,6 +1342,196 @@ mod tests {
         is_send(freezer.destroy());
     }
 
+    /// A four-entry table that never resizes in these tests.
+    fn small_table_config() -> super::super::Config<()> {
+        super::super::Config {
+            key_partition: "test-key-index".into(),
+            key_write_buffer: NZUsize!(1024),
+            key_page_cache: CacheRef::new(NZU16!(1024), NZUsize!(10)),
+            value_partition: "test-value-journal".into(),
+            value_compression: None,
+            value_write_buffer: NZUsize!(1024),
+            value_target_size: 10 * 1024 * 1024,
+            table_partition: "test-table".into(),
+            table_initial_size: 4,
+            table_resize_frequency: NZU8!(4),
+            table_resize_chunk_size: NZU32!(4),
+            table_replay_buffer: NZUsize!(64 * 1024),
+            codec_config: (),
+        }
+    }
+
+    /// The replay budget can hold more entries than a table index can count.
+    #[test]
+    fn recovery_caps_the_read_at_the_table_end() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut cfg = small_table_config();
+            let freezer = TestFreezer::init(context.child("write"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let key = U64::from(7);
+            let (freezer, _) = freezer.put(key.clone(), &42).await.unwrap();
+            let checkpoint = freezer.close().await.unwrap();
+
+            // Reopen the four buckets with room for 2^32 in one read.
+            cfg.table_replay_buffer = NZUsize!(Entry::FULL_SIZE << 32);
+            let freezer = TestFreezer::init(context.child("read"), cfg, Some(checkpoint))
+                .await
+                .unwrap();
+            assert_eq!(freezer.get(Identifier::Key(&key)).await.unwrap(), Some(42));
+        });
+    }
+
+    /// A table slot as recovery may find it, relative to the bucket's committed head.
+    #[derive(Clone, Copy)]
+    enum Slot {
+        /// The committed head.
+        Head,
+        /// Never written.
+        Empty,
+        /// The head with its checksum broken.
+        Torn,
+        /// A valid entry written `n` epochs after the checkpoint.
+        Newer(u64),
+        /// A valid entry with the head's epoch.
+        SameEpoch,
+    }
+
+    /// Recovery repairs the bucket states a crash after the last sync can leave, where one slot is
+    /// still empty or committed, and fails on the rest. `Ok` holds what the head's key reads
+    /// after recovery.
+    #[rstest::rstest]
+    #[case::torn_beside_head(Slot::Head, Slot::Torn, Ok(Some(42)))]
+    #[case::newer_beside_head(Slot::Head, Slot::Newer(1), Ok(Some(42)))]
+    #[case::torn_beside_empty(Slot::Torn, Slot::Empty, Ok(None))]
+    #[case::newer_beside_empty(Slot::Newer(1), Slot::Empty, Ok(None))]
+    #[case::both_torn(Slot::Torn, Slot::Torn, Err(()))]
+    #[case::torn_beside_newer(Slot::Torn, Slot::Newer(1), Err(()))]
+    #[case::both_newer(Slot::Newer(1), Slot::Newer(2), Err(()))]
+    #[case::same_epoch(Slot::Head, Slot::SameEpoch, Err(()))]
+    fn recovery_rejects_bucket_states_a_crash_cannot_leave(
+        #[case] first: Slot,
+        #[case] second: Slot,
+        #[case] expected: Result<Option<i32>, ()>,
+    ) {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = small_table_config();
+
+            // Commit one key, which lands in slot 0 of bucket 0.
+            let key = test_key_at_index(4, 0);
+            let freezer =
+                Freezer::<_, FixedBytes<64>, i32>::init(context.child("first"), cfg.clone(), None)
+                    .await
+                    .unwrap();
+            let (freezer, _) = freezer.put(key.clone(), &42).await.unwrap();
+            let checkpoint = freezer.close().await.unwrap();
+
+            // Rewrite both slots of the bucket.
+            let (blob, _) = context.open(&cfg.table_partition, b"table").await.unwrap();
+            let bucket = blob
+                .read_at(0, Entry::FULL_SIZE, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            let (head, _) =
+                Inner::<Context, FixedBytes<64>, i32>::parse_entries(Copying(bucket.as_ref()))
+                    .unwrap();
+            let encode = |slot: Slot| -> Vec<u8> {
+                match slot {
+                    Slot::Head => head.encode().to_vec(),
+                    Slot::Empty => vec![0; Entry::SIZE],
+                    Slot::Torn => {
+                        let mut torn = head.encode().to_vec();
+                        torn[Entry::SIZE - 1] ^= 0xFF;
+                        torn
+                    }
+                    Slot::Newer(n) => {
+                        Entry::new(checkpoint.epoch + n, head.section, head.position, 1)
+                            .encode()
+                            .to_vec()
+                    }
+                    Slot::SameEpoch => Entry::new(head.epoch, head.section, head.position + 1, 0)
+                        .encode()
+                        .to_vec(),
+                }
+            };
+            let mut slots = encode(first);
+            slots.extend(encode(second));
+            blob.write_at(0, slots, WriteOptions::SYNC).await.unwrap();
+            drop(blob);
+
+            let result = Freezer::<_, FixedBytes<64>, i32>::init(
+                context.child("second"),
+                cfg,
+                Some(checkpoint),
+            )
+            .await;
+            match expected {
+                Ok(value) => {
+                    let freezer = result.unwrap();
+                    assert_eq!(freezer.get(Identifier::Key(&key)).await.unwrap(), value);
+                }
+                Err(()) => assert!(matches!(result, Err(Error::InvalidTableEntry(0)))),
+            }
+        });
+    }
+
+    /// Recovery leaves every table slot empty or valid, so a slot that is neither at read time is
+    /// damage. A lookup through it fails whether the other slot is empty or holds a valid head,
+    /// and a bucket never written still misses.
+    #[rstest::rstest]
+    #[case::beside_empty_slot(1)]
+    #[case::beside_valid_slot(2)]
+    fn damaged_table_slot_fails_lookup(#[case] commits: i32) {
+        deterministic::Runner::default().start(|context| async move {
+            let cfg = small_table_config();
+
+            // Each commit writes the bucket's head in a new epoch, filling slot 0 then slot 1.
+            let key = test_key_at_index(4, 0);
+            let mut freezer =
+                Freezer::<_, FixedBytes<64>, i32>::init(context.child("freezer"), cfg, None)
+                    .await
+                    .unwrap();
+            for value in 0..commits {
+                (freezer, _) = freezer.put(key.clone(), &value).await.unwrap();
+                (freezer, _) = freezer.sync().await.unwrap();
+            }
+
+            // Flip a bit of slot 0's checksum under the open freezer.
+            let crc = Entry::SIZE as u64 - 4;
+            let mut damaged = freezer
+                .0
+                .table
+                .read_at(crc, 4, ReadOptions::default())
+                .await
+                .unwrap()
+                .coalesce();
+            damaged.as_mut()[0] ^= 0xFF;
+            freezer
+                .0
+                .table
+                .write_at(crc, damaged, WriteOptions::default())
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                freezer.get(Identifier::Key(&key)).await,
+                Err(Error::InvalidTableEntry(0))
+            ));
+            assert!(matches!(
+                freezer.has(&key).await,
+                Err(Error::InvalidTableEntry(0))
+            ));
+            let unwritten = test_key_at_index(4, 1);
+            assert_eq!(
+                freezer.get(Identifier::Key(&unwritten)).await.unwrap(),
+                None
+            );
+
+            freezer.destroy().await.unwrap();
+        });
+    }
+
     /// Recovery durably zeroes a table slot that a torn write left invalid, so the bucket's next
     /// put finds an empty slot beside the committed head.
     #[test_traced]
@@ -1483,18 +1718,15 @@ mod tests {
                     .unwrap();
             }
 
-            // Reopen to trigger recovery. The bug would set both cleared entries to
-            // Entry::new(0,0,0,0) which has is_empty()=false and is_valid()=true.
-            // read_latest_entry would then see two "valid" entries with epoch=0 and
-            // panic on unreachable!().
-            let freezer = Freezer::<_, FixedBytes<64>, i32>::init(
+            // Reopen to trigger recovery. A crash never leaves both slots invalid, so recovery
+            // reports the damage as an error rather than clearing the entry or panicking.
+            let result = Freezer::<_, FixedBytes<64>, i32>::init(
                 context.child("second"),
                 cfg.clone(),
                 Some(checkpoint),
             )
-            .await
-            .unwrap();
-            drop(freezer);
+            .await;
+            assert!(matches!(result, Err(Error::InvalidTableEntry(0))));
         });
     }
 

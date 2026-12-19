@@ -109,7 +109,7 @@ use crate::{
         contiguous::Contiguous,
     },
     merkle::{
-        Bagging, Family, Location,
+        Bagging, Error as MerkleError, Family, Location,
         hasher::{Hasher as MerkleHasher, Standard as StandardHasher},
     },
     qmdb::operation::Committable,
@@ -458,6 +458,40 @@ pub enum Error<F: Family> {
     /// The payload is the requested or selected operation count, not its inactivity floor.
     #[error("historical floor pruned for size: {0}")]
     HistoricalFloorPruned(Location<F>),
+}
+
+impl<F: Family> crate::settle::StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            Self::Runtime(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+}
+
+impl<F: Family> Error<F> {
+    /// Whether a sync source lacks the requested range, commit or witness.
+    ///
+    /// A retained operation can turn out not to be a commit. Reading it successfully
+    /// distinguishes that refusal from a storage failure.
+    pub const fn is_absent(&self) -> bool {
+        matches!(
+            self,
+            Self::OperationPruned(_)
+                | Self::NotCommitBoundary(_)
+                | Self::HistoricalFloorPruned(_)
+                | Self::Journal(JournalError::ItemPruned(_) | JournalError::ItemOutOfRange(_))
+                | Self::Merkle(
+                    MerkleError::RangeOutOfBounds(_)
+                        | MerkleError::LocationOverflow(_)
+                        | MerkleError::ElementPruned(_)
+                        | MerkleError::Empty
+                )
+        )
+    }
 }
 
 impl<F: Family> From<authenticated::Error<F>> for Error<F> {

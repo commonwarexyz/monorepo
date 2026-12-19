@@ -93,6 +93,15 @@ pub enum Error<F: Family> {
     Journal(#[from] super::Error),
 }
 
+impl<F: Family> crate::settle::StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Merkle(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+        }
+    }
+}
+
 /// Strong ref to a [`MerkleizedBatch`] in the journal-batch chain.
 type MerkleizedBatchArc<F, H, Item, S> = Arc<MerkleizedBatch<F, H, Item, S>>;
 

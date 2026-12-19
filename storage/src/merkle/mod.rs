@@ -440,3 +440,14 @@ pub enum Error<F: Family> {
     #[error("bit offset {0} out of bounds (size: {1})")]
     BitOutOfBounds(u64, u64),
 }
+
+#[cfg(feature = "std")]
+impl<F: Family> crate::settle::StorageError for Error<F> {
+    fn is_closed_or_aborted(&self) -> bool {
+        match self {
+            Self::Metadata(err) => err.is_closed_or_aborted(),
+            Self::Journal(err) => err.is_closed_or_aborted(),
+            _ => false,
+        }
+    }
+}

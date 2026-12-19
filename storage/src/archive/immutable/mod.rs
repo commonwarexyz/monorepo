@@ -632,6 +632,49 @@ mod tests {
         });
     }
 
+    /// A read keeps the record it selected while the archive writes more records and destroys
+    /// itself. Indices that hold no record miss.
+    #[test]
+    fn test_selected_read_outlives_destroy() {
+        deterministic::Runner::default().start(|context| async move {
+            let gates = Gates::default();
+            let context = DelayedReadContext {
+                inner: context,
+                pending: gates.clone(),
+            };
+            let archive = Archive::init(context.child("storage"), config(4))
+                .await
+                .unwrap();
+            let mut archive = fill(archive, [0, 1, 3, 4]).await;
+            let reader = archive.reader();
+
+            // An index in a gap, above the last record or past every section misses.
+            for index in [2, 5, 8, 1 << 40, u64::MAX] {
+                assert_eq!(reader.get(index).await.unwrap(), None, "{index}");
+                assert!(!reader.has(index), "{index}");
+            }
+
+            // Park a read at a blob read, after it loaded its view.
+            let gated = gates.arm();
+            let held = context.child("held").spawn({
+                let reader = reader.clone();
+                move |_| async move { reader.get(1).await }
+            });
+            gated.blocked.await.unwrap();
+
+            // Fill the gap next to the record, extend both sections and open new ones, then
+            // destroy the archive.
+            archive = fill(archive, [2, 5, 9]).await;
+            assert_eq!(reader.get(2).await.unwrap(), Some(2));
+            archive.destroy().await.unwrap();
+            assert_eq!(reader.get(2).await.unwrap(), None);
+
+            // The parked read still returns the record it selected.
+            gated.release.send(()).unwrap();
+            assert_eq!(held.await.unwrap().unwrap(), Some(1));
+        });
+    }
+
     /// Reopening with a different `items_per_section` fails instead of addressing committed
     /// sections by the new size.
     #[test]
