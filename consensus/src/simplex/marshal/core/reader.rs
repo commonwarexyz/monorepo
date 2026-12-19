@@ -1436,54 +1436,43 @@ mod tests {
         });
     }
 
-    /// A floor that waits for its block and is then covered by a raised round floor is
-    /// finished, and lookups return to the readers.
+    /// A later finalization can release a pending floor without its anchor.
+    /// Height lookups must return to the readers when it does.
     #[test]
     fn lookups_return_to_the_readers_after_a_waiting_floor_is_covered() {
         runner().start(|mut context| async move {
-            // Store twenty five blocks. Only the finalization of the last one is in the
-            // certificate store, so processing a block below it does not raise the round floor.
-            let cached: Vec<_> = (1..=24).collect();
+            // Keep a readable block at 1 and start from a local anchor at 10.
+            // Marshal has no evidence of the height of the requested floor at 5.
             let application = Application::manual_ack();
-            let run = Box::pin(Run::<25>::seeded(
+            let run = Run::<11>::start(
                 &mut context,
                 "reader-floor-covered",
-                25,
-                &cached,
+                1,
                 application.clone(),
-                |_, _, _, _| {},
-            ))
+                |config, chain, _, _| config.start = Start::Anchor(chain[9].0.clone().into()),
+            )
             .await;
-
-            // The application processes the blocks through the tenth, and a prune deletes the
-            // blocks below it.
-            while application.acknowledged().await != Height::new(10) {}
-            run.processed(10).await;
-            run.mailbox().prune(Height::new(10));
-            run.processed(10).await;
-            assert!(run.mailbox().get_block(Height::new(5)).await.is_none());
-
-            // A floor at block five waits for its block, which no store holds any more.
-            let fetches = run.marshal.resolver.fetches().len();
             run.mailbox().set_floor(run.chain[4].1.clone());
-            while run.marshal.resolver.fetches().len() == fetches {
-                reschedule().await;
-            }
+            let mut settled = pin!(run.mailbox().wait_for_floor());
+            assert!(futures::poll!(&mut settled).is_pending());
+            run.mailbox().set_floor(run.chain[5].1.clone());
+            run.mailbox().set_floor(run.chain[3].1.clone());
+            run.processed(10).await;
 
-            // The actor answers lookups while the floor waits, and the readers are not asked.
+            // The replacement at 6 still waits after the older request at 4 is discarded.
+            assert!(futures::poll!(&mut settled).is_pending());
             let before = run.reads();
-            run.assert_stored(25).await;
+            run.assert_stored(1).await;
             assert_eq!(run.reads(), before);
 
-            // The finalization of processed block 10 advances the cutoff past the pending floor.
-            let _ = run
-                .mailbox()
-                .clone()
-                .report(Activity::Finalization(run.chain[9].1.clone()));
-            let _ = run.mailbox().get_processed().await;
-
-            // The floor is finished, so lookups return to the readers.
-            assert_read(&run, 25).await;
+            // The successor proves the missing floor is stale and releases the readers.
+            run.finalize(11);
+            let floor = settled
+                .await
+                .expect("the successor must settle the replacement");
+            assert!(floor.cutoff().covers(run.chain[5].1.round()));
+            assert_eq!(application.acknowledged().await, Height::new(11));
+            assert_read(&run, 1).await;
         });
     }
 

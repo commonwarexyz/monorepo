@@ -32,6 +32,11 @@ pub enum Start<S: Verifier, C: Digest, B> {
     /// or below the anchor. Durable progress above the anchor takes precedence on restart. The anchor height must be less than `u64::MAX`.
     Anchor(B),
     /// Start from a finalized commitment.
+    ///
+    /// If the round is still uncovered, marshal verifies the finalization. When its
+    /// block is missing, a gap-free chain from the processed height through a later
+    /// finalization can prove that the block was already processed. Marshal checks
+    /// again as blocks and finalizations arrive.
     Floor(Finalization<S, C>),
 }
 
