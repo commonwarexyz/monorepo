@@ -7,9 +7,10 @@ use crate::{
 };
 use commonware_conformance::{Conformance, conformance_tests};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    Blake3, ChaCha20Poly1305, Keccak256, Sha3_256, Signer as _,
     ed25519::{PrivateKey, PublicKey},
     handshake::sake::X25519,
+    transcript::Hasher,
 };
 use commonware_runtime::{
     Clock as _, Error, IoBufs, Runner as _, Sink, Spawner as _, Supervisor as _, deterministic,
@@ -17,7 +18,7 @@ use commonware_runtime::{
 };
 use commonware_utils::sync::Mutex;
 use rand::RngExt as _;
-use std::{ops::RangeInclusive, sync::Arc, time::Duration};
+use std::{marker::PhantomData, ops::RangeInclusive, sync::Arc, time::Duration};
 
 const NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_CUPS_CONFORMANCE_TESTS";
 
@@ -56,12 +57,16 @@ impl Sink for Tap {
 /// in both directions, so it pins the handshake and the record format of each version.
 /// Ephemeral keys and timestamps come from the deterministic runtime, so a change to its scheduling
 /// can also move the log.
-fn exchange(
+fn exchange<H: Hasher>(
     seed: u64,
     sake: impl FnOnce(&mut deterministic::Context) -> sake::Version + Send + 'static,
     cups: cups::Version,
 ) -> Vec<u8> {
-    let runner = deterministic::Runner::new(deterministic::Config::default().with_seed(seed));
+    let runner = deterministic::Runner::new(
+        deterministic::Config::default()
+            .with_seed(seed)
+            .with_storage_fault_config(deterministic::FaultConfig::in_call_order()),
+    );
     runner.start(|mut context| async move {
         // Start at a seeded time so handshake timestamps have nonzero upper bytes.
         let start = context.random_range(1 << 40..1 << 41);
@@ -88,7 +93,7 @@ fn exchange(
         // entry at V0 and V1, and under V2 the named entry with the key the name encodes.
         let upgrader = |signer: PrivateKey| -> SakeCups<PublicKey, ChaCha20Poly1305> {
             Cups::new(Sake::new(
-                Identity::new(signer.public_key()).with(signer, X25519),
+                Identity::new(signer.public_key()).with::<H>(signer, X25519),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             ))
@@ -96,14 +101,14 @@ fn exchange(
         let suite = |upgrader: &SakeCups<PublicKey, ChaCha20Poly1305>, peer: PublicKey| {
             let keyed = |sake| -> SakeCupsSuite {
                 upgrader
-                    .keyed::<PublicKey, _>(X25519, sake, cups)
+                    .keyed::<PublicKey, _, H>(X25519, sake, cups)
                     .suite(&())
             };
             match sake {
                 sake::Version::V0 => keyed(sake::Legacy::V0),
                 sake::Version::V1 => keyed(sake::Legacy::V1),
                 sake::Version::V2(scheme) => upgrader
-                    .named::<PublicKey, _>(X25519, scheme, cups)
+                    .named::<PublicKey, _, H>(X25519, scheme, cups)
                     .suite(&peer),
             }
         };
@@ -167,58 +172,81 @@ fn exchange(
 }
 
 /// Pins a SAKE V0 connection carrying CUPS V0 records.
-struct CupsV0;
+struct CupsV0<H = Blake3>(PhantomData<H>);
 
-impl Conformance for CupsV0 {
+impl<H: Hasher> Conformance for CupsV0<H> {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |_| sake::Version::V0, cups::Version::V0)
+        exchange::<H>(seed, |_| sake::Version::V0, cups::Version::V0)
     }
 }
 
 /// Pins a SAKE V1 connection carrying CUPS V1 records.
-struct CupsV1;
+struct CupsV1<H = Blake3>(PhantomData<H>);
 
-impl Conformance for CupsV1 {
+impl<H: Hasher> Conformance for CupsV1<H> {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |_| sake::Version::V1, cups::Version::V1)
+        exchange::<H>(seed, |_| sake::Version::V1, cups::Version::V1)
     }
 }
 
 /// Pins a SAKE V0 connection carrying CUPS V1 records.
-struct SakeV0CupsV1;
+struct SakeV0CupsV1<H = Blake3>(PhantomData<H>);
 
-impl Conformance for SakeV0CupsV1 {
+impl<H: Hasher> Conformance for SakeV0CupsV1<H> {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |_| sake::Version::V0, cups::Version::V1)
+        exchange::<H>(seed, |_| sake::Version::V0, cups::Version::V1)
     }
 }
 
 /// Pins a SAKE V1 connection carrying CUPS V0 records.
-struct SakeV1CupsV0;
+struct SakeV1CupsV0<H = Blake3>(PhantomData<H>);
 
-impl Conformance for SakeV1CupsV0 {
+impl<H: Hasher> Conformance for SakeV1CupsV0<H> {
     async fn commit(seed: u64) -> Vec<u8> {
-        exchange(seed, |_| sake::Version::V1, cups::Version::V0)
+        exchange::<H>(seed, |_| sake::Version::V1, cups::Version::V0)
     }
 }
 
-/// Pins a SAKE V2 connection with a nonzero scheme byte carrying CUPS V1 records, between peers
-/// named by their keys.
-struct SakeV2CupsV1;
+/// A nonzero scheme byte distinguishes the selected entry from a hardcoded zero.
+fn v2(context: &mut deterministic::Context) -> sake::Version {
+    sake::Version::V2(context.random_range(1..=u8::MAX))
+}
 
-impl Conformance for SakeV2CupsV1 {
+/// Pins a SAKE V2 connection carrying CUPS V0 records.
+struct SakeV2CupsV0<H = Blake3>(PhantomData<H>);
+
+impl<H: Hasher> Conformance for SakeV2CupsV0<H> {
     async fn commit(seed: u64) -> Vec<u8> {
-        let sake = |context: &mut deterministic::Context| {
-            sake::Version::V2(context.random_range(1..=u8::MAX))
-        };
-        exchange(seed, sake, cups::Version::V1)
+        exchange::<H>(seed, v2, cups::Version::V0)
+    }
+}
+
+/// Pins a SAKE V2 connection carrying CUPS V1 records.
+struct SakeV2CupsV1<H = Blake3>(PhantomData<H>);
+
+impl<H: Hasher> Conformance for SakeV2CupsV1<H> {
+    async fn commit(seed: u64) -> Vec<u8> {
+        exchange::<H>(seed, v2, cups::Version::V1)
     }
 }
 
 conformance_tests! {
     CupsV0 => 256,
+    CupsV0<Sha3_256> => 256,
+    CupsV0<Keccak256> => 256,
     CupsV1 => 256,
+    CupsV1<Sha3_256> => 256,
+    CupsV1<Keccak256> => 256,
     SakeV0CupsV1 => 256,
+    SakeV0CupsV1<Sha3_256> => 256,
+    SakeV0CupsV1<Keccak256> => 256,
     SakeV1CupsV0 => 256,
+    SakeV1CupsV0<Sha3_256> => 256,
+    SakeV1CupsV0<Keccak256> => 256,
+    SakeV2CupsV0 => 256,
+    SakeV2CupsV0<Sha3_256> => 256,
+    SakeV2CupsV0<Keccak256> => 256,
     SakeV2CupsV1 => 256,
+    SakeV2CupsV1<Sha3_256> => 256,
+    SakeV2CupsV1<Keccak256> => 256,
 }

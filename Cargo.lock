@@ -2127,6 +2127,8 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "rand 0.10.2",
+ "rand_core 0.10.1",
+ "rstest",
  "subtle",
  "zeroize",
 ]
@@ -2261,18 +2263,14 @@ dependencies = [
 name = "commonware-cryptography-keccak"
 version = "2026.11.0"
 dependencies = [
- "arbitrary",
- "bytes",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
- "commonware-formatting",
  "commonware-macros",
- "commonware-math",
  "commonware-parallel",
  "commonware-simd",
- "commonware-utils",
  "rand_core 0.10.1",
+ "rstest",
  "sha3",
  "zeroize",
 ]

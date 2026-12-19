@@ -19,6 +19,7 @@ commonware-cryptography.workspace = true
 commonware-macros.workspace = true
 commonware-parallel.workspace = true
 commonware-simd.workspace = true
+rand_core.workspace = true
 subtle.workspace = true
 zeroize = { workspace = true, features = ["zeroize_derive"] }
 
@@ -31,6 +32,7 @@ commonware-parallel = { workspace = true, features = ["test-utils"] }
 commonware-utils = { workspace = true, features = ["std"] }
 criterion.workspace = true
 rand.workspace = true
+rstest.workspace = true
 
 [lib]
 bench = false
