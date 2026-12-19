@@ -493,8 +493,11 @@ where
             // Callers wait for their own verification and certification writes. Keep the
             // actor's remaining receipts here so a stopped worker cannot hide a write failure.
             let mut syncs = SyncPool::new();
+
+            // A clean reader exit can race a failed write held by the current handler.
+            // Let the actor finish that handler and observe its own stop signal.
             let result = select! {
-                result = reader => {
+                result @ Err(_) = reader => {
                     let _ = settle(result, "marshal reader failed");
                     Ok(())
                 },

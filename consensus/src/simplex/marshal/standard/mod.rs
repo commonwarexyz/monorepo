@@ -6800,11 +6800,12 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
-    fn test_standard_archive_shutdown_during_finalization_sync<H: TestHarness>(
+    fn test_standard_shutdown_during_finalization_sync<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
         #[values(false, true)] failed: bool,
+        #[values(false, true)] stop_runtime: bool,
     ) {
-        harness::archive_shutdown_during_finalization_sync::<H>(failed);
+        harness::shutdown_during_finalization_sync::<H>(failed, stop_runtime);
     }
 
     #[rstest]

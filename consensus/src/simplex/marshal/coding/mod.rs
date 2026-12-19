@@ -2017,8 +2017,11 @@ mod tests {
 
     #[rstest]
     #[test_traced("WARN")]
-    fn test_coding_archive_shutdown_during_finalization_sync(#[values(false, true)] failed: bool) {
-        harness::archive_shutdown_during_finalization_sync::<CodingHarness>(failed);
+    fn test_coding_shutdown_during_finalization_sync(
+        #[values(false, true)] failed: bool,
+        #[values(false, true)] stop_runtime: bool,
+    ) {
+        harness::shutdown_during_finalization_sync::<CodingHarness>(failed, stop_runtime);
     }
 
     #[test_traced("WARN")]
