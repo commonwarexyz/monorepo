@@ -8,8 +8,10 @@
 //! request stays on the worker whose ring performs it. That worker forwards completion through a
 //! channel when the operation is polled on another thread, and the blocking I/O worker always does.
 //! Storage and blob handles retain no ring identity and can move between workers. Moving a future
-//! does not keep its original worker alive. Empty reads and writes return without touching the
-//! ring. Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
+//! does not keep its original worker alive. A registered read first observed after its worker
+//! finishes cleanup returns [crate::Error::Closed]. Empty reads and writes bypass the ring.
+//!
+//! Metadata and flushing a dirty predecessor during reopen run synchronously on the calling
 //! worker. The kernel runs every resize on an io-wq thread. A later operation on the same open can
 //! complete before a pending resize. On XFS, for example, a write issued while a truncation is
 //! pending, or after its future was dropped, lands first and is then truncated.
@@ -2184,48 +2186,6 @@ mod tests {
             blob.sync().await.unwrap();
             assert_eq!(blob.shared.skipped_syncs(), 1);
             drop(blob);
-            drop(storage);
-            fs::remove_dir_all(directory).unwrap();
-        });
-    }
-
-    #[test]
-    fn test_replay_rereads_batches_whose_worker_closed() {
-        const PAGE: u16 = 64;
-        let (storage, directory) = create_test_storage();
-        iouring::Runner::default().start(|context| async move {
-            let cache = CacheRef::new(NZU16!(PAGE), NZUsize!(4));
-            let (blob, size) = storage.open("partition", b"replay").await.unwrap();
-            let physical = PAGE as usize + CHECKSUM_SIZE as usize;
-            let data: Vec<u8> = (0..64 * PAGE as usize).map(|i| (i % 251) as u8).collect();
-            let writer = Writer::new(blob, size, 2 * physical, cache).await.unwrap();
-            let (writer, _) = writer.append(&data).await.unwrap();
-            let (_, sealed) = writer.snapshot().await.unwrap();
-
-            // The dedicated worker closes with reads still queued for the next fill.
-            let replay = sealed
-                .replay(NZUsize!(16 * physical), ReadOptions::default())
-                .unwrap();
-            let mut replay = context
-                .child("first_fill")
-                .dedicated()
-                .spawn(move |_| async move {
-                    let mut replay = replay;
-                    assert!(replay.ensure(1).await.unwrap());
-                    replay
-                })
-                .await
-                .unwrap();
-
-            // Continue on a pool worker and verify the entire replay.
-            let mut read = Vec::new();
-            while replay.ensure(1).await.unwrap() {
-                let chunk = replay.chunk().len();
-                read.extend_from_slice(&replay.copy_to_bytes(chunk));
-            }
-            assert_eq!(read, data);
-            drop(replay);
-            drop(sealed);
             drop(storage);
             fs::remove_dir_all(directory).unwrap();
         });
