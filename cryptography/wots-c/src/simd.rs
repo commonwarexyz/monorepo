@@ -630,6 +630,10 @@ const MAX_GEAR_LANES: usize = 2 * MAX_U32_LANES;
 /// Job count kept on the stack for the LPT index list before falling back to heap allocation.
 const STACK_SCHEDULE_JOBS: usize = 128;
 
+/// Full groups for both the power-of-two widths and the three Armv9 SHA3 lanes.
+pub(crate) const KEYGEN_BATCH_CHAINS: usize = 3 * MAX_GEAR_LANES;
+const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
+
 /// Heuristic step floor on the `min_live`-th longest job before entering a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
