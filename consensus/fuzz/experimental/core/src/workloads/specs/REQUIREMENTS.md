@@ -52,7 +52,7 @@ R15. A workload target MUST keep the liveness check of its basic target, in the 
 
 R16. Every workload target MUST be a new fuzz target. The feature MUST NOT change an existing fuzz target or an existing test: each saved input of an existing target gives the same run as before.
 
-R17. The feature MUST add exactly one workload target for each of these basic targets, and no other workload target. The name of a workload target is the name of its basic target with `_ring` at the end.
+R17. The feature MUST add exactly one workload target for each of these basic targets, and no other workload target apart from the fault-composed targets of R27. The name of a workload target is the name of its basic target with `_ring` at the end.
 
 | Basic target | Marshal mode | Workload target |
 |---|---|---|
@@ -94,10 +94,26 @@ R24. For each workload target whose Byzantine identity builds blocks, reachabili
 
 R25. In the standard and the coding Twins targets, both instances of the Byzantine identity MUST build and propose their own blocks, each to the honest nodes that its half of the Twins split reaches. The second instance of the basic target builds no block, so these targets replace it; the reason is R24, which needs two blocks of one round. The basic Twins targets MUST keep their own second instance.
 
+## A node that restarts
+
+R26. When an honest node restarts inside a run, the workload MUST keep the ledger the node had before the restart: every block it held, with the ring state after it. It MUST NOT start a second ledger at genesis for the node. Every delivery after the restart MUST be checked against that ledger. A block at a height the node holds MUST be the block it holds and applies nothing (the redelivery rule; at height 0 the delivery-order rule). A block above it MUST come at the next height (the delivery-order rule), pass the comparison with the ring state the node held, and keep the ring one cycle (the ring check, at the delivery and at the end of the run).
+
+## Fault-composed targets
+
+R27. The ring together with other fault methods MUST run in fault-composed targets: each a new fuzz target with a corpus of its own, which runs a workload target of R17 under the fault wrappers its basic run supports. The workload targets of R17 MUST NOT change. There MUST be one fault-composed target for each of these workload targets:
+
+| Workload target | Fault wrapper | Fault-composed target |
+|---|---|---|
+| `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring` | `FaultEnvelope`: clogs, slow links, a crash and restart | `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound` |
+| `exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring` | `FaultEnvelope`: clogs, slow links, a crash and restart | `exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound` |
+| `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring` | `Clogged`: clogs only, as its basic run arms no crash | `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog` |
+| `exp_marshal_e2e_standard_app_cert_mock_twins_ring` | `Clogged`: clogs | `exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog` |
+| `exp_marshal_e2e_coding_app_cert_mock_twins_ring` | `Clogged`: clogs | `exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog` |
+
+R28. The empty input of a fault-composed target MUST give no fault and run the fault-free baseline of its workload target; a compound target, like the basic compound targets, clears the degraded links of an input with no fault axis. Every forged-operation rule (R15) and every invariant of the underlying target MUST remain enforced, including RD-2 on the four standard targets; the coding Twins clog target makes the checks of its basic coding Twins target and reads no ingress-drop counter.
+
 ## Out of scope
 
 - A check of the progress of a workload.
 - The Sideband targets, Simplex, and glue. The glue fuzz crate does not depend on the consensus fuzz core: when glue needs the workload, it copies the small shared part.
-- A node that restarts inside a run: a later step, after the first targets work. Such a node keeps its ring state, and every delivery after the restart is checked against it.
-- The ring together with other fault methods: a later step, with the disrupter or Twins.
 - A measure of what a workload target finds: no fuzzing campaign with a planted fault, and no comparison with its basic target.

@@ -3088,6 +3088,7 @@ dependencies = [
  "commonware-codec",
  "commonware-cryptography",
  "commonware-cryptography-wots-c",
+ "commonware-macros",
  "commonware-runtime",
  "commonware-stream",
  "commonware-stream-wots-c",

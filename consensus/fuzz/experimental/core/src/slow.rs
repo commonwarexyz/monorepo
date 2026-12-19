@@ -22,7 +22,11 @@
 //! The plan also holds slow spells: for a few milliseconds a pair's class link
 //! gets an extra latency of up to 5 s. [`spells`] starts a task that updates
 //! the pair's link to the slower one and back in place with the simulator's
-//! `update_link`. Messages already sent keep their arrival times, no in-flight
+//! `update_link`. While the spells run, a pair's link is its class link plus
+//! the extra latency of its active spell, whoever installs it: a spell only
+//! updates a link that exists, and a cut or crash that removes and re-adds the
+//! link keeps the spell's state, so spells, cuts and crashes commute.
+//! Messages already sent keep their arrival times, no in-flight
 //! message is dropped, and the pair keeps its order on every channel.
 //! Because of that order, every message the sender sends while the delayed
 //! one is in flight becomes ready with it: many quota bursts of one sender at
@@ -39,12 +43,8 @@
 //! two. [`prepare`] attaches the plan with every link healthy: [`link`] returns
 //! the link it is given. [`start`], at the fault onset, fits the spells into the
 //! fault phase ([`SlowPlan::fit_spells`]), slows the installed links and starts
-//! the spells. From then on a pair's link is its class link plus the extra
-//! latency of its active spell, whoever installs it: a spell only updates a
-//! link that exists, and a cut or crash that removes and re-adds the link
-//! keeps the spell's state, so spells, cuts and crashes commute. After [`gst`]
-//! such a run's [`link`] returns the link it is given, so the heal installs its
-//! own healthy link on every pair.
+//! the spells. After [`gst`] such a run's [`link`] returns the link it is
+//! given, so the heal installs its own healthy link on every pair.
 
 use crate::{
     FAULT_PHASE,
@@ -488,8 +488,7 @@ struct Active {
     /// The phase of a plan attached with [`prepare`]; `None` for one attached
     /// with [`attach`], whose classes apply from the network setup.
     phase: Option<SlowPhase>,
-    /// The extra latency of the spell active on each pair, in a plan attached
-    /// with [`prepare`].
+    /// The extra latency of the spell active on each pair, until [`gst`].
     active_extra: BTreeMap<(usize, usize), Duration>,
 }
 
@@ -684,19 +683,27 @@ pub fn slowest(base: &Link) -> Link {
 /// place of `base`, the link the harness would install without slow links.
 ///
 /// Without an attached plan it is `base`. Before [`gst`] it is `base` slowed by
-/// the pair's class, and `base` becomes the pair's underlying link. After
-/// [`gst`] it is the pair's underlying link, or `base` for a pair that had none.
-/// After [`gst_to_heal`] it is `base`.
+/// the pair's class plus the extra latency of the pair's active spell, and
+/// `base` becomes the pair's underlying link. After [`gst`] it is the pair's
+/// underlying link, or `base` for a pair that had none. After [`gst_to_heal`]
+/// it is `base`.
 ///
-/// For a plan attached with [`prepare`] it is `base` before [`start`], `base`
-/// slowed by the pair's class plus the extra latency of the pair's active spell
-/// from [`start`] to [`gst`], and `base` after [`gst`]; before [`gst`] `base`
-/// becomes the pair's underlying link.
+/// For a plan attached with [`prepare`] it is `base` before [`start`], as
+/// above from [`start`] to [`gst`], and `base` after [`gst`]; before [`gst`]
+/// `base` becomes the pair's underlying link.
 pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
+    let Some((link, after_gst)) = resolve(sender, receiver, base) else {
+        return base.clone();
+    };
+    record(sender, receiver, &link, after_gst, None);
+    link
+}
+
+/// The link [`link`] returns, and whether it is after [`gst`], without
+/// recording it in [`log`]. `None` without an attached plan.
+fn resolve(sender: usize, receiver: usize, base: &Link) -> Option<(Link, bool)> {
     ACTIVE.with_borrow_mut(|active| {
-        let Some(active) = active else {
-            return base.clone();
-        };
+        let active = active.as_mut()?;
         let underlying =
             (sender < NODES && receiver < NODES).then(|| &mut active.underlying[sender][receiver]);
         let link = match (underlying, active.phase) {
@@ -705,7 +712,11 @@ pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
                 *underlying = Some(base.clone());
                 base.clone()
             }
-            (Some(underlying), Some(SlowPhase::FaultPhase)) => {
+            (Some(_), None) if active.after_gst && active.heal_own => base.clone(),
+            (Some(underlying), None) if active.after_gst => {
+                underlying.clone().unwrap_or_else(|| base.clone())
+            }
+            (Some(underlying), Some(SlowPhase::FaultPhase) | None) => {
                 *underlying = Some(base.clone());
                 let class =
                     active.table[usize::from(active.plan.class(sender, receiver))].apply(base);
@@ -719,19 +730,51 @@ pub fn link(sender: usize, receiver: usize, base: &Link) -> Link {
                     ..class
                 }
             }
-            (Some(_), None) if active.after_gst && active.heal_own => base.clone(),
-            (Some(underlying), None) if active.after_gst => {
-                underlying.clone().unwrap_or_else(|| base.clone())
-            }
-            (Some(underlying), None) => {
-                *underlying = Some(base.clone());
-                active.table[usize::from(active.plan.class(sender, receiver))].apply(base)
-            }
             (None, _) => base.clone(),
         };
-        record(sender, receiver, &link, active.after_gst, None);
-        link
+        Some((link, active.after_gst))
     })
+}
+
+/// Installs on the pair from `sender` to `receiver` of `participants` the
+/// link [`link`] returns for `base`: updates the pair's link in place, so
+/// in-flight traffic is preserved, or adds it when the pair has none.
+///
+/// A spell that starts or ends after the failed update and before the add
+/// finds no link to update, so the pair's link is then updated once more to
+/// the current one when that differs from the link added. A spell's start or
+/// end records its extra latency and sends its update in one step, as this
+/// function computes each link and sends it, so the simulator applies them in
+/// that order and the pair ends on its current link: spells and the repairs
+/// of cuts and crashes commute.
+pub async fn install<P: Array, E: Clock>(
+    oracle: &Oracle<P, E>,
+    participants: &[P],
+    sender: usize,
+    receiver: usize,
+    base: &Link,
+) -> Result<(), Error> {
+    let (from, to) = (participants[sender].clone(), participants[receiver].clone());
+    let installed = link(sender, receiver, base);
+    match oracle
+        .update_link(from.clone(), to.clone(), installed.clone())
+        .await
+    {
+        Err(Error::LinkMissing) => {}
+        other => return other,
+    }
+    oracle
+        .add_link(from.clone(), to.clone(), installed.clone())
+        .await?;
+    let Some((current, after_gst)) = resolve(sender, receiver, base) else {
+        return Ok(());
+    };
+    let speed = |link: &Link| (link.latency, link.jitter, link.success_rate);
+    if speed(&current) == speed(&installed) {
+        return Ok(());
+    }
+    record(sender, receiver, &current, after_gst, None);
+    oracle.update_link(from, to, current).await
 }
 
 /// Appends one link to [`log`].
@@ -764,10 +807,11 @@ fn class_link(sender: usize, receiver: usize) -> Option<Link> {
 /// task, one runtime cycle or more after this call ([`spells_origin`]).
 ///
 /// Call it once, after the harness installed its links for the time before
-/// GST (a static cut included), in a run that changes no link until GST: not
-/// in a run whose adaptive cut changes the links by view. A spell on a pair
-/// with no link, such as a pair a static cut separates, does nothing. A spell
-/// that is still on at [`gst`] keeps its link until the heal replaces it.
+/// GST (a static cut included). A spell on a pair with no link, such as a pair
+/// a cut separates, changes no link, and a link the harness installs through
+/// [`link`] while a spell lasts, such as one a cut or a crash re-adds, carries
+/// the spell's extra latency: spells, cuts and crashes commute. A spell that
+/// is still on at [`gst`] keeps its link until the heal replaces it.
 ///
 /// Without an attached plan, or one without spells, it does nothing and
 /// creates no context.
@@ -787,17 +831,11 @@ fn spawn_spells<P: Array>(
     participants: &[P],
     origin: Option<SystemTime>,
 ) {
-    let Some((spells, churn, phased)) = ACTIVE.with_borrow(|active| {
+    let Some((spells, churn)) = ACTIVE.with_borrow(|active| {
         active
             .as_ref()
             .filter(|active| !active.plan.spells.is_empty())
-            .map(|active| {
-                (
-                    active.plan.spells.clone(),
-                    active.plan.churn,
-                    active.phase.is_some(),
-                )
-            })
+            .map(|active| (active.plan.spells.clone(), active.plan.churn))
     }) else {
         return;
     };
@@ -811,7 +849,6 @@ fn spawn_spells<P: Array>(
             participants,
             spells,
             churn,
-            phased,
             origin,
             stopped,
         )
@@ -822,20 +859,17 @@ fn spawn_spells<P: Array>(
 /// Swaps the links of `spells` in time order, until `stopped` fires. A swap is
 /// never stopped half done.
 ///
-/// In a `phased` run (a plan attached with [`prepare`]) each start and end
-/// first records the pair's extra latency, which [`link`] adds for whoever
-/// installs the pair's link, and then updates the link if it exists: a spell
-/// on a cut pair changes no link, and the cut's re-added link carries the
-/// spell while it lasts. Times count from `origin`, or with `None` from the
-/// task's first poll.
-#[allow(clippy::too_many_arguments)]
+/// Each start and end first records the pair's extra latency, which [`link`]
+/// adds for whoever installs the pair's link, and then updates the link if it
+/// exists: a spell on a cut pair changes no link, and the cut's re-added link
+/// carries the spell while it lasts. Times count from `origin`, or with `None`
+/// from the task's first poll.
 async fn run_spells<P: Array>(
     context: deterministic::Context,
     oracle: Oracle<P, deterministic::Context>,
     participants: Vec<P>,
     spells: Vec<Spell>,
     churn: Churn,
-    phased: bool,
     origin: Option<SystemTime>,
     mut stopped: oneshot::Receiver<()>,
 ) {
@@ -848,7 +882,6 @@ async fn run_spells<P: Array>(
         .flat_map(|(index, spell)| [(spell.start, true, index), (spell.end(), false, index)])
         .collect();
     events.sort();
-    let mut on = vec![false; spells.len()];
     for (at, start, index) in events {
         let stop = select! {
             _ = &mut stopped => true,
@@ -858,45 +891,20 @@ async fn run_spells<P: Array>(
             return;
         }
         let spell = &spells[index];
-        if phased {
-            let pair = (spell.sender, spell.receiver);
-            let extra = match churn {
-                Churn::Slow => spell.extra,
-                Churn::LossOnly => Duration::ZERO,
-            };
-            ACTIVE.with_borrow_mut(|active| {
-                if let Some(active) = active {
-                    if start {
-                        active.active_extra.insert(pair, extra);
-                    } else {
-                        active.active_extra.remove(&pair);
-                    }
+        let pair = (spell.sender, spell.receiver);
+        let extra = match churn {
+            Churn::Slow => spell.extra,
+            Churn::LossOnly => Duration::ZERO,
+        };
+        ACTIVE.with_borrow_mut(|active| {
+            if let Some(active) = active {
+                if start {
+                    active.active_extra.insert(pair, extra);
+                } else {
+                    active.active_extra.remove(&pair);
                 }
-            });
-            let (Some(class), Some(sender), Some(receiver)) = (
-                class_link(spell.sender, spell.receiver),
-                participants.get(spell.sender),
-                participants.get(spell.receiver),
-            ) else {
-                continue;
-            };
-            let link = Link {
-                latency: class.latency + if start { extra } else { Duration::ZERO },
-                ..class
-            };
-            if oracle
-                .update_link(sender.clone(), receiver.clone(), link.clone())
-                .await
-                .is_ok()
-            {
-                let elapsed = context.current().duration_since(origin).unwrap_or_default();
-                record(spell.sender, spell.receiver, &link, false, Some(elapsed));
             }
-            continue;
-        }
-        if !start && !on[index] {
-            continue;
-        }
+        });
         let (Some(class), Some(sender), Some(receiver)) = (
             class_link(spell.sender, spell.receiver),
             participants.get(spell.sender),
@@ -904,31 +912,27 @@ async fn run_spells<P: Array>(
         ) else {
             continue;
         };
-        let link = match churn {
-            Churn::Slow if start => Link {
-                latency: class.latency + spell.extra,
-                ..class
-            },
-            _ => class,
+        let link = Link {
+            latency: class.latency + if start { extra } else { Duration::ZERO },
+            ..class
         };
         if oracle
             .update_link(sender.clone(), receiver.clone(), link.clone())
             .await
-            .is_err()
+            .is_ok()
         {
-            continue;
+            let elapsed = context.current().duration_since(origin).unwrap_or_default();
+            record(spell.sender, spell.receiver, &link, false, Some(elapsed));
         }
-        on[index] = start;
-        let elapsed = context.current().duration_since(origin).unwrap_or_default();
-        record(spell.sender, spell.receiver, &link, false, Some(elapsed));
     }
 }
 
 /// Ends the slow links of this run at GST: stops the spells, after the swap in
-/// progress, so that no spell starts later. Call it before the heal: the heal's
-/// links then pass through [`link`] and restore each pair's underlying link, or
-/// in a run that attached its plan with [`prepare`] the heal's own link.
-/// Without an attached plan it does nothing.
+/// progress, so that no spell starts later, and forgets the extra latency of
+/// the spells still active. Call it before the heal: the heal's links then
+/// pass through [`link`] and restore each pair's underlying link, or in a run
+/// that attached its plan with [`prepare`] the heal's own link. Without an
+/// attached plan it does nothing.
 pub async fn gst() {
     if let Some(Spells { stop, handle }) = SPELLS.take() {
         stop.send_lossy(());
@@ -937,9 +941,9 @@ pub async fn gst() {
     ACTIVE.with_borrow_mut(|active| {
         if let Some(active) = active {
             active.after_gst = true;
+            active.active_extra.clear();
             if active.phase.is_some() {
                 active.phase = Some(SlowPhase::PostGst);
-                active.active_extra.clear();
             }
         }
     });
@@ -1468,11 +1472,18 @@ mod tests {
         (call.latency, call.jitter, call.success_rate)
     }
 
-    /// The latencies installed on the pair from 0 to 1 by a spell of 300 ms
-    /// extra from 1 to 2 s on its class-2 link, with the pair cut from
-    /// `cut.0` to `cut.1` (a removed link that the cut's repair re-adds), and
-    /// whether the pair had a link just before the repair.
-    fn spell_under_cut(cut: Option<(u64, u64)>) -> (Vec<Duration>, bool) {
+    /// The latencies installed on the pair from 0 to 1 by `until` ms by a
+    /// spell of 300 ms extra from 1 to 2 s on its class-2 link, with the pair
+    /// cut from `cut.0` to `cut.1` (a removed link that the cut's repair
+    /// re-adds), and whether the pair had a link just before the repair. With
+    /// `attached` the plan is attached by [`attach`] and its spells started by
+    /// [`spells`], as in a marshal crash run; otherwise by [`prepare`] and
+    /// [`start`].
+    fn spell_under_cut(
+        attached: bool,
+        cut: Option<(u64, u64)>,
+        until: u64,
+    ) -> (Vec<Duration>, bool) {
         let ms = Duration::from_millis;
         let mut classes = [[0u8; NODES]; NODES];
         classes[0][1] = 2;
@@ -1486,23 +1497,35 @@ mod tests {
         Slowed { inner: (), plan }.run(|()| {
             deterministic::Runner::seeded(1).start(|mut context| async move {
                 let baseline = BaselineTopology::full_mesh(NODES, &default_link());
-                let (oracle, participants, _, _registrations) = setup_baseline_network::<
-                    SimplexCertificateMock,
-                >(
-                    &mut context, N4F1C3, &baseline
-                )
-                .await;
+                let (oracle, participants, _, _registrations) = if attached {
+                    let mut input = FuzzInput::arbitrary_take_rest(Unstructured::new(&[])).unwrap();
+                    input.configuration = N4F1C3;
+                    input.partition = Partition::Connected;
+                    input.degraded_network = false;
+                    setup_network::<SimplexCertificateMock>(&mut context, &input).await
+                } else {
+                    setup_baseline_network::<SimplexCertificateMock>(
+                        &mut context,
+                        N4F1C3,
+                        &baseline,
+                    )
+                    .await
+                };
                 let origin = context.current();
-                start(
-                    &context,
-                    &oracle,
-                    &participants,
-                    &baseline,
-                    None,
-                    context.current(),
-                    FAULT_PHASE,
-                )
-                .await;
+                if attached {
+                    spells(&context, &oracle, &participants);
+                } else {
+                    start(
+                        &context,
+                        &oracle,
+                        &participants,
+                        &baseline,
+                        None,
+                        context.current(),
+                        FAULT_PHASE,
+                    )
+                    .await;
+                }
                 // {{0}, {1, 2, 3}}: cuts the pair.
                 let partition = SetPartition::n4(4);
                 assert!(!partition.connected(0, 1));
@@ -1524,7 +1547,7 @@ mod tests {
                     context.sleep_until(origin + ms(to)).await;
                     apply_partition_over_topology(&oracle, &participants, &baseline, None).await;
                 }
-                context.sleep_until(origin + ms(3_000)).await;
+                context.sleep_until(origin + ms(until)).await;
                 let latencies = log()
                     .iter()
                     .filter(|call| (call.sender, call.receiver) == (0, 1))
@@ -1543,7 +1566,7 @@ mod tests {
     fn spells_and_cuts_commute() {
         let ms = Duration::from_millis;
         let (healthy, class, slowed) = (ms(10), ms(150), ms(450));
-        let plain = spell_under_cut(None);
+        let plain = spell_under_cut(false, None, 3_000);
         assert_eq!(plain, (vec![healthy, class, slowed, class], false));
         for (cut, latencies) in [
             // Cut before the spell starts, repaired during it.
@@ -1555,7 +1578,101 @@ mod tests {
             // Cut and repaired within the spell.
             ((1_200, 1_800), vec![healthy, class, slowed, slowed, class]),
         ] {
-            assert_eq!(spell_under_cut(Some(cut)), (latencies, false), "{cut:?}");
+            assert_eq!(
+                spell_under_cut(false, Some(cut), 3_000),
+                (latencies, false),
+                "{cut:?}"
+            );
+        }
+    }
+
+    /// [`spells_and_cuts_commute`] for a plan attached by [`attach`], whose
+    /// classes apply from the network setup and whose spells [`spells`]
+    /// starts, as in a marshal crash run: without a cut and with each cut of
+    /// [`spells_and_cuts_commute`], the pair gets the same links as with a
+    /// plan attached by [`prepare`] after that plan's lead-in, and has a link
+    /// just before the repair exactly when that one has.
+    #[test]
+    fn attached_spells_and_cuts_commute() {
+        for cut in [
+            None,
+            Some((500, 1_500)),
+            Some((1_500, 2_500)),
+            Some((500, 2_500)),
+            Some((1_200, 1_800)),
+        ] {
+            let attached = spell_under_cut(true, cut, 3_000);
+            let (mut prepared, linked_while_cut) = spell_under_cut(false, cut, 3_000);
+            // The prepared plan's lead-in link, which its start slows.
+            prepared.remove(0);
+            assert_eq!(attached, (prepared, linked_while_cut), "{cut:?}");
+        }
+    }
+
+    /// A cut's repair that comes as a spell on its pair starts or ends leaves
+    /// the pair on the link it has without the cut, whether the plan was
+    /// attached by [`attach`] or by [`prepare`]: a spell that starts or ends
+    /// between the repair's failed update and its add finds no link to update,
+    /// and the repair then installs the pair's current link. The repairs cover
+    /// every millisecond from 10 ms before to 10 ms after each boundary of the
+    /// spell, and each run is observed 500 ms after that boundary.
+    #[test]
+    fn a_repair_at_a_spell_boundary_installs_the_current_link() {
+        for attached in [false, true] {
+            for boundary in [1_000, 2_000] {
+                let until = boundary + 500;
+                let uncut = spell_under_cut(attached, None, until).0.last().copied();
+                for repair in boundary - 10..=boundary + 10 {
+                    let (latencies, _) = spell_under_cut(attached, Some((500, repair)), until);
+                    assert_eq!(
+                        latencies.last().copied(),
+                        uncut,
+                        "attached={attached}, repair at {repair} ms"
+                    );
+                }
+            }
+        }
+    }
+
+    /// In a plan attached by [`attach`], a link installed while a spell is
+    /// active on its pair gets the class link plus the spell's extra latency,
+    /// and other pairs keep their class link. [`gst`] forgets the extra
+    /// latency: the heal then gets the pair's underlying link, or after
+    /// [`gst_to_heal`] its own link, without it.
+    #[test]
+    fn attached_gst_clears_active_extra() {
+        let extra = Duration::from_millis(300);
+        let mut classes = [[0u8; NODES]; NODES];
+        classes[0][1] = 2;
+        classes[1][0] = 2;
+        let (degraded, healthy) = (degraded_link(), default_link());
+        let class = SIMPLEX_CLASSES[2].apply(&degraded);
+        for heal_own in [false, true] {
+            let plan = SlowPlan::new(classes);
+            Slowed { inner: (), plan }.run(|()| {
+                attach(&SIMPLEX_CLASSES);
+                assert_eq!(speed(&link(0, 1, &degraded)), speed(&class));
+                ACTIVE.with_borrow_mut(|active| {
+                    let active = active.as_mut().expect("attached");
+                    active.active_extra.insert((0, 1), extra);
+                });
+                assert_eq!(
+                    speed(&link(0, 1, &degraded)),
+                    (class.latency + extra, class.jitter, class.success_rate)
+                );
+                assert_eq!(speed(&link(1, 0, &degraded)), speed(&class));
+                if heal_own {
+                    futures::executor::block_on(gst_to_heal());
+                } else {
+                    futures::executor::block_on(gst());
+                }
+                assert!(ACTIVE.with_borrow(|active| {
+                    active.as_ref().expect("attached").active_extra.is_empty()
+                }));
+                let healed = if heal_own { &healthy } else { &degraded };
+                assert_eq!(speed(&link(0, 1, &healthy)), speed(healed));
+                assert_eq!(speed(&link(1, 0, &healthy)), speed(healed));
+            });
         }
     }
 

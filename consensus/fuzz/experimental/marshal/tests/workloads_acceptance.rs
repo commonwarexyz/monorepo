@@ -107,6 +107,15 @@ const EXPECTED_WORKLOAD_TARGETS: [&str; 5] = [
     "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring",
 ];
 
+/// The fault-composed workload targets of R27.
+const EXPECTED_COMPOSED_TARGETS: [&str; 5] = [
+    "exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog",
+    "exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog",
+    "exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog",
+    "exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound",
+    "exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound",
+];
+
 const EXPECTED_BASIC_TARGETS: [&str; 5] = [
     "exp_marshal_e2e_coding_app_cert_mock_twins",
     "exp_marshal_e2e_standard_app_cert_mock_twins",
@@ -1445,10 +1454,10 @@ fn r14_workload_checks_safety_only_not_progress() {
     assert_eq!(floor_ledger.height(), 4);
     assert_eq!(floor_ledger.check_end(), Ok(()));
 
-    // A safety-only run (non-pinned term_length and isolated pre-GST partition) passes even
+    // A safety-only run (Vote handoff and isolated pre-GST partition) passes even
     // with an unreachable container target, proving the workload adds no progress check.
     let mut safety_only = decode::<RingDisrupterInput>(&FAST_DISRUPTER_BYTES);
-    safety_only.base.term_length = TermLength::new(NZU32!(2));
+    safety_only.base.handoff = Handoff::Vote(());
     safety_only.base.partition = Partition::Static(SetPartition::n4(14));
     safety_only.base.required_containers = 20;
     fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(safety_only);
@@ -1624,11 +1633,12 @@ fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
         .collect();
     let expected_ring: BTreeSet<String> = EXPECTED_WORKLOAD_TARGETS
         .iter()
+        .chain(&EXPECTED_COMPOSED_TARGETS)
         .map(|&name| name.to_owned())
         .collect();
     assert_eq!(
         ring_bins, expected_ring,
-        "Cargo.toml must declare exactly the five R17 workload targets"
+        "Cargo.toml must declare exactly the R17 and R27 workload targets"
     );
 
     // Every basic target (including the new inline disrupter) exists in Cargo.toml and fuzz_targets.
@@ -1645,7 +1655,7 @@ fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
         );
     }
 
-    // fuzz_targets/ holds exactly the five _ring target files and no others.
+    // fuzz_targets/ holds exactly the R17 and R27 target files and no others.
     let mut ring_files = BTreeSet::new();
     for entry in fs::read_dir(manifest_dir.join("fuzz_targets")).expect("fuzz_targets dir exists") {
         let path = entry.expect("dir entry").path();
@@ -1658,12 +1668,13 @@ fn r17_exact_five_workload_targets_and_inline_disrupter_basic_target() {
     }
     assert_eq!(
         ring_files, expected_ring,
-        "fuzz_targets/ must contain exactly the five R17 workload target files"
+        "fuzz_targets/ must contain exactly the R17 and R27 workload target files"
     );
 
     // Each workload target file and the new inline basic target use a typed fuzz_target! entry.
     for target in EXPECTED_WORKLOAD_TARGETS
         .into_iter()
+        .chain(EXPECTED_COMPOSED_TARGETS)
         .chain(["exp_marshal_e2e_standard_inline_cert_mock_disrupter"])
     {
         let source = fs::read_to_string(manifest_dir.join(format!("fuzz_targets/{target}.rs")))

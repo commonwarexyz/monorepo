@@ -80,7 +80,7 @@ where
                 None,
             );
         }
-        _ => run::<P>(input, C::STATE, C::HAPPENS_BEFORE, Some(hook)),
+        _ => run::<P>(input, C::STATE, C::HAPPENS_BEFORE, false, Some(hook)),
     }));
     finish(result, raw_bytes, observer.as_ref());
 }
@@ -717,7 +717,32 @@ mod tests {
             SignerCounts(counts.clone()),
             watch.clone(),
         );
-        let counts = counts.lock();
+        assert_quorum_signers(&counts.lock());
+        let (release, end) = last_two(&watch);
+        assert!(release.ok() && end.ok(), "{release} / {end}");
+    }
+
+    #[test]
+    fn audited_attributable_twins_continuation_counts_certificate_signers() {
+        let counts = Arc::new(Mutex::new(Vec::new()));
+        let watch = Watch::default();
+        fuzz_twins_audit_with_prefix::<
+            simplex::SimplexCertificateMockAttributable,
+            TwinsCampaign,
+            _,
+            _,
+        >(
+            input(6, 2, N4F1C3),
+            SignerCounts(counts.clone()),
+            watch.clone(),
+        );
+        assert_quorum_signers(&counts.lock());
+        let (release, end) = last_two(&watch);
+        assert!(release.ok() && end.ok(), "{release} / {end}");
+    }
+
+    /// At least one certificate was counted, and each carries a quorum of signers.
+    fn assert_quorum_signers(counts: &[Option<usize>]) {
         assert!(
             !counts.is_empty(),
             "the honest replicas reported no certificate"
@@ -729,8 +754,6 @@ mod tests {
                 .all(|count| count.is_some_and(|count| count >= quorum)),
             "{counts:?}"
         );
-        let (release, end) = last_two(&watch);
-        assert!(release.ok() && end.ok(), "{release} / {end}");
     }
 
     #[test]

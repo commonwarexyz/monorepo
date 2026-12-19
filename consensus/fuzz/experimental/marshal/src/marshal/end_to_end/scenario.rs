@@ -34,7 +34,7 @@ use super::{
     },
     input::NotarizationBlockSplitScenarioInput,
     invariants,
-    runner::highest_delivered,
+    runner::{highest_delivered, wait_for_targets},
     twins::{
         B, Ctx, PublicKeyOf, SchemeOf,
         stack::{
@@ -89,7 +89,8 @@ pub const MAX_ADVANCE_MILLIS: u16 = 5_000;
 pub const MAX_LATENCY_MILLIS: u16 = 5_000;
 /// Upper bound on the simulated time generated actions may add before GST.
 const MAX_GENERATED_TIME: Duration = Duration::from_secs(20);
-/// Post-GST settling window every correct node is measured over.
+/// Upper bound of the post-GST settle. It ends earlier once every correct node
+/// meets its progress target and holds every height a correct node held at GST.
 pub(super) const SETTLE: Duration = Duration::from_secs(60);
 
 /// A participant of the four-node cluster.
@@ -468,6 +469,8 @@ pub fn run_scenario<P: Simplex>(
         for (from, to) in template.initial_cuts() {
             topology.remove(from.index(), to.index()).await;
         }
+        #[cfg(test)]
+        seams::silence_holders(&mut topology).await;
 
         let wedge = Wedge::new(
             context.child("wedge"),
@@ -641,21 +644,38 @@ pub fn run_scenario<P: Simplex>(
 
         gst(&mut topology, &wedge).await;
         clog::release_all().await;
+        #[cfg(test)]
+        seams::silence_holders(&mut topology).await;
         let baselines: Vec<(&'static str, u64)> = apps
             .iter()
             .filter(|(idx, _, _)| Role::from_index(*idx).is_correct())
             .map(|(_, label, app)| (*label, highest_delivered(app)))
             .collect();
-
-        context.sleep(SETTLE).await;
-
-        // Safety runs on every execution, before any liveness verdict, so a
-        // stalled run still reports an ordering, linkage or agreement failure.
         let correct: Vec<(usize, Application<B<P>>)> = apps
             .iter()
             .filter(|(idx, _, _)| Role::from_index(*idx).is_correct())
             .map(|(idx, _, app)| (*idx, app.clone()))
             .collect();
+
+        // The settle ends once every correct node meets its progress target and
+        // holds every height a correct node held at GST, so a node that lagged
+        // at GST still catches up before the safety check; SETTLE bounds it.
+        let frontier = baselines
+            .iter()
+            .map(|(_, height)| *height)
+            .max()
+            .unwrap_or_default();
+        let targets: Vec<(usize, u64)> = correct
+            .iter()
+            .zip(&baselines)
+            .map(|((idx, _), (_, baseline))| {
+                (*idx, ScenarioOutcome::target(*baseline).max(frontier))
+            })
+            .collect();
+        wait_for_targets(&context, &correct, &targets, SETTLE).await;
+
+        // Safety runs on every execution, before any liveness verdict, so a
+        // stalled run still reports an ordering, linkage or agreement failure.
         invariants::check_all_blocks(
             &correct,
             genesis_commitment,
@@ -687,6 +707,62 @@ pub fn run_scenario<P: Simplex>(
             attack_payload: wedge.attack_payload(),
         }
     })
+}
+
+/// Test-only faults planted in a scenario run. Nothing on a normal run or in a
+/// fuzz binary reads them.
+#[cfg(test)]
+mod seams {
+    use super::{LINK, Role, Topology};
+    use commonware_p2p::simulated::Link;
+    use commonware_utils::{Array, probability};
+    use std::{cell::Cell, time::Duration};
+
+    /// Latency of a silenced link: longer than any scenario run, so nothing
+    /// sent over it arrives.
+    const SILENCE: Duration = Duration::from_secs(3_600);
+
+    thread_local! {
+        static SILENT_HOLDERS: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Guard of [`plant_silent_holders`]: restores the previous plant on drop,
+    /// also when the test unwinds.
+    #[must_use = "the plant is removed when the guard drops"]
+    pub(super) struct Planted(bool);
+
+    impl Drop for Planted {
+        fn drop(&mut self) {
+            SILENT_HOLDERS.set(self.0);
+        }
+    }
+
+    /// Silence both block holders in the scenario runs on this thread until
+    /// the guard drops ([`silence_holders`]).
+    pub(super) fn plant_silent_holders() -> Planted {
+        Planted(SILENT_HOLDERS.replace(true))
+    }
+
+    /// When planted, give every link from either block holder a latency past
+    /// the end of the run. The run calls it at the start and again after the
+    /// heal at GST. A notarization then needs a vote that never arrives (the
+    /// byzantine node's own notarize votes are withheld outside the attack
+    /// view), so nothing finalizes and no correct node makes progress.
+    pub(super) async fn silence_holders<K: Array>(topology: &mut Topology<K>) {
+        if !SILENT_HOLDERS.get() {
+            return;
+        }
+        let link = Link {
+            latency: SILENCE,
+            jitter: LINK.jitter,
+            success_rate: probability!(1.0),
+        };
+        for holder in [Role::HolderA, Role::HolderB] {
+            for to in Role::ALL {
+                topology.set(holder.index(), to.index(), link.clone()).await;
+            }
+        }
+    }
 }
 
 /// The GST boundary.
@@ -809,6 +885,34 @@ mod tests {
         assert_eq!(calls, vec![(0, true, true), (0, false, false)]);
         assert!(clog::held_messages() > 0);
         assert!(log[1].0 < END, "lifted at the clog's end: {log:?}");
+    }
+
+    /// A live control of the post-GST progress check under the early settle
+    /// exit: the connected scenario passes, and with both block holders
+    /// silenced no correct node progresses, so the run still fails once
+    /// `SETTLE` passes.
+    #[test]
+    fn a_stalled_scenario_fails_at_the_settle_bound() {
+        let input = NotarizationBlockSplitScenarioInput {
+            raw_bytes: vec![0; 8],
+            template: ScenarioTemplate::Connected,
+            actions: Vec::new(),
+            byzantine_policy: ByzantinePolicy::ALL,
+            forwarding: ForwardPolicy::SilentVoters,
+        };
+        run_checked_scenario::<SimplexCertificateMock>(&input);
+        let _planted = seams::plant_silent_holders();
+        let payload = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_checked_scenario::<SimplexCertificateMock>(&input);
+        }))
+        .expect_err("the stalled scenario must fail");
+        let message = payload
+            .downcast_ref::<String>()
+            .expect("the progress check fails with a formatted message");
+        assert!(
+            message.starts_with("marshal scenario: no post-GST progress within "),
+            "{message}"
+        );
     }
 
     /// The byzantine node of this target is a correct engine whose messages

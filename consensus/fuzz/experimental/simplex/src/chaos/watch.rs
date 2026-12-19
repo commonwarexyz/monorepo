@@ -1,4 +1,5 @@
-//! Step-level safety oracle: at most one payload may be finalized per view.
+//! Finalized-payload-uniqueness oracle: at most one payload may be finalized
+//! per view.
 //!
 //! This reads the reporters' `finalizes` participation map, which is keyed by
 //! payload and therefore APPEND-ONLY (unlike the `finalizations` certificate
@@ -8,8 +9,10 @@
 //! both payloads, so a conflict always surfaces here as a second distinct
 //! payload under the same view, no matter the poll timing.
 //!
-//! This is a safety check at every step boundary. Chaos checks liveness only
-//! after its last heal, in the runner's terminal gate.
+//! It runs with chaos's full safety suite at episode end; the map only grows,
+//! so it then holds every vote cast in the episode.
+//! Chaos checks liveness only after its last heal, in the runner's terminal
+//! gate.
 
 use commonware_cryptography::sha256::Digest as Sha256Digest;
 use std::collections::HashMap;

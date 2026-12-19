@@ -3,6 +3,9 @@
 //! `exp_marshal_e2e_coding_cert_mock_compound`): clogs, slow links and one
 //! crash stacked on one run, coordinated by the fault budget.
 //!
+//! The ring workload's compound targets run the same faults through
+//! [`run_with`], over an input that holds a [`MarshalDisrupterInput`].
+//!
 //! The input is a [`FaultEnvelope`] around [`MarshalDisrupterInput`]. Its third
 //! axis is a crash ([`Crash::draw`] over the envelope's crash stream), run as a
 //! `_crash` target runs it: a cut from the end of the lead-in, an honest node
@@ -16,8 +19,8 @@
 //! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
-//! - a run that checks only safety (a faulty application, or a sampled handoff,
-//!   lookahead or term length) enters [`Phase::SafetyOnly`] first;
+//! - a run that checks only safety (a faulty application on the standard
+//!   stack, or a `Vote` handoff) enters [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -142,12 +145,25 @@ pub(crate) fn run(
     run_prepared(envelope, crash, budget, f)
 }
 
-/// The run of [`run`] after [`prepare`].
-fn run_prepared(
-    envelope: FaultEnvelope<MarshalDisrupterInput>,
+/// [`run`] for an input `I` that holds a disrupter input, which `base` gives:
+/// the crash, the budget and the network plans come from that input as
+/// [`prepare_with`] takes them, and `f` runs on the whole input.
+pub(crate) fn run_with<I>(
+    envelope: FaultEnvelope<I>,
+    coding: bool,
+    base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
+    f: impl FnOnce(I),
+) -> Report {
+    let (envelope, crash, budget) = prepare_with(envelope, coding, base);
+    run_prepared(envelope, crash, budget, f)
+}
+
+/// The run of [`run`] or [`run_with`] after its preparation.
+fn run_prepared<I>(
+    envelope: FaultEnvelope<I>,
     crash: Option<Crash>,
     budget: FaultBudget,
-    f: impl FnOnce(MarshalDisrupterInput),
+    f: impl FnOnce(I),
 ) -> Report {
     let axes = envelope.axes;
     let faulty_before_gst = budget.faulty();
@@ -188,23 +204,36 @@ fn liveness(input: &MarshalDisrupterInput, coding: bool) -> Liveness {
 /// The run's crash and budget, with every planned fault asked for; the
 /// envelope keeps the clogs and slow links the budget grants.
 pub(crate) fn prepare(
-    mut envelope: FaultEnvelope<MarshalDisrupterInput>,
+    envelope: FaultEnvelope<MarshalDisrupterInput>,
     coding: bool,
 ) -> (
     FaultEnvelope<MarshalDisrupterInput>,
     Option<Crash>,
     FaultBudget,
 ) {
+    prepare_with(envelope, coding, |input| input)
+}
+
+/// [`prepare`] for an input `I` that holds the disrupter input `base` gives:
+/// that input alone decides the baseline links, the liveness contract, the
+/// crash's cut and the faults of its cut and links.
+pub(crate) fn prepare_with<I>(
+    mut envelope: FaultEnvelope<I>,
+    coding: bool,
+    base: impl Fn(&mut I) -> &mut MarshalDisrupterInput,
+) -> (FaultEnvelope<I>, Option<Crash>, FaultBudget) {
     let n = NUM_VALIDATORS as usize;
     let until_gst = Lifetime::Temporary {
         heal_by: FAULT_PHASE,
     };
+    let third = envelope.third(CRASH_TAG);
+    let input = base(&mut envelope.inner);
     // An input with no axis runs the fault-free baseline: the inner decoder
     // gives the empty input degraded links, which are a fault.
     if envelope.axes.bits() == 0 {
-        envelope.inner.degraded_network = false;
+        input.degraded_network = false;
     }
-    let input = &envelope.inner;
+    let input = &*input;
     let mut budget = FaultBudget::new(n, N3f1::max_faults(n) as usize).with_barrier(FAULT_PHASE);
     if liveness(input, coding) == Liveness::SafetyOnly {
         budget.enter(Phase::SafetyOnly);
@@ -216,8 +245,7 @@ pub(crate) fn prepare(
         Lifetime::Persistent,
     );
 
-    let crash = envelope
-        .third(CRASH_TAG)
+    let crash = third
         .and_then(|stream| Crash::draw(&stream))
         .filter(|crash| {
             let plan = crash.plan(&input.partition);
@@ -260,7 +288,7 @@ mod tests {
     };
     use commonware_utils::TestRng;
     use rand::Rng as _;
-    use std::{collections::BTreeMap, panic};
+    use std::{collections::BTreeMap, panic, time::Duration};
 
     fn decode(data: &[u8]) -> FaultEnvelope<MarshalDisrupterInput> {
         FaultEnvelope::arbitrary_take_rest(Unstructured::new(data)).expect("decodes")
@@ -303,6 +331,39 @@ mod tests {
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
         }
+    }
+
+    /// The budget follows the liveness contract: a `Stage` run over a multi-view
+    /// term with lookahead keeps the measured window on both stacks, while a
+    /// `Vote` run, and a faulty application on the standard stack, check safety
+    /// only. The coding stack always runs the always-accepting application.
+    #[test]
+    fn prepare_keeps_checked_budget_for_stage_and_stable_terms() {
+        let stage = MarshalDisrupterInput {
+            term_length: TermLength::new(commonware_utils::NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Stage(()),
+            ..checked(Vec::new(), 3)
+        };
+        let vote = MarshalDisrupterInput {
+            handoff: Handoff::Vote(()),
+            ..stage.clone()
+        };
+        let faulty = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..stage.clone()
+        };
+        let phase = |input: &MarshalDisrupterInput, coding: bool| {
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
+            let (_, _, budget) = prepare(envelope, coding);
+            budget.phase()
+        };
+        for coding in [false, true] {
+            assert_eq!(phase(&stage, coding), Phase::PreGst, "coding={coding}");
+            assert_eq!(phase(&vote, coding), Phase::SafetyOnly, "coding={coding}");
+        }
+        assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
+        assert_eq!(phase(&faulty, true), Phase::PreGst);
     }
 
     /// The disrupter run of the stack, without the entry's prints.
@@ -362,6 +423,55 @@ mod tests {
             for seed in PINNED {
                 assert_eq!(checked_run(seed, coding), checked_run(seed, coding));
             }
+        }
+    }
+
+    /// A crash run of the checked input with a slow spell on every pair, from
+    /// before its cut to after its restart, ends with the same links and the
+    /// same end-of-run steps when it runs again, on either stack.
+    #[test]
+    fn a_crash_run_with_spells_is_reproducible() {
+        let ms = Duration::from_millis;
+        let spells = (0..slow::NODES)
+            .flat_map(|sender| {
+                (0..slow::NODES)
+                    .filter(move |receiver| *receiver != sender)
+                    .map(move |receiver| slow::Spell {
+                        sender,
+                        receiver,
+                        start: ms(200),
+                        length: ms(7_800),
+                        extra: ms(300),
+                    })
+            })
+            .collect();
+        let plan = slow::SlowPlan::new([[0; slow::NODES]; slow::NODES]).with_spells(spells);
+        let crash = Crash {
+            node: 0,
+            cut: 0,
+            start: ms(1_000),
+            isolate: ms(500),
+            down: ms(1_000),
+            ack_delay: Duration::ZERO,
+        };
+        let run = |coding| {
+            seams::reset();
+            let links = slow::Slowed {
+                inner: checked(bytes(0, 64), 3),
+                plan: plan.clone(),
+            }
+            .run(|input| {
+                Crashed {
+                    inner: input,
+                    crash: Some(crash),
+                }
+                .run(|input| stack(input, coding));
+                slow::log()
+            });
+            (links, seams::take_trace())
+        };
+        for coding in [false, true] {
+            assert_eq!(run(coding), run(coding), "coding={coding}");
         }
     }
 

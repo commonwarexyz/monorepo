@@ -67,6 +67,19 @@ const MAX_INDEX: u8 = 10;
 const TRACKED_PEER_SETS: NonZeroUsize = NZUsize!(5);
 const MAX_SLEEP_DURATION_MS: u64 = 1000;
 
+const KEYS: u8 = 3;
+const SCHEMES: u8 = 2;
+const SEQUENCE_SIZE: usize = size_of::<u32>();
+
+// A one-byte message holds the low byte of its sequence number, which is unique while a run sends
+// fewer than 256 messages.
+const _: () = assert!(MAX_OPERATIONS < 256);
+
+/// Time a `RotateKeys` operation may wait for linked peers to move to the pairs of its set. A peer
+/// reserves a replacement link only once the `peer_connection_cooldown` of its last reservation
+/// has passed, and dials up to half a cooldown later; the rest is slack for handshake rate limits.
+const SETTLE: Duration = Duration::from_secs(120);
+
 /// Operations that can be performed on the p2p network during fuzzing.
 #[derive(Debug, Arbitrary)]
 pub enum NetworkOperation {
@@ -85,7 +98,8 @@ pub enum NetworkOperation {
     RegisterPeers {
         /// Index of the peer whose oracle will register the subset.
         peer_idx: u8,
-        /// The index to register the peer subset under.
+        /// The index to register the peer subset under. After the first `RotateKeys`, the
+        /// indices left unused after the latest fresh index before this set's index.
         index: u8,
         /// Number of peers to include in the subset.
         peer_set_size: u8,
@@ -96,6 +110,22 @@ pub enum NetworkOperation {
         peer_idx: u8,
         /// Index of the peer to be blocked.
         target_idx: u8,
+    },
+    /// Register a subset of peers under a SAKE V2 entry, giving each member one of its keys, at
+    /// every peer except the lagging ones.
+    RotateKeys {
+        /// Indices left unused after the latest fresh index before this set's index.
+        gap: u8,
+        /// Number of peers to include in the subset.
+        peer_set_size: u8,
+        /// Scheme byte of the entry.
+        scheme: u8,
+        /// Two bits per peer ID that select the key the set gives it.
+        keys: u16,
+        /// One bit per peer ID that has not learned the set yet.
+        lagging: u8,
+        /// Whether the operation then waits `SETTLE`, so linked peers can replace their links.
+        settle: bool,
     },
 }
 
@@ -131,13 +161,46 @@ impl<'a> Arbitrary<'a> for FuzzInput {
     }
 }
 
-/// Builds the handshake of a peer that holds only `signer`.
-fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
+/// Returns key `index` of the peer whose name is the public key of `signer`: `signer` itself for
+/// index 0, and otherwise a key a peer set can move the peer to.
+fn key(signer: &ed25519::PrivateKey, index: u8) -> ed25519::PrivateKey {
+    if index == 0 {
+        return signer.clone();
+    }
+    let name = signer.public_key();
+    let seed = u64::from_le_bytes(name.as_ref()[..8].try_into().expect("name has 8 bytes"));
+    ed25519::PrivateKey::from_seed(seed.wrapping_add(u64::from(index)))
+}
+
+/// Builds the handshake of a peer named by the public key of `signer` that holds its first `keys`
+/// keys. A running peer holds all of them; entries are built from a handshake holding only `signer`.
+fn handshake(
+    signer: &ed25519::PrivateKey,
+    keys: u8,
+) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
+    let identity = (0..keys).fold(Identity::new(signer.public_key()), |identity, index| {
+        identity.with(key(signer, index), sake::X25519)
+    });
     Cups::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        identity,
         Duration::from_secs(5),
         Duration::from_secs(10),
     ))
+}
+
+/// Returns the entry a key rotation registers its sets under: Ed25519 keys at SAKE V2 with
+/// `scheme` and CUPS V1.
+fn named(
+    signer: &ed25519::PrivateKey,
+    scheme: u8,
+) -> cups::Entry<sake::Named<ed25519::PublicKey, sake::X25519>> {
+    handshake(signer, 1).named(sake::X25519, scheme % SCHEMES, cups::Version::V1)
+}
+
+/// Returns the public key of the key `keys` selects for peer `id`.
+fn selected(topo: &Topology, id: PeerId, keys: u16) -> ed25519::PublicKey {
+    let index = (keys >> (2 * u16::from(id))) as u8 % 4 % KEYS;
+    key(&topo.peers[id as usize].signer, index).public_key()
 }
 
 /// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and
@@ -145,7 +208,7 @@ fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, Cha
 fn legacy(
     signer: &ed25519::PrivateKey,
 ) -> cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>> {
-    handshake(signer).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    handshake(signer, 1).keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1)
 }
 
 /// Information about a peer in the network.
@@ -241,6 +304,16 @@ pub trait NetworkScheme: Send + 'static {
         topo: &'a Topology,
         peer_ids: &'a [PeerId],
     ) -> impl Future<Output = ()>;
+
+    /// Registers a peer set under the SAKE V2 entry with `scheme`, giving each member the key
+    /// paired with it.
+    fn rotate_keys<'a>(
+        oracle: &'a mut Self::Oracle,
+        index: u64,
+        topo: &'a Topology,
+        members: &'a [(PeerId, ed25519::PublicKey)],
+        scheme: u8,
+    ) -> impl Future<Output = ()>;
 }
 
 /// Discovery network implementation for fuzzing.
@@ -276,7 +349,7 @@ impl NetworkScheme for Discovery {
 
         // Create config with recommended defaults
         let mut config = discovery::Config::recommended(
-            handshake(&peer.info.signer),
+            handshake(&peer.info.signer, KEYS),
             b"fuzz_namespace",
             peer.info.address,
             peer.info.address,
@@ -288,6 +361,7 @@ impl NetworkScheme for Discovery {
         // Override some settings for fuzzing environment
         config.allow_private_ips = true; // Required for localhost testing
         config.tracked_peer_sets = peer.topo.tracked_peer_sets;
+        assert!(config.peer_connection_cooldown * 3 / 2 < SETTLE);
 
         // Create the network and oracle for controlling it
         let (mut network, mut oracle) =
@@ -334,6 +408,21 @@ impl NetworkScheme for Discovery {
             .expect("public keys are unique");
         let _ = oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_pks));
     }
+
+    async fn rotate_keys<'a>(
+        oracle: &'a mut Self::Oracle,
+        index: u64,
+        topo: &'a Topology,
+        members: &'a [(PeerId, ed25519::PublicKey)],
+        scheme: u8,
+    ) {
+        let peer_keys: Map<_, _> = members
+            .iter()
+            .map(|(id, key)| (topo.peers[*id as usize].public_key.clone(), key.clone()))
+            .try_collect()
+            .expect("public keys are unique");
+        let _ = oracle.track(index, named(&topo.peers[0].signer, scheme).peers(peer_keys));
+    }
 }
 
 /// Lookup network implementation for fuzzing.
@@ -350,7 +439,7 @@ impl NetworkScheme for Lookup {
     ) -> PeerNetwork<Self::Sender, Self::Receiver, Self::Oracle> {
         // Create the lookup config without bootstrappers, since addresses are registered directly
         let mut config = lookup::Config::recommended(
-            handshake(&peer.info.signer),
+            handshake(&peer.info.signer, KEYS),
             b"fuzz_namespace",
             peer.info.address,
             max_peers_per_set(peer),
@@ -359,6 +448,7 @@ impl NetworkScheme for Lookup {
         );
         config.allow_private_ips = true; // Required for localhost testing
         config.tracked_peer_sets = NZUsize!(2 * peer.topo.tracked_peer_sets.get());
+        assert!(config.peer_connection_cooldown * 3 / 2 < SETTLE);
 
         // Create the network and oracle
         let (mut network, mut oracle) =
@@ -426,6 +516,24 @@ impl NetworkScheme for Lookup {
             .try_collect()
             .expect("public keys are unique");
         oracle.track(index, legacy(&topo.peers[0].signer).peers(peer_list));
+    }
+
+    async fn rotate_keys<'a>(
+        oracle: &'a mut Self::Oracle,
+        index: u64,
+        topo: &'a Topology,
+        members: &'a [(PeerId, ed25519::PublicKey)],
+        scheme: u8,
+    ) {
+        let peer_list: Map<_, (Address, _)> = members
+            .iter()
+            .map(|(id, key)| {
+                let p = &topo.peers[*id as usize];
+                (p.public_key.clone(), (p.address.into(), key.clone()))
+            })
+            .try_collect()
+            .expect("public keys are unique");
+        oracle.track(index, named(&topo.peers[0].signer, scheme).peers(peer_list));
     }
 }
 
@@ -512,6 +620,21 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
         // Receiver index -> set of sender indices that have pending messages for this receiver
         let mut pending_by_receiver: HashMap<u8, HashSet<u8>> = HashMap::new();
 
+        // Once a set moves peers to other keys, a replacement link delivers beside the old one,
+        // so messages sent before the switch may arrive after later ones.
+        let mut rotated = false;
+
+        // A tracker accepts only an index above every one it registered. Rotations, and every
+        // registration after the first rotation, take fresh indices above the setup's and
+        // above `RegisterPeers` indices before the first rotation.
+        let mut next_index = u64::from(MAX_INDEX).max(2 * TRACKED_PEER_SETS.get() as u64);
+
+        // Each message starts with as many low bytes of its own sequence number as it has. A run
+        // sends fewer than 256 messages and at most one empty message, so no two messages are
+        // equal.
+        let mut sequence: u32 = 0;
+        let mut empty_sent = false;
+
         for op in input.operations.into_iter() {
             match op {
                 NetworkOperation::SendMessage {
@@ -523,11 +646,18 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                     let from_idx = (from_idx as usize) % peers.len();
 
                     // Clamp message size to not exceed max (accounting for channel overhead)
-                    let msg_size = msg_size.clamp(0, MAX_MSG_SIZE as usize - Channel::SIZE);
+                    let mut msg_size = msg_size.clamp(0, MAX_MSG_SIZE as usize - Channel::SIZE);
+                    if msg_size == 0 {
+                        msg_size = usize::from(empty_sent);
+                        empty_sent = true;
+                    }
 
-                    // Generate random message payload
+                    // Generate random message payload after the sequence number
                     let mut bytes = vec![0u8; msg_size];
-                    context.fill(&mut bytes[..]);
+                    let prefix = msg_size.min(SEQUENCE_SIZE);
+                    bytes[..prefix].copy_from_slice(&sequence.to_le_bytes()[..prefix]);
+                    sequence = sequence.wrapping_add(1);
+                    context.fill(&mut bytes[prefix..]);
                     let message = IoBuf::from(bytes);
 
                     // Select random recipients (excluding sender)
@@ -611,10 +741,16 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
 
                                 // Find message in expected queue
                                 if let Some(pos) = queue.iter().position(|m| *m == message) {
-                                    // Remove all messages up to and including this one
-                                    // Messages before it were implicitly dropped, this one is received
-                                    for _ in 0..=pos {
-                                        queue.pop_front();
+                                    if rotated {
+                                        // Each sent message is delivered at most once, in any
+                                        // order
+                                        queue.remove(pos);
+                                    } else {
+                                        // Remove all messages up to and including this one
+                                        // Messages before it were implicitly dropped, this one is received
+                                        for _ in 0..=pos {
+                                            queue.pop_front();
+                                        }
                                     }
 
                                     // Clean up empty queue and update pending tracking
@@ -649,7 +785,13 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                     // Register a subset of peers under the given index
                     // Normalize parameters to valid ranges
                     let peer_idx = (peer_idx as usize) % peers.len();
-                    let index = index % MAX_INDEX;
+                    let index = if rotated {
+                        let index = next_index + u64::from(index % MAX_INDEX);
+                        next_index = index + 1;
+                        index
+                    } else {
+                        u64::from(index % MAX_INDEX)
+                    };
                     let peer_set_size = (peer_set_size as usize).clamp(1, topology.peers.len());
 
                     // Build a random subset of peer IDs (using a set to avoid duplicates)
@@ -663,7 +805,7 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                     // Register this peer set with the oracle
                     N::register_peers(
                         &mut peers[peer_idx].network.oracle,
-                        index as u64,
+                        index,
                         &topology,
                         &peer_ids,
                     )
@@ -679,6 +821,52 @@ pub fn fuzz<N: NetworkScheme>(input: FuzzInput) {
                     let blocked_pk = peers[blocked_idx].info.public_key.clone();
                     #[allow(clippy::disallowed_methods, reason = "fuzz harness without tracing")]
                     peers[blocker_idx].network.oracle.block(blocked_pk);
+                }
+
+                NetworkOperation::RotateKeys {
+                    gap,
+                    peer_set_size,
+                    scheme,
+                    keys,
+                    lagging,
+                    settle,
+                } => {
+                    // Each rotation takes a fresh index shared by every peer that learns the set.
+                    let index = next_index + u64::from(gap % MAX_INDEX);
+                    next_index = index + 1;
+                    let peer_set_size = (peer_set_size as usize).clamp(1, topology.peers.len());
+                    let mut peer_ids = HashSet::new();
+                    for _ in 0..peer_set_size {
+                        let id = context.random::<u64>() as usize % topology.peers.len();
+                        peer_ids.insert(id as PeerId);
+                    }
+                    let members: Vec<_> = peer_ids
+                        .into_iter()
+                        .map(|id| (id, selected(&topology, id, keys)))
+                        .collect();
+                    rotated = true;
+
+                    // Peers that have not learned the set keep connecting under their older sets.
+                    let mut learned = false;
+                    for (id, peer) in peers.iter_mut().enumerate() {
+                        if lagging & (1 << id) != 0 {
+                            continue;
+                        }
+                        N::rotate_keys(
+                            &mut peer.network.oracle,
+                            index,
+                            &topology,
+                            &members,
+                            scheme,
+                        )
+                        .await;
+                        learned = true;
+                    }
+
+                    // Only a peer that learned the set can replace a link under it.
+                    if settle && learned {
+                        context.sleep(SETTLE).await;
+                    }
                 }
             }
         }

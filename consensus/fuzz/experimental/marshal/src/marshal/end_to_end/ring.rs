@@ -17,6 +17,14 @@
 //! that gives the ring size and the operations of the Byzantine blocks. A
 //! failed rule panics with the failure text of the core module `report`; the
 //! log switch [`FUZZ_LOG_ENV`] prints the start line.
+//!
+//! Five more workload targets run a workload target under the fault wrappers
+//! its basic run supports. The two disrupter targets take a [`FaultEnvelope`]:
+//! clogs, slow links and one crash, run as the compound disrupter targets run
+//! them. A node that the crash restarts keeps its ledger, so every delivery
+//! after the restart is checked against the ring state it held. The
+//! block-dissemination and the two Twins targets take [`Clogged`]: their basic
+//! runs arm no crash.
 
 use super::{
     MarshalDisrupterInput, MarshalMode, MarshalTwinsInput,
@@ -26,6 +34,7 @@ use super::{
     },
     block_disrupter::{BlockStamps, MarshalBroadcastFault, Stamps},
     coding_stack::{CodingB, CodingCtx, CommitmentOf, DigestLookups, FaultyProposer},
+    compound,
     invariants::ConsensusParentDigest,
     runner::{HonestApps, dissemination_input, run_standard_disrupter_workload},
     twins::{
@@ -52,7 +61,9 @@ use commonware_consensus::{
 use commonware_consensus_fuzz_core::{
     FUZZ_LOG_ENV, MAX_RAW_BYTES, SimplexCertificateMock,
     byzantine::{self, TwinBuilt},
-    reach,
+    clog::Clogged,
+    fault_envelope::FaultEnvelope,
+    ingress, reach,
     simplex::Simplex,
     workloads::{
         ByzantineEntry, ByzantineOp, Delivered, FloorCopy, Ledger, Operation, Outcome,
@@ -245,6 +256,14 @@ impl RingRun {
     /// The ring node of honest `node`. Without `floor` it starts at the
     /// genesis block `genesis` with the first ring; with `floor` it starts
     /// from that copy, trusted as it is.
+    ///
+    /// A node that already has a ledger restarts: it keeps that ledger, so
+    /// every delivery after the restart is checked against the ring state it
+    /// held, and it knows the state of every block the ledger holds.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a restarting node is given a floor.
     fn node<C>(
         self: &Arc<Self>,
         node: usize,
@@ -252,24 +271,34 @@ impl RingRun {
         floor: Option<FloorCopy<Sha256Digest>>,
         block_contexts: BlockContextRegistry<C>,
     ) -> RingNode<C> {
-        let (ledger, start) = match floor {
-            Some(copy) => (
-                Ledger::from_floor(copy),
-                (copy.digest, Known::Valid(copy.ring)),
-            ),
-            None => (
-                Ledger::new(self.first.size(), genesis),
-                (genesis, Known::Valid(self.first)),
-            ),
+        let mut ledgers = self.ledgers.lock();
+        let (floor, held) = if let Some(entry) = ledgers.iter().find(|entry| entry.node == node) {
+            assert!(
+                floor.is_none(),
+                "restarting honest node {node} must not take a floor"
+            );
+            (entry.floor, entry.ledger.held_states())
+        } else {
+            let (ledger, start) = match floor {
+                Some(copy) => (Ledger::from_floor(copy), (copy.digest, copy.ring)),
+                None => (
+                    Ledger::new(self.first.size(), genesis),
+                    (genesis, self.first),
+                ),
+            };
+            let floor = ledger.floor();
+            ledgers.push(NodeLedger {
+                node,
+                ledger,
+                floor,
+            });
+            (floor, vec![start])
         };
-        let floor = ledger.floor();
-        self.ledgers.lock().push(NodeLedger {
-            node,
-            ledger,
-            floor,
-        });
-        let mut known = HashMap::new();
-        known.insert(start.0, start.1);
+        drop(ledgers);
+        let known = held
+            .into_iter()
+            .map(|(digest, ring)| (digest, Known::Valid(ring)))
+            .collect();
         RingNode {
             index: node,
             run: self.clone(),
@@ -972,6 +1001,26 @@ pub fn fuzz_marshal_standard_block_dissemination_ring<P: Simplex>(input: RingDis
     let _ = run_standard_block_dissemination_ring::<P>(input);
 }
 
+/// [`fuzz_marshal_standard_block_dissemination_ring`] under the clogs of
+/// `input`, drawn from the same bytes. It arms no crash: a crash plan runs
+/// only on the plain disrupter, as the dissemination leader's targets name the
+/// nodes they need.
+///
+/// RD-2 is checked ([`ingress::checked`]): no honest node drops a decoded
+/// message at a full ingress mailbox. Its precondition holds here. The only
+/// such mailbox is the buffered broadcast engine's, which handles each block
+/// without waiting on the network. Blocks come from leaders, about one per
+/// view, and from the dissemination leader, at most two in its view, each
+/// through the simulated network's quota; a late eviction hands at most
+/// `1 + DEQUE_SIZE` blocks to the victim's own block channel, one at a time.
+/// All are far below the mailbox's capacity. The clog layer releases what it
+/// holds paced, one message per poll.
+pub fn fuzz_marshal_standard_block_dissemination_ring_clog<P: Simplex>(
+    input: Clogged<RingDisrupterInput>,
+) {
+    ingress::checked(|| input.run(fuzz_marshal_standard_block_dissemination_ring::<P>));
+}
+
 /// Runs one case of a disrupter workload target with the marshal wrapper `M`
 /// that `marshal` names.
 fn run_standard_disrupter_ring<P, M>(
@@ -1006,6 +1055,55 @@ pub fn fuzz_marshal_standard_disrupter_ring<P: Simplex>(input: RingDisrupterInpu
 /// the same run with Inline marshal, with a ring operation in every block.
 pub fn fuzz_marshal_standard_inline_disrupter_ring<P: Simplex>(input: RingDisrupterInput) {
     let _ = run_standard_disrupter_ring::<P, InlineMarshal>(MarshalChoice::Inline, input);
+}
+
+/// Runs one case of a disrupter workload target with the marshal wrapper `M`
+/// that `marshal` names, under the stacked faults of `envelope`: the compound
+/// disrupter run ([`compound::run_with`]) over the input of the basic target,
+/// with RD-2 checked as [`fuzz_marshal_standard_disrupter_ring_compound`]
+/// states.
+pub(crate) fn run_standard_disrupter_ring_compound<P, M>(
+    marshal: MarshalChoice,
+    envelope: FaultEnvelope<RingDisrupterInput>,
+) -> compound::Report
+where
+    P: Simplex,
+    M: super::twins::stack::TwinsMarshal<P, RingApp<StandardApp<P>>>,
+{
+    ingress::checked(|| {
+        compound::run_with(
+            envelope,
+            false,
+            |input| &mut input.base,
+            |input| {
+                let _ = run_standard_disrupter_ring::<P, M>(marshal, input);
+            },
+        )
+    })
+}
+
+/// [`fuzz_marshal_standard_disrupter_ring`] under the clogs, slow links and
+/// crash of
+/// [`fuzz_marshal_standard_compound`](super::fuzz_marshal_standard_compound),
+/// drawn from the same bytes and admitted by the same fault budget. A node
+/// that the crash restarts keeps its ledger.
+///
+/// RD-2 is checked ([`ingress::checked`]) with the precondition of
+/// `fuzz_marshal_standard_compound`: the ring application only puts an
+/// operation into the timestamp of each block, and the disrupter sends no
+/// block.
+pub fn fuzz_marshal_standard_disrupter_ring_compound<P: Simplex>(
+    envelope: FaultEnvelope<RingDisrupterInput>,
+) -> compound::Report {
+    run_standard_disrupter_ring_compound::<P, DeferredMarshal>(MarshalChoice::Deferred, envelope)
+}
+
+/// [`fuzz_marshal_standard_disrupter_ring_compound`] with Inline marshal: the
+/// stacked faults of [`fuzz_marshal_standard_inline_disrupter_ring`].
+pub fn fuzz_marshal_standard_inline_disrupter_ring_compound<P: Simplex>(
+    envelope: FaultEnvelope<RingDisrupterInput>,
+) -> compound::Report {
+    run_standard_disrupter_ring_compound::<P, InlineMarshal>(MarshalChoice::Inline, envelope)
 }
 
 /// The application of an instance of the Byzantine identity of a Twins
@@ -1564,6 +1662,21 @@ pub fn fuzz_marshal_standard_twins_ring(input: RingTwinsInput) {
     let _ = run_standard_twins_ring(input);
 }
 
+/// [`fuzz_marshal_standard_twins_ring`] under the clogs of `input`, drawn from
+/// the same bytes. The clogs end before the post-prefix liveness wait.
+///
+/// RD-2 is checked ([`ingress::checked`]): no honest node drops a decoded
+/// message at a full ingress mailbox. Its precondition holds here. The only
+/// such mailbox is the buffered broadcast engine's, which handles each block
+/// without waiting on the network. Blocks come only from leaders through the
+/// simulated network's quota: about one per view, or one per half of the
+/// Twins split in a view the Byzantine identity leads, as both instances
+/// propose. That is far below the mailbox's capacity. The clog layer releases
+/// what it holds paced, one message per poll.
+pub fn fuzz_marshal_standard_twins_ring_clog(input: Clogged<RingTwinsInput>) {
+    ingress::checked(|| input.run(fuzz_marshal_standard_twins_ring));
+}
+
 /// Runs one case of the coding Twins workload target; returns what
 /// [`run_coding_twins_workload`] returns.
 pub(crate) fn run_coding_twins_ring<P>(mut input: RingTwinsInput) -> (String, Duration)
@@ -1592,14 +1705,30 @@ where
     let _ = run_coding_twins_ring::<P>(input);
 }
 
+/// [`fuzz_marshal_coding_twins_ring`] under the clogs of `input`, drawn from
+/// the same bytes. The clogs end before the post-prefix liveness wait. The
+/// run makes the checks of its basic run; like the basic coding Twins
+/// targets, it reads no ingress drop counter. Instantiate with the `P` of the
+/// basic target.
+pub fn fuzz_marshal_coding_twins_ring_clog<P>(input: Clogged<RingTwinsInput>)
+where
+    P: Simplex,
+    SchemeOf<P>: SimplexScheme<CommitmentOf<P>>,
+{
+    input.run(fuzz_marshal_coding_twins_ring::<P>);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use commonware_codec::{Copying, DecodeExt};
+    use commonware_consensus::{Block as _, CertifiableBlock as _, Heightable as _};
     use commonware_consensus_fuzz_core::{
         SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
         byzantine::{TwinNotarize, TwinRecord},
+        fault_envelope::{self, Axes},
     };
+    use commonware_cryptography::Digestible as _;
 
     fn decode(bytes: &[u8]) -> RingDisrupterInput {
         RingDisrupterInput::arbitrary(&mut Unstructured::new(bytes)).expect("every input decodes")
@@ -1991,6 +2120,313 @@ mod tests {
             assert_eq!(
                 twin_rounds(&record, |payload| Some(payload.to_vec()), false),
                 0
+            );
+        }
+    }
+
+    type Mock = SimplexCertificateMock;
+    type ChainBlock = super::super::twins::B<Mock>;
+
+    /// A chain of honest blocks on the genesis block of a ring of `size` keys:
+    /// the genesis block, then `len` children, each with the ring state after
+    /// it.
+    fn honest_chain(size: usize, len: u64) -> Vec<(ChainBlock, Ring)> {
+        let leader = commonware_consensus_fuzz_core::simplex_certificate_mock::fixture_with::<
+            false,
+            true,
+            true,
+            _,
+        >(
+            &mut commonware_utils::test_rng(),
+            b"marshal-ring-restart",
+            1,
+        )
+        .participants
+        .remove(0);
+        let mut chain = vec![(
+            super::super::twins::stack::genesis_block::<Mock>(leader.clone()),
+            Ring::first(size),
+        )];
+        for height in 1..=len {
+            let (parent, ring) = chain.last().expect("the chain has its genesis block");
+            let operation = Operation::honest(ring, height as usize % size);
+            let after = ring.apply(&operation);
+            let context = Ctx::<Mock> {
+                round: Round::new(
+                    commonware_consensus::types::Epoch::zero(),
+                    View::new(height),
+                ),
+                leader: leader.clone(),
+                parent: (View::new(height - 1), parent.digest()),
+            };
+            let block = ChainBlock::build(
+                context,
+                parent.digest(),
+                commonware_consensus::types::Height::new(height),
+                encode_word(&operation, 0),
+            );
+            chain.push((block, after));
+        }
+        chain
+    }
+
+    /// A run with the ring of `chain`, and the ring node of honest node 1,
+    /// which has applied the blocks of `chain` up to `delivered`, then
+    /// restarted.
+    fn restarted(
+        chain: &[(ChainBlock, Ring)],
+        delivered: usize,
+    ) -> (Arc<RingRun>, RingNode<Ctx<Mock>>) {
+        let (genesis, first) = &chain[0];
+        let run = Arc::new(RingRun::new(*first, Vec::new(), None, None));
+        let _: RingNode<Ctx<Mock>> =
+            run.node(1, genesis.digest(), None, BlockContextRegistry::default());
+        for (block, _) in &chain[1..=delivered] {
+            run.deliver(1, block);
+        }
+        let node = run.node(1, genesis.digest(), None, BlockContextRegistry::default());
+        (run, node)
+    }
+
+    /// A restarted honest node keeps its one ledger: a block it holds is held
+    /// again and applies nothing, the next block applies on the ring state it
+    /// held, and it knows the state of every block it holds.
+    #[test]
+    fn ring_run_node_reuses_ledger_across_restart() {
+        let chain = honest_chain(7, 3);
+        let (run, node) = restarted(&chain, 2);
+        assert_eq!(run.ledgers.lock().len(), 1);
+        let held = run.ledgers.lock()[0].ledger.held_states();
+        run.deliver(1, &chain[2].0);
+        assert_eq!(run.ledgers.lock()[0].ledger.held_states(), held);
+        run.deliver(1, &chain[3].0);
+        let ledgers = run.ledgers.lock();
+        assert_eq!(ledgers[0].ledger.height(), 3);
+        assert_eq!(ledgers[0].ledger.ring(), chain[3].1);
+        drop(ledgers);
+        let known = node.known.lock();
+        for (block, ring) in &chain[..3] {
+            assert!(
+                matches!(known.get(&block.digest()), Some(Known::Valid(state)) if state == ring),
+                "height {}",
+                block.height().get()
+            );
+        }
+        assert!(!known.contains_key(&chain[3].0.digest()));
+    }
+
+    /// Planted fault: after the restart, another block at a height the node
+    /// held before the crash fails the redelivery rule.
+    #[test]
+    #[should_panic(expected = "workload: redelivery")]
+    fn restarted_node_conflicting_redelivery_fails_redelivery_rule() {
+        let chain = honest_chain(6, 1);
+        let other = honest_chain(6, 2);
+        let (run, _) = restarted(&chain, 1);
+        let conflicting = ChainBlock::build(
+            chain[1].0.context(),
+            chain[1].0.parent(),
+            chain[1].0.height(),
+            other[2].0.word(),
+        );
+        assert_ne!(conflicting.digest(), chain[1].0.digest());
+        run.deliver(1, &conflicting);
+    }
+
+    /// Planted fault: after the restart, a block whose operation is valid
+    /// only on the genesis ring fails the comparison with the ring state the
+    /// node held before the crash.
+    #[test]
+    #[should_panic(expected = "workload: comparison")]
+    fn restarted_node_stale_operation_fails_comparison_rule() {
+        let chain = honest_chain(5, 2);
+        let (run, _) = restarted(&chain, 1);
+        let stale = ChainBlock::build(
+            chain[2].0.context(),
+            chain[2].0.parent(),
+            chain[2].0.height(),
+            chain[1].0.word(),
+        );
+        run.deliver(1, &stale);
+    }
+
+    /// The fault wrappers decode the workload input from all the bytes
+    /// unchanged, and the empty input has no fault plan.
+    #[test]
+    fn fault_wrapped_ring_inputs_decode_the_inner_input_unchanged() {
+        let envelope =
+            FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
+                .expect("decodes");
+        assert_eq!(envelope.axes, Axes::default());
+        assert!(envelope.clogs.is_empty() && envelope.slow.is_empty());
+        assert_eq!(envelope.third(fault_envelope::CRASH_TAG), None);
+        let clogged = Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
+            .expect("decodes");
+        assert!(clogged.plan.is_empty());
+        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
+            .expect("decodes");
+        assert!(clogged.plan.is_empty());
+        for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(8)) {
+            let direct = format!("{:?}", decode(&bytes));
+            let envelope =
+                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
+                    .expect("decodes");
+            assert_eq!(format!("{:?}", envelope.inner), direct);
+            let clogged =
+                Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
+                    .expect("decodes");
+            assert_eq!(format!("{:?}", clogged.inner), direct);
+            let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&bytes))
+                .expect("decodes");
+            assert_eq!(
+                format!("{:?}", clogged.inner),
+                format!("{:?}", decode_twins(&bytes))
+            );
+        }
+    }
+
+    /// The compound preparation of a workload input is the preparation of its
+    /// basic input: the same axes, crash, network plans and budget from the
+    /// same bytes, and the same basic input after it.
+    #[test]
+    fn compound_prepare_with_matches_marshal_prepare() {
+        for bytes in std::iter::once(Vec::new()).chain(fixed_inputs(16)) {
+            let ring =
+                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
+                    .expect("decodes");
+            let plain = FaultEnvelope::<MarshalDisrupterInput>::arbitrary_take_rest(
+                Unstructured::new(&bytes),
+            )
+            .expect("decodes");
+            let (ring, ring_crash, ring_budget) =
+                compound::prepare_with(ring, false, |input| &mut input.base);
+            let (plain, plain_crash, plain_budget) = compound::prepare(plain, false);
+            assert_eq!(
+                (ring.axes, &ring.clogs, &ring.slow, ring_crash, ring_budget),
+                (
+                    plain.axes,
+                    &plain.clogs,
+                    &plain.slow,
+                    plain_crash,
+                    plain_budget
+                ),
+                "{bytes:?}"
+            );
+            assert_eq!(
+                format!("{:?}", ring.inner.base),
+                format!("{:?}", plain.inner)
+            );
+        }
+    }
+
+    /// The disrupter workload run of `input` with the marshal wrapper
+    /// `marshal` names: its auditor state and end time.
+    fn disrupter_ring(marshal: MarshalChoice, input: RingDisrupterInput) -> (String, Duration) {
+        let (state, end, _) = match marshal {
+            MarshalChoice::Deferred => {
+                run_standard_disrupter_ring::<Mock, DeferredMarshal>(marshal, input)
+            }
+            MarshalChoice::Inline => {
+                run_standard_disrupter_ring::<Mock, InlineMarshal>(marshal, input)
+            }
+        };
+        (state, end)
+    }
+
+    /// The compound disrupter workload run of `bytes` with the marshal wrapper
+    /// `marshal` names: its report, and the auditor state and end time of its
+    /// run.
+    fn disrupter_ring_compound(
+        marshal: MarshalChoice,
+        bytes: &[u8],
+    ) -> (compound::Report, String, Duration) {
+        let envelope =
+            FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(bytes))
+                .expect("decodes");
+        let mut run = None;
+        let report = ingress::checked(|| {
+            compound::run_with(
+                envelope,
+                false,
+                |input| &mut input.base,
+                |input| run = Some(disrupter_ring(marshal, input)),
+            )
+        });
+        let (state, end) = run.expect("the compound run ran its workload run");
+        (report, state, end)
+    }
+
+    /// A compound disrupter workload run ends in the same report, auditor
+    /// state, end time and counters when it runs again.
+    #[test]
+    fn disrupter_ring_compound_replays_the_same_run() {
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            for bytes in fixed_inputs(2) {
+                let _ = assert_replays(&format!("{marshal} compound"), || {
+                    let (report, state, end) = disrupter_ring_compound(marshal, &bytes);
+                    (format!("{state} {report:?}"), end)
+                });
+            }
+        }
+    }
+
+    /// The empty input of each fault-composed workload target runs the
+    /// fault-free baseline of its workload target: the clogged targets run
+    /// it unchanged, and the compound targets with the degraded links of the
+    /// empty input cleared.
+    #[test]
+    fn empty_inputs_run_the_fault_free_baseline() {
+        for marshal in [MarshalChoice::Deferred, MarshalChoice::Inline] {
+            let (report, state, end) = disrupter_ring_compound(marshal, &[]);
+            assert_eq!(report.axes, Axes::default(), "{marshal}");
+            let mut input = decode(&[]);
+            input.base.degraded_network = false;
+            assert_eq!((state, end), disrupter_ring(marshal, input), "{marshal}");
+        }
+        let dissemination = |input: RingDisrupterInput| {
+            let (state, end, _) = run_standard_block_dissemination_ring::<
+                SimplexCertificateMockByzantineFirstLeader,
+            >(input);
+            (state, end)
+        };
+        let clogged = Clogged::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&[]))
+            .expect("decodes");
+        assert_eq!(clogged.run(dissemination), dissemination(decode(&[])));
+        let standard = |input: RingTwinsInput| {
+            let (_, state, end) = run_standard_twins_ring(input);
+            (state, end)
+        };
+        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
+            .expect("decodes");
+        assert_eq!(clogged.run(standard), standard(decode_twins(&[])));
+        let clogged = Clogged::<RingTwinsInput>::arbitrary_take_rest(Unstructured::new(&[]))
+            .expect("decodes");
+        assert_eq!(
+            clogged.run(run_coding_twins_ring::<Mock>),
+            run_coding_twins_ring::<Mock>(decode_twins(&[]))
+        );
+    }
+
+    /// Each fault-composed workload target runs its empty input and a short
+    /// input with a fault plan without a panic.
+    #[test]
+    fn fault_composed_ring_targets_smoke() {
+        let short: Vec<u8> = fixed_inputs(3).last().expect("three inputs");
+        for bytes in [Vec::new(), short] {
+            let envelope = || {
+                FaultEnvelope::<RingDisrupterInput>::arbitrary_take_rest(Unstructured::new(&bytes))
+                    .expect("decodes")
+            };
+            let _ = fuzz_marshal_standard_disrupter_ring_compound::<Mock>(envelope());
+            let _ = fuzz_marshal_standard_inline_disrupter_ring_compound::<Mock>(envelope());
+            fuzz_marshal_standard_block_dissemination_ring_clog::<
+                SimplexCertificateMockByzantineFirstLeader,
+            >(Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"));
+            fuzz_marshal_standard_twins_ring_clog(
+                Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"),
+            );
+            fuzz_marshal_coding_twins_ring_clog::<Mock>(
+                Clogged::arbitrary_take_rest(Unstructured::new(&bytes)).expect("decodes"),
             );
         }
     }

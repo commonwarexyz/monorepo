@@ -11,7 +11,7 @@ use commonware_consensus::{
     types::{Attributable, Epoch, Round, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    Configuration, FUZZ_LOG_ENV, JournaledVotes, bounds,
+    Configuration, JournaledVotes, bounds,
     durability::{ReportedArtifacts, check_reported_durable},
     reach,
     simplex::Simplex,
@@ -61,8 +61,10 @@ pub trait SafetyObservations<P: Simplex> {
 /// invariants: each one encodes a safety argument that requires an honest
 /// participant in the quorum intersection (see [`Configuration::can_finalize`]).
 /// `optimistic_views` is the largest optimistic lookahead any honest engine
-/// was started with; when nonzero under a multi-view term, the invariants
-/// that assume non-optimistic view entry are skipped for intra-term views.
+/// was started with; when nonzero under a multi-view term, the view-entry
+/// invariants accept an intra-term notarization or notarize vote inside that
+/// lookahead's issuance window. Nullify and finalize votes, and their
+/// certificates, still need certified entry.
 pub fn check<P: Simplex>(
     configuration: Configuration,
     term_length: TermLength,
@@ -118,21 +120,44 @@ where
         term_length: TermLength,
         optimistic_views: ViewDelta,
     ) {
-        // The recording reporters carry the lookahead their engines ran.
-        let audited = audited_lookahead(self);
-        debug_assert_eq!(
-            effective_lookahead(term_length, optimistic_views),
-            audited,
-            "supplied optimistic lookahead disagrees with the audited electors"
-        );
-        check_fuzz_invariants(term_length, self);
-        check_basic_invariants::<P>(
-            configuration,
-            term_length,
-            audited,
-            extract(summaries(self), configuration.n as usize),
-        );
+        check_at_stops::<P, E, L>(configuration, term_length, optimistic_views, self, &[]);
     }
+}
+
+/// [`check`] over recording reporters that also judges, at earlier stop points,
+/// the audit checks whose verdict a later event can reverse: that a node which
+/// advanced past a timeout trigger nullified it, and that every certificate is
+/// backed by its correct signers' application decisions. Each runs on the
+/// prefix of every log recorded by the stop point, so it fails exactly as a
+/// full check run at that stop point would. `stops[i]` lists the length of
+/// reporter `i`'s audit log at each stop point, in order, and every reporter
+/// lists the same stop points. The end of the logs is always a stop point.
+pub fn check_at_stops<P, E, L>(
+    configuration: Configuration,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    reporters: &[RecordingReporter<E, P::Scheme, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+) where
+    P: Simplex,
+    E: CryptoRng,
+    P::Scheme: Scheme<Sha256Digest>,
+    L: Elector<P::Scheme>,
+{
+    // The recording reporters carry the lookahead their engines ran.
+    let audited = audited_lookahead(reporters);
+    debug_assert_eq!(
+        effective_lookahead(term_length, optimistic_views),
+        audited,
+        "supplied optimistic lookahead disagrees with the audited electors"
+    );
+    check_fuzz_invariants_at(term_length, reporters, stops);
+    check_basic_invariants::<P>(
+        configuration,
+        term_length,
+        audited,
+        extract(summaries(reporters), configuration.n as usize),
+    );
 }
 
 // Intentionally restates View::covers with independent integer arithmetic:
@@ -230,6 +255,63 @@ fn entered_round_via_nullification(
         .any(|nullified| next_term_start(nullified.view().get(), term_length) == view)
 }
 
+// Keeps the first stop point at which `key` was seen.
+fn first_step<K: Ord>(steps: &mut BTreeMap<K, usize>, key: K, step: usize) {
+    steps
+        .entry(key)
+        .and_modify(|first| *first = (*first).min(step))
+        .or_insert(step);
+}
+
+/// Invariant: timeout_triggers_make_progress
+/// A dropped proposal, rejected verification, or rejected certification arms a
+/// timeout for its view. Once same-incarnation evidence proves the node
+/// advanced, it must have emitted its own nullify vote unless a certificate
+/// moved it out of the view. A trigger in the run's final active view remains a
+/// legal prefix; bounded liveness checks detect a node that stays silent there.
+/// A restart terminates the prior incarnation, so only triggers from the latest
+/// `generation` of the judged log prefix remain actionable.
+///
+/// Every map is keyed by generation. `exits` holds the observed nullifications,
+/// observed finalizations and successful certifications that move a node out of
+/// a view. A later exit can exempt an earlier trigger, so the verdict holds
+/// only for the prefix judged.
+fn check_timeout_triggers(
+    observer_bytes: &[u8],
+    generation: u32,
+    term_length: TermLength,
+    timeout_triggers: &BTreeMap<u32, BTreeMap<Round, BTreeSet<&'static str>>>,
+    own_nullified: &BTreeMap<u32, BTreeSet<Round>>,
+    exits: [&BTreeMap<u32, BTreeSet<Round>>; 3],
+    own_votes: &BTreeMap<u32, BTreeSet<Round>>,
+) {
+    let Some(triggers) = timeout_triggers.get(&generation) else {
+        return;
+    };
+    let empty = BTreeSet::new();
+    let [nullifications, finalizations, certifications] =
+        exits.map(|exit| exit.get(&generation).unwrap_or(&empty));
+    let own_nullified = own_nullified.get(&generation).unwrap_or(&empty);
+    let own_votes = own_votes.get(&generation).unwrap_or(&empty);
+    for (round, reasons) in triggers {
+        let exempted = timeout_trigger_exempted(
+            *round,
+            term_length,
+            nullifications,
+            finalizations,
+            certifications,
+        );
+        let advanced = own_votes.iter().any(|voted| voted > round);
+        if !advanced {
+            continue;
+        }
+        assert!(
+            own_nullified.contains(round) || exempted,
+            "Invariant violation: advanced past timeout trigger without nullify: observer {observer_bytes:?}, generation {generation}, round {round:?}, triggers {reasons:?}"
+        );
+    }
+}
+
 fn timeout_trigger_exempted(
     round: Round,
     term_length: TermLength,
@@ -258,28 +340,29 @@ fn effective_lookahead(term_length: TermLength, optimistic_views: ViewDelta) -> 
     }
 }
 
-// Whether the entry-evidence rule `invariant` is skipped for intra-term
-// views: engines running a nonzero optimistic lookahead enter those views
-// before their predecessor is certified. Term starts stay checked
-// (`entry_rule_applies`), except for a pipelined handoff vote: the incoming
-// leader's own notarize at term start v on v-1 held as optimistic ancestry.
-// Its nullify and finalize at v still need entry evidence.
-// Logged once per skipped rule under the fuzz log switch.
-fn skips_intra_term_entry(invariant: &str, optimistic_views: ViewDelta) -> bool {
-    if optimistic_views.is_zero() {
-        return false;
+// Lowest view whose direct notarization (an observed notarization or
+// finalization certificate) can anchor a notarize vote at `view` cast before
+// its parent certifies, or `None` when `view` is never voted that way: the
+// lookahead is zero, or `view` starts a term, which needs certified ancestry
+// (or a pipelined handoff vote). The vote may run at most `optimistic_views`
+// views above the anchor's child, so `view - anchor <= optimistic_views + 1`.
+// The window is not clamped to the term start: an anchor in the previous term
+// counts. Genesis is an anchor, so a floor of 0 always holds. Restates the
+// voter's issuance window (`Optimistic Validation` in the simplex docs) with
+// the independent integer arithmetic of the term helpers above. Callers pass
+// an effective lookahead. Nullify and finalize votes are never optimistic.
+fn optimistic_issuance_floor(
+    view: u64,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+) -> Option<u64> {
+    if optimistic_views.is_zero() || is_term_start(view, term_length) {
+        return None;
     }
-    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
-        eprintln!(
-            "consensus fuzz invariant {invariant} skipped for intra-term views: optimistic lookahead {optimistic_views}"
-        );
-    }
-    true
-}
-
-// Whether a rule skipped by `skips_intra_term_entry` still applies to `view`.
-fn entry_rule_applies(skipped: bool, view: u64, term_length: TermLength) -> bool {
-    !skipped || is_term_start(view, term_length)
+    Some(
+        view.saturating_sub(optimistic_views.get())
+            .saturating_sub(1),
+    )
 }
 
 /// Largest optimistic lookahead any audited engine was started with: each
@@ -656,33 +739,48 @@ fn check_basic_invariants<P: Simplex>(
     // Only notarized links are walked: finalization_requires_notarization has
     // already forced every finalized view onto an identical notarized link.
     //
-    // The certified-parent check is skipped for intra-term views when any
-    // engine runs a nonzero optimistic lookahead: the rule below assumes
-    // non-optimistic entry (a notarization's correct signers observed a
-    // certificate at its parent); the optimistic-entry rule (same term,
-    // own-vote chain, within lookahead) is not checked. Term starts are never
-    // entered optimistically and stay checked, and the remaining checks hold
-    // under optimism.
+    // Under a nonzero optimistic lookahead a mid-term view's correct signers
+    // may vote before its parent certifies, so the certified-parent rule
+    // becomes the issuance-window rule there: some view in
+    // [optimistic_issuance_floor, v) holds a notarization or finalization, or
+    // the floor is genesis. The correct signer that `can_finalize` puts in
+    // every notarization had such an anchor: inside the window its vote needed
+    // one, and outside it the vote needed a certified parent, which is an
+    // anchor too. This is a necessary condition on the aggregate graph only;
+    // the audit form in `check_fuzz_invariants` checks each node's ordered
+    // local evidence. Term starts are never voted optimistically and keep the
+    // certified-parent rule, as does a view that is also finalized or
+    // nullified: the correct signer in such a certificate held the preceding
+    // view certified or finalized, because a mid-term finalize vote is gated
+    // on it and a nullify vote is cast only in the current view, which a
+    // mid-term view becomes only that way.
     //
     // Invariant: intra_term_proposals_never_skip
     // Entry into a mid-term view is only sequential (a nullification advances
     // directly to the next term start), so a proposal at a view other than its
     // term start must extend exactly the preceding view, regardless of
     // nullification coverage.
-    let skip_parent =
-        skips_intra_term_entry("chain_consistency (certified parent)", optimistic_views);
+    let certified =
+        |view: u64| notarized_by_view.contains_key(&view) || finalized_by_view.contains_key(&view);
     for (&view, &(idx, (parent, _))) in notarized_by_view.iter() {
         assert!(
             parent < view,
             "Invariant violation: replica {idx} has notarization in view {view} with parent {parent}"
         );
-        if entry_rule_applies(skip_parent, view, term_length) {
-            assert!(
-                parent == 0
-                    || notarized_by_view.contains_key(&parent)
-                    || finalized_by_view.contains_key(&parent),
+        let floor = optimistic_issuance_floor(view, term_length, optimistic_views).filter(|_| {
+            !finalized_by_view.contains_key(&view) && !nullified_by_view.contains_key(&view)
+        });
+        match floor {
+            None => assert!(
+                parent == 0 || certified(parent),
                 "Invariant violation: replica {idx} has notarization in view {view} with uncertified parent {parent}"
-            );
+            ),
+            Some(floor) => assert!(
+                floor == 0
+                    || notarized_by_view.range(floor..view).next().is_some()
+                    || finalized_by_view.range(floor..view).next().is_some(),
+                "Invariant violation: replica {idx} has optimistic notarization in view {view} (parent {parent}) without a direct certificate anchor in {floor}..{view} (optimistic lookahead {optimistic_views})"
+            ),
         }
         assert!(
             term_start(view, term_length) == view || parent + 1 == view,
@@ -911,7 +1009,7 @@ fn check_correct_exact_proposals<E, S, L>(
 /// (`0..faults`); only correct nodes (`faults..n`) are checked for equivocation.
 /// See [`check_vote_invariants_with_byzantine`] for `optimistic_views` and
 /// `handoff`.
-fn check_vote_invariants<E, S, L>(
+pub(crate) fn check_vote_invariants<E, S, L>(
     faults: usize,
     elector: L,
     epoch: Epoch,
@@ -1833,8 +1931,9 @@ pub fn check_no_invalid_certificates<E, S, L>(
 /// `optimistic_views` is the largest optimistic lookahead any honest engine
 /// in the run was started with (the summary reporter keeps its engine's
 /// elector private, so callers supply it). When nonzero under a multi-view
-/// term, the invariants that assume non-optimistic view entry are skipped
-/// for intra-term views.
+/// term, the view-entry invariants accept an intra-term notarization or
+/// notarize vote inside that lookahead's issuance window; nullify and
+/// finalize votes and their certificates still need certified entry.
 ///
 /// `handoff` is the decision every honest application returns for a
 /// term-start proposal whose parent is not yet certified. Under
@@ -1955,23 +2054,25 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // stable-leader extension advances a nullified view directly to the next
     // term ("Specification for View v", "Joining Consensus").
     //
-    // Skipped for intra-term views when any engine runs a nonzero optimistic
-    // lookahead: the rule below assumes non-optimistic entry; the
-    // optimistic-entry rule (same term, own-vote chain, within lookahead) is
-    // not checked. Term starts are never entered optimistically and stay
-    // checked. The certificate sets are still collected for the vote checks
-    // below.
-    let skip_progression =
-        skips_intra_term_entry("contiguous_certificate_progression", optimistic_views);
+    // Under a nonzero optimistic lookahead a mid-term view can be notarized
+    // before its predecessor certifies, so a notarization alone there needs
+    // only an issuance-window anchor: a value certificate in
+    // [optimistic_issuance_floor, v), or a genesis floor. A nullification or
+    // finalization at v keeps the rule above: correct nodes cast nullify and
+    // finalize votes only after entering v. Like the rest of this check, it
+    // is a necessary condition on the certificate union, not a proof of local
+    // possession or order. Term starts are never voted optimistically.
     let mut certified_views = BTreeSet::new();
     let mut value_progress_views = BTreeSet::new();
     let mut nullified_views: BTreeSet<u64> = BTreeSet::new();
+    let mut finalized_views: BTreeSet<u64> = BTreeSet::new();
     for reporter in reporters {
         certified_views.extend(reporter.certified.lock().iter().map(|view| view.get()));
         value_progress_views.extend(reporter.notarizations.lock().keys().map(|view| view.get()));
-        value_progress_views.extend(reporter.finalizations.lock().keys().map(|view| view.get()));
+        finalized_views.extend(reporter.finalizations.lock().keys().map(|view| view.get()));
         nullified_views.extend(reporter.nullifications.lock().keys().map(|view| view.get()));
     }
+    value_progress_views.extend(&finalized_views);
     // A certified view with no recorded nullification can only carry a value
     // certificate: the mock pairs every `certified` insert with a map insert,
     // so the fallback fires only for value-certified views (and for fixtures
@@ -1982,13 +2083,22 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
         }
     }
     for &view in &certified_views {
-        if view > 1 && entry_rule_applies(skip_progression, view, term_length) {
-            assert!(
+        if view <= 1 {
+            continue;
+        }
+        let floor = optimistic_issuance_floor(view, term_length, optimistic_views)
+            .filter(|_| !nullified_views.contains(&view) && !finalized_views.contains(&view));
+        match floor {
+            None => assert!(
                 value_progress_views.contains(&(view - 1))
                     || entered_via_nullification(view, &nullified_views, term_length),
                 "Invariant violation: certificate progression reaches view {view} without a value certificate at view {} or a nullification advancing to it",
                 view - 1
-            );
+            ),
+            Some(floor) => assert!(
+                floor == 0 || value_progress_views.range(floor..view).next().is_some(),
+                "Invariant violation: certificate progression reaches optimistic view {view} without a value certificate anchor in {floor}..{view} (optimistic lookahead {optimistic_views})"
+            ),
         }
     }
 
@@ -2432,20 +2542,30 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     // directly to the next term ("Specification for View v", "Joining
     // Consensus").
     //
-    // Skipped for intra-term views when any engine runs a nonzero optimistic
-    // lookahead: the rule below assumes non-optimistic entry; the
-    // optimistic-entry rule (same term, own-vote chain, within lookahead) is
-    // not checked. Term starts stay checked, except for a pipelined handoff
-    // vote: under Handoff::Vote and a Scheduled elector, the incoming leader
-    // of term start v casts its own notarize vote on v-1 held as optimistic
-    // ancestry, so that vote is exempt while the leader's own notarize at
-    // v-1 is in the union (an observed notarization at v-1 is already entry
-    // evidence). Its nullify and finalize at v still need entry evidence, as
-    // do all other signers' votes; a Dynamic elector never pipelines.
-    let skip_entry = skips_intra_term_entry(
-        "correct_view_entry_requires_predecessor_certificate",
-        optimistic_views,
-    );
+    // Under a nonzero optimistic lookahead a correct signer may cast a
+    // mid-term notarize vote before entering its view. That vote is accepted
+    // when the union holds an issuance-window anchor: a value certificate in
+    // [optimistic_issuance_floor, v), or a genesis floor. The voter reports
+    // that certificate in the synchronous step that publishes the vote or in
+    // an earlier one, so the anchor is in the union whenever the vote is. The
+    // signer's own vote at
+    // v-1 is not required here: the voter hands each vote to the peers and to
+    // its batcher together, and a crash or a view change can stop the batcher
+    // before it reports the vote at v-1 while a peer still reports the vote at
+    // v. The audit form in `check_fuzz_invariants` checks the parent evidence
+    // and the order over each node's own log, which its batcher fills in
+    // order. Nullify and finalize votes are never optimistic and keep the rule
+    // above at every view. This is a necessary condition on the aggregate
+    // union only.
+    //
+    // Term starts are never voted optimistically, except for a pipelined
+    // handoff vote: under Handoff::Vote and a Scheduled elector, the incoming
+    // leader of term start v casts its own notarize vote on v-1 held as
+    // optimistic ancestry, so that vote is exempt while the leader's own
+    // notarize at v-1 is in the union (an observed notarization at v-1 is
+    // already entry evidence). Its nullify and finalize at v still need entry
+    // evidence, as do all other signers' votes; a Dynamic elector never
+    // pipelines.
     let handoff_elector = reporters
         .first()
         .filter(|_| matches!(handoff, Handoff::Vote(())))
@@ -2474,18 +2594,27 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     };
     let mut premature_votes = BTreeSet::new();
     for (view, signer) in &correct_vote_views {
-        if entry_rule_applies(skip_entry, *view, term_length)
-            && *view > 1
-            && !value_progress_views.contains(&(view - 1))
-            && !entered_via_nullification(*view, &nullified_views, term_length)
-            && !pipelined_handoff_vote(*view, signer)
+        let view = *view;
+        if view <= 1
+            || value_progress_views.contains(&(view - 1))
+            || entered_via_nullification(view, &nullified_views, term_length)
         {
-            premature_votes.insert((*view, signer.clone()));
+            continue;
+        }
+        let allowed = !correct_entry_votes.contains(&(view, signer.clone()))
+            && match optimistic_issuance_floor(view, term_length, optimistic_views) {
+                None => pipelined_handoff_vote(view, signer),
+                Some(floor) => {
+                    floor == 0 || value_progress_views.range(floor..view).next().is_some()
+                }
+            };
+        if !allowed {
+            premature_votes.insert((view, signer.clone()));
         }
     }
     if let Some((view, signer)) = premature_votes.first() {
         panic!(
-            "Invariant violation: correct signer {signer:?} voted in view {view} without entry evidence at predecessor view {}; all violations: {premature_votes:?}",
+            "Invariant violation: correct signer {signer:?} voted in view {view} without entry evidence at predecessor view {} (optimistic lookahead {optimistic_views}); all violations: {premature_votes:?}",
             view - 1
         );
     }
@@ -2568,11 +2697,8 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     check_certificate_leader_derivation(elector, term_length, reporters);
 }
 
-/// Checks invariants that require the append-only activity and automaton history
-/// collected by the dedicated audit targets. Every reporter in this slice must
-/// belong to a correct engine; adversarial observers remain available to the
-/// separate vote/fault checker, but must not be passed to [`check`] as safety
-/// observations.
+/// [`check_fuzz_invariants_at`] with the end of the logs as the only stop point.
+#[cfg(test)]
 fn check_fuzz_invariants<E, S, L>(
     term_length: TermLength,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
@@ -2581,32 +2707,47 @@ fn check_fuzz_invariants<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_fuzz_invariants_at(term_length, reporters, &[]);
+}
+
+/// Checks invariants that require the append-only activity and automaton history
+/// collected by the dedicated audit targets. Every reporter in this slice must
+/// belong to a correct engine; adversarial observers remain available to the
+/// separate vote/fault checker, but must not be passed to [`check`] as safety
+/// observations. The timeout-trigger and certificate-backing invariants are
+/// also judged at the stop points `stops` (see [`check_at_stops`]).
+fn check_fuzz_invariants_at<E, S, L>(
+    term_length: TermLength,
+    reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     type ApplicationProposal = (Round, (View, Sha256Digest), Sha256Digest);
-    type CertificateBacking = BTreeSet<(Proposal<Sha256Digest>, Option<Vec<Vec<u8>>>)>;
-    type CertifyEvidence = BTreeMap<Vec<u8>, BTreeSet<(Round, Sha256Digest)>>;
-    type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeSet<(Round, View, Sha256Digest)>>;
+    // Each certificate and each piece of evidence maps to the first stop point
+    // whose log prefix holds it.
+    type CertificateBacking = BTreeMap<(Proposal<Sha256Digest>, Option<Vec<Vec<u8>>>), usize>;
+    type CertifyEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, Sha256Digest), usize>>;
+    type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, View, Sha256Digest), usize>>;
 
     let correct_observers: HashSet<Vec<u8>> = reporters
         .iter()
         .map(|reporter| reporter.audit().observer().as_ref().to_vec())
         .collect();
-    let optimistic_views = audited_lookahead(reporters);
-    let skip_entry = skips_intra_term_entry(
-        "local_view_entry_requires_certified_predecessor (notarize)",
-        optimistic_views,
-    );
     let mut notarization_history: BTreeMap<Round, BTreeSet<Proposal<Sha256Digest>>> =
         BTreeMap::new();
     let mut finalization_history: BTreeMap<Round, BTreeSet<Proposal<Sha256Digest>>> =
         BTreeMap::new();
     let mut context_leaders: BTreeMap<Round, BTreeSet<Vec<u8>>> = BTreeMap::new();
     let mut genesis_parent_digests: BTreeMap<Sha256Digest, Vec<u8>> = BTreeMap::new();
-    let mut notarization_backing: CertificateBacking = BTreeSet::new();
-    let mut finalization_backing: CertificateBacking = BTreeSet::new();
+    let mut notarization_backing: CertificateBacking = BTreeMap::new();
+    let mut finalization_backing: CertificateBacking = BTreeMap::new();
     let mut certify_evidence: CertifyEvidence = BTreeMap::new();
     let mut acceptance_evidence: AcceptanceEvidence = BTreeMap::new();
 
-    for reporter in reporters {
+    for (reporter_index, reporter) in reporters.iter().enumerate() {
         let audit = reporter.audit();
         let observer = audit.observer();
         let participants = &reporter.inner().participants;
@@ -2615,6 +2756,12 @@ fn check_fuzz_invariants<E, S, L>(
             .expect("fuzz reporter observer must be a participant");
         let observer_bytes = observer.as_ref().to_vec();
         let events = audit.events();
+        let log_stops = stops.get(reporter_index).map_or(&[][..], Vec::as_slice);
+        let mut pending_stops = log_stops.iter().copied().peekable();
+        // The lookahead this node's own engine runs: an engine without one
+        // never votes ahead, whatever the other engines run.
+        let optimistic_views =
+            effective_lookahead(term_length, reporter.elector().terms().optimistic_views());
 
         let mut accepted_proposals: BTreeSet<ApplicationProposal> = BTreeSet::new();
         let mut rejected_proposals: BTreeSet<ApplicationProposal> = BTreeSet::new();
@@ -2654,7 +2801,10 @@ fn check_fuzz_invariants<E, S, L>(
         let mut trigger_observed_finalizations: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
         let mut trigger_successful_certifications: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
         let mut trigger_own_votes: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
-        let mut accepted_signed: BTreeSet<(Round, View, Sha256Digest)> = BTreeSet::new();
+        // Successful certifications and propose/verify acceptances, each with
+        // the first stop point that holds it: the certificate-backing evidence.
+        let mut certify_steps: BTreeMap<(Round, Sha256Digest), usize> = BTreeMap::new();
+        let mut acceptance_steps: BTreeMap<(Round, View, Sha256Digest), usize> = BTreeMap::new();
         // Handoff candidates this node's application answered with Vote,
         // keyed by (round, payload) with the uncertified parent, and this
         // node's own notarize votes. Neither is incarnation-scoped: a
@@ -2662,6 +2812,11 @@ fn check_fuzz_invariants<E, S, L>(
         let mut handoff_votes: BTreeMap<(Round, Sha256Digest), (View, Sha256Digest)> =
             BTreeMap::new();
         let mut own_notarized: BTreeSet<(Round, Sha256Digest)> = BTreeSet::new();
+        // Optimistic entry evidence, not incarnation-scoped either: rounds
+        // with an observed notarization or finalization certificate, and
+        // rounds of this node's own notarize votes.
+        let mut directly_notarized: BTreeSet<Round> = BTreeSet::new();
+        let mut own_notarized_views: BTreeSet<Round> = BTreeSet::new();
 
         // Resolves an attributable certificate's signer bitmap to participant
         // keys; `None` for non-attributable schemes.
@@ -2730,7 +2885,31 @@ fn check_fuzz_invariants<E, S, L>(
                 }
             };
 
-        for recorded in &events {
+        for (index, recorded) in events.iter().enumerate() {
+            // A stop point that ends here judges the timeout triggers on the
+            // log prefix before this event, as a full check run then would.
+            let mut at_stop = false;
+            while let Some(stop) = pending_stops.next_if(|&stop| stop <= index) {
+                at_stop |= stop == index;
+            }
+            if at_stop && let Some(last) = index.checked_sub(1).map(|last| &events[last]) {
+                check_timeout_triggers(
+                    &observer_bytes,
+                    last.generation,
+                    term_length,
+                    &timeout_triggers,
+                    &own_nullified,
+                    [
+                        &trigger_observed_nullifications,
+                        &trigger_observed_finalizations,
+                        &trigger_successful_certifications,
+                    ],
+                    &trigger_own_votes,
+                );
+            }
+            // The first stop point whose log prefix holds this event.
+            let step = log_stops.partition_point(|&stop| stop <= index);
+
             // A durable restart re-reports journaled activities in their
             // original order under a new generation. Scope order-sensitive
             // state to that incarnation so replay does not appear to reverse
@@ -2977,36 +3156,68 @@ fn check_fuzz_invariants<E, S, L>(
                             // application certifies them" and the stable-leader
                             // rule that nullification advances to the next term.
                             //
-                            // Skipped for intra-term views when any engine
-                            // runs a nonzero optimistic lookahead: the rule
-                            // below assumes non-optimistic entry; the
-                            // optimistic-entry rule (same term, own-vote
-                            // chain, within lookahead) is not checked. Term
-                            // starts stay checked, except for a pipelined
-                            // handoff vote (`handoff_vote` above): the
-                            // incoming leader's own notarize at term start v
-                            // on v-1 held as optimistic ancestry. Its nullify
-                            // and finalize at v still need entry evidence:
-                            // the nullify arm below always runs, as nullify
-                            // votes are current-view-only, and the current
-                            // view still advances only on certification,
-                            // finalization, or a nullification.
+                            // Under this engine's nonzero optimistic lookahead
+                            // a mid-term notarize vote may instead precede
+                            // entry, as the voter's issuance window allows:
+                            // this log must already hold an anchor (an observed
+                            // notarization or finalization in
+                            // [optimistic_issuance_floor, v), or a genesis
+                            // floor) and evidence for the immediate parent
+                            // (this node's own notarize at v-1, or an observed
+                            // certificate there). The vote itself is recorded
+                            // only after this check, so it cannot justify
+                            // itself. A rejected certification of the parent
+                            // is not excluded, for the reason given at
+                            // `handoff_vote`. Term starts are never voted
+                            // optimistically, except for a pipelined handoff
+                            // vote (`handoff_vote` above): the incoming
+                            // leader's own notarize at term start v on v-1
+                            // held as optimistic ancestry. Nullify votes still
+                            // need entry evidence: the nullify arm below always
+                            // runs, as nullify votes are current-view-only, and
+                            // the current view still advances only on
+                            // certification, finalization, or a nullification.
+                            // Mid-term finalize votes and certifications need
+                            // the preceding view certified or finalized
+                            // locally, checked where they are reported.
                             let view = vote.proposal.round.view().get();
-                            if view >= 2 && entry_rule_applies(skip_entry, view, term_length) {
+                            if view >= 2 {
+                                let epoch = vote.proposal.round.epoch();
+                                let entered = predecessor_evidence.contains(&(view - 1))
+                                    || entered_round_via_nullification(
+                                        view,
+                                        epoch,
+                                        &observed_nullifications,
+                                        term_length,
+                                    )
+                                    || handoff_vote;
+                                let issuance =
+                                    optimistic_issuance_floor(view, term_length, optimistic_views)
+                                        .map(|floor| {
+                                            let parent = Round::new(epoch, View::new(view - 1));
+                                            let anchored = floor == 0
+                                                || directly_notarized
+                                                    .range(
+                                                        Round::new(epoch, View::new(floor))
+                                                            ..vote.proposal.round,
+                                                    )
+                                                    .next()
+                                                    .is_some();
+                                            let parent_held = own_notarized_views.contains(&parent)
+                                                || directly_notarized.contains(&parent);
+                                            (floor, anchored, parent_held)
+                                        });
                                 assert!(
-                                    predecessor_evidence.contains(&(view - 1))
-                                        || entered_round_via_nullification(
-                                            view,
-                                            vote.proposal.round.epoch(),
-                                            &observed_nullifications,
-                                            term_length,
-                                        )
-                                        || handoff_vote,
-                                    "Invariant violation: local notarize without entry evidence for view {view}: observer {observer_bytes:?}, proposal {:?}",
+                                    entered
+                                        || issuance.is_some_and(|(_, anchored, parent_held)| {
+                                            anchored && parent_held
+                                        }),
+                                    "Invariant violation: local notarize without entry evidence for view {view}: observer {observer_bytes:?}, proposal {:?}, optimistic lookahead {optimistic_views}, (issuance floor, anchored, parent held) {issuance:?}",
                                     vote.proposal
                                 );
                             }
                             own_notarized.insert((vote.proposal.round, vote.proposal.payload));
+                            own_notarized_views.insert(vote.proposal.round);
                         }
                         Activity::Nullify(vote) if vote.signer() == observer_idx => {
                             // Invariant: local_view_entry_requires_certified_predecessor
@@ -3062,33 +3273,79 @@ fn check_fuzz_invariants<E, S, L>(
                                     vote.proposal
                                 );
                             }
+
+                            // Invariant: local_finalize_requires_certified_predecessor
+                            // A correct engine finalizes a mid-term view only
+                            // after certifying or finalizing the preceding view
+                            // locally, whatever its optimistic lookahead: the
+                            // voter's construct_finalize gates on the explicit
+                            // ancestry of the previous view in the term, so a
+                            // notarize vote cast ahead never takes its finalize
+                            // vote along. Term starts are exempt: a recovered
+                            // term-start notarization may be certified and
+                            // finalized without the predecessor's certificate.
+                            if view >= 2 && !is_term_start(view, term_length) {
+                                assert!(
+                                    predecessor_evidence.contains(&(view - 1)),
+                                    "Invariant violation: local finalize without certified predecessor for mid-term view {view}: observer {observer_bytes:?}, proposal {:?}",
+                                    vote.proposal
+                                );
+                            }
                         }
                         Activity::Notarization(certificate) => {
-                            notarization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            directly_notarized.insert(certificate.proposal.round);
+                            first_step(
+                                &mut notarization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         Activity::Certification(certificate) => {
                             let view = certificate.proposal.round.view().get();
+                            // Invariant: local_certification_requires_certified_predecessor
+                            // The same gate holds for the certification itself
+                            // (certification_parent_ready): only this node's
+                            // successful certification is reported, and a
+                            // mid-term proposal is certified only after the
+                            // preceding view is certified or finalized locally.
+                            assert!(
+                                view < 2
+                                    || is_term_start(view, term_length)
+                                    || predecessor_evidence.contains(&(view - 1)),
+                                "Invariant violation: local certification without certified predecessor for mid-term view {view}: observer {observer_bytes:?}, proposal {:?}",
+                                certificate.proposal
+                            );
+                            directly_notarized.insert(certificate.proposal.round);
                             predecessor_evidence.insert(view);
                             certified_activity_views.insert(view);
-                            notarization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            first_step(
+                                &mut notarization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         Activity::Finalization(certificate) => {
                             let view = certificate.proposal.round.view().get();
+                            directly_notarized.insert(certificate.proposal.round);
                             predecessor_evidence.insert(view);
                             certified_activity_views.insert(view);
                             observed_finalizations.insert(certificate.proposal.round);
                             incarnation_trigger_observed_finalizations
                                 .insert(certificate.proposal.round);
-                            finalization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            first_step(
+                                &mut finalization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         _ => {}
                     }
@@ -3225,6 +3482,7 @@ fn check_fuzz_invariants<E, S, L>(
                             let key = (*round, *payload);
                             if *result {
                                 successful_certifications.insert(key);
+                                first_step(&mut certify_steps, key, step);
                                 incarnation_trigger_successful_certifications.insert(*round);
                             } else {
                                 failed_certifications.insert(key, recorded.generation);
@@ -3337,14 +3595,22 @@ fn check_fuzz_invariants<E, S, L>(
                             outcome:
                                 Completion::Returned(Handoff::Vote(payload) | Handoff::Stage(payload)),
                         } => {
-                            accepted_signed.insert((context.round, context.parent.0, *payload));
+                            first_step(
+                                &mut acceptance_steps,
+                                (context.round, context.parent.0, *payload),
+                                step,
+                            );
                         }
                         AutomatonEvent::VerifyCompleted {
                             context,
                             payload,
                             outcome: Completion::Returned(true),
                         } => {
-                            accepted_signed.insert((context.round, context.parent.0, *payload));
+                            first_step(
+                                &mut acceptance_steps,
+                                (context.round, context.parent.0, *payload),
+                                step,
+                            );
                         }
                         _ => {}
                     }
@@ -3352,48 +3618,21 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
 
-        // Invariant: timeout_triggers_make_progress
-        // A dropped proposal, rejected verification, or rejected
-        // certification arms a timeout for its view. Once same-incarnation
-        // evidence proves the node advanced, it must have emitted its own
-        // nullify vote unless a certificate moved it out of the view. A trigger
-        // in the run's final active view remains a legal prefix; bounded
-        // liveness checks detect a node that stays silent there. A restart
-        // terminates the prior incarnation, so only triggers from the latest
-        // generation remain actionable.
-        if let Some(generation) = events.last().map(|recorded| recorded.generation)
-            && let Some(triggers) = timeout_triggers.get(&generation)
-        {
-            let empty = BTreeSet::new();
-            let incarnation_own_nullified = own_nullified.get(&generation).unwrap_or(&empty);
-            let incarnation_observed_nullifications = trigger_observed_nullifications
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_observed_finalizations = trigger_observed_finalizations
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_successful_certifications = trigger_successful_certifications
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_own_votes = trigger_own_votes.get(&generation).unwrap_or(&empty);
-
-            for (round, reasons) in triggers {
-                let exempted = timeout_trigger_exempted(
-                    *round,
-                    term_length,
-                    incarnation_observed_nullifications,
-                    incarnation_observed_finalizations,
-                    incarnation_successful_certifications,
-                );
-                let advanced = incarnation_own_votes.iter().any(|voted| voted > round);
-                if !advanced {
-                    continue;
-                }
-                assert!(
-                    incarnation_own_nullified.contains(round) || exempted,
-                    "Invariant violation: advanced past timeout trigger without nullify: observer {observer_bytes:?}, generation {generation}, round {round:?}, triggers {reasons:?}"
-                );
-            }
+        // Invariant: timeout_triggers_make_progress, at the end of the log.
+        if let Some(last) = events.last() {
+            check_timeout_triggers(
+                &observer_bytes,
+                last.generation,
+                term_length,
+                &timeout_triggers,
+                &own_nullified,
+                [
+                    &trigger_observed_nullifications,
+                    &trigger_observed_finalizations,
+                    &trigger_successful_certifications,
+                ],
+                &trigger_own_votes,
+            );
         }
 
         // Invariant: certification_finalize_exact_proposal_coherence
@@ -3417,8 +3656,8 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
 
-        certify_evidence.insert(observer_bytes.clone(), successful_certifications);
-        acceptance_evidence.insert(observer_bytes, accepted_signed);
+        certify_evidence.insert(observer_bytes.clone(), certify_steps);
+        acceptance_evidence.insert(observer_bytes, acceptance_steps);
     }
 
     check_exact_proposals(reporters, &correct_observers);
@@ -3506,9 +3745,12 @@ fn check_fuzz_invariants<E, S, L>(
     // the view (view 1 is the normal case: it is entered from the genesis
     // floor and no certificate unlocks it), the leader is derived directly
     // from the configured elector with no certificate, so consistently wrong
-    // initial contexts cannot pass by key absence. Certificate-less election
-    // is total for the round-robin family; seed-based electors have no audit
-    // instantiations.
+    // initial contexts cannot pass by key absence. A certificate-driven elector
+    // (no early election) names a leader after view 1 only from the certificate
+    // that unlocks the view, and an engine requests application work for that
+    // view before its reporter sees that certificate, so a run can end between
+    // the two: such a round has nothing to compare against and is skipped.
+    // automaton_context_leaders_agree still covers it.
     //
     // Source: the elector contract requires all honest participants to agree on
     // each round's leader, and both sides apply the same deterministic elector
@@ -3530,6 +3772,11 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
         if compared {
+            continue;
+        }
+        if round.view() != View::new(1)
+            && <L::Elector as ElectorInstance<S>>::Mode::early::<S::Certificate>().is_none()
+        {
             continue;
         }
         let Some(first) = reporters.first() else {
@@ -3571,7 +3818,9 @@ fn check_fuzz_invariants<E, S, L>(
     // deterministic runtime the dependent vote cannot be constructed or
     // broadcast before the completion is in the log. Any observed certificate
     // therefore implies the evidence already exists in each correct signer's
-    // log at every stop point.
+    // log at every stop point: each certificate is judged at the first stop
+    // point whose log prefixes hold it, and evidence recorded after that stop
+    // point does not count.
     //
     // For attributable schemes every certificate signer that is an audited
     // correct node must hold matching evidence: successful certification for
@@ -3594,48 +3843,50 @@ fn check_fuzz_invariants<E, S, L>(
         let n = first.inner().participants.len();
         let threshold =
             (bounds::quorum(n as u32) as usize).saturating_sub(n.saturating_sub(reporters.len()));
-        for (proposal, signers) in &finalization_backing {
+        for ((proposal, signers), &step) in &finalization_backing {
             let key = (proposal.round, proposal.payload);
+            let holds = |evidence: &BTreeMap<(Round, Sha256Digest), usize>| {
+                evidence.get(&key).is_some_and(|&held| held <= step)
+            };
             if let Some(signers) = signers {
                 for signer in signers {
                     if !correct_observers.contains(signer) {
                         continue;
                     }
                     assert!(
-                        certify_evidence
-                            .get(signer)
-                            .is_some_and(|evidence| evidence.contains(&key)),
+                        certify_evidence.get(signer).is_some_and(holds),
                         "Invariant violation: finalization signer without successful certification: signer {signer:?}, proposal {proposal:?}"
                     );
                 }
             }
             let holders = certify_evidence
                 .values()
-                .filter(|evidence| evidence.contains(&key))
+                .filter(|evidence| holds(evidence))
                 .count();
             assert!(
                 holders >= threshold,
                 "Invariant violation: finalization certificate lacks quorum certification backing: proposal {proposal:?}, holders {holders}, required {threshold}"
             );
         }
-        for (proposal, signers) in &notarization_backing {
+        for ((proposal, signers), &step) in &notarization_backing {
             let key = (proposal.round, proposal.parent, proposal.payload);
+            let holds = |evidence: &BTreeMap<(Round, View, Sha256Digest), usize>| {
+                evidence.get(&key).is_some_and(|&held| held <= step)
+            };
             if let Some(signers) = signers {
                 for signer in signers {
                     if !correct_observers.contains(signer) {
                         continue;
                     }
                     assert!(
-                        acceptance_evidence
-                            .get(signer)
-                            .is_some_and(|evidence| evidence.contains(&key)),
+                        acceptance_evidence.get(signer).is_some_and(holds),
                         "Invariant violation: notarization signer without application acceptance: signer {signer:?}, proposal {proposal:?}"
                     );
                 }
             }
             let holders = acceptance_evidence
                 .values()
-                .filter(|evidence| evidence.contains(&key))
+                .filter(|evidence| holds(evidence))
                 .count();
             assert!(
                 holders >= threshold,
@@ -4473,7 +4724,8 @@ mod tests {
         types::{Epoch, Round, View, ViewDelta},
     };
     use commonware_consensus_fuzz_core::{
-        N4F1C3, N4F3C1, simplex::SimplexCertificateMockAttributable,
+        N4F1C3, N4F3C1,
+        simplex::{SimplexCertificateMock, SimplexCertificateMockAttributable},
         simplex_certificate_mock as cert_mock,
     };
     use commonware_cryptography::{
@@ -4818,6 +5070,93 @@ mod tests {
             N4F1C3,
             TermLength::new(NZU32!(5)),
             ViewDelta::new(1),
+            vec![r],
+        );
+    }
+
+    /// N1, N2 and N5 on parent 4 under five-view terms: N2 is N5's nearest
+    /// anchor, three views below it.
+    fn far_anchor_replica() -> ReplicaState {
+        replica(
+            views(vec![
+                (1, notarization(0, 0xA)),
+                (2, notarization(1, 0xB)),
+                (5, notarization(4, 0xC)),
+            ]),
+            views(vec![]),
+            views(vec![]),
+        )
+    }
+
+    #[test]
+    fn optimistic_notarization_within_issuance_window_passes() {
+        check::<SimplexCertificateMockAttributable>(
+            N4F1C3,
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(2),
+            vec![far_anchor_replica()],
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "optimistic notarization in view 5 (parent 4) without a direct certificate anchor in 3..5"
+    )]
+    fn optimistic_notarization_beyond_issuance_window_is_rejected() {
+        check::<SimplexCertificateMockAttributable>(
+            N4F1C3,
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(1),
+            vec![far_anchor_replica()],
+        );
+    }
+
+    /// `far_anchor_replica` under lookahead 2, whose window admits N5, with
+    /// view 5 also finalized or, when `finalized` is false, nullified.
+    fn check_far_anchor_with_entry_certificate(finalized: bool) {
+        let (notarizations, mut nullifications, mut finalizations) = far_anchor_replica();
+        if finalized {
+            finalizations.insert(5, finalization(4, 0xC));
+        } else {
+            nullifications.insert(5, nullification());
+        }
+        check::<SimplexCertificateMockAttributable>(
+            N4F1C3,
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(2),
+            vec![replica(notarizations, nullifications, finalizations)],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "has notarization in view 5 with uncertified parent 4")]
+    fn finalized_mid_term_view_keeps_certified_parent_rule() {
+        check_far_anchor_with_entry_certificate(true);
+    }
+
+    #[test]
+    #[should_panic(expected = "has notarization in view 5 with uncertified parent 4")]
+    fn nullified_mid_term_view_keeps_certified_parent_rule() {
+        check_far_anchor_with_entry_certificate(false);
+    }
+
+    #[test]
+    fn optimistic_notarization_with_cross_term_anchor_passes() {
+        // Three-view terms and lookahead 2: view 5's floor is view 2, below
+        // its term start 4, so its only anchor is N3 of the prior term.
+        let r = replica(
+            views(vec![
+                (1, notarization(0, 0xA)),
+                (3, notarization(2, 0xB)),
+                (5, notarization(4, 0xC)),
+            ]),
+            views(vec![]),
+            views(vec![]),
+        );
+        check::<SimplexCertificateMockAttributable>(
+            N4F1C3,
+            TermLength::new(NZU32!(3)),
+            ViewDelta::new(2),
             vec![r],
         );
     }
@@ -5628,6 +5967,34 @@ mod tests {
         );
     }
 
+    /// Builds an activity with the fixture's own schemes: the mock scheme
+    /// verifies signatures against its fixture's ledger, so an activity
+    /// signed under a second fixture is dropped as invalid.
+    type ExtraActivity = fn(&[MockScheme]) -> Activity<MockScheme, Sha256Digest>;
+
+    /// Runs the summary vote checks over `reporters` with a stable-term
+    /// elector of `term_length` and `lookahead`, after confirming that every
+    /// reported activity verified.
+    fn check_stable_term_votes(
+        term_length: TermLength,
+        lookahead: ViewDelta,
+        handoff: Handoff<()>,
+        reporters: &[Reporter<TestRng, MockScheme, RoundRobin, Sha256Digest>],
+    ) {
+        for reporter in reporters {
+            reporter.assert_no_invalid();
+        }
+        check_vote_invariants_with_byzantine(
+            &HashSet::new(),
+            term_elector(term_length, lookahead),
+            Epoch::new(0),
+            term_length,
+            lookahead,
+            handoff,
+            reporters,
+        );
+    }
+
     #[test]
     fn correct_vote_without_predecessor_certificate_passes_under_optimistic_lookahead() {
         let (participants, schemes) = vote_fixture();
@@ -5646,6 +6013,156 @@ mod tests {
             Handoff::Wait,
             &[rep],
         );
+    }
+
+    /// Five-view terms with value history through view 2: signer 1 notarizes
+    /// views 3 to `last` in a chain and then reports `extra`.
+    fn check_optimistic_chain(lookahead: ViewDelta, last: u64, extra: Option<ExtraActivity>) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut rep = optimistic_vote_reporter(&participants, &schemes, term_length, lookahead);
+        rep.certified.lock().extend([View::new(1), View::new(2)]);
+        for view in 3..=last {
+            rep.report(Activity::Notarize(
+                Notarize::sign(&schemes[1], proposal(view, view - 1, view as u8)).unwrap(),
+            ));
+        }
+        if let Some(extra) = extra {
+            rep.report(extra(&schemes));
+        }
+        check_stable_term_votes(term_length, lookahead, Handoff::Wait, &[rep]);
+    }
+
+    #[test]
+    fn optimistic_chain_within_issuance_window_passes() {
+        check_optimistic_chain(ViewDelta::new(2), 5, None);
+        check_optimistic_chain(ViewDelta::new(1), 4, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "voted in view 5 without entry evidence at predecessor view 4")]
+    fn optimistic_vote_beyond_issuance_window_is_rejected() {
+        // View 5's floor under lookahead 1 is view 3, above the last anchor.
+        check_optimistic_chain(ViewDelta::new(1), 5, None);
+    }
+
+    /// Scripted crash window under five-view terms and lookahead 1: observer
+    /// 0 and peer 1 both observe the notarization of view 2. Observer 0
+    /// publishes notarize votes at views 3 to `view` and is stopped before
+    /// its batcher reports any of them; peer 1 receives only the vote at
+    /// `view`. The summary vote checks and the audit checks run over both.
+    fn check_stopped_signer_vote(view: u64) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let lookahead = ViewDelta::new(1);
+        let mut stopped =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, lookahead);
+        let mut peer =
+            optimistic_audit_reporter(1, &participants, &schemes, term_length, lookahead);
+        let anchor = proposal(2, 1, 2);
+        record_verify_result(&stopped, participants[1].clone(), &anchor, true);
+        for reporter in [&mut stopped, &mut peer] {
+            record_peer_notarization(reporter, &schemes, 2, 2);
+        }
+        peer.report(Activity::Notarize(
+            Notarize::sign(&schemes[0], proposal(view, view - 1, view as u8)).unwrap(),
+        ));
+        let reporters = [stopped, peer];
+        let summaries: Vec<_> = reporters
+            .iter()
+            .map(|reporter| reporter.inner().clone())
+            .collect();
+        check_stable_term_votes(term_length, lookahead, Handoff::Wait, &summaries);
+        check_audited(term_length, &reporters);
+    }
+
+    #[test]
+    fn optimistic_vote_from_stopped_signer_without_reported_parent_passes() {
+        // View 4's floor is view 2, the anchor.
+        check_stopped_signer_vote(4);
+    }
+
+    #[test]
+    #[should_panic(expected = "voted in view 5 without entry evidence at predecessor view 4")]
+    fn optimistic_vote_from_stopped_signer_beyond_issuance_window_is_rejected() {
+        // View 5's floor is view 3, above the anchor.
+        check_stopped_signer_vote(5);
+    }
+
+    #[test]
+    #[should_panic(expected = "voted in view 4 without entry evidence at predecessor view 3")]
+    fn mid_term_nullify_is_never_optimistic() {
+        check_optimistic_chain(
+            ViewDelta::new(2),
+            4,
+            Some(|schemes| {
+                Activity::Nullify(Nullify::sign::<Sha256Digest>(&schemes[1], round(4)).unwrap())
+            }),
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "voted in view 4 without entry evidence at predecessor view 3")]
+    fn mid_term_finalize_is_never_optimistic() {
+        check_optimistic_chain(
+            ViewDelta::new(2),
+            4,
+            Some(|schemes| {
+                Activity::Finalize(Finalize::sign(&schemes[1], proposal(4, 3, 4)).unwrap())
+            }),
+        );
+    }
+
+    #[test]
+    fn optimistic_vote_with_cross_term_anchor_passes() {
+        // Three-view terms and lookahead 2: view 5's floor is view 2, below
+        // its term start 4, so the only anchor is view 3 of the prior term.
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(3));
+        let lookahead = ViewDelta::new(2);
+        let mut rep = optimistic_vote_reporter(&participants, &schemes, term_length, lookahead);
+        rep.certified.lock().insert(View::new(3));
+        for view in [4, 5] {
+            rep.report(Activity::Notarize(
+                Notarize::sign(&schemes[1], proposal(view, view - 1, view as u8)).unwrap(),
+            ));
+        }
+        check_stable_term_votes(term_length, lookahead, Handoff::Wait, &[rep]);
+    }
+
+    #[test]
+    fn mid_term_vote_on_observed_parent_notarization_passes() {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let lookahead = ViewDelta::new(1);
+        let mut rep = optimistic_vote_reporter(&participants, &schemes, term_length, lookahead);
+        rep.certified.lock().extend((1..=3).map(View::new));
+        rep.report(Activity::Notarization(notarization_activity(
+            &schemes, 4, 3, 0xA,
+        )));
+        rep.report(Activity::Notarize(
+            Notarize::sign(&schemes[3], proposal(5, 4, 0xB)).unwrap(),
+        ));
+        check_stable_term_votes(term_length, lookahead, Handoff::Wait, &[rep]);
+    }
+
+    #[test]
+    fn pipelined_handoff_vote_then_optimistic_vote_passes() {
+        // Three-view terms and lookahead 2: the incoming leader of term start
+        // 4 notarizes view 3 on view 2, its handoff vote at 4 on its own vote
+        // at 3, then view 5 anchored at view 2 of the prior term.
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(3));
+        let lookahead = ViewDelta::new(2);
+        let leader = term_start_leader(term_length, lookahead, 4);
+        let mut rep = optimistic_vote_reporter(&participants, &schemes, term_length, lookahead);
+        rep.certified.lock().extend([View::new(1), View::new(2)]);
+        for view in 3..=5 {
+            rep.report(Activity::Notarize(
+                Notarize::sign(&schemes[leader], proposal(view, view - 1, view as u8)).unwrap(),
+            ));
+        }
+        check_stable_term_votes(term_length, lookahead, Handoff::Vote(()), &[rep]);
     }
 
     #[test]
@@ -5865,6 +6382,90 @@ mod tests {
             lookahead,
             Handoff::Wait,
             &[rep],
+        );
+    }
+
+    /// Summary reporter with certificates at `certified` (value certificates,
+    /// as recorded history) plus `extra`, checked under `term_length` and
+    /// `lookahead`.
+    fn check_optimistic_progression(
+        term_length: TermLength,
+        lookahead: ViewDelta,
+        certified: &[u64],
+        extra: Option<ExtraActivity>,
+    ) {
+        let (participants, schemes) = vote_fixture();
+        let mut rep = optimistic_vote_reporter(&participants, &schemes, term_length, lookahead);
+        rep.certified
+            .lock()
+            .extend(certified.iter().copied().map(View::new));
+        if let Some(extra) = extra {
+            rep.report(extra(&schemes));
+        }
+        check_stable_term_votes(term_length, lookahead, Handoff::Wait, &[rep]);
+    }
+
+    #[test]
+    fn optimistic_progression_within_issuance_window_passes() {
+        let five = TermLength::new(NZU32!(5));
+        check_optimistic_progression(five, ViewDelta::new(2), &[1, 2, 5], None);
+        // View 2's issuance floor under lookahead 1 is genesis.
+        check_optimistic_progression(five, ViewDelta::new(1), &[2], None);
+        // View 5's only anchor, view 3, sits in the prior three-view term.
+        check_optimistic_progression(
+            TermLength::new(NZU32!(3)),
+            ViewDelta::new(2),
+            &[1, 3, 5],
+            None,
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "certificate progression reaches optimistic view 5 without a value certificate anchor in 3..5"
+    )]
+    fn optimistic_progression_beyond_issuance_window_is_rejected() {
+        check_optimistic_progression(
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(1),
+            &[1, 2, 5],
+            None,
+        );
+    }
+
+    #[test]
+    fn mid_term_notarization_after_anchor_passes() {
+        check_optimistic_progression(
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(2),
+            &[1, 2],
+            Some(|schemes| Activity::Notarization(notarization_activity(schemes, 4, 3, 0xA))),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "certificate progression reaches view 4 without a value certificate at view 3"
+    )]
+    fn mid_term_nullification_is_never_optimistic() {
+        check_optimistic_progression(
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(2),
+            &[1, 2],
+            Some(|schemes| Activity::Nullification(nullification_activity(schemes, 4))),
+        );
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "certificate progression reaches view 4 without a value certificate at view 3"
+    )]
+    fn mid_term_finalization_is_never_optimistic() {
+        check_optimistic_progression(
+            TermLength::new(NZU32!(5)),
+            ViewDelta::new(2),
+            &[1, 2],
+            Some(|schemes| Activity::Finalization(finalization_activity(schemes, 4, 3, 0xA))),
         );
     }
 
@@ -6505,8 +7106,9 @@ mod tests {
     }
 
     // Own notarize at `view` after a rejected verification at view 1, under a
-    // five-view term with lookahead 1: the vote may be optimistic, so it only
-    // witnesses reaching `view - 1`.
+    // five-view term with lookahead 1, on observed notarizations of views 1
+    // to `view - 1`: the vote may be optimistic, so it only witnesses reaching
+    // `view - 1`.
     fn own_notarize_after_rejected_verification(view: u64) {
         let (participants, schemes) = vote_fixture();
         let term_length = TermLength::new(NZU32!(5));
@@ -6518,6 +7120,9 @@ mod tests {
             &proposal(1, 0, 0xA),
             false,
         );
+        for parent in 1..view {
+            record_peer_notarization(&mut reporter, &schemes, parent, 0xA);
+        }
         let proposal = proposal(view, view - 1, 0xB);
         record_propose_success(&reporter, &proposal);
         reporter.report(Activity::Notarize(
@@ -6547,6 +7152,40 @@ mod tests {
         record_later_own_vote(&mut reporter, &schemes);
 
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
+    }
+
+    // A dropped proposal, then a later own vote and no nullify, then a
+    // successful certification of the dropped round, which exempts the trigger
+    // in the whole log. With `at_stop`, a stop point falls before the
+    // certification.
+    fn timeout_exit_after_stop(at_stop: bool) {
+        let (participants, schemes) = vote_fixture();
+        let mut reporter = audit_reporter(0, &participants, &schemes);
+        let proposal = proposal(1, 0, 0xA);
+        record_automaton(
+            &reporter,
+            AutomatonEvent::ProposeCompleted {
+                context: automaton_context(participants[0].clone(), &proposal),
+                outcome: Completion::Closed,
+            },
+        );
+        record_later_own_vote(&mut reporter, &schemes);
+        let stops = vec![vec![reporter.audit().len()]];
+        record_certify_result(&reporter, &proposal, true);
+
+        let stops = if at_stop { stops } else { Vec::new() };
+        check_fuzz_invariants_at(TermLength::ONE, std::slice::from_ref(&reporter), &stops);
+    }
+
+    #[test]
+    fn a_later_timeout_exit_passes_the_whole_log() {
+        timeout_exit_after_stop(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "advanced past timeout trigger without nullify")]
+    fn a_later_timeout_exit_fails_an_earlier_stop_point() {
+        timeout_exit_after_stop(true);
     }
 
     #[test]
@@ -7298,18 +7937,356 @@ mod tests {
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
     }
 
+    /// Runs the audit checks after confirming that every reported activity
+    /// verified, so a control cannot pass on dropped input.
+    fn check_audited(term_length: TermLength, reporters: &[AuditReporter]) {
+        for reporter in reporters {
+            reporter.inner().assert_no_invalid();
+        }
+        check_fuzz_invariants(term_length, reporters);
+    }
+
+    /// Records `proposal` as proposed by the reporter's observer, whose index
+    /// is `observer`, then its own notarize vote.
+    fn record_own_notarize(
+        reporter: &mut AuditReporter,
+        schemes: &[MockScheme],
+        observer: usize,
+        proposal: Proposal<Sha256Digest>,
+    ) {
+        record_propose_success(reporter, &proposal);
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[observer], proposal).unwrap(),
+        ));
+    }
+
+    /// Reports a notarization of `proposal(view, view - 1, payload)` signed by
+    /// participants 1 to 3.
+    fn record_peer_notarization(
+        reporter: &mut AuditReporter,
+        schemes: &[MockScheme],
+        view: u64,
+        payload: u8,
+    ) {
+        reporter.report(Activity::Notarization(notarization_activity_from(
+            schemes,
+            &[1, 2, 3],
+            view,
+            view - 1,
+            payload,
+        )));
+    }
+
     #[test]
     fn own_notarize_without_predecessor_certificate_passes_under_optimistic_lookahead() {
+        // Five-view terms and lookahead 1: the notarization of view 3 anchors
+        // views 4 and 5, the parent of 4, and the vote at 4 is the parent of 5.
         let (participants, schemes) = vote_fixture();
         let term_length = TermLength::new(NZU32!(5));
         let mut reporter =
             optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(1));
-        let proposal = proposal(5, 4, 0xA);
-        record_propose_success(&reporter, &proposal);
+        record_peer_notarization(&mut reporter, &schemes, 3, 0xA);
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(4, 3, 0xB));
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(5, 4, 0xC));
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    /// Audit log of observer 0 under five-view terms and `lookahead`: it
+    /// observes a notarization of view 2, then notarizes views `first` to
+    /// `last` in a chain, each on the preceding view, and finally reports
+    /// `extra`.
+    fn check_audited_optimistic_chain(
+        lookahead: ViewDelta,
+        first: u64,
+        last: u64,
+        extra: Option<ExtraActivity>,
+    ) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, lookahead);
+        record_peer_notarization(&mut reporter, &schemes, 2, 0xA);
+        for view in first..=last {
+            record_own_notarize(
+                &mut reporter,
+                &schemes,
+                0,
+                proposal(view, view - 1, view as u8),
+            );
+        }
+        if let Some(extra) = extra {
+            reporter.report(extra(&schemes));
+        }
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn own_optimistic_chain_within_issuance_window_passes() {
+        check_audited_optimistic_chain(ViewDelta::new(2), 3, 5, None);
+        check_audited_optimistic_chain(ViewDelta::new(1), 3, 4, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 5")]
+    fn own_optimistic_notarize_beyond_issuance_window_is_rejected() {
+        // View 5's floor under lookahead 1 is view 3, above the anchor at 2.
+        check_audited_optimistic_chain(ViewDelta::new(1), 3, 5, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 4")]
+    fn own_optimistic_notarize_without_parent_evidence_is_rejected() {
+        // Anchored at view 2, but neither a vote nor a certificate at view 3.
+        check_audited_optimistic_chain(ViewDelta::new(2), 4, 4, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "local nullify without entry evidence for view 4")]
+    fn own_mid_term_nullify_is_never_optimistic() {
+        // The same log would admit a notarize vote at view 4.
+        check_audited_optimistic_chain(
+            ViewDelta::new(2),
+            3,
+            3,
+            Some(|schemes| {
+                Activity::Nullify(Nullify::sign::<Sha256Digest>(&schemes[0], round(4)).unwrap())
+            }),
+        );
+    }
+
+    /// Observer 0 under five-view terms and lookahead 2 enters view 3 on a
+    /// finalization of view 2, notarizes views 3 and 4 (view 4 ahead of view
+    /// 3's certification), observes both notarizations, and its automaton
+    /// certifies view 4. It certifies view 3 locally only when
+    /// `certified_parent`, then reports `last` for view 4.
+    fn check_own_mid_term_after_optimistic_vote(certified_parent: bool, last: ExtraActivity) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(2));
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 2, 1, 2,
+        )));
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(3, 2, 3));
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(4, 3, 4));
+        record_peer_notarization(&mut reporter, &schemes, 3, 3);
+        record_peer_notarization(&mut reporter, &schemes, 4, 4);
+        if certified_parent {
+            record_certify_result(&reporter, &proposal(3, 2, 3), true);
+            reporter.report(Activity::Certification(notarization_activity_from(
+                &schemes,
+                &[1, 2, 3],
+                3,
+                2,
+                3,
+            )));
+        }
+        record_certify_result(&reporter, &proposal(4, 3, 4), true);
+        reporter.report(last(&schemes));
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    fn own_finalize_at_view_4(schemes: &[MockScheme]) -> Activity<MockScheme, Sha256Digest> {
+        Activity::Finalize(Finalize::sign(&schemes[0], proposal(4, 3, 4)).unwrap())
+    }
+
+    fn own_certification_at_view_4(schemes: &[MockScheme]) -> Activity<MockScheme, Sha256Digest> {
+        Activity::Certification(notarization_activity_from(schemes, &[1, 2, 3], 4, 3, 4))
+    }
+
+    #[test]
+    fn own_mid_term_finalize_after_certified_parent_passes() {
+        check_own_mid_term_after_optimistic_vote(true, own_certification_at_view_4);
+        check_own_mid_term_after_optimistic_vote(true, own_finalize_at_view_4);
+    }
+
+    #[test]
+    #[should_panic(expected = "local finalize without certified predecessor for mid-term view 4")]
+    fn own_mid_term_finalize_is_never_optimistic() {
+        // View 3 is notarized but not certified locally.
+        check_own_mid_term_after_optimistic_vote(false, own_finalize_at_view_4);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "local certification without certified predecessor for mid-term view 4"
+    )]
+    fn own_mid_term_certification_is_never_optimistic() {
+        check_own_mid_term_after_optimistic_vote(false, own_certification_at_view_4);
+    }
+
+    /// One entry of observer 0's scripted log, for `proposal(view, view - 1,
+    /// view)`.
+    enum Logged {
+        /// A notarization signed by participants 1 to 3.
+        Peer(u64),
+        /// Observer 0's own proposal and notarize vote.
+        Own(u64),
+    }
+
+    /// Replays `log` for observer 0 under five-view terms and `lookahead`,
+    /// then runs the summary vote checks, which see only the union and so
+    /// accept any order of the same entries, and then the audit checks.
+    fn check_audited_log(lookahead: ViewDelta, log: &[Logged]) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, lookahead);
+        for entry in log {
+            match *entry {
+                Logged::Peer(view) => {
+                    record_peer_notarization(&mut reporter, &schemes, view, view as u8)
+                }
+                Logged::Own(view) => record_own_notarize(
+                    &mut reporter,
+                    &schemes,
+                    0,
+                    proposal(view, view - 1, view as u8),
+                ),
+            }
+        }
+        check_stable_term_votes(
+            term_length,
+            lookahead,
+            Handoff::Wait,
+            std::slice::from_ref(reporter.inner()),
+        );
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn own_votes_in_log_order_pass() {
+        // View 3's floor under lookahead 1 is view 1.
+        check_audited_log(
+            ViewDelta::new(1),
+            &[
+                Logged::Own(1),
+                Logged::Own(2),
+                Logged::Peer(1),
+                Logged::Own(3),
+            ],
+        );
+        check_audited_log(
+            ViewDelta::new(2),
+            &[Logged::Peer(2), Logged::Own(3), Logged::Own(4)],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 4")]
+    fn own_vote_before_its_parent_vote_is_rejected_by_the_audit_only() {
+        // Anchored by view 2, but the vote at view 3 is logged later.
+        check_audited_log(
+            ViewDelta::new(2),
+            &[Logged::Peer(2), Logged::Own(4), Logged::Own(3)],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 3")]
+    fn own_vote_before_its_anchor_is_rejected_by_the_audit_only() {
+        // The parent vote at view 2 is logged, but the only anchor, the
+        // notarization of view 1, arrives after the vote at view 3.
+        check_audited_log(
+            ViewDelta::new(1),
+            &[
+                Logged::Own(1),
+                Logged::Own(2),
+                Logged::Own(3),
+                Logged::Peer(1),
+            ],
+        );
+    }
+
+    /// Observer 0 under five-view terms and `lookahead` observes a bare
+    /// notarization of view 4 and notarizes view 5 on it without voting at 4.
+    fn check_vote_on_observed_parent(lookahead: ViewDelta) {
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, lookahead);
+        record_peer_notarization(&mut reporter, &schemes, 4, 0xB);
+        let vote = proposal(5, 4, 0xC);
+        record_verify_result(&reporter, participants[1].clone(), &vote, true);
         reporter.report(Activity::Notarize(
-            Notarize::sign(&schemes[0], proposal).unwrap(),
+            Notarize::sign(&schemes[0], vote).unwrap(),
         ));
-        check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn own_optimistic_notarize_on_observed_parent_notarization_passes() {
+        check_vote_on_observed_parent(ViewDelta::new(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "local notarize without entry evidence for view 5")]
+    fn bare_parent_notarization_is_no_entry_evidence_without_lookahead() {
+        check_vote_on_observed_parent(ViewDelta::zero());
+    }
+
+    #[test]
+    fn own_pipelined_handoff_vote_then_optimistic_vote_passes() {
+        // Three-view terms and lookahead 2: the incoming leader of term start
+        // 4 enters view 3 on a finalization of view 2, notarizes it, casts its
+        // handoff vote at 4 on that vote, then notarizes view 5, whose only
+        // anchor is the finalization of view 2 in the prior term.
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(3));
+        let lookahead = ViewDelta::new(2);
+        let elector = term_elector(term_length, lookahead);
+        let leader = leader_index(&participants, elector.clone(), 4);
+        let outgoing = leader_index(&participants, elector, 3);
+        let mut reporter =
+            optimistic_audit_reporter(leader, &participants, &schemes, term_length, lookahead);
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 2, 1, 0xA,
+        )));
+        let parent = proposal(3, 2, 0xB);
+        record_verify_result(&reporter, participants[outgoing].clone(), &parent, true);
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[leader], parent.clone()).unwrap(),
+        ));
+        let handoff = proposal(4, 3, 0xC);
+        record_automaton(
+            &reporter,
+            AutomatonEvent::PrepareCompleted {
+                context: Context {
+                    round: handoff.round,
+                    leader: participants[leader].clone(),
+                    parent: (parent.round.view(), parent.payload),
+                },
+                outcome: Completion::Returned(Handoff::Vote(handoff.payload)),
+            },
+        );
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[leader], handoff).unwrap(),
+        ));
+        let next = proposal(5, 4, 0xD);
+        record_propose_success(&reporter, &next);
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[leader], next).unwrap(),
+        ));
+        check_audited(term_length, std::slice::from_ref(&reporter));
+    }
+
+    #[test]
+    fn optimistic_evidence_survives_a_restart() {
+        // Five-view terms and lookahead 1: the anchor at view 1 and the vote
+        // at view 2 come from generation 0; generation 1 replays only the
+        // vote, then notarizes view 3 on both.
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut reporter =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(1));
+        record_peer_notarization(&mut reporter, &schemes, 1, 0xA);
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(2, 1, 0xB));
+        reporter.set_generation(1);
+        reporter.report(Activity::Notarize(
+            Notarize::sign(&schemes[0], proposal(2, 1, 0xB)).unwrap(),
+        ));
+        record_own_notarize(&mut reporter, &schemes, 0, proposal(3, 2, 0xC));
+        check_audited(term_length, std::slice::from_ref(&reporter));
     }
 
     #[test]
@@ -7459,6 +8436,8 @@ mod tests {
         let term_length = TermLength::new(NZU32!(5));
         let mut reporter =
             optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(1));
+        // Optimistic entry evidence for view 5: a notarization of view 4.
+        record_peer_notarization(&mut reporter, &schemes, 4, 0xC);
         for payload in [0xA, 0xB] {
             let proposal = proposal(5, 4, payload);
             record_propose_success(&reporter, &proposal);
@@ -7469,19 +8448,56 @@ mod tests {
         check_fuzz_invariants(term_length, std::slice::from_ref(&reporter));
     }
 
+    /// Records `observer`'s own notarize votes for views 1 to `last` of a
+    /// chain from genesis, each proposed by `observer`.
+    fn record_own_chain(
+        reporter: &mut AuditReporter,
+        schemes: &[MockScheme],
+        observer: usize,
+        last: u64,
+    ) {
+        for view in 1..=last {
+            record_own_notarize(
+                reporter,
+                schemes,
+                observer,
+                proposal(view, view - 1, view as u8),
+            );
+        }
+    }
+
     #[test]
-    fn mixed_optimistic_lookaheads_gate_on_the_maximum() {
+    #[should_panic(expected = "local notarize without entry evidence for view 2")]
+    fn engine_without_lookahead_is_checked_on_its_own_lookahead() {
+        // Under five-view terms, view 2 on observer 1's own vote at view 1 is
+        // a valid optimistic vote for an engine with lookahead 2, but observer
+        // 1 runs none.
         let (participants, schemes) = vote_fixture();
         let term_length = TermLength::new(NZU32!(5));
         let optimistic =
             optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(2));
         let mut plain = term_audit_reporter(1, &participants, &schemes, term_length);
-        let proposal = proposal(5, 4, 0xA);
-        record_propose_success(&plain, &proposal);
-        plain.report(Activity::Notarize(
-            Notarize::sign(&schemes[1], proposal).unwrap(),
-        ));
-        check_fuzz_invariants(term_length, &[plain, optimistic]);
+        record_own_chain(&mut plain, &schemes, 1, 2);
+        check_audited(term_length, &[plain, optimistic]);
+    }
+
+    #[test]
+    fn optimistic_engine_beside_one_without_lookahead_passes() {
+        // Observer 0 (lookahead 2) notarizes views 1 to 3 with no certificate,
+        // and observer 1 (no lookahead) only observes the notarization of
+        // view 3 on the uncertified view 2. The audit checks judge each
+        // engine on its own lookahead; the certificate graph is judged on the
+        // largest, under which view 3's issuance floor is genesis.
+        let (participants, schemes) = vote_fixture();
+        let term_length = TermLength::new(NZU32!(5));
+        let mut optimistic =
+            optimistic_audit_reporter(0, &participants, &schemes, term_length, ViewDelta::new(2));
+        let mut plain = term_audit_reporter(1, &participants, &schemes, term_length);
+        record_own_chain(&mut optimistic, &schemes, 0, 3);
+        record_peer_notarization(&mut plain, &schemes, 3, 3);
+        let reporters = [plain, optimistic];
+        check_audited(term_length, &reporters);
+        check::<SimplexCertificateMock>(N4F1C3, term_length, ViewDelta::new(2), &reporters[..]);
     }
 
     #[test]
@@ -7806,6 +8822,17 @@ mod tests {
         ));
 
         reporter.set_generation(1);
+        // Finalizing mid-term view 2 needs view 1 certified locally first; a
+        // certification, unlike a finalization, does not heal the nullify.
+        let parent = proposal(1, 0, 0xB);
+        record_certify_result(&reporter, &parent, true);
+        reporter.report(Activity::Certification(notarization_activity_from(
+            &schemes,
+            &[1, 2, 3],
+            1,
+            0,
+            0xB,
+        )));
         let proposal = proposal(2, 1, 0xA);
         reporter.report(Activity::Notarization(notarization_activity_from(
             &schemes,
@@ -8803,6 +9830,95 @@ mod tests {
         );
     }
 
+    type RandomAuditReporter = RecordingReporter<TestRng, ThresholdScheme, Random, Sha256Digest>;
+
+    fn random_audit_reporter(
+        observer: usize,
+        participants: &[Ed25519PublicKey],
+        schemes: &[ThresholdScheme],
+    ) -> RandomAuditReporter {
+        RecordingReporter::new(
+            test_rng(),
+            participants[observer].clone(),
+            0,
+            ReporterConfig {
+                participants: Set::try_from(participants.to_vec()).expect("unique keys"),
+                scheme: schemes[observer].clone(),
+                elector: Random::new(RandomVersion::V1),
+            },
+        )
+    }
+
+    /// Records that the reporter's observer, as the named leader, asked its
+    /// application for a proposal in `view` on top of `parent`.
+    fn record_random_propose_request(reporter: &RandomAuditReporter, view: u64, parent: View) {
+        reporter
+            .audit()
+            .record(Event::Automaton(AutomatonEvent::ProposeRequested {
+                context: Context {
+                    round: round(view),
+                    leader: reporter.audit().observer().clone(),
+                    parent: (parent, digest(0xF)),
+                },
+            }));
+    }
+
+    #[test]
+    fn dynamic_context_after_view_1_without_a_recorded_leader_passes() {
+        // The engine asked for a view 2 proposal, but the run ended before its
+        // reporter saw the certificate that unlocks view 2: there is no seed to
+        // derive the leader from.
+        let (participants, schemes) = threshold_vote_fixture();
+        let rep = random_audit_reporter(2, &participants, &schemes);
+        record_random_propose_request(&rep, 2, View::new(1));
+        check_fuzz_invariants(TermLength::ONE, &[rep]);
+    }
+
+    #[test]
+    #[should_panic(expected = "automaton context leader disagrees with elector-derived leader")]
+    fn dynamic_view_1_context_leader_mismatch_is_rejected() {
+        // Random elects view 1 by round robin, with no certificate.
+        let (participants, schemes) = threshold_vote_fixture();
+        let elector = random_audit_reporter(0, &participants, &schemes);
+        let elected = elector
+            .inner()
+            .participants
+            .key(elector.elector().elect(round(1), None))
+            .expect("elected leader is a participant")
+            .clone();
+        let other = participants
+            .iter()
+            .position(|participant| *participant != elected)
+            .expect("another participant");
+        let rep = random_audit_reporter(other, &participants, &schemes);
+        record_random_propose_request(&rep, 1, View::zero());
+        check_fuzz_invariants(TermLength::ONE, &[rep]);
+    }
+
+    #[test]
+    #[should_panic(expected = "automaton context leader disagrees with certificate-derived leader")]
+    fn dynamic_context_leader_mismatch_against_a_recorded_leader_is_rejected() {
+        let (participants, schemes) = threshold_vote_fixture();
+        let mut recorder = random_audit_reporter(0, &participants, &schemes);
+        recorder.report(Activity::Nullification(threshold_nullification(
+            &schemes, 5,
+        )));
+        let derived = recorder
+            .inner()
+            .leaders
+            .lock()
+            .get(&View::new(6))
+            .cloned()
+            .expect("leader derived from the view 5 seed");
+        let other = participants
+            .iter()
+            .position(|participant| *participant != derived)
+            .expect("another participant");
+        let rep = random_audit_reporter(other, &participants, &schemes);
+        record_random_propose_request(&rep, 6, View::new(4));
+        check_fuzz_invariants(TermLength::ONE, &[recorder, rep]);
+    }
+
     // The non-attributable backing tests model the real N4F1C3 audit boundary:
     // correct reporters 1, 2, and 3 with Byzantine prefix participant 0 omitted,
     // so the required holder count is quorum(4) - (4 - 3) = 2.
@@ -8846,6 +9962,40 @@ mod tests {
             &schemes, 0xA,
         )));
         check_fuzz_invariants(TermLength::ONE, &[rep_1, rep_2, rep_3]);
+    }
+
+    // A notarization whose second acceptance, the one that completes its
+    // quorum backing, is recorded after the certificate. With `at_stop`, a stop
+    // point falls between the two.
+    fn acceptance_after_stop(at_stop: bool) {
+        let (participants, schemes) = threshold_vote_fixture();
+        let mut rep_1 = threshold_audit_reporter(1, &participants, &schemes);
+        let rep_2 = threshold_audit_reporter(2, &participants, &schemes);
+        let rep_3 = threshold_audit_reporter(3, &participants, &schemes);
+        record_threshold_verify_acceptance(&rep_1, participants[3].clone());
+        rep_1.report(Activity::Notarization(threshold_notarization(
+            &schemes, 0xA,
+        )));
+        let reporters = [rep_1, rep_2, rep_3];
+        let stops: Vec<Vec<usize>> = reporters
+            .iter()
+            .map(|reporter| vec![reporter.audit().len()])
+            .collect();
+        record_threshold_verify_acceptance(&reporters[1], participants[3].clone());
+
+        let stops = if at_stop { stops } else { Vec::new() };
+        check_fuzz_invariants_at(TermLength::ONE, &reporters, &stops);
+    }
+
+    #[test]
+    fn later_acceptance_backing_passes_the_whole_log() {
+        acceptance_after_stop(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "notarization certificate lacks quorum acceptance backing")]
+    fn later_acceptance_backing_fails_an_earlier_stop_point() {
+        acceptance_after_stop(true);
     }
 
     #[test]
@@ -8954,6 +10104,87 @@ mod tests {
     fn a_certificate_signer_with_a_conflicting_vote_is_rejected() {
         // Signer 2's vote for 0xA exists only inside the certificate.
         check_certificate_signer_vote(0xB);
+    }
+
+    /// Observer 1, the leader of view 5, proposes `proposal(5, 4, 0xB)`, and
+    /// observer 0 verifies it. Observer 1 then records participant 0's notarize
+    /// vote for `proposal(5, 4, 0xA)` and a notarization of 0xB by `signers`.
+    /// Participants 0 and 1 are the audited correct nodes; the log holds no vote
+    /// of participant 0 for 0xB.
+    fn check_certificate_signer_against_peer_vote<P>(signers: &[usize])
+    where
+        P: Simplex<Elector = RoundRobin>,
+        P::Scheme: certificate::Roster<Name = Ed25519PublicKey>,
+    {
+        let (participants, schemes) = deterministic::Runner::default()
+            .start(|mut context| async move { P::setup(&mut context, b"invariants-tests", N) });
+        let reporter = |observer: usize| {
+            RecordingReporter::<TestRng, P::Scheme, RoundRobin, Sha256Digest>::new(
+                test_rng(),
+                participants[observer].clone(),
+                0,
+                ReporterConfig {
+                    participants: Set::try_from(participants.clone()).expect("unique keys"),
+                    scheme: schemes[observer].clone(),
+                    elector: RoundRobin::default(),
+                },
+            )
+        };
+        let (peer, mut leader) = (reporter(0), reporter(1));
+        let conflicting = proposal(5, 4, 0xB);
+        assert_eq!(
+            usize::from(leader.elector().elect(conflicting.round, ())),
+            1
+        );
+        let context = Context {
+            round: conflicting.round,
+            leader: participants[1].clone(),
+            parent: (conflicting.parent, digest(0xF)),
+        };
+        leader
+            .audit()
+            .record(Event::Automaton(AutomatonEvent::ProposeCompleted {
+                context: context.clone(),
+                outcome: Completion::Returned(conflicting.payload),
+            }));
+        peer.audit()
+            .record(Event::Automaton(AutomatonEvent::VerifyCompleted {
+                context,
+                payload: conflicting.payload,
+                outcome: Completion::Returned(true),
+            }));
+        leader.report(Activity::Notarize(
+            Notarize::sign(&schemes[0], proposal(5, 4, 0xA)).unwrap(),
+        ));
+        let votes: Vec<_> = signers
+            .iter()
+            .map(|&signer| Notarize::sign(&schemes[signer], conflicting.clone()).unwrap())
+            .collect();
+        leader.report(Activity::Notarization(
+            SimplexNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
+                .unwrap(),
+        ));
+        check_fuzz_invariants(TermLength::ONE, &[peer, leader]);
+    }
+
+    #[test]
+    fn an_attributable_certificate_without_the_peer_voter_passes_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMockAttributable>(&[
+            1, 2, 3,
+        ]);
+    }
+
+    #[test]
+    #[should_panic(expected = "notarized multiple exact proposals")]
+    fn an_attributable_certificate_signer_with_a_conflicting_peer_vote_fails_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMockAttributable>(&[
+            0, 2, 3,
+        ]);
+    }
+
+    #[test]
+    fn a_non_attributable_certificate_hides_its_signers_from_the_audit() {
+        check_certificate_signer_against_peer_vote::<SimplexCertificateMock>(&[0, 2, 3]);
     }
 
     #[test]

@@ -48,8 +48,8 @@ pub(super) use connected::ConnectedPlan;
 use futures::future::join_all;
 use schemes::{
     Simplex, SimplexBls12381MinPk, SimplexBls12381MinSig, SimplexBls12381MultisigMinPk,
-    SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexFnDsa, SimplexMlDsa, SimplexSecp256r1,
-    SimplexSlhDsa, SimplexWotsC,
+    SimplexBls12381MultisigMinSig, SimplexEd25519, SimplexFaest, SimplexFnDsa, SimplexMlDsa,
+    SimplexSecp256r1, SimplexSlhDsa, SimplexWotsC,
 };
 use std::{
     collections::HashMap,
@@ -832,6 +832,11 @@ pub const FN_DSA_MAX_REQUIRED_CONTAINERS: u64 = 15;
 /// dominates a run even more than FN-DSA signing.
 pub const SLH_DSA_MAX_REQUIRED_CONTAINERS: u64 = MIN_REQUIRED_CONTAINERS;
 
+/// Largest number of finalized containers a FAEST fuzz run waits for: in a sanitizer fuzz build,
+/// FAEST signing and verification make a run cost about as much as an SLH-DSA run of the same
+/// length.
+pub const FAEST_MAX_REQUIRED_CONTAINERS: u64 = MIN_REQUIRED_CONTAINERS;
+
 impl FuzzInput {
     /// Maps the drawn number of required containers into `MIN_REQUIRED_CONTAINERS..=max`, and
     /// the fault window of the strategy into the new count, as drawing them with `max` would.
@@ -914,11 +919,13 @@ pub enum Scheme {
     WotsC,
     /// SLH-DSA-BLAKE3-128f signatures.
     SlhDsa,
+    /// FAEST-EM-128f signatures.
+    Faest,
 }
 
 impl Scheme {
     #[cfg(test)]
-    const ALL: [Self; 10] = [
+    const ALL: [Self; 11] = [
         Self::Ed25519,
         Self::Secp256r1,
         Self::MultisigMinPk,
@@ -929,6 +936,7 @@ impl Scheme {
         Self::FnDsa,
         Self::WotsC,
         Self::SlhDsa,
+        Self::Faest,
     ];
 
     /// Runs a Simplex simulation with this scheme, asserts its invariants, and returns how it
@@ -945,6 +953,7 @@ impl Scheme {
             Self::FnDsa => run_simulation::<SimplexFnDsa>(input, mode),
             Self::WotsC => run_simulation::<SimplexWotsC>(input, mode),
             Self::SlhDsa => run_simulation::<SimplexSlhDsa>(input, mode),
+            Self::Faest => run_simulation::<SimplexFaest>(input, mode),
         }
     }
 }
