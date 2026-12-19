@@ -120,21 +120,44 @@ where
         term_length: TermLength,
         optimistic_views: ViewDelta,
     ) {
-        // The recording reporters carry the lookahead their engines ran.
-        let audited = audited_lookahead(self);
-        debug_assert_eq!(
-            effective_lookahead(term_length, optimistic_views),
-            audited,
-            "supplied optimistic lookahead disagrees with the audited electors"
-        );
-        check_fuzz_invariants(term_length, self);
-        check_basic_invariants::<P>(
-            configuration,
-            term_length,
-            audited,
-            extract(summaries(self), configuration.n as usize),
-        );
+        check_at_stops::<P, E, L>(configuration, term_length, optimistic_views, self, &[]);
     }
+}
+
+/// [`check`] over recording reporters that also judges, at earlier stop points,
+/// the audit checks whose verdict a later event can reverse: that a node which
+/// advanced past a timeout trigger nullified it, and that every certificate is
+/// backed by its correct signers' application decisions. Each runs on the
+/// prefix of every log recorded by the stop point, so it fails exactly as a
+/// full check run at that stop point would. `stops[i]` lists the length of
+/// reporter `i`'s audit log at each stop point, in order, and every reporter
+/// lists the same stop points. The end of the logs is always a stop point.
+pub fn check_at_stops<P, E, L>(
+    configuration: Configuration,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    reporters: &[RecordingReporter<E, P::Scheme, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+) where
+    P: Simplex,
+    E: CryptoRng,
+    P::Scheme: Scheme<Sha256Digest>,
+    L: Elector<P::Scheme>,
+{
+    // The recording reporters carry the lookahead their engines ran.
+    let audited = audited_lookahead(reporters);
+    debug_assert_eq!(
+        effective_lookahead(term_length, optimistic_views),
+        audited,
+        "supplied optimistic lookahead disagrees with the audited electors"
+    );
+    check_fuzz_invariants_at(term_length, reporters, stops);
+    check_basic_invariants::<P>(
+        configuration,
+        term_length,
+        audited,
+        extract(summaries(reporters), configuration.n as usize),
+    );
 }
 
 // Intentionally restates View::covers with independent integer arithmetic:
@@ -230,6 +253,63 @@ fn entered_round_via_nullification(
                 ..Round::new(epoch, View::new(view)),
         )
         .any(|nullified| next_term_start(nullified.view().get(), term_length) == view)
+}
+
+// Keeps the first stop point at which `key` was seen.
+fn first_step<K: Ord>(steps: &mut BTreeMap<K, usize>, key: K, step: usize) {
+    steps
+        .entry(key)
+        .and_modify(|first| *first = (*first).min(step))
+        .or_insert(step);
+}
+
+/// Invariant: timeout_triggers_make_progress
+/// A dropped proposal, rejected verification, or rejected certification arms a
+/// timeout for its view. Once same-incarnation evidence proves the node
+/// advanced, it must have emitted its own nullify vote unless a certificate
+/// moved it out of the view. A trigger in the run's final active view remains a
+/// legal prefix; bounded liveness checks detect a node that stays silent there.
+/// A restart terminates the prior incarnation, so only triggers from the latest
+/// `generation` of the judged log prefix remain actionable.
+///
+/// Every map is keyed by generation. `exits` holds the observed nullifications,
+/// observed finalizations and successful certifications that move a node out of
+/// a view. A later exit can exempt an earlier trigger, so the verdict holds
+/// only for the prefix judged.
+fn check_timeout_triggers(
+    observer_bytes: &[u8],
+    generation: u32,
+    term_length: TermLength,
+    timeout_triggers: &BTreeMap<u32, BTreeMap<Round, BTreeSet<&'static str>>>,
+    own_nullified: &BTreeMap<u32, BTreeSet<Round>>,
+    exits: [&BTreeMap<u32, BTreeSet<Round>>; 3],
+    own_votes: &BTreeMap<u32, BTreeSet<Round>>,
+) {
+    let Some(triggers) = timeout_triggers.get(&generation) else {
+        return;
+    };
+    let empty = BTreeSet::new();
+    let [nullifications, finalizations, certifications] =
+        exits.map(|exit| exit.get(&generation).unwrap_or(&empty));
+    let own_nullified = own_nullified.get(&generation).unwrap_or(&empty);
+    let own_votes = own_votes.get(&generation).unwrap_or(&empty);
+    for (round, reasons) in triggers {
+        let exempted = timeout_trigger_exempted(
+            *round,
+            term_length,
+            nullifications,
+            finalizations,
+            certifications,
+        );
+        let advanced = own_votes.iter().any(|voted| voted > round);
+        if !advanced {
+            continue;
+        }
+        assert!(
+            own_nullified.contains(round) || exempted,
+            "Invariant violation: advanced past timeout trigger without nullify: observer {observer_bytes:?}, generation {generation}, round {round:?}, triggers {reasons:?}"
+        );
+    }
 }
 
 fn timeout_trigger_exempted(
@@ -929,7 +1009,7 @@ fn check_correct_exact_proposals<E, S, L>(
 /// (`0..faults`); only correct nodes (`faults..n`) are checked for equivocation.
 /// See [`check_vote_invariants_with_byzantine`] for `optimistic_views` and
 /// `handoff`.
-fn check_vote_invariants<E, S, L>(
+pub(crate) fn check_vote_invariants<E, S, L>(
     faults: usize,
     elector: L,
     epoch: Epoch,
@@ -2617,11 +2697,8 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     check_certificate_leader_derivation(elector, term_length, reporters);
 }
 
-/// Checks invariants that require the append-only activity and automaton history
-/// collected by the dedicated audit targets. Every reporter in this slice must
-/// belong to a correct engine; adversarial observers remain available to the
-/// separate vote/fault checker, but must not be passed to [`check`] as safety
-/// observations.
+/// [`check_fuzz_invariants_at`] with the end of the logs as the only stop point.
+#[cfg(test)]
 fn check_fuzz_invariants<E, S, L>(
     term_length: TermLength,
     reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
@@ -2630,10 +2707,30 @@ fn check_fuzz_invariants<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_fuzz_invariants_at(term_length, reporters, &[]);
+}
+
+/// Checks invariants that require the append-only activity and automaton history
+/// collected by the dedicated audit targets. Every reporter in this slice must
+/// belong to a correct engine; adversarial observers remain available to the
+/// separate vote/fault checker, but must not be passed to [`check`] as safety
+/// observations. The timeout-trigger and certificate-backing invariants are
+/// also judged at the stop points `stops` (see [`check_at_stops`]).
+fn check_fuzz_invariants_at<E, S, L>(
+    term_length: TermLength,
+    reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     type ApplicationProposal = (Round, (View, Sha256Digest), Sha256Digest);
-    type CertificateBacking = BTreeSet<(Proposal<Sha256Digest>, Option<Vec<Vec<u8>>>)>;
-    type CertifyEvidence = BTreeMap<Vec<u8>, BTreeSet<(Round, Sha256Digest)>>;
-    type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeSet<(Round, View, Sha256Digest)>>;
+    // Each certificate and each piece of evidence maps to the first stop point
+    // whose log prefix holds it.
+    type CertificateBacking = BTreeMap<(Proposal<Sha256Digest>, Option<Vec<Vec<u8>>>), usize>;
+    type CertifyEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, Sha256Digest), usize>>;
+    type AcceptanceEvidence = BTreeMap<Vec<u8>, BTreeMap<(Round, View, Sha256Digest), usize>>;
 
     let correct_observers: HashSet<Vec<u8>> = reporters
         .iter()
@@ -2645,12 +2742,12 @@ fn check_fuzz_invariants<E, S, L>(
         BTreeMap::new();
     let mut context_leaders: BTreeMap<Round, BTreeSet<Vec<u8>>> = BTreeMap::new();
     let mut genesis_parent_digests: BTreeMap<Sha256Digest, Vec<u8>> = BTreeMap::new();
-    let mut notarization_backing: CertificateBacking = BTreeSet::new();
-    let mut finalization_backing: CertificateBacking = BTreeSet::new();
+    let mut notarization_backing: CertificateBacking = BTreeMap::new();
+    let mut finalization_backing: CertificateBacking = BTreeMap::new();
     let mut certify_evidence: CertifyEvidence = BTreeMap::new();
     let mut acceptance_evidence: AcceptanceEvidence = BTreeMap::new();
 
-    for reporter in reporters {
+    for (reporter_index, reporter) in reporters.iter().enumerate() {
         let audit = reporter.audit();
         let observer = audit.observer();
         let participants = &reporter.inner().participants;
@@ -2659,6 +2756,8 @@ fn check_fuzz_invariants<E, S, L>(
             .expect("fuzz reporter observer must be a participant");
         let observer_bytes = observer.as_ref().to_vec();
         let events = audit.events();
+        let log_stops = stops.get(reporter_index).map_or(&[][..], Vec::as_slice);
+        let mut pending_stops = log_stops.iter().copied().peekable();
         // The lookahead this node's own engine runs: an engine without one
         // never votes ahead, whatever the other engines run.
         let optimistic_views =
@@ -2702,7 +2801,10 @@ fn check_fuzz_invariants<E, S, L>(
         let mut trigger_observed_finalizations: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
         let mut trigger_successful_certifications: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
         let mut trigger_own_votes: BTreeMap<u32, BTreeSet<Round>> = BTreeMap::new();
-        let mut accepted_signed: BTreeSet<(Round, View, Sha256Digest)> = BTreeSet::new();
+        // Successful certifications and propose/verify acceptances, each with
+        // the first stop point that holds it: the certificate-backing evidence.
+        let mut certify_steps: BTreeMap<(Round, Sha256Digest), usize> = BTreeMap::new();
+        let mut acceptance_steps: BTreeMap<(Round, View, Sha256Digest), usize> = BTreeMap::new();
         // Handoff candidates this node's application answered with Vote,
         // keyed by (round, payload) with the uncertified parent, and this
         // node's own notarize votes. Neither is incarnation-scoped: a
@@ -2783,7 +2885,31 @@ fn check_fuzz_invariants<E, S, L>(
                 }
             };
 
-        for recorded in &events {
+        for (index, recorded) in events.iter().enumerate() {
+            // A stop point that ends here judges the timeout triggers on the
+            // log prefix before this event, as a full check run then would.
+            let mut at_stop = false;
+            while let Some(stop) = pending_stops.next_if(|&stop| stop <= index) {
+                at_stop |= stop == index;
+            }
+            if at_stop && let Some(last) = index.checked_sub(1).map(|last| &events[last]) {
+                check_timeout_triggers(
+                    &observer_bytes,
+                    last.generation,
+                    term_length,
+                    &timeout_triggers,
+                    &own_nullified,
+                    [
+                        &trigger_observed_nullifications,
+                        &trigger_observed_finalizations,
+                        &trigger_successful_certifications,
+                    ],
+                    &trigger_own_votes,
+                );
+            }
+            // The first stop point whose log prefix holds this event.
+            let step = log_stops.partition_point(|&stop| stop <= index);
+
             // A durable restart re-reports journaled activities in their
             // original order under a new generation. Scope order-sensitive
             // state to that incarnation so replay does not appear to reverse
@@ -3168,10 +3294,14 @@ fn check_fuzz_invariants<E, S, L>(
                         }
                         Activity::Notarization(certificate) => {
                             directly_notarized.insert(certificate.proposal.round);
-                            notarization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            first_step(
+                                &mut notarization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         Activity::Certification(certificate) => {
                             let view = certificate.proposal.round.view().get();
@@ -3191,10 +3321,14 @@ fn check_fuzz_invariants<E, S, L>(
                             directly_notarized.insert(certificate.proposal.round);
                             predecessor_evidence.insert(view);
                             certified_activity_views.insert(view);
-                            notarization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            first_step(
+                                &mut notarization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         Activity::Finalization(certificate) => {
                             let view = certificate.proposal.round.view().get();
@@ -3204,10 +3338,14 @@ fn check_fuzz_invariants<E, S, L>(
                             observed_finalizations.insert(certificate.proposal.round);
                             incarnation_trigger_observed_finalizations
                                 .insert(certificate.proposal.round);
-                            finalization_backing.insert((
-                                certificate.proposal.clone(),
-                                signer_keys(&certificate.certificate),
-                            ));
+                            first_step(
+                                &mut finalization_backing,
+                                (
+                                    certificate.proposal.clone(),
+                                    signer_keys(&certificate.certificate),
+                                ),
+                                step,
+                            );
                         }
                         _ => {}
                     }
@@ -3344,6 +3482,7 @@ fn check_fuzz_invariants<E, S, L>(
                             let key = (*round, *payload);
                             if *result {
                                 successful_certifications.insert(key);
+                                first_step(&mut certify_steps, key, step);
                                 incarnation_trigger_successful_certifications.insert(*round);
                             } else {
                                 failed_certifications.insert(key, recorded.generation);
@@ -3456,14 +3595,22 @@ fn check_fuzz_invariants<E, S, L>(
                             outcome:
                                 Completion::Returned(Handoff::Vote(payload) | Handoff::Stage(payload)),
                         } => {
-                            accepted_signed.insert((context.round, context.parent.0, *payload));
+                            first_step(
+                                &mut acceptance_steps,
+                                (context.round, context.parent.0, *payload),
+                                step,
+                            );
                         }
                         AutomatonEvent::VerifyCompleted {
                             context,
                             payload,
                             outcome: Completion::Returned(true),
                         } => {
-                            accepted_signed.insert((context.round, context.parent.0, *payload));
+                            first_step(
+                                &mut acceptance_steps,
+                                (context.round, context.parent.0, *payload),
+                                step,
+                            );
                         }
                         _ => {}
                     }
@@ -3471,48 +3618,21 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
 
-        // Invariant: timeout_triggers_make_progress
-        // A dropped proposal, rejected verification, or rejected
-        // certification arms a timeout for its view. Once same-incarnation
-        // evidence proves the node advanced, it must have emitted its own
-        // nullify vote unless a certificate moved it out of the view. A trigger
-        // in the run's final active view remains a legal prefix; bounded
-        // liveness checks detect a node that stays silent there. A restart
-        // terminates the prior incarnation, so only triggers from the latest
-        // generation remain actionable.
-        if let Some(generation) = events.last().map(|recorded| recorded.generation)
-            && let Some(triggers) = timeout_triggers.get(&generation)
-        {
-            let empty = BTreeSet::new();
-            let incarnation_own_nullified = own_nullified.get(&generation).unwrap_or(&empty);
-            let incarnation_observed_nullifications = trigger_observed_nullifications
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_observed_finalizations = trigger_observed_finalizations
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_successful_certifications = trigger_successful_certifications
-                .get(&generation)
-                .unwrap_or(&empty);
-            let incarnation_own_votes = trigger_own_votes.get(&generation).unwrap_or(&empty);
-
-            for (round, reasons) in triggers {
-                let exempted = timeout_trigger_exempted(
-                    *round,
-                    term_length,
-                    incarnation_observed_nullifications,
-                    incarnation_observed_finalizations,
-                    incarnation_successful_certifications,
-                );
-                let advanced = incarnation_own_votes.iter().any(|voted| voted > round);
-                if !advanced {
-                    continue;
-                }
-                assert!(
-                    incarnation_own_nullified.contains(round) || exempted,
-                    "Invariant violation: advanced past timeout trigger without nullify: observer {observer_bytes:?}, generation {generation}, round {round:?}, triggers {reasons:?}"
-                );
-            }
+        // Invariant: timeout_triggers_make_progress, at the end of the log.
+        if let Some(last) = events.last() {
+            check_timeout_triggers(
+                &observer_bytes,
+                last.generation,
+                term_length,
+                &timeout_triggers,
+                &own_nullified,
+                [
+                    &trigger_observed_nullifications,
+                    &trigger_observed_finalizations,
+                    &trigger_successful_certifications,
+                ],
+                &trigger_own_votes,
+            );
         }
 
         // Invariant: certification_finalize_exact_proposal_coherence
@@ -3536,8 +3656,8 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
 
-        certify_evidence.insert(observer_bytes.clone(), successful_certifications);
-        acceptance_evidence.insert(observer_bytes, accepted_signed);
+        certify_evidence.insert(observer_bytes.clone(), certify_steps);
+        acceptance_evidence.insert(observer_bytes, acceptance_steps);
     }
 
     check_exact_proposals(reporters, &correct_observers);
@@ -3698,7 +3818,9 @@ fn check_fuzz_invariants<E, S, L>(
     // deterministic runtime the dependent vote cannot be constructed or
     // broadcast before the completion is in the log. Any observed certificate
     // therefore implies the evidence already exists in each correct signer's
-    // log at every stop point.
+    // log at every stop point: each certificate is judged at the first stop
+    // point whose log prefixes hold it, and evidence recorded after that stop
+    // point does not count.
     //
     // For attributable schemes every certificate signer that is an audited
     // correct node must hold matching evidence: successful certification for
@@ -3721,48 +3843,50 @@ fn check_fuzz_invariants<E, S, L>(
         let n = first.inner().participants.len();
         let threshold =
             (bounds::quorum(n as u32) as usize).saturating_sub(n.saturating_sub(reporters.len()));
-        for (proposal, signers) in &finalization_backing {
+        for ((proposal, signers), &step) in &finalization_backing {
             let key = (proposal.round, proposal.payload);
+            let holds = |evidence: &BTreeMap<(Round, Sha256Digest), usize>| {
+                evidence.get(&key).is_some_and(|&held| held <= step)
+            };
             if let Some(signers) = signers {
                 for signer in signers {
                     if !correct_observers.contains(signer) {
                         continue;
                     }
                     assert!(
-                        certify_evidence
-                            .get(signer)
-                            .is_some_and(|evidence| evidence.contains(&key)),
+                        certify_evidence.get(signer).is_some_and(holds),
                         "Invariant violation: finalization signer without successful certification: signer {signer:?}, proposal {proposal:?}"
                     );
                 }
             }
             let holders = certify_evidence
                 .values()
-                .filter(|evidence| evidence.contains(&key))
+                .filter(|evidence| holds(evidence))
                 .count();
             assert!(
                 holders >= threshold,
                 "Invariant violation: finalization certificate lacks quorum certification backing: proposal {proposal:?}, holders {holders}, required {threshold}"
             );
         }
-        for (proposal, signers) in &notarization_backing {
+        for ((proposal, signers), &step) in &notarization_backing {
             let key = (proposal.round, proposal.parent, proposal.payload);
+            let holds = |evidence: &BTreeMap<(Round, View, Sha256Digest), usize>| {
+                evidence.get(&key).is_some_and(|&held| held <= step)
+            };
             if let Some(signers) = signers {
                 for signer in signers {
                     if !correct_observers.contains(signer) {
                         continue;
                     }
                     assert!(
-                        acceptance_evidence
-                            .get(signer)
-                            .is_some_and(|evidence| evidence.contains(&key)),
+                        acceptance_evidence.get(signer).is_some_and(holds),
                         "Invariant violation: notarization signer without application acceptance: signer {signer:?}, proposal {proposal:?}"
                     );
                 }
             }
             let holders = acceptance_evidence
                 .values()
-                .filter(|evidence| evidence.contains(&key))
+                .filter(|evidence| holds(evidence))
                 .count();
             assert!(
                 holders >= threshold,
@@ -7030,6 +7154,40 @@ mod tests {
         check_fuzz_invariants(TermLength::ONE, std::slice::from_ref(&reporter));
     }
 
+    // A dropped proposal, then a later own vote and no nullify, then a
+    // successful certification of the dropped round, which exempts the trigger
+    // in the whole log. With `at_stop`, a stop point falls before the
+    // certification.
+    fn timeout_exit_after_stop(at_stop: bool) {
+        let (participants, schemes) = vote_fixture();
+        let mut reporter = audit_reporter(0, &participants, &schemes);
+        let proposal = proposal(1, 0, 0xA);
+        record_automaton(
+            &reporter,
+            AutomatonEvent::ProposeCompleted {
+                context: automaton_context(participants[0].clone(), &proposal),
+                outcome: Completion::Closed,
+            },
+        );
+        record_later_own_vote(&mut reporter, &schemes);
+        let stops = vec![vec![reporter.audit().len()]];
+        record_certify_result(&reporter, &proposal, true);
+
+        let stops = if at_stop { stops } else { Vec::new() };
+        check_fuzz_invariants_at(TermLength::ONE, std::slice::from_ref(&reporter), &stops);
+    }
+
+    #[test]
+    fn a_later_timeout_exit_passes_the_whole_log() {
+        timeout_exit_after_stop(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "advanced past timeout trigger without nullify")]
+    fn a_later_timeout_exit_fails_an_earlier_stop_point() {
+        timeout_exit_after_stop(true);
+    }
+
     #[test]
     fn timeout_trigger_exemptions_are_exact() {
         let round = proposal(7, 6, 0xA).round;
@@ -9804,6 +9962,40 @@ mod tests {
             &schemes, 0xA,
         )));
         check_fuzz_invariants(TermLength::ONE, &[rep_1, rep_2, rep_3]);
+    }
+
+    // A notarization whose second acceptance, the one that completes its
+    // quorum backing, is recorded after the certificate. With `at_stop`, a stop
+    // point falls between the two.
+    fn acceptance_after_stop(at_stop: bool) {
+        let (participants, schemes) = threshold_vote_fixture();
+        let mut rep_1 = threshold_audit_reporter(1, &participants, &schemes);
+        let rep_2 = threshold_audit_reporter(2, &participants, &schemes);
+        let rep_3 = threshold_audit_reporter(3, &participants, &schemes);
+        record_threshold_verify_acceptance(&rep_1, participants[3].clone());
+        rep_1.report(Activity::Notarization(threshold_notarization(
+            &schemes, 0xA,
+        )));
+        let reporters = [rep_1, rep_2, rep_3];
+        let stops: Vec<Vec<usize>> = reporters
+            .iter()
+            .map(|reporter| vec![reporter.audit().len()])
+            .collect();
+        record_threshold_verify_acceptance(&reporters[1], participants[3].clone());
+
+        let stops = if at_stop { stops } else { Vec::new() };
+        check_fuzz_invariants_at(TermLength::ONE, &reporters, &stops);
+    }
+
+    #[test]
+    fn later_acceptance_backing_passes_the_whole_log() {
+        acceptance_after_stop(false);
+    }
+
+    #[test]
+    #[should_panic(expected = "notarization certificate lacks quorum acceptance backing")]
+    fn later_acceptance_backing_fails_an_earlier_stop_point() {
+        acceptance_after_stop(true);
     }
 
     #[test]

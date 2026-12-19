@@ -4,19 +4,22 @@
 //!
 //! Where byzzfuzz owns bounded protocol-round Byzantine faults and mallory owns
 //! the adaptive Byzantine adversary, chaos owns the CRASH-FAULT axis. It checks
-//! SAFETY at every step boundary, and LIVENESS once every heal has restored a
+//! SAFETY over the whole episode, and LIVENESS once every heal has restored a
 //! fully connected all-honest committee: every node must then finalize again
 //! within a bounded window. Its firsts relative to every existing mode:
 //!
 //! - lifecycle faults on ANY node (mallory pins lifecycle to node 0);
 //! - multiple concurrently broken nodes (a killed node beside a disconnected
 //!   one), composed by the schedule's per-node conditions;
-//! - the `crate::invariants` suite asserted at EVERY step boundary (not just
-//!   at episode end): the audit-history invariants over the recording
-//!   reporters' lossless, generation-stamped event logs (each restart stamps a
-//!   new incarnation), plus a step-level finalized-payload-uniqueness oracle
-//!   over the reporters' append-only finalize-vote maps (loss-free across
-//!   polls).
+//! - the `crate::invariants` suite asserted across the episode, not just at
+//!   its end: the checks that read overwritable summary maps at every step
+//!   boundary, and at episode end the audit-history invariants over the
+//!   recording reporters' lossless, generation-stamped event logs (each
+//!   restart stamps a new incarnation), plus a finalized-payload-uniqueness
+//!   oracle over the reporters' append-only finalize-vote maps. These read
+//!   only append-only data, so they still see every event of the episode; the
+//!   audit checks a later event can reverse are also judged on the log
+//!   prefixes recorded at each step boundary.
 //!
 //! The `SimplexCertificateMock` targets run the finalized-payload-uniqueness
 //! check. The harness reports individual finalize votes to the reporter directly
