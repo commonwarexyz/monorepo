@@ -335,7 +335,8 @@ where
     pub fn prefetch<Q: Borrow<U::Key>>(
         &self,
         keys: &[Q],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S, Q> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, C, I, H, U, N, S, Q>
+    {
         self.any.prefetch(keys)
     }
 
@@ -346,7 +347,8 @@ where
         &self,
         floor: Location<F>,
         candidates: usize,
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
+    ) -> impl Future<Output = Result<(), Error<F>>> + Send + 'static + use<F, E, C, I, H, U, N, S>
+    {
         self.any.prefetch_floor(floor, candidates)
     }
 

@@ -107,6 +107,7 @@ mod tests {
         },
         merkle::{mmb, mmr},
         qmdb::{ProofExt as _, compact::Config, immutable, keyless, sync::source},
+        settle::StorageError,
         translator::TwoCap,
     };
     use commonware_utils::{
@@ -393,7 +394,8 @@ mod tests {
         Operation<mmr::Family, Cfg = (), Metadata: PartialEq + std::fmt::Debug>
     {
         /// The full db that serves the same operations.
-        type Full: sync::Source<Family = mmr::Family, Digest = Digest, Op = Self> + 'static;
+        type Full: sync::Source<Family = mmr::Family, Digest = Digest, Op = Self, Error: StorageError>
+            + 'static;
 
         /// Add the mutation derived from `seed` to a storage batch.
         fn mutate(batch: TestBatch<mmr::Family, Self>, seed: u64) -> TestBatch<mmr::Family, Self>;
@@ -749,9 +751,9 @@ mod tests {
             let batch = mutate_managed::<O>(ManagedDb::new_batch(db.reader()).await.unwrap(), 1)
                 .with_metadata(O::commit_metadata(1));
             let batch = UnmerkleizedTrait::merkleize(batch).await.unwrap();
-            let db = DatabaseSet::apply(db, batch).await;
+            let db = DatabaseSet::apply(db, batch).await.unwrap();
             let target = DatabaseSet::committed_targets(&db).await;
-            let (db, _, barrier) = DatabaseSet::finalize(db).await;
+            let (db, _, barrier) = DatabaseSet::finalize(db).await.unwrap();
             assert!(barrier.durable().await);
             drop(db);
             let db = <Single<AdapterDb<O>> as DatabaseSet<_>>::init(
@@ -759,7 +761,8 @@ mod tests {
                 config.clone(),
                 Some(target.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             drop(db);
 
             let database = AdapterDb::<O>::init(context.child("reopen"), config, None)
@@ -830,7 +833,8 @@ mod tests {
         target: Target,
     ) where
         O: AdapterOperation,
-        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O> + 'static,
+        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O, Error: StorageError>
+            + 'static,
     {
         // A larger target the source never serves. Its sync attempt
         // hangs so the test can observe the gauges while they diverge.
@@ -906,7 +910,8 @@ mod tests {
         latest_metadata: O::Metadata,
     ) where
         O: AdapterOperation,
-        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O> + 'static,
+        S: sync::Source<Family = mmr::Family, Digest = Digest, Op = O, Error: StorageError>
+            + 'static,
     {
         let [stale_target, latest_target] = <[Target; 2]>::try_from(targets).unwrap();
         let (stale_request_tx, mut stale_request_rx) = mpsc::channel(1);

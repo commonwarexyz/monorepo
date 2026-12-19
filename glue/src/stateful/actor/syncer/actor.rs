@@ -15,6 +15,7 @@ use commonware_consensus::simplex::{
 use commonware_cryptography::certificate::Roster;
 use commonware_macros::{select, select_loop};
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
+use commonware_storage::settle::settle;
 use commonware_utils::{
     Array, NZUsize,
     channel::{fallible::OneshotExt, oneshot, ring},
@@ -138,13 +139,15 @@ where
 
         // A completed task has sent the artifact. Dropping the ring receiver releases
         // any unobserved update, so the caller can retry and learn that sync finished.
+        // The task returns whether sync completed. An interrupted sync sends no artifact.
         let mut task = OptionFuture::from(Some(Box::pin(async move {
             // Fetched operations are proof-verified. Bad peer data triggers a retry
             // through resolver feedback, so an engine error here is fatal.
-            let (databases, anchor) = sync
-                .await
-                .unwrap_or_else(|err| panic!("state sync task failed: {err:?}"));
+            let Ok((databases, anchor)) = settle(sync.await, "state sync task failed") else {
+                return false;
+            };
             self.completion.send_lossy(Artifact { databases, anchor });
+            true
         })));
 
         select_loop! {
@@ -152,7 +155,11 @@ where
             on_stopped => {
                 debug!("syncer received stop signal, shutting down");
             },
-            _ = &mut task => {
+            completed = &mut task => {
+                if !completed {
+                    debug!("state sync interrupted, shutting down syncer");
+                    break;
+                }
                 task = None.into();
             },
             Some(message) = self.mailbox.recv() else {
@@ -169,7 +176,12 @@ where
                     if !tip_updates_tx.send_lossy(update) {
                         select! {
                             _ = &mut shutdown => break,
-                            _ = &mut task => task = None.into(),
+                            completed = &mut task => {
+                                if !completed {
+                                    break;
+                                }
+                                task = None.into();
+                            },
                         }
                         response.send_lossy(UpdateOutcome::SyncCompleted);
                         continue;
@@ -221,6 +233,7 @@ mod tests {
         mocks::{DelayedSyncContext, PendingSyncs},
         reschedule,
     };
+    use commonware_storage::settle::Shutdown;
     use commonware_utils::{
         NZU64, NZUsize,
         channel::{oneshot, ring},
@@ -246,16 +259,16 @@ mod tests {
             context: deterministic::Context,
             config: Self::Config,
             expected: Option<Self::SyncTargets>,
-        ) -> Self {
+        ) -> Result<Self, Shutdown> {
             assert_eq!(
                 expected,
                 Some(config),
                 "startup must pass the configured target"
             );
-            Self {
+            Ok(Self {
                 target: config,
                 context,
-            }
+            })
         }
 
         fn initial_sync_targets() -> Self::SyncTargets {
@@ -276,20 +289,20 @@ mod tests {
 
         fn readers(&self) -> Self::Readers {}
 
-        async fn apply(self, _batches: Self::Merkleized) -> Self {
+        async fn apply(self, _batches: Self::Merkleized) -> Result<Self, Shutdown> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn finalize(self) -> (Self, Self::Snapshots, Barrier) {
+        async fn finalize(self) -> Result<(Self, Self::Snapshots, Barrier), Shutdown> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
-        async fn snapshot(self) -> (Self, Self::Snapshots) {
+        async fn snapshot(self) -> Result<(Self, Self::Snapshots), Shutdown> {
             let target = self.target;
-            (self, target)
+            Ok((self, target))
         }
 
-        async fn prune(self, _targets: &Self::SyncTargets) -> Self {
+        async fn prune(self, _targets: &Self::SyncTargets) -> Result<Self, Shutdown> {
             unreachable!("WedgeSet only serves the syncer harness")
         }
 
@@ -536,8 +549,10 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .set_floor(selected)
-                .await;
+                .await
+                .unwrap();
                 drop(plan);
 
                 let plan = SyncPlan::<_, TestScheme, TestVariant>::init(
@@ -545,7 +560,8 @@ mod tests {
                     &partition,
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 assert!(plan.floor().is_some());
                 plan.floor().expect("persisted selected floor").clone()
             } else {
@@ -700,6 +716,35 @@ mod tests {
         });
     }
 
+    /// Recovery stops if marshal closes before it can confirm the completed block.
+    #[test]
+    fn startup_stops_when_marshal_cannot_answer() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let fixture = scheme_mocks::fixture(&mut context, b"syncer-stopped", 1);
+            let actor = fixtures::marshal_fixture(
+                context.child("marshal"),
+                "syncer-stopped",
+                fixture.schemes[0].clone(),
+                None,
+                NZUsize!(1),
+                true,
+            )
+            .await;
+            let marshal = actor.mailbox.clone();
+            actor.abort().await;
+
+            // The missing response says nothing about the completed block.
+            let startup = open::<deterministic::Context, WedgeApp, TestVariant, _>(
+                context.child("databases"),
+                &marshal,
+                0,
+                Some(Height::new(1)),
+            )
+            .await;
+            assert!(matches!(startup, Err(Shutdown)));
+        });
+    }
+
     #[test]
     fn startup_uses_floor_anchor_when_processed_predecessor_is_missing() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
@@ -735,14 +780,16 @@ mod tests {
                 "syncer-floor-install",
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let startup = open::<deterministic::Context, WedgeApp, TestVariant, _>(
                 context.child("databases"),
                 &marshal,
                 2,
                 plan.completed(),
             )
-            .await;
+            .await
+            .expect("marshal must return the anchor");
 
             assert_eq!(startup.anchor.height, Height::new(2));
             assert_eq!(startup.databases.committed_targets().await, 2);
@@ -799,8 +846,10 @@ mod tests {
                 let plan =
                     SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
                         .await
+                        .unwrap()
                         .set_floor(selected.clone())
-                        .await;
+                        .await
+                        .unwrap();
                 let writes = PendingSyncs::default();
                 let storage = DelayedSyncContext {
                     inner: context.child("marshal"),
@@ -847,7 +896,8 @@ mod tests {
         deterministic::Runner::from(checkpoint).start(|context| async move {
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             assert_eq!(plan.floor(), Some(&selected));
             assert!(stopped, "Stateful must stop with its floor unresolved");
         });
@@ -867,8 +917,10 @@ mod tests {
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
                     .await
+                    .unwrap()
                     .set_floor(selected)
-                    .await;
+                    .await
+                    .unwrap();
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -889,7 +941,8 @@ mod tests {
             // recovering from marshal's installed floor would fail startup.
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             let marshal = fixtures::prunable_marshal_fixture(
                 context.child("marshal"),
                 prefix,
@@ -910,7 +963,8 @@ mod tests {
             let _ = actor.await;
             let plan =
                 SyncPlan::<_, TestScheme, TestVariant>::init(context.child("plan"), prefix, ())
-                    .await;
+                    .await
+                    .unwrap();
             assert_eq!(plan.completed(), Some(block.height()));
             marshal.abort().await;
         });

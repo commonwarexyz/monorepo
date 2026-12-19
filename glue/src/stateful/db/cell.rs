@@ -4,6 +4,7 @@
 
 use commonware_utils::sync::{AsyncRwLock, AsyncRwLockWriteGuard, OwnedAsyncRwLockReadGuard};
 use std::{
+    convert::Infallible,
     future::Future,
     marker::PhantomData,
     ops::Deref,
@@ -60,14 +61,26 @@ impl<T> Writer<T> {
         F: FnOnce(T) -> Fut,
         Fut: Future<Output = (T, R)>,
     {
+        let Ok(result) = self
+            .try_mutate(|db| async move { Ok::<_, Infallible>(mutation(db).await) })
+            .await;
+        result
+    }
+
+    /// An interrupted mutation leaves the cell empty and closes every reader.
+    pub(super) async fn try_mutate<F, Fut, R, E>(self, mutation: F) -> Result<(Self, R), E>
+    where
+        F: FnOnce(T) -> Fut,
+        Fut: Future<Output = Result<(T, R), E>>,
+    {
         let mut slot = self.write().await;
         let db = slot
             .take()
             .expect("the writer must find its database in the cell");
-        let (db, result) = mutation(db).await;
+        let (db, result) = mutation(db).await?;
         *slot = Some(db);
         drop(slot);
-        (self, result)
+        Ok((self, result))
     }
 
     /// Wait for exclusive access to the cell, recording lock-wait time.

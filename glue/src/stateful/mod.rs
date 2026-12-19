@@ -135,9 +135,10 @@
 //! [`Application::propose`]. It also panics if a finalized block skips a height, names the wrong
 //! parent, conflicts with the tip at the same height or fails to reproduce its committed state.
 //!
-//! State sync, storage and metadata failures are fatal, as is a missing block during local
-//! recovery. If marshal stops before confirming a state sync floor, the actor exits with the plan
-//! still in progress. See [database failures](db#failures).
+//! State sync, storage and metadata failures are fatal even during shutdown. A missing block
+//! during local recovery is also fatal. If the runtime interrupts a storage call, the actor stops
+//! without acknowledging, answering or publishing its result. If marshal stops before confirming
+//! a state sync floor, the plan stays in progress. See [database failures](db#failures).
 //!
 //! # Compatibility
 //!
@@ -154,7 +155,7 @@ use commonware_consensus::{
     types::Epoch,
 };
 use commonware_cryptography::certificate::{ScopeCfg, Verifier};
-use commonware_storage::{merkle::Family, qmdb};
+use commonware_storage::{merkle::Family, qmdb, settle::StorageError};
 use db::DatabaseSet;
 use std::future::Future;
 use thiserror::Error;
@@ -170,16 +171,19 @@ pub(crate) mod tests;
 
 /// Why an [`Application`] call failed to execute a block.
 ///
-/// Outside shutdown, any error while reconstructing a finalized block is fatal. The table covers
-/// [`process`](Application::process) on candidates and [`prepare`](Application::prepare) or
-/// [`propose`](Application::propose) on proposals.
+/// The table covers [`process`](Application::process) on candidates and finalized blocks, and
+/// [`prepare`](Application::prepare) or [`propose`](Application::propose) on proposals.
 ///
-/// | Error | Candidate | Proposal |
-/// | --- | --- | --- |
-/// | [`Stale`](Self::Stale) | Reject the discarded branch | Decline |
-/// | [`Invalid`](Self::Invalid) | Same as [`None`] | Decline |
-/// | [`Closed`](Self::Closed) | Leave unanswered | Leave unanswered |
-/// | [`Fatal`](Self::Fatal) | Panic | Panic |
+/// | Error | Candidate | Proposal | Finalized |
+/// | --- | --- | --- | --- |
+/// | [`Stale`](Self::Stale) | Reject the discarded branch | Decline | Panic |
+/// | [`Invalid`](Self::Invalid) | Same as [`None`] | Decline | Panic |
+/// | [`Closed`](Self::Closed) | Leave unanswered | Leave unanswered | Leave unapplied |
+/// | [`Fatal`](Self::Fatal) | Panic | Panic | Panic |
+///
+/// [`Fatal`](Self::Fatal) panics whether or not the actor is stopping. Report a storage call
+/// that the runtime interrupted as [`Closed`](Self::Closed), as the [`From`] conversion for QMDB
+/// errors does.
 #[derive(Debug, Error)]
 pub enum ExecutionError {
     /// The batch's ancestry no longer supports the read or seal. A competing finalization can
@@ -188,7 +192,8 @@ pub enum ExecutionError {
     #[error("stale execution: batch ancestry is no longer available")]
     Stale,
 
-    /// A read found that the database had closed (see [`db::Closed`]).
+    /// A read found that the database had closed (see [`db::Closed`]), or the runtime interrupted
+    /// a storage call as it stopped (see [database failures](db#failures)).
     #[error("closed: the database is gone")]
     Closed,
 
@@ -201,6 +206,12 @@ pub enum ExecutionError {
     /// Any other storage failure.
     #[error("storage failure: {0}")]
     Fatal(String),
+}
+
+impl StorageError for ExecutionError {
+    fn is_closed_or_aborted(&self) -> bool {
+        matches!(self, Self::Closed)
+    }
 }
 
 impl From<db::Closed> for ExecutionError {
@@ -221,6 +232,7 @@ impl<F: Family> From<db::qmdb::BatchError<F>> for ExecutionError {
 impl<F: Family> From<qmdb::Error<F>> for ExecutionError {
     fn from(err: qmdb::Error<F>) -> Self {
         match err {
+            err if err.is_closed_or_aborted() => Self::Closed,
             qmdb::Error::StaleRead | qmdb::Error::StaleBatch => Self::Stale,
             qmdb::Error::FloorRegressed(..)
             | qmdb::Error::FloorBeyondCommit(..)
@@ -406,8 +418,7 @@ pub trait Application<E>: Clone + Send + 'static {
     ///
     /// For a [`Finality::Finalized`] block, honest voters already accepted the block as a
     /// candidate, so checks that do not affect the resulting state may be skipped. The block must
-    /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic
-    /// unless it is stopping.
+    /// still produce its state, and [`None`] or mismatched sync targets make [`Stateful`] panic.
     ///
     /// Processing may await I/O but must finish without depending on a later finalization, even
     /// through ancestry reads. Finalizing this block waits for the call and reuses its result. A

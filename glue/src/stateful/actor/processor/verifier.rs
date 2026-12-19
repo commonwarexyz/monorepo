@@ -7,9 +7,7 @@
 //!                      shared by digest
 //! ```
 
-use super::{
-    Application, BuildFailure, Execution, PrepareBatchesError, ReplayPath, fail_unless_stopped,
-};
+use super::{Application, BuildFailure, Execution, PrepareBatchesError, ReplayPath};
 use crate::stateful::{ExecutionError, Input, actor::core::Proposal};
 use commonware_consensus::{
     Block, CertifiableBlock, Handoff, Heightable, Roundable,
@@ -26,6 +24,7 @@ use commonware_runtime::{
     Clock, Error, Spawner,
     telemetry::{metrics::histogram::Timer, traces::TracedExt as _},
 };
+use commonware_storage::settle::settle;
 use commonware_utils::Array;
 use futures::{FutureExt as _, StreamExt};
 use std::{
@@ -309,13 +308,13 @@ where
     ///
     /// - [`PrepareBatchesError::Stale`] indicates that finalization invalidated the fork.
     /// - [`PrepareBatchesError::Invalid`] reports an invalid execution.
-    /// - [`PrepareBatchesError::Closed`] ends the request if a database closes or the child is
-    ///   interrupted.
+    /// - [`PrepareBatchesError::Closed`] ends the request if a database closes, the runtime
+    ///   interrupts a storage call, or the child is interrupted.
     ///
     /// # Panics
     ///
-    /// Panics if the application panics, returns a fatal error during normal operation, or builds a
-    /// block with the wrong parent, round or state commitments.
+    /// Panics if the application panics, returns a fatal error, or builds a block with the wrong
+    /// parent, round or state commitments.
     pub(in crate::stateful::actor) async fn build<T: Strategy>(
         self,
         context: E,
@@ -414,12 +413,11 @@ where
                 debug!(?parent, reason, "proposal declined: invalid execution");
                 return Err(PrepareBatchesError::Invalid);
             }
-            Err(ExecutionError::Closed) => {
+            Err(err) => {
+                // Only a closed database or a shutdown returns.
+                let _ = settle(Err::<(), _>(err), "build failed");
                 debug!(?parent, "proposal abandoned: databases are closed");
                 return Err(PrepareBatchesError::Closed);
-            }
-            Err(err @ ExecutionError::Fatal(_)) => {
-                fail_unless_stopped(context.stopped(), format!("build failed: {err}")).await
             }
         };
 

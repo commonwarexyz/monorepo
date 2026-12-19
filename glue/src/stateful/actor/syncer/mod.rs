@@ -20,6 +20,7 @@ use commonware_cryptography::{
     certificate::{ScopeCfg, Verifier},
 };
 use commonware_runtime::BufMut;
+use commonware_storage::settle::Shutdown;
 use commonware_utils::Array;
 
 mod actor;
@@ -142,8 +143,9 @@ where
     let selected = match floor.processed() {
         Some(processed) if floor.cutoff().covers(finalization.round()) => match processed {
             Processed::Block(height) => marshal
-                .get_block(Identifier::Height(height.next()))
+                .try_get_block(Identifier::Height(height.next()))
                 .await
+                .ok()?
                 .filter(|block| V::commitment(block) == commitment),
             Processed::Absent(_) => None,
         },
@@ -174,20 +176,20 @@ where
 ///
 /// A crash can leave databases ahead of that block or at different checkpoints. Each database is
 /// opened at the targets of that block, discarding any suffix beyond them, and the set is returned
-/// with that block as its anchor. Panics if marshal cannot return that block or a database cannot
-/// be opened at its target (for example, because corruption or excessive pruning lost it).
+/// with that block as its anchor. A dropped reply stops recovery. A confirmed missing block or
+/// a database that cannot open at its target is fatal.
 pub(crate) async fn open<E, A, V, N>(
     context: E,
     marshal: &MarshalMailbox<A::Verifier, V, N>,
     db_config: <A::Databases as DatabaseSet<E>>::Config,
     completed: Option<Height>,
-) -> Artifact<E, A>
+) -> Result<Artifact<E, A>, Shutdown>
 where
     A: Application<E>,
     V: Variant<ApplicationBlock = A::Block>,
     N: Array,
 {
-    let anchor = marshal.get_anchor().await;
+    let anchor = marshal.try_get_anchor().await.map_err(|_| Shutdown)?;
     let height = completed
         .into_iter()
         .chain(anchor.as_ref().map(|(processed, _)| processed.height()))
@@ -200,18 +202,19 @@ where
     } else {
         V::into_shared(
             marshal
-                .get_block(Identifier::Height(height))
+                .try_get_block(Identifier::Height(height))
                 .await
+                .map_err(|_| Shutdown)?
                 .expect("marshal must return completed state sync block"),
         )
     };
 
     let processed_targets = A::sync_targets(block.inner());
-    let databases = A::Databases::init(context, db_config, Some(processed_targets)).await;
-    Artifact {
+    let databases = A::Databases::init(context, db_config, Some(processed_targets)).await?;
+    Ok(Artifact {
         databases,
         anchor: Anchor::from_block(&block),
-    }
+    })
 }
 
 #[cfg(all(test, feature = "arbitrary"))]

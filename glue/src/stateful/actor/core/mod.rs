@@ -29,7 +29,7 @@ use commonware_parallel::Strategy;
 use commonware_runtime::{
     ContextCell, Error as RuntimeError, Handle, Spawner, spawn_cell, telemetry::metrics::GaugeExt,
 };
-use commonware_storage::Context;
+use commonware_storage::{Context, settle::Shutdown};
 use commonware_utils::{Array, channel::oneshot};
 use futures::join;
 use rand_core::Rng;
@@ -43,12 +43,14 @@ mod processing;
 mod syncing;
 mod verifications;
 
-/// Awaits `operation` unless `context` stops first, in which case it returns [`None`] and drops
-/// the operation.
-async fn until_stopped<T>(context: &impl Spawner, operation: impl Future<Output = T>) -> Option<T> {
+/// A stop signal or an interrupted storage call ends the operation without progress.
+async fn until_stopped<T>(
+    context: &impl Spawner,
+    operation: impl Future<Output = Result<T, Shutdown>>,
+) -> Option<T> {
     select! {
         _ = context.stopped() => None,
-        output = operation => Some(output),
+        output = operation => output.ok(),
     }
 }
 
@@ -440,7 +442,9 @@ mod tests {
             true,
         )
         .await;
-        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ()).await;
+        let plan = SyncPlan::init(context.child("plan"), "stateful-handoff-stateful", ())
+            .await
+            .unwrap();
         let publication_context = context.child("publication");
         let (stateful, mailbox) = Stateful::new(
             context.child("stateful"),
@@ -538,7 +542,8 @@ mod tests {
                 "startup-serve-stateful".to_string(),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let publication_context = context.child("publication");
             let (snapshot_publisher, snapshot_subscriber) = Publisher::new(&publication_context);
             let (stateful, _mailbox) = Stateful::new(
@@ -594,7 +599,8 @@ mod tests {
                 "pending-floor-stateful".to_string(),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
@@ -604,7 +610,7 @@ mod tests {
                     provider: (),
                     marshal: (marshal.mailbox, marshal.floor),
                     mailbox_size: NZUsize!(8),
-                    plan: plan.set_floor(finalization).await,
+                    plan: plan.set_floor(finalization).await.unwrap(),
                     resolvers: (),
                     snapshot_publisher: Publisher::new(&publication_context).0,
                     sync_config: SyncEngineConfig {
@@ -654,8 +660,9 @@ mod tests {
             .await;
 
             let (startup_started, startup_release) = TestDb::gate_next_snapshot();
-            let plan =
-                SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ()).await;
+            let plan = SyncPlan::init(context.child("plan"), format!("{prefix}-stateful"), ())
+                .await
+                .unwrap();
             let publication_context = context.child("publication");
             let (stateful, mut mailbox) = Stateful::new(
                 context.child("stateful"),
