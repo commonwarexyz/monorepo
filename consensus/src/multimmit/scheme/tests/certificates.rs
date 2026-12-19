@@ -473,7 +473,7 @@ fn certificate_assembly_is_canonical<S: Suite>() {
             let expected = vqc.get_or_insert_with(|| certificate.clone());
             assert_eq!(
                 &certificate, expected,
-                "V-QC assembly depends on message order"
+                "V-QC assembly depends on message order or verification mode"
             );
         }
     }
@@ -488,15 +488,26 @@ fn certificate_assembly_is_canonical<S: Suite>() {
     let votes = fixture.quorum_votes(&leader);
     let mut lqc = None;
     for votes in orders(&votes) {
-        let certificate = fixture
-            .verifier
-            .assemble_lqc::<_, Sha256, _>(&mut test_rng(), leader.clone(), &votes, &Sequential)
-            .unwrap();
-        let expected = lqc.get_or_insert_with(|| certificate.clone());
-        assert_eq!(
-            &certificate, expected,
-            "L-QC assembly depends on vote order"
-        );
+        for verification in [
+            SignatureVerification::Checked,
+            SignatureVerification::Preverified,
+        ] {
+            let certificate = fixture
+                .verifier
+                .assemble_lqc_with::<_, Sha256, _>(
+                    &mut test_rng(),
+                    leader.clone(),
+                    &votes,
+                    verification,
+                    &Sequential,
+                )
+                .unwrap();
+            let expected = lqc.get_or_insert_with(|| certificate.clone());
+            assert_eq!(
+                &certificate, expected,
+                "L-QC assembly depends on vote order or verification mode"
+            );
+        }
     }
     // Signers assemble the same canonical certificate as the verifier.
     assert_eq!(

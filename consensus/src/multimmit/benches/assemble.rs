@@ -102,7 +102,7 @@ fn register<S: Suite>(c: &mut Criterion, variant: &str) {
             },
         );
 
-        // Stages inside one assembly, so a total can be attributed rather than guessed.
+        // Measure individual costs, including transcript encoding for checked assembly.
         c.bench_function(
             &format!(
                 "{}/variant={variant} stage=tally n={participants}",
