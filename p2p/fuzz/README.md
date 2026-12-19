@@ -14,9 +14,15 @@ Fuzz targets for the `commonware-p2p` crate, built with `cargo-fuzz`.
 ## Host targets
 
 `lookup_hosts` and `discovery_hosts` decode the same operations as `lookup` and `discovery`
-(send, receive, register a peer set, block a peer). Each peer runs on its own host of the
-deterministic runtime (`Runner::orchestrate`), with its own IP address, so connection limits
+(send, receive, register a peer set, block a peer, rotate keys). Each peer runs on its own host of
+the deterministic runtime (`Runner::orchestrate`), with its own IP address, so connection limits
 that apply per IP address apply per peer.
+
+Key rotation runs as in `lookup` and `discovery`: each peer holds three keys, and `RotateKeys`
+registers a set under a SAKE V2 entry that gives each member one of them, at every running peer
+that does not lag, then may wait for linked peers to move to the new keys. A machine that is down
+does not learn the set, and a restarted machine starts again from the sets of its configuration.
+So the fault plan also crashes, cuts and throttles links while peers replace them.
 
 The last bytes of the input give a fault plan of up to six events: crash a machine, restart it
 on the same or a new port, partition and heal two machines, take a machine offline and back,
@@ -33,11 +39,17 @@ Two checks judge each run:
 
 - `INTEGRITY`: every received message was accepted for its receiver by its sender, in order for
   each pair of peers. A message may be lost. A message that reached a peer before its sender
-  crashed is still expected.
+  crashed is still expected. From the first key rotation that a running peer learns on, a
+  replacement link delivers beside the old one, so each message may arrive at most once, in any
+  order. A nonempty message starts with as many low bytes of a run sequence number as fit, and
+  at most one message of a run is empty, so no two messages are equal.
 - `RECONNECT`: in each round, every pair judged in it delivers a fresh message in each direction
   within a bound derived from the peers' configuration. Every pair is judged except a pair in
   which one peer blocked the other and, in `discovery`, a pair with a peer that blocked or was
-  blocked by the bootstrapper.
+  blocked by the bootstrapper. The sets of the first round evict every set a rotation
+  registered, so the peers close the links under rotated keys and connect again under the keys
+  of the rounds. That round sends its first probe after one probe interval, when those links
+  are closed.
 
 ## Running
 

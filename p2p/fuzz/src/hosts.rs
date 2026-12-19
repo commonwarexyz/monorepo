@@ -4,7 +4,8 @@
 //! Each peer runs on its own host of [deterministic::Runner::orchestrate], with its own IP
 //! address, sockets and tasks, so the per-IP handshake quota applies per peer, as between real
 //! machines. The input is the crate's [BaseInput] (the same operations, seed and peer count) plus
-//! a [FaultPlan] drawn from the input tail. The plan crashes and restarts machines (on the same
+//! a [FaultPlan] drawn from the input tail. `RotateKeys` runs as in those targets, at every
+//! running peer that does not lag. The plan crashes and restarts machines (on the same
 //! or a new port), partitions and heals pairs, takes machines offline, fails or blackholes one
 //! direction of a link, and caps bandwidth. After the last operation, one heal lifts every fault
 //! and restarts every machine that is down. Then the peers register peer sets in rounds that give
@@ -16,9 +17,11 @@
 //! Two oracles judge the run:
 //!
 //! - `INTEGRITY`: every message a peer receives was accepted for it by its sender, in order per
-//!   pair; messages before it may have been lost. Expectations are kept when a machine crashes:
-//!   a message already in a survivor's mailbox stays there, and a crash discards the bytes in
-//!   flight on the crashed machine's connections at both ends.
+//!   pair; messages before it may have been lost. From the first `RotateKeys` that a running
+//!   peer learns on, a replacement link delivers beside the old one, so each accepted message
+//!   arrives at most once, in any order. Expectations are kept when a machine crashes: a message already in a survivor's
+//!   mailbox stays there, and a crash discards the bytes in flight on the crashed machine's
+//!   connections at both ends.
 //! - `RECONNECT`: in each round, every pair judged in it delivers a fresh message in each
 //!   direction within a bound derived from the peers' configuration
 //!   ([HostScheme::reconnect_bound]). Every pair is judged, except a pair in which one peer
@@ -26,9 +29,9 @@
 //!   bootstrapper.
 
 use crate::{
-    Discovery, FuzzInput as BaseInput, Lookup, MAX_INDEX, MAX_MSG_SIZE, MAX_SLEEP_DURATION_MS,
-    NetworkOperation, NetworkScheme, PeerCtx, PeerId, PeerInfo, PeerNetwork, TRACKED_PEER_SETS,
-    Topology, handshake, legacy,
+    Discovery, FuzzInput as BaseInput, KEYS, Lookup, MAX_INDEX, MAX_MSG_SIZE,
+    MAX_SLEEP_DURATION_MS, NetworkOperation, NetworkScheme, PeerCtx, PeerId, PeerInfo, PeerNetwork,
+    SEQUENCE_SIZE, SETTLE, TRACKED_PEER_SETS, Topology, handshake, legacy, selected,
 };
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_codec::codec::FixedSize;
@@ -85,9 +88,11 @@ const BANDWIDTH_CAPS: [Option<usize>; 4] =
 /// Port of every peer before it moves; a move adds one.
 const BASE_PORT: u16 = 63000;
 
-/// Index of the first peer set the rounds after the heal register: above every index that setup
-/// or a `RegisterPeers` operation uses.
-const FINAL_INDEX: u64 = {
+/// Index of the first fresh peer set: above every index that setup, or a `RegisterPeers` operation
+/// before the first `RotateKeys`, uses. A tracker accepts only an index above every one it
+/// registered, so rotations, later `RegisterPeers` operations and the rounds after the heal take
+/// fresh indices, as in the `lookup` and `discovery` targets.
+const FIRST_FRESH_INDEX: u64 = {
     let sets = 2 * TRACKED_PEER_SETS.get() as u64;
     let registered = MAX_INDEX as u64;
     if sets > registered { sets } else { registered }
@@ -361,7 +366,7 @@ impl HostScheme for Lookup {
     fn reconnect_bound(peers: usize) -> Duration {
         // The configuration `Lookup::create_network` starts from; it overrides no timing.
         let config = lookup::Config::recommended(
-            handshake(&bound_key()),
+            handshake(&bound_key(), KEYS),
             b"fuzz_namespace",
             bound_address(),
             NZUsize!(peers),
@@ -423,7 +428,7 @@ impl HostScheme for Discovery {
     fn reconnect_bound(peers: usize) -> Duration {
         // The configuration `Discovery::create_network` starts from; it overrides no timing.
         let config = discovery::Config::recommended(
-            handshake(&bound_key()),
+            handshake(&bound_key(), KEYS),
             b"fuzz_namespace",
             bound_address(),
             bound_address(),
@@ -485,6 +490,8 @@ pub struct Expectations {
     queues: HashMap<(PeerId, PeerId), VecDeque<Expected>>,
     /// Receivers with at least one queued message, ascending.
     pending: BTreeSet<PeerId>,
+    /// Whether messages of a pair may arrive in any order ([Self::reorder]).
+    any_order: bool,
 }
 
 impl Expectations {
@@ -501,8 +508,13 @@ impl Expectations {
         self.pending.insert(to);
     }
 
-    /// Takes the queued entry that a message `to` received from `from` matches, with every
-    /// entry before it (those messages were lost).
+    /// Lets the messages of every pair arrive in any order from now on, each at most once.
+    pub const fn reorder(&mut self) {
+        self.any_order = true;
+    }
+
+    /// Takes the queued entry that a message `to` received from `from` matches. In order, every
+    /// entry before it goes too (those messages were lost); after [Self::reorder], only the entry.
     pub fn deliver(
         &mut self,
         to: PeerId,
@@ -514,10 +526,12 @@ impl Expectations {
             .iter()
             .position(|entry| entry.message == *message)
             .ok_or(Violation::NotQueued)?;
-        let entry = queue
-            .drain(..=position)
-            .last()
-            .expect("position is in range");
+        let entry = if self.any_order {
+            queue.remove(position)
+        } else {
+            queue.drain(..=position).last()
+        }
+        .expect("position is in range");
         if queue.is_empty() {
             self.queues.remove(&(to, from));
             if !self.queues.keys().any(|&(receiver, _)| receiver == to) {
@@ -560,6 +574,17 @@ pub fn judged_pairs(
         .collect()
 }
 
+/// The peers that learn a key rotation: each running peer whose `lagging` bit is clear.
+/// `running` holds one entry per peer, in order.
+fn learners(running: impl IntoIterator<Item = bool>, lagging: u8) -> Vec<usize> {
+    running
+        .into_iter()
+        .enumerate()
+        .filter(|&(id, running)| running && lagging & (1 << id) == 0)
+        .map(|(id, _)| id)
+        .collect()
+}
+
 /// Splits `peers` into those numbered up to `last` and those above it.
 fn split_at(last: PeerId, peers: usize) -> (Vec<PeerId>, Vec<PeerId>) {
     let all = (0..peers).map(|peer| peer as PeerId);
@@ -593,6 +618,8 @@ pub struct Report {
     pub restarts: usize,
     /// Restarts on a new port.
     pub moves: usize,
+    /// `RotateKeys` operations run.
+    pub rotations: usize,
     /// Messages read and matched.
     pub delivered: usize,
     /// Messages read after their sender crashed, accepted before the crash.
@@ -653,8 +680,14 @@ struct Cluster<N: HostScheme> {
     expected: Expectations,
     blocks: BTreeSet<(PeerId, PeerId)>,
     faults: Faults,
-    /// The index of the next peer set a round registers.
+    /// The next fresh index ([FIRST_FRESH_INDEX]).
     next_index: u64,
+    /// Whether a `RotateKeys` operation ran.
+    rotated: bool,
+    /// Sequence number of the next payload ([Self::payload]).
+    sequence: u32,
+    /// Whether an operation sent an empty message.
+    empty_sent: bool,
     report: Report,
     plant: Plant,
 }
@@ -691,7 +724,10 @@ impl<N: HostScheme> Cluster<N> {
             expected: Expectations::default(),
             blocks: BTreeSet::new(),
             faults: Faults::default(),
-            next_index: FINAL_INDEX,
+            next_index: FIRST_FRESH_INDEX,
+            rotated: false,
+            sequence: 0,
+            empty_sent: false,
             report: Report::default(),
             plant,
         };
@@ -759,6 +795,18 @@ impl<N: HostScheme> Cluster<N> {
         }
         self.report.restarts += 1;
         self.start(id, context).await;
+    }
+
+    /// A payload of `size` bytes: as many low bytes of the run's next sequence number as it holds,
+    /// then random bytes. Operations send fewer than 256 messages, at most one of them empty,
+    /// before any probe, so no two messages of a run are equal.
+    fn payload(&mut self, size: usize) -> IoBuf {
+        let mut bytes = vec![0u8; size];
+        let prefix = size.min(SEQUENCE_SIZE);
+        bytes[..prefix].copy_from_slice(&self.sequence.to_le_bytes()[..prefix]);
+        self.sequence = self.sequence.wrapping_add(1);
+        self.world.fill(&mut bytes[prefix..]);
+        IoBuf::from(bytes)
     }
 
     /// Sends `message` from `from`; queues it for every accepted recipient. Returns how many
@@ -852,10 +900,12 @@ impl<N: HostScheme> Cluster<N> {
                 if self.machines[from].network.is_none() {
                     return;
                 }
-                let msg_size = msg_size.clamp(0, MAX_MSG_SIZE as usize - Channel::SIZE);
-                let mut bytes = vec![0u8; msg_size];
-                self.world.fill(&mut bytes[..]);
-                let message = IoBuf::from(bytes);
+                let mut msg_size = msg_size.clamp(0, MAX_MSG_SIZE as usize - Channel::SIZE);
+                if msg_size == 0 {
+                    msg_size = usize::from(self.empty_sent);
+                    self.empty_sent = true;
+                }
+                let message = self.payload(msg_size);
 
                 let mut available: Vec<_> = (0..peers).filter(|&id| id != from).collect();
                 available.shuffle(&mut self.world);
@@ -885,7 +935,13 @@ impl<N: HostScheme> Cluster<N> {
                 if self.machines[id].network.is_none() {
                     return;
                 }
-                let index = index % MAX_INDEX;
+                let index = if self.rotated {
+                    let index = self.next_index + u64::from(index % MAX_INDEX);
+                    self.next_index = index + 1;
+                    index
+                } else {
+                    u64::from(index % MAX_INDEX)
+                };
                 let size = (peer_set_size as usize).clamp(1, peers);
                 let mut members = BTreeSet::new();
                 for _ in 0..size {
@@ -894,7 +950,7 @@ impl<N: HostScheme> Cluster<N> {
                 let members: Vec<_> = members.into_iter().collect();
                 let topo = self.topology();
                 let network = self.machines[id].network.as_mut().expect("peer runs");
-                N::register_peers(&mut network.oracle, index as u64, &topo, &members).await;
+                N::register_peers(&mut network.oracle, index, &topo, &members).await;
             }
             NetworkOperation::BlockPeer {
                 peer_idx,
@@ -908,6 +964,52 @@ impl<N: HostScheme> Cluster<N> {
                 #[allow(clippy::disallowed_methods, reason = "fuzz harness without tracing")]
                 network.oracle.block(self.peers[blocked].public_key.clone());
                 self.blocks.insert((blocker as PeerId, blocked as PeerId));
+            }
+            NetworkOperation::RotateKeys {
+                gap,
+                peer_set_size,
+                scheme,
+                keys,
+                lagging,
+                settle,
+            } => {
+                // Each rotation takes a fresh index shared by every peer that learns the set.
+                let index = self.next_index + u64::from(gap % MAX_INDEX);
+                self.next_index = index + 1;
+                let size = (peer_set_size as usize).clamp(1, peers);
+                let mut ids = BTreeSet::new();
+                for _ in 0..size {
+                    ids.insert((self.world.random::<u64>() as usize % peers) as PeerId);
+                }
+                let topo = self.topology();
+                let members: Vec<_> = ids
+                    .into_iter()
+                    .map(|id| (id, selected(&topo, id, keys)))
+                    .collect();
+                self.rotated = true;
+                self.report.rotations += 1;
+
+                // Order per pair holds until some running peer learns a rotation, as only then
+                // can a replacement link form.
+                let running = self
+                    .machines
+                    .iter()
+                    .map(|machine| machine.network.is_some());
+                let learning = learners(running, lagging);
+                if learning.is_empty() {
+                    return;
+                }
+                self.expected.reorder();
+                for id in learning {
+                    let network = self.machines[id]
+                        .network
+                        .as_mut()
+                        .expect("a learner is running");
+                    N::rotate_keys(&mut network.oracle, index, &topo, &members, scheme).await;
+                }
+                if settle {
+                    self.world.sleep(SETTLE).await;
+                }
             }
         }
     }
@@ -1041,14 +1143,13 @@ impl<N: HostScheme> Cluster<N> {
             if targets.is_empty() {
                 continue;
             }
-            let mut payload = vec![0u8; PROBE_BYTES];
-            self.world.fill(&mut payload[..]);
+            let payload = self.payload(PROBE_BYTES);
             let recipients = if targets.len() == 1 {
                 Recipients::One(targets[0].clone())
             } else {
                 Recipients::Some(targets)
             };
-            self.submit(from, recipients, IoBuf::from(payload), true);
+            self.submit(from, recipients, payload, true);
         }
     }
 
@@ -1061,6 +1162,11 @@ impl<N: HostScheme> Cluster<N> {
         let judged = judged_pairs(peers, &self.blocks, N::BOOTSTRAPPED);
         self.report.judged_pairs = judged.len();
         let mut closed = BTreeSet::new();
+        // The first round's sets evict every set a rotation registered. A tracker then closes
+        // each link under a suite that no set registers any more, a few actor steps later. That
+        // round probes first after one probe interval, so no probe passes on such a link, and a
+        // pair that delivered a probe stays connected for the later rounds.
+        let mut evicting = self.rotated;
         for round in 0..N::rounds(peers) {
             let mut pending: BTreeSet<_> = judged
                 .iter()
@@ -1075,6 +1181,9 @@ impl<N: HostScheme> Cluster<N> {
             let started = self.world.current();
             let deadline = started + bound;
             let mut next_probe = started;
+            if std::mem::take(&mut evicting) {
+                next_probe += PROBE_INTERVAL;
+            }
             while let Some(&(from, to)) = pending.first() {
                 let now = self.world.current();
                 assert!(
@@ -1265,6 +1374,34 @@ mod tests {
     }
 
     #[test]
+    fn integrity_after_reorder_takes_each_message_once_in_any_order() {
+        let mut expected = Expectations::default();
+        for byte in 1..=3 {
+            expected.expect(1, 0, message(byte), 0, false);
+        }
+        expected.reorder();
+        expected.deliver(1, 0, &message(3)).unwrap();
+        expected.deliver(1, 0, &message(1)).unwrap();
+        assert_eq!(
+            expected.deliver(1, 0, &message(3)),
+            Err(Violation::NotQueued)
+        );
+        expected.deliver(1, 0, &message(2)).unwrap();
+        assert!(expected.receivers().is_empty());
+        assert_eq!(expected.deliver(1, 0, &message(2)), Err(Violation::NoQueue));
+    }
+
+    #[test]
+    fn rotation_reaches_running_peers_that_do_not_lag() {
+        // Peer 3 is down and the others lag: nobody learns the set, so order per pair holds.
+        assert!(learners([true, true, true, false], 0b0111).is_empty());
+        assert!(learners([true; 4], u8::MAX).is_empty());
+        assert_eq!(learners([true, true, true, false], 0), vec![0, 1, 2]);
+        assert_eq!(learners([true, false, true, true], 0b0100), vec![0, 3]);
+        assert_eq!(learners([true; 8], 0b1000_0000), vec![0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
     fn integrity_keeps_pairs_apart_and_marks_probes() {
         let mut expected = Expectations::default();
         expected.expect(1, 0, message(1), 0, false);
@@ -1383,6 +1520,56 @@ mod tests {
         }
     }
 
+    /// Two rotations, one with a lagging peer and a settle, around sends, receives and a late
+    /// registration, with a peer restarted on a new port between them.
+    fn rotations() -> FuzzInput {
+        let rotate = |keys, lagging, settle| NetworkOperation::RotateKeys {
+            gap: 1,
+            peer_set_size: 4,
+            scheme: 1,
+            keys,
+            lagging,
+            settle,
+        };
+        let send = |from_idx, msg_size| NetworkOperation::SendMessage {
+            from_idx,
+            num_recipients: 3,
+            msg_size,
+        };
+        let operations = vec![
+            send(0, 8),
+            rotate(0b0110_0110, 0b0001, true),
+            send(1, 0),
+            NetworkOperation::ReceiveMessages,
+            NetworkOperation::RegisterPeers {
+                peer_idx: 2,
+                index: 3,
+                peer_set_size: 4,
+            },
+            rotate(0b1001, 0, false),
+            send(2, 2),
+            NetworkOperation::ReceiveMessages,
+        ];
+        let restart = FaultEvent {
+            at: 128,
+            fault: Fault::Restart {
+                peer: 1,
+                new_port: true,
+            },
+            delay: Duration::from_secs(1),
+        };
+        FuzzInput {
+            base: BaseInput {
+                seed: 4,
+                operations,
+                peers: 4,
+            },
+            plan: FaultPlan {
+                events: vec![restart],
+            },
+        }
+    }
+
     #[test]
     fn runs_repeat() {
         let faulty = [
@@ -1396,6 +1583,8 @@ mod tests {
                 run::<Discovery>(decode(data))
             );
         }
+        assert_eq!(run::<Lookup>(rotations()), run::<Lookup>(rotations()));
+        assert_eq!(run::<Discovery>(rotations()), run::<Discovery>(rotations()));
     }
 
     /// Data messages on channel 0 from peer `from` that peer `to`'s network received, read
