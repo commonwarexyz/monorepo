@@ -59,6 +59,7 @@ pub trait Hasher: crate::Hasher + Clone + Zeroize {
     ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<Self>;
 }
 
+/// The packet bytes are already hashed. Append the encoded byte count to close the packet.
 fn flush(hasher: &mut impl crate::Hasher, pending: u64, version: Version) {
     let mut buf = [0; MAX_U64_VARINT_SIZE];
     hasher.update(version.encode_length(pending, &mut buf));
@@ -247,6 +248,7 @@ impl<H: Hasher> Transcript<H> {
         Self::derive(StartTag::Resume, summary, version)
     }
 
+    /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
     fn derive(tag: StartTag, summary: Summary, version: Version) -> Self {
         Self {
             hasher: H::derive(tag as u8, &summary.hash),
@@ -255,6 +257,7 @@ impl<H: Hasher> Transcript<H> {
         }
     }
 
+    /// Close the current packet, even if empty, and reset the byte count for the next one.
     fn flush(&mut self) {
         flush(&mut self.hasher, self.pending, self.version);
         self.pending = 0;
@@ -894,11 +897,12 @@ mod test {
     #[cfg(feature = "arbitrary")]
     mod conformance {
         use super::*;
+        use crate::{Keccak256, Sha3_256};
         use commonware_codec::conformance::CodecConformance;
         use commonware_conformance::Conformance;
+        use core::marker::PhantomData;
 
-        #[allow(clippy::unused_async)]
-        async fn transcript_ops(seed: u64, version: Version) -> Vec<u8> {
+        fn transcript_ops<H: Hasher>(seed: u64, version: Version) -> Vec<u8> {
             let seed_bytes = seed.to_le_bytes();
             let namespace = seed_bytes[..(seed as usize % seed_bytes.len()) + 1].to_vec();
             let data: Vec<_> = (0..seed as usize % 256)
@@ -906,26 +910,26 @@ mod test {
                 .collect();
             let split = data.len() / 2;
 
-            let mut transcript = Transcript::<Blake3>::new(&namespace, version);
+            let mut transcript = Transcript::<H>::new(&namespace, version);
             transcript.append(&data[..split]);
             transcript.commit(&data[split..]);
 
             let mut log = transcript.summarize().encode().to_vec();
             log.extend(
-                Transcript::<Blake3>::new(&namespace, version)
+                Transcript::<H>::new(&namespace, version)
                     .commit(&data[..split])
                     .commit(&data[split..])
                     .summarize()
                     .encode(),
             );
             log.extend(
-                Transcript::<Blake3>::new(&namespace, version)
+                Transcript::<H>::new(&namespace, version)
                     .append(data.as_slice())
                     .commit([].as_slice())
                     .summarize()
                     .encode(),
             );
-            let resumed = Transcript::<Blake3>::resume(transcript.summarize(), version);
+            let resumed = Transcript::<H>::resume(transcript.summarize(), version);
             log.extend(resumed.summarize().encode());
             log.extend(transcript.fork(b"left").summarize().encode());
             log.extend(transcript.fork(b"right").summarize().encode());
@@ -993,7 +997,7 @@ mod test {
                 .encode(),
             );
 
-            let mut pending = Transcript::<Blake3>::new(&namespace, version);
+            let mut pending = Transcript::<H>::new(&namespace, version);
             pending.append(data.as_slice());
             let pending_summary = pending.summarize();
             log.extend(pending_summary.encode());
@@ -1012,25 +1016,29 @@ mod test {
             log
         }
 
-        struct TranscriptV0Ops;
+        struct TranscriptV0Ops<H = Blake3>(PhantomData<H>);
 
-        impl Conformance for TranscriptV0Ops {
+        impl<H: Hasher> Conformance for TranscriptV0Ops<H> {
             async fn commit(seed: u64) -> Vec<u8> {
-                transcript_ops(seed, V0_VERSION).await
+                transcript_ops::<H>(seed, V0_VERSION)
             }
         }
 
-        struct TranscriptV1Ops;
+        struct TranscriptV1Ops<H = Blake3>(PhantomData<H>);
 
-        impl Conformance for TranscriptV1Ops {
+        impl<H: Hasher> Conformance for TranscriptV1Ops<H> {
             async fn commit(seed: u64) -> Vec<u8> {
-                transcript_ops(seed, Version::V1).await
+                transcript_ops::<H>(seed, Version::V1)
             }
         }
 
         commonware_conformance::conformance_tests! {
             TranscriptV0Ops => 4096,
+            TranscriptV0Ops<Sha3_256> => 4096,
+            TranscriptV0Ops<Keccak256> => 4096,
             TranscriptV1Ops => 4096,
+            TranscriptV1Ops<Sha3_256> => 4096,
+            TranscriptV1Ops<Keccak256> => 4096,
             CodecConformance<Summary>,
         }
     }
