@@ -1445,10 +1445,10 @@ fn r14_workload_checks_safety_only_not_progress() {
     assert_eq!(floor_ledger.height(), 4);
     assert_eq!(floor_ledger.check_end(), Ok(()));
 
-    // A safety-only run (non-pinned term_length and isolated pre-GST partition) passes even
+    // A safety-only run (Vote handoff and isolated pre-GST partition) passes even
     // with an unreachable container target, proving the workload adds no progress check.
     let mut safety_only = decode::<RingDisrupterInput>(&FAST_DISRUPTER_BYTES);
-    safety_only.base.term_length = TermLength::new(NZU32!(2));
+    safety_only.base.handoff = Handoff::Vote(());
     safety_only.base.partition = Partition::Static(SetPartition::n4(14));
     safety_only.base.required_containers = 20;
     fuzz_marshal_standard_disrupter_ring::<SimplexCertificateMock>(safety_only);

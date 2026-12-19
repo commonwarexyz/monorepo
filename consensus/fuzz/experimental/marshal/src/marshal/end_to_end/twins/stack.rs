@@ -3,13 +3,14 @@
 
 use super::{
     super::{
-        ENGINE_CERTIFICATE, ENGINE_RESOLVER, ENGINE_VOTE,
+        ENGINE_CERTIFICATE, ENGINE_RESOLVER, ENGINE_VOTE, MAX_REQUIRED,
         app::{
             AlwaysAcceptBlockBuilderApp, ApplicationChoice, BlockContextRegistry, DeliveryReporter,
             FaultyConfig, NodeRole, SelectedBlockBuilderApp,
         },
         cache_pressure::{Pressure, PressureBuffer},
         invariants::Liveness,
+        runner::report_unmeasured,
     },
     B, Ctx, PublicKeyOf, SchemeOf,
 };
@@ -937,25 +938,75 @@ where
     engine.start(vote, certificate, resolver)
 }
 
-fn trailing_blocks<B, D, K>(application: &Application<B>, prefix_end: View) -> usize
+/// The progress of an honest node in a Twins wait: its blocks past the prefix
+/// and the highest height it has delivered.
+fn post_prefix_progress<B, D, K>(application: &Application<B>, prefix_end: View) -> (usize, u64)
 where
     B: CertifiableBlock<Context = SimplexContext<D, K>>,
     D: Digest,
     K: Array,
 {
-    application
-        .blocks()
+    let blocks = application.blocks();
+    let trailing = blocks
         .values()
         .filter(|block| block.context().round.view() > prefix_end)
-        .count()
+        .count();
+    let highest = blocks.keys().next_back().map_or(0, |height| height.get());
+    (trailing, highest)
+}
+
+/// Where a Twins wait stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PostPrefix {
+    /// Some honest node is not done yet.
+    Waiting,
+    /// Every honest node is done.
+    Reached,
+    /// Every honest node is done at the epoch ceiling without a block past the
+    /// prefix, so the run measured no post-prefix progress.
+    Unmeasured,
+}
+
+/// Where a Twins wait under `liveness` stands for the honest nodes' `(blocks
+/// past the prefix, highest delivered height)` in `progress`. A node is done
+/// once it has `required` blocks past the prefix. Under `Liveness::Checked`
+/// with `required <= MAX_REQUIRED`, a node is also done once it has delivered
+/// height [`MAX_REQUIRED`], the epoch's last: marshal then only re-proposes that
+/// block, so no later block can be delivered. Such a wait in which every node
+/// is done at the ceiling with no block past the prefix is unmeasured. A larger
+/// target is never capped, so it stays an impossible-target control.
+pub(crate) fn post_prefix(
+    progress: &[(usize, u64)],
+    required: usize,
+    liveness: Liveness,
+) -> PostPrefix {
+    let capped = liveness == Liveness::Checked && required as u64 <= MAX_REQUIRED;
+    let saturated = |highest: u64| capped && highest >= MAX_REQUIRED;
+    if !progress
+        .iter()
+        .all(|&(trailing, highest)| trailing >= required || saturated(highest))
+    {
+        return PostPrefix::Waiting;
+    }
+    if !progress.is_empty()
+        && progress
+            .iter()
+            .all(|&(trailing, highest)| trailing == 0 && saturated(highest))
+    {
+        return PostPrefix::Unmeasured;
+    }
+    PostPrefix::Reached
 }
 
 /// Waits for every honest node to deliver `required` blocks past the prefix,
 /// within [`MARSHAL_TWINS_LIVENESS_WINDOW`]; a window that closes short is a
 /// failure only under `Liveness::Checked`, and not when `excused` is set by
-/// then. The failure ([`progress::conclude`]) gives each honest node's blocks
-/// past the prefix at the start of the wait, the target and now, then the
-/// heights each has not acknowledged, its voter's current view and the stack.
+/// then. A checked wait counts a node at the epoch ceiling as done, and reports
+/// one that ends with every node there and no block past the prefix as
+/// unmeasured (see [`post_prefix`]). The failure ([`progress::conclude`])
+/// gives each honest node's blocks past the prefix at the start of the wait,
+/// the target and now, then the heights each has not acknowledged, its voter's
+/// current view and the stack.
 pub(crate) async fn wait_for_liveness<B, D, K>(
     context: &deterministic::Context,
     honest: &[(usize, Application<B>)],
@@ -974,7 +1025,7 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             .iter()
             .find(|(idx, _)| *idx == node)
             .map_or(0, |(_, application)| {
-                trailing_blocks(application, prefix_end) as u64
+                post_prefix_progress(application, prefix_end).0 as u64
             })
     };
     let watches: Vec<Watch> = honest
@@ -996,22 +1047,33 @@ pub(crate) async fn wait_for_liveness<B, D, K>(
             HealMode::Progress
         },
     };
-    let reached = select! {
-        _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => false,
-        _ = async {
+    let now = || {
+        honest
+            .iter()
+            .map(|(_, application)| post_prefix_progress(application, prefix_end))
+            .collect::<Vec<_>>()
+    };
+    let outcome = select! {
+        _ = context.sleep(MARSHAL_TWINS_LIVENESS_WINDOW) => PostPrefix::Waiting,
+        outcome = async {
             loop {
-                if honest
-                    .iter()
-                    .all(|(_, application)| {
-                        trailing_blocks(application, prefix_end) >= required
-                    })
-                {
-                    return;
+                let outcome = post_prefix(&now(), required, liveness);
+                if outcome != PostPrefix::Waiting {
+                    return outcome;
                 }
                 context.sleep(POLL).await;
             }
-        } => true,
+        } => outcome,
     };
+    if outcome == PostPrefix::Unmeasured {
+        let saturated: Vec<(usize, u64)> = honest
+            .iter()
+            .zip(now())
+            .map(|((idx, _), (_, highest))| (*idx, highest))
+            .collect();
+        report_unmeasured(&saturated);
+    }
+    let reached = outcome != PostPrefix::Waiting;
     progress::conclude(&phase, &watches, reached, past, |_| {
         if excused.is_some_and(|excused| excused.load(Ordering::Relaxed)) {
             return None;

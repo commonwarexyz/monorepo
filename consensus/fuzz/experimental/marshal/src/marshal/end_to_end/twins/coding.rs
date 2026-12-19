@@ -633,7 +633,8 @@ fn select_coding_stack(raw_bytes: &[u8]) -> (CodingStackSelection, Vec<u8>) {
 }
 
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3` Twins, general campaign.
-/// Liveness: checked under the pinned extensions, else safety only. App:
+/// Liveness: as the standard general campaign (see
+/// [`fuzz_marshal_standard_twins`](super::fuzz_marshal_standard_twins)). App:
 /// selected by fuzz input.
 ///
 /// Coding's consensus payload is a [`CommitmentOf`]. The secondary signs both an

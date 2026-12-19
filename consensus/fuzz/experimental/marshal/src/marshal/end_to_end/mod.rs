@@ -10,9 +10,12 @@
 //!
 //! The liveness check injects byzantine faults, then asserts that honest nodes keep making progress:
 //! every honest marshal delivers a target number of ordered finalized blocks
-//! (sampled within a single-epoch bound). It runs under the pinned extensions
-//! only; a sampled handoff, lookahead, term length, faulty application or height
-//! offset makes the run safety-only (see `invariants::Liveness`).
+//! (sampled within a single-epoch bound). It runs under `Wait` and `Stage`
+//! handoffs at any term length and lookahead; a `Vote` handoff, a faulty
+//! application on the disrupter targets, a forged height or a forged workload
+//! operation makes the run safety-only (see `invariants::Liveness`). A node
+//! at the epoch's last height counts as done; a check in which every node is
+//! there before it measures anything is reported as unmeasured.
 //!
 //! The certificate-poison target adds one byzantine backfill answer: the
 //! covering nullification one honest node fetches is replaced by a valid

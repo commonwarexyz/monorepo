@@ -978,9 +978,9 @@ where
 }
 
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, wrapper from the
-/// input's `marshal` field. Cluster: `N4F1C3` Twins, general campaign. Liveness: checked under
-/// the pinned extensions, else safety only. App: from fuzz input
-/// (always-accept or faulty).
+/// input's `marshal` field. Cluster: `N4F1C3` Twins, general campaign. Liveness: checked
+/// except under a `Vote` handoff. App: from fuzz input (always-accept or faulty;
+/// the faulty one acts only inside the scripted prefix).
 pub fn fuzz_marshal_standard_twins(input: MarshalTwinsInput) {
     let _ = run_standard_twins(input, None);
 }
@@ -1030,16 +1030,16 @@ where
 }
 
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, deferred. Cluster:
-/// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: checked under the pinned
-/// extensions, else safety only. App: fixed always-accept.
+/// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: as the general campaign.
+/// App: fixed always-accept.
 pub fn fuzz_marshal_standard_deferred_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
     input.marshal = MarshalMode::StandardDeferred;
     let _ = run_split_header_twins::<DeferredMarshal>(input, MarshalChoice::Deferred, None);
 }
 
 /// Crypto: `SimplexCertificateMock`. Marshal: standard, inline. Cluster:
-/// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: checked under the pinned
-/// extensions, else safety only. App: fixed always-accept.
+/// `N4F1C3` Twins, `SplitHeader` strategy. Liveness: as the general campaign.
+/// App: fixed always-accept.
 /// Inline certification structurally returns true, so this target covers the
 /// verify-side split-header invariant, not certification poisoning.
 pub fn fuzz_marshal_standard_inline_cert_mock_twins_split_header(mut input: MarshalTwinsInput) {
@@ -1311,6 +1311,70 @@ mod tests {
             rounds,
             ..pinned()
         }
+    }
+
+    /// A general Twins input, always-accepting, with a `Stage` handoff,
+    /// three-view terms and a lookahead of two.
+    fn stage_twins_input(trailing_blocks: u8) -> MarshalTwinsInput {
+        MarshalTwinsInput {
+            raw_bytes: vec![0, 0b11_0000],
+            trailing_blocks,
+            term_length: TermLength::new(commonware_utils::NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Stage(()),
+            ..pinned()
+        }
+    }
+
+    /// A `Stage` Twins run over multi-view terms with lookahead checks
+    /// post-prefix progress: more trailing blocks than an epoch holds fail it.
+    #[test]
+    #[should_panic(expected = "marshal Twins mutator made no post-prefix progress")]
+    fn stage_twins_stall_fails_liveness() {
+        let unreachable = u8::try_from(super::super::MAX_REQUIRED + 1).expect("an epoch fits u8");
+        let _ = run_standard_twins(stage_twins_input(unreachable), None);
+    }
+
+    /// A `Stage` Twins run over multi-view terms with lookahead passes.
+    #[test]
+    fn stage_twins_run_passes() {
+        let _ = run_standard_twins(stage_twins_input(1), None);
+    }
+
+    /// A checked Twins wait counts a node at the epoch ceiling as done and
+    /// reports a wait that ends with every node there and no block past the
+    /// prefix as unmeasured; a target past the epoch, or a safety-only wait,
+    /// is never capped.
+    #[test]
+    fn post_prefix_counts_the_epoch_ceiling_as_done() {
+        use stack::{PostPrefix, post_prefix};
+        let ceiling = super::super::MAX_REQUIRED;
+        let checked = Liveness::Checked;
+        for (progress, expected) in [
+            (vec![(3, 10), (4, 12), (3, ceiling)], PostPrefix::Reached),
+            (vec![(2, ceiling), (3, 10)], PostPrefix::Reached),
+            (vec![(0, ceiling), (1, ceiling)], PostPrefix::Reached),
+            (vec![(0, ceiling), (0, ceiling)], PostPrefix::Unmeasured),
+            (vec![(0, ceiling - 1), (3, 10)], PostPrefix::Waiting),
+            (vec![(0, ceiling), (2, 15)], PostPrefix::Waiting),
+            (Vec::new(), PostPrefix::Reached),
+        ] {
+            assert_eq!(post_prefix(&progress, 3, checked), expected, "{progress:?}");
+        }
+        let saturated = [(0, ceiling), (0, ceiling)];
+        let impossible = usize::try_from(ceiling + 1).expect("an epoch fits usize");
+        assert_eq!(
+            post_prefix(&saturated, impossible, checked),
+            PostPrefix::Waiting
+        );
+        assert_eq!(
+            post_prefix(&saturated, 3, Liveness::SafetyOnly),
+            PostPrefix::Waiting
+        );
+        assert_eq!(
+            post_prefix(&[(3, ceiling), (3, 5)], 3, Liveness::SafetyOnly),
+            PostPrefix::Reached
+        );
     }
 
     /// Each Twins entry builds the stack its input's `marshal` field names: the
