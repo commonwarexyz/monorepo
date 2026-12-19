@@ -152,6 +152,15 @@ impl<D: Copy + Eq + fmt::Display> Ledger<D> {
             })
     }
 
+    /// Every block the ledger holds, as its digest and the ring state after
+    /// it, from the lowest height up.
+    pub fn held_states(&self) -> Vec<(D, Ring)> {
+        self.held
+            .values()
+            .map(|held| (held.digest, held.ring))
+            .collect()
+    }
+
     /// The rule at a delivery of `block`.
     ///
     /// A block at a height the ledger holds must be the block held there
@@ -274,6 +283,24 @@ mod tests {
         assert!(ledger.check_end().is_ok());
         assert_eq!(ledger.floor_copy(&1).map(|copy| copy.ring), Some(after_one));
         assert_eq!(ledger.floor_copy(&9), None);
+    }
+
+    #[test]
+    fn held_states_returns_genesis_and_applied_blocks_in_order() {
+        let mut ledger = Ledger::new(6, 0u8);
+        assert_eq!(ledger.held_states(), vec![(0, Ring::first(6))]);
+        let mut expected = vec![(0, Ring::first(6))];
+        for (height, start) in [(1u64, 4usize), (2, 1), (3, 5)] {
+            let word = honest(&ledger, start);
+            ledger
+                .deliver(block(height, height as u8 * 10, word))
+                .unwrap();
+            expected.push((height as u8 * 10, ledger.ring()));
+        }
+        assert_eq!(ledger.deliver(block(2, 20, 0)), Ok(Outcome::Held));
+        assert_eq!(ledger.held_states(), expected);
+        let floor = Ledger::from_floor(ledger.floor_copy(&20).unwrap());
+        assert_eq!(floor.held_states(), vec![expected[2]]);
     }
 
     #[test]

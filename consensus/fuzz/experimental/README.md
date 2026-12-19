@@ -121,6 +121,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_actor_standard_store_cert_mock`
 - `exp_marshal_e2e_coding_app_cert_mock_twins`
 - `exp_marshal_e2e_coding_app_cert_mock_twins_ring`
+- `exp_marshal_e2e_coding_app_cert_mock_twins_ring_clog`
 - `exp_marshal_e2e_coding_cert_mock_compound`
 - `exp_marshal_e2e_coding_cert_mock_disrupter`
 - `exp_marshal_e2e_coding_cert_mock_disrupter_clog`
@@ -130,13 +131,16 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_standard_app_cert_mock_twins`
 - `exp_marshal_e2e_standard_app_cert_mock_twins_clog`
 - `exp_marshal_e2e_standard_app_cert_mock_twins_ring`
+- `exp_marshal_e2e_standard_app_cert_mock_twins_ring_clog`
 - `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination`
 - `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring`
+- `exp_marshal_e2e_standard_deferred_cert_mock_block_dissemination_ring_clog`
 - `exp_marshal_e2e_standard_deferred_cert_mock_compound`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_clog`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_crash`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring`
+- `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_ring_compound`
 - `exp_marshal_e2e_standard_deferred_cert_mock_disrupter_slow`
 - `exp_marshal_e2e_standard_deferred_cert_mock_gray_failure`
 - `exp_marshal_e2e_standard_deferred_cert_mock_poison`
@@ -145,6 +149,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter_crash`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring`
+- `exp_marshal_e2e_standard_inline_cert_mock_disrupter_ring_compound`
 - `exp_marshal_e2e_standard_inline_cert_mock_disrupter_slow`
 - `exp_marshal_e2e_standard_inline_cert_mock_twins_split_header`
 - `exp_marshal_scenario_standard_deferred_cert_mock`
