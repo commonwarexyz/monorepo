@@ -79,7 +79,7 @@ impl Layout {
         self.block + if self.high { self.k } else { self.m }
     }
 
-    fn point(self, index: usize) -> usize {
+    const fn point(self, index: usize) -> usize {
         match (self.high, index < self.k) {
             (true, true) => self.block + index,
             (true, false) => index - self.k,
@@ -88,7 +88,7 @@ impl Layout {
         }
     }
 
-    fn zeros(self) -> Range<usize> {
+    const fn zeros(self) -> Range<usize> {
         if self.high {
             self.end()..self.end().next_power_of_two()
         } else {
@@ -279,11 +279,10 @@ impl Plan {
     /// Number of point slots needed by one transform.
     pub(crate) fn work_count(&self) -> usize {
         let layout = self.layout;
-        if let Some(plan) = &self.interpolation {
-            layout.end().next_multiple_of(plan.weights.len())
-        } else {
-            layout.k.max(layout.m).next_multiple_of(layout.block)
-        }
+        self.interpolation.as_ref().map_or_else(
+            || layout.k.max(layout.m).next_multiple_of(layout.block),
+            |plan| layout.end().next_multiple_of(plan.weights.len()),
+        )
     }
 
     /// Keep the transform columns local to a worker's cache. A tile holds
@@ -338,11 +337,10 @@ impl Plan {
     }
 
     fn output(&self, i: usize) -> (usize, usize) {
-        let layout = self.layout;
-        match &self.interpolation {
-            Some(p) => (p.missing[i].index, p.missing[i].point),
-            None => (layout.k + i, i),
-        }
+        self.interpolation.as_ref().map_or_else(
+            || (self.layout.k + i, i),
+            |plan| (plan.missing[i].index, plan.missing[i].point),
+        )
     }
 }
 

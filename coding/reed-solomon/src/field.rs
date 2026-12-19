@@ -3,8 +3,8 @@
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-/// In a Cantor basis b[0] = 1 and b[i + 1]^2 + b[i + 1] = b[i].
-/// The subspace polynomial x^2 + x therefore shifts a point index right by one.
+/// In a Cantor basis, `b[0] = 1` and `b[i + 1]^2 + b[i + 1] = b[i]`.
+/// The subspace polynomial `x^2 + x` therefore shifts a point index right by one.
 const BASIS: [u16; 16] = [
     0x0001, 0xacca, 0x3c0e, 0x163e, 0xc582, 0xed2e, 0x914c, 0x4012, 0x6c98, 0x10d8, 0x6a72, 0xb900,
     0xfdb8, 0xfb34, 0xff38, 0x991e,

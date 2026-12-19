@@ -286,13 +286,15 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let mut originals = inputs;
         originals.clear();
         for slot in &supplied[..k] {
-            originals.push(match slot {
-                Some(shard) => shard.data.as_ref(),
-                None => missing
-                    .next()
-                    .expect("plan restores every missing original")
-                    .as_slice(),
-            });
+            originals.push(slot.map_or_else(
+                || {
+                    missing
+                        .next()
+                        .expect("plan restores every missing original")
+                        .as_slice()
+                },
+                |shard| shard.data.as_ref(),
+            ));
         }
 
         // Assemble the bounded payload while hashing. Release it only
@@ -302,10 +304,10 @@ impl<H: Hasher> Scheme for ReedSolomon<H> {
         let mut recovered = digests.into_iter();
         let mut builder = Builder::<H>::new(k + m);
         for slot in supplied {
-            let digest = match slot {
-                Some(shard) => shard.digest,
-                None => recovered.next().expect("plan restores every missing shard"),
-            };
+            let digest = slot.map_or_else(
+                || recovered.next().expect("plan restores every missing shard"),
+                |shard| shard.digest,
+            );
             builder.add(&digest);
         }
         if builder.build().root() != *root {
