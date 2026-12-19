@@ -257,7 +257,7 @@ pub async fn apply_partition<P: Array, E: Clock>(
 /// place so in-flight traffic is preserved), and ensure the link is removed
 /// otherwise. Used by the round-indexed network fault scheduler to toggle
 /// topology mid-run and by the heal at GST. Each link is the edge's healthy
-/// link passed through [`slow::link`].
+/// link passed through [`slow::link`] and installed by [`slow::install`].
 pub async fn apply_partition_over_topology<P: Array, E: Clock>(
     oracle: &Oracle<P, E>,
     validators: &[P],
@@ -271,7 +271,7 @@ pub async fn apply_partition_over_topology<P: Array, E: Clock>(
             }
             match baseline.link(i1, i2) {
                 Some(link) if partition.is_none_or(|p| p.connected(i1, i2)) => {
-                    set_link(oracle, v1.clone(), v2.clone(), slow::link(i1, i2, link))
+                    slow::install(oracle, validators, i1, i2, link)
                         .await
                         .unwrap();
                 }
