@@ -21,7 +21,7 @@ where
         let mut batch = mem.new_batch();
         for i in 0u64..elements {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(hasher, &element);
+            batch = batch.add(hasher, element.as_ref());
         }
         batch.merkleize(&mem, hasher)
     };
@@ -124,7 +124,7 @@ mod tests {
         let mut batch = merkle.new_batch();
         for i in 0..items {
             let element = hasher.digest(&seed.wrapping_add(i as u64).to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         let merkle = merkle.apply_batch(&batch)?;

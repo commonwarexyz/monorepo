@@ -945,7 +945,7 @@ pub trait Attributable {
 pub mod coding {
     //! Types and utilities for working with [`Commitment`]s.
 
-    use commonware_codec::{EncodeFixed, FixedArray, FixedSize, Read, ReadExt, Write};
+    use commonware_codec::{ArrayBacked, EncodeFixed, FixedArray, FixedSize, Read, ReadExt};
     use commonware_coding::{Config as CodingConfig, Scheme};
     use commonware_cryptography::{Digest, Digestible, Hasher};
     use commonware_math::algebra::Random;
@@ -1053,7 +1053,7 @@ pub mod coding {
             .expect("fields are validated on decode and typed construction")
         }
 
-        /// A digest's byte view can differ from its wire encoding. The codec must
+        /// Writes `value` into the first `T::SIZE` bytes of `slot`. The codec must
         /// write exactly `T::SIZE` bytes even when the slot is wider.
         fn write_field<T: EncodeFixed>(slot: &mut [u8], value: &T) {
             let mut out = &mut slot[..T::SIZE];
@@ -1115,28 +1115,12 @@ pub mod coding {
     }
 
     impl<B: Digestible, C: Scheme, H: Hasher> Digest for Commitment<B, C, H> {
-        type Raw = [u8; COMMITMENT_SIZE];
-
         /// The all-zero sentinel. Its config bytes are not a valid
         /// [`CodingConfig`], so accessors must not be called on it.
         const EMPTY: Self = {
             Self::assert_layout();
             Self([0u8; COMMITMENT_SIZE], PhantomData)
         };
-
-        fn raw(&self) -> &Self::Raw {
-            &self.0
-        }
-    }
-
-    impl<B: Digestible, C: Scheme, H: Hasher> Write for Commitment<B, C, H> {
-        fn write(&self, buf: &mut impl bytes::BufMut) {
-            buf.put_slice(self.as_ref());
-        }
-    }
-
-    impl<B: Digestible, C: Scheme, H: Hasher> FixedSize for Commitment<B, C, H> {
-        const SIZE: usize = COMMITMENT_SIZE;
     }
 
     impl<B: Digestible, C: Scheme, H: Hasher> Read for Commitment<B, C, H> {
@@ -1165,17 +1149,11 @@ pub mod coding {
         }
     }
 
-    impl<B: Digestible, C: Scheme, H: Hasher> AsRef<[u8]> for Commitment<B, C, H> {
-        fn as_ref(&self) -> &[u8] {
-            &self.0
-        }
-    }
-
     impl<B: Digestible, C: Scheme, H: Hasher> Deref for Commitment<B, C, H> {
-        type Target = [u8];
+        type Target = [u8; COMMITMENT_SIZE];
 
         fn deref(&self) -> &Self::Target {
-            self.as_ref()
+            &self.0
         }
     }
 
@@ -1220,6 +1198,8 @@ pub mod coding {
 
     impl<B: Digestible, C: Scheme, H: Hasher> Span for Commitment<B, C, H> {}
 
+    impl<B: Digestible, C: Scheme, H: Hasher> ArrayBacked for Commitment<B, C, H> {}
+
     impl<B: Digestible, C: Scheme, H: Hasher> Array for Commitment<B, C, H> {}
 
     #[cfg(feature = "arbitrary")]
@@ -1247,7 +1227,7 @@ pub mod coding {
 mod tests {
     use super::*;
     use crate::types::coding::{COMMITMENT_DIGEST_SIZE, COMMITMENT_SIZE, Commitment};
-    use commonware_codec::{DecodeExt, Encode, EncodeSize, FixedSize};
+    use commonware_codec::{ArrayBacked, DecodeExt, Encode, EncodeSize, FixedSize};
     use commonware_coding::{Config as CodingConfig, ReedSolomon};
     use commonware_cryptography::{Digest as DigestTrait, Digestible, Hasher};
     use commonware_cryptography_crc::{Crc32, Digest as Crc32Digest};
@@ -2288,37 +2268,21 @@ mod tests {
 
     #[test]
     fn test_coding_commitment_fallible_digest() {
-        // The codec prefixes the digest bytes with a reserved zero byte.
+        // A digest one byte shorter than the commitment field. Its first byte is reserved and
+        // must be zero.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
         struct Digest([u8; 31]);
 
         impl Random for Digest {
             fn random(mut rng: impl rand_core::CryptoRng) -> Self {
                 let mut buf = [0u8; 31];
-                rng.fill_bytes(&mut buf);
+                rng.fill_bytes(&mut buf[1..]);
                 Self(buf)
             }
         }
 
         impl commonware_cryptography::Digest for Digest {
-            type Raw = [u8; 31];
-
             const EMPTY: Self = Self([0u8; 31]);
-
-            fn raw(&self) -> &Self::Raw {
-                &self.0
-            }
-        }
-
-        impl Write for Digest {
-            fn write(&self, buf: &mut impl BufMut) {
-                buf.put_u8(0);
-                buf.put_slice(&self.0);
-            }
-        }
-
-        impl FixedSize for Digest {
-            const SIZE: usize = 32;
         }
 
         impl Read for Digest {
@@ -2328,19 +2292,19 @@ mod tests {
                 buf: &mut impl commonware_codec::Buf,
                 _: &Self::Cfg,
             ) -> Result<Self, commonware_codec::Error> {
-                commonware_codec::util::ensure_zeros(buf, 1)?;
-                Ok(Self(<[u8; 31]>::read(buf)?))
-            }
-        }
-
-        impl AsRef<[u8]> for Digest {
-            fn as_ref(&self) -> &[u8] {
-                &self.0
+                let raw = <[u8; 31]>::read(buf)?;
+                if raw[0] != 0 {
+                    return Err(commonware_codec::Error::Invalid(
+                        "Digest",
+                        "non-zero reserved byte",
+                    ));
+                }
+                Ok(Self(raw))
             }
         }
 
         impl Deref for Digest {
-            type Target = [u8];
+            type Target = [u8; 31];
 
             fn deref(&self) -> &Self::Target {
                 &self.0
@@ -2354,6 +2318,7 @@ mod tests {
         }
 
         impl Span for Digest {}
+        impl ArrayBacked for Digest {}
         impl Array for Digest {}
 
         // Check typed construction and wire decoding independently.
@@ -2377,12 +2342,16 @@ mod tests {
         // Corrupt each field separately so all three decoders must run.
         for (i, digest) in [block, root, context].iter().enumerate() {
             let start = i * COMMITMENT_DIGEST_SIZE;
-            assert_eq!(
-                &bytes[start..start + Digest::SIZE],
-                digest.encode().as_ref()
-            );
+            let end = start + Digest::SIZE;
+            assert_eq!(&bytes[start..end], digest.encode().as_ref());
             let mut invalid = bytes.to_vec();
             invalid[start] = 1;
+            assert!(Encoded::decode(invalid).is_err());
+
+            // The rest of the field is zero padding, and decoding rejects any other value.
+            assert_eq!(&bytes[end..start + COMMITMENT_DIGEST_SIZE], &[0]);
+            let mut invalid = bytes.to_vec();
+            invalid[end] = 1;
             assert!(Encoded::decode(invalid).is_err());
         }
     }

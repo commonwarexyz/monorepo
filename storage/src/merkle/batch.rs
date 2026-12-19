@@ -1385,7 +1385,7 @@ mod tests {
             let mut batch = mem.new_batch();
             for i in 0u64..n {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(hasher, &element);
+                batch = batch.add(hasher, element.as_ref());
             }
             batch.merkleize(&mem, hasher)
         };
@@ -1401,7 +1401,7 @@ mod tests {
             let mut batch = base.new_batch();
             for i in 0..n {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             let merkleized = batch.merkleize(&base, &hasher);
             let mut result = Mem::<F, D>::new();
@@ -1421,7 +1421,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let merkleized = batch.merkleize(&base, &hasher);
         assert_ne!(batch_root(&merkleized, &hasher), base_root);
@@ -1435,7 +1435,7 @@ mod tests {
         assert!(proof.verify_element_inclusion(
             &hasher,
             loc,
-            &element,
+            element.as_ref(),
             &batch_root(&merkleized, &hasher)
         ));
     }
@@ -1446,7 +1446,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..75 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let merkleized = batch.merkleize(&base, &hasher);
         let new_root = batch_root(&merkleized, &hasher);
@@ -1463,13 +1463,13 @@ mod tests {
         let mut ba = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            ba = ba.add(&hasher, &element);
+            ba = ba.add(&hasher, element.as_ref());
         }
         let ma = ba.merkleize(&base, &hasher);
         let mut bb = base.new_batch();
         for i in 100u64..105 {
             let element = hasher.digest(&i.to_be_bytes());
-            bb = bb.add(&hasher, &element);
+            bb = bb.add(&hasher, element.as_ref());
         }
         let mb = bb.merkleize(&base, &hasher);
         assert_ne!(batch_root(&ma, &hasher), batch_root(&mb, &hasher));
@@ -1483,13 +1483,13 @@ mod tests {
         let mut ba = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            ba = ba.add(&hasher, &element);
+            ba = ba.add(&hasher, element.as_ref());
         }
         let ma = ba.merkleize(&base, &hasher);
         let mut bb = ma.new_batch();
         for i in 60u64..70 {
             let element = hasher.digest(&i.to_be_bytes());
-            bb = bb.add(&hasher, &element);
+            bb = bb.add(&hasher, element.as_ref());
         }
         let mb = bb.merkleize(&base, &hasher);
         let reference = build_reference::<F>(&hasher, 70);
@@ -1505,7 +1505,7 @@ mod tests {
             assert!(proof.verify_element_inclusion(
                 &hasher,
                 loc,
-                &element,
+                element.as_ref(),
                 &batch_root(&mb, &hasher)
             ));
         }
@@ -1543,7 +1543,7 @@ mod tests {
             .unwrap();
         for i in 50u64..55 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let m = batch.merkleize(&base, &hasher);
         assert_ne!(batch_root(&m, &hasher), base_root);
@@ -1586,7 +1586,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let m = batch.merkleize(&base, &hasher);
         // Apply and verify proofs from the resulting Mem.
@@ -1595,7 +1595,12 @@ mod tests {
         let loc = Location::<F>::new(55);
         let element = hasher.digest(&55u64.to_be_bytes());
         let proof = applied.proof(&hasher, loc, 0).unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &batch_root(&m, &hasher)));
+        assert!(proof.verify_element_inclusion(
+            &hasher,
+            loc,
+            element.as_ref(),
+            &batch_root(&m, &hasher)
+        ));
         let range = Location::<F>::new(50)..Location::new(55);
         let rp = applied.range_proof(&hasher, range.clone(), 0).unwrap();
         let elements: Vec<D> = (50u64..55)
@@ -1618,7 +1623,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..55 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let m = batch.merkleize(&base, &hasher);
         let expected_root = batch_root(&m, &hasher);
@@ -1627,13 +1632,13 @@ mod tests {
         let loc = Location::<F>::new(52);
         let element = hasher.digest(&52u64.to_be_bytes());
         let proof = m.proof(&base, &hasher, loc, 0).unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, element.as_ref(), &expected_root));
 
         // A committed leaf: the path needs committed siblings as well as committed peaks.
         let loc = Location::<F>::new(49);
         let element = hasher.digest(&49u64.to_be_bytes());
         let proof = m.proof(&base, &hasher, loc, 0).unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, element.as_ref(), &expected_root));
 
         // A range of new leaves and a range spanning the fork boundary.
         for range in [
@@ -1665,13 +1670,13 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..55 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let merkleized = batch.merkleize(&base, &hasher);
         let mut batch_again = merkleized.new_batch();
         for i in 55u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch_again = batch_again.add(&hasher, &element);
+            batch_again = batch_again.add(&hasher, element.as_ref());
         }
         let reference = build_reference::<F>(&hasher, 60);
         assert_eq!(
@@ -1686,14 +1691,14 @@ mod tests {
         let mut b1 = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            b1 = b1.add(&hasher, &element);
+            b1 = b1.add(&hasher, element.as_ref());
         }
         let m1 = b1.merkleize(&base, &hasher);
         base.apply_batch(&m1).unwrap();
         let mut b2 = base.new_batch();
         for i in 60u64..70 {
             let element = hasher.digest(&i.to_be_bytes());
-            b2 = b2.add(&hasher, &element);
+            b2 = b2.add(&hasher, element.as_ref());
         }
         let m2 = b2.merkleize(&base, &hasher);
         base.apply_batch(&m2).unwrap();
@@ -1708,7 +1713,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 100u64..110 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let m = batch.merkleize(&base, &hasher);
         let expected_root = batch_root(&m, &hasher);
@@ -1718,7 +1723,7 @@ mod tests {
         let loc = Location::<F>::new(80);
         let element = hasher.digest(&80u64.to_be_bytes());
         let proof = applied.proof(&hasher, loc, 0).unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &element, &expected_root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, element.as_ref(), &expected_root));
         assert!(matches!(
             applied.proof(&hasher, Location::new(0), 0),
             Err(Error::ElementPruned(_))
@@ -1743,7 +1748,7 @@ mod tests {
         let mut bc = mb.new_batch();
         for i in 300u64..310 {
             let element = hasher.digest(&i.to_be_bytes());
-            bc = bc.add(&hasher, &element);
+            bc = bc.add(&hasher, element.as_ref());
         }
         let mc = bc.merkleize(&base, &hasher);
         let c_root = batch_root(&mc, &hasher);
@@ -1779,7 +1784,7 @@ mod tests {
         let mut batch = base.new_batch();
         for i in 50u64..60 {
             let element = hasher.digest(&i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let updated = Sha256::fill(0xEE);
         let m = batch
@@ -2338,7 +2343,7 @@ mod tests {
         let mut batch = base.new_batch_with_strategy(strategy);
         for i in 0..n {
             let element = Hasher::<F>::digest(&hasher, &i.to_be_bytes());
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
         }
         let root = batch.merkleize(&base, &hasher).root(&hasher, 0).unwrap();
         (
@@ -2674,7 +2679,7 @@ mod tests {
                 .unwrap();
                 let batch = rebuilt
                     .new_batch()
-                    .add(&hasher, &element)
+                    .add(&hasher, element.as_ref())
                     .merkleize(&rebuilt, &hasher);
                 rebuilt.apply_batch(&batch).unwrap();
                 assert_eq!(rebuilt.root(&hasher, inactive_peaks).unwrap(), root);
@@ -3107,7 +3112,7 @@ mod tests {
         ) -> D {
             let mut batch = base.new_batch_with_strategy(strategy);
             for (loc, digest) in updates {
-                batch = batch.update_leaf(hasher, *loc, digest).unwrap();
+                batch = batch.update_leaf(hasher, *loc, digest.as_ref()).unwrap();
             }
             batch.merkleize(base, hasher).root(root_hasher, 0).unwrap()
         }

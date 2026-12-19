@@ -557,14 +557,14 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
                 return Err(Error::<F>::InvalidPinnedNodes);
             }
             for (pos, digest) in nodes_to_pin_persisted.into_iter().zip(pinned_nodes.iter()) {
-                metadata.put(U64::new(NODE_PREFIX, *pos), digest.to_vec());
+                metadata.put(U64::new(NODE_PREFIX, *pos), digest.as_ref().to_vec());
             }
         } else {
             // Recovery may delete the journal nodes supplying these pins. Preserve every
             // boundary pin in metadata before synchronizing it and removing its source.
             for pos in nodes_to_pin_persisted {
                 let digest = Self::get_from_recovery(&metadata, opened, pos).await?;
-                metadata.put(U64::new(NODE_PREFIX, *pos), digest.to_vec());
+                metadata.put(U64::new(NODE_PREFIX, *pos), digest.as_ref().to_vec());
             }
         }
 
@@ -612,7 +612,7 @@ impl<F: Family, E: Context, D: Digest, S: Strategy> Merkle<F, E, D, S> {
                 "pinned node should exist if prune_to_pos is no less than self.pruned_to_pos",
             );
             self.metadata
-                .put(U64::new(NODE_PREFIX, *pos), digest.to_vec());
+                .put(U64::new(NODE_PREFIX, *pos), digest.as_ref().to_vec());
             pinned_nodes.insert(pos, digest);
         }
 
@@ -1191,7 +1191,7 @@ mod tests {
             .unwrap();
             let mut batch = merkle.new_batch();
             for i in 0..100 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -1248,7 +1248,7 @@ mod tests {
                 .unwrap();
         let mut batch = merkle.new_batch();
         for i in 0..100 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -1328,7 +1328,7 @@ mod tests {
         let mut merkle = drive_pending_syncs(&pending, init).await.unwrap();
         let mut batch = merkle.new_batch();
         for i in 0..100 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -1338,7 +1338,7 @@ mod tests {
         let root = merkle.root(&hasher, 0).unwrap();
 
         // Start a sync of one more leaf, drop its handle, and fail it.
-        let batch = merkle.new_batch().add(&hasher, &test_digest(100));
+        let batch = merkle.new_batch().add(&hasher, test_digest(100).as_ref());
         let batch = batch.merkleize(merkle.mem(), &hasher);
         let merkle = merkle.apply_batch(&batch).unwrap();
         let (merkle, handle) = merkle.start_sync().await.unwrap();
@@ -1405,7 +1405,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let batch = mmr.new_batch().add(&hasher, &test_digest(0));
+        let batch = mmr.new_batch().add(&hasher, test_digest(0).as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
         assert_eq!(mmr.size(), 1);
@@ -1448,7 +1448,7 @@ mod tests {
         ));
 
         // Confirm empty proof no longer verifies after adding an element.
-        let batch = mmr.new_batch().add(&hasher, &test_digest(0));
+        let batch = mmr.new_batch().add(&hasher, test_digest(0).as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
         let root = mmr.root(&hasher, 0).unwrap();
@@ -1489,7 +1489,7 @@ mod tests {
             .unwrap();
 
             // Complete the data sync after the checkpoint has sampled its durable boundary.
-            let batch = merkle.new_batch().add(&hasher, &test_digest(0));
+            let batch = merkle.new_batch().add(&hasher, test_digest(0).as_ref());
             let batch = batch.merkleize(merkle.mem(), &hasher);
             let merkle = merkle.apply_batch(&batch).unwrap();
             let (merkle, handle) = merkle.start_sync().await.unwrap();
@@ -1546,7 +1546,7 @@ mod tests {
         .unwrap();
         let mut batch = merkle.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         let merkle = merkle.apply_batch(&batch).unwrap();
@@ -1625,7 +1625,7 @@ mod tests {
         .await
         .unwrap();
 
-        let batch = mmr.new_batch().add(&hasher, &test_digest(0));
+        let batch = mmr.new_batch().add(&hasher, test_digest(0).as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
 
@@ -1784,7 +1784,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -1800,7 +1800,7 @@ mod tests {
         assert!(proof.verify_element_inclusion(
             &hasher,
             test_element_loc,
-            &leaves[TEST_ELEMENT],
+            leaves[TEST_ELEMENT].as_ref(),
             &root
         ));
 
@@ -1840,7 +1840,7 @@ mod tests {
         const LEAF_COUNT: usize = 200;
         let mut batch = mmr.new_batch();
         for i in 0..LEAF_COUNT {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -1848,7 +1848,7 @@ mod tests {
         mmr = mmr.prune(Location::<F>::new(50)).await.unwrap();
         let mut batch = mmr.new_batch();
         for i in LEAF_COUNT..LEAF_COUNT + 10 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -1937,7 +1937,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -1962,7 +1962,7 @@ mod tests {
         const TEST_ELEMENT: usize = 42;
         let loc: Location<F> = Location::new(TEST_ELEMENT as u64);
         let proof = mmr.proof(&hasher, loc, 0).await.unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &leaves[TEST_ELEMENT], &root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, leaves[TEST_ELEMENT].as_ref(), &root));
 
         // Sync after flush succeeds (and must fsync the journal even though there is nothing
         // left to flush).
@@ -2008,7 +2008,7 @@ mod tests {
 
             let mut batch = mmr.new_batch();
             for i in 0..50usize {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             mmr = mmr.apply_batch(&batch).unwrap();
@@ -2017,7 +2017,7 @@ mod tests {
 
             let mut batch = mmr.new_batch();
             for i in 50..100usize {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             mmr = mmr.apply_batch(&batch).unwrap();
@@ -2076,7 +2076,7 @@ mod tests {
 
             let mut batch = mmr.new_batch();
             for i in 0..100usize {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             mmr = mmr.apply_batch(&batch).unwrap();
@@ -2133,7 +2133,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2236,13 +2236,13 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
         let mut batch = pruned_mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(pruned_mmr.mem(), &hasher);
         pruned_mmr = pruned_mmr.apply_batch(&batch).unwrap();
@@ -2260,10 +2260,10 @@ mod tests {
             let digest = test_digest(LEAF_COUNT + i);
             leaves.push(digest);
             let last_leaf = leaves.last().unwrap();
-            let batch = pruned_mmr.new_batch().add(&hasher, last_leaf);
+            let batch = pruned_mmr.new_batch().add(&hasher, last_leaf.as_ref());
             let batch = batch.merkleize(pruned_mmr.mem(), &hasher);
             pruned_mmr = pruned_mmr.apply_batch(&batch).unwrap();
-            let batch = mmr.new_batch().add(&hasher, last_leaf);
+            let batch = mmr.new_batch().add(&hasher, last_leaf.as_ref());
             let batch = batch.merkleize(mmr.mem(), &hasher);
             mmr = mmr.apply_batch(&batch).unwrap();
             assert_eq!(
@@ -2306,12 +2306,14 @@ mod tests {
 
         // Close structure after adding a new node without syncing and make sure state is as
         // expected on reopening.
-        let batch = mmr.new_batch().add(&hasher, &test_digest(LEAF_COUNT));
+        let batch = mmr
+            .new_batch()
+            .add(&hasher, test_digest(LEAF_COUNT).as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
         let batch = pruned_mmr
             .new_batch()
-            .add(&hasher, &test_digest(LEAF_COUNT));
+            .add(&hasher, test_digest(LEAF_COUNT).as_ref());
         let batch = batch.merkleize(pruned_mmr.mem(), &hasher);
         pruned_mmr = pruned_mmr.apply_batch(&batch).unwrap();
         assert!(*pruned_mmr.size() % cfg_pruned.items_per_blob != 0);
@@ -2346,7 +2348,7 @@ mod tests {
         while *pruned_mmr.size() % cfg_pruned.items_per_blob != 0 {
             let batch = pruned_mmr
                 .new_batch()
-                .add(&hasher, &test_digest(LEAF_COUNT));
+                .add(&hasher, test_digest(LEAF_COUNT).as_ref());
             let batch = batch.merkleize(pruned_mmr.mem(), &hasher);
             pruned_mmr = pruned_mmr.apply_batch(&batch).unwrap();
         }
@@ -2384,7 +2386,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for leaf in &leaves {
-            batch = batch.add(&hasher, leaf);
+            batch = batch.add(&hasher, leaf.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2417,16 +2419,16 @@ mod tests {
                 leaves.push(digest);
                 let batch = mmr
                     .new_batch()
-                    .add(&hasher, leaves.last().unwrap())
-                    .add(&hasher, leaves.last().unwrap());
+                    .add(&hasher, leaves.last().unwrap().as_ref())
+                    .add(&hasher, leaves.last().unwrap().as_ref());
                 let batch = batch.merkleize(mmr.mem(), &hasher);
                 mmr = mmr.apply_batch(&batch).unwrap();
                 let digest = test_digest(LEAF_COUNT + i);
                 leaves.push(digest);
                 let batch = mmr
                     .new_batch()
-                    .add(&hasher, leaves.last().unwrap())
-                    .add(&hasher, leaves.last().unwrap());
+                    .add(&hasher, leaves.last().unwrap().as_ref())
+                    .add(&hasher, leaves.last().unwrap().as_ref());
                 let batch = batch.merkleize(mmr.mem(), &hasher);
                 mmr = mmr.apply_batch(&batch).unwrap();
             }
@@ -2473,7 +2475,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for elt in &elements {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2510,7 +2512,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for elt in &elements[10..20] {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2555,7 +2557,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for elt in &elements {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2583,7 +2585,7 @@ mod tests {
 
         let mut batch = ref_mmr.new_batch();
         for elt in elements.iter().take(41) {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(ref_mmr.mem(), &hasher);
         ref_mmr = ref_mmr.apply_batch(&batch).unwrap();
@@ -2652,7 +2654,7 @@ mod tests {
         }
         let mut batch = mmr.new_batch();
         for elt in &elements {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2679,7 +2681,7 @@ mod tests {
         // Add elements up to the end of the range to verify historical root
         let mut batch = ref_mmr.new_batch();
         for elt in elements.iter().take(*range.end as usize) {
-            batch = batch.add(&hasher, elt);
+            batch = batch.add(&hasher, elt.as_ref());
         }
         let batch = batch.merkleize(ref_mmr.mem(), &hasher);
         ref_mmr = ref_mmr.apply_batch(&batch).unwrap();
@@ -2723,7 +2725,7 @@ mod tests {
             .unwrap();
 
         let element = test_digest(0);
-        let batch = mmr.new_batch().add(&hasher, &element);
+        let batch = mmr.new_batch().add(&hasher, element.as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
 
@@ -2790,7 +2792,7 @@ mod tests {
 
         // Should be able to add new elements
         let new_element = test_digest(999);
-        let batch = sync_mmr.new_batch().add(&hasher, &new_element);
+        let batch = sync_mmr.new_batch().add(&hasher, new_element.as_ref());
         let batch = batch.merkleize(sync_mmr.mem(), &hasher);
         sync_mmr = sync_mmr.apply_batch(&batch).unwrap();
 
@@ -2867,7 +2869,7 @@ mod tests {
         // The kept journal extends from the boundary pins to the reference root.
         let mut batch = merkle.new_batch();
         for i in *start..*end {
-            batch = batch.add(&hasher, &test_digest(i as usize));
+            batch = batch.add(&hasher, test_digest(i as usize).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -2898,7 +2900,7 @@ mod tests {
                 .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -2975,7 +2977,7 @@ mod tests {
                 .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..30 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -3056,7 +3058,7 @@ mod tests {
                 .unwrap();
         let mut batch = merkle.new_batch();
         for i in 0..leaves {
-            batch = batch.add(&hasher, &test_digest(i as usize));
+            batch = batch.add(&hasher, test_digest(i as usize).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -3100,7 +3102,7 @@ mod tests {
             assert_eq!(merkle.root(&hasher, 0).unwrap(), root);
             let batch = merkle
                 .new_batch()
-                .add(&hasher, &test_digest(leaves as usize));
+                .add(&hasher, test_digest(leaves as usize).as_ref());
             let batch = batch.merkleize(merkle.mem(), &hasher);
             let merkle = merkle.apply_batch(&batch).unwrap();
             let appended_root = merkle.root(&hasher, 0).unwrap();
@@ -3334,7 +3336,7 @@ mod tests {
                 .unwrap();
                 let mut batch = merkle.new_batch();
                 for i in 0..boundary_leaves as usize {
-                    batch = batch.add(&hasher, &test_digest(i));
+                    batch = batch.add(&hasher, test_digest(i).as_ref());
                 }
                 let batch = batch.merkleize(merkle.mem(), &hasher);
                 merkle = merkle.apply_batch(&batch).unwrap();
@@ -3343,7 +3345,7 @@ mod tests {
 
                 let mut batch = merkle.new_batch();
                 for i in boundary_leaves as usize..boundary_leaves as usize * 2 {
-                    batch = batch.add(&hasher, &test_digest(i));
+                    batch = batch.add(&hasher, test_digest(i).as_ref());
                 }
                 let batch = batch.merkleize(merkle.mem(), &hasher);
                 merkle = merkle.apply_batch(&batch).unwrap();
@@ -3468,7 +3470,7 @@ mod tests {
                 // Appending the range reproduces the root at `end`.
                 let mut batch = merkle.new_batch();
                 for i in boundary_leaves as usize..boundary_leaves as usize * 2 {
-                    batch = batch.add(&hasher, &test_digest(i));
+                    batch = batch.add(&hasher, test_digest(i).as_ref());
                 }
                 let batch = batch.merkleize(merkle.mem(), &hasher);
                 merkle = merkle.apply_batch(&batch).unwrap();
@@ -3570,7 +3572,7 @@ mod tests {
                 .unwrap();
                 let mut batch = merkle.new_batch();
                 for i in *local_start..*local_end {
-                    batch = batch.add(&hasher, &test_digest(i as usize));
+                    batch = batch.add(&hasher, test_digest(i as usize).as_ref());
                 }
                 let batch = batch.merkleize(merkle.mem(), &hasher);
                 merkle = merkle.apply_batch(&batch).unwrap();
@@ -3635,7 +3637,7 @@ mod tests {
                 // Appending the range reproduces the reference root.
                 let mut batch = merkle.new_batch();
                 for i in *start..*end {
-                    batch = batch.add(&hasher, &test_digest(i as usize));
+                    batch = batch.add(&hasher, test_digest(i as usize).as_ref());
                 }
                 let batch = batch.merkleize(merkle.mem(), &hasher);
                 merkle = merkle.apply_batch(&batch).unwrap();
@@ -3814,7 +3816,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(merkle.bounds().start, Location::new(12));
-            let batch = merkle.new_batch().add(&hasher, &test_digest(16));
+            let batch = merkle.new_batch().add(&hasher, test_digest(16).as_ref());
             let batch = batch.merkleize(merkle.mem(), &hasher);
             let merkle = merkle.apply_batch(&batch).unwrap().sync().await.unwrap();
             let root = merkle.root(&hasher, 0).unwrap();
@@ -3942,7 +3944,7 @@ mod tests {
         let target_end = Location::<F>::new(20);
         let mut batch = merkle.new_batch();
         for i in 0..20 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -3952,7 +3954,7 @@ mod tests {
 
         let mut batch = merkle.new_batch();
         for i in 20..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -4006,7 +4008,7 @@ mod tests {
 
         let mut batch = merkle.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -4032,7 +4034,7 @@ mod tests {
         assert_eq!(merkle.bounds(), restart..restart);
         let mut batch = merkle.new_batch();
         for i in 7..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -4103,7 +4105,7 @@ mod tests {
             // `stored_leaves` so the journal runs past the range end.
             let mut batch = merkle.new_batch();
             for i in 0..20 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4111,7 +4113,7 @@ mod tests {
             let pinned_nodes = merkle.pinned_nodes_at(restart).await.unwrap();
             let mut batch = merkle.new_batch();
             for i in 20..stored_leaves {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4227,7 +4229,7 @@ mod tests {
             // the retained history starts past the range end.
             let mut batch = merkle.new_batch();
             for i in 0..50 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4271,7 +4273,7 @@ mod tests {
             // supplied pins rebuilds the full 50-leaf root.
             let mut batch = merkle.new_batch();
             for i in 7..50 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4312,7 +4314,7 @@ mod tests {
         // history starts past the range end.
         let mut batch = merkle.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -4378,7 +4380,7 @@ mod tests {
         // Capture the target root and the pins at `restart` from the 20-leaf tree.
         let mut batch = merkle.new_batch();
         for i in 0..20 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -4389,7 +4391,7 @@ mod tests {
         // but no whole blob.
         let mut next = 20;
         while *merkle.size() <= *end_pos {
-            let batch = merkle.new_batch().add(&hasher, &test_digest(next));
+            let batch = merkle.new_batch().add(&hasher, test_digest(next).as_ref());
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
             next += 1;
@@ -4502,7 +4504,7 @@ mod tests {
             .unwrap();
             let mut batch = merkle.new_batch();
             for i in 0..end.as_u64() as usize {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             let merkle = merkle.apply_batch(&batch).unwrap();
@@ -4568,7 +4570,7 @@ mod tests {
             // Re-adding whatever the repair dropped rebuilds the target.
             let mut batch = merkle.new_batch();
             for i in merkle.leaves().as_u64()..end.as_u64() {
-                batch = batch.add(&hasher, &test_digest(i as usize));
+                batch = batch.add(&hasher, test_digest(i as usize).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4628,7 +4630,7 @@ mod tests {
             .unwrap();
             let mut batch = merkle.new_batch();
             for i in 0..50 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4650,7 +4652,7 @@ mod tests {
             // `end_pos`, so a bounded open would take it.
             let mut batch = merkle.new_batch();
             for i in 50..60 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4718,7 +4720,7 @@ mod tests {
             // supplied pins rebuilds the 60-leaf root.
             let mut batch = merkle.new_batch();
             for i in 20..60 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4778,7 +4780,7 @@ mod tests {
         .unwrap();
         let mut batch = reference.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(reference.mem(), &hasher);
         reference = reference.apply_batch(&batch).unwrap();
@@ -4813,7 +4815,7 @@ mod tests {
             .unwrap();
             let mut batch = merkle.new_batch();
             for i in 0..20 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4884,7 +4886,7 @@ mod tests {
             // reference pins rebuilds the reference root.
             let mut batch = merkle.new_batch();
             for i in 30..50 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4938,7 +4940,7 @@ mod tests {
             .unwrap();
             let mut batch = merkle.new_batch();
             for i in 0..40 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -4959,7 +4961,7 @@ mod tests {
             .unwrap();
             let mut batch = target.new_batch();
             for i in 0..20 {
-                batch = batch.add(&hasher, &test_digest(1_000 + i));
+                batch = batch.add(&hasher, test_digest(1_000 + i).as_ref());
             }
             let batch = batch.merkleize(target.mem(), &hasher);
             target = target.apply_batch(&batch).unwrap();
@@ -4979,7 +4981,7 @@ mod tests {
                     .unwrap();
             let mut batch = merkle.new_batch();
             for i in 7..20 {
-                batch = batch.add(&hasher, &test_digest(1_000 + i));
+                batch = batch.add(&hasher, test_digest(1_000 + i).as_ref());
             }
             let batch = batch.merkleize(merkle.mem(), &hasher);
             merkle = merkle.apply_batch(&batch).unwrap();
@@ -5039,7 +5041,7 @@ mod tests {
         // Add 50 elements
         let mut batch = mmr.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5106,7 +5108,7 @@ mod tests {
 
         let mut batch = merkle.new_batch();
         for i in 0..12 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -5176,7 +5178,7 @@ mod tests {
         // Add 50 elements
         let mut batch = mmr.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5247,7 +5249,7 @@ mod tests {
                 .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..100 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5305,7 +5307,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..64 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5330,7 +5332,7 @@ mod tests {
         // Add more elements and verify pruned elements still return ElementPruned.
         let mut batch = mmr.new_batch();
         for i in 0..8 {
-            batch = batch.add(&hasher, &test_digest(10_000 + i));
+            batch = batch.add(&hasher, test_digest(10_000 + i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         let mmr = mmr.apply_batch(&batch).unwrap();
@@ -5437,7 +5439,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..20 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5448,8 +5450,8 @@ mod tests {
         // Appends should remain allowed while historical proofs are available.
         let batch = mmr
             .new_batch()
-            .add(&hasher, &test_digest(100))
-            .add(&hasher, &test_digest(101));
+            .add(&hasher, test_digest(100).as_ref())
+            .add(&hasher, test_digest(101).as_ref());
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
 
@@ -5490,7 +5492,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..64 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5533,7 +5535,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..30 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5599,7 +5601,7 @@ mod tests {
         .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..20 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5629,7 +5631,7 @@ mod tests {
         .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..11 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5675,7 +5677,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..8 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5718,7 +5720,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..32 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5807,7 +5809,7 @@ mod tests {
 
         let mut batch = mmr.new_batch();
         for i in 0..16 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5870,7 +5872,7 @@ mod tests {
                 .unwrap();
         let mut batch = mmr.new_batch();
         for i in 0..3 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -5981,7 +5983,7 @@ mod tests {
         .unwrap();
         let mut seed = tree.new_batch();
         for i in 0..5 {
-            seed = seed.add(&hasher, &test_digest(i));
+            seed = seed.add(&hasher, test_digest(i).as_ref());
         }
         let seed = seed.merkleize(tree.mem(), &hasher);
         let tree = tree.apply_batch(&seed).unwrap();
@@ -6080,7 +6082,7 @@ mod tests {
         // Add 50 elements and sync (flushes all nodes to journal, prunes mem).
         let mut batch = mmr.new_batch();
         for i in 0..50 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(mmr.mem(), &hasher);
         mmr = mmr.apply_batch(&batch).unwrap();
@@ -6149,7 +6151,7 @@ mod tests {
         assert_eq!(merkle.bounds(), Location::new(0)..Location::new(0));
         let mut batch = merkle.new_batch();
         for i in 0..16 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -6200,7 +6202,7 @@ mod tests {
                 .unwrap();
         let mut batch = merkle.new_batch();
         for i in 0..8 {
-            batch = batch.add(&hasher, &test_digest(i));
+            batch = batch.add(&hasher, test_digest(i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();
@@ -6242,7 +6244,7 @@ mod tests {
         assert_eq!(merkle.bounds(), lower..Location::new(8));
         let mut batch = merkle.new_batch();
         for i in 8..16 {
-            batch = batch.add(&hasher, &test_digest(1_000 + i));
+            batch = batch.add(&hasher, test_digest(1_000 + i).as_ref());
         }
         let batch = batch.merkleize(merkle.mem(), &hasher);
         merkle = merkle.apply_batch(&batch).unwrap();

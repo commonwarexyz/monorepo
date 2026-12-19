@@ -1574,7 +1574,7 @@ mod test {
                 (db, _) = apply_entries(db, [(k, Some(v.clone()))]).await;
             }
 
-            let iter = db.index.get(&k);
+            let iter = db.index.get(k.as_ref());
             assert_eq!(iter.count(), 1);
 
             let db = db.commit().await.unwrap();
@@ -1585,7 +1585,7 @@ mod test {
             let floor = db.inactivity_floor();
             let db = db.prune(floor).await.unwrap();
 
-            let iter = db.index.get(&k);
+            let iter = db.index.get(k.as_ref());
             assert_eq!(iter.count(), 1);
 
             // Each apply_entries appends the Update, one move of it, and a Commit. The walk
@@ -1648,7 +1648,7 @@ mod test {
 
             // The keys lie at 1..count + 1 in key order. The previous commit's entry moves the
             // first to count + 1 in place, so the bucket lists it first and the rest by position.
-            let bucket: Vec<_> = db.index.get(&keys[0]).map(|loc| **loc).collect();
+            let bucket: Vec<_> = db.index.get(keys[0].as_ref()).map(|loc| **loc).collect();
             let expected: Vec<_> = std::iter::once(count + 1).chain(2..=count).collect();
             assert_eq!(bucket, expected);
             assert_eq!(*db.inactivity_floor(), 2);

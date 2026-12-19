@@ -385,7 +385,7 @@ mod tests {
             let batch = {
                 let mut batch = mmr.new_batch();
                 for element in (0..11).map(test_digest) {
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 batch.merkleize(&mmr, &hasher)
             };
@@ -409,7 +409,7 @@ mod tests {
         let batch = {
             let mut batch = mmr.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mmr, &hasher)
         };
@@ -465,7 +465,7 @@ mod tests {
         let batch = {
             let mut batch = mmr.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mmr, &hasher)
         };
@@ -512,7 +512,7 @@ mod tests {
         let batch = {
             let mut batch = mmb.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mmb, &hasher)
         };
@@ -561,7 +561,7 @@ mod tests {
             let batch = {
                 let mut batch = mmb.new_batch();
                 for element in &elements {
-                    batch = batch.add(&hasher, element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 batch.merkleize(&mmb, &hasher)
             };
@@ -609,7 +609,7 @@ mod tests {
             let batch = {
                 let mut batch = mmb.new_batch();
                 for element in &elements {
-                    batch = batch.add(&hasher, element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 batch.merkleize(&mmb, &hasher)
             };
@@ -677,7 +677,7 @@ mod tests {
             let batch = {
                 let mut batch = mmb.new_batch();
                 for element in &elements {
-                    batch = batch.add(&hasher, element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 batch.merkleize(&mmb, &hasher)
             };

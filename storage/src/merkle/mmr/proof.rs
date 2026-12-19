@@ -27,7 +27,7 @@ mod tests {
         let batch = {
             let mut batch = mmr.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mmr, &hasher)
         };
@@ -297,7 +297,7 @@ mod tests {
         let batch = {
             let mut batch = mmr.new_batch();
             for e in &elements {
-                batch = batch.add(&hasher, e);
+                batch = batch.add(&hasher, e.as_ref());
             }
             batch.merkleize(&mmr, &hasher)
         };
@@ -375,7 +375,7 @@ mod tests {
         let batch = {
             let mut batch = mmr.new_batch();
             for e in &elements {
-                batch = batch.add(&hasher, e);
+                batch = batch.add(&hasher, e.as_ref());
             }
             batch.merkleize(&mmr, &hasher)
         };

@@ -37,8 +37,8 @@ use crate::{BatchEntry, BatchVerifier, Secret, Signer as _};
 use alloc::vec::Vec;
 use bytes::BufMut;
 use commonware_codec::{
-    Buf, Copying, DecodeExt, EncodeFixed, Error as CodecError, FixedArray, FixedSize, Read,
-    ReadExt, Write,
+    ArrayBacked, Buf, Copying, DecodeExt, EncodeFixed, Error as CodecError, FixedArray, FixedSize,
+    Read, ReadExt, Write,
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -205,12 +205,6 @@ impl AsRef<<MinPk as Variant>::Public> for PublicKey {
     }
 }
 
-impl Write for PublicKey {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for PublicKey {
     type Cfg = ();
 
@@ -222,11 +216,9 @@ impl Read for PublicKey {
     }
 }
 
-impl FixedSize for PublicKey {
-    const SIZE: usize = <MinPk as Variant>::Public::SIZE;
-}
-
 impl Span for PublicKey {}
+
+impl ArrayBacked for PublicKey {}
 
 impl Array for PublicKey {}
 
@@ -248,15 +240,9 @@ impl PartialOrd for PublicKey {
     }
 }
 
-impl AsRef<[u8]> for PublicKey {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for PublicKey {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; <MinPk as Variant>::Public::SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }
@@ -307,12 +293,6 @@ impl AsRef<<MinPk as Variant>::Signature> for Signature {
     }
 }
 
-impl Write for Signature {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for Signature {
     type Cfg = ();
 
@@ -324,11 +304,9 @@ impl Read for Signature {
     }
 }
 
-impl FixedSize for Signature {
-    const SIZE: usize = <MinPk as Variant>::Signature::SIZE;
-}
-
 impl Span for Signature {}
+
+impl ArrayBacked for Signature {}
 
 impl Array for Signature {}
 
@@ -350,15 +328,9 @@ impl PartialOrd for Signature {
     }
 }
 
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for Signature {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; <MinPk as Variant>::Signature::SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }

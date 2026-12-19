@@ -568,7 +568,7 @@ mod tests {
             let mut batch = mem.new_batch();
             for i in 0u64..n {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(hasher, &element);
+                batch = batch.add(hasher, element.as_ref());
             }
             batch.merkleize(&mem, hasher)
         };
@@ -742,12 +742,12 @@ mod tests {
             let element = hasher.digest(&i.to_be_bytes());
             let cs = reference
                 .new_batch()
-                .add(&hasher, &element)
+                .add(&hasher, element.as_ref())
                 .merkleize(&reference, &hasher);
             reference.apply_batch(&cs).unwrap();
             let cs = pruned
                 .new_batch()
-                .add(&hasher, &element)
+                .add(&hasher, element.as_ref())
                 .merkleize(&pruned, &hasher);
             pruned.apply_batch(&cs).unwrap();
             pruned.prune_all();
@@ -766,7 +766,7 @@ mod tests {
             let mut batch = mem.new_batch_with_strategy(strategy);
             for leaf in [0u64, 1, 10, 50, 100, 150, 197, 198] {
                 batch = batch
-                    .update_leaf(hasher, Location::new(leaf), &element)
+                    .update_leaf(hasher, Location::new(leaf), element.as_ref())
                     .unwrap();
             }
             batch.merkleize(&mem, hasher)
@@ -779,7 +779,7 @@ mod tests {
             for leaf in [0u64, 1, 10, 50, 100, 150, 197, 198] {
                 let element = hasher.digest(&leaf.to_be_bytes());
                 batch = batch
-                    .update_leaf(hasher, Location::new(leaf), &element)
+                    .update_leaf(hasher, Location::new(leaf), element.as_ref())
                     .unwrap();
             }
             batch.merkleize(&mem, hasher)

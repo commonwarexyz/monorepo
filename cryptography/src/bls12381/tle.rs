@@ -309,7 +309,7 @@ pub fn decrypt<V: Variant>(signature: &V::Signature, ciphertext: &Ciphertext<V>)
     let message = xor(&ciphertext.w, &h4_value);
 
     // Recompute r and verify U = r * Public::generator()
-    let r = hash::h3(&sigma, &message);
+    let r = hash::h3(&sigma, message.as_ref());
     let mut expected_u = V::Public::generator();
     expected_u *= &r;
     if ciphertext.u != expected_u {

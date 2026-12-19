@@ -33,7 +33,7 @@ fn run_lookup_miss<T: Translator>(
     // Populate the index
     let mut index = unordered::Index::new(DummyMetrics, translator);
     for (i, key) in inserted_keys.iter().enumerate().take(items) {
-        index.insert(key, i as u64);
+        index.insert(key.as_ref(), i as u64);
     }
 
     let label = format!("{}/translator={name} items={items}", module_path!());
@@ -43,7 +43,7 @@ fn run_lookup_miss<T: Translator>(
             for _ in 0..iters {
                 let start = Instant::now();
                 for key in &missing_keys {
-                    black_box(index.get(key).next().is_none());
+                    black_box(index.get(key.as_ref()).next().is_none());
                 }
                 total += start.elapsed();
             }
@@ -59,7 +59,7 @@ fn translated_key_misses<T: Translator>(
 ) -> Vec<Digest> {
     let mut seen: HashSet<_> = inserted_keys
         .iter()
-        .map(|key| translator.transform(key))
+        .map(|key| translator.transform(key.as_ref()))
         .collect();
 
     let mut misses = Vec::with_capacity(count);
@@ -68,7 +68,7 @@ fn translated_key_misses<T: Translator>(
         let key = Sha256::hash(&[&i.to_be_bytes()]);
         // Keep translated misses distinct so we do not benchmark repeated probes into the
         // same empty bucket.
-        if seen.insert(translator.transform(&key)) {
+        if seen.insert(translator.transform(key.as_ref())) {
             misses.push(key);
         }
         i += 1;

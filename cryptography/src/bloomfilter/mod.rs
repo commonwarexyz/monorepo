@@ -135,8 +135,8 @@ impl<H: Hasher> BloomFilter<H> {
 
         // Extract two 64-bit hash values from the digest of the item
         let digest = H::hash(&[item]);
-        let h1 = u64::from_be_bytes(digest[0..8].try_into().unwrap());
-        let mut h2 = u64::from_be_bytes(digest[8..16].try_into().unwrap());
+        let h1 = u64::from_be_bytes(digest.as_ref()[0..8].try_into().unwrap());
+        let mut h2 = u64::from_be_bytes(digest.as_ref()[8..16].try_into().unwrap());
 
         // Ensure h2 is odd (non-zero). If h2 were 0, all k hash functions would
         // produce the same index (h1), defeating the purpose of multiple hashers.

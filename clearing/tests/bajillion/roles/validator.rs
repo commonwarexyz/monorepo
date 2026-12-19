@@ -95,7 +95,7 @@ impl<D: Digest> Default for Persisted<D> {
 pub struct Validator<E, P, O, H, T, S, A>
 where
     E: Context + Spawner,
-    P: PublicKey,
+    P: PublicKey + AsRef<[u8]>,
     O: PublicKey,
     H: Hasher,
     T: Translator,
@@ -117,7 +117,7 @@ where
 impl<E, P, O, H, T, S, A> Validator<E, P, O, H, T, S, A>
 where
     E: Context + Spawner,
-    P: PublicKey,
+    P: PublicKey + AsRef<[u8]>,
     O: PublicKey,
     H: Hasher,
     T: Translator,

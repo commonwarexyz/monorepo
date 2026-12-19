@@ -408,7 +408,10 @@ where
         &mut self,
         account: &P,
         balance: Option<&BalanceProof<H::Digest, A>>,
-    ) -> Result<A, Refusal> {
+    ) -> Result<A, Refusal>
+    where
+        P: AsRef<[u8]>,
+    {
         let persisted = &self.persisted;
         if persisted.halt.is_none() {
             return Err(Refusal::NotHalted);

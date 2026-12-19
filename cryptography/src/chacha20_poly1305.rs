@@ -267,7 +267,7 @@ mod tests {
                     cipher = next;
                     log.extend(aad.encode());
                     log.extend(data.encode());
-                    log.extend_from_slice(&tag);
+                    log.extend_from_slice(tag.as_ref());
                 }
                 log
             }

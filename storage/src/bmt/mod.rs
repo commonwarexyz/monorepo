@@ -1757,7 +1757,7 @@ mod tests {
 
         // The root should be the hash of empty data
         let empty = Sha256::hash(&[b""]);
-        let expected_root = Sha256::hash(&[&0u32.to_be_bytes(), &empty]);
+        let expected_root = Sha256::hash(&[&0u32.to_be_bytes(), empty.as_ref()]);
         assert_eq!(roots[0], expected_root);
     }
 

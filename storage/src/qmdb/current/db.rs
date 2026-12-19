@@ -689,7 +689,7 @@ where
             .enumerate()
         {
             let key = U64::new(NODE_PREFIX, i as u64);
-            self.metadata.put(key, digest.to_vec());
+            self.metadata.put(key, digest.as_ref().to_vec());
         }
 
         self.metadata = self.metadata.sync().await?;

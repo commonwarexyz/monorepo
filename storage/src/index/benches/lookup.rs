@@ -30,7 +30,7 @@ fn run_lookup<T: Translator>(
     // Populate the index
     let mut index = unordered::Index::new(DummyMetrics, translator);
     for (i, key) in keys.iter().enumerate().take(items) {
-        index.insert(key, i as u64);
+        index.insert(key.as_ref(), i as u64);
     }
 
     // Shuffle lookup order
@@ -45,7 +45,7 @@ fn run_lookup<T: Translator>(
             for _ in 0..iters {
                 let start = Instant::now();
                 for key in &lookup_keys {
-                    black_box(index.get(key).next().is_some());
+                    black_box(index.get(key.as_ref()).next().is_some());
                 }
                 total += start.elapsed();
             }
@@ -63,7 +63,7 @@ fn run_lookup_prebuilt<I: Unordered<Value = u64>>(
     keys: &[Digest],
 ) {
     for (i, key) in keys.iter().enumerate().take(items) {
-        index.insert(key, i as u64);
+        index.insert(key.as_ref(), i as u64);
     }
 
     let mut rng = TestRng::new(1);
@@ -77,7 +77,7 @@ fn run_lookup_prebuilt<I: Unordered<Value = u64>>(
             for _ in 0..iters {
                 let start = Instant::now();
                 for key in &lookup_keys {
-                    black_box(index.get(key).next().is_some());
+                    black_box(index.get(key.as_ref()).next().is_some());
                 }
                 total += start.elapsed();
             }

@@ -6,8 +6,8 @@ use crate::slh_dsa::{
 use alloc::sync::Arc;
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write,
+    ArrayBacked, Buf, ByteArray, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
@@ -465,12 +465,6 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     }
 }
 
-impl<V: Variant> Write for PublicKey<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for PublicKey<V> {
     type Cfg = ();
 
@@ -480,36 +474,28 @@ impl<V: Variant> Read for PublicKey<V> {
     }
 }
 
-impl<V: Variant> FixedSize for PublicKey<V> {
-    const SIZE: usize = V::PublicKey::SIZE;
-}
-
 impl<V: Variant> Span for PublicKey<V> {}
+
+impl<V: Variant> ArrayBacked for PublicKey<V> {}
 
 impl<V: Variant> Array for PublicKey<V> {}
 
-impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for PublicKey<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::PublicKey as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -536,12 +522,6 @@ pub struct Signature<V: Variant> {
 
 impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
-impl<V: Variant> Write for Signature<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(&self.raw);
-    }
-}
-
 impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
@@ -554,24 +534,17 @@ impl<V: Variant> Read for Signature<V> {
     }
 }
 
-impl<V: Variant> FixedSize for Signature<V> {
-    const SIZE: usize = V::Signature::SIZE;
-}
-
 impl<V: Variant> Span for Signature<V> {}
+
+impl<V: Variant> ArrayBacked for Signature<V> {}
 
 impl<V: Variant> Array for Signature<V> {}
 
-impl<V: Variant> AsRef<[u8]> for Signature<V> {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl<V: Variant> Deref for Signature<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.raw
+    type Target = <V::Signature as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        ByteArray::from_slice(&self.raw)
+            .expect("a signature must hold the bytes of its encoded size")
     }
 }
 
@@ -922,7 +895,7 @@ mod tests {
         // Start from a valid signature and alter its bytes only in the signature case.
         let mut signature = PrivateKey::<V>::random(TestRng::new(0)).sign(NAMESPACE, MESSAGE);
         if flip {
-            let mut raw = signature.to_vec();
+            let mut raw = signature.as_ref().to_vec();
             raw[Signature::<V>::SIZE / 2] ^= 1;
             signature = Signature::decode(raw).unwrap();
         }
@@ -1023,12 +996,12 @@ mod tests {
 
         // Public values use the hexadecimal representation of their encoded bytes.
         let public_key = key.public_key();
-        assert_eq!(format!("{:?}", public_key), hex(&public_key));
-        assert_eq!(format!("{}", public_key), hex(&public_key));
+        assert_eq!(format!("{:?}", public_key), hex(public_key.as_ref()));
+        assert_eq!(format!("{}", public_key), hex(public_key.as_ref()));
 
         let signature = key.sign(NAMESPACE, MESSAGE);
-        assert_eq!(format!("{:?}", signature), hex(&signature));
-        assert_eq!(format!("{}", signature), hex(&signature));
+        assert_eq!(format!("{:?}", signature), hex(signature.as_ref()));
+        assert_eq!(format!("{}", signature), hex(signature.as_ref()));
     }
 
     /// Deriving the public key must agree with the signing interface.

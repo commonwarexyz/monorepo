@@ -308,7 +308,7 @@ where
 /// An operator, a committee of validators certifying with scheme `C`, and the ledger they settle
 /// on.
 struct Deployment<
-    P: commonware_cryptography::PublicKey,
+    P: commonware_cryptography::PublicKey + AsRef<[u8]>,
     K: Signer,
     C: certificate::Scheme,
     A: Amount,
@@ -337,7 +337,7 @@ impl TestDeployment {
 
 impl<P, K, C, A> Deployment<P, K, C, A>
 where
-    P: commonware_cryptography::PublicKey,
+    P: commonware_cryptography::PublicKey + AsRef<[u8]>,
     K: Signer,
     C: certificate::Scheme
         + for<'a> certificate::Verifier<Subject<'a, Digest> = &'a Summary<Sha256>>,

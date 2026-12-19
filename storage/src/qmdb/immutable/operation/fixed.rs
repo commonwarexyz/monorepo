@@ -2,7 +2,7 @@ use super::{COMMIT_CONTEXT, Operation, SET_CONTEXT};
 use crate::{
     merkle::Family,
     qmdb::{
-        operation::{commit_fixed_operation_size, read_commit_fixed, write_commit_fixed},
+        operation::{Key, commit_fixed_operation_size, read_commit_fixed, write_commit_fixed},
         value::{FixedEncoding, FixedValue},
     },
 };
@@ -26,11 +26,11 @@ const fn total_op_size<K: Array, V: FixedSize>() -> usize {
     const_max(set_op_size::<K, V>(), commit_fixed_operation_size::<V>())
 }
 
-impl<F: Family, K: Array, V: FixedValue> FixedSize for Operation<F, K, FixedEncoding<V>> {
+impl<F: Family, K: Array + Key, V: FixedValue> FixedSize for Operation<F, K, FixedEncoding<V>> {
     const SIZE: usize = total_op_size::<K, V>();
 }
 
-impl<F: Family, K: Array, V: FixedValue> Write for Operation<F, K, FixedEncoding<V>> {
+impl<F: Family, K: Array + Key, V: FixedValue> Write for Operation<F, K, FixedEncoding<V>> {
     fn write(&self, buf: &mut impl BufMut) {
         let total = total_op_size::<K, V>();
         match &self {
@@ -49,7 +49,7 @@ impl<F: Family, K: Array, V: FixedValue> Write for Operation<F, K, FixedEncoding
     }
 }
 
-impl<F: Family, K: Array, V: FixedValue> Read for Operation<F, K, FixedEncoding<V>> {
+impl<F: Family, K: Array + Key, V: FixedValue> Read for Operation<F, K, FixedEncoding<V>> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, _: &Self::Cfg) -> Result<Self, CodecError> {

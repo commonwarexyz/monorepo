@@ -146,7 +146,7 @@ fn fuzz_fill_and_format(byte_val: u8) {
     let digest = OurSha256::fill(byte_val);
 
     // Test Deref trait
-    let slice: &[u8] = &digest;
+    let slice: &[u8] = digest.as_ref();
     assert_eq!(slice.len(), 32);
     assert!(slice.iter().all(|&b| b == byte_val));
 

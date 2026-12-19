@@ -7872,8 +7872,13 @@ pub(crate) mod tests {
                 .unwrap();
             let db = db.apply_batch(seed).await.unwrap().commit().await.unwrap();
 
-            let committed_loc = db.index.get(&key_db).next().copied().unwrap();
-            let committed_loc_second = db.index.get(&key_db_second).next().copied().unwrap();
+            let committed_loc = db.index.get(key_db.as_ref()).next().copied().unwrap();
+            let committed_loc_second = db
+                .index
+                .get(key_db_second.as_ref())
+                .next()
+                .copied()
+                .unwrap();
 
             // Create a parent batch with an in-memory ancestor key.
             let parent = db
@@ -10375,8 +10380,9 @@ pub(crate) mod tests {
                     for (key, value) in expected {
                         assert_eq!(db.get(&key).await.unwrap(), value, "live {key:?}");
                     }
-                    let locs =
-                        |key: &sha256::Digest| db.index.get(key).copied().collect::<Vec<_>>();
+                    let locs = |key: &sha256::Digest| {
+                        db.index.get(key.as_ref()).copied().collect::<Vec<_>>()
+                    };
                     assert_eq!(locs(&created), vec![z_created]);
                     assert_eq!(locs(&updated), vec![z_updated]);
                     assert!(!db.bitmap.get_bit(*x_created));

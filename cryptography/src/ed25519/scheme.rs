@@ -7,7 +7,9 @@ use alloc::borrow::{Cow, ToOwned};
 #[cfg(all(not(feature = "std"), feature = "arbitrary"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    ArrayBacked, Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_parallel::Strategy;
@@ -192,12 +194,6 @@ impl PublicKey {
     }
 }
 
-impl Write for PublicKey {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.key.as_bytes().write(buf);
-    }
-}
-
 impl Read for PublicKey {
     type Cfg = ();
 
@@ -214,24 +210,22 @@ impl Read for PublicKey {
     }
 }
 
-impl FixedSize for PublicKey {
-    const SIZE: usize = PUBLIC_KEY_LENGTH;
-}
-
 impl Span for PublicKey {}
+
+impl ArrayBacked for PublicKey {}
 
 impl Array for PublicKey {}
 
 impl AsRef<[u8]> for PublicKey {
     fn as_ref(&self) -> &[u8] {
-        self.key.as_ref()
+        self.key.as_bytes()
     }
 }
 
 impl Deref for PublicKey {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.key.as_ref()
+    type Target = [u8; PUBLIC_KEY_LENGTH];
+    fn deref(&self) -> &Self::Target {
+        self.key.as_bytes()
     }
 }
 
@@ -278,12 +272,6 @@ pub struct Signature {
 
 impl crate::Signature for Signature {}
 
-impl Write for Signature {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for Signature {
     type Cfg = ();
 
@@ -293,23 +281,15 @@ impl Read for Signature {
     }
 }
 
-impl FixedSize for Signature {
-    const SIZE: usize = SIGNATURE_LENGTH;
-}
-
 impl Span for Signature {}
+
+impl ArrayBacked for Signature {}
 
 impl Array for Signature {}
 
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for Signature {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; SIGNATURE_LENGTH];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }

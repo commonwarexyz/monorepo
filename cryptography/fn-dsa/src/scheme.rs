@@ -16,8 +16,8 @@ use crate::{
 use alloc::{boxed::Box, sync::Arc, vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
+    ArrayBacked, Buf, ByteArray, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, varint::MAX_U64_VARINT_SIZE,
 };
 use commonware_cryptography::{Secret, Signer, Verifier};
 use commonware_formatting::Hex;
@@ -326,12 +326,6 @@ impl<V: Variant> Verifier for PublicKey<V> {
     }
 }
 
-impl<V: Variant> Write for PublicKey<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for PublicKey<V> {
     type Cfg = ();
 
@@ -347,36 +341,28 @@ impl<V: Variant> Read for PublicKey<V> {
     }
 }
 
-impl<V: Variant> FixedSize for PublicKey<V> {
-    const SIZE: usize = V::PublicKey::SIZE;
-}
-
 impl<V: Variant> Span for PublicKey<V> {}
+
+impl<V: Variant> ArrayBacked for PublicKey<V> {}
 
 impl<V: Variant> Array for PublicKey<V> {}
 
-impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for PublicKey<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::PublicKey as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -399,12 +385,6 @@ pub struct Signature<V: Variant> {
 
 impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
-impl<V: Variant> Write for Signature<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(&self.raw);
-    }
-}
-
 impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
@@ -417,24 +397,17 @@ impl<V: Variant> Read for Signature<V> {
     }
 }
 
-impl<V: Variant> FixedSize for Signature<V> {
-    const SIZE: usize = V::Signature::SIZE;
-}
-
 impl<V: Variant> Span for Signature<V> {}
+
+impl<V: Variant> ArrayBacked for Signature<V> {}
 
 impl<V: Variant> Array for Signature<V> {}
 
-impl<V: Variant> AsRef<[u8]> for Signature<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for Signature<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::Signature as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        ByteArray::from_slice(&self.raw)
+            .expect("a signature must hold the bytes of its encoded size")
     }
 }
 
@@ -675,7 +648,7 @@ mod tests {
     ) {
         let mut signature = PrivateKey::<V>::from_seed(0).sign(NAMESPACE, MESSAGE);
         if let Some(flip) = flip {
-            let mut raw = signature.to_vec();
+            let mut raw = signature.as_ref().to_vec();
             let at = flip.rem_euclid(Signature::<V>::SIZE as isize) as usize;
             raw[at] ^= 1;
             signature = Signature::decode(raw).unwrap();
@@ -691,8 +664,8 @@ mod tests {
     #[case::fn_dsa_1024(PhantomData::<FnDsa1024>, 0x3A)]
     fn signature_layout<V: Variant>(#[case] _variant: PhantomData<V>, #[case] header: u8) {
         let signature = PrivateKey::<V>::from_seed(0).sign(NAMESPACE, MESSAGE);
-        assert_eq!(signature[0], header);
-        assert_eq!(signature[Signature::<V>::SIZE - 1], 0);
+        assert_eq!(signature.as_ref()[0], header);
+        assert_eq!(signature.as_ref()[Signature::<V>::SIZE - 1], 0);
     }
 
     /// Checks that the verifier rejects a second encoding of a signature: a zero coefficient of
@@ -707,7 +680,7 @@ mod tests {
             .find_map(|i| {
                 let message = i.to_be_bytes();
                 let signature = key.sign(NAMESPACE, &message);
-                scan_s2(&signature, V::DEGREE)
+                scan_s2(signature.as_ref(), V::DEGREE)
                     .1
                     .map(|sign| (message, signature, sign))
             })
@@ -715,7 +688,7 @@ mod tests {
         assert!(key.public_key().verify(NAMESPACE, &message, &signature));
 
         // Negate the zero
-        let mut raw = signature.to_vec();
+        let mut raw = signature.as_ref().to_vec();
         raw[sign / 8] |= 1 << (sign % 8);
         let negated = Signature::<V>::decode(raw).unwrap();
         assert!(!key.public_key().verify(NAMESPACE, &message, &negated));
@@ -734,7 +707,7 @@ mod tests {
             .find_map(|i| {
                 let message = i.to_be_bytes();
                 let signature = key.sign(NAMESPACE, &message);
-                let (end_bit, _) = scan_s2(&signature, V::DEGREE);
+                let (end_bit, _) = scan_s2(signature.as_ref(), V::DEGREE);
                 (end_bit % 8 != 0 && end_bit / 8 + 1 < Signature::<V>::SIZE)
                     .then_some((message, signature, end_bit))
             })
@@ -742,13 +715,13 @@ mod tests {
         assert!(key.public_key().verify(NAMESPACE, &message, &signature));
 
         // Set the first unused bit inside the partial final byte
-        let mut raw = signature.to_vec();
+        let mut raw = signature.as_ref().to_vec();
         raw[end_bit / 8] |= 1 << (end_bit % 8);
         let padded = Signature::<V>::decode(raw).unwrap();
         assert!(!key.public_key().verify(NAMESPACE, &message, &padded));
 
         // Set the first bit of the next trailing zero byte
-        let mut raw = signature.to_vec();
+        let mut raw = signature.as_ref().to_vec();
         raw[end_bit / 8 + 1] |= 1;
         let padded = Signature::<V>::decode(raw).unwrap();
         assert!(!key.public_key().verify(NAMESPACE, &message, &padded));
@@ -765,7 +738,7 @@ mod tests {
                 Err(CodecError::Invalid("fn_dsa::PublicKey", "malformed"))
             )
         };
-        let valid = PrivateKey::<V>::from_seed(0).public_key().to_vec();
+        let valid = PrivateKey::<V>::from_seed(0).public_key().as_ref().to_vec();
         assert_eq!(valid[0], V::PUBLIC_KEY_HEADER);
 
         // The header of the other parameter set
@@ -894,12 +867,12 @@ mod tests {
         assert_eq!(format!("{}", key), "PrivateKey(Secret([REDACTED]))");
 
         let public_key = key.public_key();
-        assert_eq!(format!("{:?}", public_key), hex(&public_key));
-        assert_eq!(format!("{}", public_key), hex(&public_key));
+        assert_eq!(format!("{:?}", public_key), hex(public_key.as_ref()));
+        assert_eq!(format!("{}", public_key), hex(public_key.as_ref()));
 
         let signature = key.sign(NAMESPACE, MESSAGE);
-        assert_eq!(format!("{:?}", signature), hex(&signature));
-        assert_eq!(format!("{}", signature), hex(&signature));
+        assert_eq!(format!("{:?}", signature), hex(signature.as_ref()));
+        assert_eq!(format!("{}", signature), hex(signature.as_ref()));
     }
 
     /// Checks that a private key converts to its public key.
@@ -989,7 +962,10 @@ mod tests {
         impl<V: Signers> Conformance for Sign<V> {
             async fn commit(seed: u64) -> Vec<u8> {
                 let signer = &V::signers()[(seed % KEYS as u64) as usize];
-                signer.sign(NAMESPACE, &seed.to_be_bytes()).to_vec()
+                signer
+                    .sign(NAMESPACE, &seed.to_be_bytes())
+                    .as_ref()
+                    .to_vec()
             }
         }
 
@@ -1091,7 +1067,7 @@ mod tests {
                 assert!(simd_pk_from_ref.verify(NAMESPACE, &msg, &simd_sig_from_ref));
 
                 // A bit flip in the compressed second component must invalidate the signature.
-                let mut bad = simd_sig.to_vec();
+                let mut bad = simd_sig.as_ref().to_vec();
                 bad[S2_OFFSET] ^= 1;
                 let bad_sig = Signature::<SimdVar>::decode(bad).unwrap();
                 assert!(!simd_pk.verify(NAMESPACE, &msg, &bad_sig));

@@ -46,13 +46,13 @@ fn run_benchmark<I: Unordered<Value = u64>>(
 ) -> Duration {
     // Seed the index with initial values.
     for (k, v) in kvs {
-        index.insert(k, *v);
+        index.insert(k.as_ref(), *v);
     }
 
     // Overwrite every key using insert_and_retain: drop the old value, insert the new one.
     let start = Instant::now();
     for (k, v) in kvs {
-        index.insert_and_retain(k, *v + 1, |old| *old != *v);
+        index.insert_and_retain(k.as_ref(), *v + 1, |old| *old != *v);
     }
     start.elapsed()
 }

@@ -1,6 +1,8 @@
 use crate::Secret;
 use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    ArrayBacked, Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+};
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
 use commonware_utils::{Array, Span};
@@ -152,12 +154,6 @@ impl PublicKeyInner {
     }
 }
 
-impl Write for PublicKeyInner {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for PublicKeyInner {
     type Cfg = ();
 
@@ -169,11 +165,9 @@ impl Read for PublicKeyInner {
     }
 }
 
-impl FixedSize for PublicKeyInner {
-    const SIZE: usize = PUBLIC_KEY_LENGTH;
-}
-
 impl Span for PublicKeyInner {}
+
+impl ArrayBacked for PublicKeyInner {}
 
 impl Array for PublicKeyInner {}
 
@@ -183,15 +177,9 @@ impl Hash for PublicKeyInner {
     }
 }
 
-impl AsRef<[u8]> for PublicKeyInner {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for PublicKeyInner {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; PUBLIC_KEY_LENGTH];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }
@@ -280,12 +268,6 @@ macro_rules! impl_public_key_wrapper {
     ($name:ident) => {
         impl crate::PublicKey for $name {}
 
-        impl commonware_codec::Write for $name {
-            fn write(&self, buf: &mut impl bytes::BufMut) {
-                self.0.write(buf);
-            }
-        }
-
         impl commonware_codec::Read for $name {
             type Cfg = ();
 
@@ -294,11 +276,9 @@ macro_rules! impl_public_key_wrapper {
             }
         }
 
-        impl commonware_codec::FixedSize for $name {
-            const SIZE: usize = PUBLIC_KEY_LENGTH;
-        }
-
         impl commonware_utils::Span for $name {}
+
+        impl commonware_codec::ArrayBacked for $name {}
 
         impl commonware_utils::Array for $name {}
 
@@ -310,13 +290,13 @@ macro_rules! impl_public_key_wrapper {
 
         impl AsRef<[u8]> for $name {
             fn as_ref(&self) -> &[u8] {
-                self.0.as_ref()
+                &**self
             }
         }
 
         impl core::ops::Deref for $name {
-            type Target = [u8];
-            fn deref(&self) -> &[u8] {
+            type Target = [u8; PUBLIC_KEY_LENGTH];
+            fn deref(&self) -> &Self::Target {
                 &self.0
             }
         }

@@ -2533,13 +2533,13 @@ pub(super) mod tests {
         let key4 = Sha256::fill(4);
         db = db.prune(Location::new(9)).await.unwrap();
         assert_eq!(db.index.len(), 6);
-        assert!(db.index.get(&key4).eq([9]));
+        assert!(db.index.get(key4.as_ref()).eq([9]));
         assert!(db.get(&key4).await.unwrap().is_none());
 
         // Pruning past it retires it from the index too.
         db = db.prune(Location::new(10)).await.unwrap();
         assert_eq!(db.index.len(), 5);
-        assert!(db.index.get(&key4).next().is_none());
+        assert!(db.index.get(key4.as_ref()).next().is_none());
 
         // Pruning to the floor keeps the set there, which stays readable.
         assert_eq!(db.inactivity_floor(), Location::new(19));
@@ -2834,7 +2834,7 @@ pub(super) mod tests {
         let locations = |db: &TestDb<F, V, C>| {
             keys.iter()
                 .map(|key| {
-                    let mut locations: Vec<_> = db.index.get(key).collect();
+                    let mut locations: Vec<_> = db.index.get(key.as_ref()).collect();
                     locations.sort();
                     locations
                 })

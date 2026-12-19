@@ -1818,7 +1818,7 @@ pub(crate) mod test {
 
         drop(db);
         let db: AnyTestGeneric<F> = open_db_generic::<F>(db_context.child("reopened")).await;
-        let iter = db.index.get(&k);
+        let iter = db.index.get(k.as_ref());
         assert_eq!(iter.cloned().collect::<Vec<_>>().len(), 1);
         assert_eq!(db.root(), root);
 

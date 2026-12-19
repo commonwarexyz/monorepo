@@ -63,7 +63,7 @@ fn bench_update_family<F: Family>(c: &mut Criterion, runner: &tokio::Runner, fam
                                     elements.push(digest);
                                     let loc = batch.leaves();
                                     leaf_locations.push(loc);
-                                    batch = batch.add(&h, &digest);
+                                    batch = batch.add(&h, digest.as_ref());
                                 }
                                 batch.merkleize(&mem, &h)
                             };

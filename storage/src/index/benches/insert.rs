@@ -153,7 +153,7 @@ fn run_benchmark<I: Unordered<Value = u64>>(
 ) -> Duration {
     let start = Instant::now();
     for (k, v) in kvs {
-        index.insert(k, *v);
+        index.insert(k.as_ref(), *v);
     }
     start.elapsed()
 }

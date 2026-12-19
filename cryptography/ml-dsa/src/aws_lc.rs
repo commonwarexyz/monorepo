@@ -378,7 +378,7 @@ mod tests {
         let payload = union_unique(NAMESPACE, MESSAGE);
         let signature = key.sign(NAMESPACE, MESSAGE);
         UnparsedPublicKey::new(verification, pair.public_key().as_ref())
-            .verify(&payload, &signature)
+            .verify(&payload, signature.as_ref())
             .unwrap();
 
         // This crate verifies a hedged signature from aws-lc.

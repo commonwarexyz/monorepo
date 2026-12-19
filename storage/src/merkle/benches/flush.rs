@@ -87,7 +87,7 @@ fn bench_flush_family<F: Family>(c: &mut Criterion, family: &'static str) {
                         // Untimed: apply a batch of `n` leaves to the in-memory structure.
                         let mut batch = merkle.new_batch();
                         for _ in 0..n {
-                            batch = batch.add(&hasher, &sha256::Digest::random(&mut rng));
+                            batch = batch.add(&hasher, sha256::Digest::random(&mut rng).as_ref());
                         }
                         let batch = batch.merkleize(merkle.mem(), &hasher);
                         merkle = merkle.apply_batch(&batch).unwrap();

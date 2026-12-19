@@ -87,7 +87,7 @@ commonware_macros::stability_scope!(BETA {
     use commonware_codec::{BufsMut, CodecFixed, Encode, EncodeSize, ReadExt, Write};
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
-    use commonware_utils::{Array, ByteArray};
+    use commonware_utils::Array;
     use core::{fmt, future::Future, num::NonZeroUsize};
     use rand_chacha::ChaCha20Rng;
     use rand_core::{CryptoRng, SeedableRng as _};
@@ -276,21 +276,17 @@ commonware_macros::stability_scope!(BETA {
     /// Specializes the [commonware_utils::Array] trait with the Copy trait for cryptographic digests
     /// (which should be cheap to clone).
     ///
+    /// A digest is exactly a byte array (see [commonware_codec::ArrayBacked]). Every value of a
+    /// digest type holds [commonware_codec::FixedSize::SIZE] bytes, and its encoding is those
+    /// bytes.
+    ///
     /// # Warning
     ///
     /// This trait requires [`Random::random`], but generating a digest at random is
     /// typically reserved for testing, and not production use.
     pub trait Digest: Array + Copy + Random {
-        /// The digest's bytes as an array. Its length is part of the type, so every value of a
-        /// digest type has the same number of bytes.
-        type Raw: ByteArray;
-
         /// An empty (all-zero) digest.
         const EMPTY: Self;
-
-        /// Returns the digest's bytes, the same bytes [AsRef] and [Deref](core::ops::Deref)
-        /// expose as a slice.
-        fn raw(&self) -> &Self::Raw;
     }
 
     /// An object that can be uniquely represented as a [Digest].

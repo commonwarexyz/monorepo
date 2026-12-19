@@ -81,7 +81,7 @@ impl<K: Key, V: ValueEncoding> Parts for Update<K, V> {
     }
 }
 
-impl<K: Array, V: FixedValue> FixedSize for Update<K, FixedEncoding<V>> {
+impl<K: Array + Key, V: FixedValue> FixedSize for Update<K, FixedEncoding<V>> {
     const SIZE: usize = K::SIZE + V::SIZE;
 }
 
@@ -96,7 +96,7 @@ where
     }
 }
 
-impl<K: Array, V: FixedValue> Read for Update<K, FixedEncoding<V>> {
+impl<K: Array + Key, V: FixedValue> Read for Update<K, FixedEncoding<V>> {
     type Cfg = ();
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {

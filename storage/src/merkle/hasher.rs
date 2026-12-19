@@ -1,9 +1,9 @@
 //! Shared hasher trait and standard implementation for Merkle-family data structures.
 
 use crate::merkle::{Bagging, Error, Family, Location, Position};
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Digest, Hasher as CHasher, StridedLayout};
 use commonware_parallel::Sequential;
-use commonware_utils::ByteArray;
 use core::marker::PhantomData;
 
 /// The width of the big-endian position that leaf and node messages start with. Each slot of
@@ -72,11 +72,7 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
         left: &Self::Digest,
         right: &Self::Digest,
     ) -> Self::Digest {
-        self.hash(&[
-            &(*pos).to_be_bytes(),
-            left.raw().as_ref(),
-            right.raw().as_ref(),
-        ])
+        self.hash(&[&(*pos).to_be_bytes(), left.as_ref(), right.as_ref()])
     }
 
     /// Computes digests for two nodes at once.
@@ -167,7 +163,7 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
 
     /// Folds a peak digest into a running accumulator: `Hash(acc || peak)`.
     fn fold(&self, acc: &Self::Digest, peak: &Self::Digest) -> Self::Digest {
-        self.hash(&[acc, peak])
+        self.hash(&[acc.as_ref(), peak.as_ref()])
     }
 
     /// Computes a root using `inactive_peaks` and the bagging policy carried by `self`.
@@ -257,13 +253,13 @@ pub trait Hasher<F: Family>: Clone + Send + Sync {
         };
 
         if committed_inactive_peaks == 0 {
-            Some(self.hash(&[&domain, &(*leaves).to_be_bytes(), &folded_peaks]))
+            Some(self.hash(&[&domain, &(*leaves).to_be_bytes(), folded_peaks.as_ref()]))
         } else {
             Some(self.hash(&[
                 &domain,
                 &(*leaves).to_be_bytes(),
                 &(committed_inactive_peaks as u64).to_be_bytes(),
-                &folded_peaks,
+                folded_peaks.as_ref(),
             ]))
         }
     }
@@ -336,21 +332,21 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
         H::hash_pair(
             &[
                 &(*left_pos).to_be_bytes(),
-                left_left.raw().as_ref(),
-                left_right.raw().as_ref(),
+                left_left.as_ref(),
+                left_right.as_ref(),
             ],
             &[
                 &(*right_pos).to_be_bytes(),
-                right_left.raw().as_ref(),
-                right_right.raw().as_ref(),
+                right_left.as_ref(),
+                right_right.as_ref(),
             ],
             &Sequential,
         )
     }
 
     fn node_layout(&self) -> Option<StridedLayout> {
-        // A node hashes its children's raw bytes. Their codec can include extra framing.
-        let child = <H::Digest as Digest>::Raw::LEN;
+        // A node hashes its children's bytes.
+        let child = H::Digest::SIZE;
         let message = POSITION_LEN.checked_add(child.checked_mul(2)?)?;
         H::strided_pair_layout(message)
     }
@@ -374,7 +370,7 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             return;
         }
 
-        let digest_len = <H::Digest as Digest>::Raw::LEN;
+        let digest_len = H::Digest::SIZE;
         let message_len = POSITION_LEN + 2 * digest_len;
         let stride = layout.stride();
         let group_bytes = width * stride;
@@ -400,8 +396,8 @@ impl<F: Family, H: CHasher> Hasher<F> for Standard<H> {
             let active = &mut buf[..node_chunk.len() * stride];
             for (slot, (pos, left, right)) in active.chunks_exact_mut(stride).zip(node_chunk) {
                 slot[..POSITION_LEN].copy_from_slice(&(*pos).to_be_bytes());
-                slot[POSITION_LEN..POSITION_LEN + digest_len].copy_from_slice(left.raw().as_ref());
-                slot[POSITION_LEN + digest_len..message_len].copy_from_slice(right.raw().as_ref());
+                slot[POSITION_LEN..POSITION_LEN + digest_len].copy_from_slice(left.as_ref());
+                slot[POSITION_LEN + digest_len..message_len].copy_from_slice(right.as_ref());
             }
             H::hash_strided(active, stride, message_len, out_chunk);
         }
@@ -1010,16 +1006,16 @@ mod tests {
         let digest1 = test_digest::<H>(1);
         let digest2 = test_digest::<H>(2);
 
-        let out = mmr_hasher.leaf_digest(Position::new(0), &digest1);
+        let out = mmr_hasher.leaf_digest(Position::new(0), digest1.as_ref());
         assert_ne!(out, test_digest::<H>(0), "hash should be non-zero");
 
-        let mut out2 = mmr_hasher.leaf_digest(Position::new(0), &digest1);
+        let mut out2 = mmr_hasher.leaf_digest(Position::new(0), digest1.as_ref());
         assert_eq!(out, out2, "hash should be re-computed consistently");
 
-        out2 = mmr_hasher.leaf_digest(Position::new(1), &digest1);
+        out2 = mmr_hasher.leaf_digest(Position::new(1), digest1.as_ref());
         assert_ne!(out, out2, "hash should change with different pos");
 
-        out2 = mmr_hasher.leaf_digest(Position::new(0), &digest2);
+        out2 = mmr_hasher.leaf_digest(Position::new(0), digest2.as_ref());
         assert_ne!(out, out2, "hash should change with different input digest");
     }
 

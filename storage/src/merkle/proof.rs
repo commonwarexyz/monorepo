@@ -2560,7 +2560,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for _ in 0..11 {
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2572,7 +2572,7 @@ mod tests {
             let leaf = Location::new(leaf);
             let proof: Proof<F, D> = mem.proof(&hasher, leaf, 0).unwrap();
             assert!(
-                proof.verify_element_inclusion(&hasher, leaf, &element, &root),
+                proof.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
                 "valid proof should verify successfully"
             );
         }
@@ -2582,49 +2582,49 @@ mod tests {
         let leaf = Location::<F>::new(10);
         let proof = mem.proof(&hasher, leaf, 0).unwrap();
         assert!(
-            proof.verify_element_inclusion(&hasher, leaf, &element, &root),
+            proof.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
             "proof verification should be successful"
         );
         assert!(
-            !proof.verify_element_inclusion(&hasher, leaf + 1, &element, &root),
+            !proof.verify_element_inclusion(&hasher, leaf + 1, element.as_ref(), &root),
             "proof verification should fail with incorrect element position"
         );
         assert!(
-            !proof.verify_element_inclusion(&hasher, leaf - 1, &element, &root),
+            !proof.verify_element_inclusion(&hasher, leaf - 1, element.as_ref(), &root),
             "proof verification should fail with incorrect element position 2"
         );
         assert!(
-            !proof.verify_element_inclusion(&hasher, leaf, &test_digest(0), &root),
+            !proof.verify_element_inclusion(&hasher, leaf, test_digest(0).as_ref(), &root),
             "proof verification should fail with mangled element"
         );
         let root2 = test_digest(0);
         assert!(
-            !proof.verify_element_inclusion(&hasher, leaf, &element, &root2),
+            !proof.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root2),
             "proof verification should fail with mangled root"
         );
         let mut proof2 = proof.clone();
         proof2.digests[0] = test_digest(0);
         assert!(
-            !proof2.verify_element_inclusion(&hasher, leaf, &element, &root),
+            !proof2.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
             "proof verification should fail with mangled proof hash"
         );
         proof2 = proof.clone();
         proof2.leaves = Location::new(10);
         assert!(
-            !proof2.verify_element_inclusion(&hasher, leaf, &element, &root),
+            !proof2.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
             "proof verification should fail with incorrect leaves"
         );
         proof2 = proof.clone();
         proof2.digests.push(test_digest(0));
         assert!(
-            !proof2.verify_element_inclusion(&hasher, leaf, &element, &root),
+            !proof2.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
             "proof verification should fail with extra hash"
         );
         proof2 = proof.clone();
         while !proof2.digests.is_empty() {
             proof2.digests.pop();
             assert!(
-                !proof2.verify_element_inclusion(&hasher, leaf, &element, &root),
+                !proof2.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
                 "proof verification should fail with missing digests"
             );
         }
@@ -2636,7 +2636,7 @@ mod tests {
             proof2.digests.push(test_digest(0));
             proof2.digests.extend(proof.digests[1..].iter().cloned());
             assert!(
-                !proof2.verify_element_inclusion(&hasher, leaf, &element, &root),
+                !proof2.verify_element_inclusion(&hasher, leaf, element.as_ref(), &root),
                 "proof verification should fail with extra hash even if it's unused by the computation"
             );
         }
@@ -2650,7 +2650,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2765,7 +2765,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2788,7 +2788,7 @@ mod tests {
                 assert!(proof.unwrap().verify_element_inclusion(
                     &hasher,
                     loc,
-                    &elements[*loc as usize],
+                    elements[*loc as usize].as_ref(),
                     &root
                 ));
             }
@@ -2803,7 +2803,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2840,7 +2840,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &new_elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2871,7 +2871,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -2938,7 +2938,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -3100,7 +3100,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for element in &elements {
-                batch = batch.add(&hasher, element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -3151,7 +3151,7 @@ mod tests {
         let batch = {
             let mut batch = mem.new_batch();
             for e in &elements {
-                batch = batch.add(&hasher, e);
+                batch = batch.add(&hasher, e.as_ref());
             }
             batch.merkleize(&mem, &hasher)
         };
@@ -3160,14 +3160,14 @@ mod tests {
 
         let loc = Location::new(240);
         let proof = mem.proof(&hasher, loc, 0).unwrap();
-        assert!(proof.verify_element_inclusion(&hasher, loc, &elements[240], &root));
+        assert!(proof.verify_element_inclusion(&hasher, loc, elements[240].as_ref(), &root));
 
         // Tamper with the leaves field (249 has the same peak layout for leaf 240).
         let mut tampered = proof.clone();
         tampered.leaves = Location::new(249);
         assert_ne!(tampered, proof);
         assert!(
-            !tampered.verify_element_inclusion(&hasher, loc, &elements[240], &root),
+            !tampered.verify_element_inclusion(&hasher, loc, elements[240].as_ref(), &root),
             "proof with tampered leaves field must not verify"
         );
 
@@ -3175,7 +3175,7 @@ mod tests {
         tampered.inactive_peaks = 1;
         assert_ne!(tampered, proof);
         assert!(
-            !tampered.verify_element_inclusion(&hasher, loc, &elements[240], &root),
+            !tampered.verify_element_inclusion(&hasher, loc, elements[240].as_ref(), &root),
             "proof with tampered inactive_peaks must not verify"
         );
     }

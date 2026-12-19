@@ -316,7 +316,7 @@ pub async fn run(
             },
             result = receiver.recv() => match result {
                 Ok((peer, msg)) => {
-                    let peer = hex(&peer);
+                    let peer = hex(peer.as_ref());
                     messages.push(
                         format!(
                             "[{}] {}**{}: {}",

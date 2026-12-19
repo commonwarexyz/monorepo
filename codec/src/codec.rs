@@ -4,6 +4,7 @@ use crate::{Buf, Copying, Input, error::Error};
 #[cfg(not(feature = "std"))]
 use alloc::{sync::Arc, vec::Vec};
 use bytes::{Buf as _, BufMut, Bytes, BytesMut};
+use core::ops::Deref;
 #[cfg(feature = "std")]
 use std::{sync::Arc, vec::Vec};
 
@@ -174,6 +175,54 @@ pub trait Write {
             item.write_bufs(buf);
         }
     }
+}
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl<const N: usize> Sealed for [u8; N] {}
+}
+
+/// A byte array whose length is part of its type: `[u8; N]` for some `N`.
+///
+/// No other type can implement this trait, so a value of a type bounded by it always holds
+/// exactly [Self::LEN] bytes.
+pub trait ByteArray: sealed::Sealed + AsRef<[u8]> + Copy {
+    /// The number of bytes in the array.
+    const LEN: usize;
+
+    /// Views `bytes` as this array. Returns `None` unless `bytes` holds exactly [Self::LEN]
+    /// bytes.
+    fn from_slice(bytes: &[u8]) -> Option<&Self>;
+}
+
+impl<const N: usize> ByteArray for [u8; N] {
+    const LEN: usize = N;
+
+    #[inline]
+    fn from_slice(bytes: &[u8]) -> Option<&Self> {
+        bytes.try_into().ok()
+    }
+}
+
+/// A value that is exactly a byte array.
+///
+/// [Deref] names the array, so the value has one byte view and its width is part of the type.
+/// The encoding is that array: this trait provides [Write] and [FixedSize], and a type that
+/// implements it cannot implement either one itself.
+///
+/// [Read] is left to each type, because a type can reject some arrays.
+pub trait ArrayBacked: Sized + Deref<Target: ByteArray> {}
+
+impl<T: ArrayBacked> Write for T {
+    #[inline]
+    fn write(&self, buf: &mut impl BufMut) {
+        buf.put_slice((**self).as_ref());
+    }
+}
+
+impl<T: ArrayBacked> FixedSize for T {
+    const SIZE: usize = <T::Target as ByteArray>::LEN;
 }
 
 impl<T: EncodeSize + ?Sized> EncodeSize for Arc<T> {
@@ -515,6 +564,37 @@ mod tests {
     #[should_panic(expected = "Can't encode 4 bytes into 5 bytes")]
     fn test_encode_fixed_panic() {
         let _: [u8; 5] = 42u32.encode_fixed();
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct Backed([u8; 3]);
+
+    impl Deref for Backed {
+        type Target = [u8; 3];
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl ArrayBacked for Backed {}
+
+    #[test]
+    fn test_array_backed() {
+        let value = Backed([1, 2, 3]);
+        assert_eq!(Backed::SIZE, 3);
+        assert_eq!(value.encode_size(), 3);
+        assert_eq!(value.encode(), &[1, 2, 3][..]);
+        assert_eq!(value.encode_fixed::<3>(), [1, 2, 3]);
+    }
+
+    #[test]
+    fn test_byte_array_from_slice() {
+        assert_eq!(<[u8; 3] as ByteArray>::LEN, 3);
+        assert_eq!(<[u8; 3]>::from_slice(&[1, 2, 3]), Some(&[1, 2, 3]));
+        assert_eq!(<[u8; 3]>::from_slice(&[1, 2]), None);
+        assert_eq!(<[u8; 3]>::from_slice(&[1, 2, 3, 4]), None);
+        assert_eq!(<[u8; 0]>::from_slice(&[]), Some(&[]));
     }
 
     #[derive(Debug, Eq, PartialEq, FixedArray)]

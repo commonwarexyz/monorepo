@@ -24,6 +24,8 @@
 //!   Required for efficient buffer pre-allocation.
 //! - [FixedSize]: Marker trait for types whose encoded size is constant. Automatically
 //!   implements [EncodeSize] and [MaxEncodeSize].
+//! - [ArrayBacked]: Marker trait for types that are exactly a byte array ([ByteArray]).
+//!   Automatically implements [Write] and [FixedSize], so the encoding is the array.
 //! - [MaxEncodeSize]: Provides an upper bound on encoded size that does not depend on
 //!   caller-supplied limits.
 //!
@@ -114,7 +116,8 @@
 //! # Implementing for Custom Types
 //!
 //! You typically need to implement [Write], [EncodeSize] (unless [FixedSize]), and [Read]
-//! for your custom structs and enums.
+//! for your custom structs and enums. A type that is exactly a byte array implements
+//! [ArrayBacked] and [Read] instead.
 //!
 //! ## Example 1. Fixed-Size Type
 //!
@@ -243,6 +246,42 @@
 //! // decode_cfg ensures all bytes are consumed.
 //! let decoded_item = Item::decode_cfg(bytes, &config).unwrap();
 //! assert_eq!(item, decoded_item);
+//! ```
+//!
+//! ## Example 3. Byte-Array Type
+//!
+//! ```
+//! use commonware_codec::{ArrayBacked, Buf, DecodeExt, Encode, Error, FixedSize, Read, ReadExt};
+//! use core::ops::Deref;
+//!
+//! // Define a type that is exactly four bytes
+//! #[derive(Debug, Clone, PartialEq)]
+//! struct Tag([u8; 4]);
+//!
+//! // 1. Implement Deref: Name the byte array
+//! impl Deref for Tag {
+//!     type Target = [u8; 4];
+//!     fn deref(&self) -> &Self::Target {
+//!         &self.0
+//!     }
+//! }
+//!
+//! // 2. Implement ArrayBacked (provides Write and FixedSize automatically)
+//! impl ArrayBacked for Tag {}
+//!
+//! // 3. Implement Read: Reject any array that is not a valid value
+//! impl Read for Tag {
+//!     type Cfg = ();
+//!     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, Error> {
+//!         Ok(Self(<[u8; 4]>::read(buf)?))
+//!     }
+//! }
+//!
+//! // The encoding is the array
+//! let tag = Tag(*b"ABCD");
+//! assert_eq!(Tag::SIZE, 4);
+//! assert_eq!(tag.encode().as_ref(), b"ABCD");
+//! assert_eq!(Tag::decode(tag.encode()).unwrap(), tag);
 //! ```
 
 #![doc(

@@ -467,7 +467,7 @@ mod tests {
         for writes in keyed_batches(seed) {
             db = apply_writes(db, writes).await;
         }
-        let root = db.root().to_vec();
+        let root = db.root().as_ref().to_vec();
         (db, root)
     }
 
@@ -794,7 +794,7 @@ mod tests {
             let merkleized = batch.merkleize_with(&db, &mut policy(rule)).await.unwrap();
             db = db.apply_batch(merkleized).await.unwrap();
         }
-        let root = db.root().to_vec();
+        let root = db.root().as_ref().to_vec();
         (db, root)
     }
 
@@ -1589,7 +1589,11 @@ async fn apply_both_orders<F: Family, D: DbAny<Family = F, Key = Digest, Value =
     let mut reversed = ops;
     reversed.reverse();
     let rev = apply_writes(rev, reversed).await;
-    assert_eq!(fwd.root().to_vec(), rev.root().to_vec(), "{msg}");
+    assert_eq!(
+        fwd.root().as_ref().to_vec(),
+        rev.root().as_ref().to_vec(),
+        "{msg}"
+    );
     (fwd, rev)
 }
 

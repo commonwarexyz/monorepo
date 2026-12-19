@@ -1,6 +1,5 @@
 use crate::{Array, Span};
-use bytes::BufMut;
-use commonware_codec::{Buf, FixedArray, FixedSize, Read, Write};
+use commonware_codec::{ArrayBacked, Buf, FixedArray, Read};
 use core::{
     fmt::{Debug, Display},
     ops::Deref,
@@ -10,14 +9,6 @@ use core::{
 #[derive(Clone, Copy, Default, Eq, PartialEq, Ord, PartialOrd, Hash, FixedArray)]
 #[cfg_attr(feature = "arbitrary", derive(arbitrary::Arbitrary))]
 pub struct Unit;
-
-impl Write for Unit {
-    fn write(&self, _: &mut impl BufMut) {}
-}
-
-impl FixedSize for Unit {
-    const SIZE: usize = 0;
-}
 
 impl Read for Unit {
     type Cfg = ();
@@ -40,20 +31,15 @@ impl Display for Unit {
 }
 
 impl Deref for Unit {
-    type Target = [u8];
+    type Target = [u8; 0];
 
     fn deref(&self) -> &Self::Target {
         &[]
     }
 }
 
-impl AsRef<[u8]> for Unit {
-    fn as_ref(&self) -> &[u8] {
-        &[]
-    }
-}
-
 impl Span for Unit {}
+impl ArrayBacked for Unit {}
 impl Array for Unit {}
 
 #[cfg(test)]

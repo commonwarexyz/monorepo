@@ -28,7 +28,7 @@ fn make_mem<F: Family>(elements: &[sha256::Digest]) -> Mem<F, sha256::Digest> {
     let batch = {
         let mut batch = mem.new_batch();
         for digest in elements {
-            batch = batch.add(&h, digest);
+            batch = batch.add(&h, digest.as_ref());
         }
         batch.merkleize(&mem, &h)
     };
@@ -55,7 +55,7 @@ fn bench_append_additional_family<F: Family>(c: &mut Criterion, family: &str) {
                             let h = StandardHasher::<Sha256>::new(ForwardFold);
                             let mut batch = mem.new_batch();
                             for digest in &additional {
-                                batch = batch.add(&h, digest);
+                                batch = batch.add(&h, digest.as_ref());
                             }
                             batch.merkleize(&mem, &h);
                         },

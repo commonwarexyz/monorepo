@@ -1090,7 +1090,7 @@ fn test_a_relay_cannot_change_a_key_hash(
             assert_eq!(prelude[Name::SIZE + 1..][..32], *hash(0));
             assert_eq!(prelude[Name::SIZE + 33..], *hash(1));
             assert_eq!(prelude[at..][..32], *hash(sent));
-            prelude[at..][..32].copy_from_slice(&hash(forged));
+            prelude[at..][..32].copy_from_slice(hash(forged).as_ref());
         },
     );
     assert_rejected(outcome);

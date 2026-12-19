@@ -8,8 +8,8 @@ use crate::faest::{
 use alloc::{sync::Arc, vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, util::at_least,
+    ArrayBacked, Buf, ByteArray, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, util::at_least,
 };
 use commonware_cryptography::Secret;
 use commonware_formatting::Hex;
@@ -41,6 +41,9 @@ pub trait Variant:
 {
     /// Encoded public key (`owf_input || owf_output`).
     type PublicKeyBytes: Array;
+
+    /// Encoded signature.
+    type SignatureBytes: Array;
 }
 
 mod private {
@@ -80,6 +83,7 @@ macro_rules! define_variant {
 
         impl Variant for $name {
             type PublicKeyBytes = FixedBytes<{ $params.pk_size }>;
+            type SignatureBytes = FixedBytes<{ $params.sig_size }>;
         }
 
         const _: () = {
@@ -87,6 +91,7 @@ macro_rules! define_variant {
                 <$name as private::SealedVariant>::DETERMINISTIC_RHO.len() == $params.lambda / 8
             );
             assert!(<$name as Variant>::PublicKeyBytes::SIZE == $params.pk_size);
+            assert!(<$name as Variant>::SignatureBytes::SIZE == $params.sig_size);
         };
     };
 }
@@ -364,12 +369,6 @@ impl<V: Variant> commonware_cryptography::Verifier for PublicKey<V> {
     }
 }
 
-impl<V: Variant> Write for PublicKey<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for PublicKey<V> {
     type Cfg = ();
 
@@ -379,36 +378,28 @@ impl<V: Variant> Read for PublicKey<V> {
     }
 }
 
-impl<V: Variant> FixedSize for PublicKey<V> {
-    const SIZE: usize = V::PARAMS.pk_size;
-}
-
 impl<V: Variant> Span for PublicKey<V> {}
+
+impl<V: Variant> ArrayBacked for PublicKey<V> {}
 
 impl<V: Variant> Array for PublicKey<V> {}
 
-impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for PublicKey<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::PublicKeyBytes as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -435,12 +426,6 @@ pub struct Signature<V: Variant> {
 
 impl<V: Variant> commonware_cryptography::Signature for Signature<V> {}
 
-impl<V: Variant> Write for Signature<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        buf.put_slice(&self.raw);
-    }
-}
-
 impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
@@ -455,24 +440,17 @@ impl<V: Variant> Read for Signature<V> {
     }
 }
 
-impl<V: Variant> FixedSize for Signature<V> {
-    const SIZE: usize = V::PARAMS.sig_size;
-}
-
 impl<V: Variant> Span for Signature<V> {}
+
+impl<V: Variant> ArrayBacked for Signature<V> {}
 
 impl<V: Variant> Array for Signature<V> {}
 
-impl<V: Variant> AsRef<[u8]> for Signature<V> {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl<V: Variant> Deref for Signature<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        &self.raw
+    type Target = <V::SignatureBytes as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        ByteArray::from_slice(&self.raw)
+            .expect("a signature must hold the bytes of its encoded size")
     }
 }
 
@@ -815,8 +793,8 @@ mod tests {
             // Compare the 16 bytes immediately before the opening counter.
             let sig_s = sk_s.sign(b"ns", b"same subject");
             let sig_f = sk_f.sign(b"ns", b"same subject");
-            let iv_pre_s = &sig_s[sig_s.len() - 20..sig_s.len() - 4];
-            let iv_pre_f = &sig_f[sig_f.len() - 20..sig_f.len() - 4];
+            let iv_pre_s = &sig_s.as_ref()[sig_s.as_ref().len() - 20..sig_s.as_ref().len() - 4];
+            let iv_pre_f = &sig_f.as_ref()[sig_f.as_ref().len() - 20..sig_f.as_ref().len() - 4];
             assert_ne!(
                 iv_pre_s, iv_pre_f,
                 "the s and f variants must derive distinct iv_pre values for this key and message"
@@ -974,7 +952,10 @@ mod tests {
         impl<V: Signers> Conformance for Sign<V> {
             async fn commit(seed: u64) -> Vec<u8> {
                 let signer = &V::signers()[(seed % KEYS as u64) as usize];
-                signer.sign(NAMESPACE, &seed.to_be_bytes()).to_vec()
+                signer
+                    .sign(NAMESPACE, &seed.to_be_bytes())
+                    .as_ref()
+                    .to_vec()
             }
         }
 

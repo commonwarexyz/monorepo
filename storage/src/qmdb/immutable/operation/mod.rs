@@ -190,7 +190,7 @@ mod tests {
         let set_op = VarOp::Set(key.clone(), value.clone());
         assert_eq!(
             format!("{set_op}"),
-            format!("[key:{} value:{}]", hex(&key), hex(&value.encode()))
+            format!("[key:{} value:{}]", hex(key.as_ref()), hex(&value.encode()))
         );
 
         let commit_op = VarOp::Commit(Some(value.clone()), Location::new(10));

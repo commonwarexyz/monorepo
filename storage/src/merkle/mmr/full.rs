@@ -77,7 +77,7 @@ mod tests {
             let mut batch = mmr.new_batch();
             for i in 0u64..NUM_ELEMENTS {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             let mmr = mmr.apply_batch(&batch).unwrap();
@@ -105,7 +105,7 @@ mod tests {
                 c_hasher.update(&i.to_be_bytes());
                 let (next_hasher, element) = c_hasher.finalize();
                 c_hasher = next_hasher;
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             mmr = mmr.apply_batch(&batch).unwrap();
@@ -125,7 +125,7 @@ mod tests {
                         c_hasher.update(&j.to_be_bytes());
                         let (next_hasher, element) = c_hasher.finalize();
                         c_hasher = next_hasher;
-                        batch = batch.add(&hasher, &element);
+                        batch = batch.add(&hasher, element.as_ref());
                     }
                     batch.merkleize(&reference_mmr, &hasher)
                 };
@@ -155,7 +155,7 @@ mod tests {
                     c_hasher.update(&i.to_be_bytes());
                     let (next_hasher, element) = c_hasher.finalize();
                     c_hasher = next_hasher;
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                     if i == 101 {
                         // We can't sync mid-batch, so apply the first part,
                         // sync, then start a new batch for the rest.
@@ -170,7 +170,7 @@ mod tests {
                     c_hasher.update(&i.to_be_bytes());
                     let (next_hasher, element) = c_hasher.finalize();
                     c_hasher = next_hasher;
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 let batch = batch.merkleize(mmr.mem(), &hasher);
                 mmr = mmr.apply_batch(&batch).unwrap();
@@ -205,7 +205,7 @@ mod tests {
                     c_hasher.update(&i.to_be_bytes());
                     let (next_hasher, element) = c_hasher.finalize();
                     c_hasher = next_hasher;
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 let batch = batch.merkleize(mmr.mem(), &hasher);
                 mmr = mmr.apply_batch(&batch).unwrap();
@@ -215,7 +215,7 @@ mod tests {
                     c_hasher.update(&i.to_be_bytes());
                     let (next_hasher, element) = c_hasher.finalize();
                     c_hasher = next_hasher;
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 let batch = batch.merkleize(mmr.mem(), &hasher);
                 mmr = mmr.apply_batch(&batch).unwrap();
@@ -280,7 +280,7 @@ mod tests {
             let mut batch = mmr.new_batch();
             for i in 0u64..10 {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             let mmr = mmr.apply_batch(&batch).unwrap();
@@ -290,7 +290,7 @@ mod tests {
             let mut batch_a = mmr.new_batch();
             for i in 10u64..15 {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch_a = batch_a.add(&hasher, &element);
+                batch_a = batch_a.add(&hasher, element.as_ref());
             }
             let merkleized_a = batch_a.merkleize(mmr.mem(), &hasher);
 
@@ -298,7 +298,7 @@ mod tests {
             let mut batch_b = merkleized_a.new_batch();
             for i in 15u64..20 {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch_b = batch_b.add(&hasher, &element);
+                batch_b = batch_b.add(&hasher, element.as_ref());
             }
             let merkleized_b = batch_b.merkleize(mmr.mem(), &hasher);
             let expected_root = merkleized_b.root(&hasher, 0).unwrap();
@@ -344,7 +344,7 @@ mod tests {
                     .unwrap();
             let mut batch = mmr.new_batch();
             for i in 0..5 {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(mmr.mem(), &hasher);
             let mmr = mmr.apply_batch(&batch).unwrap();
@@ -367,7 +367,7 @@ mod tests {
                     .unwrap();
             let mut batch = ref_mmr.new_batch();
             for i in 0..leaves {
-                batch = batch.add(&hasher, &test_digest(i));
+                batch = batch.add(&hasher, test_digest(i).as_ref());
             }
             let batch = batch.merkleize(ref_mmr.mem(), &hasher);
             let ref_mmr = ref_mmr.apply_batch(&batch).unwrap();
@@ -403,10 +403,10 @@ mod tests {
             // Appending the same leaf to both trees must yield the same root. Below its start the
             // sync tree holds only the pins, so a match shows init_sync placed the pins and sized
             // the tree at the boundary.
-            let batch = sync_mmr.new_batch().add(&hasher, &test_digest(999));
+            let batch = sync_mmr.new_batch().add(&hasher, test_digest(999).as_ref());
             let batch = batch.merkleize(sync_mmr.mem(), &hasher);
             let sync_mmr = sync_mmr.apply_batch(&batch).unwrap();
-            let batch = ref_mmr.new_batch().add(&hasher, &test_digest(999));
+            let batch = ref_mmr.new_batch().add(&hasher, test_digest(999).as_ref());
             let batch = batch.merkleize(ref_mmr.mem(), &hasher);
             let ref_mmr = ref_mmr.apply_batch(&batch).unwrap();
             let root = ref_mmr.root(&hasher, 0).unwrap();

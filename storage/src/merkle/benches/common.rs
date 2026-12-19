@@ -39,7 +39,7 @@ fn build<F: Family>(n: usize) -> (Mem<F, sha256::Digest>, sha256::Digest, Vec<sh
         let mut batch = mem.new_batch();
         for _ in 0..n {
             let element = sha256::Digest::random(&mut sampler);
-            batch = batch.add(&hasher, &element);
+            batch = batch.add(&hasher, element.as_ref());
             elements.push(element);
         }
         batch.merkleize(&mem, &hasher)

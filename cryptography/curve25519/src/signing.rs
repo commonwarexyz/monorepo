@@ -38,7 +38,7 @@ use ::core::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use bytes::BufMut;
-use commonware_codec::{Buf, FixedSize, Read, Write, util::at_least_items};
+use commonware_codec::{ArrayBacked, Buf, FixedSize, Read, Write, util::at_least_items};
 #[cfg(feature = "arbitrary")]
 use commonware_codec::{Copying, DecodeExt as _};
 use commonware_cryptography::{BatchEntry, BatchVerifier, Signer, Verifier};
@@ -282,28 +282,12 @@ impl Display for VerifyingKey {
     }
 }
 
-impl AsRef<[u8]> for VerifyingKey {
-    fn as_ref(&self) -> &[u8] {
-        self.bytes.as_bytes()
-    }
-}
-
 impl Deref for VerifyingKey {
-    type Target = [u8];
+    type Target = [u8; 32];
 
-    fn deref(&self) -> &[u8] {
+    fn deref(&self) -> &Self::Target {
         self.bytes.as_bytes()
     }
-}
-
-impl Write for VerifyingKey {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.bytes.as_bytes().write(buf);
-    }
-}
-
-impl FixedSize for VerifyingKey {
-    const SIZE: usize = 32;
 }
 
 impl Read for VerifyingKey {
@@ -332,6 +316,8 @@ impl Read for VerifyingKey {
 }
 
 impl Span for VerifyingKey {}
+
+impl ArrayBacked for VerifyingKey {}
 
 impl Array for VerifyingKey {}
 
@@ -542,28 +528,12 @@ impl Display for Signature {
     }
 }
 
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
 impl Deref for Signature {
-    type Target = [u8];
+    type Target = [u8; 64];
 
-    fn deref(&self) -> &[u8] {
+    fn deref(&self) -> &Self::Target {
         &self.bytes
     }
-}
-
-impl Write for Signature {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.bytes.write(buf);
-    }
-}
-
-impl FixedSize for Signature {
-    const SIZE: usize = 64;
 }
 
 impl Read for Signature {
@@ -577,6 +547,8 @@ impl Read for Signature {
 }
 
 impl Span for Signature {}
+
+impl ArrayBacked for Signature {}
 
 impl Array for Signature {}
 

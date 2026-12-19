@@ -926,7 +926,7 @@ mod tests {
         let batch = {
             let mut batch = ops_mmr.new_batch();
             for i in 0u8..4 {
-                batch = batch.add(&standard, &Sha256::fill(i));
+                batch = batch.add(&standard, Sha256::fill(i).as_ref());
             }
             batch.merkleize(&ops_mmr, &standard)
         };
@@ -981,10 +981,10 @@ mod tests {
             let mut ops_mmr = Mmr::new();
             let batch = {
                 let mut batch = ops_mmr.new_batch();
-                batch = batch.add(&hasher, &b1);
-                batch = batch.add(&hasher, &b2);
-                batch = batch.add(&hasher, &b3);
-                batch = batch.add(&hasher, &b4);
+                batch = batch.add(&hasher, b1.as_ref());
+                batch = batch.add(&hasher, b2.as_ref());
+                batch = batch.add(&hasher, b3.as_ref());
+                batch = batch.add(&hasher, b4.as_ref());
                 batch.merkleize(&ops_mmr, &hasher)
             };
 
@@ -1034,16 +1034,26 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         0,
-                        vec![&c1],
+                        vec![c1.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
-                    assert!(proof.verify_element_inclusion(&verifier, loc, &b1, &grafted_root));
+                    assert!(proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b1.as_ref(),
+                        &grafted_root
+                    ));
 
                     let loc = Location::new(1);
                     let proof = verification::range_proof(&hasher, &combined, loc..loc + 1, 0)
                         .await
                         .unwrap();
-                    assert!(proof.verify_element_inclusion(&verifier, loc, &b2, &grafted_root));
+                    assert!(proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b2.as_ref(),
+                        &grafted_root
+                    ));
 
                     let loc = Location::new(2);
                     let proof = verification::range_proof(&hasher, &combined, loc..loc + 1, 0)
@@ -1052,16 +1062,26 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         1,
-                        vec![&c2],
+                        vec![c2.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
-                    assert!(proof.verify_element_inclusion(&verifier, loc, &b3, &grafted_root));
+                    assert!(proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b3.as_ref(),
+                        &grafted_root
+                    ));
 
                     let loc = Location::new(3);
                     let proof = verification::range_proof(&hasher, &combined, loc..loc + 1, 0)
                         .await
                         .unwrap();
-                    assert!(proof.verify_element_inclusion(&verifier, loc, &b4, &grafted_root));
+                    assert!(proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b4.as_ref(),
+                        &grafted_root
+                    ));
                 }
 
                 // Verify that manipulated inputs cause proof verification to fail.
@@ -1073,22 +1093,37 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         1,
-                        vec![&c2],
+                        vec![c2.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
-                    assert!(proof.verify_element_inclusion(&verifier, loc, &b4, &grafted_root));
+                    assert!(proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b4.as_ref(),
+                        &grafted_root
+                    ));
 
                     // Wrong leaf element.
-                    assert!(!proof.verify_element_inclusion(&verifier, loc, &b3, &grafted_root));
+                    assert!(!proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b3.as_ref(),
+                        &grafted_root
+                    ));
 
                     // Wrong root.
-                    assert!(!proof.verify_element_inclusion(&verifier, loc, &b4, &ops_root));
+                    assert!(!proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b4.as_ref(),
+                        &ops_root
+                    ));
 
                     // Wrong position.
                     assert!(!proof.verify_element_inclusion(
                         &verifier,
                         loc + 1,
-                        &b4,
+                        b4.as_ref(),
                         &grafted_root,
                     ));
 
@@ -1096,19 +1131,29 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         0,
-                        vec![&c1],
+                        vec![c1.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
-                    assert!(!proof.verify_element_inclusion(&verifier, loc, &b4, &grafted_root));
+                    assert!(!proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b4.as_ref(),
+                        &grafted_root
+                    ));
 
                     // Wrong chunk index in the verifier.
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         2,
-                        vec![&c2],
+                        vec![c2.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
-                    assert!(!proof.verify_element_inclusion(&verifier, loc, &b4, &grafted_root));
+                    assert!(!proof.verify_element_inclusion(
+                        &verifier,
+                        loc,
+                        b4.as_ref(),
+                        &grafted_root
+                    ));
                 }
 
                 // Verify range proofs.
@@ -1125,7 +1170,7 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         0,
-                        vec![&c1, &c2],
+                        vec![c1.as_ref(), c2.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
                     assert!(proof.verify_range_inclusion(
@@ -1139,7 +1184,7 @@ mod tests {
                     let verifier = Verifier::<mmr::Family, Sha256>::new(
                         GRAFTING_HEIGHT,
                         0,
-                        vec![&c1],
+                        vec![c1.as_ref()],
                         ALL_CHUNKS_GRAFTABLE,
                     );
                     assert!(!proof.verify_range_inclusion(
@@ -1156,7 +1201,7 @@ mod tests {
             let b5 = Sha256::fill(0x05);
             let batch = {
                 let mut batch = ops_mmr.new_batch();
-                batch = batch.add(&hasher, &b5);
+                batch = batch.add(&hasher, b5.as_ref());
                 batch.merkleize(&ops_mmr, &hasher)
             };
 
@@ -1193,10 +1238,10 @@ mod tests {
             let verifier = Verifier::<mmr::Family, Sha256>::new(
                 GRAFTING_HEIGHT,
                 0,
-                vec![&c1],
+                vec![c1.as_ref()],
                 ALL_CHUNKS_GRAFTABLE,
             );
-            assert!(proof.verify_element_inclusion(&verifier, loc, &b1, &grafted_root));
+            assert!(proof.verify_element_inclusion(&verifier, loc, b1.as_ref(), &grafted_root));
 
             let verifier = Verifier::<mmr::Family, Sha256>::new(
                 GRAFTING_HEIGHT,
@@ -1208,7 +1253,7 @@ mod tests {
             let proof = merkle::verification::range_proof(&hasher, &combined, loc..loc + 1, 0)
                 .await
                 .unwrap();
-            assert!(proof.verify_element_inclusion(&verifier, loc, &b5, &grafted_root));
+            assert!(proof.verify_element_inclusion(&verifier, loc, b5.as_ref(), &grafted_root));
         });
     }
 
@@ -1273,7 +1318,7 @@ mod tests {
             let batch = {
                 let mut batch = ops_mmr.new_batch();
                 for i in 0u8..16 {
-                    batch = batch.add(&hasher, &Sha256::fill(i));
+                    batch = batch.add(&hasher, Sha256::fill(i).as_ref());
                 }
                 batch.merkleize(&ops_mmr, &hasher)
             };

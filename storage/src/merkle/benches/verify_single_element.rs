@@ -25,7 +25,12 @@ fn bench_verify_single_element_family<F: Family>(c: &mut Criterion, family: &str
                     |(root, proofs)| {
                         let hasher = StandardHasher::<Sha256>::new(ForwardFold);
                         for (loc, element, proof) in proofs {
-                            assert!(proof.verify_element_inclusion(&hasher, loc, &element, &root));
+                            assert!(proof.verify_element_inclusion(
+                                &hasher,
+                                loc,
+                                element.as_ref(),
+                                &root
+                            ));
                         }
                     },
                     BatchSize::LargeInput,

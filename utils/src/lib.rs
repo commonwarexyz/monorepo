@@ -64,7 +64,7 @@ commonware_macros::stability_scope!(BETA {
     pub use faults::{Faults, N3f1, N5f1};
 
     pub mod sequence;
-    pub use sequence::{Array, ByteArray, Span};
+    pub use sequence::{Array, Span};
 
     pub mod hostname;
     pub use hostname::Hostname;

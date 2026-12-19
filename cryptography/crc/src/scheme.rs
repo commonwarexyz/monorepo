@@ -28,8 +28,7 @@
 //! ```
 
 use crate::{checksum as crc32c, checksum_parts, extend};
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{ArrayBacked, Buf, Error as CodecError, FixedArray, Read, ReadExt};
 use commonware_cryptography::Hasher;
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -115,12 +114,6 @@ impl Digest {
     }
 }
 
-impl Write for Digest {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
 impl Read for Digest {
     type Cfg = ();
 
@@ -130,11 +123,9 @@ impl Read for Digest {
     }
 }
 
-impl FixedSize for Digest {
-    const SIZE: usize = SIZE;
-}
-
 impl Span for Digest {}
+
+impl ArrayBacked for Digest {}
 
 impl Array for Digest {}
 
@@ -144,15 +135,9 @@ impl From<u32> for Digest {
     }
 }
 
-impl AsRef<[u8]> for Digest {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 impl Deref for Digest {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
@@ -170,13 +155,7 @@ impl Display for Digest {
 }
 
 impl commonware_cryptography::Digest for Digest {
-    type Raw = [u8; SIZE];
-
     const EMPTY: Self = Self([0u8; SIZE]);
-
-    fn raw(&self) -> &Self::Raw {
-        &self.0
-    }
 }
 
 impl Random for Digest {
@@ -191,7 +170,7 @@ impl Random for Digest {
 mod tests {
     use super::*;
     use crate::fuzz::crc32c as bitwise;
-    use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
     use commonware_cryptography::test;
 
     fn verify(data: &[u8], expected: u32) {
@@ -329,7 +308,7 @@ mod tests {
         let mut hasher = Crc32::default();
         hasher.update(msg);
         let (hasher, digest) = hasher.finalize();
-        assert!(Digest::decode(Copying(&digest)).is_ok());
+        assert!(Digest::decode(Copying(digest.as_ref())).is_ok());
 
         // Verify against reference
         let expected = bitwise(0, msg);

@@ -516,7 +516,7 @@ fn append_header<C: Cipher>(
             let offset = buf.len();
             len.write(buf);
             let tag = seal(cipher, &mut buf.as_mut()[offset..])?;
-            buf.put_slice(&tag);
+            buf.put_slice(tag.as_ref());
         }
     }
     Ok(())
@@ -598,7 +598,7 @@ impl<C: Cipher, O: Sink> Sender<C, O> {
 
         // Encrypt in-place and append the tag to the frame.
         let tag = seal(&mut self.cipher, &mut buf.as_mut()[plaintext_offset..])?;
-        buf.put_slice(&tag);
+        buf.put_slice(tag.as_ref());
         assert_eq!(
             buf.len() - plaintext_offset,
             Widen::<usize>::widen(len) + <C::Tag as FixedSize>::SIZE
@@ -1091,7 +1091,7 @@ mod test {
     fn sealed(cipher: &mut Option<ChaCha20Poly1305>, msg: &[u8]) -> Vec<u8> {
         let mut buf = msg.to_vec();
         let tag = seal(cipher, &mut buf).unwrap();
-        buf.extend_from_slice(&tag);
+        buf.extend_from_slice(tag.as_ref());
         buf
     }
 

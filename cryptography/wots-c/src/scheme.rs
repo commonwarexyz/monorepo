@@ -1,10 +1,9 @@
 use crate::simd::{self, ChainJob, MAX_N, extract_digits};
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
-use bytes::BufMut;
 use commonware_codec::{
-    Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _, Error as CodecError,
-    FixedSize, Read, ReadExt, Write, varint::UInt,
+    ArrayBacked, Buf, Copying, DecodeExt as _, DecodeFixed as _, EncodeFixed as _,
+    Error as CodecError, FixedSize, Read, ReadExt, Write, varint::UInt,
 };
 use commonware_cryptography::Secret;
 use commonware_cryptography_blake3::Hasher as Blake3Hasher;
@@ -683,12 +682,6 @@ impl<V: Variant> PublicKey<V> {
     }
 }
 
-impl<V: Variant> Write for PublicKey<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for PublicKey<V> {
     type Cfg = ();
 
@@ -698,35 +691,26 @@ impl<V: Variant> Read for PublicKey<V> {
     }
 }
 
-impl<V: Variant> FixedSize for PublicKey<V> {
-    const SIZE: usize = V::PublicKey::SIZE;
-}
-
 impl<V: Variant> Span for PublicKey<V> {}
+impl<V: Variant> ArrayBacked for PublicKey<V> {}
 impl<V: Variant> Array for PublicKey<V> {}
 
-impl<V: Variant> AsRef<[u8]> for PublicKey<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for PublicKey<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::PublicKey as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for PublicKey<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -770,12 +754,6 @@ impl<V: Variant> Signature<V> {
     }
 }
 
-impl<V: Variant> Write for Signature<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for Signature<V> {
     type Cfg = ();
 
@@ -785,35 +763,26 @@ impl<V: Variant> Read for Signature<V> {
     }
 }
 
-impl<V: Variant> FixedSize for Signature<V> {
-    const SIZE: usize = V::Signature::SIZE;
-}
-
 impl<V: Variant> Span for Signature<V> {}
+impl<V: Variant> ArrayBacked for Signature<V> {}
 impl<V: Variant> Array for Signature<V> {}
 
-impl<V: Variant> AsRef<[u8]> for Signature<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for Signature<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::Signature as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for Signature<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for Signature<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -906,12 +875,6 @@ impl<V: Variant> ChainedSignature<V> {
     }
 }
 
-impl<V: Variant> Write for ChainedSignature<V> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl<V: Variant> Read for ChainedSignature<V> {
     type Cfg = ();
 
@@ -921,35 +884,26 @@ impl<V: Variant> Read for ChainedSignature<V> {
     }
 }
 
-impl<V: Variant> FixedSize for ChainedSignature<V> {
-    const SIZE: usize = V::ChainedSignature::SIZE;
-}
-
 impl<V: Variant> Span for ChainedSignature<V> {}
+impl<V: Variant> ArrayBacked for ChainedSignature<V> {}
 impl<V: Variant> Array for ChainedSignature<V> {}
 
-impl<V: Variant> AsRef<[u8]> for ChainedSignature<V> {
-    fn as_ref(&self) -> &[u8] {
-        self.raw.as_ref()
-    }
-}
-
 impl<V: Variant> Deref for ChainedSignature<V> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        self.raw.as_ref()
+    type Target = <V::ChainedSignature as Deref>::Target;
+    fn deref(&self) -> &Self::Target {
+        &self.raw
     }
 }
 
 impl<V: Variant> Debug for ChainedSignature<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
 impl<V: Variant> Display for ChainedSignature<V> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", Hex(&self.raw))
+        write!(f, "{}", Hex(self.raw.as_ref()))
     }
 }
 
@@ -1930,7 +1884,10 @@ mod tests {
             assert_eq!(raw.len(), (V::L + 2) * n);
             assert_eq!(&raw[..n], next.as_ref());
             assert_eq!(&raw[n..], expected.as_ref());
-            assert_eq!(sig.salt_counter().to_le_bytes(), expected[n - 4..n]);
+            assert_eq!(
+                sig.salt_counter().to_le_bytes(),
+                expected.as_ref()[n - 4..n]
+            );
 
             // Changing the next key, salt prefix, counter or a node must leave the chain intact.
             for offset in [0, n, 2 * n - 1, 2 * n] {
@@ -1984,41 +1941,41 @@ mod tests {
         assert!(s3_w256_pk.verify(LABEL, 0, NS, MSG, &s3_w256_sig));
 
         // Pin the public key and the first 32 signature bytes for each parameter set.
-        assert_eq!(hex(&b3_pk), "bd34d9881fc6e680ea3f7a1f4d737332");
+        assert_eq!(hex(b3_pk.as_ref()), "bd34d9881fc6e680ea3f7a1f4d737332");
         assert_eq!(
             hex(&b3_sig.as_ref()[..32]),
             "0a34db0d8b626fbd7f39807d990600005d8aeb4943b164fba814ee555d4ecf9b"
         );
-        assert_eq!(hex(&b3_w16_pk), "a3896be3a2e4e85318a1a8c731c6ac27");
+        assert_eq!(hex(b3_w16_pk.as_ref()), "a3896be3a2e4e85318a1a8c731c6ac27");
         assert_eq!(
             hex(&b3_w16_sig.as_ref()[..32]),
             "0a34db0d8b626fbd7f39807d3f0000001280f64b360131c54f426a4dd17071a3"
         );
-        assert_eq!(hex(&s2_pk), "65c63c2df3be24e5ac7ce204b6f64366");
+        assert_eq!(hex(s2_pk.as_ref()), "65c63c2df3be24e5ac7ce204b6f64366");
         assert_eq!(
             hex(&s2_sig.as_ref()[..32]),
             "1cb2fc64c32ce9e7830e38b79c09000031eff4fb0f1f7d3b007b6a70920e8fa6"
         );
-        assert_eq!(hex(&s2_w16_pk), "5d415d4d69fc020a6840a0cc94cde3d9");
+        assert_eq!(hex(s2_w16_pk.as_ref()), "5d415d4d69fc020a6840a0cc94cde3d9");
         assert_eq!(
             hex(&s2_w16_sig.as_ref()[..32]),
             "1cb2fc64c32ce9e7830e38b746000000a32b8c26bdbc61e7e8bfedffa32623fb"
         );
-        assert_eq!(hex(&s3_w256_pk), "9da567eeebb1cbb44aaed1980e69dbc6");
+        assert_eq!(hex(s3_w256_pk.as_ref()), "9da567eeebb1cbb44aaed1980e69dbc6");
         assert_eq!(
             hex(&s3_w256_sig.as_ref()[..32]),
             "c0d0986c98ce788473e3b6f2d8080000457c22788e84611d2bdd83cfcf205fc1"
         );
-        assert_eq!(hex(&s3_pk), "3764c8350bbd67939c34f6cc79f4bdd8");
+        assert_eq!(hex(s3_pk.as_ref()), "3764c8350bbd67939c34f6cc79f4bdd8");
         assert_eq!(
             hex(&s3_sig.as_ref()[..32]),
             "c0d0986c98ce788473e3b6f21f000000c6a85ecc5c6a2b2cc6fa286a2fa467bf"
         );
 
         // The same seed and label yield distinct public keys for these three suites.
-        assert_ne!(hex(&b3_pk), hex(&s2_pk));
-        assert_ne!(hex(&b3_pk), hex(&s3_pk));
-        assert_ne!(hex(&s2_pk), hex(&s3_pk));
+        assert_ne!(hex(b3_pk.as_ref()), hex(s2_pk.as_ref()));
+        assert_ne!(hex(b3_pk.as_ref()), hex(s3_pk.as_ref()));
+        assert_ne!(hex(s2_pk.as_ref()), hex(s3_pk.as_ref()));
 
         // Changing only the secret seed must change the salt prefix for this vector.
         let other_seed = [0x99u8; SEED_LEN];

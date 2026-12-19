@@ -146,7 +146,7 @@ fn fuzz_element_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
     let batch = {
         let mut batch = merkle.new_batch();
         for digest in digests {
-            batch = batch.add(&build_hasher, digest);
+            batch = batch.add(&build_hasher, digest.as_ref());
         }
         batch.merkleize(&merkle, &build_hasher)
     };
@@ -158,18 +158,23 @@ fn fuzz_element_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
         for (leaf, element) in digests.iter().enumerate() {
             let loc = Location::<F>::new(leaf as u64);
             let original_proof = merkle.proof(&hasher, loc, inactive_peaks).unwrap();
-            assert!(original_proof.verify_element_inclusion(&hasher, loc, element, &root));
+            assert!(original_proof.verify_element_inclusion(&hasher, loc, element.as_ref(), &root));
 
             let mut mutated_proof = original_proof.clone();
             mutated_proof.inactive_peaks ^= input.inactive_peaks_mask.get();
             assert_ne!(mutated_proof, original_proof);
-            assert!(!mutated_proof.verify_element_inclusion(&hasher, loc, element, &root));
+            assert!(!mutated_proof.verify_element_inclusion(&hasher, loc, element.as_ref(), &root));
 
             for mutation in &input.mutations {
                 let mut mutated_proof = original_proof.clone();
                 mutate_proof_bytes(&mut mutated_proof, mutation, &256);
                 if mutated_proof != original_proof {
-                    assert!(!mutated_proof.verify_element_inclusion(&hasher, loc, element, &root));
+                    assert!(!mutated_proof.verify_element_inclusion(
+                        &hasher,
+                        loc,
+                        element.as_ref(),
+                        &root
+                    ));
                 }
             }
         }
@@ -182,7 +187,7 @@ fn fuzz_range_proof<F: MerkleFamily>(input: &FuzzInput, digests: &[Digest]) {
     let batch = {
         let mut batch = merkle.new_batch();
         for digest in digests {
-            batch = batch.add(&hasher, digest);
+            batch = batch.add(&hasher, digest.as_ref());
         }
         batch.merkleize(&merkle, &hasher)
     };

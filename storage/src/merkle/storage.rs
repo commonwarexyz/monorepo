@@ -90,7 +90,7 @@ mod tests {
             let batch = {
                 let mut batch = mem.new_batch();
                 for i in 0u64..64 {
-                    batch = batch.add(&hasher, &hasher.digest(&i.to_be_bytes()));
+                    batch = batch.add(&hasher, hasher.digest(&i.to_be_bytes()).as_ref());
                 }
                 batch.merkleize(&mem, &hasher)
             };

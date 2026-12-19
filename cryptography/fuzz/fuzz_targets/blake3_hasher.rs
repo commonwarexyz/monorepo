@@ -126,7 +126,7 @@ fn fuzz_digest_operations(data: &[u8]) {
     let hash_result = OurBlake3::hash(&[data]);
     let digest_from_hash = hash_result;
 
-    let slice_ref: &[u8] = &digest_from_hash;
+    let slice_ref: &[u8] = digest_from_hash.as_ref();
     assert_eq!(slice_ref.len(), 32);
 
     let mut mutable_digest = digest_from_hash;
@@ -177,7 +177,7 @@ fn fuzz_from_hash_and_deref(data: &[u8]) {
     let our_digest: Digest = ref_hash.into();
 
     // Deref exposes the digest as a byte slice.
-    let slice: &[u8] = &our_digest;
+    let slice: &[u8] = our_digest.as_ref();
     assert_eq!(slice.len(), 32);
     assert_eq!(slice, our_digest.as_ref());
 

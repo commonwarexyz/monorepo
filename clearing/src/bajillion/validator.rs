@@ -207,7 +207,11 @@ pub struct BalanceProof<D: Digest, A: Amount> {
 
 impl<D: Digest, A: Amount> BalanceProof<D, A> {
     /// Returns whether `account` has `self.balance` under the balances root `root`.
-    pub fn verify<H: Hasher<Digest = D>, P: PublicKey>(&self, root: &D, account: &P) -> bool {
+    pub fn verify<H: Hasher<Digest = D>, P: PublicKey + AsRef<[u8]>>(
+        &self,
+        root: &D,
+        account: &P,
+    ) -> bool {
         self.proof
             .verify::<H, FixedEncoding<A>, P>(account.clone(), self.balance, root)
     }
@@ -480,7 +484,7 @@ pub struct Checked<P: PublicKey, H: Hasher, A: Amount> {
     forced_withdrawals: Processed<H::Digest>,
 }
 
-impl<P: PublicKey, H: Hasher, A: Amount> Checked<P, H, A> {
+impl<P: PublicKey + AsRef<[u8]>, H: Hasher, A: Amount> Checked<P, H, A> {
     /// Settles the close on top of `balances` and `log` and stages a batch on each. The balances
     /// batch writes exactly the balances that change, with a zero balance written as a delete, and
     /// commits with metadata zero, so a balances database with no metadata has applied no close.
@@ -545,7 +549,7 @@ impl<P: PublicKey, H: Hasher, A: Amount> Checked<P, H, A> {
 
 /// A settled close with its summary, payment matrix, payouts, and the batches staged on the
 /// balances and the payout log.
-pub struct Proposal<P: PublicKey, H: Hasher, S: Strategy, A: Amount> {
+pub struct Proposal<P: PublicKey + AsRef<[u8]>, H: Hasher, S: Strategy, A: Amount> {
     /// Summary to certify.
     summary: Summary<H>,
     /// Summary of the parent close. Both batches apply on top of its roots.
@@ -560,7 +564,7 @@ pub struct Proposal<P: PublicKey, H: Hasher, S: Strategy, A: Amount> {
     appends: Arc<PayoutBatch<P, H, S, A>>,
 }
 
-impl<P: PublicKey, H: Hasher, S: Strategy, A: Amount> Proposal<P, H, S, A> {
+impl<P: PublicKey + AsRef<[u8]>, H: Hasher, S: Strategy, A: Amount> Proposal<P, H, S, A> {
     /// Returns the summary to certify.
     pub const fn summary(&self) -> &Summary<H> {
         &self.summary

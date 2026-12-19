@@ -6,7 +6,7 @@
 use crate::{Signer, Verifier};
 use blake3::BLOCK_LEN;
 use commonware_codec::{
-    Buf, EncodeSize, FixedArray, FixedSize, Read, ReadExt, Write,
+    ArrayBacked, Buf, EncodeSize, FixedArray, Read, ReadExt, Write,
     varint::{MAX_U64_VARINT_SIZE, UInt},
 };
 use commonware_math::algebra::Random;
@@ -494,16 +494,6 @@ pub struct Summary {
     hash: blake3::Hash,
 }
 
-impl FixedSize for Summary {
-    const SIZE: usize = blake3::OUT_LEN;
-}
-
-impl Write for Summary {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        self.hash.as_bytes().write(buf)
-    }
-}
-
 impl Read for Summary {
     type Cfg = ();
 
@@ -514,17 +504,11 @@ impl Read for Summary {
     }
 }
 
-impl AsRef<[u8]> for Summary {
-    fn as_ref(&self) -> &[u8] {
-        self.hash.as_bytes().as_slice()
-    }
-}
-
 impl Deref for Summary {
-    type Target = [u8];
+    type Target = [u8; blake3::OUT_LEN];
 
     fn deref(&self) -> &Self::Target {
-        self.as_ref()
+        self.hash.as_bytes()
     }
 }
 
@@ -548,18 +532,14 @@ impl Display for Summary {
 
 impl Span for Summary {}
 
+impl ArrayBacked for Summary {}
+
 impl Array for Summary {}
 
 impl crate::Digest for Summary {
-    type Raw = [u8; blake3::OUT_LEN];
-
     const EMPTY: Self = Self {
         hash: blake3::Hash::from_bytes([0u8; blake3::OUT_LEN]),
     };
-
-    fn raw(&self) -> &Self::Raw {
-        self.hash.as_bytes()
-    }
 }
 
 impl Random for Summary {

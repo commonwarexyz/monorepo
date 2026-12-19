@@ -195,7 +195,7 @@ where
     U::Suite: lookup::Suite,
 {
     // Start the network.
-    let name = to_name(&upgrader.name());
+    let name = to_name(&upgrader.name().as_ref());
     let mut config = Config::local(
         upgrader,
         NAMESPACE,
@@ -234,7 +234,7 @@ where
             let stage = message.as_ref()[0];
             delivered
                 .lock()
-                .insert((stage, to_name(&from), name.clone()));
+                .insert((stage, to_name(&from.as_ref()), name.clone()));
         }
     });
     (oracle, vec![network, broadcaster, recorder])

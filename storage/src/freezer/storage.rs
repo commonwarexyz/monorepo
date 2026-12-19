@@ -7,7 +7,8 @@ use crate::{
     },
 };
 use commonware_codec::{
-    Buf, CodecShared, Encode as _, FixedArray, FixedSize, Read, ReadExt, Write as CodecWrite,
+    ArrayBacked, Buf, CodecShared, Encode as _, FixedArray, FixedSize, Read, ReadExt,
+    Write as CodecWrite,
 };
 use commonware_cryptography::Hasher;
 use commonware_cryptography_crc::{self as crc32, Crc32};
@@ -67,29 +68,15 @@ impl Read for Cursor {
     }
 }
 
-impl CodecWrite for Cursor {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
-impl FixedSize for Cursor {
-    const SIZE: usize = u64::SIZE + u64::SIZE + u32::SIZE;
-}
-
 impl Span for Cursor {}
+
+impl ArrayBacked for Cursor {}
 
 impl Array for Cursor {}
 
 impl Deref for Cursor {
-    type Target = [u8];
+    type Target = [u8; u64::SIZE + u64::SIZE + u32::SIZE];
     fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for Cursor {
-    fn as_ref(&self) -> &[u8] {
         &self.0
     }
 }

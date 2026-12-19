@@ -1,6 +1,5 @@
 use crate::{Array, Span};
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{ArrayBacked, Buf, Error as CodecError, FixedArray, Read, ReadExt};
 use commonware_formatting::Hex;
 use core::{
     cmp::{Ord, Ordering, PartialOrd},
@@ -66,12 +65,6 @@ impl<const N: usize> PartialOrd for FixedBytes<N> {
     }
 }
 
-impl<const N: usize> Write for FixedBytes<N> {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
 impl<const N: usize> Read for FixedBytes<N> {
     type Cfg = ();
 
@@ -80,11 +73,9 @@ impl<const N: usize> Read for FixedBytes<N> {
     }
 }
 
-impl<const N: usize> FixedSize for FixedBytes<N> {
-    const SIZE: usize = N;
-}
-
 impl<const N: usize> Span for FixedBytes<N> {}
+
+impl<const N: usize> ArrayBacked for FixedBytes<N> {}
 
 impl<const N: usize> Array for FixedBytes<N> {}
 
@@ -95,8 +86,8 @@ impl<const N: usize> AsRef<[u8]> for FixedBytes<N> {
 }
 
 impl<const N: usize> Deref for FixedBytes<N> {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; N];
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }

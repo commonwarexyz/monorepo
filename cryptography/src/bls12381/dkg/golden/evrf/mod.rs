@@ -12,8 +12,8 @@ use crate::{
 use banderwagon::{F, G, vrf_batch_checked, vrf_batch_checked_circuit, vrf_recv};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
-    Buf, Copying, Encode, EncodeFixed, EncodeSize, Error as CodecError, FixedArray, FixedSize,
-    Read, ReadExt, Write,
+    ArrayBacked, Buf, Copying, Encode, EncodeFixed, EncodeSize, Error as CodecError, FixedArray,
+    FixedSize, Read, ReadExt, Write,
 };
 use commonware_formatting::hex;
 use commonware_math::algebra::{Additive as _, CryptoGroup, Random};
@@ -219,7 +219,7 @@ impl PrivateKey {
     /// a random value.
     pub(super) fn vrf_recv(&self, msg: &Summary, sender: &PublicKey) -> Scalar {
         self.inner
-            .expose(|inner| vrf_recv(msg, &sender.point, inner))
+            .expose(|inner| vrf_recv(msg.as_ref(), &sender.point, inner))
     }
 
     /// Compute the VRF output for each receiver, along with [`VrfCommitments`]
@@ -243,7 +243,7 @@ impl PrivateKey {
         }));
         let (circuit, witness) = self
             .inner
-            .expose(|x| vrf_batch_checked(msg, x, receivers.values()));
+            .expose(|x| vrf_batch_checked(msg.as_ref(), x, receivers.values()));
         let claim = witness.claim(setup.inner());
         let circuit_proof = prove(
             &mut *rng,
@@ -328,12 +328,6 @@ pub struct Signature {
     raw: [u8; G::SIZE + F::SIZE],
 }
 
-impl Write for Signature {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for Signature {
     type Cfg = ();
 
@@ -343,25 +337,17 @@ impl Read for Signature {
     }
 }
 
-impl FixedSize for Signature {
-    const SIZE: usize = G::SIZE + F::SIZE;
-}
-
 impl crate::Signature for Signature {}
 
 impl Span for Signature {}
 
+impl ArrayBacked for Signature {}
+
 impl Array for Signature {}
 
-impl AsRef<[u8]> for Signature {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for Signature {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; G::SIZE + F::SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }
@@ -424,12 +410,6 @@ impl crate::Verifier for PublicKey {
 
 impl crate::PublicKey for PublicKey {}
 
-impl Write for PublicKey {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.raw.write(buf);
-    }
-}
-
 impl Read for PublicKey {
     type Cfg = ();
 
@@ -440,23 +420,15 @@ impl Read for PublicKey {
     }
 }
 
-impl FixedSize for PublicKey {
-    const SIZE: usize = G::SIZE;
-}
-
 impl Span for PublicKey {}
+
+impl ArrayBacked for PublicKey {}
 
 impl Array for PublicKey {}
 
-impl AsRef<[u8]> for PublicKey {
-    fn as_ref(&self) -> &[u8] {
-        &self.raw
-    }
-}
-
 impl Deref for PublicKey {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; G::SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.raw
     }
 }
@@ -489,13 +461,13 @@ impl Hash for PublicKey {
 
 impl Debug for PublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", hex(self))
+        write!(f, "{}", hex(self.as_ref()))
     }
 }
 
 impl Display for PublicKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", hex(self))
+        write!(f, "{}", hex(self.as_ref()))
     }
 }
 

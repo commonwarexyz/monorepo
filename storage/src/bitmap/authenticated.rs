@@ -386,7 +386,7 @@ impl<E: Context, D: Digest, const N: usize, S: Strategy> MerkleizedBitMap<E, D, 
         for (i, digest) in mmr::Family::nodes_to_pin(pruned_loc).enumerate() {
             let digest = self.mmr.get_node_unchecked(digest);
             let key = U64::new(NODE_PREFIX, i as u64);
-            self.metadata.put(key, digest.to_vec());
+            self.metadata.put(key, digest.as_ref().to_vec());
         }
 
         self.metadata = self.metadata.sync().await.map_err(Error::Metadata)?;

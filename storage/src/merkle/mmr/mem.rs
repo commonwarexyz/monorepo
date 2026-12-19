@@ -30,7 +30,7 @@ mod tests {
             let batch = {
                 let mut batch = mmr.new_batch();
                 leaves.push(batch.leaves());
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
                 batch.merkleize(&mmr, &hasher)
             };
             mmr.apply_batch(&batch).unwrap();
@@ -63,7 +63,7 @@ mod tests {
 
         for leaf in leaves.iter().by_ref() {
             let pos = Position::try_from(*leaf).unwrap();
-            let digest = hasher.leaf_digest(pos, &element);
+            let digest = hasher.leaf_digest(pos, element.as_ref());
             assert_eq!(mmr.get_node(pos).unwrap(), digest);
         }
 
@@ -129,7 +129,7 @@ mod tests {
             let mut batch = batched_mmr.new_batch();
             for i in 0..NUM_ELEMENTS {
                 let element = hasher.digest(&i.to_be_bytes());
-                batch = batch.add(&hasher, &element);
+                batch = batch.add(&hasher, element.as_ref());
             }
             batch.merkleize(&batched_mmr, &hasher)
         };
@@ -167,7 +167,7 @@ mod tests {
                 let mut batch = mmr.new_batch_with_strategy(strategy);
                 for i in 0u64..NUM_ELEMENTS {
                     let element = hasher.digest(&i.to_be_bytes());
-                    batch = batch.add(&hasher, &element);
+                    batch = batch.add(&hasher, element.as_ref());
                 }
                 batch.merkleize(&mmr, &hasher)
             };

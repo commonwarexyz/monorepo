@@ -1,6 +1,7 @@
 use crate::{Array, Span};
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    ArrayBacked, Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt,
+};
 use core::{
     cmp::{Ord, PartialOrd},
     fmt::{Debug, Display, Formatter},
@@ -29,12 +30,6 @@ impl U32 {
     }
 }
 
-impl Write for U32 {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
 impl Read for U32 {
     type Cfg = ();
 
@@ -43,11 +38,9 @@ impl Read for U32 {
     }
 }
 
-impl FixedSize for U32 {
-    const SIZE: usize = u32::SIZE;
-}
-
 impl Span for U32 {}
+
+impl ArrayBacked for U32 {}
 
 impl Array for U32 {}
 
@@ -69,15 +62,9 @@ impl From<&U32> for u32 {
     }
 }
 
-impl AsRef<[u8]> for U32 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 impl Deref for U32 {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; u32::SIZE];
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
@@ -103,7 +90,10 @@ mod tests {
     fn test_u32() {
         let value = 42u32;
         let array = U32::new(value);
-        assert_eq!(value, u32::from(U32::decode(Copying(&array)).unwrap()));
+        assert_eq!(
+            value,
+            u32::from(U32::decode(Copying(array.as_ref())).unwrap())
+        );
         assert_eq!(value, u32::from(U32::from(array.0)));
 
         let vec = array.to_vec();

@@ -1,8 +1,9 @@
 //! A `u64` array type with a prefix byte to allow for multiple key contexts.
 
 use crate::{Array, Span};
-use bytes::BufMut;
-use commonware_codec::{Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write};
+use commonware_codec::{
+    ArrayBacked, Buf, Error as CodecError, FixedArray, FixedSize, Read, ReadExt,
+};
 use core::{
     cmp::{Ord, PartialOrd},
     fmt::{Debug, Display, Formatter},
@@ -42,12 +43,6 @@ impl U64 {
     }
 }
 
-impl Write for U64 {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
 impl Read for U64 {
     type Cfg = ();
 
@@ -56,23 +51,15 @@ impl Read for U64 {
     }
 }
 
-impl FixedSize for U64 {
-    const SIZE: usize = u64::SIZE + 1;
-}
-
 impl Span for U64 {}
+
+impl ArrayBacked for U64 {}
 
 impl Array for U64 {}
 
-impl AsRef<[u8]> for U64 {
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
 impl Deref for U64 {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; u64::SIZE + 1];
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
@@ -104,7 +91,7 @@ mod tests {
         let prefix = 69u8;
         let value = 42u64;
         let array = U64::new(prefix, value);
-        let decoded = U64::decode(Copying(&array)).unwrap();
+        let decoded = U64::decode(Copying(array.as_ref())).unwrap();
         assert_eq!(value, decoded.value());
         assert_eq!(prefix, decoded.prefix());
         let from = U64::from(array.0);

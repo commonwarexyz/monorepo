@@ -59,7 +59,7 @@ fn fuzz(input: FuzzInput) {
             let back_to_u64_ref: u64 = (&u64_array).into();
             assert_eq!(back_to_u64_ref, value);
 
-            let deref_slice: &[u8] = &u64_array;
+            let deref_slice: &[u8] = u64_array.as_ref();
             assert_eq!(deref_slice.len(), 8);
             assert_eq!(deref_slice, &bytes);
 
@@ -75,7 +75,7 @@ fn fuzz(input: FuzzInput) {
 
         FuzzInput::TestU32 { value } => {
             let array = U32::new(value);
-            assert_eq!(value, U32::decode(Copying(&array)).unwrap().into());
+            assert_eq!(value, U32::decode(Copying(array.as_ref())).unwrap().into());
 
             let vec = array.to_vec();
             assert_eq!(value, U32::decode(vec).unwrap().into());
@@ -100,7 +100,7 @@ fn fuzz(input: FuzzInput) {
             let back_to_u32_ref: u32 = (&array).into();
             assert_eq!(back_to_u32_ref, value);
 
-            let deref_slice: &[u8] = &array;
+            let deref_slice: &[u8] = array.as_ref();
             assert_eq!(deref_slice.len(), 4);
             assert_eq!(deref_slice, &bytes_array);
 
@@ -144,7 +144,7 @@ fn fuzz(input: FuzzInput) {
             assert_eq!(as_ref_slice, &encoded);
             assert_eq!(as_ref_slice.len(), PrefixedU64::SIZE);
 
-            let deref_slice: &[u8] = &prefixed;
+            let deref_slice: &[u8] = prefixed.as_ref();
             assert_eq!(deref_slice.len(), 9);
             assert_eq!(deref_slice, &encoded);
             assert_eq!(deref_slice[0], prefix);

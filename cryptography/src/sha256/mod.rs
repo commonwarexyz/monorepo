@@ -32,9 +32,8 @@ use crate::StridedLayout;
 use alloc::vec;
 #[cfg(all(not(feature = "std"), target_arch = "x86_64"))]
 use alloc::vec::Vec;
-use bytes::BufMut;
 use commonware_codec::{
-    Buf, DecodeExt, Error as CodecError, FixedArray, FixedSize, Read, ReadExt, Write,
+    ArrayBacked, Buf, DecodeExt, Error as CodecError, FixedArray, Read, ReadExt,
 };
 use commonware_formatting::Hex;
 use commonware_math::algebra::Random;
@@ -335,12 +334,6 @@ impl<'a> arbitrary::Arbitrary<'a> for Digest {
     }
 }
 
-impl Write for Digest {
-    fn write(&self, buf: &mut impl BufMut) {
-        self.0.write(buf);
-    }
-}
-
 impl Read for Digest {
     type Cfg = ();
 
@@ -350,11 +343,9 @@ impl Read for Digest {
     }
 }
 
-impl FixedSize for Digest {
-    const SIZE: usize = DIGEST_LENGTH;
-}
-
 impl Span for Digest {}
+
+impl ArrayBacked for Digest {}
 
 impl Array for Digest {}
 
@@ -365,8 +356,8 @@ impl AsRef<[u8]> for Digest {
 }
 
 impl Deref for Digest {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
+    type Target = [u8; DIGEST_LENGTH];
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
@@ -384,13 +375,7 @@ impl Display for Digest {
 }
 
 impl crate::Digest for Digest {
-    type Raw = [u8; DIGEST_LENGTH];
-
     const EMPTY: Self = Self([0u8; DIGEST_LENGTH]);
-
-    fn raw(&self) -> &Self::Raw {
-        &self.0
-    }
 }
 
 impl Random for Digest {
@@ -410,7 +395,7 @@ impl Zeroize for Digest {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_codec::{Copying, DecodeExt, Encode};
+    use commonware_codec::{Copying, DecodeExt, Encode, FixedSize};
     use commonware_parallel::{Sequential, mocks::explore};
 
     const HELLO_DIGEST: [u8; DIGEST_LENGTH] = commonware_formatting::hex!(
@@ -452,7 +437,7 @@ mod tests {
         let mut hasher = Sha256::default();
         hasher.update(msg);
         let (_, digest) = hasher.finalize();
-        assert!(Digest::decode(Copying(&digest)).is_ok());
+        assert!(Digest::decode(Copying(digest.as_ref())).is_ok());
         assert_eq!(digest.as_ref(), HELLO_DIGEST);
 
         // Test one-shot hasher

@@ -479,7 +479,7 @@ fn fuzz(input: FuzzInput) {
                     // Create a wrong root by hashing the real root with some modifier
                     let real_root = t.root();
                     let mut hasher = Sha256::default();
-                    hasher.update(&real_root);
+                    hasher.update(real_root.as_ref());
                     hasher.update(&root_modifier.to_be_bytes());
                     let (_, wrong_root) = hasher.finalize();
                     let _ = mp.verify_multi_inclusion::<Sha256>(&correct_elements, &wrong_root);

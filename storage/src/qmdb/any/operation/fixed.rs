@@ -5,7 +5,7 @@ use crate::{
             COMMIT_CONTEXT, DELETE_CONTEXT, Operation, OperationCodec, UPDATE_CONTEXT, Update,
             update,
         },
-        operation::{commit_fixed_operation_size, read_commit_fixed, write_commit_fixed},
+        operation::{Key, commit_fixed_operation_size, read_commit_fixed, write_commit_fixed},
         value::{FixedEncoding, FixedValue},
     },
 };
@@ -98,7 +98,7 @@ where
 impl<F, K, V> FixedSize for Operation<F, update::Ordered<K, FixedEncoding<V>>>
 where
     F: Family,
-    K: Array,
+    K: Array + Key,
     V: FixedValue,
     update::Ordered<K, FixedEncoding<V>>: FixedSize,
 {
@@ -109,7 +109,7 @@ where
 impl<F, K, V> FixedSize for Operation<F, update::Unordered<K, FixedEncoding<V>>>
 where
     F: Family,
-    K: Array,
+    K: Array + Key,
     V: FixedValue,
     update::Unordered<K, FixedEncoding<V>>: FixedSize,
 {
