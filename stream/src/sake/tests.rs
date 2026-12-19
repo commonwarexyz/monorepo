@@ -122,14 +122,18 @@ fn endpoint<H: Hasher>(
     let transport = SakeCups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
     // Only the V2 entry carries the peer's key.
-    let suite = match legacy {
-        Some(version) => transport
-            .keyed::<Name, _, H>(X25519, version, record)
-            .suite(&()),
-        None => transport
-            .named::<Name, _, H>(X25519, 7, record)
-            .suite(&key(peer)),
-    };
+    let suite = legacy.map_or_else(
+        || {
+            transport
+                .named::<Name, _, H>(X25519, 7, record)
+                .suite(&key(peer))
+        },
+        |version| {
+            transport
+                .keyed::<Name, _, H>(X25519, version, record)
+                .suite(&())
+        },
+    );
     (transport, suite)
 }
 
