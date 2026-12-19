@@ -1821,7 +1821,7 @@ mod tests {
         TipUpdate, cell::tests::split, dispatch_queued_tips, drain_generation_updates, mailbox,
     };
     use crate::stateful::tests::mocks::{
-        TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
+        FlushControl, TestDb as GatedDb, TestMerkleized, TestUnmerkleized, anchor as mock_anchor,
     };
     use commonware_cryptography::sha256;
     use commonware_macros::select;
@@ -1868,7 +1868,7 @@ mod tests {
             },
             translator::TwoCap,
         };
-        use commonware_utils::{NZU16, NZU64, NZUsize, sequence::U64};
+        use commonware_utils::{NZU16, NZU64, NZUsize, probability, sequence::U64};
         use rstest::rstest;
         use std::{fmt::Debug, marker::PhantomData};
 
@@ -2147,15 +2147,23 @@ mod tests {
             <T::Unmerkleized as Unmerkleized>::Error: Debug,
         {
             let initial = T::initial_sync_target();
+            let faults = context.storage();
             let db = T::init(context, config, None).await.unwrap();
             assert_eq!(initial, db.sync_target());
             let (writer, reader) = split(db);
-            let batch = T::new_batch(reader)
+            let batch = T::new_batch(reader.clone())
                 .await
                 .unwrap()
                 .merkleize()
                 .await
                 .expect("empty batch must merkleize");
+
+            // A new database has no active keys. Prefetch must succeed even if every read fails.
+            faults.set_read_rate(Some(probability!(1.0)));
+            <Single<T> as DatabaseSet<Context>>::prefetch_floors(&reader, &batch)
+                .await
+                .unwrap();
+            faults.set_read_rate(None);
             let _writer = apply_durably(writer, batch).await;
         }
 
@@ -3616,6 +3624,32 @@ mod tests {
 
             Ok(Self { final_target })
         }
+    }
+
+    #[rstest::rstest]
+    #[case::closed_first(RuntimeError::Closed, RuntimeError::ReadFailed)]
+    #[case::aborted_last(RuntimeError::ReadFailed, RuntimeError::Aborted)]
+    fn tuple_prefetch_reports_a_failed_read(
+        #[case] left: RuntimeError,
+        #[case] right: RuntimeError,
+    ) {
+        deterministic::Runner::default().start(|_| async move {
+            // The middle database has no floor. The other two start independent reads.
+            type Set = (Single<GatedDb>, Single<TestDb>, Single<GatedDb>);
+            let member = |error| {
+                let control = FlushControl::default();
+                *control.prefetch.lock() = Some(Handle::ready(Err(error)));
+                Single::from(GatedDb::gated(control))
+            };
+            let databases = (member(left), Single::from(TestDb), member(right));
+            let readers = DatabaseSet::<deterministic::Context>::readers(&databases);
+            let batches = (TestMerkleized, TestMerkleized, TestMerkleized);
+
+            let result =
+                <Set as DatabaseSet<deterministic::Context>>::prefetch_floors(&readers, &batches)
+                    .await;
+            assert!(matches!(result, Err(RuntimeError::ReadFailed)));
+        });
     }
 
     #[test]

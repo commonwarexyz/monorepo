@@ -3280,8 +3280,10 @@ mod tests {
         }
     }
 
-    #[test_traced]
-    fn test_variable_prefetch_counts_each_failed_offsets_blob_once() {
+    #[rstest::rstest]
+    fn test_variable_prefetch_counts_each_failed_offsets_blob_once(
+        #[values(false, true)] dense: bool,
+    ) {
         deterministic::Runner::default().start(|context| async move {
             let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
             let cfg = Config {
@@ -3300,6 +3302,7 @@ mod tests {
                 (journal, _) = journal.append(&vec![i as u8; 20]).await.unwrap();
             }
             let journal = journal.sync().await.unwrap();
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
 
             // With every blob read failing, a prefetch of frames in two sealed blobs fails once
             // for each offsets blob it reads, and warms no frame.
@@ -3308,7 +3311,12 @@ mod tests {
                 read_rate: Some(probability!(1.0)),
                 ..Default::default()
             });
-            let result = journal.prefetch(&[1, 150]).await;
+            let positions = [1, 150];
+            let result = if dense {
+                Contiguous::prefetch_dense(&snapshot, &positions).await
+            } else {
+                Contiguous::prefetch(&snapshot, &positions).await
+            };
             assert!(matches!(result, Err(RuntimeError::Io(_))), "{result:?}");
             context
                 .storage()
@@ -3321,6 +3329,7 @@ mod tests {
                 .sum();
             assert_eq!(failures, 2);
 
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
