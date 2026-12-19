@@ -50,6 +50,14 @@ impl<V: Variant, E: EpochConfig> Permit<V, E> {
     }
 }
 
+/// A consecutive batch of reconstructed public leaf pages. The original
+/// forest checks each page against its registered root before use.
+pub struct Pages<V: Variant, E: EpochConfig> {
+    roots: Arc<EpochRoots<V, E>>,
+    start: usize,
+    leaves: Vec<Vec<u8>>,
+}
+
 /// A forest that keeps public leaf pages for path construction.
 ///
 /// A full W512 forest with 2^23 leaves keeps 128 MiB of pages. Only the
@@ -103,10 +111,52 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         Some(Self {
             seed: Arc::new(Secret::new(seed)),
             roots,
-            pages: Vec::new(),
+            pages: vec![Vec::new(); index + 1],
             current: Some(tree),
             next,
         })
+    }
+
+    /// Exclusive end of the slots available without building more leaves.
+    pub const fn prepared(&self) -> usize {
+        self.pages.len() * slots_per_root::<E>()
+    }
+
+    /// Detaches a batch of up to `count` unbuilt subtrees for a CPU worker.
+    /// The returned job carries no cursor or authorization to issue permits.
+    pub fn rebuild<T: Strategy>(
+        &self,
+        count: usize,
+        strategy: T,
+    ) -> Option<impl FnOnce() -> Pages<V, E> + Send + use<V, E, T>> {
+        let start = self.pages.len();
+        let end = start.saturating_add(count).min(E::NUM_ROOTS);
+        if start == end {
+            return None;
+        }
+        let seed = self.seed.clone();
+        let roots = self.roots.clone();
+        Some(move || {
+            let indices: Vec<_> = (start..end).collect();
+            let leaves = strategy.map_collect_vec(&indices, |&index| {
+                let tree = seed.expose(|seed| FlatSubtree::<V, E>::build(seed, roots.label, index));
+                tree.nodes[..slots_per_root::<E>() * V::N].to_vec()
+            });
+            Pages {
+                roots,
+                start,
+                leaves,
+            }
+        })
+    }
+
+    /// Appends the next prepared batch, rejecting stale or foreign work.
+    pub fn install(&mut self, batch: Pages<V, E>) -> bool {
+        if batch.start != self.pages.len() || !Arc::ptr_eq(&batch.roots, &self.roots) {
+            return false;
+        }
+        self.pages.extend(batch.leaves);
+        true
     }
 
     /// The validator's public registration.
@@ -141,13 +191,8 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
             .as_ref()
             .is_none_or(|tree| tree.root_idx != index)
         {
-            let tree = if self.pages.is_empty() {
-                self.seed
-                    .expose(|seed| FlatSubtree::build(seed, self.roots.label, index))
-            } else {
-                let leaves = core::mem::take(&mut self.pages[index]);
-                FlatSubtree::from_leaves(&self.roots.label, index, leaves)
-            };
+            let leaves = core::mem::take(self.pages.get_mut(index)?);
+            let tree = FlatSubtree::from_leaves(&self.roots.label, index, leaves);
             if tree.root() != self.roots.roots[index] {
                 self.next = E::SLOTS;
                 return None;
@@ -232,8 +277,16 @@ mod tests {
         assert!(Forest::<W, E>::resume([0; 32], roots.clone(), 7).is_none());
         assert!(Forest::<W, E>::resume([9; 32], roots.clone(), E::SLOTS + 1).is_none());
         let mut resumed = Forest::<W, E>::resume([9; 32], roots.clone(), 7).unwrap();
-        assert!(resumed.pages.is_empty());
-        for slot in 7..E::SLOTS {
+        assert_eq!(resumed.prepared(), 8);
+        let build = resumed.rebuild(4, Sequential).unwrap();
+        let stale = resumed.rebuild(4, Sequential).unwrap();
+        assert_eq!(resumed.take(E::SLOTS).unwrap().sign(&[0; 32]).slot, 7);
+        assert!(resumed.take(E::SLOTS).is_none());
+        assert_eq!(resumed.next(), 8);
+        assert!(resumed.install(build()));
+        assert!(!resumed.install(stale()));
+        assert!(resumed.rebuild(1, Sequential).is_none());
+        for slot in 8..E::SLOTS {
             let vote = resumed.take(E::SLOTS).unwrap().sign(&[0; 32]);
             assert_eq!(vote.slot as usize, slot);
             assert_eq!(
