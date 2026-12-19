@@ -4,17 +4,15 @@
 //! SHA-NI on x86v4c or SHA2 instructions on Arm. SHA3-256 uses 64-bit Keccak lanes. On Armv9 an
 //! extra state runs in integer registers alongside the two vector lanes.
 
-use crate::scheme::MAX_L;
 #[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
+use alloc::vec;
 use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lockstep};
 use commonware_cryptography_blake3::KeyedBlocks;
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
 use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
-use core::array;
 #[cfg(feature = "std")]
-use std::vec::Vec;
+use std::vec;
 use zeroize::Zeroize as _;
 
 /// Largest node in bytes across the supported profiles.
@@ -571,53 +569,374 @@ impl<S: Simd> Operation<S> for Blake3ChainsOp<'_> {
     }
 }
 
-/// Group similar chain lengths while keeping table columns in input order.
-fn grouped_chains(
+// Prepared keys record each chain in a fixed table column. Without a table, lanes can
+// take new jobs as they finish. Verification and stateless signing derive step counts
+// from public digits. Table-free key generation runs every chain for w - 1 steps.
+//
+// Longest processing time first (LPT) leaves short jobs to fill gaps. Each burst
+// runs until the next completion. Only job indices move, so tips stay in input order.
+//
+//   jobs     A = 5, B = 3, C = 2
+//   lane 0   A A A | A A
+//   lane 1   B B B | C C
+//                  ^ refill
+//
+// A gear runs at one SIMD width. Once the queue empties, `min_live` estimates how
+// many busy lanes it needs to beat the next narrower gear.
+
+/// Maximum simultaneous SIMD lanes driven by one gear kernel (2x16 AVX-512 BLAKE3).
+const MAX_GEAR_LANES: usize = 2 * MAX_U32_LANES;
+
+/// Job count kept on the stack for the LPT index list before falling back to heap allocation.
+const STACK_SCHEDULE_JOBS: usize = 128;
+
+/// Full groups for both the power-of-two widths and the three Armv9 SHA3 lanes.
+pub(crate) const KEYGEN_BATCH_CHAINS: usize = 3 * MAX_GEAR_LANES;
+const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
+
+/// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
+const MIN_WIDE_BURST: u32 = 8;
+
+/// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
+const BLAKE3_X32_MIN_LIVE: usize = 22;
+
+/// Marginal-cost crossover for 16-lane AVX-512 vs 2-lane SHA-NI SHA-256 (`ceil(2 * t16 / t2)`).
+const SHA256_X16_MIN_LIVE: usize = 12;
+
+/// Marginal-cost crossover for 4-lane vs 2-lane NEON SHA-256.
+const SHA256_NEON4_MIN_LIVE: usize = 3;
+
+/// Multi-lane SIMD kernel driven by [run_gear_lpt] in lockstep bursts.
+///
+/// Every caller job must satisfy `start_pos + steps <= u32::MAX` (WOTS+C packs chain index < 32
+/// and position < 512 into `start_pos`).
+trait GearKernel {
+    /// Number of lanes stepped in parallel, between 1 and [MAX_GEAR_LANES].
+    fn lanes(&self) -> usize;
+
+    /// Loads `job` into `lane`.
+    fn load(&mut self, lane: usize, job: &ChainJob);
+
+    /// Advances every lane by `steps` consecutive chain steps in lockstep.
+    fn step_n(&mut self, steps: u32);
+
+    /// Writes `lane`'s updated node and position back into `job`.
+    fn save(&self, lane: usize, job: &mut ChainJob);
+
+    /// Zeroizes buffered chain nodes before the kernel drops.
+    fn clear(&mut self);
+}
+
+/// Fills `active` with indices of jobs where `steps > 0`, ordered descending by `steps`.
+fn init_lpt_order(jobs: &[ChainJob], active: &mut [usize]) -> usize {
+    let mut n_active = 0usize;
+    let mut uniform = true;
+    let mut first_steps = 0u32;
+    for (i, job) in jobs.iter().enumerate() {
+        assert!(
+            job.start_pos.checked_add(job.steps).is_some(),
+            "WOTS+C chain position overflow"
+        );
+        if job.steps == 0 {
+            continue;
+        }
+        if n_active == 0 {
+            first_steps = job.steps;
+        } else if job.steps != first_steps {
+            uniform = false;
+        }
+        active[n_active] = i;
+        n_active += 1;
+    }
+    if n_active <= 1 || uniform {
+        return n_active;
+    }
+    if n_active <= 64 {
+        for i in 1..n_active {
+            let idx = active[i];
+            let s = jobs[idx].steps;
+            let mut k = i;
+            while k > 0 && jobs[active[k - 1]].steps < s {
+                active[k] = active[k - 1];
+                k -= 1;
+            }
+            active[k] = idx;
+        }
+    } else {
+        active[..n_active].sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+    }
+    n_active
+}
+
+/// Returns the number of jobs left for the next narrower gear, or zero on completion.
+/// A skipped gear leaves the queue unchanged. A handoff saves each unfinished job's
+/// node, next position and remaining steps, then puts its index at the front of
+/// `active` in order of decreasing work.
+#[inline(always)]
+fn run_gear_lpt<K: GearKernel>(
+    kernel: &mut K,
     jobs: &mut [ChainJob],
-    table: Option<(&mut [u32], usize)>,
-    run: impl FnOnce(&mut [ChainJob], Option<(&mut [u32], usize)>),
+    active: &mut [usize],
+    n_active: usize,
+    min_live: usize,
+) -> usize {
+    let lanes = kernel.lanes();
+    debug_assert!((1..=MAX_GEAR_LANES).contains(&lanes));
+
+    // Skip a width that would have too few busy lanes or too little work before a handoff.
+    if n_active < min_live
+        || (min_live > 1
+            && n_active < lanes + min_live
+            && jobs[active[min_live - 1]].steps < MIN_WIDE_BURST)
+    {
+        return n_active;
+    }
+
+    let mut job_idx = [0usize; MAX_GEAR_LANES];
+    let mut rem = [0u32; MAX_GEAR_LANES];
+    let mut next = 0usize;
+    let mut live = 0usize;
+
+    for l in 0..lanes {
+        if next < n_active {
+            let j = active[next];
+            next += 1;
+            job_idx[l] = j;
+            rem[l] = jobs[j].steps;
+            kernel.load(l, &jobs[j]);
+            live += 1;
+        }
+    }
+
+    let mut remaining_out = 0usize;
+    while live > 0 {
+        if next == n_active && live < min_live {
+            // With no pending jobs, the next gear can reuse the front of the queue.
+            for l in 0..lanes {
+                let r = rem[l];
+                if r > 0 {
+                    let j = job_idx[l];
+                    kernel.save(l, &mut jobs[j]);
+                    jobs[j].steps = r;
+                    let mut k = remaining_out;
+                    while k > 0 && jobs[active[k - 1]].steps < r {
+                        active[k] = active[k - 1];
+                        k -= 1;
+                    }
+                    active[k] = j;
+                    remaining_out += 1;
+                }
+            }
+            break;
+        }
+
+        let mut delta = u32::MAX;
+        for &r in &rem[..lanes] {
+            if r > 0 && r < delta {
+                delta = r;
+            }
+        }
+        kernel.step_n(delta);
+
+        for l in 0..lanes {
+            if rem[l] == 0 {
+                continue;
+            }
+            rem[l] -= delta;
+            if rem[l] == 0 {
+                let j = job_idx[l];
+                kernel.save(l, &mut jobs[j]);
+                jobs[j].steps = 0;
+                if next < n_active {
+                    let nj = active[next];
+                    next += 1;
+                    job_idx[l] = nj;
+                    rem[l] = jobs[nj].steps;
+                    kernel.load(l, &jobs[nj]);
+                } else {
+                    live -= 1;
+                }
+            }
+        }
+    }
+
+    kernel.clear();
+    remaining_out
+}
+
+/// Executes `run` with a stack-allocated LPT index slice for up to [STACK_SCHEDULE_JOBS] jobs.
+#[inline(always)]
+fn with_lpt_schedule(
+    jobs: &mut [ChainJob],
+    run: impl FnOnce(&mut [ChainJob], &mut [usize], usize),
 ) {
     if jobs.is_empty() {
         return;
     }
-    if table.is_some() || jobs.iter().all(|j| j.steps == jobs[0].steps) {
-        run(jobs, table);
-        return;
-    }
-
-    // Keep a single signature on the stack, including its permutation.
-    let mut indices;
-    let mut heap_order;
-    let order: &mut [usize] = if jobs.len() <= MAX_L {
-        indices = array::from_fn::<_, MAX_L, _>(|i| i);
-        &mut indices[..jobs.len()]
+    let mut stack_buf;
+    let mut heap_buf;
+    let active: &mut [usize] = if jobs.len() <= STACK_SCHEDULE_JOBS {
+        stack_buf = [0usize; STACK_SCHEDULE_JOBS];
+        &mut stack_buf[..jobs.len()]
     } else {
-        heap_order = (0..jobs.len()).collect::<Vec<_>>();
-        &mut heap_order
+        heap_buf = vec![0usize; jobs.len()];
+        &mut heap_buf
     };
-    order.sort_unstable_by(|&a, &b| jobs[b].steps.cmp(&jobs[a].steps));
+    let n_active = init_lpt_order(jobs, active);
+    if n_active > 0 {
+        run(jobs, active, n_active);
+    }
+}
 
-    // Gather only the active jobs, preserving each chain's original position.
-    let mut local;
-    let mut heap_jobs;
-    let sorted: &mut [ChainJob] = if jobs.len() <= MAX_L {
-        local = [ChainJob::default(); MAX_L];
-        for (dst, &index) in local.iter_mut().zip(order.iter()) {
-            *dst = jobs[index];
+/// Persistent-lane BLAKE3 gear keeping keys, nodes and positions in SoA lane buffers.
+struct Blake3Gear<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> {
+    simd: S,
+    raw_keys: [[[u8; 32]; MAX_U32_LANES]; GROUPS],
+    keys: [[[u32; MAX_U32_LANES]; 8]; GROUPS],
+    nodes: [[[u32; MAX_U32_LANES]; OUT]; GROUPS],
+    pos: [[u32; MAX_U32_LANES]; GROUPS],
+    cached: Option<KeyedBlocks<S, WORDS, GROUPS>>,
+    keys_dirty: bool,
+}
+
+impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize>
+    Blake3Gear<S, WORDS, OUT, GROUPS>
+{
+    #[inline(always)]
+    const fn new(simd: S) -> Self {
+        Self {
+            simd,
+            raw_keys: [[[0; 32]; MAX_U32_LANES]; GROUPS],
+            keys: [[[0; MAX_U32_LANES]; 8]; GROUPS],
+            nodes: [[[0; MAX_U32_LANES]; OUT]; GROUPS],
+            pos: [[0; MAX_U32_LANES]; GROUPS],
+            cached: None,
+            keys_dirty: true,
         }
-        &mut local[..jobs.len()]
-    } else {
-        heap_jobs = order.iter().map(|&index| jobs[index]).collect::<Vec<_>>();
-        &mut heap_jobs
-    };
-    run(sorted, None);
-
-    // The barrier keeps the clear observable without a volatile store per byte.
-    for (src, &index) in sorted.iter_mut().zip(order.iter()) {
-        jobs[index] = *src;
-        src.val.fill(0);
     }
-    zeroize::optimization_barrier(sorted);
+}
+
+impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> GearKernel
+    for Blake3Gear<S, WORDS, OUT, GROUPS>
+{
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        S::U32_LANES * GROUPS
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: &ChainJob) {
+        let g = lane / S::U32_LANES;
+        let l = lane % S::U32_LANES;
+        if self.raw_keys[g][l] != job.key || self.cached.is_none() {
+            self.raw_keys[g][l] = job.key;
+            for (row, &bytes) in self.keys[g].iter_mut().zip(job.key.as_chunks::<4>().0) {
+                row[l] = u32::from_le_bytes(bytes);
+            }
+            self.keys_dirty = true;
+        }
+        for (row, &bytes) in self.nodes[g].iter_mut().zip(job.val.as_chunks::<4>().0) {
+            row[l] = u32::from_le_bytes(bytes);
+        }
+        self.pos[g][l] = job.start_pos;
+    }
+
+    #[inline(always)]
+    fn step_n(&mut self, steps: u32) {
+        let simd = self.simd;
+        if self.keys_dirty || self.cached.is_none() {
+            let zero = simd.u32_splat(0);
+            let mut key_vecs = [[zero; 8]; GROUPS];
+            for (dst_g, src_g) in key_vecs.iter_mut().zip(&self.keys) {
+                for (dst, row) in dst_g.iter_mut().zip(src_g) {
+                    *dst = simd.u32_load(row);
+                }
+            }
+            self.cached = Some(KeyedBlocks::new(simd, key_vecs));
+            self.keys_dirty = false;
+        }
+        let kernel = self.cached.as_ref().unwrap();
+        let zero = simd.u32_splat(0);
+        let one = simd.u32_splat(1);
+
+        let mut tails = [[zero; WORDS]; GROUPS];
+        for g in 0..GROUPS {
+            for w in 0..OUT {
+                tails[g][w] = simd.u32_load(&self.nodes[g][w]);
+            }
+            tails[g][OUT] = simd.u32_load(&self.pos[g]);
+        }
+
+        for _ in 0..steps {
+            let hashes = kernel.hash_prefix::<OUT>(&tails);
+            for (tail, hash) in tails.iter_mut().zip(hashes) {
+                tail[..OUT].copy_from_slice(&hash);
+                tail[OUT] = simd.u32_add(tail[OUT], one);
+            }
+        }
+
+        for g in 0..GROUPS {
+            for w in 0..OUT {
+                simd.u32_store(tails[g][w], &mut self.nodes[g][w]);
+            }
+            simd.u32_store(tails[g][OUT], &mut self.pos[g]);
+        }
+        tails.fill([zero; WORDS]);
+        zeroize::optimization_barrier(&tails);
+    }
+
+    #[inline(always)]
+    fn save(&self, lane: usize, job: &mut ChainJob) {
+        let g = lane / S::U32_LANES;
+        let l = lane % S::U32_LANES;
+        for w in 0..OUT {
+            job.val[w * 4..w * 4 + 4].copy_from_slice(&self.nodes[g][w][l].to_le_bytes());
+        }
+        job.start_pos = self.pos[g][l];
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.nodes.as_flattened_mut().as_flattened_mut().zeroize();
+    }
+}
+
+/// For 16-byte nodes on AVX-512, BLAKE3 can switch from 32 lanes to 16.
+struct Blake3GearOp<'a> {
+    jobs: &'a mut [ChainJob],
+    active: &'a mut [usize],
+    n_active: usize,
+    n: usize,
+}
+
+impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let mut n = self.n_active;
+        match self.n {
+            16 => {
+                if S::U32_LANES == 16 {
+                    let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
+                    n = run_gear_lpt(&mut wide, self.jobs, self.active, n, BLAKE3_X32_MIN_LIVE);
+                }
+                if n > 0 {
+                    let mut narrow = Blake3Gear::<S, 5, 4, 1>::new(simd);
+                    run_gear_lpt(&mut narrow, self.jobs, self.active, n, 1);
+                }
+            }
+            24 => {
+                let mut gear = Blake3Gear::<S, 7, 6, 1>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+            }
+            32 => {
+                let mut gear = Blake3Gear::<S, 9, 8, 1>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, n, 1);
+            }
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
 }
 
 pub(crate) fn blake3_run_chains(
@@ -628,24 +947,17 @@ pub(crate) fn blake3_run_chains(
     if jobs.is_empty() {
         return;
     }
-    struct LanesOp;
-    impl<S: Simd> Operation<S> for LanesOp {
-        type Output = usize;
-        #[inline(always)]
-        fn portable(self, _simd: S) -> usize {
-            S::U32_LANES
-        }
-    }
-
-    // Sorting cannot reduce the longest chain in a single group.
-    let simd_lanes = dispatch(LanesOp);
-    let single_wave_32 = simd_lanes == 16 && n == 16 && jobs.len() == 32;
-    if jobs.len() <= simd_lanes || single_wave_32 {
+    if table.is_some() {
         dispatch(Blake3ChainsOp { jobs, n, table });
         return;
     }
-    grouped_chains(jobs, table, |jobs, table| {
-        dispatch(Blake3ChainsOp { jobs, n, table })
+    with_lpt_schedule(jobs, |jobs, active, n_active| {
+        dispatch(Blake3GearOp {
+            jobs,
+            active,
+            n_active,
+            n,
+        });
     });
 }
 
@@ -1138,13 +1450,537 @@ impl Sha256ChainsOp<'_> {
     }
 }
 
+/// 64-entry 4-probe stack cache for SHA-256 key midstates across multi-signature batches.
+struct Sha256MidCache<T: Copy> {
+    valid: u64,
+    keys: [[u8; 32]; 64],
+    mids: [T; 64],
+}
+
+impl<T: Copy> Sha256MidCache<T> {
+    #[inline(always)]
+    const fn new(default: T) -> Self {
+        Self {
+            valid: 0,
+            keys: [[0; 32]; 64],
+            mids: [default; 64],
+        }
+    }
+
+    #[inline(always)]
+    fn get_or_compute(&mut self, key: &[u8; 32], compute: impl FnOnce(&[u8; 32]) -> T) -> T {
+        let base = usize::from((key[0] ^ key[1]) & 0x3f);
+        let mut insert_slot = base;
+        for probe in 0..4 {
+            let slot = (base + probe) & 0x3f;
+            if (self.valid & (1u64 << slot)) == 0 {
+                insert_slot = slot;
+                break;
+            }
+            if self.keys[slot] == *key {
+                return self.mids[slot];
+            }
+        }
+        let mid = compute(key);
+        self.valid |= 1u64 << insert_slot;
+        self.keys[insert_slot] = *key;
+        self.mids[insert_slot] = mid;
+        mid
+    }
+}
+
+/// Word-parallel SHA-256 uses 16 lanes on AVX-512, eight on AVX2 and two on scalar.
+struct Sha256WordGear<S: Simd, C> {
+    simd: S,
+    n: usize,
+    compress: C,
+    mid_cache: Sha256MidCache<[u32; 8]>,
+    mids: [[u32; MAX_U32_LANES]; 8],
+    nodes: [[u32; MAX_U32_LANES]; 8],
+    pos: [u32; MAX_U32_LANES],
+}
+
+impl<S: Simd, C: Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8]> Sha256WordGear<S, C> {
+    #[inline(always)]
+    const fn new(simd: S, n: usize, compress: C) -> Self {
+        Self {
+            simd,
+            n,
+            compress,
+            mid_cache: Sha256MidCache::new([0; 8]),
+            mids: [[0; MAX_U32_LANES]; 8],
+            nodes: [[0; MAX_U32_LANES]; 8],
+            pos: [0; MAX_U32_LANES],
+        }
+    }
+}
+
+impl<S: Simd, C> GearKernel for Sha256WordGear<S, C>
+where
+    C: Fn(&[S::U32; 8], [S::U32; 16]) -> [S::U32; 8],
+{
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        S::U32_LANES
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: &ChainJob) {
+        // The public tweak fills the first half of a zero-padded key block.
+        let mid = self.mid_cache.get_or_compute(
+            &job.key,
+            #[inline(always)]
+            |key| {
+                let mut block = [0; 16];
+                for (word, bytes) in block.iter_mut().zip(key.as_chunks::<4>().0) {
+                    *word = u32::from_be_bytes(*bytes);
+                }
+                sha256::compress_scalar(sha256::IV, block)
+            },
+        );
+
+        // A later cache eviction must leave the active lane's midstate intact.
+        for (row, word) in self.mids.iter_mut().zip(mid) {
+            row[lane] = word;
+        }
+        let words = self.n / 4;
+        for (row, &bytes) in self.nodes[..words]
+            .iter_mut()
+            .zip(job.val.as_chunks::<4>().0)
+        {
+            row[lane] = u32::from_be_bytes(bytes);
+        }
+        self.pos[lane] = job.start_pos;
+    }
+
+    #[inline(always)]
+    fn step_n(&mut self, steps: u32) {
+        let simd = self.simd;
+        let words = self.n / 4;
+        let zero = simd.u32_splat(0);
+        let one = simd.u32_splat(1);
+        let pad = simd.u32_splat(0x8000_0000);
+        let bit_len = simd.u32_splat(((64 + self.n + 4) * 8) as u32);
+
+        let mut mid = [zero; 8];
+        for (dst, row) in mid.iter_mut().zip(&self.mids) {
+            *dst = simd.u32_load(row);
+        }
+        let mut nodes = [zero; 8];
+        for (dst, row) in nodes[..words].iter_mut().zip(&self.nodes[..words]) {
+            *dst = simd.u32_load(row);
+        }
+        let mut pos = simd.u32_load(&self.pos);
+
+        for _ in 0..steps {
+            let mut block = [zero; 16];
+            block[..words].copy_from_slice(&nodes[..words]);
+            block[words] = swap_bytes(simd, pos);
+            block[words + 1] = pad;
+            block[15] = bit_len;
+            let out = (self.compress)(&mid, block);
+            nodes[..words].copy_from_slice(&out[..words]);
+            pos = simd.u32_add(pos, one);
+        }
+
+        for (row, &word) in self.nodes[..words].iter_mut().zip(&nodes[..words]) {
+            simd.u32_store(word, row);
+        }
+        simd.u32_store(pos, &mut self.pos);
+        nodes.fill(zero);
+        zeroize::optimization_barrier(&nodes);
+    }
+
+    #[inline(always)]
+    fn save(&self, lane: usize, job: &mut ChainJob) {
+        let words = self.n / 4;
+        for w in 0..words {
+            job.val[w * 4..w * 4 + 4].copy_from_slice(&self.nodes[w][lane].to_be_bytes());
+        }
+        job.start_pos = self.pos[lane];
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.nodes.as_flattened_mut().zeroize();
+    }
+}
+
+/// Persistent-lane hardware-SHA stream gear (1/2 streams on SHA-NI, 1/2/4 streams on NEON).
+struct Sha256StreamGear<'c, S: Simd, const L: usize, K, C> {
+    simd: S,
+    n: usize,
+    key_midstate: K,
+    compress: C,
+    mid_cache: &'c mut Sha256MidCache<Sha256State<S>>,
+    mids: [Sha256State<S>; L],
+    blocks: [[u32; 16]; L],
+    pos: [u32; L],
+}
+
+impl<'c, S: Simd, const L: usize, K, C> Sha256StreamGear<'c, S, L, K, C>
+where
+    K: Fn(&[u8; 32]) -> Sha256State<S>,
+    C: Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
+{
+    #[inline(always)]
+    fn new(
+        simd: S,
+        n: usize,
+        mid_cache: &'c mut Sha256MidCache<Sha256State<S>>,
+        key_midstate: K,
+        compress: C,
+    ) -> Self {
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut tail = [0u32; 16];
+        tail[n / 4 + 1] = 0x8000_0000;
+        tail[15] = ((64 + n + 4) * 8) as u32;
+        Self {
+            simd,
+            n,
+            key_midstate,
+            compress,
+            mid_cache,
+            mids: [[zero; 2]; L],
+            blocks: [tail; L],
+            pos: [0; L],
+        }
+    }
+}
+
+impl<S: Simd, const L: usize, K, C> GearKernel for Sha256StreamGear<'_, S, L, K, C>
+where
+    K: Fn(&[u8; 32]) -> Sha256State<S>,
+    C: Fn(&[Sha256State<S>; L], [Sha256Block<S>; L]) -> [Sha256State<S>; L],
+{
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        L
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: &ChainJob) {
+        let words = self.n / 4;
+        for (word, bytes) in self.blocks[lane][..words]
+            .iter_mut()
+            .zip(job.val.as_chunks::<4>().0)
+        {
+            *word = u32::from_be_bytes(*bytes);
+        }
+        self.pos[lane] = job.start_pos;
+        self.blocks[lane][words] = job.start_pos.swap_bytes();
+        self.mids[lane] = self
+            .mid_cache
+            .get_or_compute(&job.key, |k| (self.key_midstate)(k));
+    }
+
+    #[inline(always)]
+    fn step_n(&mut self, steps: u32) {
+        let simd = self.simd;
+        let zero = simd.u32x4_load(&[0; 4]);
+        if self.n == 16 {
+            // Keep the 16-byte node and fixed padding words in registers across the entire burst.
+            let mut input = [[zero; 4]; L];
+            for (dst, block) in input.iter_mut().zip(&self.blocks) {
+                for (q, word) in dst.iter_mut().enumerate() {
+                    *word = simd.u32x4_load(&block[4 * q..]);
+                }
+            }
+            for _ in 0..steps {
+                let out = (self.compress)(&self.mids, input);
+                for (lane, [abcd, _]) in out.into_iter().enumerate() {
+                    input[lane][0] = abcd;
+                    let next = self.pos[lane] + 1;
+                    self.pos[lane] = next;
+                    input[lane][1] = simd.u32x4_load(&[next.swap_bytes(), 0x8000_0000, 0, 0]);
+                }
+            }
+            for (lane, block) in self.blocks.iter_mut().enumerate() {
+                simd.u32x4_store(input[lane][0], block);
+                block[4] = self.pos[lane].swap_bytes();
+            }
+            input.fill([zero; 4]);
+            zeroize::optimization_barrier(&input);
+            return;
+        }
+
+        let words = self.n / 4;
+        let mut input = [[zero; 4]; L];
+        for _ in 0..steps {
+            for (dst, block) in input.iter_mut().zip(&self.blocks) {
+                for (q, word) in dst.iter_mut().enumerate() {
+                    *word = simd.u32x4_load(&block[4 * q..]);
+                }
+            }
+            let out = (self.compress)(&self.mids, input);
+            for (lane, [abcd, efgh]) in out.into_iter().enumerate() {
+                let block = &mut self.blocks[lane];
+                simd.u32x4_store(abcd, block);
+                let mut tail = [0; 4];
+                simd.u32x4_store(efgh, &mut tail);
+                block[4..words].copy_from_slice(&tail[..words - 4]);
+                tail.zeroize();
+                let next = self.pos[lane] + 1;
+                self.pos[lane] = next;
+                block[words] = next.swap_bytes();
+            }
+        }
+        input.fill([zero; 4]);
+        zeroize::optimization_barrier(&input);
+    }
+
+    #[inline(always)]
+    fn save(&self, lane: usize, job: &mut ChainJob) {
+        for (bytes, word) in job.val[..self.n]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(&self.blocks[lane])
+        {
+            *bytes = word.to_be_bytes();
+        }
+        job.start_pos = self.pos[lane];
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        for block in &mut self.blocks {
+            block.zeroize();
+        }
+    }
+}
+
+#[inline(always)]
+fn run_sha256_neon_gear<S: Neon, const L: usize>(
+    simd: S,
+    n: usize,
+    mid_cache: &mut Sha256MidCache<Sha256State<S>>,
+    jobs: &mut [ChainJob],
+    active: &mut [usize],
+    n_active: usize,
+    min_live: usize,
+) -> usize {
+    let mut gear = Sha256StreamGear::<S, L, _, _>::new(
+        simd,
+        n,
+        mid_cache,
+        #[inline(always)]
+        |key| {
+            sha256_key_midstate(
+                simd,
+                key,
+                #[inline(always)]
+                |mid, blocks| sha256::compress_neon(simd, mid, blocks),
+            )
+        },
+        #[inline(always)]
+        |mids, blocks| sha256::compress_neon(simd, mids, blocks),
+    );
+    run_gear_lpt(&mut gear, jobs, active, n_active, min_live)
+}
+
+#[inline(always)]
+fn run_sha256_shani_gear<S: X86V4C, const L: usize>(
+    simd: S,
+    n: usize,
+    mid_cache: &mut Sha256MidCache<Sha256State<S>>,
+    jobs: &mut [ChainJob],
+    active: &mut [usize],
+    n_active: usize,
+    min_live: usize,
+) -> usize {
+    let mut gear = Sha256StreamGear::<S, L, _, _>::new(
+        simd,
+        n,
+        mid_cache,
+        #[inline(always)]
+        |key| {
+            sha256_key_midstate(
+                simd,
+                key,
+                #[inline(always)]
+                |mid, blocks| sha256::compress_sha_ni(simd, mid, blocks),
+            )
+        },
+        #[inline(always)]
+        |mids, blocks| sha256::compress_sha_ni(simd, mids, blocks),
+    );
+    run_gear_lpt(&mut gear, jobs, active, n_active, min_live)
+}
+
+/// Runs word-parallel SHA-256 and returns the jobs left for [Sha256NarrowGearOp].
+/// Separate dispatches let the compiler clear the upper vector registers between
+/// AVX-512 and SHA-NI.
+struct Sha256WideGearOp<'a> {
+    jobs: &'a mut [ChainJob],
+    active: &'a mut [usize],
+    n_active: usize,
+    n: usize,
+}
+
+impl<S: Simd> Operation<S> for Sha256WideGearOp<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn neon(self, _simd: S) -> usize
+    where
+        S: Neon,
+    {
+        // Hardware SHA2 streams beat 4-lane word-parallel SHA-256 at every count.
+        self.n_active
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S) -> usize
+    where
+        S: X86V4C,
+    {
+        let mut gear = Sha256WordGear::new(
+            simd,
+            self.n,
+            #[inline(always)]
+            |state, block| sha256::compress_many_x86_v4c(simd, state, block),
+        );
+        run_gear_lpt(
+            &mut gear,
+            self.jobs,
+            self.active,
+            self.n_active,
+            SHA256_X16_MIN_LIVE,
+        )
+    }
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> usize {
+        let mut gear = Sha256WordGear::new(
+            simd,
+            self.n,
+            #[inline(always)]
+            |state, block| sha256::compress_many(simd, state, block),
+        );
+        run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1)
+    }
+}
+
+/// Finishes SHA-256 with up to two SHA-NI streams on x86-v4c or four SHA2 streams on NEON.
+struct Sha256NarrowGearOp<'a> {
+    jobs: &'a mut [ChainJob],
+    active: &'a mut [usize],
+    n_active: usize,
+    n: usize,
+}
+
+impl<S: Simd> Operation<S> for Sha256NarrowGearOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn neon(self, simd: S)
+    where
+        S: Neon,
+    {
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut mid_cache = Sha256MidCache::new([zero; 2]);
+        let mut n = run_sha256_neon_gear::<S, 4>(
+            simd,
+            self.n,
+            &mut mid_cache,
+            self.jobs,
+            self.active,
+            self.n_active,
+            SHA256_NEON4_MIN_LIVE,
+        );
+        if n > 0 {
+            n = run_sha256_neon_gear::<S, 2>(
+                simd,
+                self.n,
+                &mut mid_cache,
+                self.jobs,
+                self.active,
+                n,
+                2,
+            );
+        }
+        if n > 0 {
+            run_sha256_neon_gear::<S, 1>(
+                simd,
+                self.n,
+                &mut mid_cache,
+                self.jobs,
+                self.active,
+                n,
+                1,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn x86_v4c(self, simd: S)
+    where
+        S: X86V4C,
+    {
+        let zero = simd.u32x4_load(&[0; 4]);
+        let mut mid_cache = Sha256MidCache::new([zero; 2]);
+        let n = run_sha256_shani_gear::<S, 2>(
+            simd,
+            self.n,
+            &mut mid_cache,
+            self.jobs,
+            self.active,
+            self.n_active,
+            2,
+        );
+        if n > 0 {
+            run_sha256_shani_gear::<S, 1>(
+                simd,
+                self.n,
+                &mut mid_cache,
+                self.jobs,
+                self.active,
+                n,
+                1,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        let mut gear = Sha256WordGear::new(
+            simd,
+            self.n,
+            #[inline(always)]
+            |state, block| sha256::compress_many(simd, state, block),
+        );
+        run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+    }
+}
+
 pub(crate) fn sha256_run_chains(
     jobs: &mut [ChainJob],
     n: usize,
     table: Option<(&mut [u32], usize)>,
 ) {
-    grouped_chains(jobs, table, |jobs, table| {
-        dispatch(Sha256ChainsOp { jobs, n, table })
+    if jobs.is_empty() {
+        return;
+    }
+    if table.is_some() {
+        dispatch(Sha256ChainsOp { jobs, n, table });
+        return;
+    }
+    with_lpt_schedule(jobs, |jobs, active, n_active| {
+        let remaining = dispatch(Sha256WideGearOp {
+            jobs,
+            active,
+            n_active,
+            n,
+        });
+        if remaining > 0 {
+            dispatch(Sha256NarrowGearOp {
+                jobs,
+                active,
+                n_active: remaining,
+                n,
+            });
+        }
     });
 }
 
@@ -1377,18 +2213,248 @@ impl<S: Simd> Operation<S> for Sha3ChainsOp<'_> {
     }
 }
 
+/// SHA3-256 keeps key and node words in vectors within each burst.
+struct Sha3PortableGear<S: Simd, const WORDS: usize> {
+    simd: S,
+    keys: [Sha3Words; 4],
+    nodes: [Sha3Words; WORDS],
+    pos: Sha3Words,
+}
+
+impl<S: Simd, const WORDS: usize> Sha3PortableGear<S, WORDS> {
+    #[inline(always)]
+    const fn new(simd: S) -> Self {
+        Self {
+            simd,
+            keys: [[0; MAX_U64_LANES]; 4],
+            nodes: [[0; MAX_U64_LANES]; WORDS],
+            pos: [0; MAX_U64_LANES],
+        }
+    }
+}
+
+impl<S: Simd, const WORDS: usize> GearKernel for Sha3PortableGear<S, WORDS> {
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        S::U64_LANES
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: &ChainJob) {
+        for (row, bytes) in self.keys.iter_mut().zip(job.key.as_chunks::<8>().0) {
+            row[lane] = u64::from_le_bytes(*bytes);
+        }
+        for (row, bytes) in self.nodes.iter_mut().zip(job.val.as_chunks::<8>().0) {
+            row[lane] = u64::from_le_bytes(*bytes);
+        }
+        self.pos[lane] = u64::from(job.start_pos) | (0x06 << 32);
+    }
+
+    #[inline(always)]
+    fn step_n(&mut self, steps: u32) {
+        let simd = self.simd;
+        let zero = simd.u64_splat(0);
+        let one = simd.u64_splat(1);
+        let last_pad = simd.u64_splat(1u64 << 63);
+        let mut keys = [zero; 4];
+        for (dst, row) in keys.iter_mut().zip(&self.keys) {
+            *dst = simd.u64_load(row);
+        }
+        let mut nodes = [zero; WORDS];
+        for (dst, row) in nodes.iter_mut().zip(&self.nodes) {
+            *dst = simd.u64_load(row);
+        }
+        let mut pos = simd.u64_load(&self.pos);
+
+        for _ in 0..steps {
+            let mut state = [zero; keccak::WORDS];
+            state[..4].copy_from_slice(&keys);
+            state[4..4 + WORDS].copy_from_slice(&nodes);
+            state[4 + WORDS] = pos;
+            state[16] = last_pad;
+            keccak::permute_many(simd, &mut state);
+            nodes.copy_from_slice(&state[..WORDS]);
+            pos = simd.u64_add(pos, one);
+        }
+
+        for (row, &word) in self.nodes.iter_mut().zip(&nodes) {
+            simd.u64_store(word, row);
+        }
+        simd.u64_store(pos, &mut self.pos);
+        nodes.fill(zero);
+        zeroize::optimization_barrier(&nodes);
+    }
+
+    #[inline(always)]
+    fn save(&self, lane: usize, job: &mut ChainJob) {
+        for (row, bytes) in self.nodes.iter().zip(job.val.as_chunks_mut::<8>().0) {
+            *bytes = row[lane].to_le_bytes();
+        }
+        job.start_pos = self.pos[lane] as u32;
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.nodes.as_flattened_mut().zeroize();
+    }
+}
+
+/// Armv9 hybrid SHA3-256 gear (2 vector lanes + 1 scalar register lane).
+struct Sha3ArmV9Gear<S: ArmV9, const WORDS: usize> {
+    simd: S,
+    block: Sha3Block,
+    pos: [u32; MAX_U64_LANES],
+}
+
+impl<S: ArmV9, const WORDS: usize> Sha3ArmV9Gear<S, WORDS> {
+    #[inline(always)]
+    fn new(simd: S) -> Self {
+        let mut block = Sha3Block([[0; MAX_U64_LANES]; SHA3_RATE / 8]);
+        block.0[16].fill(1 << 63);
+        Self {
+            simd,
+            block,
+            pos: [0; MAX_U64_LANES],
+        }
+    }
+}
+
+impl<S: ArmV9, const WORDS: usize> GearKernel for Sha3ArmV9Gear<S, WORDS> {
+    #[inline(always)]
+    fn lanes(&self) -> usize {
+        S::U64_LANES + 1
+    }
+
+    #[inline(always)]
+    fn load(&mut self, lane: usize, job: &ChainJob) {
+        for (row, bytes) in self.block.0.iter_mut().zip(job.key.as_chunks::<8>().0) {
+            row[lane] = u64::from_le_bytes(*bytes);
+        }
+        for (row, bytes) in self.block.0[4..4 + WORDS]
+            .iter_mut()
+            .zip(job.val.as_chunks::<8>().0)
+        {
+            row[lane] = u64::from_le_bytes(*bytes);
+        }
+        self.pos[lane] = job.start_pos;
+    }
+
+    #[inline(always)]
+    fn step_n(&mut self, steps: u32) {
+        let lanes = S::U64_LANES + 1;
+        for _ in 0..steps {
+            for lane in 0..lanes {
+                self.block.0[4 + WORDS][lane] = u64::from(self.pos[lane]) | (0x06 << 32);
+            }
+            let digest = self.block.permute_arm_v9(self.simd);
+            for (row, word) in self.block.0[4..4 + WORDS].iter_mut().zip(&digest) {
+                row[..lanes].copy_from_slice(&word[..lanes]);
+            }
+            for p in &mut self.pos[..lanes] {
+                *p += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn save(&self, lane: usize, job: &mut ChainJob) {
+        for (row, bytes) in self.block.0[4..4 + WORDS]
+            .iter()
+            .zip(job.val.as_chunks_mut::<8>().0)
+        {
+            *bytes = row[lane].to_le_bytes();
+        }
+        job.start_pos = self.pos[lane];
+    }
+
+    #[inline(always)]
+    fn clear(&mut self) {
+        self.block.0.as_flattened_mut().zeroize();
+    }
+}
+
+/// SHA3-256 uses one width per backend and refills lanes until all chains finish.
+struct Sha3GearOp<'a> {
+    jobs: &'a mut [ChainJob],
+    active: &'a mut [usize],
+    n_active: usize,
+    n: usize,
+}
+
+impl<S: Simd> Operation<S> for Sha3GearOp<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    fn portable(self, simd: S) {
+        match self.n {
+            16 => {
+                let mut gear = Sha3PortableGear::<S, 2>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            24 => {
+                let mut gear = Sha3PortableGear::<S, 3>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            32 => {
+                let mut gear = Sha3PortableGear::<S, 4>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S)
+    where
+        S: ArmV9,
+    {
+        match self.n {
+            16 => {
+                let mut gear = Sha3ArmV9Gear::<S, 2>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            24 => {
+                let mut gear = Sha3ArmV9Gear::<S, 3>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            32 => {
+                let mut gear = Sha3ArmV9Gear::<S, 4>::new(simd);
+                run_gear_lpt(&mut gear, self.jobs, self.active, self.n_active, 1);
+            }
+            _ => unreachable!("unsupported WOTS+C node length"),
+        }
+    }
+}
+
 pub(crate) fn sha3_run_chains(jobs: &mut [ChainJob], n: usize, table: Option<(&mut [u32], usize)>) {
-    grouped_chains(jobs, table, |jobs, table| {
-        dispatch(Sha3ChainsOp { jobs, n, table })
+    if jobs.is_empty() {
+        return;
+    }
+    if table.is_some() {
+        dispatch(Sha3ChainsOp { jobs, n, table });
+        return;
+    }
+    with_lpt_schedule(jobs, |jobs, active, n_active| {
+        dispatch(Sha3GearOp {
+            jobs,
+            active,
+            n_active,
+            n,
+        });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scheme::{Blake3, Sha3, Sha256, private::HashSuite as _};
+    use crate::scheme::{Blake3, MAX_L, Sha3, Sha256, private::HashSuite as _};
     use commonware_invariants::minifuzz;
-    use commonware_simd::check_dispatch;
+    use commonware_simd::{
+        check_dispatch,
+        emulated::{EmulatedNeon, EmulatedX86V4C},
+    };
+    use commonware_utils::TestRng;
+    use rand_core::Rng as _;
     use sha2::{Digest as _, Sha256 as ReferenceSha256};
     use sha3::Sha3_256;
 
@@ -1937,69 +3003,219 @@ mod tests {
         }
     }
 
+    fn check_gear_schedulers(init: &[ChainJob], n: usize) {
+        struct RunBlake3Gear<'a>(&'a [ChainJob], usize);
+        impl<S: Simd> Operation<S> for &RunBlake3Gear<'_> {
+            type Output = Vec<([u8; MAX_N], u32, u32)>;
+            fn portable(self, simd: S) -> Self::Output {
+                let mut jobs = self.0.to_vec();
+                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
+                    simd.execute(Blake3GearOp {
+                        jobs,
+                        active,
+                        n_active,
+                        n: self.1,
+                    });
+                });
+                jobs.into_iter()
+                    .map(|j| (j.val, j.start_pos, j.steps))
+                    .collect()
+            }
+        }
+
+        struct RunSha256Gear<'a>(&'a [ChainJob], usize);
+        impl<S: Simd> Operation<S> for &RunSha256Gear<'_> {
+            type Output = Vec<([u8; MAX_N], u32, u32)>;
+            fn portable(self, simd: S) -> Self::Output {
+                let mut jobs = self.0.to_vec();
+                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
+                    let rem = simd.execute(Sha256WideGearOp {
+                        jobs,
+                        active,
+                        n_active,
+                        n: self.1,
+                    });
+                    if rem > 0 {
+                        simd.execute(Sha256NarrowGearOp {
+                            jobs,
+                            active,
+                            n_active: rem,
+                            n: self.1,
+                        });
+                    }
+                });
+                jobs.into_iter()
+                    .map(|j| (j.val, j.start_pos, j.steps))
+                    .collect()
+            }
+        }
+
+        struct RunSha3Gear<'a>(&'a [ChainJob], usize);
+        impl<S: Simd> Operation<S> for &RunSha3Gear<'_> {
+            type Output = Vec<([u8; MAX_N], u32, u32)>;
+            fn portable(self, simd: S) -> Self::Output {
+                let mut jobs = self.0.to_vec();
+                with_lpt_schedule(&mut jobs, |jobs, active, n_active| {
+                    simd.execute(Sha3GearOp {
+                        jobs,
+                        active,
+                        n_active,
+                        n: self.1,
+                    });
+                });
+                jobs.into_iter()
+                    .map(|j| (j.val, j.start_pos, j.steps))
+                    .collect()
+            }
+        }
+
+        // Compare the native and emulated schedules before checking the scalar reference.
+        let b3 = check_dispatch(&RunBlake3Gear(init, n));
+        let s2 = check_dispatch(&RunSha256Gear(init, n));
+        let s3 = check_dispatch(&RunSha3Gear(init, n));
+
+        // Replay the original chains independently, including jobs that start at their tips.
+        for (idx, orig) in init.iter().enumerate() {
+            let (mut c3, mut c2, mut ck) = (orig.val, orig.val, orig.val);
+            let mut next = [0u8; MAX_N];
+            for step in 0..orig.steps {
+                let pos = orig.start_pos + step;
+                blake3_chain_step_scalar(&orig.key, &c3, pos, n, &mut next);
+                c3 = next;
+                sha256_chain_step_scalar(&orig.key, &c2, pos, n, &mut next);
+                c2 = next;
+                sha3_chain_step_scalar(&orig.key, &ck, pos, n, &mut next);
+                ck = next;
+            }
+            let exp_pos = orig.start_pos + orig.steps;
+            assert_eq!(&b3[idx].0[..n], &c3[..n]);
+            assert_eq!((b3[idx].1, b3[idx].2), (exp_pos, 0));
+            assert_eq!(&s2[idx].0[..n], &c2[..n]);
+            assert_eq!((s2[idx].1, s2[idx].2), (exp_pos, 0));
+            assert_eq!(&s3[idx].0[..n], &ck[..n]);
+            assert_eq!((s3[idx].1, s3[idx].2), (exp_pos, 0));
+        }
+    }
+
+    #[test]
+    fn gear_schedulers_match_scalar_across_all_backends() {
+        // Vary lane occupancy, key reuse and the size of the schedule.
+        for &(count, max_steps, same_key) in &[
+            (16usize, 32u32, true),
+            (35, 15, true),
+            (64, 24, false),
+            (132, 12, false),
+        ] {
+            for n in [16usize, 24, 32] {
+                let mut init = make_jobs(count, n, same_key);
+                for (i, job) in init.iter_mut().enumerate() {
+                    if !same_key {
+                        let k = i % 16;
+                        for (j, b) in job.key.iter_mut().enumerate() {
+                            *b = ((k * 41 + j * 13 + n) & 0xff) as u8;
+                        }
+                    }
+                    job.steps = if i % 9 == 0 {
+                        0
+                    } else {
+                        ((i * 7 + 3) as u32) % (max_steps + 1)
+                    };
+                }
+                check_gear_schedulers(&init, n);
+            }
+        }
+    }
+
+    #[test]
+    fn sha256_width_handoffs() {
+        // W256Balanced verification starts at the signed digit of each chain.
+        //
+        //   [180, 152, 14 x 122]  --16x or 4x-->  [58, 30]  --2x-->  [28]  --1x-->  []
+        let mut init = make_jobs(16, 16, true);
+        for (i, job) in init.iter_mut().enumerate() {
+            job.steps = match i {
+                0 => 180,
+                1 => 152,
+                _ => 122,
+            };
+            job.start_pos = ((i as u32) << 16) | (255 - job.steps);
+        }
+
+        // Inspect each handoff before the next width overwrites the active indices.
+        for neon in [false, true] {
+            let jobs = &mut init.clone()[..];
+            let active = &mut [0; 16];
+            let count = init_lpt_order(jobs, active);
+            let cache = &mut Sha256MidCache::new([[0; 4]; 2]);
+            let count = if neon {
+                run_sha256_neon_gear::<_, 4>(
+                    EmulatedNeon,
+                    16,
+                    cache,
+                    jobs,
+                    active,
+                    count,
+                    SHA256_NEON4_MIN_LIVE,
+                )
+            } else {
+                EmulatedX86V4C.execute(Sha256WideGearOp {
+                    jobs,
+                    active,
+                    n_active: count,
+                    n: 16,
+                })
+            };
+            assert_eq!(count, 2);
+            assert_eq!([active[0], active[1]].map(|i| jobs[i].steps), [58, 30]);
+
+            // Two streams finish the shorter chain and leave the difference for one stream.
+            let count = if neon {
+                run_sha256_neon_gear::<_, 2>(EmulatedNeon, 16, cache, jobs, active, count, 2)
+            } else {
+                run_sha256_shani_gear::<_, 2>(EmulatedX86V4C, 16, cache, jobs, active, count, 2)
+            };
+            assert_eq!(count, 1);
+            assert_eq!(jobs[active[0]].steps, 28);
+        }
+
+        // Run the complete dispatch paths and compare each final node and position.
+        check_gear_schedulers(&init, 16);
+    }
+
     #[test]
     fn minifuzz_wots_c_chains() {
         minifuzz::Builder::default()
             .with_seed(0)
             .with_search_limit(32)
             .test(|u| {
-                // Generate chains with either a common key or independent keys.
+                // Expand a short fuzz input into a full batch, including the heap schedule.
                 let n = *u.choose(&[16usize, 24, 32])?;
-                let count = u.int_in_range(1usize..=18)?;
+                let w = if n == 16 { 512 } else { 256 };
+                let count = u.int_in_range(0usize..=132)?;
                 let same_key: bool = u.arbitrary()?;
+                let mut rng = TestRng::new(u.arbitrary()?);
                 let mut shared_key = [0u8; 32];
-                u.fill_buffer(&mut shared_key)?;
+                rng.fill_bytes(&mut shared_key);
                 let mut jobs = Vec::with_capacity(count);
-                for _ in 0..count {
+                for i in 0..count {
                     let mut key = shared_key;
                     if !same_key {
-                        u.fill_buffer(&mut key)?;
+                        rng.fill_bytes(&mut key);
                     }
                     let mut val = [0u8; MAX_N];
-                    u.fill_buffer(&mut val[..n])?;
+                    rng.fill_bytes(&mut val[..n]);
+                    let steps = rng.next_u32() % 33;
+                    let pos = rng.next_u32() % (w - steps);
                     jobs.push(ChainJob {
                         key,
                         val,
-                        start_pos: u.int_in_range(0u32..=12)?,
-                        steps: u.int_in_range(0u32..=6)?,
+                        start_pos: (((i % MAX_L) as u32) << 16) | pos,
+                        steps,
                     });
                 }
 
-                // Run all three hash families on the same initial jobs.
-                let (b3_vals, _) = check_dispatch(&RunBlake3Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-                let (s2_vals, _) = check_dispatch(&RunSha256Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-                let (s3_vals, _) = check_dispatch(&RunSha3Chains {
-                    jobs: &jobs,
-                    n,
-                    with_table: false,
-                });
-
-                // Replay each job one step at a time using its own starting position.
-                for i in 0..count {
-                    let job = &jobs[i];
-                    let (mut c3, mut c2, mut ck) = (job.val, job.val, job.val);
-                    let mut next = [0u8; MAX_N];
-                    for step in 0..job.steps {
-                        let pos = job.start_pos + step;
-                        blake3_chain_step_scalar(&job.key, &c3, pos, n, &mut next);
-                        c3 = next;
-                        sha256_chain_step_scalar(&job.key, &c2, pos, n, &mut next);
-                        c2 = next;
-                        sha3_chain_step_scalar(&job.key, &ck, pos, n, &mut next);
-                        ck = next;
-                    }
-                    assert_eq!(&b3_vals[i][..n], &c3[..n]);
-                    assert_eq!(&s2_vals[i][..n], &c2[..n]);
-                    assert_eq!(&s3_vals[i][..n], &ck[..n]);
-                }
+                // Use the same scheduler and scalar checks as the fixed cases.
+                check_gear_schedulers(&jobs, n);
                 Ok(())
             });
     }
