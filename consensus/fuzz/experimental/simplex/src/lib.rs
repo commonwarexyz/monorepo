@@ -20,6 +20,7 @@ pub mod proposal_switch;
 pub mod rollback;
 pub mod state_cov;
 pub mod storage_copy;
+mod trace_oracle;
 mod trusted;
 pub mod twin_config;
 use commonware_codec::{Decode, DecodeExt};
@@ -1507,7 +1508,7 @@ fn warn_trace_dispatch(trace_store: TraceStorage) -> Dispatch {
             && metadata
                 .target()
                 .contains("commonware_consensus::simplex::actors::"))
-            || (metadata.is_event() && *metadata.level() == Level::WARN)
+            || (metadata.is_event() && *metadata.level() <= Level::WARN)
             || (metadata.is_event()
                 && *metadata.level() == Level::DEBUG
                 && (metadata
@@ -1532,6 +1533,12 @@ fn warn_trace_dispatch(trace_store: TraceStorage) -> Dispatch {
 /// The collector dispatch is passed to `run` so paths that install per-node
 /// subscribers (happens-before) can tee validator-task traces back into it.
 fn run_with_warn_trace_collection<T>(run: impl FnOnce(&Dispatch) -> T) -> T {
+    run_with_trace_collection(false, run)
+}
+
+/// [`run_with_warn_trace_collection`] that also checks the collected events
+/// against the tracing oracle when `oracle` is set.
+fn run_with_trace_collection<T>(oracle: bool, run: impl FnOnce(&Dispatch) -> T) -> T {
     let trace_store = TraceStorage::default();
     let dispatch = warn_trace_dispatch(trace_store.clone());
 
@@ -1539,6 +1546,9 @@ fn run_with_warn_trace_collection<T>(run: impl FnOnce(&Dispatch) -> T) -> T {
 
     let events = trace_store.get_all();
     state_cov::observe_trace_events(&events);
+    if oracle {
+        trace_oracle::check_events(&events, trace_oracle::FORBIDDEN_SITES);
+    }
     output
 }
 
@@ -1959,6 +1969,49 @@ fn run_standard_once_with<P: simplex::Simplex>(
                         resolver,
                     );
                 }
+                // A planted fault: this engine's application answers every
+                // verification or every certification with false.
+                #[cfg(test)]
+                if trace_oracle::plant::fault(i).is_some() {
+                    return continuation::spawn_validator::<
+                        P,
+                        _,
+                        trace_oracle::plant::Faulty<
+                            ActivityRecorder<
+                                deterministic::Context,
+                                P::Scheme,
+                                P::Elector,
+                                Sha256Digest,
+                            >,
+                        >,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                    >(
+                        tap,
+                        ctx,
+                        &oracle,
+                        &participants,
+                        schemes[i].clone(),
+                        validator.clone(),
+                        P::elector(term_length, input.optimistic_views),
+                        relay.clone(),
+                        Duration::from_secs(1),
+                        Duration::from_secs(2),
+                        input.mailbox_size,
+                        input.forwarding,
+                        pending,
+                        recovered,
+                        resolver,
+                        input.certify,
+                        input.handoff,
+                        input.reporting,
+                    )
+                    .0;
+                }
                 continuation::spawn_validator::<
                     P,
                     _,
@@ -2296,8 +2349,14 @@ struct AuditRun {
     end: Duration,
 }
 
+/// One audited Standard run, checked by the tracing oracle when it is clean
+/// and all honest (see [`trace_oracle::is_clean_all_honest`]).
 fn run_audited_standard_once<P: simplex::Simplex>(input: FuzzInput) -> (bool, bool) {
-    let run = run_audited_standard_once_with::<P>(input, None, None);
+    let oracle =
+        trace_oracle::is_clean_all_honest(&input.configuration, input.certify, false, false);
+    let run = trace_oracle::run_checked(oracle, |_| {
+        run_audited_standard_once_with::<P>(input, None, None)
+    });
     (run.valid, run.rejected)
 }
 
@@ -2707,31 +2766,38 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
     })
 }
 
+/// One Standard run. With `oracle` set, a clean all-honest run (see
+/// [`trace_oracle::is_clean_all_honest`]) is also checked by the tracing
+/// oracle.
 fn run<P: simplex::Simplex>(
     input: FuzzInput,
     state_coverage: bool,
     happens_before: bool,
+    oracle: bool,
     hook: Option<continuation::Hook<P>>,
 ) {
+    let oracle = oracle
+        && trace_oracle::is_clean_all_honest(
+            &input.configuration,
+            input.certify,
+            false,
+            hook.is_some(),
+        );
     if state_coverage || happens_before {
         state_cov::reset();
     }
-    if happens_before {
-        if state_coverage {
-            // Per-node subscribers shadow the collector for validator tasks, so
-            // its dispatch is teed through them to keep trace-event tokens fed.
-            let _ = run_with_warn_trace_collection(|dispatch| {
-                run_standard_once::<P>(input, true, false, true, Some(dispatch.clone()), hook)
-            });
-        } else {
-            let _ = run_standard_once::<P>(input, false, false, true, None, hook);
-        }
-    } else if state_coverage {
-        let _ = run_with_warn_trace_collection(|_| {
-            run_standard_once::<P>(input, true, false, false, None, hook)
+    // Per-node subscribers (happens-before) shadow a whole-run collector for
+    // validator tasks, so its dispatch is teed through them to keep it fed.
+    if state_coverage {
+        let _ = run_with_trace_collection(oracle, |dispatch| {
+            let tee = happens_before.then(|| dispatch.clone());
+            run_standard_once::<P>(input, true, false, happens_before, tee, hook)
         });
     } else {
-        let _ = run_standard_once::<P>(input, false, false, false, None, hook);
+        let _ = trace_oracle::run_checked(oracle, |dispatch| {
+            let tee = dispatch.filter(|_| happens_before).cloned();
+            run_standard_once::<P>(input, false, false, happens_before, tee, hook)
+        });
     }
 }
 
@@ -4407,10 +4473,10 @@ pub fn fuzz<P: simplex::Simplex, M: FuzzMode, C: Coverage>(mut input: FuzzInput)
     let _episode = matches!(M::MODE, Mode::Chaos | Mode::ChaosTwins).then(chaos::episode_held);
     let run_result = match M::MODE {
         Mode::Standard => panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None))
+            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, true, None))
         })),
         Mode::FaultyNet => panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, None))
+            with_fault_summary(|| run::<P>(input, C::STATE, C::HAPPENS_BEFORE, false, None))
         })),
         Mode::TwinsMutator => panic::catch_unwind(panic::AssertUnwindSafe(|| {
             run_with_twins_mutator::<P>(input, C::STATE, C::HAPPENS_BEFORE)
@@ -7259,6 +7325,88 @@ mod tests {
         );
         assert!(!plain.is_empty(), "expected collected trace events");
         assert_eq!(plain, teed);
+    }
+
+    /// The clean all-honest input of the tracing oracle's controls: four
+    /// views, so the faulty engine is asked for several verifications and
+    /// certifications.
+    fn oracle_control_input() -> FuzzInput {
+        FuzzInput {
+            required_containers: 4,
+            ..audit_input()
+        }
+    }
+
+    /// The panic message of `run`, which must panic.
+    fn oracle_failure(run: impl FnOnce()) -> String {
+        let payload = panic::catch_unwind(panic::AssertUnwindSafe(run))
+            .expect_err("a run with a planted fault must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The start of the tracing oracle's message for the voter actor's
+    /// `WARN` site with `message`.
+    fn voter_violation(message: &str) -> String {
+        format!(
+            "TRACING-ORACLE violated: forbidden tracing event [WARN] \
+             commonware_consensus::simplex::actors::voter::actor: {message}"
+        )
+    }
+
+    /// A live control of the tracing oracle: in a clean all-honest Standard
+    /// run, one honest engine's application answers every certification with
+    /// false at once. It runs with and without state coverage and
+    /// happens-before, so each way the oracle collects is shown to receive
+    /// the validator tasks' events, the per-node subscribers' tee included.
+    #[test]
+    fn a_rejected_certification_fails_the_tracing_oracle() {
+        use trace_oracle::plant::{Fault, fail};
+        for state_coverage in [false, true] {
+            for happens_before in [false, true] {
+                let _planted = fail(1, Fault::Certify);
+                let message = oracle_failure(|| {
+                    run::<simplex::SimplexCertificateMock>(
+                        oracle_control_input(),
+                        state_coverage,
+                        happens_before,
+                        true,
+                        None,
+                    )
+                });
+                assert!(
+                    message.starts_with(&voter_violation("proposal failed certification")),
+                    "state_coverage={state_coverage} happens_before={happens_before}: {message}"
+                );
+            }
+        }
+    }
+
+    /// A live control of the tracing oracle: in a clean all-honest Standard
+    /// run, one honest engine's application answers every verification with
+    /// false at once.
+    #[test]
+    fn a_failed_verification_fails_the_tracing_oracle() {
+        use trace_oracle::plant::{Fault, fail};
+        let _planted = fail(1, Fault::Verify);
+        let message = oracle_failure(|| {
+            run::<simplex::SimplexCertificateMock>(oracle_control_input(), false, false, true, None)
+        });
+        assert!(
+            message.starts_with(&voter_violation("proposal failed verification")),
+            "{message}"
+        );
+    }
+
+    /// A Standard run that does not ask for the oracle, as Faulty-Net runs
+    /// do, is not checked: the same planted fault passes.
+    #[test]
+    fn runs_without_the_oracle_are_not_checked() {
+        use trace_oracle::plant::{Fault, fail};
+        let _planted = fail(1, Fault::Certify);
+        run::<simplex::SimplexCertificateMock>(oracle_control_input(), false, false, false, None);
     }
 
     fn test_input(seed: u64, containers: u64, term_length: TermLength) -> FuzzInput {

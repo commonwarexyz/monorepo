@@ -80,7 +80,7 @@ where
                 None,
             );
         }
-        _ => run::<P>(input, C::STATE, C::HAPPENS_BEFORE, Some(hook)),
+        _ => run::<P>(input, C::STATE, C::HAPPENS_BEFORE, false, Some(hook)),
     }));
     finish(result, raw_bytes, observer.as_ref());
 }
