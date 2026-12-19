@@ -17,7 +17,11 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{boxed, select};
 use commonware_runtime::Supervisor as _;
 use commonware_utils::channel::{mpsc, ring};
-use futures::future::{Aborted, Either, pending};
+use futures::{
+    TryStreamExt as _,
+    future::{Aborted, Either, pending},
+    pin_mut,
+};
 use mpsc::error::TryRecvError;
 use std::{
     collections::BTreeMap,
@@ -434,16 +438,20 @@ where
         let mut start = self.target.range.start();
         let mut pins = self.pinned_nodes.take().unwrap_or_default();
         let hasher = qmdb::hasher::<DB::Hasher>();
+        let config = self.config.journal_config();
         while start < new_start {
             let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
-            let ops = self.journal.read_range(start..end).await?;
-            let base = Mem::from_components(Vec::new(), start, pins)?;
-            let batch = base
-                .new_batch()
-                .add_many(&hasher, &ops)
-                .merkleize(&base, &hasher);
-            pins = batch.pinned_nodes_at(&base, end)?;
-            start = end;
+            let batches = self.journal.replay_prefix(&config, start..end);
+            pin_mut!(batches);
+            while let Some(ops) = batches.try_next().await? {
+                let base = Mem::from_components(Vec::new(), start, pins)?;
+                let tree = base
+                    .new_batch()
+                    .add_many(&hasher, &ops)
+                    .merkleize(&base, &hasher);
+                start += ops.len() as u64;
+                pins = tree.pinned_nodes_at(&base, start)?;
+            }
         }
         Ok(Some(pins))
     }
@@ -813,7 +821,10 @@ pub(crate) mod tests {
             operation::Committable,
             sync::{
                 Hooks,
-                harness::{DbOf, InterruptedDestroy, OpOf, SyncTestHarness},
+                harness::{
+                    CompactSyncTestHarness, DbOf, InterruptedDestroy, OpOf, SyncTestHarness,
+                    compact_engine_config,
+                },
                 source::{self, tests::FailSource},
             },
         },
@@ -886,11 +897,12 @@ pub(crate) mod tests {
             Location::new(self.size)
         }
 
-        async fn read_range(
+        fn replay_prefix(
             &self,
+            _: &Self::Config,
             _range: Range<Location<MmrFamily>>,
-        ) -> Result<Vec<Self::Op>, Self::Error> {
-            unreachable!("the test journal tracks only its size")
+        ) -> impl futures::Stream<Item = Result<Vec<i32>, Self::Error>> + Send {
+            futures::stream::poll_fn(|_| unreachable!("the test journal tracks only its size"))
         }
 
         async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -1492,6 +1504,44 @@ pub(crate) mod tests {
                 Arc::try_unwrap(target_db).unwrap_or_else(|_| panic!("failed to unwrap Arc")),
             )
             .await;
+        });
+    }
+
+    pub(crate) fn test_compact_advances_pins_across_adjacent_commits<H: CompactSyncTestHarness>() {
+        deterministic::Runner::default().start(|context| async move {
+            // Each commit is the entire prefix between two adjacent targets.
+            let mut source = H::init(context.child("source"), H::config("source"), None).await;
+            let mut targets = Vec::new();
+            for i in 1..=3 {
+                source = H::apply(source, &[], Some(H::value(i)), Location::new(0)).await;
+                source = H::sync(source).await;
+                targets.push(H::target(&source));
+            }
+
+            // Move as soon as each commit arrives. The next request must need only operations.
+            let (tx, rx) = ring::channel(NZUsize!(1));
+            let mut config = compact_engine_config::<H::Db, _>(
+                context.child("client"),
+                Arc::new(source),
+                targets[0].clone(),
+                H::config("client"),
+            );
+            config.update_rx = Some(rx);
+            let mut engine = Engine::new(config).await.unwrap();
+            for target in &targets[1..] {
+                let NextStep::Continue(ready) = engine.step().await.unwrap() else {
+                    panic!("expected a commit")
+                };
+                assert!(ready.is_ready_to_complete().unwrap());
+                assert!(tx.send_lossy(target.clone()));
+                let NextStep::Continue(updated) = ready.step().await.unwrap() else {
+                    panic!("expected a target update")
+                };
+                assert!(updated.pinned_nodes.is_some());
+                engine = updated;
+            }
+            let synced = engine.sync().await.unwrap();
+            assert_eq!(H::target(&synced), targets[2]);
         });
     }
 

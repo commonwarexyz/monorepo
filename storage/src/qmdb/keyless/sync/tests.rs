@@ -24,6 +24,7 @@ use crate::{
         },
     },
 };
+use commonware_codec::{FixedSize, Read, Write};
 use commonware_cryptography::{Sha256, sha256};
 use commonware_macros::{boxed, select};
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
@@ -35,7 +36,16 @@ use commonware_utils::{
 };
 use harnesses::VariableMmrHarness as H;
 use rand::Rng as _;
-use std::{collections::BTreeSet, future::Future, num::NonZeroU64, pin::pin, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    future::Future,
+    num::NonZeroU64,
+    pin::pin,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 /// Keyless-specific harness methods used by the keyless-only sync tests.
 pub(crate) trait KeylessSyncTestHarness: SyncTestHarness {
@@ -761,6 +771,13 @@ pub(crate) mod harnesses {
     fn variable_config(
         suffix: &str,
     ) -> variable::Config<(commonware_codec::RangeCfg<usize>, ()), Sequential> {
+        variable_config_with_codec(suffix, ((0..=10000).into(), ()))
+    }
+
+    pub(super) fn variable_config_with_codec<C>(
+        suffix: &str,
+        codec_config: C,
+    ) -> variable::Config<C, Sequential> {
         const ITEMS_PER_SECTION: NonZeroU64 = NZU64!(5);
 
         let page_cache = CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE);
@@ -775,7 +792,7 @@ pub(crate) mod harnesses {
                 partition: format!("log-{suffix}"),
                 items_per_section: ITEMS_PER_SECTION,
                 compression: None,
-                codec_config: ((0..=10000).into(), ()),
+                codec_config,
                 page_cache,
                 write_buffer: NZUsize!(1024),
                 replay_buffer: NZUsize!(1024),
@@ -1524,5 +1541,114 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
             .is_some()
         );
         drop(journal);
+    });
+}
+
+/// Each decoded value holds one weak reference until it leaves the replay batch.
+#[derive(Clone, Debug)]
+struct ReplayValue {
+    tag: u8,
+    _live: Weak<AtomicUsize>,
+}
+
+impl FixedSize for ReplayValue {
+    const SIZE: usize = 1024;
+}
+
+impl Write for ReplayValue {
+    fn write(&self, buf: &mut impl bytes::BufMut) {
+        [self.tag; Self::SIZE].write(buf);
+    }
+}
+
+impl Read for ReplayValue {
+    type Cfg = Arc<AtomicUsize>;
+
+    fn read_cfg(
+        buf: &mut impl commonware_codec::Buf,
+        peak: &Self::Cfg,
+    ) -> Result<Self, commonware_codec::Error> {
+        let value = Self {
+            tag: <[u8; Self::SIZE]>::read_cfg(buf, &())?[0],
+            _live: Arc::downgrade(peak),
+        };
+        peak.fetch_max(Arc::weak_count(peak), Ordering::Relaxed);
+        Ok(value)
+    }
+}
+
+#[rstest::rstest]
+#[case::plain(None)]
+#[case::compressed(Some(1))]
+#[commonware_macros::test_traced]
+fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
+    type Db = variable::Db<
+        mmr::Family,
+        deterministic::Context,
+        ReplayValue,
+        Sha256,
+        commonware_parallel::Sequential,
+    >;
+    deterministic::Runner::default().start(|context| async move {
+        // One value fills the replay buffer before compression. The apply limit covers the log.
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut config = harnesses::variable_config_with_codec("prefix", peak.clone());
+        config.log.replay_buffer = NZUsize!(ReplayValue::SIZE);
+        config.log.compression = compression;
+        let db = Db::init(context.child("seed"), config.clone(), None)
+            .await
+            .unwrap();
+        let mut batch = db.new_batch();
+        for tag in 0..16 {
+            batch = batch.append(ReplayValue {
+                tag,
+                _live: Weak::new(),
+            });
+        }
+        let batch = batch.merkleize(&db).await.unwrap();
+        let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
+        let target = sync::Database::target(&db);
+
+        // The next commit retires the entire prefix. Supply only its operation proof.
+        let start = target.range.end();
+        let batch = db
+            .new_batch()
+            .with_inactivity_floor(start)
+            .merkleize(&db)
+            .await
+            .unwrap();
+        let db = db.apply_batch(batch).await.unwrap();
+        let next = sync::Database::target(&db);
+        let (reply, _) = db
+            .serve(sync::Request::Operations {
+                size: next.range.end(),
+                start,
+                max_ops: NZU64!(1),
+            })
+            .await
+            .unwrap();
+        drop(db);
+
+        // Resume at the old target and advance before completing it.
+        let (tx, rx) = ring::channel(NZUsize!(1));
+        let engine = Engine::<Db, _>::new(Config {
+            context: context.child("client"),
+            db_config: config,
+            target,
+            source: SequenceSource::new(vec![reply]),
+            fetch_batch_size: NZU64!(1),
+            max_outstanding_requests: NZUsize!(1),
+            apply_batch_size: NonZeroU64::MAX,
+            update_rx: Some(rx),
+            finish_rx: None,
+            reached_target_tx: None,
+        })
+        .await
+        .unwrap();
+        peak.store(0, Ordering::Relaxed);
+        assert!(tx.send_lossy(next.clone()));
+        let synced = engine.sync().await.unwrap();
+        assert_eq!(sync::Database::target(&synced), next);
+        assert_eq!(peak.load(Ordering::Relaxed), 1);
     });
 }

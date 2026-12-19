@@ -1,9 +1,18 @@
 use crate::{
-    journal::contiguous::{Contiguous, Many},
+    journal::{
+        self,
+        contiguous::{Contiguous, Many},
+    },
     merkle::{Family, Location},
 };
+use commonware_runtime::ReadOptions;
 use commonware_utils::range::NonEmptyRange;
-use std::{future::Future, ops::Range};
+use futures::{Stream, TryStreamExt as _, stream};
+use std::{
+    future::Future,
+    num::{NonZeroU64, NonZeroUsize},
+    ops::Range,
+};
 
 /// Journal of operations used by a [super::Database]
 pub trait Journal<F: Family>: Sized + Send {
@@ -45,14 +54,30 @@ pub trait Journal<F: Family>: Sized + Send {
     /// The size of the journal, including pruned operations.
     fn size(&self) -> Location<F>;
 
-    /// Read a range within the retained operations, in order.
-    fn read_range(
+    /// Replay a non-empty prefix of the requested range in consecutive, non-empty batches.
+    fn replay_prefix(
         &self,
+        config: &Self::Config,
         range: Range<Location<F>>,
-    ) -> impl Future<Output = Result<Vec<Self::Op>, Self::Error>> + Send;
+    ) -> impl Stream<Item = Result<Vec<Self::Op>, Self::Error>> + Send;
 
     /// Append a non-empty batch of operations.
     fn append(self, ops: Vec<Self::Op>) -> impl Future<Output = Result<Self, Self::Error>> + Send;
+}
+
+/// Replay prepares a handle per blob, so open only the blob at the current position.
+fn replay_blob<F: Family, J: Contiguous>(
+    journal: &J,
+    range: Range<Location<F>>,
+    items_per_blob: NonZeroU64,
+    buffer: NonZeroUsize,
+) -> impl Stream<Item = Result<Vec<J::Item>, journal::Error>> + Send {
+    let start = *range.start;
+    let remaining = items_per_blob.get() - start % items_per_blob.get();
+    let end = start.saturating_add(remaining).min(*range.end);
+    stream::once(journal.replay(start..end, buffer, ReadOptions::DONT_CACHE))
+        .try_flatten()
+        .map_ok(|batch| batch.items)
 }
 
 impl<F, E, V> Journal<F> for crate::journal::contiguous::variable::Journal<E, V>
@@ -91,9 +116,12 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<V>, Self::Error> {
-        let positions: Vec<_> = (*range.start..*range.end).collect();
-        self.read_many(&positions).await
+    fn replay_prefix(
+        &self,
+        config: &Self::Config,
+        range: Range<Location<F>>,
+    ) -> impl Stream<Item = Result<Vec<V>, Self::Error>> + Send {
+        replay_blob(self, range, config.items_per_section, config.replay_buffer)
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -138,9 +166,12 @@ where
         Location::new(Contiguous::bounds(self).end)
     }
 
-    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<A>, Self::Error> {
-        let positions: Vec<_> = (*range.start..*range.end).collect();
-        self.read_many(&positions).await
+    fn replay_prefix(
+        &self,
+        config: &Self::Config,
+        range: Range<Location<F>>,
+    ) -> impl Stream<Item = Result<Vec<A>, Self::Error>> + Send {
+        replay_blob(self, range, config.items_per_blob, config.replay_buffer)
     }
 
     async fn append(self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -205,10 +236,14 @@ where
         self.start + self.ops.len() as u64
     }
 
-    async fn read_range(&self, range: Range<Location<F>>) -> Result<Vec<Op>, Self::Error> {
+    fn replay_prefix(
+        &self,
+        _: &Self::Config,
+        range: Range<Location<F>>,
+    ) -> impl Stream<Item = Result<Vec<Op>, Self::Error>> + Send {
         let start = usize::try_from(*range.start - *self.start).unwrap();
         let end = usize::try_from(*range.end - *self.start).unwrap();
-        Ok(self.ops[start..end].to_vec())
+        stream::iter([Ok(self.ops[start..end].to_vec())])
     }
 
     async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -278,7 +313,8 @@ mod tests {
             assert_eq!(journal.size(), 13);
             assert_eq!(
                 journal
-                    .read_range(Location::new(11)..Location::new(13))
+                    .replay_prefix(&(), Location::new(11)..Location::new(13))
+                    .try_concat()
                     .await
                     .unwrap(),
                 [2, 3]
