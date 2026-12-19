@@ -98,8 +98,8 @@ mod tests {
         Clock, Error, Handle, Metrics, Quota, ReadOptions, Runner, Spawner, Storage,
         Supervisor as _, deterministic,
         mocks::{
-            DelayedSyncContext, MutationFaultContext, PendingSyncs, RecordingContext,
-            next_pending_sync,
+            DelayedOpenContext, DelayedReadContext, DelayedSyncContext, Gated, Gates,
+            MutationFaultContext, PendingSyncs, RecordingContext, next_pending_sync,
         },
         reschedule,
         telemetry::traces::collector::{RecordedEvents, TraceStorage},
@@ -7347,6 +7347,80 @@ mod tests {
         });
     }
 
+    /// A read of a displaced notarization that the runtime closes while the voter reports its
+    /// certification stops the voter without a panic and without reporting the certification.
+    #[test]
+    fn closed_read_of_displaced_notarization_stops_quietly() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Hold certification of view 11 on a voter whose reads can be closed.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"closed_verdict_read", 4);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("voter"),
+                pending: gates.clone(),
+            };
+            let page_cache = CacheRef::new(NZU16!(64), NZUsize!(1));
+            let requests = CertificationRequests::default();
+            let view = View::new(11);
+            let handle = Arc::new(Mutex::new(None));
+            let (mut mailbox, _batcher, mut resolver, _, reporter) = setup_voter(
+                &storage,
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    page_cache: page_cache.clone(),
+                    certifier: hold(view, requests.clone()),
+                    stall_proposals: true,
+                    actor_handle: Some(handle.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let handle = handle.lock().take().unwrap();
+            expect_replayed(&mut resolver).await;
+
+            // A newer notarization displaces the pending proof of view 11 from memory.
+            let proposal = |v: u64| {
+                Proposal::new(
+                    Round::new(Epoch::new(333), View::new(v)),
+                    View::new(v - 1),
+                    Sha256::hash(&[&v.to_be_bytes()]),
+                )
+            };
+            let peers = &schemes[1..];
+            let (_, finalized) = build_finalization(peers, &proposal(10), quorum(4));
+            let (_, pending) = build_notarization(peers, &proposal(11), quorum(4));
+            let (_, newer) = build_notarization(peers, &proposal(12), quorum(4));
+            mailbox.recovered(Certificate::Finalization(finalized));
+            mailbox.recovered(Certificate::Notarization(pending));
+            let verdict = take_certification_request(&context, &requests, view).await;
+            mailbox.recovered(Certificate::Notarization(newer.clone()));
+            while !matches!(
+                resolver.recv().await.unwrap(),
+                MailboxMessage::Updated { certificate: Update::Notarization(v), .. }
+                    if v == newer.view()
+            ) {}
+
+            // Close the journal read of the displaced proof as a stopping runtime does.
+            page_cache.clear();
+            let closed = gates.arm();
+            verdict.send(true).unwrap();
+            closed.blocked.await.unwrap();
+            drop(closed.release);
+            handle.await.expect("the voter must stop without a panic");
+            assert!(!reporter.certifications.lock().contains_key(&view));
+        });
+    }
+
     #[test_traced]
     fn replay_serves_notarized_proposal_after_equivocation() {
         let Fixture {
@@ -14485,6 +14559,117 @@ mod tests {
                 ));
             } else {
                 assert!(vote.is_none(), "published a vote without a durable journal");
+            }
+        });
+    }
+
+    /// The journal call the runtime closes while a restarting voter recovers its journal.
+    #[derive(Clone, Copy, Debug)]
+    enum ClosedCall {
+        Open,
+        Read,
+    }
+
+    /// Starts a voter on `context`, closes the storage call held at `closed` and checks that the
+    /// voter stops without a panic and without publishing anything.
+    async fn expect_quiet_stop<E>(
+        context: &E,
+        oracle: &commonware_p2p::simulated::Oracle<PublicKey, deterministic::Context>,
+        participants: &[PublicKey],
+        schemes: &[ed25519::Scheme<PublicKey>],
+        closed: Gated,
+    ) where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
+    {
+        let handle = Arc::new(Mutex::new(None));
+        let (_mailbox, mut batcher, _resolver, _, _) = setup_voter(
+            context,
+            oracle,
+            participants,
+            schemes,
+            RoundRobin::<Sha256>::default(),
+            VoterOptions {
+                stall_proposals: true,
+                actor_handle: Some(handle.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        let handle = handle.lock().take().unwrap();
+        closed.blocked.await.unwrap();
+        drop(closed.release);
+        handle.await.expect("the voter must stop without a panic");
+        assert!(
+            batcher.recv().await.is_none(),
+            "published after an interrupted journal call"
+        );
+    }
+
+    /// A restart the runtime interrupts while the journal is opened or read stops the voter
+    /// without a panic.
+    #[rstest]
+    #[case::open(ClosedCall::Open)]
+    #[case::read(ClosedCall::Read)]
+    fn shutdown_during_journal_recovery(#[case] closed_call: ClosedCall) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(15));
+        runner.start(|mut context| async move {
+            // Journal a timeout vote, then stop the voter.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = ed25519::fixture(&mut context, b"journal_recovery", 5);
+            let oracle =
+                start_test_network_with_peers(context.child("network"), participants.clone(), true)
+                    .await;
+            let handle = Arc::new(Mutex::new(None));
+            let (mut mailbox, mut batcher, _resolver, _, _) = setup_voter(
+                &context.child("voter"),
+                &oracle,
+                &participants,
+                &schemes,
+                RoundRobin::<Sha256>::default(),
+                VoterOptions {
+                    stall_proposals: true,
+                    actor_handle: Some(handle.clone()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let batcher::Message::Update { current, .. } = batcher.recv().await.unwrap() else {
+                panic!("expected initial view");
+            };
+            mailbox.timeout(
+                Round::new(Epoch::new(333), current),
+                TimeoutReason::LeaderTimeout,
+            );
+            while !matches!(
+                batcher.recv().await,
+                Some(batcher::Message::Constructed(Vote::Nullify(_)))
+            ) {}
+            let first = handle.lock().take().unwrap();
+            first.abort();
+            let _ = first.await;
+
+            // Restart on a context that closes the first open or the first read.
+            let oracle = start_test_network_with_peers(
+                context.child("restarted_network"),
+                participants.clone(),
+                true,
+            )
+            .await;
+            let pending = Gates::default();
+            let closed = pending.arm();
+            let inner = context.child("restarted");
+            match closed_call {
+                ClosedCall::Open => {
+                    let context = DelayedOpenContext { inner, pending };
+                    expect_quiet_stop(&context, &oracle, &participants, &schemes, closed).await;
+                }
+                ClosedCall::Read => {
+                    let context = DelayedReadContext { inner, pending };
+                    expect_quiet_stop(&context, &oracle, &participants, &schemes, closed).await;
+                }
             }
         });
     }

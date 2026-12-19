@@ -143,8 +143,8 @@ mod tests {
         buffer::paged::CacheRef,
         deterministic,
         mocks::{
-            DeferredRemoveContext, DelayedSyncContext, MutationFaultContext, MutationFaults,
-            PendingSyncs, RecordingContext, drive_pending_syncs, next_pending_sync,
+            DeferredRemoveContext, DelayedOpenContext, DelayedSyncContext, MutationFaultContext,
+            MutationFaults, PendingSyncs, RecordingContext, drive_pending_syncs, next_pending_sync,
             release_next_pending_syncs,
         },
         telemetry::metrics::{
@@ -820,6 +820,7 @@ mod tests {
             (),
         )
         .await
+        .unwrap()
     }
 
     // Writes a block directly into the cache's per-epoch notarized storage,
@@ -838,7 +839,8 @@ mod tests {
                 block.digest(),
                 &ready(block.clone()),
             )
-            .await;
+            .await
+            .unwrap();
         synced.await.expect("seeded notarized block must sync");
     }
 
@@ -1446,6 +1448,36 @@ mod tests {
         });
     }
 
+    /// An interrupted metadata open returns control to the caller without starting marshal.
+    #[test]
+    fn interrupted_marshal_open_releases_the_caller() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            const PREFIX: &str = "interrupted-marshal-open";
+            let Fixture { schemes, .. } =
+                bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let (certificates, blocks) =
+                prunable_finalized_stores::<Arc<B>>(&context, PREFIX).await;
+            let config = test_config(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            );
+
+            // The worker closes during the first metadata open. The caller is still live.
+            let actor = DelayedOpenContext {
+                inner: context.child("actor"),
+                pending: Default::default(),
+            };
+            let gate = actor.pending.arm();
+            drop(gate.release);
+            let opened =
+                Actor::<_, Standard<B>, _, _, _, _, _>::init(actor, certificates, blocks, config)
+                    .await;
+            assert!(opened.is_err());
+            gate.blocked.await.unwrap();
+        });
+    }
+
     /// Prune retains the newest finalization at or below the processed height as the round floor a
     /// restart recovers. A finalization kept for a processed block is durable before prune can
     /// select it, so pruning the older evidence and restarting after an unclean shutdown still
@@ -1515,7 +1547,8 @@ mod tests {
                 finalized,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 floor.cutoff(),
                 Cutoff::Round(Round::new(Epoch::zero(), View::new(10)))
@@ -1561,7 +1594,8 @@ mod tests {
                 finalized,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
                 floor.cutoff(),
                 Cutoff::Round(Round::new(Epoch::zero(), View::new(20))),
@@ -1632,7 +1666,8 @@ mod tests {
                     NZUsize!(2),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let _handle =
@@ -2113,8 +2148,9 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
-                let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await;
+                .await
+                .unwrap();
+                let (_mgr, handle) = mgr.put_notarized(round, digest, &block).await.unwrap();
                 handle.await.expect("failed to sync block");
             }
 
@@ -2126,21 +2162,68 @@ mod tests {
                 (),
                 (),
             )
-            .await;
+            .await
+            .unwrap();
             assert_eq!(
-                mgr.find_block_matching(digest, |_| true).await,
+                mgr.find_block_matching(digest, |_| true).await.unwrap(),
                 None,
                 "cache should not find block before loading persisted epochs"
             );
 
-            mgr = mgr.load_persisted_epochs().await;
+            mgr = mgr.load_persisted_epochs().await.unwrap();
             assert_eq!(
                 mgr.find_block_matching(digest, |_| true)
                     .await
+                    .unwrap()
                     .map(|block| block.inner_shared()),
                 Some(block.inner_shared()),
                 "cache should find block after loading persisted epochs"
             );
+        });
+    }
+
+    /// Epoch teardown must observe every submitted removal even when one worker closes.
+    #[test_traced("WARN")]
+    #[should_panic(expected = "view sections must be removed before epoch teardown")]
+    fn closed_removal_does_not_hide_a_failed_sibling() {
+        deterministic::Runner::default().start(|context| async move {
+            let faults = MutationFaults::default();
+            let (storage, deletes) = DeferredRemoveContext::new(MutationFaultContext {
+                inner: context,
+                faults: faults.clone(),
+            });
+            let cache = init_seed_cache(storage.child("cache"), "sibling-removals").await;
+
+            // Submit a verified and a notarized section for removal in the same epoch.
+            let block = ready(make_raw_block(Sha256::hash(&[b""]), Height::new(1), 100));
+            let round = Round::new(Epoch::zero(), View::new(1));
+            let (cache, sync) = cache
+                .put_verified(round, block.digest(), &block)
+                .await
+                .unwrap();
+            sync.await.unwrap();
+            let (cache, sync) = cache
+                .put_notarized(round, block.digest(), &block)
+                .await
+                .unwrap();
+            sync.await.unwrap();
+            let cache = cache
+                .prune_by_view(Round::new(Epoch::zero(), View::new(10)))
+                .await
+                .unwrap();
+            assert_eq!(deletes.len(), 2);
+
+            // Drop the first worker and fail the second before the actor checks either.
+            faults.park_after(0);
+            assert!(deletes.release_one(&storage.inner).now_or_never().is_none());
+            assert!(faults.parked());
+            faults.allow(0);
+            assert!(deletes.release_one(&storage.inner).await);
+            assert!(faults.failed());
+            faults.disarm();
+            let _ = cache
+                .prune_by_view(Round::new(Epoch::new(1), View::zero()))
+                .await;
         });
     }
 
@@ -2161,11 +2244,17 @@ mod tests {
             .start_and_recover(move |context| async move {
                 let (storage, deletes) = DeferredRemoveContext::new(context);
                 let cache = init_seed_cache(storage, prefix).await;
-                let (cache, receipt) = cache.put_notarized(round, digest, &block).await;
+                let (cache, receipt) = cache.put_notarized(round, digest, &block).await.unwrap();
                 receipt.await.unwrap();
-                let cache = cache.prune_by_view(floor).await;
+                let cache = cache.prune_by_view(floor).await.unwrap();
                 assert_eq!(deletes.len(), 1);
-                assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+                assert!(
+                    cache
+                        .find_block_matching(digest, |_| true)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
             });
 
         deterministic::Runner::from(checkpoint).start(move |context| async move {
@@ -2176,10 +2265,23 @@ mod tests {
             let cache = init_seed_cache(storage.child("restart"), prefix)
                 .await
                 .load_persisted_epochs()
-                .await;
-            assert!(cache.find_block_matching(digest, |_| true).await.is_some());
-            let cache = cache.prune_by_view(floor).await;
-            assert!(cache.find_block_matching(digest, |_| true).await.is_none());
+                .await
+                .unwrap();
+            assert!(
+                cache
+                    .find_block_matching(digest, |_| true)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            let cache = cache.prune_by_view(floor).await.unwrap();
+            assert!(
+                cache
+                    .find_block_matching(digest, |_| true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert_eq!(deletes.len(), 1);
 
             // Verified blocks are destroyed first. Even their metadata must remain
@@ -2207,7 +2309,7 @@ mod tests {
             }
 
             // Once the batch succeeds, teardown can start removing partitions.
-            prune.await;
+            prune.await.unwrap();
             assert!(
                 calls
                     .snapshot()
@@ -2252,7 +2354,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr.put_finalization(round, digest, &finalization).await;
             }
 
@@ -2262,10 +2365,11 @@ mod tests {
                 (),
                 (),
             )
-            .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            .await
+            .unwrap();
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
-                mgr.get_finalization_for(digest).await.is_some(),
+                mgr.get_finalization_for(digest).await.unwrap().is_some(),
                 "cached finalization must survive restart"
             );
             assert_eq!(
@@ -2378,7 +2482,8 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
+                .await
+                .unwrap();
                 let _mgr = mgr
                     .put_finalization(far_round, far.digest(), &far_finalization)
                     .await;
@@ -2392,8 +2497,10 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
             // A late notarization for skipped epoch 10 opens that epoch's cache.
@@ -2406,9 +2513,10 @@ mod tests {
             );
             let (mgr, synced) = mgr
                 .put_notarization(old_round, old.digest(), &notarization)
-                .await;
+                .await
+                .unwrap();
             synced.await.expect("notarization must sync");
-            assert!(mgr.get_notarization(old_round).await.is_some());
+            assert!(mgr.get_notarization(old_round).await.unwrap().is_some());
             assert_eq!(opened_cache_epochs(&context, "reopen"), vec![10, 64]);
             drop(mgr);
 
@@ -2420,11 +2528,18 @@ mod tests {
                 (),
             )
             .await
+            .unwrap()
             .load_persisted_epochs()
-            .await;
+            .await
+            .unwrap();
             assert_eq!(opened_cache_epochs(&context, "again"), vec![10, 64]);
-            assert!(mgr.get_notarization(old_round).await.is_some());
-            assert!(mgr.get_finalization_for(far.digest()).await.is_some());
+            assert!(mgr.get_notarization(old_round).await.unwrap().is_some());
+            assert!(
+                mgr.get_finalization_for(far.digest())
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
         });
     }
 
@@ -2493,7 +2608,8 @@ mod tests {
                         (),
                         (),
                     )
-                    .await;
+                    .await
+                    .unwrap();
                     let _mgr = mgr.put_finalization(round, digest, &finalization).await;
                 }
 
@@ -2531,14 +2647,17 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
-                .await;
+                .await
+                .unwrap();
                 assert_eq!(opened_cache_epochs(&context, "reopen"), vec![64]);
 
                 // A prune past the epoch finishes retiring it.
                 let _mgr = mgr
                     .prune_by_view(Round::new(Epoch::new(65), View::zero()))
-                    .await;
+                    .await
+                    .unwrap();
                 assert!(remaining(context.child("retired")).await.is_empty());
             });
         }
@@ -2606,6 +2725,7 @@ mod tests {
                         (),
                     )
                     .await
+                    .unwrap()
                     .put_finalization(round, digest, &finalization)
                     .await;
 
@@ -2637,10 +2757,13 @@ mod tests {
                     (),
                 )
                 .await
+                .unwrap()
                 .load_persisted_epochs()
                 .await
+                .unwrap()
                 .prune_by_view(pruned)
-                .await;
+                .await
+                .unwrap();
                 for partition in partitions {
                     assert!(
                         matches!(
@@ -2698,10 +2821,14 @@ mod tests {
                     (),
                     (),
                 )
-                .await;
-                let (mgr, handle) = mgr.put_notarization(round, digest, &notarization).await;
+                .await
+                .unwrap();
+                let (mgr, handle) = mgr
+                    .put_notarization(round, digest, &notarization)
+                    .await
+                    .unwrap();
                 drop(handle);
-                let (_mgr, sync) = mgr.start_sync_notarizations(round).await;
+                let (_mgr, sync) = mgr.start_sync_notarizations(round).await.unwrap();
                 sync.await.expect("failed to sync notarizations");
             }
 
@@ -2711,10 +2838,11 @@ mod tests {
                 (),
                 (),
             )
-            .await;
-            let mgr = mgr.load_persisted_epochs().await;
+            .await
+            .unwrap();
+            let mgr = mgr.load_persisted_epochs().await.unwrap();
             assert!(
-                mgr.get_notarization(round).await.is_some(),
+                mgr.get_notarization(round).await.unwrap().is_some(),
                 "notarization covered by the barrier must be durable"
             );
         });
@@ -7459,7 +7587,8 @@ mod tests {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("mailbox"));
         let actor_handle = if let Some(buffer) = buffer.clone() {
             actor.start(application, buffer, (resolver_rx, resolver.clone()))
@@ -8117,7 +8246,8 @@ mod tests {
                 blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(application.clone(), (rx, resolver.clone()));
             assert_eq!(application.acknowledged().await, Height::zero());
@@ -9812,7 +9942,8 @@ mod tests {
                     strategy: strategy.clone(),
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let actor_handle =
@@ -11061,7 +11192,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             actor.start(
                 Application::<B>::default(),
                 buffer,
@@ -11384,7 +11516,8 @@ mod tests {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(
                 Application::<CountedBlock>::default(),
@@ -11494,7 +11627,8 @@ mod tests {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let _actor_handle = actor.start_unbuffered(
                 Application::<CountedBlock>::default(),
@@ -11573,7 +11707,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -11723,7 +11858,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -11922,7 +12058,8 @@ mod tests {
                 finalized_blocks,
                 config,
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let _actor_handle =
@@ -12044,7 +12181,9 @@ mod tests {
                 NZUsize!(4),
             );
             let (actor, mut mailbox, _) =
-                Actor::init(context.child("actor"), certificates, blocks, config).await;
+                Actor::init(context.child("actor"), certificates, blocks, config)
+                    .await
+                    .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let actor = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -12144,7 +12283,9 @@ mod tests {
         );
         config.prunable_items_per_section = NZU64!(1);
         let (actor, mailbox, _) =
-            drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config)).await;
+            drive_pending_syncs(&pending, Actor::init(cache, certificates, blocks, config))
+                .await
+                .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let actor = actor.start(Application::<B>::default(), buffer, (resolver_rx, resolver));
         drive_pending_syncs(&pending, async {
@@ -12465,7 +12606,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::default();
             let buffer = RecordingBuffer::default();
@@ -12553,7 +12695,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -12652,7 +12795,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -12777,7 +12921,8 @@ mod tests {
                     NZUsize!(1),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let buffer = RecordingBuffer::default();
@@ -14313,7 +14458,8 @@ mod tests {
                     floor.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             for block in &blocks[9..] {
@@ -14359,7 +14505,8 @@ mod tests {
                 finalized,
                 configured_floor_config(partition_prefix, EmptyProvider, floor),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
             let application = Application::<B>::manual_ack();
@@ -14559,7 +14706,8 @@ mod tests {
                 finalize(10, 10),
             ),
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let buffer = RecordingBuffer::default();
         for block in &blocks[9..] {
@@ -14607,7 +14755,8 @@ mod tests {
             finalized,
             reproposal_floor_config(partition_prefix, EmptyProvider, floor),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             restored.cutoff().covers(round),
             "restart must restore a round floor covering the finalization: {:?} misses {round:?}",
@@ -14651,7 +14800,8 @@ mod tests {
                     reproposal.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("reproposal_resolver"));
             let application = Application::<B>::manual_ack();
@@ -14817,7 +14967,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
                 restored
                     .cutoff()
@@ -14926,7 +15077,8 @@ mod tests {
                     pending.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle =
@@ -14986,7 +15138,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
@@ -15023,7 +15176,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
@@ -15092,7 +15246,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -15146,7 +15301,8 @@ mod tests {
             finalized,
             reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(restored.cutoff().covers(reproposal.round()));
         drop((actor, mailbox));
 
@@ -15166,7 +15322,8 @@ mod tests {
                 },
             ),
         )
-        .await;
+        .await
+        .unwrap();
         assert!(
             restored.cutoff().covers(reproposal.round()),
             "the epoch cutoff derived on the first start must be persisted: {}",
@@ -15292,7 +15449,8 @@ mod tests {
                     first.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(!restored.cutoff().covers(first.round()));
 
             // The floor is above the restored round floor, so it verifies and fetches its block.
@@ -15345,7 +15503,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -15380,7 +15539,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
@@ -15415,7 +15575,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application, (resolver_rx, resolver));
@@ -15497,7 +15658,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, ConstantProvider::new(scheme), first),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let application = Application::<B>::manual_ack();
             let handle = actor.start_unbuffered(application, (resolver_rx, resolver));
@@ -15574,7 +15736,8 @@ mod tests {
                 )
             },
         )
-        .await;
+        .await
+        .unwrap();
         let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
         let application = Application::<B>::manual_ack();
         let _handle = actor.start_unbuffered(application.clone(), (resolver_rx, resolver));
@@ -15821,7 +15984,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -15874,7 +16038,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal.clone()),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(
                 restored.cutoff().covers(reproposal.round()),
                 "restart must restore a round floor covering the re-proposal: {:?}",
@@ -15920,7 +16085,8 @@ mod tests {
                     first,
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
             let buffer = RecordingBuffer::default();
             buffer.insert(boundary.block.clone());
@@ -15952,7 +16118,8 @@ mod tests {
                     reproposal.clone(),
                 ),
             )
-            .await;
+            .await
+            .unwrap();
             assert!(restored.cutoff().covers(reproposal.round()));
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("reproposal_resolver"));
@@ -15980,7 +16147,8 @@ mod tests {
                 finalized,
                 reproposal_floor_config(partition_prefix, EmptyProvider, reproposal),
             )
-            .await;
+            .await
+            .unwrap();
             let (resolver_rx, resolver) =
                 RecordingResolver::holding(context.child("restarted_resolver"));
             let application = Application::<B>::manual_ack();

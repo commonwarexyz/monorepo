@@ -25,13 +25,14 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::traces::TracedExt as _,
 };
+use commonware_storage::settle::{Shutdown, settle};
 use commonware_utils::{
     NonZeroDuration, channel::fallible::OneshotExt, futures::Pool, ordered::Quorum, sequence::U64,
     vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, time::Duration};
-use tracing::{Instrument as _, debug, info_span, warn};
+use tracing::{Instrument as _, debug, info_span};
 
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
@@ -479,8 +480,10 @@ impl<
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                // Dropping the reply tells the peer to retry. Replay and a concurrent
-                // prune can temporarily leave a selected record outside the reader's view.
+                // Dropping the reply makes the resolver engine answer the peer with its error
+                // payload, which tells the peer to retry. Replay and a concurrent prune can
+                // temporarily leave a selected record outside the reader's view.
+                // A failed read of the voter's journal is fatal here as it is for the voter.
                 match self.state.produce(view) {
                     Some(Response::Finalization(bytes)) => {
                         response.send_lossy(bytes);
@@ -491,23 +494,21 @@ impl<
                         };
                         self.reads.push(
                             async move {
-                                let certificate =
-                                    match reader.get(location.section, location.offset).await {
-                                        Ok(Some(Artifact::Nullification(n))) => {
-                                            Certificate::Nullification(n)
-                                        }
-                                        Ok(Some(Artifact::Notarization(n))) => {
-                                            Certificate::Notarization(n)
-                                        }
-                                        Ok(None) => return,
-                                        Ok(Some(_)) => unreachable!(
-                                            "resolver location must name a certificate"
-                                        ),
-                                        Err(err) => {
-                                            warn!(%view, ?err, "failed to read certificate");
-                                            return;
-                                        }
-                                    };
+                                let certificate = match settle(
+                                    reader.get(location.section, location.offset).await,
+                                    "unable to read certificate",
+                                ) {
+                                    Ok(Some(Artifact::Nullification(n))) => {
+                                        Certificate::Nullification(n)
+                                    }
+                                    Ok(Some(Artifact::Notarization(n))) => {
+                                        Certificate::Notarization(n)
+                                    }
+                                    Ok(None) | Err(Shutdown) => return,
+                                    Ok(Some(_)) => {
+                                        unreachable!("resolver location must name a certificate")
+                                    }
+                                };
                                 response.send_lossy(certificate.encode());
                             }
                             .instrument(span),
@@ -1496,6 +1497,113 @@ mod tests {
                 Wire {
                     id: 1,
                     payload: Payload::Response(original.encode())
+                }
+            );
+        });
+    }
+
+    /// A started holder of one nullification and the channel of one requesting peer.
+    struct Holder<E: Storage + Metrics> {
+        /// The holder's name.
+        name: PublicKey,
+        /// The requesting peer's channel to the holder.
+        peer: TestChannel,
+        /// The nullification the holder serves.
+        proof: TestCertificate,
+        /// Keeps the holder, its journal and its voter mailbox alive.
+        _alive: (
+            Handle<()>,
+            TestMailbox<E>,
+            TestJournal<E>,
+            mailbox::Receiver<voter::Message<TestScheme, Sha256Digest>>,
+        ),
+    }
+
+    impl<E: Clock + CryptoRng + Metrics + Spawner + Storage> Holder<E> {
+        /// Starts a holder whose journal is read through `storage`.
+        async fn start(context: &mut deterministic::Context, storage: &E) -> Self {
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(context, NAMESPACE, 4);
+            let name = participants[0].clone();
+            let ((sender, receiver), mut peers) =
+                serving_network(context, &participants, &name, Quota::per_second(NZU32!(10))).await;
+            let proof = Certificate::Nullification(build_nullification(
+                &schemes,
+                &verifier,
+                EPOCH,
+                View::new(1),
+            ));
+            let (actor, mailbox, journal) =
+                serving_actor(storage, schemes[0].clone(), proof.clone()).await;
+            let (voter, delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let handle = actor.start(voter::Mailbox::new(voter), sender, receiver);
+            Self {
+                name,
+                peer: peers.remove(0),
+                proof,
+                _alive: (handle, mailbox, journal, delivered),
+            }
+        }
+    }
+
+    /// A failed read of the voter's journal is fatal to the resolver, as it is to the voter.
+    #[test]
+    #[should_panic(expected = "unable to read certificate")]
+    fn failed_read_is_fatal() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let storage = context.child("storage");
+            let mut holder = Holder::start(&mut context, &storage).await;
+
+            // The proof spans more pages than the cache holds, so serving it reads storage.
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let (peer_tx, peer_rx) = &mut holder.peer;
+            peer_tx.send(
+                Recipients::One(holder.name.clone()),
+                request(1, View::new(2)),
+                true,
+            );
+            let _ = receive(peer_rx).await;
+        });
+    }
+
+    /// A read the runtime closes sends no certificate. The producer drops its reply, the
+    /// resolver engine answers the peer with its error payload, and the resolver does not panic.
+    #[test_async]
+    async fn closed_read_sends_no_certificate() {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("storage"),
+                pending: gates.clone(),
+            };
+            let mut holder = Holder::start(&mut context, &storage).await;
+            let (peer_tx, peer_rx) = &mut holder.peer;
+
+            // Close the read of the first request as a stopping runtime does.
+            let view = View::new(2);
+            let closed = gates.arm();
+            peer_tx.send(Recipients::One(holder.name.clone()), request(1, view), true);
+            closed.blocked.await.unwrap();
+            drop(closed.release);
+
+            // The engine answers with its error payload, and the next request is served.
+            assert_eq!(
+                receive(peer_rx).await,
+                Wire {
+                    id: 1,
+                    payload: Payload::Error
+                }
+            );
+            peer_tx.send(Recipients::One(holder.name.clone()), request(2, view), true);
+            assert_eq!(
+                receive(peer_rx).await,
+                Wire {
+                    id: 2,
+                    payload: Payload::Response(holder.proof.encode())
                 }
             );
         });

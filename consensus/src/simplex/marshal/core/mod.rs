@@ -27,7 +27,7 @@
 //!     finalizations_archive,
 //!     blocks_archive,
 //!     config,
-//! ).await;
+//! ).await?;
 //! // `floor.processed()` records durable progress from acknowledgements or an installed floor.
 //!
 //! // Start with application and buffer

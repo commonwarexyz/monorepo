@@ -764,7 +764,8 @@ impl<S: Verifier, V: Variant, N: Array> Policy for Message<S, V, N> {
 /// return before the actor handles earlier messages or the write becomes durable.
 /// [`Update::Block`](crate::simplex::marshal::Update::Block) signals durable delivery.
 ///
-/// - On a miss or read error, the lookup joins the actor's queue behind earlier messages.
+/// - A miss joins the actor's queue behind earlier messages. Shutdown ends the lookup.
+///   A failed read is fatal.
 /// - [Pruning](Self::prune) takes effect as each store publishes its new view. An earlier read can
 ///   still return a removed height.
 /// - After [set_floor](Self::set_floor) returns, the actor handles height lookups until it applies
@@ -805,14 +806,16 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         }
     }
 
-    /// Try the reader first. A dropped reply sends the lookup to the actor.
+    /// If the reader accepted the lookup, only an explicit miss permits another read.
     async fn read<T>(
         &self,
-        request: impl FnOnce(oneshot::Sender<T>) -> reader::Message<S, V>,
-    ) -> Option<T> {
+        request: impl FnOnce(oneshot::Sender<Option<T>>) -> reader::Message<S, V>,
+    ) -> Result<Option<T>, oneshot::error::RecvError> {
         let (response, receiver) = oneshot::channel();
-        let _ = self.reader.enqueue(request(response));
-        receiver.await.ok()
+        if !self.reader.enqueue(request(response)).accepted() {
+            return Ok(None);
+        }
+        receiver.await
     }
 
     /// Returns the maximum number of application blocks marshal can dispatch before
@@ -836,6 +839,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     response,
                 })
                 .await
+                .ok()?
         {
             return Some(info);
         }
@@ -854,6 +858,16 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
         &self,
         identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
     ) -> Option<V::Block> {
+        self.try_get_block(identifier).await.ok().flatten()
+    }
+
+    /// Like [Self::get_block], distinguishing a confirmed miss from a dropped reply.
+    ///
+    /// The reply can be dropped on shutdown or when a queued prune supersedes the lookup.
+    pub async fn try_get_block(
+        &self,
+        identifier: impl Into<Identifier<<V::Block as Digestible>::Digest>>,
+    ) -> Result<Option<V::Block>, oneshot::error::RecvError> {
         let identifier = identifier.into();
         let span = info_span!("marshal.mailbox.get_block");
         if let Identifier::Height(height) = identifier
@@ -863,9 +877,9 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                     height,
                     response,
                 })
-                .await
+                .await?
         {
-            return Some(block);
+            return Ok(Some(block));
         }
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetBlock {
@@ -873,7 +887,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
             identifier,
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// A best-effort attempt to retrieve a given [Finalization] from local
@@ -887,6 +901,7 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
                 response,
             })
             .await
+            .ok()?
         {
             return Some(finalization);
         }
@@ -917,12 +932,19 @@ impl<S: Verifier, V: Variant, N: Array> Mailbox<S, V, N> {
     /// height when the processed block is [Processed::Absent]. Both come from one request, so
     /// they always describe the same position.
     pub async fn get_anchor(&self) -> Option<(Processed, V::Block)> {
+        self.try_get_anchor().await.ok().flatten()
+    }
+
+    /// Like [Self::get_anchor], distinguishing an empty store from a dropped reply.
+    pub async fn try_get_anchor(
+        &self,
+    ) -> Result<Option<(Processed, V::Block)>, oneshot::error::RecvError> {
         let (response, receiver) = oneshot::channel();
         let _ = self.sender.enqueue(Message::GetAnchor {
             span: info_span!("marshal.mailbox.get_anchor"),
             response,
         });
-        receiver.await.ok().flatten()
+        receiver.await
     }
 
     /// Hints that a finalized block may be available at the given height.

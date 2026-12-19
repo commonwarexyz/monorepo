@@ -752,7 +752,7 @@ macro_rules! serving_engine {
                             strategy: Sequential,
                         },
                     )
-                    .await;
+                    .await.unwrap();
                 let sync_floor = plan.floor().cloned();
 
                 let publication_context = context.child("publication");

@@ -3,17 +3,24 @@
 //! Each sync covers earlier writes, even if the caller dropped their handles. A [`Handle`] observes
 //! the result of work already submitted. An interrupted sync leaves delivery blocked. A storage
 //! failure is fatal because consensus cannot treat lost local state as a rejection.
+//!
+//! Every other storage call follows the same rule through [`settle`].
 
 use crate::types::{Height, Round};
 use commonware_macros::select;
 use commonware_runtime::{Handle, poll_once};
+use commonware_storage::settle::{Shutdown, settle};
 use futures::{
     FutureExt as _,
     future::{BoxFuture, join_all},
     stream::FuturesUnordered,
 };
-use std::{collections::BTreeMap, future::Future};
-use tracing::{Instrument as _, debug, info_span};
+use std::{
+    collections::BTreeMap,
+    fmt::{self, Debug, Formatter},
+    future::Future,
+};
+use tracing::{Instrument as _, info_span};
 
 /// Applies marshal's fatal policy when awaiting a durable-sync [`Handle`].
 pub(crate) trait Durable {
@@ -46,16 +53,12 @@ pub(super) fn wait(
         name
     );
     handle
-        .map(move |result| match result {
-            Ok(()) => true,
-            Err(err) if err.is_closed_or_aborted() => {
-                debug!(name, "runtime shutdown before sync completed");
-                false
+        .map(move |result| {
+            match round {
+                Some(round) => settle(result, format_args!("failed to sync {name} at {round}")),
+                None => settle(result, format_args!("{name} sync must succeed")),
             }
-            Err(e) => round.map_or_else(
-                || panic!("{name} sync must succeed: {e}"),
-                |round| panic!("failed to sync {name} at {round}: {e}"),
-            ),
+            .is_ok()
         })
         .instrument(span)
 }
@@ -63,9 +66,29 @@ pub(super) fn wait(
 /// A successful finalized sync returns the sequence it covers. Cache writes release no deliveries.
 pub(super) type SyncPool = FuturesUnordered<BoxFuture<'static, Result<Option<u64>, Interrupted>>>;
 
-/// If one worker stops, its paired write can still report a storage failure.
+/// The runtime interrupted a storage call or a sync, so the actor must stop without acting on
+/// it. If one worker stops, its paired write can still report a storage failure.
 #[derive(Default)]
 pub(super) struct Interrupted(Option<BoxFuture<'static, bool>>);
+
+impl Interrupted {
+    /// An interruption that left `sync` in flight. The sync can still report a storage failure.
+    pub(super) fn paired(sync: Handle<()>, round: Option<Round>, name: &'static str) -> Self {
+        Self(Some(wait(sync, round, name).boxed()))
+    }
+}
+
+impl Debug for Interrupted {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("Interrupted")
+    }
+}
+
+impl From<Shutdown> for Interrupted {
+    fn from(_: Shutdown) -> Self {
+        Self::default()
+    }
+}
 
 /// Check outstanding reports after the actor drops its stores.
 pub(super) async fn finish_syncs(result: Result<(), Interrupted>, syncs: SyncPool) {

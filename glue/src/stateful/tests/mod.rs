@@ -1436,7 +1436,7 @@ fn out_of_order_certifications_complete_on_qmdb() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -1562,7 +1562,7 @@ fn finalizations_and_certifications_complete_during_proposal_parent_lookup_on_qm
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let (dispatched_sender, mut dispatched) = mpsc::unbounded_channel();
@@ -1759,7 +1759,7 @@ fn stable_leader_finalizations_outpace_slow_qmdb_sync() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -1940,7 +1940,7 @@ fn overlapping_finalizations_complete_on_multi_qmdb() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(
@@ -2430,7 +2430,7 @@ macro_rules! start_qmdb_node {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, resolver_handler) =
             handler::init($context.child("marshal_resolver"), NZUsize!(8));
         let plan = SyncPlan::init(
@@ -3274,7 +3274,7 @@ fn pruning_waits_for_held_reader_on_real_qmdbs() {
                     strategy: Sequential,
                 },
             )
-            .await;
+            .await.unwrap();
         let (resolver_receiver, _resolver_handler) =
             handler::init(context.child("marshal_resolver"), NZUsize!(8));
         let marshal_actor = marshal_actor.start_unbuffered(

@@ -2197,7 +2197,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), buffer.clone(), resolver);
 
         ValidatorSetup {
@@ -2377,7 +2378,8 @@ impl TestHarness for StandardHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<B>::default();
         actor.start(application.clone(), buffer.clone(), resolver);
 
@@ -2948,7 +2950,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let actor_handle = actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
         ValidatorSetup {
@@ -3151,7 +3154,8 @@ impl TestHarness for CodingHarness {
             finalized_blocks,
             config,
         )
-        .await;
+        .await
+        .unwrap();
         let application = Application::<CodingB>::default();
         actor.start(application.clone(), shard_mailbox.clone(), resolver);
 
@@ -6028,7 +6032,8 @@ where
         blocks,
         config,
     )
-    .await;
+    .await
+    .unwrap();
     let (resolver_rx, resolver) = RecordingResolver::holding(context.child("resolver"));
     let handle = match buffer {
         Some(buffer) => actor.start(application, buffer, (resolver_rx, resolver.clone())),
@@ -6220,6 +6225,7 @@ pub(crate) async fn seed_cache<H: TestHarness>(
         (),
     )
     .await
+    .unwrap()
 }
 
 /// Puts the finalization of `finalized` into marshal's cache under `partition_prefix` and
@@ -6247,9 +6253,14 @@ pub async fn assert_cached_finalization<H: TestHarness>(
     let cache = seed_cache::<H>(context, partition_prefix)
         .await
         .load_persisted_epochs()
-        .await;
+        .await
+        .unwrap();
     assert_eq!(
-        cache.get_finalization_for(H::digest(block)).await.as_ref(),
+        cache
+            .get_finalization_for(H::digest(block))
+            .await
+            .unwrap()
+            .as_ref(),
         Some(finalization),
         "the finalization must be in the cache before marshal starts"
     );

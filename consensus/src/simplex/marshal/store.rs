@@ -24,11 +24,12 @@ use commonware_cryptography::{
     certificate::{ScopeCfg, Verifier},
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
+pub use commonware_storage::settle::StorageError;
 use commonware_storage::{
     archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
-use std::{error::Error, future::Future};
+use std::future::Future;
 
 /// Reads [finalizations](Finalization) by height while the [Certificates] store accepts writes.
 ///
@@ -36,7 +37,9 @@ use std::{error::Error, future::Future};
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - Reads started after the store drops must miss.
+/// - A miss is never an error. A height that was pruned, never written or not yet published
+///   returns `Ok(None)`, so an error always reports a failed read.
 pub trait CertificateReader: Send + Sync {
     /// The type of [Digest] included in consensus certificates.
     type Commitment: Digest;
@@ -45,7 +48,7 @@ pub trait CertificateReader: Send + Sync {
     type Verifier: Verifier;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError;
 
     /// Retrieve the [Finalization] at `height`.
     ///
@@ -67,13 +70,15 @@ pub trait CertificateReader: Send + Sync {
 /// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
 ///   completes. It may become visible earlier.
 /// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
-/// - Reads started after the store drops must miss or return an error.
+/// - Reads started after the store drops must miss.
+/// - A miss is never an error. A height that was pruned, never written or not yet published
+///   returns `Ok(None)`, so an error always reports a failed read.
 pub trait BlockReader: Send + Sync {
     /// The type of [Block] that is read, as decoded from storage.
     type Block: Send;
 
     /// Error returned when a read fails.
-    type Error: Error + Send;
+    type Error: StorageError;
 
     /// Retrieve the finalized block at `height`.
     ///
@@ -104,7 +109,7 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
 
     /// Error returned when storing, retrieving, or pruning finalizations.
-    type Error: Error + Send + Sync + 'static;
+    type Error: StorageError + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.
@@ -215,7 +220,7 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     type Reader: BlockReader<Block = Self::Block>;
 
     /// Error returned when storing, retrieving, or pruning blocks.
-    type Error: Error + Send + Sync + 'static;
+    type Error: StorageError + Sync + 'static;
 
     /// Returns a reusable reader. Each read observes the effects of syncs and prunes
     /// completed before it started.

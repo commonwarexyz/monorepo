@@ -624,7 +624,8 @@ where
                 finalized_blocks,
                 marshal_config,
             )
-            .await;
+            .await
+            .unwrap();
         let sync_floor = plan.floor().cloned();
 
         // Snapshot publication channel and the QMDB state-sync resolver serving from it.
