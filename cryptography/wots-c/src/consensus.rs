@@ -27,8 +27,9 @@
 //! With [SlotSigner], retain each vote whose slot the protocol can still request. Recover
 //! these slots before signing again.
 //!
-//! With `std` the signer caches the active subtree and prepares leaves for the next one. Without
-//! `std` it rebuilds the active subtree for each signature.
+//! With `std` the signer caches the active subtree and prepares leaves for the next one.
+//! [SlotSigner] also retains the previous subtree for out-of-order votes.
+//! Without `std` the signer rebuilds the requested subtree for each signature.
 //!
 //! # Light Clients
 //!
@@ -961,8 +962,10 @@ impl<V: Variant, E: EpochConfig> arbitrary::Arbitrary<'_> for Certificate<V, E> 
 struct SlidingState<V: Variant, E: EpochConfig> {
     /// First unspent slot. Recovery may move it beyond the cached subtree.
     next_slot: u64,
-    /// Complete subtree for the most recent signing position.
+    /// Complete subtree whose successor is being prepared.
     current: FlatSubtree<V, E>,
+    /// Assigned slots can return to the previous subtree after a vote ahead.
+    previous: Option<FlatSubtree<V, E>>,
     /// Index of the subtree immediately after `current`.
     next_root_idx: usize,
     /// Space for the next subtree's leaves, empty past the last active root.
@@ -983,28 +986,43 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         Self {
             next_slot: 0,
             current: initial,
+            previous: None,
             next_root_idx: 1,
             next_leaves,
             next_built: 0,
         }
     }
 
-    fn ensure_subtree(
+    fn subtree(
         &mut self,
         seed: &[u8; SEED_LEN],
         label: Label,
         roots: &[PublicKey<V>],
         active_roots: usize,
         target_root: usize,
-    ) -> bool {
+        assigned: bool,
+    ) -> Option<&FlatSubtree<V, E>> {
+        // A delayed vote must not evict the subtree used by the next vote.
+        //
+        //   slot         14   16   15   17
+        //   subtree       0    1    0    1
+        //   current       0    1    1    1
         if self.current.root_idx == target_root {
-            return true;
+            return Some(&self.current);
         }
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|s| s.root_idx == target_root)
+        {
+            return self.previous.as_ref();
+        }
+
+        // Finish a partially prepared subtree or build the requested one from scratch.
         let per_root = slots_per_root::<E>();
         let n = V::N;
 
         let new_subtree = if target_root == self.next_root_idx && !self.next_leaves.is_empty() {
-            // Finish any leaves still missing when signing crosses the subtree boundary.
             if self.next_built < per_root {
                 let base_slot = (target_root * per_root) as u64;
                 let mut done = self.next_built;
@@ -1031,11 +1049,12 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
 
         // Never sign from a rebuilt subtree that disagrees with its registered root.
         if new_subtree.root() != roots[target_root] {
-            return false;
+            return None;
         }
 
-        // Only the verified subtree can become the source of authentication paths.
-        self.current = new_subtree;
+        // Counter signers only move forward and can drop the old subtree immediately.
+        let old = core::mem::replace(&mut self.current, new_subtree);
+        self.previous = assigned.then_some(old);
         self.next_root_idx = target_root + 1;
         self.next_built = 0;
         if self.next_root_idx < active_roots {
@@ -1045,7 +1064,7 @@ impl<V: Variant, E: EpochConfig> SlidingState<V, E> {
         } else {
             self.next_leaves.clear();
         }
-        true
+        Some(&self.current)
     }
 
     /// Builds up to `max_leaves` more leaves for the next subtree and returns the number built.
@@ -1158,20 +1177,28 @@ impl<V: Variant, E: EpochConfig> SignerState<V, E> {
             let leaf_idx = slot as usize % per_root;
 
             // A failed root check disables further signing with this tree.
-            let ok = self.seed.expose(|s| {
-                guard.ensure_subtree(s, self.label, &self.roots, self.active_roots, root_idx)
+            let path = self.seed.expose(|s| {
+                guard
+                    .subtree(
+                        s,
+                        self.label,
+                        &self.roots,
+                        self.active_roots,
+                        root_idx,
+                        requested.is_some(),
+                    )
+                    .map(|subtree| subtree.merkle_path(leaf_idx))
             });
-            if !ok {
+            let Some(path) = path else {
                 guard.next_slot = u64::from(self.max_slots);
                 return None;
-            }
+            };
             if requested.is_none() {
                 guard.next_slot += 1;
             }
-            let path = guard.current.merkle_path(leaf_idx);
 
             // Prepare the next subtree in batches as signing advances.
-            if guard.next_built <= leaf_idx {
+            if guard.current.root_idx == root_idx && guard.next_built <= leaf_idx {
                 self.seed.expose(|s| {
                     guard.step_next_subtree_batch(
                         s,
@@ -3301,6 +3328,41 @@ mod tests {
                 .sign(TestSubject::<Sha256Digest>::Nullify { view: 100_000_000 })
                 .is_none()
         );
+    }
+
+    #[test]
+    fn assigned_slots_across_a_subtree_boundary() {
+        // The first vote in the next subtree can precede the last vote in this one.
+        let TestSetup {
+            verifier,
+            mut seeds_roots,
+            participants,
+            ..
+        } = setup::<WotsCBlake3W16, TreeLayout<4, 4>>(1);
+        let (seed, roots) = seeds_roots.pop().unwrap();
+        let tree = EpochTree::from_roots(seed, roots).unwrap();
+        let mut signer =
+            SlotSigner::<_, _, _, TestNs>::new(b"test-wots-c-consensus", &participants, tree)
+                .unwrap();
+        let mut rng = TestRng::new(1);
+
+        // A late decision must leave the forward cache in place.
+        for slot in [14, 16, 15, 17] {
+            let subject = TestSubject::<Sha256Digest>::Nullify { view: slot.into() };
+            let signature = signer.sign(slot, subject).unwrap();
+            assert_eq!(signature.slot, slot);
+            let attestation = Attestation {
+                signer: signer.index(),
+                signature: signature.into(),
+            };
+            assert!(verifier.verify_attestation(&mut rng, subject, &attestation, &Sequential));
+            #[cfg(feature = "std")]
+            if slot == 15 {
+                let cache = signer.signer.sliding.lock();
+                assert_eq!(cache.current.root_idx, 1);
+                assert_eq!(cache.previous.as_ref().unwrap().root_idx, 0);
+            }
+        }
     }
 
     #[test]

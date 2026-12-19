@@ -587,7 +587,8 @@
 //! [scheme::wots_c::Scheme] spends the next slot on each signing attempt. Skipped
 //! views cost no keys, but an exhausted signer cannot vote. [scheme::wots_c::fallback]
 //! permits a stateless key after the last two-vote view. Counter signers can
-//! keep using spare keys. Assigned slots switch the entire committee together.
+//! spend spare keys on later votes once finalization covers that view.
+//! Assigned slots switch the entire committee together.
 //!
 //! ```text
 //! signed view v      1          2           ...     SLOTS / 2     later
@@ -5328,7 +5329,7 @@ mod tests {
                 let votes: Vec<_> = schemes
                     .iter()
                     .take(quorum)
-                    .map(|scheme| TNotarize::sign(scheme, view, proposal.clone()).unwrap())
+                    .map(|scheme| TNotarize::sign(scheme, View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
                     .expect("notarization requires quorum")
@@ -5339,7 +5340,7 @@ mod tests {
                 let votes: Vec<_> = schemes
                     .iter()
                     .take(quorum)
-                    .map(|scheme| TFinalize::sign(scheme, proposal.clone()).unwrap())
+                    .map(|scheme| TFinalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TFinalization::from_finalizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
                     .expect("finalization requires quorum")
@@ -6888,7 +6889,7 @@ mod tests {
             // Helper: assemble finalization from explicit signer indices
             let build_finalization = |proposal: &Proposal<D>| -> TFinalization<_, D> {
                 let votes: Vec<_> = (0..=quorum)
-                    .map(|i| TFinalize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| TFinalize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TFinalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("finalization quorum")
@@ -6896,16 +6897,14 @@ mod tests {
             // Helper: assemble notarization from explicit signer indices
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..=quorum)
-                    .map(|i| {
-                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
-                    })
+                    .map(|i| TNotarize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
             };
             let build_nullification = |round: Round| -> TNullification<_> {
                 let votes: Vec<_> = (0..=quorum)
-                    .map(|i| TNullify::sign::<D>(&schemes[i], round).unwrap())
+                    .map(|i| TNullify::sign::<D>(&schemes[i], View::zero(), round).unwrap())
                     .collect();
                 TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("nullification quorum")
@@ -7367,16 +7366,14 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| {
-                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
-                    })
+                    .map(|i| TNotarize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
             };
             let build_finalization = |proposal: &Proposal<D>| -> TFinalization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TFinalize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| TFinalize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TFinalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("finalization quorum")
@@ -7384,7 +7381,7 @@ mod tests {
             let build_nullification = |view: u64| -> TNullification<_> {
                 let round = Round::new(epoch, View::new(view));
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNullify::sign::<D>(&schemes[i], round).unwrap())
+                    .map(|i| TNullify::sign::<D>(&schemes[i], View::zero(), round).unwrap())
                     .collect();
                 TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("nullification quorum")
@@ -7580,16 +7577,14 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| {
-                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
-                    })
+                    .map(|i| TNotarize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
             };
             let build_finalization = |proposal: &Proposal<D>| -> TFinalization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TFinalize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| TFinalize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TFinalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("finalization quorum")
@@ -7597,7 +7592,7 @@ mod tests {
             let build_nullification = |view: u64| -> TNullification<_> {
                 let round = Round::new(epoch, View::new(view));
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNullify::sign::<D>(&schemes[i], round).unwrap())
+                    .map(|i| TNullify::sign::<D>(&schemes[i], View::zero(), round).unwrap())
                     .collect();
                 TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("nullification quorum")
@@ -7798,16 +7793,14 @@ mod tests {
             // Delivery roles, not the arbitrary quorum signers, define the split.
             let build_notarization = |proposal: &Proposal<D>| -> TNotarization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| {
-                        TNotarize::sign(&schemes[i], proposal.view(), proposal.clone()).unwrap()
-                    })
+                    .map(|i| TNotarize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("notarization quorum")
             };
             let build_finalization = |proposal: &Proposal<D>| -> TFinalization<_, D> {
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TFinalize::sign(&schemes[i], proposal.clone()).unwrap())
+                    .map(|i| TFinalize::sign(&schemes[i], View::zero(), proposal.clone()).unwrap())
                     .collect();
                 TFinalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("finalization quorum")
@@ -7815,7 +7808,7 @@ mod tests {
             let build_nullification = |view: u64| -> TNullification<_> {
                 let round = Round::new(epoch, View::new(view));
                 let votes: Vec<_> = (0..quorum)
-                    .map(|i| TNullify::sign::<D>(&schemes[i], round).unwrap())
+                    .map(|i| TNullify::sign::<D>(&schemes[i], View::zero(), round).unwrap())
                     .collect();
                 TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("nullification quorum")
@@ -8050,7 +8043,7 @@ mod tests {
                 |proposal: &Proposal<D>, signers: [usize; 3]| -> TNotarization<_, D> {
                     let votes: Vec<_> = signers
                         .iter()
-                        .map(|i| TNotarize::sign(&schemes[*i], proposal.view(), proposal.clone()).unwrap())
+                        .map(|i| TNotarize::sign(&schemes[*i], View::zero(), proposal.clone()).unwrap())
                         .collect();
                     TNotarization::from_notarizes(&schemes[0], non_empty![@&votes], &Sequential)
                         .expect("notarization quorum")
@@ -8059,7 +8052,7 @@ mod tests {
                 let round = Round::new(epoch, View::new(view));
                 let votes: Vec<_> = signers
                     .iter()
-                    .map(|i| TNullify::sign::<D>(&schemes[*i], round).unwrap())
+                    .map(|i| TNullify::sign::<D>(&schemes[*i], View::zero(), round).unwrap())
                     .collect();
                 TNullification::from_nullifies(&schemes[0], non_empty![@&votes], &Sequential)
                     .expect("nullification quorum")

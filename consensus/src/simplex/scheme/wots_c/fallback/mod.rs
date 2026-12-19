@@ -10,9 +10,9 @@
 //! [Policy::Assigned] fixes the key for each vote. [Policy::Counter] saves
 //! keys across skipped views. Once fallback is eligible, a counter quorum can
 //! contain both kinds of signature. A peer can check the view but cannot tell
-//! how many one-time keys another signer has spent. An optimistic vote beyond
-//! the cutoff uses fallback while the voter is still inside the window. This
-//! keeps the last keys available for the current vote and timeout.
+//! how many one-time keys another signer has spent. Until finalization covers
+//! the last WOTS+C-only view, counter signers use fallback for later views.
+//! This reserves keys for timeouts and delayed certifications in the window.
 //!
 //! Register both keys for each identity before the epoch. Use a fresh tree and
 //! voter partition per epoch. The application namespace identifies the network
@@ -25,9 +25,10 @@
 //! with `simplex::max_payload_size`.
 //!
 //! Simplex syncs each signed vote before publication. On restart, open a fresh signer
-//! with the same tree and replay the journal. Direct callers should use
-//! [commonware_cryptography::certificate::Scheme::sign_at] when voting ahead and
-//! recover the retained signatures before signing again.
+//! with the same tree and replay the journal. Direct callers must recover retained
+//! signatures before signing. Use [commonware_cryptography::certificate::Scheme::sign_after]
+//! with the last finalized view to spend saved keys beyond the window.
+//! [commonware_cryptography::certificate::Scheme::sign] assumes no finalization.
 
 mod light;
 mod proof;

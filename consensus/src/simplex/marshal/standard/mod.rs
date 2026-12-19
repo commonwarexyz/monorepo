@@ -3883,7 +3883,7 @@ mod tests {
 
             let nullifies: Vec<_> = [0usize, 2, 3]
                 .into_iter()
-                .map(|index| Nullify::sign::<D>(&schemes[index], skipped_round).unwrap())
+                .map(|index| Nullify::sign::<D>(&schemes[index], View::zero(), skipped_round).unwrap())
                 .collect();
             let nullification =
                 Nullification::from_nullifies(&schemes[0], non_empty![@&nullifies], &Sequential).unwrap();
@@ -3900,7 +3900,7 @@ mod tests {
             let good_proposal = Proposal::new(round, View::new(2), digest);
             assert_eq!(bad_proposal.payload, good_proposal.payload);
             assert_ne!(bad_proposal, good_proposal);
-            let bad_vote = Notarize::sign(&schemes[3], round.view(), bad_proposal).unwrap();
+            let bad_vote = Notarize::sign(&schemes[3], View::zero(), bad_proposal).unwrap();
             byzantine_vote_sender.send(
                 Recipients::One(victim.clone()),
                 Vote::<S, D>::Notarize(bad_vote).encode(),
@@ -3930,7 +3930,7 @@ mod tests {
             // notarize the header naming view 2 without the victim's vote.
             let good_votes: Vec<_> = [0usize, 2, 3]
                 .into_iter()
-                .map(|index| Notarize::sign(&schemes[index], round.view(), good_proposal.clone()).unwrap())
+                .map(|index| Notarize::sign(&schemes[index], View::zero(), good_proposal.clone()).unwrap())
                 .collect();
             let notarization =
                 Notarization::from_notarizes(&schemes[0], non_empty![@&good_votes], &Sequential).unwrap();
@@ -4138,7 +4138,7 @@ mod tests {
                 leader_vote_sender.send(
                     Recipients::One(victim.clone()),
                     Vote::<S, D>::Notarize(
-                        Notarize::sign(&schemes[1], round.view(), proposal).unwrap(),
+                        Notarize::sign(&schemes[1], View::zero(), proposal).unwrap(),
                     )
                     .encode(),
                     true,
@@ -14059,7 +14059,7 @@ mod tests {
             vote_sender.send(
                 Recipients::One(victim.clone()),
                 Vote::<S, D>::Notarize(
-                    Notarize::sign(&schemes[2], parent.view(), parent.clone()).unwrap(),
+                    Notarize::sign(&schemes[2], View::zero(), parent.clone()).unwrap(),
                 )
                 .encode(),
                 true,
@@ -14096,7 +14096,7 @@ mod tests {
                     // verifies view 2. No validator has voted for the held candidate.
                     let nullifies: Vec<_> = schemes[..QUORUM as usize]
                         .iter()
-                        .map(|scheme| Nullify::sign::<D>(scheme, round).unwrap())
+                        .map(|scheme| Nullify::sign::<D>(scheme, View::zero(), round).unwrap())
                         .collect();
                     let nullification = Nullification::from_nullifies(
                         &schemes[0],
