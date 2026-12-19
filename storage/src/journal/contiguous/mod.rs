@@ -12,6 +12,7 @@
 //! recoverable.
 
 use super::Error;
+use commonware_codec::Read;
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
@@ -293,8 +294,9 @@ pub trait Contiguous: Send + Sync {
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
 
-    /// Visit the stored encoding of each item in position order, without its frame.
-    /// The bytes are borrowed for one call and need not have passed the item's decoder.
+    /// Visit each item's stored encoding without its frame, in position order.
+    /// The visitor borrows the bytes and the journal's decoder settings for one call.
+    /// The bytes need not have passed the item's decoder.
     ///
     /// Returns `Ok(true)` after visiting every position in `range`, with the same bounds
     /// and read policy as [Self::replay]. The first read or visitor error stops the scan.
@@ -304,8 +306,11 @@ pub trait Contiguous: Send + Sync {
         _range: Range<u64>,
         _buffer: NonZeroUsize,
         _read_options: ReadOptions,
-        _visit: impl FnMut(u64, &[u8]) -> Result<(), Error> + Send,
-    ) -> impl Future<Output = Result<bool, Error>> + Send {
+        _visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), Error> + Send,
+    ) -> impl Future<Output = Result<bool, Error>> + Send
+    where
+        Self::Item: Read,
+    {
         std::future::ready(Ok(false))
     }
 }

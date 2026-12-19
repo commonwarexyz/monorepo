@@ -21,7 +21,7 @@ use crate::{
     },
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
-        any::operation::{Operation as AnyOperation, Update},
+        any::operation::{Operation as AnyOperation, OperationCodec, Update},
         operation::{COMMIT_CONTEXT, DELETE_CONTEXT, Operation, UPDATE_CONTEXT},
     },
 };
@@ -32,7 +32,6 @@ use commonware_utils::{
     sync::Mutex,
 };
 use core::{
-    any::Any,
     num::NonZeroUsize,
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
@@ -720,6 +719,7 @@ impl<F: Family, Item> ChunkVisitor<F, Item> for () {
 impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> ChunkVisitor<F, AnyOperation<F, U>>
     for ChunkHasher<F, H>
 where
+    U::ValueEncoding: OperationCodec<F, U>,
     AnyOperation<F, U>: Encode,
 {
     type Output = Chunk<F, H::Digest>;
@@ -736,14 +736,9 @@ where
         floor: u64,
         mut push: impl FnMut(u64, &[u8], bool) + Send,
     ) -> Result<bool, JournalError> {
-        // Only the journal has the codec settings. Leave keys that need them to its decoder.
-        let Some(cfg) = (&() as &dyn Any).downcast_ref::<<U::Key as Read>::Cfg>() else {
-            return Ok(false);
-        };
-
         // Every operation contributes to the root. Only keys at or above the floor
         // contribute to the index.
-        log.try_replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes| {
+        log.try_replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes, cfg| {
             self.push_encoded(bytes);
             if loc < floor {
                 return Ok(());
@@ -754,7 +749,7 @@ where
             let mut data = Copying(bytes);
             match u8::read(&mut data)? {
                 tag @ (UPDATE_CONTEXT | DELETE_CONTEXT) => {
-                    let key = U::Key::read_cfg(&mut data, cfg)?;
+                    let key = U::Key::read_cfg(&mut data, U::ValueEncoding::key_config(cfg))?;
                     push(loc, key.as_ref(), tag == DELETE_CONTEXT);
                 }
                 COMMIT_CONTEXT => {}
@@ -831,6 +826,7 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
 impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> Scan<F, AnyOperation<F, U>>
     for LeafSink<F, H>
 where
+    U::ValueEncoding: OperationCodec<F, U>,
     AnyOperation<F, U>: Encode,
 {
     type Visitor = ChunkHasher<F, H>;
@@ -1317,6 +1313,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     where
         E: Spawner + crate::Context,
         U: Update,
+        U::ValueEncoding: OperationCodec<F, U>,
         C: Contiguous<Item = AnyOperation<F, U>> + 'static,
         AnyOperation<F, U>: Encode,
         H: MerkleHasher<F> + 'static,

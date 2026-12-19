@@ -2985,7 +2985,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
         range: Range<u64>,
         buffer: NonZeroUsize,
         read_options: ReadOptions,
-        mut visit: impl FnMut(u64, &[u8]) -> Result<(), Error> + Send,
+        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
     ) -> Result<bool, Error> {
         if self.0.compression.is_some() {
             return Ok(false);
@@ -3006,7 +3006,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
                     let Some(item) = cursor.chunk().get(..len) else {
                         break;
                     };
-                    visit(state.pos, item)?;
+                    visit(state.pos, item, &state.codec_config)?;
                     cursor.advance(len);
                     used += header + len;
                     state.pos += 1;
@@ -3027,7 +3027,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
                         state.blob, state.pos
                     )));
                 }
-                visit(state.pos, &replay.copy_to_bytes(len))?;
+                visit(state.pos, &replay.copy_to_bytes(len), &state.codec_config)?;
                 state.pos += 1;
             }
         }
@@ -7369,7 +7369,7 @@ mod tests {
                         start..stop,
                         NZUsize!(64),
                         ReadOptions::DONT_CACHE,
-                        |pos, bytes| {
+                        |pos, bytes, ()| {
                             assert_eq!(pos, next);
                             assert_eq!(bytes, [pos as u8]);
                             next += 1;
@@ -7399,16 +7399,21 @@ mod tests {
             // The callback sees complete payloads and can stop before the third.
             let mut next = 0;
             let result = journal
-                .try_replay_encoded(0..3, NZUsize!(16), ReadOptions::default(), |pos, bytes| {
-                    assert_eq!(pos, next);
-                    assert_eq!(bytes, [pos as u8; 141]);
-                    next += 1;
-                    if pos == 1 {
-                        Err(Error::ReplayInterrupted)
-                    } else {
-                        Ok(())
-                    }
-                })
+                .try_replay_encoded(
+                    0..3,
+                    NZUsize!(16),
+                    ReadOptions::default(),
+                    |pos, bytes, ()| {
+                        assert_eq!(pos, next);
+                        assert_eq!(bytes, [pos as u8; 141]);
+                        next += 1;
+                        if pos == 1 {
+                            Err(Error::ReplayInterrupted)
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
                 .await;
             assert!(matches!(result, Err(Error::ReplayInterrupted)));
             assert_eq!(next, 2);
