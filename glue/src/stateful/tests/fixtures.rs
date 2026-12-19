@@ -377,12 +377,34 @@ pub(crate) async fn prunable_marshal_fixture(
     max_pending_acks: NonZeroUsize,
     acknowledge: bool,
 ) -> MarshalFixture {
+    prunable_marshal_fixture_with_reporter(
+        context,
+        prefix,
+        scheme,
+        block,
+        floor,
+        max_pending_acks,
+        FixtureReporter::new(acknowledge),
+    )
+    .await
+}
+
+/// Starts a prunable marshal whose acknowledgements the caller can release in order.
+pub(crate) async fn prunable_marshal_fixture_with_reporter(
+    context: deterministic::Context,
+    prefix: &str,
+    scheme: TestScheme,
+    block: Option<&TestBlock>,
+    floor: Option<Finalization<TestScheme, Sha256Digest>>,
+    max_pending_acks: NonZeroUsize,
+    reporter: FixtureReporter,
+) -> MarshalFixture {
     let options = Options {
         seed: None,
         block,
         floor,
         max_pending_acks,
-        reporter: Some(FixtureReporter::new(acknowledge)),
+        reporter: Some(reporter),
     };
     let storage = context.child("archives");
     prunable_fixture(context, storage, prefix, scheme, options).await
