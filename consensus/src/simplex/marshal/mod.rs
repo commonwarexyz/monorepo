@@ -216,11 +216,9 @@
 //!  peer request     --> actor --> reader task --hit--> peer    (a miss is dropped)
 //! ```
 //!
-//! Only a read that returns `Ok(None)` is a miss. A failed read is fatal in the reader task as
-//! it is in the actor. Shutdown ends an interrupted read without a retry or reply.
-//!
 //! Each store publishes writes by the time their sync completes. A hit can precede durability.
-//! Misses join the actor's queue behind earlier messages.
+//! On `Ok(None)`, a local lookup joins the actor's queue behind earlier messages. An interrupted
+//! read ends without a retry or reply.
 //!
 //! A prune request leaves the published views available. Each store removes heights from
 //! its view as it prunes. A read that already loaded a view may still return a removed

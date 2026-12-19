@@ -626,12 +626,11 @@ mod tests {
         });
     }
 
-    /// A failed storage read while prefetching the floor is fatal.
     #[test]
     #[should_panic(expected = "database prefetch failed")]
     fn failed_floor_prefetch_panics() {
         deterministic::Runner::default().start(|context| async move {
-            // The page cache is cold, so the prefetch reads the floor candidates from storage.
+            // Leave active operations above the pending batch's floor for prefetch to read.
             let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
             let mut config = fixed_config("unordered-fixed-prefetch-floor-failed");
             config.log.page_cache = cache.clone();
@@ -654,18 +653,17 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Fail every read, then prefetch the floor after the parent.
+            // Force the prefetch to read from storage.
             cache.clear();
             context.storage().set_read_rate(Some(probability!(1.0)));
             Single::<UnorderedFixedDb>::prefetch_floors(&reader, &parent).await;
         });
     }
 
-    /// A floor prefetch whose read the runtime closes ends without a panic.
     #[test]
     fn closed_floor_prefetch_ends_quietly() {
         deterministic::Runner::default().start(|context| async move {
-            // The page cache is cold, so the prefetch reads the floor candidates from storage.
+            // Gate reads so the test can interrupt the prefetch after it starts.
             let gates = Gates::default();
             let storage = DelayedReadContext {
                 inner: context.child("db"),
@@ -693,7 +691,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Close the first read of the prefetch as a stopping runtime does.
+            // Evict the cached pages so the prefetch reaches the gate.
             cache.clear();
             let closed = gates.arm();
             let close = async move {

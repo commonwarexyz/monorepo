@@ -18,11 +18,9 @@
 //!
 //! # Lookups
 //!
-//! A miss or a pending floor sends a local lookup to the actor behind earlier messages.
-//! The actor's mailbox can drop an overflowed lookup below a queued prune.
-//!
-//! Only `Ok(None)` from a store reader is a miss. A failed read panics. Shutdown drops the
-//! reply so the mailbox ends the lookup without retrying it.
+//! A miss (`Ok(None)`) or a pending floor sends the lookup to the actor behind earlier messages.
+//! A dropped reply ends the lookup without a retry. The actor's mailbox can drop an overflowed
+//! lookup below a queued prune.
 //!
 //! Each store publishes its own prune. A read that already selected a section can still return a
 //! height the prune removes. Concurrent reads of a cold page can share one fetch.
@@ -61,8 +59,7 @@
 //! readable even if the actor prunes them while the request waits in the queue.
 //!
 //! Peer rate limits govern arrivals. The reader runs requests concurrently without a separate
-//! limit, even during a floor update. A miss lets the peer retry. A failed read panics, and a
-//! read the runtime interrupts while shutting down drops the reply.
+//! limit, even during a floor update. A miss or an interrupted read drops the reply.
 //!
 //! # Cancellation
 //!
@@ -137,8 +134,7 @@ pub(crate) enum Message<S: Verifier, V: Variant> {
     ServePrepared {
         /// The span carried with this request.
         span: Span,
-        /// Reads the selected records and encodes a matching reply. A failed read panics, so
-        /// the only error is an interruption by shutdown.
+        /// Reads the selected records and encodes a matching reply.
         read: BoxFuture<'static, Result<Option<Bytes>, Shutdown>>,
         /// A channel that receives the encoded response and is dropped otherwise.
         response: oneshot::Sender<Bytes>,
@@ -163,7 +159,6 @@ impl<S: Verifier, V: Variant> Policy for Message<S, V> {
     }
 }
 
-/// The stores' readers.
 struct Readers<C, B, T> {
     // Reads finalizations by height
     finalizations: C,
@@ -388,8 +383,7 @@ where
             .map(|block| (block.height(), block.digest())))
     }
 
-    /// Reply with the finalization and block at `height`. Drop the reply if either is missing
-    /// or its read was interrupted by shutdown. A failed read panics.
+    /// Reply only if both stores have a record at `height`.
     async fn serve<V>(&self, height: Height, response: oneshot::Sender<Bytes>)
     where
         V: Variant<Commitment = C::Commitment, StoredBlock = B::Block>,
@@ -398,9 +392,9 @@ where
             return;
         }
 
-        // A block recovered from a later finalization can lack its own certificate. Each read
-        // panics on a failure as soon as it returns. Both outcomes are still joined so a miss or
-        // an interruption on one side cannot hide a failure on the other.
+        // A block recovered from a later finalization can lack its own certificate. Join both
+        // reads so a miss or interruption cannot hide a failure. Settle each read inside the
+        // join so a failure surfaces even if the other read stalls.
         let (finalization, stored) = join!(
             async {
                 settle(
@@ -1159,7 +1153,6 @@ mod tests {
         });
     }
 
-    /// A local lookup by height.
     #[derive(Clone, Copy, Debug)]
     enum HeightLookup {
         Info,
@@ -1167,8 +1160,7 @@ mod tests {
         Finalization,
     }
 
-    /// Fails the next read of the certificate reader or of the block reader, then looks up a
-    /// stored height. The failed read must panic in the reader task.
+    /// Both stores hold the requested height, so an unintended retry could succeed.
     fn lookup_with_failed_read(lookup: HeightLookup, certificate: bool) {
         runner().start(|mut context| async move {
             let run = Run::<1>::start(
@@ -1195,7 +1187,6 @@ mod tests {
         });
     }
 
-    /// A failed certificate read is fatal. It is not reported as a miss for the actor to retry.
     #[rstest::rstest]
     #[case::info(HeightLookup::Info)]
     #[case::finalization(HeightLookup::Finalization)]
@@ -1204,7 +1195,6 @@ mod tests {
         lookup_with_failed_read(lookup, true);
     }
 
-    /// A failed block read is fatal. It is not reported as a miss for the actor to retry.
     #[test]
     #[should_panic(expected = "failed to get block: injected read failure")]
     fn failed_block_lookup_panics() {
@@ -1269,7 +1259,6 @@ mod tests {
         }
     }
 
-    /// A failed read of a prepared peer request is fatal.
     #[test]
     #[should_panic(expected = "failed to get cached block")]
     fn failed_prepared_peer_read_panics() {
@@ -1278,14 +1267,12 @@ mod tests {
                 Cached::start(&mut context, "peer-read-failed").await;
             let [(_, first), _] = &chain;
 
-            // Fail every blob read. The actor selects the record from memory, so the read of
-            // the block is the next one.
+            // The actor selects the record in memory, so the block read hits the fault.
             context.storage().set_read_rate(Some(probability!(1.0)));
             let _ = request(&marshal, handler::Key::Block(first.proposal.payload)).await;
         });
     }
 
-    /// A read the runtime closes stops the actor without a panic and without a reply.
     #[test]
     fn interrupted_actor_read_stops_marshal() {
         runner().start(|mut context| async move {
@@ -1297,8 +1284,7 @@ mod tests {
             } = Cached::start(&mut context, "actor-read-closed").await;
             let [(_, first), _] = &chain;
 
-            // Hold the actor's read of the verified block, then close it as a stopping runtime
-            // does.
+            // Interrupt the lookup after the actor starts reading the block.
             let closed = reads.arm();
             let mut lookup = pin!(marshal.mailbox.get_verified(first.round()));
             assert!(futures::poll!(&mut lookup).is_pending());
@@ -1482,9 +1468,7 @@ mod tests {
         });
     }
 
-    /// A failed read while serving a peer is fatal, whichever store fails and even when the
-    /// other store misses. Height one has both records, height two has no finalization and
-    /// height nine has no block.
+    /// Height 1 has both records, height 2 lacks a finalization and height 9 lacks a block.
     #[rstest::rstest]
     #[case::certificate(1, true)]
     #[case::block(1, false)]
@@ -1513,8 +1497,6 @@ mod tests {
         });
     }
 
-    /// A failed block read is fatal as soon as it returns, while the read of the finalization is
-    /// still held.
     #[test]
     #[should_panic(expected = "failed to get block: injected read failure")]
     fn failed_peer_read_does_not_wait_for_the_other_store() {

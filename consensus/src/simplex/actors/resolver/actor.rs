@@ -480,10 +480,9 @@ impl<
                     epoch = self.epoch.traced(),
                     view = view.traced()
                 );
-                // Dropping the reply makes the resolver engine answer the peer with its error
-                // payload, which tells the peer to retry. Replay and a concurrent prune can
-                // temporarily leave a selected record outside the reader's view.
-                // A failed read of the voter's journal is fatal here as it is for the voter.
+
+                // Replay or pruning can leave a selected certificate outside the reader's view.
+                // Dropping the reply makes the engine send an error so the peer can retry.
                 match self.state.produce(view) {
                     Some(Response::Finalization(bytes)) => {
                         response.send_lossy(bytes);
@@ -1502,26 +1501,20 @@ mod tests {
         });
     }
 
-    /// A started holder of one nullification and the channel of one requesting peer.
+    /// A resolver serving one journaled nullification to a peer.
     struct Holder<E: Storage + Metrics> {
-        /// The holder's name.
         name: PublicKey,
-        /// The requesting peer's channel to the holder.
         peer: TestChannel,
-        /// The nullification the holder serves.
         proof: TestCertificate,
-        /// Keeps the resolver running while the peer requests proofs.
+
+        // Keep the resolver, its journal and both mailboxes alive between requests.
         _task: Handle<()>,
-        /// Holds the sender to the resolver.
         _mailbox: TestMailbox<E>,
-        /// Owns the storage behind the resolver's reader.
         _journal: TestJournal<E>,
-        /// Keeps the voter's delivery channel open.
         _deliveries: mailbox::Receiver<voter::Message<TestScheme, Sha256Digest>>,
     }
 
     impl<E: Clock + CryptoRng + Metrics + Spawner + Storage> Holder<E> {
-        /// Starts a holder whose journal is read through `storage`.
         async fn start(context: &mut deterministic::Context, storage: &E) -> Self {
             let Fixture {
                 participants,
@@ -1554,7 +1547,6 @@ mod tests {
         }
     }
 
-    /// A failed read of the voter's journal is fatal to the resolver, as it is to the voter.
     #[test]
     #[should_panic(expected = "unable to read certificate")]
     fn failed_read_is_fatal() {
@@ -1574,8 +1566,6 @@ mod tests {
         });
     }
 
-    /// A read the runtime closes sends no certificate. The producer drops its reply, the
-    /// resolver engine answers the peer with its error payload, and the resolver does not panic.
     #[test_async]
     async fn closed_read_sends_no_certificate() {
         deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
@@ -1587,14 +1577,14 @@ mod tests {
             let mut holder = Holder::start(&mut context, &storage).await;
             let (peer_tx, peer_rx) = &mut holder.peer;
 
-            // Close the read of the first request as a stopping runtime does.
+            // Interrupt the first read while the resolver is still running.
             let view = View::new(2);
             let closed = gates.arm();
             peer_tx.send(Recipients::One(holder.name.clone()), request(1, view), true);
             closed.blocked.await.unwrap();
             drop(closed.release);
 
-            // The engine answers with its error payload, and the next request is served.
+            // The peer can retry the same view.
             assert_eq!(
                 receive(peer_rx).await,
                 Wire {

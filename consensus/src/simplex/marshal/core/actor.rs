@@ -1320,8 +1320,7 @@ where
         Ok(())
     }
 
-    /// Forward an owned read without waiting for the peer's reply. The read applies the storage
-    /// rule itself, so it panics on a failed read and reports only an interruption.
+    /// Let the reader answer the peer while the actor handles other requests.
     fn forward_read(
         &self,
         response: oneshot::Sender<Bytes>,

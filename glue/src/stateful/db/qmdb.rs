@@ -257,7 +257,6 @@ impl<D: Qmdb> ManagedDb<D::Context> for D {
     fn prefetch_floor(&self, batch: &Merkleized<D>) -> impl Future<Output = ()> + Send + 'static {
         let prefetch = Qmdb::prefetch_floor(self, &batch.inner);
         async move {
-            // A read cut off by shutdown ends the prefetch. Any other failure is fatal.
             let operation = describe::<D>("database prefetch failed", None);
             let _ = settle(prefetch.await, operation);
         }

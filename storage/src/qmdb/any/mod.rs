@@ -2620,7 +2620,7 @@ pub(crate) mod test {
         );
         assert!(misses() > before, "unprefetched keys must miss");
 
-        // A prefetch whose read fails returns the failure.
+        // Evict the prefetched pages so the next request reaches the faulty storage.
         cache.clear();
         context.storage().set_read_rate(Some(probability!(1.0)));
         let result = db.prefetch(&[&keys[0]]).await;

@@ -916,9 +916,8 @@ mod tests {
         assert_sync::<Replay<<deterministic::Context as crate::Storage>::Blob>>();
     }
 
-    /// A read ahead that failed as a read fails the fill that reaches it, and a later fill reads
-    /// the batch again on demand. One that ended without reading, because whoever started it is
-    /// gone, is read again on demand at once, so the replay sees every byte.
+    /// If the worker stopped, the current fill retries the batch. A read failure reaches
+    /// the caller first, so only the next fill retries it.
     #[rstest::rstest]
     #[case::failed(Error::ReadFailed, true)]
     #[case::closed(Error::Closed, false)]
@@ -1295,9 +1294,7 @@ mod tests {
                 .unwrap();
             take(&mut replay, &data[..PIPE_BATCH_LOGICAL]).await;
 
-            // A failed read ahead fails the fill that reaches it, and the next fill reads the
-            // batch again on demand. Persistent errors leave the decoder's position unchanged for
-            // a subsequent fill.
+            // Neither failure advances the decoder past the unread batch.
             for _ in 0..2 {
                 assert!(matches!(replay.ensure(1).await, Err(Error::ReadFailed)));
             }

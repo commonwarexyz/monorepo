@@ -15,8 +15,8 @@ use std::collections::VecDeque;
 #[error("response dropped before completion")]
 pub struct ResponseDropped;
 
-// A live resolver actor keeps a request until its caller leaves, so a dropped response means
-// the actor is gone. That ends the sync like an interrupted read and is not a failed one.
+// A live resolver holds the reply channel until the caller leaves. If the caller
+// sees it close, the resolver has stopped.
 impl StorageError for ResponseDropped {
     fn is_closed_or_aborted(&self) -> bool {
         true
@@ -180,8 +180,6 @@ mod tests {
 
     type TestResponse = Response<mmr::Family, u64, sha256::Digest>;
 
-    /// A dropped response means the resolver actor is gone, which interrupts the sync that was
-    /// reading from it.
     #[test]
     fn dropped_response_interrupts_the_sync() {
         let err = SyncError::<mmr::Family, _, sha256::Digest>::Source(ResponseDropped);

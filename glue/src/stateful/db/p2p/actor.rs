@@ -333,9 +333,7 @@ where
 
     /// Serves a peer's request from the latest published snapshot.
     ///
-    /// A request the snapshot cannot answer is counted and dropped. A read the runtime interrupts
-    /// ends without a reply or a count, like a serve the stopping actor drops. Any other error is
-    /// a storage failure and panics.
+    /// Count a miss only after any retry. An interrupted read leaves the counters unchanged.
     fn handle_produce(&mut self, key: Request<F>, response_tx: oneshot::Sender<bytes::Bytes>) {
         if let Request::Operations { max_ops, .. } = key
             && max_ops > self.config.max_serve_ops
@@ -2015,7 +2013,6 @@ mod tests {
         context.encode().contains(&sample)
     }
 
-    /// A failed read of the snapshot, or damaged data in it, is fatal to the actor.
     #[rstest::rstest]
     #[case::read(|| QmdbError::Journal(JournalError::Runtime(RuntimeError::ReadFailed)))]
     #[case::io(|| QmdbError::Journal(JournalError::Runtime(IoError::other("injected").into())))]
