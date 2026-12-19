@@ -1993,42 +1993,82 @@ mod tests {
 
     #[test]
     fn chunk_hashes_mixed_lengths_in_position_order() {
-        fn check<F: Family>() {
-            // A nonzero start separates the output slots from the absolute positions.
-            let plan = ChunkPlan {
-                range: 32..64,
-                height: 5,
-                min_height: 0,
-            };
-            let mut grouped = plan.hasher::<F, _>(
-                plan.range.clone(),
-                Standard::<Usable>::new(Bagging::ForwardFold),
-            );
-            let mut scalar = plan.hasher::<F, _>(
-                plan.range.clone(),
-                Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold)),
-            );
+        fn check<F: Family>(
+            plan: &ChunkPlan,
+            lengths: &[usize],
+            hasher: impl Hasher<F, Digest = D>,
+        ) {
+            for chunk in plan.chunks() {
+                let mut grouped = plan.hasher(chunk.clone(), hasher.clone());
+                let mut scalar = plan.hasher::<F, _>(
+                    chunk.clone(),
+                    Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold)),
+                );
 
-            // Interleave four lengths with oversized leaves. Each group ends with a partial fill.
-            HINTED_SLOTS.set(0);
-            for i in 0..32 {
-                let item = vec![i as u8; [0, 7, 13, 96, 1100][i % 5]];
-                grouped.push_encoded(&item.encode());
-                scalar.push(&item);
+                // Alternate decoded and encoded operations in each chunk.
+                for (i, loc) in chunk.enumerate() {
+                    let item = vec![loc as u8; lengths[i % lengths.len()]];
+                    if i % 2 == 0 {
+                        grouped.push(&item);
+                    } else {
+                        grouped.push_encoded(&item.encode());
+                    }
+                    scalar.push(&item);
+                }
+
+                // Partial chunks return leaves. Whole subtrees keep rows and low peaks.
+                match (grouped.finish().unwrap(), scalar.finish().unwrap()) {
+                    (
+                        Chunk::Leaves { digests, .. },
+                        Chunk::Leaves {
+                            digests: expected, ..
+                        },
+                    ) => {
+                        assert_eq!(digests, expected);
+                    }
+                    (Chunk::Subtree(got), Chunk::Subtree(expected)) => {
+                        assert_eq!(got.rows, expected.rows);
+                        assert_eq!(got.peaks, expected.peaks);
+                    }
+                    _ => panic!("chunk kinds differ"),
+                }
             }
-            let (Chunk::Subtree(got), Chunk::Subtree(expected)) =
-                (grouped.finish().unwrap(), scalar.finish().unwrap())
-            else {
-                panic!("expected a full subtree");
-            };
-
-            // All 26 small leaves and the 30 parents below the root use the group layout.
-            assert_eq!(HINTED_SLOTS.replace(0), 26 + 30);
-            assert_eq!(got.rows, expected.rows);
         }
 
-        check::<mmr::Family>();
-        check::<mmb::Family>();
+        fn cases<F: Family>() {
+            // The first plan interleaves four lengths with oversized leaves. The second
+            // leaves two partial groups around a subtree with a nonzero resident height.
+            //
+            //     30..32       32..64       64..67
+            //     leaves       subtree      leaves
+            for (range, min_height, lengths, leaves) in [
+                (32..64, 0, &[0, 7, 13, 96, 1100][..], 26),
+                (30..67, 3, &[7][..], 37),
+            ] {
+                let plan = ChunkPlan {
+                    range,
+                    height: 5,
+                    min_height,
+                };
+
+                // The hinted layout groups the small leaves and all 30 parents below the root.
+                HINTED_SLOTS.set(0);
+                check::<F>(
+                    &plan,
+                    lengths,
+                    Standard::<Usable>::new(Bagging::ForwardFold),
+                );
+                assert_eq!(HINTED_SLOTS.replace(0), leaves + 30);
+                check::<F>(
+                    &plan,
+                    lengths,
+                    Standard::<Sha256>::new(Bagging::ForwardFold),
+                );
+            }
+        }
+
+        cases::<mmr::Family>();
+        cases::<mmb::Family>();
     }
 
     /// A chunk, whole or partial, that does not start at the tree's end is rejected.

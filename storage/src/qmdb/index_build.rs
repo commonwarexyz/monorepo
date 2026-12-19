@@ -100,6 +100,10 @@ const CHUNK_BYTES: usize = 4 << 10;
 #[cfg(test)]
 const CHUNK_BYTES: usize = 64;
 
+/// Live keys between prefetching a bitmap word and setting its bit. Adjacent keys can be
+/// far apart in the log, so the sorter works on other keys while the word reaches the cache.
+const BITMAP_PREFETCH_DISTANCE: usize = 16;
+
 /// Where an operation sits in the replayed log and whether it deletes its key: the operation's
 /// offset from the floor shifted left by one, with the low bit set for a delete. The tagged
 /// locations of one key order as its operations do, oldest first.
@@ -1062,10 +1066,9 @@ where
             return (filled, active_keys);
         }
 
-        // Adjacent keys can be far apart in the log. Give each bitmap word time
-        // to reach the cache while the sorter visits the next keys.
+        // Prefetch each live key's word as the oldest pending bit is set.
         let (mut range, records) = buckets.take(bucket);
-        let mut pending = [None; 16];
+        let mut pending = [None; BITMAP_PREFETCH_DISTANCE];
         let mut slot = 0;
         active_keys += sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| {
             active.prefetch(offset);
