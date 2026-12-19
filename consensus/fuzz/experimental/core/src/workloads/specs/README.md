@@ -15,6 +15,7 @@ This is the spec of the module `workloads` (`consensus/fuzz/experimental/core/sr
 | [features/floor-start.md](features/floor-start.md) | How does a node that starts above genesis get its ring? | you build or judge the standard Twins target |
 | [features/deferred-disrupter-target.md](features/deferred-disrupter-target.md) | What does the workload on the Deferred disrupter target run? | the first target is built |
 | [features/inline-disrupter-target.md](features/inline-disrupter-target.md) | What does the workload on the Inline disrupter target run? | the first target is built |
+| [features/fault-composition.md](features/fault-composition.md) | How do the workload targets run under clogs, slow links and a crash, and how does a restarted node keep its ring? | you build, run or judge a fault-composed target |
 | [design/README.md](design/README.md) | How is it built: the method, the files, the choices? | you build or review the feature |
 | [design/interface.md](design/interface.md) | What does the workload use of commonware, and what does it provide and print? | you build the workload, or write or review a test of it |
 | [design/false-alarm.md](design/false-alarm.md) | What do we do when a check fails on correct code? | a workload check fails and no bug is behind it |

@@ -76,8 +76,11 @@ pub use invariants::{
 };
 pub use ring::{
     RingDisrupterInput, RingTwinsInput, fuzz_marshal_coding_twins_ring,
-    fuzz_marshal_standard_block_dissemination_ring, fuzz_marshal_standard_disrupter_ring,
-    fuzz_marshal_standard_inline_disrupter_ring, fuzz_marshal_standard_twins_ring,
+    fuzz_marshal_coding_twins_ring_clog, fuzz_marshal_standard_block_dissemination_ring,
+    fuzz_marshal_standard_block_dissemination_ring_clog, fuzz_marshal_standard_disrupter_ring,
+    fuzz_marshal_standard_disrupter_ring_compound, fuzz_marshal_standard_inline_disrupter_ring,
+    fuzz_marshal_standard_inline_disrupter_ring_compound, fuzz_marshal_standard_twins_ring,
+    fuzz_marshal_standard_twins_ring_clog,
 };
 pub use rollback::{fuzz_marshal_coding_rollback, fuzz_marshal_standard_rollback};
 pub(crate) use runner::node_task;
