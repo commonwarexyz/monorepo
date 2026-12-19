@@ -1,7 +1,8 @@
 //! Generic test suite for [Contiguous] trait implementations.
 
 use super::{Batch, Contiguous, Many, fixed, variable};
-use crate::journal::{Error, contiguous::Mutable};
+use crate::journal::{Error, authenticated::Backing, contiguous::Mutable};
+use commonware_codec::Read;
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
@@ -484,6 +485,31 @@ where
     }
 
     journal.destroy().await.unwrap();
+}
+
+/// Check that encoded replay visits every position once with the original item bytes.
+pub(super) async fn check_encoded_replay<E: crate::Context, B: AsRef<[u8]>>(
+    journal: &impl Backing<E, Item: Read>,
+    range: Range<u64>,
+    buffer: NonZeroUsize,
+    expected: impl Fn(u64) -> B + Sync,
+) {
+    let mut next = range.start;
+    journal
+        .replay_encoded(
+            range.clone(),
+            buffer,
+            ReadOptions::DONT_CACHE,
+            |pos, bytes, _| {
+                assert_eq!(pos, next);
+                assert_eq!(bytes, expected(pos).as_ref());
+                next += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(next, range.end);
 }
 
 /// Drain `journal.replay(range)` with `buffer`, checking that the batches tile `range` in

@@ -57,7 +57,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use commonware_codec::{Encode, EncodeShared};
+use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -1764,6 +1764,21 @@ pub trait Backing<E: Context>: Mutable {
 
     /// Initialization-owned storage used to select and validate the retained prefix.
     type Recovery: BackingRecovery<Journal = Self>;
+
+    /// Visit every position in `range` in order, with the bounds and read policy of
+    /// [Contiguous::replay]. The first read, decompression or visitor error ends replay.
+    ///
+    /// Each call borrows the item's unframed, decompressed encoding and the journal's
+    /// decoder settings. The bytes need not have passed the item's decoder.
+    fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> impl Future<Output = Result<(), JournalError>> + Send
+    where
+        Self::Item: Read;
 
     /// Open recovery storage for an optional exclusive item end. Implementations may inspect
     /// later storage to validate recovery boundaries. Returns [JournalError::ItemPruned] when

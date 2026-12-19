@@ -83,7 +83,7 @@ pub(crate) mod test {
         journal::Error as JournalError,
         mmr,
         qmdb::{
-            Error,
+            Error, ProofExt as _,
             any::{
                 batch::{DiffEntry, Slot, lookup_sorted},
                 ordered::test::{
@@ -190,8 +190,8 @@ pub(crate) mod test {
         });
     }
 
-    /// Compare serial and parallel replay for length-prefixed keys and for raw arrays,
-    /// which provide index bytes through AsRef without implementing Deref.
+    /// Compare serial and parallel replay with and without compression for length-prefixed
+    /// keys and raw arrays. Arrays expose index bytes through AsRef without implementing Deref.
     #[rstest]
     #[case::array(|key| key, (), None)]
     #[case::vec(
@@ -209,6 +209,7 @@ pub(crate) mod test {
         #[case] make_key: fn([u8; 32]) -> K,
         #[case] allowed: K::Cfg,
         #[case] rejected: Option<K::Cfg>,
+        #[values(None, Some(3))] compression: Option<u8>,
     ) {
         deterministic::Runner::default().start(|context| async move {
             type PartDb<K> =
@@ -216,7 +217,11 @@ pub(crate) mod test {
 
             // Derive a reproducible key for each write and lookup.
             let key = |i: u64| make_key(Sha256::hash(&[&i.to_be_bytes()]).0);
-            let config = |tasks| config_for_keys(77, tasks, allowed.clone());
+            let config = |tasks| {
+                let mut cfg = config_for_keys(77, tasks, allowed.clone());
+                cfg.log.compression = compression;
+                cfg
+            };
 
             /// The value each key holds after the two commits below.
             fn expected_value(i: u64) -> Option<Vec<u8>> {
@@ -282,6 +287,11 @@ pub(crate) mod test {
                     db.get_many(&indices.map(key)).await.unwrap(),
                     indices.map(expected_value)
                 );
+
+                // A proof re-encodes decoded operations and must verify against the original root.
+                let start = db.bounds().start;
+                let (proof, ops) = db.proof(start, NZU64!(17)).await.unwrap();
+                assert!(proof.verify::<Sha256, _>(start, &ops, &root));
                 drop(db);
             }
 

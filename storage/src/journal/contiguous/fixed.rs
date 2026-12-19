@@ -143,7 +143,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    Batch, Decoded,
+    Batch, Contiguous, Decoded,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
@@ -229,6 +229,8 @@ impl<B: RBlob, A: CodecFixedShared> super::BatchDecoder for FixedReplayState<'_,
             return None;
         }
 
+        // Require at least one whole item so a short blob is reported as corruption at the
+        // current position. Additional already-buffered items are decoded below.
         let start = self.pos;
         if let Err(err) = self.ensure_item().await {
             return Some((Decoded::failed(start, Vec::new(), err), self));
@@ -1806,64 +1808,38 @@ pub struct Reader<'a, E: Context, A> {
 }
 
 impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
-    /// Split replay at blob boundaries. Each state reads only the pages covering its
-    /// part of the requested range.
+    /// Build one replay state per blob, starting at or above the pruning boundary.
+    /// Each state reads no page past the one holding its last item in `range`.
+    /// The byte budget allows at least one whole item per batch.
     fn replay_states(
         &self,
         range: Range<u64>,
         buffer: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Vec<FixedReplayState<'a, E::Blob, A>>, Error> {
-        if range.start > range.end || range.end > self.retained.end {
-            return Err(Error::ItemOutOfRange(if range.start > range.end {
-                range.start
-            } else {
-                range.end
-            }));
-        }
-        if range.start < self.boundary {
-            return Err(Error::ItemPruned(range.start));
-        }
-
+        // Each batch can cross pages, but stays within one blob.
+        let items_per_blob = self.items_per_blob.get();
+        let ranges = super::replay_ranges(self.bounds(), &range, items_per_blob)?;
+        let items_per_batch = (buffer.get() / A::SIZE).max(1);
         let mut states = Vec::new();
-        if range.start < range.end {
-            let items_per_blob = self.items_per_blob.get();
-            let start_pos = range.start;
-            let start_blob = super::position_to_blob(start_pos, items_per_blob);
-            let end_blob = super::position_to_blob(range.end - 1, items_per_blob);
-            let items_per_batch = (buffer.get() / A::SIZE).max(1);
-
-            for blob in start_blob..=end_blob {
-                // The oldest retained blob may begin after its natural blob boundary when the
-                // journal was initialized at, or cleared to, a mid-blob size.
-                let blob_first = first_in_blob(self.retained.start, blob, items_per_blob)?;
-                let first_pos = if blob == start_blob {
-                    start_pos
-                } else {
-                    blob_first
-                };
-                let blob_end = super::blob_end_position(blob, items_per_blob, range.end);
-                let offset = (first_pos - blob_first)
-                    .checked_mul(A::SIZE as u64)
-                    .ok_or(Error::OffsetOverflow)?;
-                let end = (blob_end - blob_first)
-                    .checked_mul(A::SIZE as u64)
-                    .ok_or(Error::OffsetOverflow)?;
-                let blob = self
-                    .blobs
-                    .get(blob)
-                    .expect("positions in bounds map to a retained blob");
-
-                states.push(FixedReplayState {
-                    replay: blob.replay_range(offset..end, buffer, read_options)?,
-                    pos: first_pos,
-                    end_pos: blob_end,
-                    items_per_batch,
-                    _marker: PhantomData,
-                });
-            }
+        for (blob, positions) in ranges {
+            // The oldest retained blob may begin after its natural blob boundary when the
+            // journal was initialized at, or cleared to, a mid-blob size.
+            let first = first_in_blob(self.retained.start, blob, items_per_blob)?;
+            let offset = Inner::<E, A>::items_to_bytes(positions.start - first)?;
+            let end = Inner::<E, A>::items_to_bytes(positions.end - first)?;
+            let blob = self
+                .blobs
+                .get(blob)
+                .expect("positions in bounds map to a retained blob");
+            states.push(FixedReplayState {
+                replay: blob.replay_range(offset..end, buffer, read_options)?,
+                pos: positions.start,
+                end_pos: positions.end,
+                items_per_batch,
+                _marker: PhantomData,
+            });
         }
-
         Ok(states)
     }
 
@@ -2191,7 +2167,7 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
     }
 }
 
-impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A> {
+impl<'a, E: Context, A: CodecFixedShared> Contiguous for Reader<'a, E, A> {
     type Item = A;
 
     fn prefetch(
@@ -2249,7 +2225,7 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     }
 }
 
-impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
+impl<E: Context, A: CodecFixedShared> Contiguous for Journal<E, A> {
     type Item = A;
 
     fn bounds(&self) -> Range<u64> {
@@ -2284,40 +2260,6 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
     ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send, Error> {
         let states = self.0.reader().replay_states(range, buffer, read_options)?;
         Ok(super::replay_stream_from_states(states))
-    }
-
-    async fn try_replay_encoded(
-        &self,
-        range: Range<u64>,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-        mut visit: impl FnMut(u64, &[u8], &()) -> Result<(), Error> + Send,
-    ) -> Result<bool, Error> {
-        let mut scratch = Vec::new();
-        for mut state in self.0.reader().replay_states(range, buffer, read_options)? {
-            while state.pos < state.end_pos {
-                state.ensure_item().await?;
-
-                // Borrow whole records together. The replay stops at the range's last byte.
-                let items = state.replay.chunk().chunks_exact(A::SIZE);
-                let len = items.len() * A::SIZE;
-                if len > 0 {
-                    for item in items {
-                        visit(state.pos, item, &())?;
-                        state.pos += 1;
-                    }
-                    state.replay.advance(len);
-                    continue;
-                }
-
-                // Reuse one buffer for records split across pages or live reads.
-                scratch.resize(A::SIZE, 0);
-                state.replay.copy_to_slice(&mut scratch);
-                visit(state.pos, &scratch, &())?;
-                state.pos += 1;
-            }
-        }
-        Ok(true)
     }
 }
 
@@ -2390,6 +2332,41 @@ impl<E: Context, A: CodecFixedShared> authenticated::BackingRecovery for Recover
 
 impl<E: Context, A: CodecFixedShared> authenticated::Backing<E> for Journal<E, A> {
     type Recovery = Recovery<E, A>;
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        mut visit: impl FnMut(u64, &[u8], &()) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        // The visitor releases each record before the next one needs the buffer.
+        let mut scratch = Vec::new();
+        for mut state in self.0.reader().replay_states(range, buffer, read_options)? {
+            while state.pos < state.end_pos {
+                state.ensure_item().await?;
+
+                // Borrow whole records together. The replay stops at the range's last byte.
+                let items = state.replay.chunk().chunks_exact(A::SIZE);
+                let len = items.len() * A::SIZE;
+                if len > 0 {
+                    for item in items {
+                        visit(state.pos, item, &())?;
+                        state.pos += 1;
+                    }
+                    state.replay.advance(len);
+                    continue;
+                }
+
+                // Only records split across pages or live reads need a copy.
+                scratch.resize(A::SIZE, 0);
+                state.replay.copy_to_slice(&mut scratch);
+                visit(state.pos, &scratch, &())?;
+                state.pos += 1;
+            }
+        }
+        Ok(())
+    }
 
     async fn recover(
         context: E,
@@ -2541,10 +2518,11 @@ mod tests {
     use super::*;
     use crate::{
         journal::{
-            SYNC_READ_STACK_SIZE, authenticated,
-            contiguous::{
-                Contiguous as _,
-                tests::{assert_prune_target, replay_items, tear_page_rewrite},
+            SYNC_READ_STACK_SIZE,
+            authenticated::{self, Backing as _},
+            contiguous::tests::{
+                assert_prune_target, check_encoded_replay, check_replay_batches, replay_items,
+                tear_page_rewrite,
             },
         },
         utils::codec::View,
@@ -4630,25 +4608,9 @@ mod tests {
             // The digests cross 44-byte pages and the last blob still has buffered writes.
             for buffer in [1, Digest::SIZE, 100, 2048] {
                 for range in [0..total, 12..40, 20..21, 30..30, 70..total] {
-                    let mut next = range.start;
-                    let visited = journal
-                        .try_replay_encoded(
-                            range.clone(),
-                            NZUsize!(buffer),
-                            ReadOptions::DONT_CACHE,
-                            |pos, bytes, ()| {
-                                assert_eq!(pos, next);
-                                assert_eq!(bytes, test_digest(pos).as_ref());
-                                next += 1;
-                                Ok(())
-                            },
-                        )
-                        .await
-                        .unwrap();
-                    assert!(visited);
-                    assert_eq!(next, range.end);
-
-                    crate::journal::contiguous::tests::check_replay_batches(
+                    check_encoded_replay(&journal, range.clone(), NZUsize!(buffer), test_digest)
+                        .await;
+                    check_replay_batches(
                         &journal,
                         range,
                         buffer,
@@ -4662,7 +4624,8 @@ mod tests {
 
             // A synced tail is replayed through its sealed pages.
             let journal = journal.sync().await.unwrap();
-            crate::journal::contiguous::tests::check_replay_batches(
+            check_encoded_replay(&journal, 65..total, NZUsize!(100), test_digest).await;
+            check_replay_batches(
                 &journal,
                 65..total,
                 100,
@@ -4813,7 +4776,7 @@ mod tests {
                 // The encoded visitor must stop at the same failed fill.
                 let mut visited = 0;
                 let result = journal
-                    .try_replay_encoded(
+                    .replay_encoded(
                         0..ITEMS,
                         NZUsize!(buffer_pages * physical_page),
                         ReadOptions::DONT_CACHE,
@@ -4892,7 +4855,7 @@ mod tests {
                 // Encoded replay reaches the invalid bytes and stops on the visitor's error.
                 let mut next = 0;
                 let result = journal
-                    .try_replay_encoded(
+                    .replay_encoded(
                         0..ITEMS,
                         NZUsize!(2048),
                         ReadOptions::default(),

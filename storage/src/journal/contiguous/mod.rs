@@ -12,7 +12,6 @@
 //! recoverable.
 
 use super::Error;
-use commonware_codec::Read;
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
@@ -82,6 +81,41 @@ const fn blob_end_position(blob: u64, items_per_blob: u64, end: u64) -> u64 {
 
     // Earlier blobs have a representable natural boundary
     (blob + 1) * items_per_blob
+}
+
+/// Split a readable range into its nonempty runs of positions within each blob.
+///
+/// ```text
+/// 10 items per blob
+/// 7..23  ->  (0, 7..10)  (1, 10..20)  (2, 20..23)
+/// ```
+fn replay_ranges(
+    bounds: Range<u64>,
+    range: &Range<u64>,
+    items_per_blob: u64,
+) -> Result<impl Iterator<Item = (u64, Range<u64>)>, Error> {
+    // Check the endpoints before pruning, even for an empty range.
+    if range.start > range.end {
+        return Err(Error::ItemOutOfRange(range.start));
+    }
+    if range.end > bounds.end {
+        return Err(Error::ItemOutOfRange(range.end));
+    }
+    if range.start < bounds.start {
+        return Err(Error::ItemPruned(range.start));
+    }
+
+    // Clamp each run before advancing. The last blob can extend past u64::MAX.
+    let mut pos = range.start;
+    Ok(std::iter::from_fn(move || {
+        if pos == range.end {
+            return None;
+        }
+        let blob = position_to_blob(pos, items_per_blob);
+        let start = pos;
+        pos = blob_end_position(blob, items_per_blob, range.end);
+        Some((blob, start..pos))
+    }))
 }
 
 /// The batch decoded by one [BatchDecoder::next] call.
@@ -293,26 +327,6 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
-
-    /// Visit each item's stored encoding without its frame, in position order.
-    /// The visitor borrows the bytes and the journal's decoder settings for one call.
-    /// The bytes need not have passed the item's decoder.
-    ///
-    /// Returns `Ok(true)` after visiting every position in `range`, with the same bounds
-    /// and read policy as [Self::replay]. The first read or visitor error stops the scan.
-    /// A journal that cannot lend its encodings returns `Ok(false)` without visiting any.
-    fn try_replay_encoded(
-        &self,
-        _range: Range<u64>,
-        _buffer: NonZeroUsize,
-        _read_options: ReadOptions,
-        _visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), Error> + Send,
-    ) -> impl Future<Output = Result<bool, Error>> + Send
-    where
-        Self::Item: Read,
-    {
-        std::future::ready(Ok(false))
-    }
 }
 
 /// Items to append via [`Mutable::append_many`].

@@ -31,7 +31,10 @@ use crate::{
     journal::{
         Error, authenticated,
         durability::{Barrier, sync_handle},
-        frame::{Limited, decode_item, decode_length_prefix, encode_frame_into, read_frame_at},
+        frame::{
+            Limited, decode_item, decode_length_prefix, decompress, encode_frame_into,
+            read_frame_at,
+        },
     },
 };
 use bytes::{Bytes, BytesMut};
@@ -279,7 +282,8 @@ impl<B: RBlob, V: Codec> ReplayState<'_, B, V> {
     /// account for this position, so a missing or cut frame is corruption.
     #[inline]
     async fn read_header(&mut self) -> Result<(usize, u64), Error> {
-        // A short refill may still contain a complete header.
+        // Avoid polling a refill for every buffered header. A short refill can still hold
+        // a complete frame, but the offsets say there must be an item at this position.
         if self.replay.remaining() < MAX_U32_VARINT_SIZE
             && !self.replay.ensure(MAX_U32_VARINT_SIZE).await?
             && self.replay.remaining() == 0
@@ -290,7 +294,8 @@ impl<B: RBlob, V: Codec> ReplayState<'_, B, V> {
             )));
         }
 
-        // The prefix decoder can consume bytes even when it fails.
+        // Keep the initial byte count to classify a failed header read. The prefix decoder
+        // can consume bytes even when it fails.
         let remaining = self.replay.remaining();
         let (len, header) = self.replay.read_length().map_err(|err| {
             if self.replay.is_exhausted() || remaining < MAX_U32_VARINT_SIZE {
@@ -316,6 +321,44 @@ impl<B: RBlob, V: Codec> ReplayState<'_, B, V> {
             .and_then(|offset| offset.checked_add(len as u64))
             .ok_or(Error::OffsetOverflow)?;
         Ok((len, end))
+    }
+
+    /// Lend each stored payload without its length prefix.
+    async fn visit_frames(
+        mut self,
+        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        // Advance the replay cursor once for all complete frames in a page. A split
+        // header or payload stays at the cursor for the reader below.
+        while self.pos < self.end_pos {
+            let mut cursor = Copying(self.replay.chunk());
+            let mut used = 0;
+            while self.pos < self.end_pos && cursor.has_remaining() {
+                let Ok((len, header)) = decode_length_prefix(&mut cursor) else {
+                    break;
+                };
+                let Some(item) = cursor.chunk().get(..len) else {
+                    break;
+                };
+                visit(self.pos, item, &self.codec_config)?;
+                cursor.advance(len);
+                used += header + len;
+                self.pos += 1;
+            }
+            if used > 0 {
+                self.replay.advance(used);
+                self.offset += used as u64;
+                continue;
+            }
+
+            // Split frames use the same bounds and error checks as decoded replay.
+            let (len, end) = self.read_header().await?;
+            let payload = self.replay.copy_to_bytes(len);
+            visit(self.pos, &payload, &self.codec_config)?;
+            self.offset = end;
+            self.pos += 1;
+        }
+        Ok(())
     }
 }
 
@@ -821,90 +864,53 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         buffer: NonZeroUsize,
         read_options: ReadOptions,
     ) -> Result<Vec<ReplayState<'a, E::Blob, V>>, Error> {
-        let bounds = self.bounds();
-        if range.start > range.end || range.end > bounds.end {
-            return Err(Error::ItemOutOfRange(if range.start > range.end {
-                range.start
-            } else {
-                range.end
-            }));
-        }
-        if range.start < bounds.start {
-            return Err(Error::ItemPruned(range.start));
-        }
-
+        // The first blob may start at a nonzero data offset. Subsequent blobs start at byte 0.
+        let ranges = super::replay_ranges(self.bounds(), &range, self.items_per_blob.get())?;
         let mut states = Vec::new();
-        if range.start < range.end {
-            // The first blob may start at a nonzero data offset; subsequent blob states always
-            // start at byte offset 0.
-            let items_per_blob = self.items_per_blob.get();
-            let start_pos = range.start;
-            let start_blob = position_to_blob(start_pos, items_per_blob);
-            let end_blob = position_to_blob(range.end - 1, items_per_blob);
-            let start_offset = self.offsets.read(start_pos).await?;
+        for (blob, positions) in ranges {
+            let offset = if positions.start == range.start {
+                self.offsets.read(positions.start).await?
+            } else {
+                0
+            };
 
-            // The range's last frame ends where the next frame in its blob starts. A range that
-            // ends with its blob, or with the journal, has no such frame, and its last blob is
-            // replayed to the end.
-            let end_offset = match self.next_in_blob(range.end - 1) {
+            // The last frame ends where its successor starts. Only the final run can
+            // have a successor in the same blob. Otherwise replay to the blob's end.
+            let end = match self.next_in_blob(positions.end - 1) {
                 Some(next) => {
-                    // Within a blob, a consistent journal's offsets strictly increase with
-                    // position, so the range's frames in its last blob end past where they start.
-                    // Reject any other offset as corruption rather than replay an empty range and
-                    // report the data blob short.
-                    let end_offset = self.offsets.read(next).await?;
-                    let first = if start_blob == end_blob {
-                        start_offset
-                    } else {
-                        0
-                    };
-                    if end_offset <= first {
+                    // Reject inconsistent offsets here so an empty byte range cannot
+                    // make a nonempty run look like a short data blob.
+                    let end = self.offsets.read(next).await?;
+                    if end <= offset {
                         return Err(Error::Corruption(format!(
-                            "inconsistent offsets in blob {end_blob} at position {next}"
+                            "inconsistent offsets in blob {blob} at position {next}"
                         )));
                     }
-                    end_offset
+                    end
                 }
                 None => u64::MAX,
             };
 
-            for blob in start_blob..=end_blob {
-                let blob_handle = self
-                    .data
-                    .get(blob)
-                    .expect("positions in bounds map to a retained blob");
-                let offset = if blob == start_blob { start_offset } else { 0 };
-                let end = if blob == end_blob {
-                    end_offset
-                } else {
-                    u64::MAX
-                };
-
-                let first_pos = if blob == start_blob {
-                    start_pos
-                } else {
-                    blob_first_position(blob, items_per_blob)?
-                };
-                let end_pos = super::blob_end_position(blob, items_per_blob, range.end);
-
-                // Store codec settings in the state because the stream owns states across await
-                // points and cannot borrow `self`.
-                states.push(ReplayState::<E::Blob, V> {
-                    blob,
-                    replay: blob_handle.replay_range(offset..end, buffer, read_options)?,
-                    budget: buffer.get() as u64,
-                    pos: first_pos,
-                    end_pos,
-                    last_items: 0,
-                    last_bytes: 0,
-                    offset,
-                    codec_config: self.codec_config.clone(),
-                    compressed: self.compressed,
-                    _marker: PhantomData,
-                });
-            }
+            // Store codec settings in the state because the stream owns states across await
+            // points and cannot borrow `self`.
+            let blob_handle = self
+                .data
+                .get(blob)
+                .expect("positions in bounds map to a retained blob");
+            states.push(ReplayState {
+                blob,
+                replay: blob_handle.replay_range(offset..end, buffer, read_options)?,
+                budget: buffer.get() as u64,
+                pos: positions.start,
+                end_pos: positions.end,
+                last_items: 0,
+                last_bytes: 0,
+                offset,
+                codec_config: self.codec_config.clone(),
+                compressed: self.compressed,
+                _marker: PhantomData,
+            });
         }
-
         Ok(states)
     }
 
@@ -2955,56 +2961,6 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
 
         Ok(super::replay_stream_from_states(states))
     }
-
-    async fn try_replay_encoded(
-        &self,
-        range: Range<u64>,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
-    ) -> Result<bool, Error> {
-        if self.0.compression.is_some() {
-            return Ok(false);
-        }
-
-        // Advance the replay cursor once for all complete frames in a page. A split
-        // header or payload stays at the cursor for the reader below.
-        let reader = self.0.reader();
-        for mut state in reader.replay_states(range, buffer, read_options).await? {
-            while state.pos < state.end_pos {
-                let mut cursor = Copying(state.replay.chunk());
-                let mut used = 0;
-                while state.pos < state.end_pos && cursor.has_remaining() {
-                    let Ok((len, header)) = decode_length_prefix(&mut cursor) else {
-                        break;
-                    };
-                    let Some(item) = cursor.chunk().get(..len) else {
-                        break;
-                    };
-                    visit(state.pos, item, &state.codec_config)?;
-                    cursor.advance(len);
-                    used += header + len;
-                    state.pos += 1;
-                }
-                if used > 0 {
-                    state.replay.advance(used);
-                    state.offset += used as u64;
-                    continue;
-                }
-
-                // Split frames use the same bounds and error checks as decoded replay.
-                let (len, end) = state.read_header().await?;
-                visit(
-                    state.pos,
-                    &state.replay.copy_to_bytes(len),
-                    &state.codec_config,
-                )?;
-                state.offset = end;
-                state.pos += 1;
-            }
-        }
-        Ok(true)
-    }
 }
 
 impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
@@ -3106,6 +3062,28 @@ impl<E: Context, V: CodecShared> authenticated::BackingRecovery for Recovery<E, 
 
 impl<E: Context, V: CodecShared> authenticated::Backing<E> for Journal<E, V> {
     type Recovery = Recovery<E, V>;
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        // Choose how to lend each blob's payloads before visiting any of them.
+        let reader = self.0.reader();
+        for state in reader.replay_states(range, buffer, read_options).await? {
+            if state.compressed {
+                // Release each decompressed item before expanding the next one.
+                state
+                    .visit_frames(|pos, payload, cfg| visit(pos, &decompress(payload)?, cfg))
+                    .await?;
+            } else {
+                state.visit_frames(&mut visit).await?;
+            }
+        }
+        Ok(())
+    }
 
     async fn recover(
         context: E,
@@ -3277,10 +3255,12 @@ mod tests {
     use super::*;
     use crate::{
         journal::{
-            authenticated::{self, BackingRecovery as _},
+            authenticated::{self, Backing as _, BackingRecovery as _},
             contiguous::{
                 checkpoint::Checkpoint,
-                tests::{replay_items, run_contiguous_tests, tear_page_rewrite},
+                tests::{
+                    check_encoded_replay, replay_items, run_contiguous_tests, tear_page_rewrite,
+                },
             },
         },
         utils::codec::View,
@@ -7373,24 +7353,8 @@ mod tests {
                 }
                 assert!(stream.next().await.is_none(), "range {start}..{stop}");
 
-                // A declined scan must not have visited a prefix of the range.
-                let mut next = start;
-                let visited = journal
-                    .try_replay_encoded(
-                        start..stop,
-                        NZUsize!(64),
-                        ReadOptions::DONT_CACHE,
-                        |pos, bytes, ()| {
-                            assert_eq!(pos, next);
-                            assert_eq!(bytes, [pos as u8]);
-                            next += 1;
-                            Ok(())
-                        },
-                    )
-                    .await
-                    .unwrap();
-                assert_eq!(visited, journal.0.compression.is_none());
-                assert_eq!(next, if visited { stop } else { start });
+                // The visitor must see the same bytes even when the frames are compressed.
+                check_encoded_replay(journal, start..stop, NZUsize!(64), |pos| [pos as u8]).await;
             }
         }
     }
@@ -7438,7 +7402,7 @@ mod tests {
             assert!(stream.next().await.is_none());
             let mut visited = Vec::new();
             let result = journal
-                .try_replay_encoded(
+                .replay_encoded(
                     0..2,
                     NZUsize!(16),
                     ReadOptions::default(),
@@ -7453,12 +7417,13 @@ mod tests {
         });
     }
 
-    #[test]
-    fn encoded_replay_stops_at_visitor_error() {
+    #[rstest::rstest]
+    fn encoded_replay_stops_at_visitor_error(#[values(None, Some(3))] compression: Option<u8>) {
         deterministic::Runner::default().start(|context| async move {
-            // A 143-byte frame leaves one byte of its last 16-byte page for the
-            // next two-byte header.
-            let cfg = initialization_cfg("split-frames", 4);
+            // Without compression the first 143-byte frame leaves one byte of its last
+            // 16-byte page for the next two-byte header.
+            let mut cfg = initialization_cfg("split-frames", 4);
+            cfg.compression = compression;
             let mut journal = Journal::init(context, cfg).await.unwrap();
             for i in 0..3u8 {
                 (journal, _) = journal.append(&FixedBytes::new([i; 141])).await.unwrap();
@@ -7468,7 +7433,7 @@ mod tests {
             // The callback sees complete payloads and can stop before the third.
             let mut next = 0;
             let result = journal
-                .try_replay_encoded(
+                .replay_encoded(
                     0..3,
                     NZUsize!(16),
                     ReadOptions::default(),

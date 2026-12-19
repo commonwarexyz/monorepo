@@ -23,7 +23,7 @@ use crate::{
     },
     merkle::{self, Family, Location, Position, Readable, batch, hasher::Hasher, mem::Mem},
 };
-use commonware_codec::{Encode, EncodeShared};
+use commonware_codec::{Encode, EncodeShared, Write as _};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -359,7 +359,6 @@ impl ChunkPlan {
             height: self.height,
             min_height: self.min_height,
             hasher,
-            encoded: Vec::new(),
             buffer: batch::LeafBuffer::new(),
         }
     }
@@ -373,21 +372,17 @@ pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     min_height: u32,
     hasher: H,
     leaves: Vec<H::Digest>,
-    encoded: Vec<u8>,
     buffer: batch::LeafBuffer<F, H::Digest>,
 }
 
 impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
-    /// Hash the chunk's next operation into its leaf.
-    pub(crate) fn push(&mut self, item: &impl Encode) {
-        let mut encoded = core::mem::take(&mut self.encoded);
-        encoded.clear();
-        item.write(&mut encoded);
-        self.push_encoded(&encoded);
-        self.encoded = encoded;
+    /// The journal positions this chunk must hash, in order.
+    pub(crate) fn range(&self) -> Range<u64> {
+        self.chunk.clone()
     }
 
-    /// The leaf's position enters the hash. Its index selects the output slot.
+    /// Hash the next operation's encoding into its leaf. The position enters the hash,
+    /// and the index selects the output slot.
     #[inline(always)]
     pub(crate) fn push_encoded(&mut self, encoded: &[u8]) {
         let index = self.leaves.len();
@@ -821,13 +816,13 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
                 journal: journal.clone(),
                 _released: released.clone(),
             };
-            let chunk_hasher = plan.hasher(chunk.clone(), hasher.clone());
+            let chunk_hasher = plan.hasher(chunk, hasher.clone());
 
             // A chunk hashes 2^height operations, too long to share a runtime worker.
             let task = context
                 .child("replay_chunk")
                 .dedicated()
-                .spawn(move |_| Self::hash_chunk(task_journal, chunk, chunk_hasher, buffer));
+                .spawn(move |_| Self::hash_chunk(task_journal, chunk_hasher, buffer));
             pending.push_back(task.abort_on_drop());
             true
         };
@@ -867,11 +862,10 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         Ok(self)
     }
 
-    /// Read the operations in `chunk` from `task_journal`'s journal and hash them with `hasher`.
+    /// Replay the operations in the hasher's range from `task_journal`.
     /// `task_journal` is taken whole, so its `released` sender lives until its journal is dropped.
     async fn hash_chunk<C, H>(
         task_journal: TaskJournal<C>,
-        chunk: Range<u64>,
         mut hasher: ChunkHasher<F, H>,
         buffer: NonZeroUsize,
     ) -> Result<Chunk<F, D>, super::Error<F>>
@@ -879,14 +873,20 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         C: Contiguous<Item: EncodeShared>,
         H: Hasher<F, Digest = D>,
     {
+        // The task reads its range once, so the pages need no cache space.
         let stream = task_journal
             .journal
-            .replay(chunk, buffer, ReadOptions::DONT_CACHE)
+            .replay(hasher.range(), buffer, ReadOptions::DONT_CACHE)
             .await?;
         pin_mut!(stream);
+
+        // Reuse one buffer to re-encode each operation for the hasher.
+        let mut encoded = Vec::new();
         while let Some(batch) = stream.next().await {
             for item in batch?.items {
-                hasher.push(&item);
+                encoded.clear();
+                item.write(&mut encoded);
+                hasher.push_encoded(&encoded);
             }
         }
         Ok(hasher.finish()?)
@@ -2005,15 +2005,14 @@ mod tests {
                     Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold)),
                 );
 
-                // Alternate decoded and encoded operations in each chunk.
+                // Reuse the encoding buffer while earlier leaves still await their group.
+                let mut encoded = Vec::new();
                 for (i, loc) in chunk.enumerate() {
                     let item = vec![loc as u8; lengths[i % lengths.len()]];
-                    if i % 2 == 0 {
-                        grouped.push(&item);
-                    } else {
-                        grouped.push_encoded(&item.encode());
-                    }
-                    scalar.push(&item);
+                    encoded.clear();
+                    item.write(&mut encoded);
+                    grouped.push_encoded(&encoded);
+                    scalar.push_encoded(&item.encode());
                 }
 
                 // Partial chunks return leaves. Whole subtrees keep rows and low peaks.
@@ -2083,7 +2082,7 @@ mod tests {
         for chunk in [16..32, 32..40] {
             let mut chunk_hasher = plan.hasher::<F, _>(chunk.clone(), hasher.clone());
             for loc in chunk {
-                chunk_hasher.push(&loc);
+                chunk_hasher.push_encoded(&loc.encode());
             }
             let chunk = chunk_hasher.finish().unwrap();
             let tree =

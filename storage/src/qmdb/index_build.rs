@@ -16,16 +16,16 @@ use crate::{
     },
     journal::{
         Error as JournalError,
-        authenticated::{Chunk, ChunkHasher, LeafSink},
-        contiguous::Contiguous,
+        authenticated::{Backing, Chunk, ChunkHasher, LeafSink},
+        contiguous::{Batch, Contiguous},
     },
-    merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
+    merkle::{Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
         any::operation::{Operation as AnyOperation, OperationCodec, Update},
         operation::Operation,
     },
 };
-use commonware_codec::{Copying, Encode};
+use commonware_codec::Copying;
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -36,7 +36,7 @@ use core::{
     ops::Range,
     sync::atomic::{AtomicUsize, Ordering},
 };
-use futures::{StreamExt as _, pin_mut, stream::FuturesUnordered};
+use futures::{Stream, StreamExt as _, pin_mut, stream::FuturesUnordered};
 use std::{collections::BTreeMap, sync::Arc};
 
 /// Operations per chunk of the log that a build task replays at a time, unless the journal
@@ -686,89 +686,15 @@ impl<R> Buckets<R> {
     }
 }
 
-/// What a build's decoder does with each operation of its chunk besides routing it.
-trait ChunkVisitor<F: Family, Item>: Send + 'static {
-    /// The chunk's result, passed on in position order once the chunk is routed.
+/// A build routes keyed operations at or above the floor. A hashing build also
+/// replays earlier operations from the journal's boundary to rebuild the root.
+trait Scan<F: Family, E, C: Contiguous>: Send + Sync {
+    /// Work owned by one decoder.
+    type Work: Send + 'static;
+    /// The result passed on in position order after routing.
     type Output: Send + 'static;
 
-    /// See the chunk's next operation, in position order.
-    fn visit(&mut self, item: &Item);
-
-    /// Visit a whole chunk from its encodings, or return false to request decoded items.
-    fn try_visit_encoded<C: Contiguous<Item = Item>>(
-        &mut self,
-        _log: &C,
-        _chunk: Range<u64>,
-        _buffer: NonZeroUsize,
-        _floor: u64,
-        _push: impl FnMut(u64, &[u8], bool) + Send,
-    ) -> impl Future<Output = Result<bool, JournalError>> + Send {
-        std::future::ready(Ok(false))
-    }
-
-    /// The chunk's result, once every operation in it has been visited.
-    fn finish(self) -> Result<Self::Output, merkle::Error<F>>;
-}
-
-impl<F: Family, Item> ChunkVisitor<F, Item> for () {
-    type Output = ();
-
-    fn visit(&mut self, _: &Item) {}
-
-    fn finish(self) -> Result<(), merkle::Error<F>> {
-        Ok(())
-    }
-}
-
-impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> ChunkVisitor<F, AnyOperation<F, U>>
-    for ChunkHasher<F, H>
-where
-    U::ValueEncoding: OperationCodec<F, U>,
-    AnyOperation<F, U>: Encode,
-{
-    type Output = Chunk<F, H::Digest>;
-
-    fn visit(&mut self, item: &AnyOperation<F, U>) {
-        Self::push(self, item);
-    }
-
-    async fn try_visit_encoded<C: Contiguous<Item = AnyOperation<F, U>>>(
-        &mut self,
-        log: &C,
-        chunk: Range<u64>,
-        buffer: NonZeroUsize,
-        floor: u64,
-        mut push: impl FnMut(u64, &[u8], bool) + Send,
-    ) -> Result<bool, JournalError> {
-        // Every operation contributes to the root. Only keys at or above the floor
-        // contribute to the index.
-        log.try_replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes, cfg| {
-            self.push_encoded(bytes);
-            if loc < floor {
-                return Ok(());
-            }
-
-            // A key's index bytes can differ from its journal encoding.
-            if let Some((key, is_delete)) = U::ValueEncoding::read_key(&mut Copying(bytes), cfg)? {
-                push(loc, key.as_ref(), is_delete);
-            }
-            Ok(())
-        })
-        .await
-    }
-
-    fn finish(self) -> Result<Self::Output, merkle::Error<F>> {
-        Self::finish(self)
-    }
-}
-
-/// The operations a build decodes, and what its decoders do with them besides routing those at
-/// or after the floor. They do nothing more, or hash them for the journal's Merkle structure.
-trait Scan<F: Family, Item>: Send + Sync {
-    type Visitor: ChunkVisitor<F, Item>;
-
-    /// The chunks to decode, in position order, for a build from `floor` to `end` on `tasks`
-    /// tasks.
+    /// The chunks to replay in position order for a build from `floor` to `end` on `tasks` tasks.
     fn chunks(
         &self,
         floor: u64,
@@ -776,22 +702,29 @@ trait Scan<F: Family, Item>: Send + Sync {
         tasks: usize,
     ) -> impl Iterator<Item = Range<u64>> + Send + 'static;
 
-    /// The visitor of `chunk`, one of [Self::chunks], that its decoder calls.
-    fn visitor(&self, chunk: Range<u64>) -> Self::Visitor;
+    /// Allocate per-chunk state only when a decoder is ready for it.
+    fn prepare(&self, chunk: Range<u64>) -> Self::Work;
+
+    /// Replay one chunk and route each keyed operation at or above `floor`.
+    fn replay(
+        work: Self::Work,
+        log: &C,
+        buffer: NonZeroUsize,
+        floor: u64,
+        push: impl FnMut(u64, &[u8], bool) + Send,
+    ) -> impl Future<Output = Result<Self::Output, Error<F>>> + Send;
 
     /// Pass a routed chunk's result on. Chunks are passed on in position order. Returns false to
     /// stop the build.
-    fn send(
-        &self,
-        output: <Self::Visitor as ChunkVisitor<F, Item>>::Output,
-    ) -> impl Future<Output = bool> + Send;
+    fn send(&self, output: Self::Output) -> impl Future<Output = bool> + Send;
 }
 
 /// A build that only routes, decoding from the floor.
 struct IndexOnly;
 
-impl<F: Family, Item> Scan<F, Item> for IndexOnly {
-    type Visitor = ();
+impl<F: Family, E, C: Contiguous<Item: Operation<F>>> Scan<F, E, C> for IndexOnly {
+    type Work = Range<u64>;
+    type Output = ();
 
     // Chunks exist to spread the replay over tasks. A replay reads ahead of the operations it
     // yields, so a build on one task replays the range as one chunk and reads none of it twice.
@@ -812,7 +745,21 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
         })
     }
 
-    fn visitor(&self, _: Range<u64>) {}
+    fn prepare(&self, chunk: Range<u64>) -> Self::Work {
+        chunk
+    }
+
+    async fn replay(
+        chunk: Self::Work,
+        log: &C,
+        buffer: NonZeroUsize,
+        floor: u64,
+        push: impl FnMut(u64, &[u8], bool) + Send,
+    ) -> Result<(), Error<F>> {
+        // The index pass reads each operation once, so its pages need no cache space.
+        let stream = log.replay(chunk, buffer, ReadOptions::DONT_CACHE).await?;
+        route_decoded(stream, floor, push).await
+    }
 
     async fn send(&self, _: ()) -> bool {
         true
@@ -820,13 +767,17 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> Scan<F, AnyOperation<F, U>>
-    for LeafSink<F, H>
+impl<F, E, C, H, U> Scan<F, E, C> for LeafSink<F, H>
 where
+    F: Family,
+    E: crate::Context,
+    C: Backing<E, Item = AnyOperation<F, U>>,
+    H: MerkleHasher<F> + 'static,
+    U: Update,
     U::ValueEncoding: OperationCodec<F, U>,
-    AnyOperation<F, U>: Encode,
 {
-    type Visitor = ChunkHasher<F, H>;
+    type Work = ChunkHasher<F, H>;
+    type Output = Chunk<F, H::Digest>;
 
     // Starts at the journal's pruning boundary, which initialization keeps at or before the floor.
     fn chunks(
@@ -838,36 +789,84 @@ where
         Self::chunks(self)
     }
 
-    fn visitor(&self, chunk: Range<u64>) -> ChunkHasher<F, H> {
+    fn prepare(&self, chunk: Range<u64>) -> Self::Work {
         self.chunk_hasher(chunk)
     }
 
-    async fn send(&self, chunk: Chunk<F, H::Digest>) -> bool {
+    async fn replay(
+        mut hasher: Self::Work,
+        log: &C,
+        buffer: NonZeroUsize,
+        floor: u64,
+        mut push: impl FnMut(u64, &[u8], bool) + Send,
+    ) -> Result<Self::Output, Error<F>> {
+        // Every operation contributes to the root. Only keys at or above the floor
+        // contribute to the index.
+        log.replay_encoded(
+            hasher.range(),
+            buffer,
+            ReadOptions::DONT_CACHE,
+            |loc, bytes, cfg| {
+                hasher.push_encoded(bytes);
+                if loc >= floor
+                    && let Some((key, delete)) =
+                        U::ValueEncoding::read_key(&mut Copying(bytes), cfg)?
+                {
+                    push(loc, key.as_ref(), delete);
+                }
+                Ok(())
+            },
+        )
+        .await?;
+        Ok(hasher.finish()?)
+    }
+
+    async fn send(&self, chunk: Self::Output) -> bool {
         Self::send(self, chunk).await
     }
 }
 
-/// Replay `chunk` of the log, appending the record of every keyed operation at or after the floor
-/// to the bucket that owns its key. `visitor` sees every replayed operation, including those
-/// before the floor.
-async fn route<F, C, R, V>(
+/// Route the keyed operations at or above the floor from a decoded replay.
+async fn route_decoded<F: Family, O: Operation<F>>(
+    stream: impl Stream<Item = Result<Batch<O>, JournalError>> + Send,
+    floor: u64,
+    mut push: impl FnMut(u64, &[u8], bool) + Send,
+) -> Result<(), Error<F>> {
+    pin_mut!(stream);
+    while let Some(batch) = stream.next().await {
+        let batch = batch?;
+
+        // Borrow each operation in place so it need not move out of its batch.
+        for (loc, op) in (batch.start..).zip(&batch.items) {
+            if loc >= floor
+                && let Some(key) = op.key()
+            {
+                debug_assert_eq!(op.is_update(), !op.is_delete());
+                push(loc, key.as_ref(), op.is_delete());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Route the records of one chunk to the buckets that own their keys.
+async fn route<F, E, C, R, S>(
     log: &C,
-    chunk: Range<u64>,
+    work: S::Work,
     init_buffer: NonZeroUsize,
     buckets: &Buckets<R>,
-    visitor: &mut V,
-) -> Result<(), Error<F>>
+) -> Result<S::Output, Error<F>>
 where
     F: Family,
-    C: Contiguous<Item: Operation<F>>,
+    C: Contiguous,
     R: Send,
-    V: ChunkVisitor<F, C::Item>,
+    S: Scan<F, E, C>,
 {
+    // Both paths route the bytes a lookup probes the index with. A key's index bytes
+    // can differ from its journal encoding.
     let layout = buckets.layout;
     let mut staged = buckets.stage();
-
-    // Both paths route the bytes a lookup probes the index with.
-    let mut push = |loc, key: &[u8], delete| {
+    let push = |loc, key: &[u8], delete| {
         let bucket = (layout.partition_of)(key) / layout.per_bucket;
         let stage = &mut staged[bucket];
         stage.push(layout, key, layout.tag(loc, delete));
@@ -875,29 +874,7 @@ where
             buckets.append(bucket, stage);
         }
     };
-
-    // Init reads each operation once, so neither path needs to cache the replayed pages.
-    if !visitor
-        .try_visit_encoded(log, chunk.clone(), init_buffer, layout.floor, &mut push)
-        .await?
-    {
-        let stream = log
-            .replay(chunk, init_buffer, ReadOptions::DONT_CACHE)
-            .await?;
-        pin_mut!(stream);
-        while let Some(batch) = stream.next().await {
-            let batch = batch?;
-            for (loc, op) in (batch.start..).zip(&batch.items) {
-                visitor.visit(op);
-                if loc >= layout.floor
-                    && let Some(key) = op.key()
-                {
-                    debug_assert_eq!(op.is_update(), !op.is_delete());
-                    push(loc, key.as_ref(), op.is_delete());
-                }
-            }
-        }
-    }
+    let output = S::replay(work, log, init_buffer, layout.floor, push).await?;
 
     // Flush the last partial stage of each bucket.
     for (bucket, stage) in staged.iter_mut().enumerate() {
@@ -906,7 +883,7 @@ where
         }
     }
     buckets.unstage(staged);
-    Ok(())
+    Ok(output)
 }
 
 /// The tasks of a build that are still running. Dropping them aborts each one.
@@ -969,16 +946,16 @@ where
     E: Spawner + crate::Context,
     C: Contiguous<Item: Operation<F>> + 'static,
     R: Send + 'static,
-    S: Scan<F, C::Item>,
+    S: Scan<F, E, C>,
 {
     // A decoder beyond the number of chunks would have nothing to replay.
     let chunks: Vec<_> = scan.chunks(floor, end, tasks).collect();
     let decoders = tasks.min(chunks.len());
     if decoders <= 1 {
         for chunk in chunks {
-            let mut visitor = scan.visitor(chunk.clone());
-            route(&**log, chunk, init_buffer, buckets, &mut visitor).await?;
-            if !scan.send(visitor.finish()?).await {
+            let work = scan.prepare(chunk);
+            let output = route::<F, E, C, R, S>(log, work, init_buffer, buckets).await?;
+            if !scan.send(output).await {
                 return Ok(false);
             }
         }
@@ -1000,15 +977,16 @@ where
                 let Some((index, chunk)) = chunks.next() else {
                     break;
                 };
-                let mut visitor = scan.visitor(chunk.clone());
+                let work = scan.prepare(chunk);
                 let (log, buckets) = (log.clone(), buckets.clone());
                 let decoder =
                     context
                         .child("index_decoder")
                         .dedicated()
                         .spawn(move |_| async move {
-                            route(&*log, chunk, init_buffer, &buckets, &mut visitor).await?;
-                            Ok::<_, Error<F>>((index, visitor.finish()?))
+                            let output =
+                                route::<F, E, C, R, S>(&log, work, init_buffer, &buckets).await?;
+                            Ok::<_, Error<F>>((index, output))
                         });
                 running.0.push(decoder);
                 started += 1;
@@ -1121,7 +1099,7 @@ where
     E: Spawner + crate::Context,
     C: Contiguous<Item: Operation<F>> + 'static,
     I: Partitioned + Index<Value = Location<F>>,
-    S: Scan<F, C::Item>,
+    S: Scan<F, E, C>,
 {
     let floor = *inactivity_floor_loc;
     let end = log.bounds().end;
@@ -1310,8 +1288,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
         E: Spawner + crate::Context,
         U: Update,
         U::ValueEncoding: OperationCodec<F, U>,
-        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
-        AnyOperation<F, U>: Encode,
+        C: Backing<E, Item = AnyOperation<F, U>> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1335,7 +1312,6 @@ mod tests {
     use super::*;
     use crate::{
         index::{Factory, ordered, partitioned, unordered},
-        journal::contiguous::Batch,
         merkle::mmr,
         qmdb::operation::{Committable, Key},
         translator::{EightCap, OneCap},
@@ -1345,7 +1321,7 @@ mod tests {
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{borrow::Borrow, ops::Range, time::Duration};
     use futures::{
-        Stream,
+        TryStreamExt as _,
         future::{pending, ready},
         stream,
     };
@@ -1518,23 +1494,8 @@ mod tests {
         log
     }
 
-    /// The chunks a scan passed on, each with the number of operations its visitor saw.
+    /// The chunks a scan passed on, each with the number of operations it visited.
     type Passed = Arc<Mutex<Vec<(Range<u64>, u64)>>>;
-
-    /// Counts the operations of a chunk.
-    struct Counter(Range<u64>, u64);
-
-    impl<K> ChunkVisitor<mmr::Family, TestOp<K>> for Counter {
-        type Output = (Range<u64>, u64);
-
-        fn visit(&mut self, _: &TestOp<K>) {
-            self.1 += 1;
-        }
-
-        fn finish(self) -> Result<Self::Output, merkle::Error<mmr::Family>> {
-            Ok((self.0, self.1))
-        }
-    }
 
     /// A scan of the whole log in chunks of uneven sizes, as a journal that hashes them chooses
     /// its own. Records each chunk passed on and stops the build at the `limit`th.
@@ -1544,8 +1505,9 @@ mod tests {
         limit: usize,
     }
 
-    impl<K: Key> Scan<mmr::Family, TestOp<K>> for Recorder {
-        type Visitor = Counter;
+    impl<K: Key> Scan<mmr::Family, deterministic::Context, MemoryLog<K>> for Recorder {
+        type Work = Range<u64>;
+        type Output = (Range<u64>, u64);
 
         fn chunks(
             &self,
@@ -1566,8 +1528,25 @@ mod tests {
                 })
         }
 
-        fn visitor(&self, chunk: Range<u64>) -> Counter {
-            Counter(chunk, 0)
+        fn prepare(&self, chunk: Range<u64>) -> Self::Work {
+            chunk
+        }
+
+        async fn replay(
+            chunk: Self::Work,
+            log: &MemoryLog<K>,
+            buffer: NonZeroUsize,
+            floor: u64,
+            push: impl FnMut(u64, &[u8], bool) + Send,
+        ) -> Result<Self::Output, Error<mmr::Family>> {
+            // Count the operations the router consumes, including those below the floor.
+            let stream = log
+                .replay(chunk.clone(), buffer, ReadOptions::DONT_CACHE)
+                .await?;
+            let mut count = 0;
+            let stream = stream.inspect_ok(|batch| count += batch.items.len() as u64);
+            route_decoded(stream, floor, push).await?;
+            Ok((chunk, count))
         }
 
         async fn send(&self, output: (Range<u64>, u64)) -> bool {
