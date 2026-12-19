@@ -15,6 +15,13 @@ use crate::{
         AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
     },
 };
+#[commonware_macros::stability(ALPHA)]
+use crate::{
+    Digest,
+    certificate::{
+        Aggregator, Claim, list_signatures, listed_codec_config, max_listed_size, verify_listed,
+    },
+};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -286,6 +293,65 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Only use this when decoding data from trusted local storage, not adversarial inputs.
     pub const fn certificate_codec_config_unbounded() -> <Certificate<K::Signature> as Read>::Cfg {
         u32::MAX as usize
+    }
+
+    /// Lists the signatures of attestations over any subjects, in input order.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn aggregate<'a, S, I>(
+        &self,
+        attestations: NonEmpty<I>,
+    ) -> Result<Vec<Lazy<K::Signature>>, AssemblyError>
+    where
+        S: Scheme<Signature = K::Signature>,
+        I: Iterator<Item = &'a Attestation<S>>,
+    {
+        list_signatures(self.participants.keys(), attestations)
+    }
+
+    /// Verifies attestations and aggregates over any subjects one signature at a time, and returns
+    /// one verdict per claim.
+    ///
+    /// Listed signatures equal to their term's known attestation are not verified again.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn verify_aggregates<'a, S, D>(
+        &self,
+        claims: &[Claim<'_, 'a, S, D>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        S: Aggregator<Signature = K::Signature, Aggregate = Vec<Lazy<K::Signature>>>,
+        S::Subject<'a, D>: Subject<Namespace = N>,
+        D: Digest,
+    {
+        strategy.map_collect_vec(claims, |claim| {
+            verify_listed(
+                self.participants.keys(),
+                claim,
+                |signer, subject, signature| {
+                    self.participants
+                        .value(signer.into())
+                        .is_some_and(|public_key| {
+                            public_key.verify(
+                                subject.namespace(&self.namespace),
+                                &subject.message(),
+                                signature,
+                            )
+                        })
+                },
+            )
+        })
+    }
+
+    /// Returns the maximum encoded size of an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn max_aggregate_size(terms: u32) -> usize {
+        max_listed_size(terms, <K::Signature as FixedSize>::SIZE)
+    }
+
+    /// Returns the configuration that decodes an aggregate over at most `terms` terms.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn aggregate_codec_config(terms: u32) -> <Vec<Lazy<K::Signature>> as Read>::Cfg {
+        listed_codec_config(terms)
     }
 }
 
@@ -607,96 +673,17 @@ impl<S: Signature> Read for Certificate<S> {
 #[doc(hidden)]
 #[macro_export]
 macro_rules! impl_certificate_individual {
-    (
-        batch,
-        $name:literal,
-        $subject:ty,
-        $namespace:ty,
-        $faults:ty,
-        $private_key:ty
-        $(, $param:ident: $bound:path)?
-    ) => {
-        $crate::impl_certificate_individual!(
-            @impl batch;
-            $name,
-            $subject,
-            $namespace,
-            $faults,
-            $private_key
-            $(, $param: $bound)?
-        );
+    ($name:literal, $($args:tt)*) => {
+        $crate::impl_certificate_individual!(single, $name, $($args)*);
+    };
+    (@mode single, single { $($single:tt)* } batch { $($batch:tt)* }) => {
+        $($single)*
+    };
+    (@mode batch, single { $($single:tt)* } batch { $($batch:tt)* }) => {
+        $($batch)*
     };
     (
-        $name:literal,
-        $subject:ty,
-        $namespace:ty,
-        $faults:ty,
-        $private_key:ty
-        $(, $param:ident: $bound:path)?
-    ) => {
-        $crate::impl_certificate_individual!(
-            @impl single;
-            $name,
-            $subject,
-            $namespace,
-            $faults,
-            $private_key
-            $(, $param: $bound)?
-        );
-    };
-    (@verify_certificate single, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {{
-        let _ = $strategy;
-        $self
-            .generic
-            .verify_certificate::<Self, _>($rng, $subject, $certificate)
-    }};
-    (@verify_certificate batch, $self:ident, $rng:ident, $subject:ident, $certificate:ident, $strategy:ident) => {
-        $self.generic.verify_certificate_batch::<Self, _>(
-            $rng,
-            $subject,
-            $certificate,
-            $strategy,
-        )
-    };
-    (@verify_certificates single) => {};
-    (@verify_certificates batch) => {
-        fn verify_certificates<'a, R, D>(
-            &self,
-            rng: &mut R,
-            certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
-            strategy: &impl commonware_parallel::Strategy,
-        ) -> $crate::certificate::__private::Vec<bool>
-        where
-            R: rand_core::CryptoRng,
-            D: $crate::Digest,
-        {
-            $crate::certificate::bisect(certificates, |range| {
-                let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
-                    .expect("bisection ranges are non-empty");
-                self.generic
-                    .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)
-            })
-        }
-    };
-    (@verify_attestations single, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {{
-        let _ = $strategy;
-        $self
-            .generic
-            .verify_attestations($rng, $subject, $attestations)
-    }};
-    (@verify_attestations batch, $self:ident, $rng:ident, $subject:ident, $attestations:ident, $strategy:ident) => {
-        $self
-            .generic
-            .verify_attestations_batch($rng, $subject, $attestations, $strategy)
-    };
-    (@is_batchable single) => {
-        false
-    };
-    (@is_batchable batch) => {
-        true
-    };
-    (
-        @impl $mode:ident;
+        $mode:ident,
         $name:literal,
         $subject:ty,
         $namespace:ty,
@@ -850,11 +837,42 @@ macro_rules! impl_certificate_individual {
                 D: $crate::Digest,
             {
                 $crate::impl_certificate_individual!(
-                    @verify_certificate $mode, self, rng, subject, certificate, strategy
+                    @mode $mode,
+                    single {{
+                        let _ = strategy;
+                        self.generic.verify_certificate::<Self, _>(rng, subject, certificate)
+                    }}
+                    batch {
+                        self.generic
+                            .verify_certificate_batch::<Self, _>(rng, subject, certificate, strategy)
+                    }
                 )
             }
 
-            $crate::impl_certificate_individual!(@verify_certificates $mode);
+            $crate::impl_certificate_individual!(
+                @mode $mode,
+                single {}
+                batch {
+                    fn verify_certificates<'a, R, D>(
+                        &self,
+                        rng: &mut R,
+                        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+                        strategy: &impl commonware_parallel::Strategy,
+                    ) -> $crate::certificate::__private::Vec<bool>
+                    where
+                        R: rand_core::CryptoRng,
+                        D: $crate::Digest,
+                    {
+                        $crate::certificate::bisect(certificates, |range| {
+                            let range =
+                                commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
+                                    .expect("bisection ranges are non-empty");
+                            self.generic
+                                .verify_certificates_batch::<Self, _, _, _>(rng, range, strategy)
+                        })
+                    }
+                }
+            );
 
             fn max_certificate_size(participants: u32) -> usize {
                 $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_certificate_size(participants)
@@ -924,7 +942,15 @@ macro_rules! impl_certificate_individual {
                 I: IntoIterator<Item = $crate::certificate::Attestation<Self>>,
             {
                 $crate::impl_certificate_individual!(
-                    @verify_attestations $mode, self, rng, subject, attestations, strategy
+                    @mode $mode,
+                    single {{
+                        let _ = strategy;
+                        self.generic.verify_attestations(rng, subject, attestations)
+                    }}
+                    batch {
+                        self.generic
+                            .verify_attestations_batch(rng, subject, attestations, strategy)
+                    }
                 )
             }
 
@@ -964,7 +990,50 @@ macro_rules! impl_certificate_individual {
             }
 
             fn is_batchable() -> bool {
-                $crate::impl_certificate_individual!(@is_batchable $mode)
+                $crate::impl_certificate_individual!(@mode $mode, single { false } batch { true })
+            }
+        }
+
+        $crate::cfg_aggregator! {
+            impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Aggregator
+                for Scheme<N $(, $param)?>
+            {
+                type Aggregate = $crate::certificate::__private::Vec<
+                    commonware_codec::types::lazy::Lazy<<$private_key as $crate::Signer>::Signature>,
+                >;
+
+                fn aggregate<'a, I>(
+                    &self,
+                    attestations: commonware_utils::iter::NonEmpty<I>,
+                ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+                where
+                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+                {
+                    self.generic.aggregate::<Self, _>(attestations)
+                }
+
+                fn verify_aggregates<R, D>(
+                    &self,
+                    _rng: &mut R,
+                    claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
+                    strategy: &impl commonware_parallel::Strategy,
+                ) -> $crate::certificate::__private::Vec<bool>
+                where
+                    R: rand_core::CryptoRng,
+                    D: $crate::Digest,
+                {
+                    self.generic.verify_aggregates(claims, strategy)
+                }
+
+                fn max_aggregate_size(terms: u32) -> usize {
+                    $crate::certificate::individual::Generic::<N, $private_key, $namespace>::max_aggregate_size(terms)
+                }
+
+                fn aggregate_codec_config(
+                    terms: u32,
+                ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                    $crate::certificate::individual::Generic::<N, $private_key, $namespace>::aggregate_codec_config(terms)
+                }
             }
         }
     };
@@ -2121,6 +2190,84 @@ macro_rules! certificate_tests {
                 &certificate,
                 &Sequential,
             ));
+        }
+
+        $crate::cfg_aggregator! {
+            mod aggregation {
+                use super::*;
+
+                fn indexed_subject(index: usize) -> TestSubject {
+                    TestSubject {
+                        message: Bytes::from(format!("subject {index}")),
+                    }
+                }
+
+                #[test]
+                fn test_aggregator_suite() {
+                    let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
+                    $crate::certificate::mocks::Suite {
+                        schemes: &schemes,
+                        verifier: &verifier,
+                        subject: indexed_subject,
+                    }
+                    .run();
+                }
+
+                /// A malformed listed signature fails its aggregate, whether or not its term is known.
+                #[test]
+                fn test_aggregate_rejects_malformed_listed_signature() {
+                    use $crate::certificate::{Aggregator, Claim, Term};
+
+                    let mut rng = test_rng();
+                    let (schemes, verifier) = setup_signers(&mut rng, 4);
+                    let attestations: Vec<_> = schemes
+                        .iter()
+                        .enumerate()
+                        .map(|(i, scheme)| scheme.sign::<Sha256Digest>(indexed_subject(i)).unwrap())
+                        .collect();
+                    let mut terms: Vec<Term<'_, TestScheme, Sha256Digest>> = attestations
+                        .iter()
+                        .enumerate()
+                        .map(|(i, attestation)| Term {
+                            signer: attestation.signer,
+                            subject: indexed_subject(i),
+                            known: None,
+                        })
+                        .collect();
+                    let mut aggregate = verifier.aggregate(non_empty![@&attestations]).unwrap();
+                    let verify = |rng: &mut _,
+                                  terms: &[Term<'_, TestScheme, Sha256Digest>],
+                                  aggregate: &<TestScheme as Aggregator>::Aggregate| {
+                        verifier.verify_aggregates(rng, &[Claim::Aggregate { terms, aggregate }], &Sequential)
+                            [0]
+                    };
+                    assert!(verify(&mut rng, &terms, &aggregate));
+
+                    aggregate[1] = $crate::certificate::mocks::malformed::<TestScheme>();
+                    assert!(!verify(&mut rng, &terms, &aggregate));
+
+                    // A wrong signature followed by a malformed one fails only its own claim.
+                    let mut partial = aggregate.clone();
+                    partial[0] = attestations[1].signature.clone();
+                    let claims = [
+                        Claim::Aggregate {
+                            terms: &terms,
+                            aggregate: &partial,
+                        },
+                        Claim::Attestation {
+                            subject: indexed_subject(2),
+                            attestation: &attestations[2],
+                        },
+                    ];
+                    assert_eq!(
+                        verifier.verify_aggregates(&mut rng, &claims, &Sequential),
+                        [false, true]
+                    );
+
+                    terms[1].known = Some(&attestations[1]);
+                    assert!(!verify(&mut rng, &terms, &aggregate));
+                }
+            }
         }
     };
 }

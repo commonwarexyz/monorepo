@@ -64,6 +64,12 @@
 //! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
 //! exposed to third parties.
 //!
+//! # Aggregating Different Subjects
+//!
+//! The ALPHA `Aggregator` trait combines attestations from distinct signers over different
+//! subjects. Callers can submit individual attestations and aggregates together and supply
+//! previously verified attestations to avoid repeating that work.
+//!
 //! # Names vs Signing Keys
 //!
 //! A participant has a name and a signing key. The name gives the participant its position in
@@ -92,7 +98,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -631,6 +637,293 @@ where
     Err(result)
 }
 
+/// One term of an aggregate: a signer and the subject it attested to.
+///
+/// `known` may carry an attestation that the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
+/// Schemes use it only to skip work (see [`Aggregator`]).
+#[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Debug)]
+pub struct Term<'a, S: Scheme, D: Digest> {
+    /// Index of the signer inside the participant set.
+    pub signer: Participant,
+    /// Subject the signer attested to.
+    pub subject: S::Subject<'a, D>,
+    /// An attestation that the caller already verified for this exact scheme configuration
+    /// (derived namespace and participant-to-key mapping), `signer`, and `subject`.
+    pub known: Option<&'a Attestation<S>>,
+}
+
+/// An attestation or aggregate to verify with [`Aggregator::verify_aggregates`].
+#[commonware_macros::stability(ALPHA)]
+#[derive(Clone, Debug)]
+pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
+    /// A standalone attestation. Its signature is always checked.
+    Attestation {
+        /// Subject the attestation is for.
+        subject: S::Subject<'a, D>,
+        /// Attestation to verify.
+        attestation: &'i Attestation<S>,
+    },
+    /// An aggregate over one or more terms.
+    Aggregate {
+        /// Terms of the aggregate, in the order it was built.
+        terms: &'i [Term<'a, S, D>],
+        /// Aggregate to verify.
+        aggregate: &'i S::Aggregate,
+    },
+}
+
+/// A [`Scheme`] that aggregates attestations over different subjects.
+///
+/// A certificate aggregates a quorum of attestations over one subject. Some protocols instead
+/// combine attestations by distinct signers over different subjects, such as votes for different
+/// proposals, into one aggregate. Like [`Verifier`] and [`Provider`], the trait is named for the
+/// role it adds to a scheme.
+///
+/// An aggregate does not encode its terms: callers transmit or reconstruct the signer and subject
+/// of every term, and present the terms in the order the aggregate was built. Schemes with additive
+/// signatures combine the signatures into one group element, while other schemes list them in term
+/// order.
+///
+/// Aggregates carry no quorum. Callers must check that the terms have the structure their protocol
+/// requires.
+///
+/// # Signer Attribution
+///
+/// Under the scheme's key registration assumptions, an aggregate binds each honest
+/// signer to its subject. Schemes that list signatures authenticate each listed
+/// signature individually. Other schemes may authenticate only the combined
+/// aggregate. Callers that need evidence of individual participation must retain
+/// and verify the corresponding attestation.
+///
+/// # Known Attestations
+///
+/// A [`Term`] may carry an attestation the caller already verified for this exact scheme
+/// configuration (derived namespace and participant-to-key mapping), signer, and subject.
+/// A claim is invalid if a known attestation names another signer or its signature
+/// fails to decode.
+///
+/// For schemes that list signatures, equal signatures must verify identically for
+/// the same key and subject. These schemes skip verification when the listed
+/// signature equals the known one and verify any other signature.
+///
+/// Verify each input independently before reusing it as [`Term::known`]. The verdict
+/// must be the same for every subset of verified inputs.
+///
+/// # Example
+///
+/// ```rust
+/// use bytes::Bytes;
+/// use commonware_cryptography::{
+///     Signer as _,
+///     certificate::{Aggregator as _, Claim, Scheme as _, Subject, Term},
+///     ed25519, impl_certificate_ed25519,
+///     sha256::Digest,
+/// };
+/// use commonware_math::algebra::Random;
+/// use commonware_parallel::Sequential;
+/// use commonware_utils::{N3f1, TryCollect as _, non_empty, ordered::Set, test_rng};
+///
+/// /// A vote for a numbered proposal.
+/// #[derive(Clone, Debug)]
+/// pub struct Vote(u64);
+///
+/// impl Subject for Vote {
+///     type Namespace = Vec<u8>;
+///
+///     fn namespace<'a>(&self, derived: &'a Vec<u8>) -> &'a [u8] {
+///         derived
+///     }
+///
+///     fn message(&self) -> Bytes {
+///         Bytes::copy_from_slice(&self.0.to_be_bytes())
+///     }
+/// }
+///
+/// impl_certificate_ed25519!(Vote, Vec<u8>, N3f1);
+///
+/// let mut rng = test_rng();
+/// let keys: Vec<_> = (0..3).map(|_| ed25519::PrivateKey::random(&mut rng)).collect();
+/// let participants: Set<_> = keys.iter().map(|key| key.public_key()).try_collect().unwrap();
+/// let participants = commonware_utils::ordered::BiMap::from(participants);
+/// let schemes: Vec<_> = keys
+///     .into_iter()
+///     .map(|key| Scheme::signer(b"votes", participants.clone(), key).unwrap())
+///     .collect();
+///
+/// // Each signer votes for a different proposal, and one aggregate carries every vote.
+/// let votes: Vec<_> = schemes
+///     .iter()
+///     .zip(0..)
+///     .map(|(scheme, proposal)| scheme.sign::<Digest>(Vote(proposal)).unwrap())
+///     .collect();
+/// let aggregate = schemes[0].aggregate(non_empty![@&votes]).unwrap();
+///
+/// // A verifier rebuilds the terms, discharging a vote it already verified.
+/// let terms: Vec<Term<'_, Scheme<ed25519::PublicKey>, Digest>> = votes
+///     .iter()
+///     .zip(0..)
+///     .map(|(vote, proposal)| Term {
+///         signer: vote.signer,
+///         subject: Vote(proposal),
+///         known: (proposal == 0).then_some(vote),
+///     })
+///     .collect();
+/// let verifier = Scheme::verifier(b"votes", participants);
+/// assert_eq!(
+///     verifier.verify_aggregates(
+///         &mut rng,
+///         &[Claim::Aggregate {
+///             terms: &terms,
+///             aggregate: &aggregate,
+///         }],
+///         &Sequential,
+///     ),
+///     vec![true]
+/// );
+/// ```
+#[commonware_macros::stability(ALPHA)]
+pub trait Aggregator: Scheme {
+    /// Aggregate of attestations over one or more terms.
+    type Aggregate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
+
+    /// Combines a non-empty stream of attestations, in term order, into an aggregate.
+    ///
+    /// Inputs may be unverified: `Ok` authenticates neither them nor the aggregate. Returns
+    /// [`AssemblyError::UnknownSigner`], [`AssemblyError::DuplicateSigner`], or
+    /// [`AssemblyError::MalformedSignature`] for the first attestation that violates the
+    /// corresponding requirement.
+    fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
+    where
+        I: Iterator<Item = &'a Attestation<Self>>;
+
+    /// Verifies attestations and aggregates, possibly over many subjects, and returns one verdict
+    /// per claim in input order.
+    ///
+    /// An attestation must verify for its signer and subject. An aggregate must cover
+    /// at least one term, name distinct participants and satisfy the scheme's aggregate
+    /// verification rules (see [`Aggregator`]). An invalid claim must never cause a
+    /// valid claim to fail. Empty input returns an empty result.
+    fn verify_aggregates<R, D>(
+        &self,
+        rng: &mut R,
+        claims: &[Claim<'_, '_, Self, D>],
+        strategy: &impl Strategy,
+    ) -> Vec<bool>
+    where
+        R: CryptoRng,
+        D: Digest;
+
+    /// Returns an upper bound on the encoded size of an aggregate over at most `terms` terms that
+    /// decodes under [`Self::aggregate_codec_config`].
+    fn max_aggregate_size(terms: u32) -> usize;
+
+    /// Encoding configuration for decoding an aggregate over at most `terms` terms.
+    fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg;
+}
+
+/// Returns whether `terms` is non-empty and names distinct members of `participants`.
+#[commonware_macros::stability(ALPHA)]
+pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
+    participants: &Set<P>,
+    terms: &[Term<'_, S, D>],
+) -> bool {
+    !terms.is_empty()
+        && Signers::try_from((participants, terms.iter().map(|term| term.signer))).is_ok()
+}
+
+/// Combines attestations into a list of their signatures in input order.
+#[commonware_macros::stability(ALPHA)]
+pub(crate) fn list_signatures<'a, P, S, I>(
+    participants: &Set<P>,
+    attestations: NonEmpty<I>,
+) -> Result<Vec<Lazy<S::Signature>>, AssemblyError>
+where
+    S: Scheme,
+    I: Iterator<Item = &'a Attestation<S>>,
+{
+    let mut signers = Signers::try_from((participants, core::iter::empty()))?;
+    let attestations = attestations.into_iter();
+    let mut signatures = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+    for attestation in attestations {
+        signers.insert(attestation.signer)?;
+        let signature = attestation
+            .signature
+            .get()
+            .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
+        signatures.push(Lazy::from(signature.clone()));
+    }
+    Ok(signatures)
+}
+
+/// Verifies a standalone attestation or an ordered signature list, skipping listed
+/// signatures that match a known attestation.
+#[commonware_macros::stability(ALPHA)]
+pub(crate) fn verify_listed<'a, P, S, D>(
+    participants: &Set<P>,
+    claim: &Claim<'_, 'a, S, D>,
+    verify: impl Fn(Participant, &S::Subject<'a, D>, &S::Signature) -> bool,
+) -> bool
+where
+    S: Aggregator<Aggregate = Vec<Lazy<<S as Scheme>::Signature>>>,
+    D: Digest,
+{
+    match claim {
+        Claim::Attestation {
+            subject,
+            attestation,
+        } => {
+            usize::from(attestation.signer) < participants.len()
+                && attestation
+                    .signature
+                    .get()
+                    .is_some_and(|signature| verify(attestation.signer, subject, signature))
+        }
+        Claim::Aggregate { terms, aggregate } => {
+            if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
+                return false;
+            }
+            for (term, listed) in terms.iter().zip(*aggregate) {
+                // Decode both signatures before comparing them. Equal deferred bytes
+                // can represent the same malformed signature.
+                let Some(signature) = listed.get() else {
+                    return false;
+                };
+                if let Some(known) = term.known {
+                    if known.signer != term.signer {
+                        return false;
+                    }
+                    let Some(known) = known.signature.get() else {
+                        return false;
+                    };
+                    if known == signature {
+                        continue;
+                    }
+                }
+                if !verify(term.signer, &term.subject, signature) {
+                    return false;
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
+/// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
+pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
+    Widen::widen(terms)
+        .saturating_mul(signature_size)
+        .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
+}
+
+/// Returns the configuration that decodes a list of at most `terms` signatures.
+#[commonware_macros::stability(ALPHA)]
+pub(crate) fn listed_codec_config(terms: u32) -> (RangeCfg<usize>, ()) {
+    ((..=Widen::widen(terms)).into(), ())
+}
+
 /// A handle returned by a [`Provider`] for one scope.
 ///
 /// It always verifies the certificates of the scope. It gives out the value it holds only when
@@ -789,19 +1082,27 @@ impl Signers {
         participants: u32,
         signers: impl IntoIterator<Item = Participant>,
     ) -> Result<Self, AssemblyError> {
-        let mut bitmap = BitMap::zeroes(u64::from(participants));
+        let mut result = Self {
+            bitmap: BitMap::zeroes(u64::from(participants)),
+        };
         for signer in signers.into_iter() {
-            let index = u64::from(signer.get());
-            if index >= bitmap.len() {
-                return Err(AssemblyError::UnknownSigner(signer));
-            }
-            if bitmap.get(index) {
-                return Err(AssemblyError::DuplicateSigner(signer));
-            }
-            bitmap.set(index, true);
+            result.insert(signer)?;
         }
 
-        Ok(Self { bitmap })
+        Ok(result)
+    }
+
+    /// Marks `signer`, rejecting an index outside the participant set or already marked.
+    pub(crate) fn insert(&mut self, signer: Participant) -> Result<(), AssemblyError> {
+        let index = u64::from(signer.get());
+        if index >= self.bitmap.len() {
+            return Err(AssemblyError::UnknownSigner(signer));
+        }
+        if self.bitmap.get(index) {
+            return Err(AssemblyError::DuplicateSigner(signer));
+        }
+        self.bitmap.set(index, true);
+        Ok(())
     }
 
     /// Requires at least `required` signers in an already validated set.
@@ -835,9 +1136,10 @@ impl Signers {
 
 /// Returns an upper bound on the encoded size of a certificate with a signer bitmap over at most
 /// `participants` participants and one `signature_size`-byte signature per signer.
+/// Saturates at [`usize::MAX`] if the bound is unrepresentable.
 pub(crate) fn max_individual_certificate_size(participants: u32, signature_size: usize) -> usize {
     Signers::max_encode_size(participants)
-        + max_items_size(Widen::widen(participants), signature_size)
+        .saturating_add(max_listed_size(participants, signature_size))
 }
 
 /// Builds [`Signers`] using the participant set as the valid signer-index range.
@@ -1028,7 +1330,7 @@ pub mod individual;
 #[cfg(feature = "std")]
 pub mod indexed;
 
-#[cfg(feature = "mocks")]
+#[cfg(any(test, feature = "mocks"))]
 pub mod mocks;
 
 /// Re-exports used by the certificate macros so invoking crates need no extra imports.
@@ -1038,6 +1340,36 @@ pub mod __private {
     pub use alloc::vec::Vec;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
+}
+
+/// Emits certificate items that require the ALPHA aggregation API. The stability
+/// configuration belongs to this crate, not the crate invoking the scheme macro.
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_aggregator {
+    ($item:item) => {
+        $item
+    };
+}
+
+/// Omits aggregation items when the corresponding API is unavailable.
+#[cfg(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON
+))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! cfg_aggregator {
+    ($item:item) => {};
 }
 
 /// Emits the given items when this crate's `mocks` feature is enabled.
@@ -1120,8 +1452,19 @@ mod tests {
         let n: usize = Widen::widen(u32::MAX);
         assert_eq!(
             max_individual_certificate_size(u32::MAX, Signature::SIZE),
-            u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE + n * Signature::SIZE,
+            (u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE)
+                .saturating_add(n.saturating_mul(Signature::SIZE)),
         );
+    }
+
+    #[test]
+    fn individual_certificate_bound_saturates_on_overflow() {
+        assert_eq!(
+            max_individual_certificate_size(2, usize::MAX / 2 + 1),
+            usize::MAX
+        );
+        let signatures = usize::MAX - MAX_U32_VARINT_SIZE;
+        assert_eq!(max_individual_certificate_size(1, signatures), usize::MAX);
     }
 
     #[test]
@@ -2521,6 +2864,95 @@ mod tests {
                 vec![Participant::new(2), Participant::new(3)],
             ]
         );
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[test]
+    fn test_max_listed_size() {
+        let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
+        assert_eq!(max_listed_size(0, 64), prefix);
+        assert_eq!(max_listed_size(10, 64), 10 * 64 + prefix);
+
+        // Multiplication overflow saturates at usize::MAX.
+        assert_eq!(max_listed_size(u32::MAX, usize::MAX / 2), usize::MAX);
+        assert_eq!(max_listed_size(2, (usize::MAX / 2) + 1), usize::MAX);
+
+        // Addition overflow from the length prefix saturates at usize::MAX.
+        let exact_max = usize::MAX - prefix;
+        assert_eq!(max_listed_size(1, exact_max), usize::MAX);
+        assert_eq!(max_listed_size(1, exact_max + 1), usize::MAX);
+        assert_eq!(max_listed_size(1, usize::MAX), usize::MAX);
+    }
+
+    /// Regression test: exported certificate macros must expand without `Vec` in scope.
+    #[commonware_macros::stability(ALPHA)]
+    #[no_implicit_prelude]
+    #[allow(dead_code)]
+    mod no_vec_in_scope {
+        use ::bytes;
+        use ::commonware_codec;
+        use ::commonware_parallel;
+        use ::commonware_utils;
+        use ::core::prelude::rust_2021::*;
+        use ::rand_core;
+
+        #[derive(Clone, Debug)]
+        pub struct EmptyNamespace;
+
+        impl crate::certificate::Namespace for EmptyNamespace {
+            fn derive(_namespace: &[u8]) -> Self {
+                Self
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        pub struct EmptySubject;
+
+        impl crate::certificate::Subject for EmptySubject {
+            type Namespace = EmptyNamespace;
+
+            fn namespace<'a>(&self, _derived: &'a Self::Namespace) -> &'a [u8] {
+                b""
+            }
+
+            fn message(&self) -> bytes::Bytes {
+                bytes::Bytes::new()
+            }
+        }
+
+        mod ed25519 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
+
+        mod secp256r1 {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_secp256r1!(
+                EmptySubject,
+                EmptyNamespace,
+                commonware_utils::N3f1
+            );
+        }
+
+        mod mock {
+            use super::{
+                EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,
+                commonware_utils, rand_core,
+            };
+            use ::core::prelude::rust_2021::*;
+
+            crate::impl_certificate_mock!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
+        }
     }
 
     #[cfg(feature = "arbitrary")]
