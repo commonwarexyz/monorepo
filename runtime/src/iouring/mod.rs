@@ -97,7 +97,8 @@
 //!
 //! Open workers never refuse I/O or limit how much network I/O is in flight,
 //! except that a blocking task's I/O fails at once after the blocking I/O
-//! worker has failed, with its operation's error. A network request is
+//! worker has failed, storage I/O with [`crate::Error::Closed`] and network I/O
+//! with its operation's error. A network request is
 //! submitted to the kernel as soon as its worker's submission queue has room
 //! and waits there for its socket, so a receive waiting on its peer cannot hold
 //! back the send that answers it. A network request whose worker finds its

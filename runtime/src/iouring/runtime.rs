@@ -309,8 +309,9 @@
 //! the pool workers, and a failure to start it fails the runner the same way. A
 //! failed blocking I/O worker closes its mailbox, so I/O that blocking tasks
 //! still running register from then on fails at once. Its operation resolves to
-//! [`Error::Closed`], which the storage and network adapters report as their
-//! operation's error, such as [`Error::WriteFailed`] for a write. It admits the
+//! [`Error::Closed`], which the storage adapter returns unchanged and the
+//! network adapter reports as its operation's error, such as
+//! [`Error::SendFailed`] for a send. It admits the
 //! writes, syncs, and resizes still queued in its mailbox in send order, since
 //! their tasks registered them, and finishes them with the requests it already
 //! holds.

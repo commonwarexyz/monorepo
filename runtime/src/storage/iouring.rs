@@ -57,11 +57,28 @@
 //! buffered I/O internally.
 //!
 //! An uncached read is buffered, with the `RWF_DONTCACHE` hint, when its superset is not
-//! representable, when the kernel rejects its direct read, or when the direct read reads nothing or
-//! ends short of the range at an unaligned length. Once the filesystem rejects `O_DIRECT` for an
-//! open, every uncached read of that open is buffered. While opening the descriptor fails for
-//! another reason, such as a permission change or the descriptor limit, every uncached read repeats
-//! the blocking open before it reads buffered.
+//! representable, when the kernel rejects direct I/O for it (`EINVAL`, `EOPNOTSUPP` or `ENOSYS`),
+//! or when the direct read reads nothing or ends short of the range at an unaligned length. Any
+//! other error of the direct read, such as `EIO`, fails the read with the kernel's error code,
+//! as a buffered read's would. Once the filesystem rejects `O_DIRECT` for an open, every uncached
+//! read of that open is buffered. While opening the descriptor fails for another reason, such as a
+//! permission change or the descriptor limit, every uncached read repeats the blocking open before
+//! it reads buffered.
+//!
+//! ## Closed Workers
+//!
+//! A read, write, resize or sync whose worker closes before it completes returns
+//! [crate::Error::Closed], as does a [crate::Blob::start_sync] whose worker closes before it
+//! accepts the sync. A sync it accepted runs to completion and reports its own result.
+//!
+//! A pool worker and the blocking I/O worker close when the runner stops. The worker of a
+//! dedicated task closes when the task ends. I/O registered by a blocking task closes when that
+//! task ends. A panic on a pool worker or the blocking I/O worker propagates through
+//! [crate::Runner::start]. A panic on a dedicated or blocking task's worker follows the task's
+//! panic policy (see [crate::iouring::Config::with_catch_panics]).
+//!
+//! Open, scan and removal run synchronously on the calling worker, so closing the worker cannot
+//! interrupt them.
 //!
 //! ## Memory Safety
 //!
@@ -509,7 +526,7 @@ impl Future for RangeRead {
                 Poll::Ready(result.take().expect("a completed read must not be polled"))
             }
             Self::Pending(operation) => operation.poll_unpin(cx).map(|output| {
-                let RequestOutput::ReadAt(result) = output.map_err(|_| Error::ReadFailed)? else {
+                let RequestOutput::ReadAt(result) = output? else {
                     unreachable!("read request returned another output kind");
                 };
                 result.map(Into::into).map_err(|(_, error)| error)
@@ -572,9 +589,7 @@ impl crate::Blob for Blob {
             }
         };
 
-        let output = Operation::register(Request::ReadAt(request))
-            .await
-            .map_err(|_| Error::ReadFailed)?;
+        let output = Operation::register(Request::ReadAt(request)).await?;
         let RequestOutput::ReadAt(result) = output else {
             unreachable!("read request returned another output kind");
         };
@@ -687,7 +702,7 @@ impl crate::Blob for Blob {
         {
             Ok(RequestOutput::WriteAt(result)) => result,
             Ok(_) => unreachable!("write request returned another output kind"),
-            Err(_) => Err(Error::WriteFailed),
+            Err(error) => Err(error),
         }
     }
 
@@ -701,21 +716,19 @@ impl crate::Blob for Blob {
         // Record the mutation before submission. The ring settles it at completion, including
         // when this future is dropped, so a caller that stops waiting changes nothing.
         self.shared.record_mutation();
-        let result = Operation::register(Request::Resize(ResizeRequest::new(
+
+        // A worker that closed before accepting the request leaves the mutation uncovered. One
+        // that accepted it settles the mutation at the CQE during shutdown.
+        let output = Operation::register(Request::Resize(ResizeRequest::new(
             self.shared.clone(),
             len,
         )))
-        .await
-        .and_then(|output| {
-            let RequestOutput::Resize(result) = output else {
-                unreachable!("resize request returned another output kind");
-            };
-            result
-        });
+        .await?;
+        let RequestOutput::Resize(result) = output else {
+            unreachable!("resize request returned another output kind");
+        };
 
-        // A worker that closed before accepting the request leaves the mutation uncovered. One
-        // that accepted it settles the mutation at the CQE during shutdown. Report every failure
-        // as `BlobResizeFailed`, keeping the kernel's errno when there is one.
+        // Report a failed resize as `BlobResizeFailed`, keeping the kernel's errno.
         result.map_err(|error| {
             let (partition, name) = self.shared.key();
             let error = match error {
@@ -730,12 +743,7 @@ impl crate::Blob for Blob {
         let Some(request) = self.barrier()? else {
             return Ok(());
         };
-        let (partition, name) = self.shared.key();
-        let output = Operation::register(Request::Sync(request))
-            .await
-            .map_err(|error| {
-                Error::BlobSyncFailed(partition.clone(), hex(name), IoError::other(error).into())
-            })?;
+        let output = Operation::register(Request::Sync(request)).await?;
         let RequestOutput::Sync(result) = output else {
             unreachable!("sync request returned another output kind");
         };
@@ -1046,9 +1054,13 @@ mod tests {
         };
         let path = directory.join("file");
         iouring::Runner::default().start(|_| async {
-            shared::check_kernel_errors(&path, IOVEC_BATCH_SIZE, open, |blob| {
-                (blob.shared.is_dirty(), blob.shared.retained_failure())
-            })
+            shared::check_kernel_errors(
+                &path,
+                IOVEC_BATCH_SIZE,
+                open,
+                |blob, file| blob.shared.set_direct(file),
+                |blob| (blob.shared.is_dirty(), blob.shared.retained_failure()),
+            )
             .await;
         });
         std::fs::remove_dir_all(directory).unwrap();
@@ -2088,10 +2100,7 @@ mod tests {
             let path = directory.join("partition").join(hex(b"rejected"));
             let raw = fs::metadata(&path).unwrap().len();
             close_current_worker();
-            assert!(matches!(
-                blob.resize(5).await,
-                Err(Error::BlobResizeFailed(..))
-            ));
+            assert!(matches!(blob.resize(5).await, Err(Error::Closed)));
             assert_eq!(fs::metadata(&path).unwrap().len(), raw);
             assert!(blob.shared.is_dirty());
             assert_eq!(blob.shared.begin_sync(), 0);
@@ -2191,6 +2200,69 @@ mod tests {
         });
     }
 
+    /// Every blob operation registered on a closing worker returns [Error::Closed]. Namespace
+    /// operations run synchronously on the calling worker, so a closing worker cuts none off.
+    #[test]
+    fn test_blob_operations_on_a_closing_worker_are_closed() {
+        iouring::Runner::default().start(|_| async {
+            let (storage, directory) = create_test_storage();
+            let (blob, _) = storage.open("partition", b"closing").await.unwrap();
+            blob.write_at(0, b"data", WriteOptions::default())
+                .await
+                .unwrap();
+            close_current_worker();
+            shared::check_stopped_blob(&blob).await;
+            drop(blob);
+            drop(storage);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
+    /// A replay whose reads ahead were registered on a dedicated worker that has since closed
+    /// reads those batches again on demand, so the replay sees every byte.
+    #[test]
+    fn test_replay_rereads_batches_whose_worker_closed() {
+        const PAGE: u16 = 64;
+        let (storage, directory) = create_test_storage();
+        iouring::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(NZU16!(PAGE), NZUsize!(4));
+            let (blob, size) = storage.open("partition", b"replay").await.unwrap();
+            let physical = PAGE as usize + CHECKSUM_SIZE as usize;
+            let data: Vec<u8> = (0..64 * PAGE as usize).map(|i| (i % 251) as u8).collect();
+            let writer = Writer::new(blob, size, 2 * physical, cache).await.unwrap();
+            let (writer, _) = writer.append(&data).await.unwrap();
+            let (_, sealed) = writer.snapshot().await.unwrap();
+
+            // The first fill runs on a dedicated worker, which registers the reads ahead of it
+            // and closes when the task ends.
+            let replay = sealed
+                .replay(NZUsize!(16 * physical), ReadOptions::default())
+                .unwrap();
+            let mut replay = context
+                .child("first_fill")
+                .dedicated()
+                .spawn(move |_| async move {
+                    let mut replay = replay;
+                    assert!(replay.ensure(1).await.unwrap());
+                    replay
+                })
+                .await
+                .unwrap();
+
+            // The batches read ahead on the closed worker are read again here.
+            let mut read = Vec::new();
+            while replay.ensure(1).await.unwrap() {
+                let chunk = replay.chunk().len();
+                read.extend_from_slice(&replay.copy_to_bytes(chunk));
+            }
+            assert_eq!(read, data);
+            drop(replay);
+            drop(sealed);
+            drop(storage);
+            fs::remove_dir_all(directory).unwrap();
+        });
+    }
+
     #[test]
     fn test_pending_blob_operations_observe_worker_closure() {
         let (blob, read, write, sync, resize, directory) =
@@ -2226,19 +2298,19 @@ mod tests {
 
         assert!(matches!(
             futures::executor::block_on(read),
-            Err(Error::ReadFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(write),
-            Err(Error::WriteFailed)
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(sync),
-            Err(Error::BlobSyncFailed(..))
+            Err(Error::Closed)
         ));
         assert!(matches!(
             futures::executor::block_on(resize),
-            Err(Error::BlobResizeFailed(..))
+            Err(Error::Closed)
         ));
 
         // The write and the resize finished at shutdown, each completion counted once, and the
@@ -3667,10 +3739,11 @@ mod tests {
     }
 
     /// A single uncached read is served by a buffered read in the same call when its open has
-    /// no direct descriptor, or when its direct read fails, reads nothing, ends short of the
-    /// range at a length that is not a multiple of a blob page, or ends at a blob page and then
-    /// reads nothing. Any direct descriptor reads another file, so only a buffered read returns
-    /// the open's bytes, and a failed direct read leaves later reads direct.
+    /// no direct descriptor, or when its direct read reads nothing, ends short of the range at a
+    /// length that is not a multiple of a blob page, or ends at a blob page and then reads
+    /// nothing. Any direct descriptor reads another file, so only a buffered read returns the
+    /// open's bytes, and a fallback leaves later reads direct. A direct read the kernel fails is
+    /// covered by [shared::check_kernel_errors].
     #[test]
     fn test_read_at_falls_back_to_buffered_reads() {
         const BLOCK: usize = 4096;
@@ -3684,28 +3757,25 @@ mod tests {
         });
 
         // The range's superset is the two blocks after the header. The first open has no direct
-        // descriptor, as after a rejected open. The others cannot read at all, or read files
-        // that are empty, end inside the range at an unaligned length, or end at the block
-        // boundary inside it.
+        // descriptor, as after a rejected open. The others read files that are empty, end inside
+        // the range at an unaligned length, or end at the block boundary inside it.
         let header = Layout::V1.data_offset() as usize;
         let path = |name: &str| directory.join(name);
         fs::write(path("empty"), b"").unwrap();
         fs::write(path("short"), vec![0xEE; header + 150]).unwrap();
         fs::write(path("boundary"), vec![0xEE; header + BLOCK]).unwrap();
-        let direct = |name: &str, write: bool| {
+        let direct = |name: &str| {
             File::options()
-                .read(!write)
-                .write(write)
+                .read(true)
                 .custom_flags(libc::O_DIRECT)
                 .open(path(name))
                 .expect("temporary directory must support O_DIRECT")
         };
         let cases = [
             ("rejected", None, false),
-            ("unreadable", Some(direct("empty", true)), false),
-            ("empty", Some(direct("empty", false)), false),
-            ("short", Some(direct("short", false)), true),
-            ("boundary", Some(direct("boundary", false)), true),
+            ("empty", Some(direct("empty")), false),
+            ("short", Some(direct("short")), true),
+            ("boundary", Some(direct("boundary")), true),
         ];
 
         iouring::Runner::default().start(|_| async {

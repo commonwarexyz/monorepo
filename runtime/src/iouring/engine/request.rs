@@ -11,7 +11,10 @@
 //! in flight, only its CQE establishes that the kernel has stopped accessing them.
 
 use super::{sockaddr::SockAddr, sys::SqueueEntry};
-use crate::{BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs, storage::iouring::open::Shared};
+use crate::{
+    BLOB_PAGE_SIZE, Error, IoBuf, IoBufMut, IoBufs,
+    storage::{DirectFailure, direct_failure, iouring::open::Shared},
+};
 use bytes::Buf as _;
 use commonware_utils::{NZUsize, sync::AsyncMutex};
 use std::{
@@ -612,9 +615,9 @@ impl RecvRequest {
 /// Logical positioned file read request and its in-loop state.
 ///
 /// A direct read fills `buf` with the aligned superset of its range through the open's direct
-/// descriptor, and `offset` and `read` then refer to that superset. A completion that can neither
-/// finish nor continue the direct read switches the request, at most once, to a buffered read of
-/// the range.
+/// descriptor, and `offset` and `read` then refer to that superset. An empty or unaligned short
+/// completion, or the kernel's rejection of direct I/O for the request, switches the request, at
+/// most once, to a buffered read of the range. Any other kernel error fails the read.
 pub struct ReadAtRequest {
     /// Open whose file the current read SQE uses.
     file: Arc<Shared>,
@@ -739,8 +742,11 @@ impl ReadAtRequest {
             match CqeResult::from_raw(result, state) {
                 CqeResult::Retry => return None,
                 CqeResult::Cancelled => return Some(Err(Error::ReadFailed)),
-                // An unsolicited kernel cancellation fails the read with its error code.
-                CqeResult::Error(code) if code == -libc::ECANCELED => {
+                // A kernel error other than a rejection of direct I/O, an unsolicited
+                // cancellation included, fails the read with its error code.
+                CqeResult::Error(code)
+                    if !matches!(direct_failure(-code), DirectFailure::Buffered) =>
+                {
                     return Some(Err(Error::Io(
                         std::io::Error::from_raw_os_error(-code).into(),
                     )));
@@ -770,8 +776,8 @@ impl ReadAtRequest {
                 CqeResult::Zero | CqeResult::Error(_) => {}
             }
 
-            // An empty or unaligned short read, or any other error, switches the request to a
-            // buffered read of the whole range into the narrowed buffer.
+            // An empty or unaligned short read, or a rejection of direct I/O, switches the request
+            // to a buffered read of the whole range into the narrowed buffer.
             self.buf.truncate(end);
             self.buf.advance(direct.skip);
             self.read = 0;
@@ -2085,7 +2091,7 @@ mod tests {
                 Served::Buffered,
             ),
             // Fallbacks, with or without a direct prefix, after an empty or unaligned short read or
-            // any error except a cancellation.
+            // a rejection of direct I/O.
             (100, long, &[page, 10], NEVER, Served::Buffered),
             (100, long, &[page, 0], NEVER, Served::Buffered),
             (
@@ -2097,11 +2103,18 @@ mod tests {
             ),
             (7, 10, &[-libc::EINVAL], NEVER, Served::Buffered),
             (7, 10, &[-libc::EOPNOTSUPP], NEVER, Served::Buffered),
-            (7, 10, &[-libc::EFAULT], NEVER, Served::Buffered),
-            (7, 10, &[-libc::ENOMEM], NEVER, Served::Buffered),
-            (4096, 4096, &[-libc::EIO], NEVER, Served::Buffered),
-            // An unsolicited kernel cancellation fails the read with its code, and an unfinished
-            // read exposes nothing.
+            // Any other kernel error, an unsolicited cancellation included, fails the read with
+            // its code, and an unfinished read exposes nothing.
+            (7, 10, &[-libc::EFAULT], NEVER, Served::Kernel(libc::EFAULT)),
+            (7, 10, &[-libc::ENOMEM], NEVER, Served::Kernel(libc::ENOMEM)),
+            (4096, 4096, &[-libc::EIO], NEVER, Served::Kernel(libc::EIO)),
+            (
+                100,
+                long,
+                &[page, -libc::EIO],
+                NEVER,
+                Served::Kernel(libc::EIO),
+            ),
             (
                 7,
                 10,

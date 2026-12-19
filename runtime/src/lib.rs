@@ -180,8 +180,10 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
-        /// The resource is closed. Network and storage operations return this
-        /// error when the runtime revokes the local handle.
+        /// The runtime is stopping, the handle was revoked, or the worker, pool
+        /// or channel serving the operation is gone. The operation's outcome is
+        /// unknown. The runtime reports worker failures separately (see [`Blob`]
+        /// for storage).
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -1081,8 +1083,13 @@ stability_scope!(BETA {
     /// [`Blob::start_sync`] that the operating system fails returns [`Error::BlobSyncFailed`],
     /// and a write with [`WriteOptions::SYNC`] whose sync fails returns [`Error::BlobSyncFailed`]
     /// or [`Error::Io`]. Operations that fail without an operating system error (such as
-    /// cancellation, a zero-progress write, or a closed worker) may return [`Error::ReadFailed`],
-    /// [`Error::WriteFailed`], or [`Error::Closed`].
+    /// cancellation, a zero-progress write, or a panic in the operation's work) return
+    /// [`Error::ReadFailed`] or [`Error::WriteFailed`], or a resize or sync error of their own.
+    ///
+    /// An operation cut off because the runtime is stopping, or because the worker, pool or
+    /// channel serving it has gone away, returns [`Error::Closed`], and no other failure does.
+    /// The runtime may be stopping because a worker failed, in which case the runtime reports
+    /// that failure itself (see each runtime's docs).
     ///
     /// A write or resize that fails with an error other than [`Error::OffsetOverflow`] may have
     /// changed the blob. A failed [`Blob::sync`], [`Blob::start_sync`] or write with
