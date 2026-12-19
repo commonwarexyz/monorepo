@@ -1222,6 +1222,17 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn live_floor_after_anchor<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] proof_first: bool,
+    ) {
+        harness::live_floor_after_anchor::<H>(proof_first);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_start_anchor_starts_above_anchor_and_closes_epoch<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {
@@ -10945,11 +10956,13 @@ mod tests {
         });
     }
 
-    /// A round-floor advance that supersedes the pending floor anchor must
-    /// release the floor transition and its buffer waiter rather than strand
-    /// it once its anchor fetch is pruned.
+    /// A finalization for a processed block or a block that closes the gap can
+    /// supersede a pending floor. Both must retire its fetch and buffer waiter.
+    #[rstest]
     #[test_traced("WARN")]
-    fn test_standard_round_floor_advance_releases_superseded_pending_floor() {
+    fn test_standard_round_floor_advance_releases_superseded_pending_floor(
+        #[values(false, true)] close_gap: bool,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture { schemes, .. } =
@@ -11047,11 +11060,27 @@ mod tests {
             // The startup floor still waits on the buffer for its anchor.
             assert!(!buffer.commitment_subscription_closed(0));
 
-            // A finalization for the retained height 3 block (for example,
-            // re-reported by consensus on restart) advances the round floor
-            // past the pending anchor round.
+            // Either certify the processed block or complete the stored run above it.
+            //
+            //   requested   processed   stored   missing   certified
+            //       2           3          4        5          6
             let retains_before = resolver.retain_count();
-            StandardHarness::report_finalization(&mut mailbox, processed_finalization).await;
+            let proof = if close_gap {
+                let proof = StandardHarness::make_finalization(
+                    Proposal::new(
+                        Round::new(Epoch::zero(), View::new(5)),
+                        View::new(4),
+                        missing.digest(),
+                    ),
+                    &schemes,
+                    QUORUM,
+                );
+                buffer.insert(missing);
+                proof
+            } else {
+                processed_finalization
+            };
+            StandardHarness::report_finalization(&mut mailbox, proof).await;
             wait_until(
                 &context,
                 Duration::from_secs(5),
@@ -11066,32 +11095,8 @@ mod tests {
                 reschedule().await;
             }
 
-            // The anchor is now provably at or below the processed height. If
-            // marshal still wants it, serve it. Either way the superseded
-            // floor must release application dispatch.
-            if let Some(fetch) = resolver
-                .active_fetches()
-                .into_iter()
-                .find(is_anchor_fetch)
-            {
-                let (response, response_rx) = oneshot::channel();
-                assert!(
-                    resolver
-                        .enqueue(handler::Message::Deliver {
-                            delivery: Delivery {
-                                key: fetch.key,
-                                subscribers: NonEmptyVec::new((
-                                    fetch.subscriber,
-                                    tracing::Span::none()
-                                )),
-                            },
-                            value: anchor.encode(),
-                            response,
-                        })
-                        .accepted()
-                );
-                assert_eq!(response_rx.await.expect("delivery response missing"), Outcome::Resolved(Resolution::Complete));
-            }
+            // Delivery resumes without the missing anchor.
+            assert!(!resolver.active_fetches().iter().any(is_anchor_fetch));
             select! {
                 height = application.acknowledged() => {
                     assert_eq!(height, Height::new(4));

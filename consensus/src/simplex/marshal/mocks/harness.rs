@@ -98,6 +98,7 @@ use std::{
     future::Future,
     num::{NonZeroU16, NonZeroU64, NonZeroUsize},
     panic::AssertUnwindSafe,
+    pin::pin,
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -6926,6 +6927,125 @@ pub fn issue_5831_regression<H: TestHarness>(gap: bool) {
             });
         checkpoint = recovered;
     }
+}
+
+/// An unavailable floor below a local anchor must not strand its successor, whichever
+/// arrives first. A floor above the successor must still hold delivery.
+pub fn live_floor_after_anchor<H: TestHarness>(proof_first: bool) {
+    const PREFIX: &str = "live-floor-after-anchor";
+    deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+        // Only block 10 is local. Its finalization and earlier blocks are unavailable.
+        let Fixture {
+            schemes,
+            participants,
+            ..
+        } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+        let chain = finalized_chain::<H, 13>(&schemes);
+        let config = Config {
+            start: Start::Anchor(chain[9].0.clone().into()),
+            ..actor_config::<H>(
+                PREFIX,
+                ConstantProvider::new(schemes[0].clone()),
+                NZUsize!(1),
+            )
+        };
+        let archives = PendingSyncs::default();
+        archives.unblock();
+        let (certificates, blocks) = <Prunable as Stores<H, _>>::open(
+            &DelayedSyncContext {
+                inner: context.child("archives"),
+                pending: archives.clone(),
+            },
+            PREFIX,
+        )
+        .await;
+        let application = Application::manual_ack();
+        let marshal = start_actor::<H, _, _, _>(
+            &context,
+            certificates,
+            blocks,
+            config,
+            application.clone(),
+            None,
+        )
+        .await;
+        let peer = participants[1].clone();
+        let floor = &chain[3].1;
+        let successor = &chain[10];
+
+        // A late request must preserve the outstanding acknowledgement. An early
+        // request must release its hold as soon as the successor proves it stale.
+        if proof_first {
+            hint_and_deliver_finalization(&context, &marshal, peer.clone(), successor).await;
+            wait_until(
+                &context,
+                Duration::from_secs(5),
+                "successor dispatch",
+                || application.pending_ack_heights() == [Height::new(11)],
+            )
+            .await;
+        }
+        marshal.mailbox.set_floor(floor.clone());
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(10)))
+        );
+        assert_eq!(
+            marshal
+                .resolver
+                .fetches()
+                .iter()
+                .any(|fetch| fetch.key == handler::Key::Block(floor.proposal.payload)),
+            !proof_first
+        );
+
+        // Learning that the old floor is stale does not make the successor durable.
+        if !proof_first {
+            assert!(futures::poll!(&mut settled).is_pending());
+            archives.arm();
+            let sync = next_pending_sync(&archives);
+            hint_and_deliver_finalization(&context, &marshal, peer.clone(), successor).await;
+            sync.blocked.await.unwrap();
+            assert_eq!(
+                marshal.mailbox.get_processed().await,
+                Some(Processed::Block(Height::new(10)))
+            );
+            assert!(application.pending_ack_heights().is_empty());
+            sync.release.send(Ok(())).unwrap();
+        }
+        let settled = settled.await.expect("the successor must settle the floor");
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(10))));
+        assert_eq!(settled.cutoff(), Cutoff::Round(floor.round()));
+        assert_processed_block_is_covered(&context, &marshal, &application, successor).await;
+        assert!(application.pending_ack_heights().is_empty());
+
+        // Block 12 cannot supersede a request for 13. Only the exact anchor may resume delivery.
+        marshal.mailbox.set_floor(chain[12].1.clone());
+        let mut settled = pin!(marshal.mailbox.wait_for_floor());
+        assert!(futures::poll!(&mut settled).is_pending());
+        assert_eq!(
+            marshal.mailbox.get_processed().await,
+            Some(Processed::Block(Height::new(11)))
+        );
+        hint_and_deliver_finalization(&context, &marshal, peer.clone(), &chain[11]).await;
+        assert_eq!(
+            marshal
+                .mailbox
+                .get_finalization(Height::new(12))
+                .await
+                .as_ref(),
+            Some(&chain[11].1)
+        );
+        assert!(futures::poll!(&mut settled).is_pending());
+        hint_and_deliver_finalization(&context, &marshal, peer, &chain[12]).await;
+        let settled = settled.await.expect("the anchor must settle the floor");
+        assert_eq!(settled.processed(), Some(Processed::Block(Height::new(12))));
+        assert_eq!(settled.cutoff(), Cutoff::Round(chain[12].1.round()));
+        assert_processed_block_is_covered(&context, &marshal, &application, &chain[12]).await;
+        assert!(!application.blocks().contains_key(&Height::new(12)));
+    });
 }
 
 /// A crash between the two finalized-archive syncs leaves a block durable without its

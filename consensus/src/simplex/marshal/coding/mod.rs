@@ -1962,6 +1962,12 @@ mod tests {
         harness::issue_5831_regression::<CodingHarness>(gap);
     }
 
+    #[rstest]
+    #[test_traced("WARN")]
+    fn live_floor_after_anchor(#[values(false, true)] proof_first: bool) {
+        harness::live_floor_after_anchor::<CodingHarness>(proof_first);
+    }
+
     #[test_traced("WARN")]
     fn test_coding_start_anchor_starts_above_anchor_and_closes_epoch() {
         harness::start_anchor_starts_above_anchor_and_closes_epoch::<CodingHarness>();

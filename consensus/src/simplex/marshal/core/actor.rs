@@ -146,6 +146,8 @@ where
 
     // Durable floor and floor updates not yet applied
     floor: FloorState<P::Verifier, V::Commitment>,
+    // Callers waiting for the pending floor or its replacement to settle
+    floor_waiters: Vec<oneshot::Sender<Floor>>,
     // Application delivery cursor
     stream: Stream<E>,
     // Pending application acknowledgements
@@ -384,6 +386,7 @@ where
                 block_codec_config: config.block_codec_config,
                 strategy: config.strategy,
                 floor: floor_state,
+                floor_waiters: Vec::new(),
                 stream,
                 pending_acks: PendingAcks::new(config.max_pending_acks.get()),
                 tip: Height::zero(),
@@ -594,6 +597,7 @@ where
 
                 // Remove any dropped subscribers. If all subscribers dropped, abort the waiter.
                 self.block_subscriptions.retain_open();
+                self.floor_waiters.retain(|waiter| !waiter.is_closed());
 
                 // An empty pool must stay pending until more work arrives.
                 let next_sync = OptionFuture::from(
@@ -984,10 +988,9 @@ where
                     if stored {
                         self.staged.insert(height, block);
 
-                        // If a floor anchor is pending, repair and dispatch are
-                        // no-ops until the anchor block is stored.
-                        (self, _) = self.try_repair_gaps(buffer, resolver, application).await?;
-                        self = self.start_finalized_sync(round, syncs).await?;
+                        self = self
+                            .start_finalized_sync(round, syncs, buffer, application, resolver)
+                            .await?;
                         debug!(?round, %height, "finalized block stored");
                     }
                 } else {
@@ -1030,8 +1033,12 @@ where
                 response.send_lossy(finalization);
                 return Ok(actor);
             }
-            Message::GetProcessed { response, .. } => {
-                response.send_lossy(self.floor.processed());
+            Message::GetFloor { wait, response, .. } => {
+                if wait && self.floor.blocks_progress() {
+                    self.floor_waiters.push(response);
+                } else {
+                    response.send_lossy(self.floor.snapshot());
+                }
             }
             Message::GetAnchor { response, .. } => {
                 let actor = self;
@@ -1232,16 +1239,12 @@ where
             .verify_delivered(delivers, buffer, application, resolver)
             .await?;
 
-        // Repair gaps before serving requests from the same batch. The built-in archives publish
-        // repaired heights when `start_sync` flushes them.
-        (self, _) = self.try_repair_gaps(buffer, resolver, application).await?;
-
-        // Start a pooled sync so any writes buffered by this batch become
-        // durable without blocking the mailbox. Dispatch of the written
-        // heights resumes when the sync completes. A batch has no single
-        // round, so the label is the newest witnessed finalization round.
+        // Flush repairs before serving requests from the same batch. A batch has no
+        // single round, so label its sync with the newest witnessed round.
         let round = self.floor.witnessed();
-        self = self.start_finalized_sync(round, syncs).await?;
+        self = self
+            .start_finalized_sync(round, syncs, buffer, application, resolver)
+            .await?;
 
         // Handle produce requests in parallel.
         try_join_all(
@@ -1472,11 +1475,18 @@ where
             .insert(span, key, response, waiters, buffer);
     }
 
-    /// Tell the reader how many floor requests the actor applied or discarded.
-    fn finish_floors(&self, request_count: u64) {
+    /// Release height lookups and report the durable floor when no request remains.
+    fn finish_floors(&mut self, request_count: u64) {
         let _ = self
             .reader
             .enqueue(reader::Message::FloorsFinished { request_count });
+
+        // Discarding an older request leaves the newer anchor unresolved.
+        if !self.floor.blocks_progress() {
+            for waiter in self.floor_waiters.drain(..) {
+                waiter.send_lossy(self.floor.snapshot());
+            }
+        }
     }
 
     /// Install a verified floor or discard one that durable progress supersedes. A floor whose
@@ -1540,29 +1550,13 @@ where
             return Ok(self);
         }
 
-        // A floor at a lower round than the finalization of block 13 cannot be above it.
-        // The failed commitment lookup rules out every stored block from 11 through 13.
-        //
-        //   processed | stored blocks | gap
-        //      10     | 11   12   13  | 14
-        //                         ^ finalization
-        //
-        // Cover only the floor's round. Block 11 still needs delivery.
-        if let Some(height) = self.contiguous_finalization() {
-            let proof = self
-                .get_finalization_by_height(height)
-                .await?
-                .expect("finalization missing from stored range");
-            if round < proof.round() {
-                let processed = self.floor.processed_height();
-                self = self
-                    .witness_round(processed, round, buffer, application, resolver)
-                    .await?
-                    .sync_stream()
-                    .await?;
-                self.finish_floors(request_count);
-                return Ok(self);
-            }
+        // A missing block may already be processed. Keep outstanding acks in that case.
+        self = self
+            .try_cover_missing_floor(round, buffer, application, resolver)
+            .await?;
+        if self.floor.cutoff().covers(round) {
+            self.finish_floors(request_count);
+            return Ok(self);
         }
 
         // The pending floor owns the next application sync point. Drop any
@@ -1583,6 +1577,43 @@ where
             .fetch_if_permitted(resolver, Request::finalized_by_round(commitment, round))
             .ignore();
         Ok(self)
+    }
+
+    /// Covers a verified floor whose commitment is absent from the finalized blocks.
+    ///
+    /// An earlier round cannot name a higher block. If every block from the next
+    /// delivery through a later finalization is stored, the missing floor must be
+    /// at or below the processed height. A gap could hide a future anchor.
+    ///
+    /// ```text
+    ///   processed | stored blocks
+    ///      10     | 11   12   13
+    ///                         ^ later finalization
+    /// ```
+    async fn try_cover_missing_floor<Buf: Buffer<V>>(
+        self: Box<Self>,
+        round: Round,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
+    ) -> Result<Box<Self>, Interrupted> {
+        let Some(height) = self.contiguous_finalization() else {
+            return Ok(self);
+        };
+        let proof = self
+            .get_finalization_by_height(height)
+            .await?
+            .expect("stored range must contain the finalization");
+        if round >= proof.round() {
+            return Ok(self);
+        }
+
+        // Only the requested round is covered. The stored blocks still need delivery.
+        let processed = self.floor.processed_height();
+        self.witness_round(processed, round, buffer, application, resolver)
+            .await?
+            .sync_stream()
+            .await
     }
 
     /// Return the sync covering this block and the name of its archive.
@@ -2332,9 +2363,8 @@ where
         Ok(actor)
     }
 
-    /// Start a non-blocking sync of both finalization archives on the
-    /// durability pool. A no-op if nothing was written since the last sync
-    /// (blocking or pooled) started.
+    /// Repair gaps, start a pooled sync of both archives and check whether the
+    /// writes settle a pending floor. An empty batch needs no sync or floor check.
     ///
     /// The pooled entry returns its sequence number once every write
     /// accepted before this call is durable. The sync adopts every deferred
@@ -2348,13 +2378,16 @@ where
     /// `select_loop!` arm as the writes it covers, before yielding back to the
     /// loop. `round` only labels the sync in diagnostics.
     #[tracing::instrument(name = "marshal.actor.start_finalized_sync", level = "info", skip_all)]
-    async fn start_finalized_sync(
+    async fn start_finalized_sync<Buf: Buffer<V>>(
         mut self: Box<Self>,
         round: Round,
         syncs: &mut SyncPool,
+        buffer: &mut Buf,
+        application: &mut impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
+        resolver: &mut impl Resolver<Key = ResolverRequestFor<V>, Subscriber = Annotation>,
     ) -> Result<Box<Self>, Interrupted> {
-        // If no write needs syncing, every accepted write is already covered
-        // by a blocking or in-flight sync.
+        // Include any repairs in this batch. A pending floor prevents repair.
+        (self, _) = self.try_repair_gaps(buffer, resolver, application).await?;
         let Some(seq) = self.dispatch_gate.adopt() else {
             return Ok(self);
         };
@@ -2362,7 +2395,17 @@ where
         // Release this sequence only when both stores cover its writes.
         let (actor, completion) = self.flush_finalized(Some(round)).await?;
         syncs.push(completion.map_ok(move |()| Some(seq)).boxed());
-        Ok(actor)
+
+        // Every incoming block went through ingest, so a pending commitment is
+        // still absent. A new block or certificate can complete the proof without
+        // supplying the anchor. The dispatch gate still protects these writes.
+        let Some(pending) = actor.floor.pending() else {
+            return Ok(actor);
+        };
+        let round = pending.round();
+        actor
+            .try_cover_missing_floor(round, buffer, application, resolver)
+            .await
     }
 
     /// Submit both syncs and return one completion for the writes they cover.
@@ -2990,7 +3033,7 @@ where
             .max()
     }
 
-    /// Returns a finalized height reachable from the processed position without a gap.
+    /// Finds a certificate above the processed height with every intervening block stored.
     fn contiguous_finalization(&self) -> Option<Height> {
         let processed = self.floor.processed()?.height();
         if processed >= self.tip {
@@ -3187,6 +3230,7 @@ where
         let Some(request_count) = self.floor.take_covered(cutoff) else {
             return Ok(self);
         };
+        self = self.sync_stream().await?;
         self.finish_floors(request_count);
         let repaired;
         (self, repaired) = self.try_repair_gaps(buffer, resolver, application).await?;

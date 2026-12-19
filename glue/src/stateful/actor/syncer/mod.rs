@@ -9,7 +9,7 @@ use commonware_consensus::{
     simplex::{
         marshal::{
             Identifier,
-            core::{CommitmentFallback, Floor, Mailbox as MarshalMailbox, Processed, Variant},
+            core::{Floor, Mailbox as MarshalMailbox, Processed, Variant},
         },
         types::Finalization,
     },
@@ -136,34 +136,34 @@ where
     V: Variant,
     N: Array,
 {
-    // A covered round names a processed block or the stored successor.
-    // Only that successor can put the selection ahead of the startup anchor.
-    // When the predecessor is absent, the successor is already the anchor.
-    let commitment = finalization.proposal.payload;
-    let selected = match floor.processed() {
-        Some(processed) if floor.cutoff().covers(finalization.round()) => match processed {
-            Processed::Block(height) => marshal
-                .try_get_block(Identifier::Height(height.next()))
-                .await
-                .ok()?
-                .filter(|block| V::commitment(block) == commitment),
-            Processed::Absent(_) => None,
-        },
-        _ => Some(
-            marshal
-                .subscribe_by_commitment(commitment, CommitmentFallback::Wait)
-                .await
-                .ok()?,
-        ),
+    // The startup snapshot precedes installation. Marshal can settle the selection
+    // without ever obtaining its block if later evidence proves it was processed.
+    let round = finalization.round();
+    let floor = if floor.cutoff().covers(round) {
+        floor
+    } else {
+        marshal
+            .wait_for_floor()
+            .await
+            .filter(|floor| floor.cutoff().covers(round))?
     };
 
-    // Confirm last. A subscription can precede the floor flush, and a missed
-    // successor lookup can mean the actor stopped. A live floor can also have
-    // moved the anchor past the selection.
+    // Only a matching successor can put the selection ahead of the processed
+    // block. When the predecessor is absent, the successor is already the anchor.
+    let commitment = finalization.proposal.payload;
+    let selected = match floor.processed() {
+        Some(Processed::Block(height)) => marshal
+            .try_get_block(Identifier::Height(height.next()))
+            .await
+            .ok()?
+            .filter(|block| V::commitment(block) == commitment),
+        Some(Processed::Absent(_)) | None => None,
+    };
+
+    // Confirm last. A live floor can move the anchor past the selection during
+    // the lookup. A dropped reply leaves the sync plan in progress.
     //
-    //     lookup or subscription -> get_anchor -> choose the later block
-    //                                   |
-    //                                 closed -> leave the plan in progress
+    //   settled floor -> matching successor? -> live anchor -> later block
     let (_, anchor) = marshal.get_anchor().await?;
     let block = selected
         .filter(|block| block.height() > anchor.height())
