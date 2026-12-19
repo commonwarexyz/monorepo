@@ -5,10 +5,13 @@
 //! RNG-drawn jitter (so faults are not phase-locked to finalization
 //! boundaries), enacts it, then waits for a finalization past the step baseline
 //! or a deterministic timeout (pure pacing; a timeout is a normal outcome). The
-//! `crate::invariants` suite, the audit-history invariants over the recording
-//! reporters' lossless event logs plus the summary-map checks and the
-//! finalized-payload-uniqueness check, runs at every step boundary with zero
-//! Byzantine nodes. When the input's
+//! `crate::invariants` suite runs with zero Byzantine nodes: the checks that
+//! read overwritable summary maps at every step boundary, and the full suite
+//! (the audit-history invariants over the recording reporters' lossless event
+//! logs, the summary-map checks and the finalized-payload-uniqueness check) at
+//! the end of the episode (or before a terminal liveness failure), judging the
+//! audit checks a later event can reverse on the log prefixes recorded at each
+//! step boundary. When the input's
 //! finalization budget or the step cap is reached, the loop stops drawing
 //! faults and a finishing phase drains every pending heal through the same
 //! paced, safety-checked path, so a recovery the last drawn fault scheduled
@@ -252,11 +255,20 @@ pub(crate) async fn check_durable_restart<P, R, L>(
     mv.advance_journal_frontier(&journaled);
 }
 
-/// Test-only faults planted on the durable-restart path of every runner and
-/// at the end of a rollback run. Nothing on a normal run or in a fuzz binary
-/// reads them.
+/// Test-only faults planted on the durable-restart path of every runner, at a
+/// chaos step boundary and at the end of a rollback run. Nothing on a normal
+/// run or in a fuzz binary reads them.
 #[cfg(test)]
 pub(crate) mod seams {
+    use commonware_consensus::{
+        simplex::types::Context,
+        types::{Epoch, Round, View},
+    };
+    use commonware_consensus_fuzz_core::{
+        simplex::Simplex,
+        simplex_audit::{AutomatonEvent, Event},
+    };
+    use commonware_cryptography::sha256::Digest as Sha256Digest;
     use std::cell::Cell;
 
     /// One planted fault, spent by the first place that applies it, so it
@@ -273,6 +285,40 @@ pub(crate) mod seams {
         /// Right before a rollback or chaos run checks that no validator
         /// blocked another, validator `by` blocks validator `of`.
         Block { by: usize, of: usize },
+        /// At the first chaos step boundary, the audit log of validator 0
+        /// records a proposal request for a round another validator leads
+        /// ([`plant_foreign_proposal`]).
+        ForeignProposal,
+        /// At the terminal liveness gate of a chaos run, the same record, and
+        /// a finalization target no node reaches, so the gate times out.
+        StalledViolation,
+    }
+
+    /// View of the planted proposal request: far above any view an episode
+    /// reaches, so no other event of the log concerns it.
+    const FOREIGN_VIEW: u64 = 1 << 32;
+
+    /// Record in `reporter`'s audit log a proposal request whose context names
+    /// another validator as the leader.
+    pub(crate) fn plant_foreign_proposal<P: Simplex>(reporter: &super::ChaosReporter<P>) {
+        let audit = reporter.audit();
+        let leader = reporter
+            .inner()
+            .participants
+            .iter()
+            .find(|key| *key != audit.observer())
+            .expect("a committee has another validator")
+            .clone();
+        audit.record(Event::Automaton(AutomatonEvent::ProposeRequested {
+            context: Context {
+                round: Round::new(
+                    Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+                    View::new(FOREIGN_VIEW),
+                ),
+                leader,
+                parent: (View::new(FOREIGN_VIEW - 1), Sha256Digest::from([0; 32])),
+            },
+        }));
     }
 
     thread_local! {
@@ -430,6 +476,36 @@ fn finalize_votes<P: Simplex>(reporters: &[ChaosSummary<P>]) -> Vec<(u64, Sha256
     votes
 }
 
+/// Run the checks of [`check_safety`] that read summary maps a later report can
+/// overwrite: the mock reporter keeps one notarization and one nullification
+/// certificate per view, so a certificate that a later one replaces is visible
+/// only until then. These are the basic replica-state suite and the vote
+/// invariants over the summaries, and the runner runs them at every step
+/// boundary. Every other check of [`check_safety`] reads only append-only data
+/// (the audit logs, the vote, fault and leader maps, the invalid-report
+/// counters), so it still sees every event when it runs at episode end.
+fn check_overwritable_state<P: Simplex>(
+    reporters: &[ChaosReporter<P>],
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    handoff: Handoff<()>,
+) {
+    let summaries: Vec<ChaosSummary<P>> = reporters
+        .iter()
+        .map(|reporter| reporter.inner().clone())
+        .collect();
+    invariants::check::<P>(N4F0C4, term_length, optimistic_views, summaries.as_slice());
+    invariants::check_vote_invariants(
+        0,
+        P::elector(term_length, optimistic_views),
+        Epoch::new(commonware_consensus_fuzz_core::EPOCH),
+        term_length,
+        optimistic_views,
+        handoff,
+        &summaries,
+    );
+}
+
 /// Run the full safety suite over the honest reporters. The Byzantine set is
 /// EMPTY: every node is honest and restarts are durable, so any conflicting
 /// finalization, equivocation, fault evidence, or invalid report is a finding.
@@ -440,16 +516,47 @@ pub(crate) fn check_safety<P: Simplex>(
     optimistic_views: ViewDelta,
     handoff: Handoff<()>,
 ) {
+    check_safety_at::<P>(
+        checker,
+        reporters,
+        term_length,
+        optimistic_views,
+        handoff,
+        &[],
+    );
+}
+
+/// Record the audit-log length of every reporter as a stop point of
+/// [`check_safety_at`].
+fn record_stop<P: Simplex>(stops: &mut [Vec<usize>], reporters: &[ChaosReporter<P>]) {
+    for (log, reporter) in stops.iter_mut().zip(reporters) {
+        log.push(reporter.audit().len());
+    }
+}
+
+/// [`check_safety`] that also judges, at each recorded stop point, the audit
+/// checks whose verdict a later event can reverse
+/// ([`invariants::check_at_stops`]). `stops[i]` lists reporter `i`'s audit-log
+/// length at each stop point ([`record_stop`]).
+fn check_safety_at<P: Simplex>(
+    checker: &mut Checker,
+    reporters: &[ChaosReporter<P>],
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    handoff: Handoff<()>,
+    stops: &[Vec<usize>],
+) {
     // Audit-history invariants plus the basic replica-state suite over the
     // lossless per-node event logs. The logs live in the retained reporters,
-    // so they hold at every step boundary, including while a node is down.
+    // so they hold every event, including those of a node that is down.
     // The chaos runner pins `input.configuration = N4F0C4` before spawning,
     // so the safety suite always judges that configuration.
-    invariants::check::<P>(
+    invariants::check_at_stops::<P, _, _>(
         commonware_consensus_fuzz_core::N4F0C4,
         term_length,
         optimistic_views,
         reporters,
+        stops,
     );
 
     // Summary-map checks over the inner mock reporters. `summaries` also
@@ -480,10 +587,18 @@ pub(crate) fn check_safety<P: Simplex>(
 
 /// Enact one action, then wait a bounded observation window (a finalization
 /// past the step baseline over the live set, or a deterministic timeout, which
-/// is normal pacing, never a finding), then run the safety suite. Shared by the
-/// fault loop and the heal-draining finishing phase, so every enacted action,
-/// including a recovery drawn after the episode budget ended, gets a runtime
-/// window before it is safety-checked.
+/// is normal pacing, never a finding), then run the checks of overwritable
+/// state ([`check_overwritable_state`]). Shared by the fault loop and the
+/// heal-draining finishing phase, so every enacted action, including a recovery
+/// drawn after the episode budget ended, gets a runtime window before it is
+/// checked.
+///
+/// The full suite runs once, at the end of the episode ([`check_safety_at`]).
+/// Its audit checks read append-only logs, so it still sees every event. Two of
+/// them can be reversed by a later event (a timeout trigger exempted by a later
+/// certificate, a certificate backed by later evidence), so they are also
+/// judged on the log prefixes recorded here at each step boundary, as a full
+/// check there would.
 #[allow(clippy::too_many_arguments)]
 async fn paced_enact<P: Simplex>(
     action: Action,
@@ -496,7 +611,7 @@ async fn paced_enact<P: Simplex>(
     input: &commonware_consensus_fuzz_core::FuzzInput,
     clock: &mut FinalizationClock,
     conditions: &[Condition],
-    checker: &mut Checker,
+    stops: &mut [Vec<usize>],
     reporters: &[ChaosReporter<P>],
 ) -> StepBoundary {
     enact(
@@ -524,13 +639,17 @@ async fn paced_enact<P: Simplex>(
     let deadline = context.current() + CHAOS_STEP_TIMEOUT;
     let boundary = wait_for_step_boundary(context, clock, &live, baseline, deadline).await;
 
-    check_safety::<P>(
-        checker,
+    #[cfg(test)]
+    if seams::take(|plant| plant == seams::Plant::ForeignProposal).is_some() {
+        seams::plant_foreign_proposal::<P>(&reporters[0]);
+    }
+    check_overwritable_state::<P>(
         reporters,
         P::effective_term_length(input.term_length),
         input.optimistic_views,
         input.handoff,
     );
+    record_stop::<P>(stops, reporters);
     boundary
 }
 
@@ -636,7 +755,7 @@ fn run_with<P: Simplex>(
         }
 
         let mut schedule = Schedule::new(n, quorum);
-        let mut checker = Checker::new();
+        let mut stops: Vec<Vec<usize>> = vec![Vec::new(); n];
 
         let finalization_budget = required_containers as usize;
         let mut observed_finalizations: HashSet<u64> = HashSet::new();
@@ -665,7 +784,7 @@ fn run_with<P: Simplex>(
                 &input,
                 &mut clock,
                 &schedule.conditions(),
-                &mut checker,
+                &mut stops,
                 &reporters,
             )
             .await;
@@ -700,7 +819,7 @@ fn run_with<P: Simplex>(
                 &input,
                 &mut clock,
                 &schedule.conditions(),
-                &mut checker,
+                &mut stops,
                 &reporters,
             )
             .await;
@@ -725,6 +844,13 @@ fn run_with<P: Simplex>(
         let live: HashSet<usize> = (0..n).collect();
         let max_baseline = clock.baseline(&live);
         let target = liveness_target(required_containers, max_baseline);
+        #[cfg(test)]
+        let target = if seams::take(|plant| plant == seams::Plant::StalledViolation).is_some() {
+            seams::plant_foreign_proposal::<P>(&reporters[0]);
+            u64::MAX
+        } else {
+            target
+        };
         let deadline = context.current() + CHAOS_LIVENESS_WINDOW;
         loop {
             clock.drain();
@@ -747,6 +873,16 @@ fn run_with<P: Simplex>(
                 .await,
                 StepBoundary::Timeout
             ) {
+                // Safety first: a violation the logs already hold is reported
+                // instead of the liveness failure.
+                check_safety_at::<P>(
+                    &mut Checker::new(),
+                    &reporters,
+                    term_length,
+                    input.optimistic_views,
+                    input.handoff,
+                    &stops,
+                );
                 clock.drain();
                 let mut diag = String::new();
                 for (node, reporter) in reporters.iter().enumerate() {
@@ -790,12 +926,13 @@ fn run_with<P: Simplex>(
         // window so any still-runnable work emits before the final safety check.
         context.sleep(CHAOS_FINISH_SETTLE).await;
         clock.drain();
-        check_safety::<P>(
-            &mut checker,
+        check_safety_at::<P>(
+            &mut Checker::new(),
             &reporters,
             term_length,
             input.optimistic_views,
             input.handoff,
+            &stops,
         );
         let state = context.auditor().state();
         #[cfg(test)]
@@ -890,6 +1027,35 @@ mod tests {
         let message = planted_failure(7, seams::Plant::Block { by: 0, of: 1 });
         assert!(
             message.starts_with(crate::invariants::HONEST_BLOCK),
+            "{message}"
+        );
+    }
+
+    /// A live control of the audit checks that run only at episode end: a
+    /// proposal request for a round another validator leads, recorded at the
+    /// first step boundary, still fails the episode.
+    #[test]
+    fn a_violation_at_a_step_fails_the_episode() {
+        let message = planted_failure(7, seams::Plant::ForeignProposal);
+        // The check is an `assert_eq!`.
+        assert!(
+            message.starts_with(
+                "assertion `left == right` failed: Invariant violation: non-leader requested proposal in round "
+            ),
+            "{message}"
+        );
+    }
+
+    /// A live control of safety before liveness: a violation recorded at the
+    /// terminal liveness gate, which then times out, is reported instead of the
+    /// liveness failure.
+    #[test]
+    fn a_violation_is_reported_before_a_liveness_failure() {
+        let message = planted_failure(7, seams::Plant::StalledViolation);
+        assert!(
+            message.starts_with(
+                "assertion `left == right` failed: Invariant violation: non-leader requested proposal in round "
+            ),
             "{message}"
         );
     }

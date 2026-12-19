@@ -146,6 +146,16 @@ impl<S: certificate::Scheme, D: Digest> AuditLog<S, D> {
         self.state.lock().events.clone()
     }
 
+    /// Number of events recorded so far, without copying them.
+    pub fn len(&self) -> usize {
+        self.state.lock().events.len()
+    }
+
+    /// Whether no event has been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().events.is_empty()
+    }
+
     pub fn record(&self, event: Event<S, D>) {
         let mut state = self.state.lock();
         let sequence = u64::try_from(state.events.len()).expect("audit history exceeds u64");
