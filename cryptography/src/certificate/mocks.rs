@@ -73,7 +73,7 @@ impl Signatures {
 #[derive(Debug, Default)]
 struct Certificates {
     next: u64,
-    by: HashMap<u64, SignedSubject>,
+    by: HashMap<u64, (SignedSubject, usize)>,
     by_artifact: HashMap<(SignedSubject, Signers), u64>,
 }
 
@@ -313,8 +313,9 @@ where
     {
         let mut signers = Vec::new();
         let mut signed_subject = None;
-        let mut inner = self.shared.0.lock();
 
+        // The iterator may sign each vote on demand using this same ledger.
+        // Release the lock before asking for the next attestation.
         for attestation in attestations {
             self.participants.key(attestation.signer).ok_or_else(|| {
                 Self::assembly_error(AssemblyError::UnknownSigner(attestation.signer))
@@ -324,6 +325,7 @@ where
                 Self::assembly_error(AssemblyError::MalformedSignature(attestation.signer))
             })?;
             let signature = u64::from(signature);
+            let inner = self.shared.0.lock();
             let entry = inner
                 .signatures
                 .by_signer
@@ -355,9 +357,11 @@ where
             Signers::try_from((&self.participants, signers)).map_err(Self::assembly_error)?;
         let signers = signers.require(self.participants.quorum::<S::Faults>())?;
 
+        // Record the certificate and its signer count together.
         let subject = signed_subject.expect("non-empty attestations establish a signed subject");
         let stored_subject = subject.clone();
         let artifact = (subject, signers);
+        let mut inner = self.shared.0.lock();
         let certificate = inner
             .certificates
             .by_artifact
@@ -365,12 +369,27 @@ where
             .copied()
             .unwrap_or_else(|| {
                 let certificate = inner.certificates.next();
-                inner.certificates.by.insert(certificate, stored_subject);
+                inner
+                    .certificates
+                    .by
+                    .insert(certificate, (stored_subject, artifact.1.count()));
                 inner.certificates.by_artifact.insert(artifact, certificate);
                 certificate
             });
 
         Ok(U64::new(certificate))
+    }
+
+    /// Returns the number of distinct signers recorded for a certificate in this ledger.
+    /// This lookup does not verify the certificate against a subject.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn certificate_signer_count(&self, certificate: &U64) -> Option<usize> {
+        let inner = self.shared.0.lock();
+        inner
+            .certificates
+            .by
+            .get(&u64::from(certificate))
+            .map(|(_, count)| *count)
     }
 
     /// Verifies a mock certificate.
@@ -390,7 +409,7 @@ where
             .certificates
             .by
             .get(&certificate)
-            .is_some_and(|subject| subject == &expected_subject)
+            .is_some_and(|(subject, _)| subject == &expected_subject)
             || Self::invalid("certificate not found or subject mismatched")
     }
 
@@ -1066,6 +1085,35 @@ mod tests {
 
         assert!(verification.verified.is_empty());
         assert!(verification.invalid.is_empty());
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    #[test]
+    fn certificate_signer_count_tracks_each_certificate() {
+        let fixture = fixture(&mut test_rng(), b"mock-scheme", 4);
+        let subject = TestSubject { message: b"vote" };
+        let assemble = |n| {
+            // Fail promptly if advancing the iterator would deadlock inside sign.
+            let votes = fixture.schemes[..n].iter().map(|scheme| {
+                assert!(
+                    scheme.generic.shared.0.try_lock().is_some(),
+                    "the vote iterator needs the ledger to sign"
+                );
+                scheme.sign::<Sha256Digest>(subject).unwrap()
+            });
+            fixture
+                .verifier
+                .assemble(non_empty![@votes], &Sequential)
+                .unwrap()
+        };
+
+        // One subject has two certificates with different signer sets.
+        let three = assemble(3);
+        let four = assemble(4);
+        let ledger = &fixture.verifier.generic;
+        assert_eq!(ledger.certificate_signer_count(&three), Some(3));
+        assert_eq!(ledger.certificate_signer_count(&four), Some(4));
+        assert_eq!(ledger.certificate_signer_count(&U64::new(u64::MAX)), None);
     }
 
     #[test]

@@ -92,7 +92,7 @@ use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
 use commonware_codec::{
     Buf, Codec, CodecFixed, EncodeSize, Error as CodecError, FixedSize, MaxEncodeSize, RangeCfg,
-    Read, ReadExt, Write, types::lazy::Lazy, util::max_items_size,
+    Read, ReadExt, Write, types::lazy::Lazy, varint::UInt,
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{
@@ -789,19 +789,27 @@ impl Signers {
         participants: u32,
         signers: impl IntoIterator<Item = Participant>,
     ) -> Result<Self, AssemblyError> {
-        let mut bitmap = BitMap::zeroes(u64::from(participants));
+        let mut result = Self {
+            bitmap: BitMap::zeroes(u64::from(participants)),
+        };
         for signer in signers.into_iter() {
-            let index = u64::from(signer.get());
-            if index >= bitmap.len() {
-                return Err(AssemblyError::UnknownSigner(signer));
-            }
-            if bitmap.get(index) {
-                return Err(AssemblyError::DuplicateSigner(signer));
-            }
-            bitmap.set(index, true);
+            result.insert(signer)?;
         }
 
-        Ok(Self { bitmap })
+        Ok(result)
+    }
+
+    /// Marks `signer`, rejecting an index outside the participant set or already marked.
+    fn insert(&mut self, signer: Participant) -> Result<(), AssemblyError> {
+        let index = u64::from(signer.get());
+        if index >= self.bitmap.len() {
+            return Err(AssemblyError::UnknownSigner(signer));
+        }
+        if self.bitmap.get(index) {
+            return Err(AssemblyError::DuplicateSigner(signer));
+        }
+        self.bitmap.set(index, true);
+        Ok(())
     }
 
     /// Requires at least `required` signers in an already validated set.
@@ -833,11 +841,17 @@ impl Signers {
     }
 }
 
-/// Returns an upper bound on the encoded size of a certificate with a signer bitmap over at most
-/// `participants` participants and one `signature_size`-byte signature per signer.
+/// The length prefix and one fixed-width signature per signer.
+fn max_signature_list_size(terms: u32, signature_size: usize) -> usize {
+    Widen::widen(terms)
+        .saturating_mul(signature_size)
+        .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
+}
+
+/// Upper bound for a signer bitmap and its signature list, saturating at [`usize::MAX`].
 pub(crate) fn max_individual_certificate_size(participants: u32, signature_size: usize) -> usize {
     Signers::max_encode_size(participants)
-        + max_items_size(Widen::widen(participants), signature_size)
+        .saturating_add(max_signature_list_size(participants, signature_size))
 }
 
 /// Builds [`Signers`] using the participant set as the valid signer-index range.
@@ -1120,8 +1134,19 @@ mod tests {
         let n: usize = Widen::widen(u32::MAX);
         assert_eq!(
             max_individual_certificate_size(u32::MAX, Signature::SIZE),
-            u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE + n * Signature::SIZE,
+            (u64::SIZE + n.div_ceil(8) + MAX_U32_VARINT_SIZE)
+                .saturating_add(n.saturating_mul(Signature::SIZE)),
         );
+    }
+
+    #[test]
+    fn individual_certificate_bound_saturates_on_overflow() {
+        assert_eq!(
+            max_individual_certificate_size(2, usize::MAX / 2 + 1),
+            usize::MAX
+        );
+        let signatures = usize::MAX - MAX_U32_VARINT_SIZE;
+        assert_eq!(max_individual_certificate_size(1, signatures), usize::MAX);
     }
 
     #[test]
@@ -1266,6 +1291,152 @@ mod tests {
             .collect();
         let verifier = Ed25519Scheme::verifier(NAMESPACE, participants);
         (signers, verifier)
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    mod signature_list {
+        use super::*;
+        use crate::certificate::individual::list::{self, Term};
+        use core::slice::from_ref;
+
+        type Entry<'a> = Term<'a, Ed25519Scheme, Sha256Digest>;
+
+        #[test]
+        fn follows_the_transcript_without_requiring_a_quorum() {
+            // Two of four participants sign different subjects in descending index order.
+            let (mut schemes, verifier) = setup_ed25519(4);
+            schemes.sort_by_key(|scheme| scheme.me().unwrap().index());
+            let a = schemes[2].sign::<Sha256Digest>(SUBJECT).unwrap();
+            let b = schemes[0].sign::<Sha256Digest>(OTHER_SUBJECT).unwrap();
+            let signatures = list::assemble(&verifier, non_empty![&a, &b]).unwrap();
+            let terms = [
+                Entry {
+                    signer: a.signer,
+                    subject: SUBJECT,
+                    known: None,
+                },
+                Entry {
+                    signer: b.signer,
+                    subject: OTHER_SUBJECT,
+                    known: None,
+                },
+            ];
+
+            // The wire carries only the signatures, in the order the caller supplied.
+            let bytes = signatures.encode();
+            let expected = vec![a.signature, b.signature];
+            assert_eq!(bytes, expected.encode());
+            assert_eq!(
+                list::max_size::<Ed25519Scheme>(2),
+                MAX_U32_VARINT_SIZE + 2 * Signature::SIZE
+            );
+            let signatures =
+                Vec::<Lazy<Signature>>::decode_cfg(bytes, &((..=2).into(), ())).unwrap();
+            let verify = |terms: &[Entry<'_>], signatures: &[Lazy<Signature>]| {
+                list::verify(&verifier, &mut test_rng(), terms, signatures, &Sequential)
+            };
+            assert!(verify(&terms, &signatures));
+            assert!(!verify(&[], &[]));
+            assert!(!verify(&terms[..1], &signatures));
+            assert!(!verify(&terms, &signatures[..1]));
+
+            // Independently change the order, the subject, and the signer.
+            let [mut first, second] = terms;
+            assert!(!verify(&[second, first.clone()], &signatures));
+            first.subject = OTHER_SUBJECT;
+            assert!(!verify(from_ref(&first), &signatures[..1]));
+            first.subject = SUBJECT;
+            first.signer = b.signer;
+            assert!(!verify(&[first], &signatures[..1]));
+        }
+
+        #[test]
+        fn rejects_invalid_signers_and_malformed_signatures() {
+            let (schemes, verifier) = setup_ed25519(4);
+            let a = schemes[0].sign::<Sha256Digest>(SUBJECT).unwrap();
+            let mut term = Entry {
+                signer: a.signer,
+                subject: SUBJECT,
+                known: Some(&a),
+            };
+            let verify = |terms: &[Entry<'_>], signatures: &[Lazy<Signature>]| {
+                list::verify(&verifier, &mut test_rng(), terms, signatures, &Sequential)
+            };
+
+            // A repeated, valid signature cannot count twice, even when already verified.
+            assert_eq!(
+                list::assemble(&verifier, non_empty![&a, &a]),
+                Err(AssemblyError::DuplicateSigner(a.signer))
+            );
+            assert!(!verify(
+                &[term.clone(), term.clone()],
+                &[a.signature.clone(), a.signature.clone()],
+            ));
+
+            // A known attestation must name the expected signer.
+            let other = schemes[1].sign::<Sha256Digest>(SUBJECT).unwrap();
+            term.known = Some(&other);
+            assert!(!verify(from_ref(&term), from_ref(&a.signature)));
+
+            // A matching known entry cannot place a signer outside the roster.
+            let unknown = Attestation {
+                signer: Participant::new(4),
+                ..a.clone()
+            };
+            assert_eq!(
+                list::assemble(&verifier, non_empty![&unknown]),
+                Err(AssemblyError::UnknownSigner(unknown.signer))
+            );
+            term.signer = unknown.signer;
+            term.known = Some(&unknown);
+            assert!(!verify(from_ref(&term), from_ref(&a.signature)));
+
+            // Identical deferred bytes must decode before they can match.
+            let malformed = Attestation {
+                signer: a.signer,
+                signature: Lazy::deferred(&mut bytes::Bytes::new(), ()),
+            };
+            assert_eq!(
+                list::assemble(&verifier, non_empty![&malformed]),
+                Err(AssemblyError::MalformedSignature(a.signer))
+            );
+            term.signer = a.signer;
+            term.known = Some(&malformed);
+            assert!(!verify(from_ref(&term), from_ref(&a.signature)));
+            assert!(!verify(&[term], from_ref(&malformed.signature)));
+        }
+
+        #[cfg(feature = "bls12381")]
+        #[test]
+        fn skips_only_the_verified_signature() {
+            let (schemes, inner) = setup_ed25519(4);
+            let verifier = Recording {
+                inner,
+                calls: Arc::default(),
+            };
+            let a = Recording::outer(schemes[0].sign::<Sha256Digest>(SUBJECT).unwrap());
+            let other = Recording::outer(schemes[0].sign::<Sha256Digest>(OTHER_SUBJECT).unwrap());
+            let term = Term::<_, Sha256Digest> {
+                signer: a.signer,
+                subject: SUBJECT,
+                known: Some(&a),
+            };
+            let verify = |attestation: &Attestation<Recording<Ed25519Scheme>>| {
+                list::verify(
+                    &verifier,
+                    &mut test_rng(),
+                    from_ref(&term),
+                    from_ref(&attestation.signature),
+                    &Sequential,
+                )
+            };
+
+            // Only the signature for the other subject reaches the scheme.
+            assert!(verify(&a));
+            assert!(verifier.calls.attestations.lock().is_empty());
+            assert!(!verify(&other));
+            assert_eq!(*verifier.calls.attestations.lock(), vec![vec![a.signer]]);
+        }
     }
 
     /// Signers report a signing membership, members report a non-signing one at their

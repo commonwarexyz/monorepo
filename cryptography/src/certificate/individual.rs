@@ -6,6 +6,8 @@
 //! batches when the public key implements [`BatchVerifier`]. Each scheme module provides a macro
 //! that wraps it in a protocol's [`Scheme`] implementation.
 
+commonware_macros::stability_mod!(ALPHA, pub mod list);
+
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
