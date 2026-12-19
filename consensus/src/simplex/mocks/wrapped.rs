@@ -238,13 +238,13 @@ where
 {
     type Signature = S::Signature;
 
-    fn sign_at<D: Digest>(
+    fn sign_after<D: Digest>(
         &self,
         subject: Self::Subject<'_, D>,
-        position: u64,
+        finalized: u64,
     ) -> Option<Attestation<Self>> {
         self.inner
-            .sign_at(subject.clone(), position)
+            .sign_after(subject.clone(), finalized)
             .map(|a| self.apply_behavior(subject, a))
     }
 
@@ -416,7 +416,7 @@ mod tests {
         let finalizes: Vec<_> = right
             .schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).unwrap())
+            .map(|scheme| Finalize::sign(scheme, View::zero(), proposal.clone()).unwrap())
             .collect();
         let finalization =
             Finalization::from_finalizes(&right.schemes[0], non_empty![@&finalizes], &Sequential)

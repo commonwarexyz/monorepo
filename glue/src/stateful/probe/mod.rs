@@ -720,7 +720,9 @@ mod test {
         };
         let finalizes: Vec<_> = schemes
             .iter()
-            .map(|scheme| Finalize::sign(scheme, proposal.clone()).expect("sign finalize"))
+            .map(|scheme| {
+                Finalize::sign(scheme, View::zero(), proposal.clone()).expect("sign finalize")
+            })
             .collect();
         let finalization =
             Finalization::from_finalizes(&schemes[0], non_empty![@finalizes.iter()], &Sequential)

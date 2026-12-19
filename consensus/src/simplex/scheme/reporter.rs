@@ -425,8 +425,7 @@ mod tests {
         let votes: Vec<_> = wrong_schemes
             .iter()
             .map(|scheme| {
-                Notarize::sign(scheme, proposal.round.view(), proposal.clone())
-                    .expect("signing failed")
+                Notarize::sign(scheme, View::zero(), proposal.clone()).expect("signing failed")
             })
             .collect();
         let notarization =

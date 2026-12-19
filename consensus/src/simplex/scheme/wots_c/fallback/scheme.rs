@@ -4,7 +4,6 @@ use super::{
     Certificate, Fallback, Part, Policy, Proof, Route, key_commitment, namespace, proof::quorum,
 };
 use crate::{
-    Viewable,
     simplex::{
         scheme::{Namespace, wots_c::Scheme as Wots},
         types::Subject,
@@ -257,13 +256,13 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
     }
 
     fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
-        self.sign_at(subject, subject.view().get())
+        self.sign_after(subject, 0)
     }
 
-    fn sign_at<D: Digest>(
+    fn sign_after<D: Digest>(
         &self,
         subject: Subject<'_, D>,
-        position: u64,
+        finalized: u64,
     ) -> Option<Attestation<Self>> {
         let route = Route::new::<E, _>(self.policy, self.epoch, subject)?;
 
@@ -278,14 +277,15 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
             });
         }
 
-        // An optimistic vote beyond the window must leave a key for the current timeout.
+        // A jump can leave earlier certifications pending. Only finalization
+        // retires every vote that still requires a one-time key.
         //
-        //   current   subject   slots left   key
-        //      8          9         1        fallback
-        //      8          8         1        last WOTS+C key
-        //      9          9         1        last WOTS+C key
+        //   16 slots    last finalized    vote           key
+        //                    7            Nullify(10)    fallback
+        //                    7            Finalize(8)    WOTS+C
+        //                    8            Nullify(10)    either
         if self.policy == Policy::Counter
-            && (!route.accepts_fallback() || position > (E::SLOTS / 2) as u64)
+            && (!route.accepts_fallback() || finalized >= (E::SLOTS / 2) as u64)
             && let Some(att) = self.wots.sign(subject)
         {
             return Some(Attestation {
@@ -417,28 +417,24 @@ impl<P: PublicKey, V: Variant, E: EpochConfig, K: Signer + Debug> CertificateSch
     where
         I: Iterator<Item = Attestation<Self>>,
     {
-        // Only the fixed schedule requires a homogeneous quorum at one slot.
+        // Assembly has no subject. Verification checks the schedule for every signer.
         let mut wots = Vec::new();
         let mut fallback = Vec::new();
-        let mut slot = None;
         for att in attestations {
             match att.signature.get() {
-                Some(Proof::Wots(s))
-                    if self.policy == Policy::Counter
-                        || (fallback.is_empty() && *slot.get_or_insert(s.slot) == s.slot) =>
-                {
+                Some(Proof::Wots(s)) => {
                     wots.push(Attestation::<Wots<P, V, E>> {
                         signer: att.signer,
                         signature: s.clone().into(),
                     });
                 }
-                Some(Proof::Fallback(s)) if self.policy == Policy::Counter || wots.is_empty() => {
+                Some(Proof::Fallback(s)) => {
                     fallback.push(Attestation {
                         signer: att.signer,
                         signature: s.clone().into(),
                     });
                 }
-                _ => return Err(AssemblyError::MalformedSignature(att.signer)),
+                None => return Err(AssemblyError::MalformedSignature(att.signer)),
             }
         }
 

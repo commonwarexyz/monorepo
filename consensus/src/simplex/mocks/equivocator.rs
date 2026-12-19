@@ -145,7 +145,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
                 .broadcast(me, Recipients::All, (digest_b, payload_b));
 
             // Notarize proposal A and send it to victim only
-            let notarize_a = Notarize::<S, _>::sign(&self.scheme, next_round.view(), proposal_a)
+            let notarize_a = Notarize::<S, _>::sign(&self.scheme, View::zero(), proposal_a)
                 .expect("sign failed");
             vote_sender.send(
                 Recipients::One(victim.clone()),
@@ -154,7 +154,7 @@ impl<E: Clock + Rng + Spawner, S: Scheme<H::Digest>, L: elector::Config<S>, H: H
             );
 
             // Notarize proposal B and send it to everyone else
-            let notarize_b = Notarize::<S, _>::sign(&self.scheme, next_round.view(), proposal_b)
+            let notarize_b = Notarize::<S, _>::sign(&self.scheme, View::zero(), proposal_b)
                 .expect("sign failed");
             let non_victims: Vec<_> = self
                 .scheme
