@@ -26,6 +26,40 @@ pub struct Initial<E: EpochConfig> {
 }
 
 impl<E: EpochConfig> Initial<E> {
+    /// Persists the initial secret before returning its registration material.
+    /// Repeat with the same authority after a crash before activation. Once
+    /// activated, only the lease recovery path can reopen this partition.
+    pub async fn provision<C: Context + Spawner + CryptoRng>(
+        context: C,
+        config: &super::Config,
+        authority: &Authority,
+        strategy: impl Strategy,
+    ) -> Result<Self, Error> {
+        let store = private_store::<C, E>(&context, config).await?;
+        match store.get(&Unit) {
+            None => {
+                let initial = context
+                    .child("bootstrap")
+                    .shared(true)
+                    .spawn(move |mut rng| async move { Self::generate(&mut rng, &strategy) })
+                    .await
+                    .map_err(|_| Error::Closed)?;
+                let record =
+                    Private::Registered(initial.seed.clone(), initial.registration(authority));
+                store.put_sync(Unit, record).await?;
+                Ok(initial)
+            }
+            Some(Private::Registered(seed, registration))
+                if registration.authority == authority.public_key() =>
+            {
+                let seed = seed.clone();
+                let tree = restore(&context, seed.clone(), registration.roots.clone(), 0).await?;
+                Ok(Self { seed, tree })
+            }
+            _ => Err(Error::Fenced),
+        }
+    }
+
     /// Generates independent signing material on the supplied CPU strategy.
     pub fn generate(rng: &mut impl CryptoRng, strategy: &impl Strategy) -> Self {
         let mut seed = [0; SEED_LEN];
@@ -101,6 +135,88 @@ impl Read for Cursor {
     }
 }
 
+// The pending registration and the first lease share a single atomic
+// record. A crash can never leave an independently reusable seed file.
+#[derive(Clone)]
+enum Private<E: EpochConfig> {
+    Registered(Seed, Registration<E>),
+    Active(Cursor),
+}
+
+impl<E: EpochConfig> Write for Private<E> {
+    fn write(&self, out: &mut impl bytes::BufMut) {
+        match self {
+            Self::Registered(seed, entry) => {
+                0u8.write(out);
+                seed.expose(|raw| raw.write(out));
+                entry.write(out);
+            }
+            Self::Active(cursor) => {
+                1u8.write(out);
+                cursor.write(out);
+            }
+        }
+    }
+}
+
+impl<E: EpochConfig> EncodeSize for Private<E> {
+    fn encode_size(&self) -> usize {
+        1 + match self {
+            Self::Registered(..) => SEED_LEN + Registration::<E>::SIZE,
+            Self::Active(cursor) => cursor.encode_size(),
+        }
+    }
+}
+
+impl<E: EpochConfig> Read for Private<E> {
+    type Cfg = ();
+    fn read_cfg(reader: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
+        match u8::read(reader)? {
+            0 => Ok(Self::Registered(
+                Secret::new(<[u8; SEED_LEN]>::read(reader)?),
+                Registration::read(reader)?,
+            )),
+            1 => Ok(Self::Active(Cursor::read_cfg(
+                reader,
+                &(u32::MAX as usize),
+            )?)),
+            _ => Err(CodecError::Invalid("Private", "unknown state")),
+        }
+    }
+}
+
+async fn private_store<C: Context, E: EpochConfig>(
+    context: &C,
+    config: &super::Config,
+) -> Result<Metadata<C, Unit, Private<E>>, Error> {
+    if config.partition.is_empty() {
+        return Err(Error::Config);
+    }
+    Ok(Metadata::init(
+        context.child("leases"),
+        metadata::Config {
+            partition: format!("{}_wots_private", config.partition),
+            codec_config: (),
+        },
+    )
+    .await?)
+}
+
+async fn restore<C: Context + Spawner, E: EpochConfig>(
+    context: &C,
+    seed: Seed,
+    roots: Arc<super::Roots<E>>,
+    next: usize,
+) -> Result<Tree<E>, Error> {
+    context
+        .child("restore")
+        .shared(true)
+        .spawn(move |_| async move { seed.expose(|s| Tree::resume(*s, roots, next)) })
+        .await
+        .map_err(|_| Error::Closed)?
+        .ok_or(Error::Fenced)
+}
+
 pub(super) type Key<E> = (ForestId, Permit<Wots, E>);
 
 struct Active<E: EpochConfig> {
@@ -145,7 +261,14 @@ impl<E: EpochConfig> Issuer<E> {
         let next = active.tree.next();
         let end = active.end;
         if next + count > end.min(limit) {
-            active.requested = active.requested.max(count + reserve);
+            // A data job that fits only needs a lease extension. Ask for
+            // promotion when the job would enter the control reserve.
+            let requested = if next + count > limit {
+                count + reserve
+            } else {
+                count
+            };
+            active.requested = active.requested.max(requested);
             self.refill.send_replace(());
             return Ok(None);
         }
@@ -165,13 +288,28 @@ impl<E: EpochConfig> Issuer<E> {
     }
 
     pub(crate) async fn reserve(&self, count: usize, control: bool) -> Result<Vec<Key<E>>, Error> {
+        // One authorized job can span a forest boundary. Acquire all
+        // its keys before releasing the job, including on outbox replay.
+        let limit = if control {
+            E::SLOTS
+        } else {
+            E::SLOTS - self.active.lock().reserve
+        };
         let mut progress = self.progress.clone();
-        loop {
-            if let Some(keys) = self.take(count, control)? {
-                return Ok(keys);
+        let mut keys = Vec::new();
+        while keys.len() < count {
+            let chunk = (count - keys.len()).min(limit);
+            if let Some(batch) = self.take(chunk, control)? {
+                if keys.is_empty() {
+                    keys = batch;
+                } else {
+                    keys.extend(batch);
+                }
+            } else {
+                progress.changed().await.map_err(|_| Error::Closed)?;
             }
-            progress.changed().await.map_err(|_| Error::Closed)?;
         }
+        Ok(keys)
     }
 
     pub(crate) async fn ready(&self) -> bool {
@@ -201,7 +339,7 @@ pub struct Session<P: PublicKey, E: EpochConfig> {
 }
 
 pub(super) struct Writer<C: Context, E: EpochConfig> {
-    state: Metadata<C, Unit, Cursor>,
+    state: Metadata<C, Unit, Private<E>>,
     issuer: Arc<Issuer<E>>,
     authority: Authority,
     refill: watch::Receiver<()>,
@@ -216,7 +354,6 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
         catalog: Arc<Catalog<P, E>>,
         authority: Authority,
         initial: Option<Initial<E>>,
-        strategy: impl Strategy,
     ) -> Result<(Self, Session<P, E>), Error> {
         let key = authority.public_key();
         let index = catalog
@@ -225,16 +362,26 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
             .position(|r| r.authority == key)
             .ok_or(Error::Config)?;
         let owner = Participant::from_usize(index);
-        let store = Metadata::<_, Unit, Cursor>::init(
-            context.child("leases"),
-            metadata::Config {
-                partition: format!("{}_wots_private", config.partition),
-                codec_config: config.retention.get(),
-            },
-        )
-        .await?;
-        let (mut cursor, mut tree) = match (store.get(&Unit), initial) {
-            (None, Some(initial)) if catalog.keys[index] == initial.registration(&authority) => {
+        let store = private_store::<C, E>(&context, config).await?;
+        let private = store.get(&Unit);
+        let initial = match (private, initial) {
+            (Some(Private::Registered(seed, entry)), None) if *entry == catalog.keys[index] => {
+                let tree = restore(&context, seed.clone(), entry.roots.clone(), 0).await?;
+                Some(Initial {
+                    seed: seed.clone(),
+                    tree,
+                })
+            }
+            (Some(Private::Registered(_, entry)), initial) if *entry == catalog.keys[index] => {
+                initial
+            }
+            (Some(Private::Registered(..)), _) => return Err(Error::Fenced),
+            (_, initial) => initial,
+        };
+        let (mut cursor, tree) = match (private, initial) {
+            (None | Some(Private::Registered(..)), Some(initial))
+                if catalog.keys[index] == initial.registration(&authority) =>
+            {
                 let cursor = Cursor {
                     context: catalog.context,
                     owner,
@@ -248,7 +395,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                 };
                 (cursor, initial.tree)
             }
-            (Some(cursor), None)
+            (Some(Private::Active(cursor)), None)
                 if cursor.context == catalog.context
                     && cursor.owner == owner
                     && cursor.end as usize <= E::SLOTS =>
@@ -258,23 +405,15 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                     return Err(Error::Fenced);
                 }
                 let seed = cursor.seed.clone();
-                let label = cursor.label;
-                let tree = context
-                    .child("restore")
-                    .shared(true)
-                    .spawn(
-                        move |_| async move { seed.expose(|s| Tree::build(*s, label, &strategy)) },
-                    )
-                    .await
-                    .map_err(|_| Error::Closed)?;
-                if tree.roots() != &roots {
+                let next = cursor.end as usize;
+                if roots.label != cursor.label {
                     return Err(Error::Fenced);
                 }
+                let tree = restore(&context, seed, roots, next).await?;
                 (cursor.clone(), tree)
             }
             _ => return Err(Error::Fenced),
         };
-        tree.skip_to(cursor.end as usize);
         let lease = config.lease.get().min(E::SLOTS);
         let end = tree.next().saturating_add(lease).min(E::SLOTS);
         cursor.end = end as u32;
@@ -292,7 +431,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
             retired.insert(old, limit);
             previous = Some(serial);
         }
-        let state = store.put_sync(Unit, cursor).await?;
+        let state = store.put_sync(Unit, Private::Active(cursor)).await?;
         let (tx, refill) = watch::channel(());
         let (progress, rx) = watch::channel(());
         let issuer = Arc::new(Issuer {
@@ -332,41 +471,55 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
     ) -> Result<(), Error> {
         let mut standby = None;
         loop {
-            let mut cursor = self.state.get(&Unit).ok_or(Error::Fenced)?.clone();
+            let Some(Private::Active(mut cursor)) = self.state.get(&Unit).cloned() else {
+                return Err(Error::Fenced);
+            };
             let serial = cursor.last_prepared.checked_add(1).ok_or(Error::Fenced)?;
             let authority = self.authority.clone();
             let strategy = strategy.clone();
             let owner = cursor.owner;
             let binding = cursor.context;
-            let mut build =
-                context
-                    .child("prepare")
-                    .shared(true)
-                    .spawn(move |mut rng| async move {
-                        let initial = Initial::<E>::generate(&mut rng, &strategy);
-                        let manifest = Manifest::sign(
-                            &authority,
-                            binding,
-                            owner,
-                            serial,
-                            initial.tree.roots().clone(),
-                        );
-                        (initial, manifest)
-                    });
+            // Reserve the serial before delegating any work to the builder.
+            // A crash can abandon a standby but cannot fork its serial.
+            cursor.last_prepared = serial;
+            self.state = self
+                .state
+                .put_sync(Unit, Private::Active(cursor.clone()))
+                .await?;
+            let build = context
+                .child("prepare")
+                .shared(true)
+                .spawn(move |mut rng| async move {
+                    let initial = Initial::<E>::generate(&mut rng, &strategy);
+                    let manifest = Manifest::sign(
+                        &authority,
+                        binding,
+                        owner,
+                        serial,
+                        initial.tree.roots().clone(),
+                    );
+                    (initial, manifest)
+                });
+            // The active forest can extend its lease even while the
+            // public journal is syncing the next manifest.
+            let mut preparing = std::pin::pin!(async {
+                let (initial, manifest) = build.await.map_err(|_| Error::Closed)?;
+                let id = manifest.id();
+                mailbox.publish(manifest).await?;
+                Ok::<_, Error>((id, initial))
+            });
             loop {
+                let prepared = async {
+                    if standby.is_some() {
+                        futures::future::pending().await
+                    } else {
+                        (&mut preparing).await
+                    }
+                };
                 commonware_macros::select! {
-                    result = async { if standby.is_some(){futures::future::pending().await} else { (&mut build).await } } => {
-                        let (initial,manifest)=result.map_err(|_|Error::Closed)?;
-                        let id=manifest.id();
-                        // A crash may abandon this standby. Reserve its serial before
-                        // any peer could learn the delegation.
-                        cursor.last_prepared=serial;
-                        self.state=self.state.put_sync(Unit,cursor.clone()).await?;
-                        mailbox.publish(manifest).await?;
-                        standby=Some((id,initial));
-                    },
+                    result = prepared => standby = Some(result?),
                     result = self.refill.changed() => {
-                        result.map_err(|_|Error::Closed)?;
+                        result.map_err(|_| Error::Closed)?;
                     },
                 }
                 let (next, requested, low, reserve) = {
@@ -390,7 +543,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                     cursor.seed = initial.seed;
                     let end = self.lease.max(requested).min(E::SLOTS);
                     cursor.end = end as u32;
-                    self.state = self.state.put_sync(Unit, cursor).await?;
+                    self.state = self.state.put_sync(Unit, Private::Active(cursor)).await?;
                     {
                         let mut active = self.issuer.active.lock();
                         active.tree = initial.tree;
@@ -406,7 +559,10 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig> Writer<C, E> {
                 if old < E::SLOTS && need >= old {
                     let end = old.saturating_add(self.lease).max(need).min(E::SLOTS);
                     cursor.end = end as u32;
-                    self.state = self.state.put_sync(Unit, cursor.clone()).await?;
+                    self.state = self
+                        .state
+                        .put_sync(Unit, Private::Active(cursor.clone()))
+                        .await?;
                     let mut active = self.issuer.active.lock();
                     active.end = end;
                     if active.tree.next() + active.requested <= end {

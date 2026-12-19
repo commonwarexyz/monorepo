@@ -328,6 +328,11 @@ where
         self.inner.is_stateful()
     }
 
+    #[commonware_macros::stability(ALPHA)]
+    async fn signing_ready(&self) -> bool {
+        self.inner.signing_ready().await
+    }
+
     fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
         self.inner.recover_signature(signature)
     }

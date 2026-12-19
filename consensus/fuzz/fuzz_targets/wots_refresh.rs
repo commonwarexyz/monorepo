@@ -1,6 +1,9 @@
 #![no_main]
 
-use commonware_consensus::wots_c::fuzz::exercise;
+use commonware_consensus::wots_c::fuzz::{exercise, initialize};
 use libfuzzer_sys::fuzz_target;
 
-fuzz_target!(|input: &[u8]| exercise(input));
+fuzz_target!(
+    init: { initialize(); },
+    |input: &[u8]| exercise(input)
+);

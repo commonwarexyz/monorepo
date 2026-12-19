@@ -24,6 +24,7 @@ use crate::{
     },
     types::{Participant, Round},
 };
+use commonware_cryptography::certificate::Scheme as _;
 use commonware_p2p::{Blocker as _, Sender};
 use commonware_runtime::{
     Clock as _,
@@ -128,6 +129,7 @@ where
 
     /// Retires volatile publication attempts the machine discharged.
     fn retire(&mut self, retired: &[EffectId]) {
+        self.crypto.retire(retired);
         self.egress.retire(retired);
         self.hooks.retired(retired);
         let _ = self
@@ -173,6 +175,11 @@ where
                         .observe_da_vote_latency::<T::Hasher>(vote.header(), now);
                 }
                 self.telemetry.metrics.observe_sign_request(request, &span);
+                if self.crypto.scheme().ordinary().is_stateful() {
+                    self.crypto
+                        .wait_for_keys(id, generation, requests, span, root);
+                    return Ok(());
+                }
                 let permit = self.reserve_crypto(TaskClass::LocalSigning, 1)?;
                 self.crypto
                     .sign(permit, id, generation, requests, span, root);
@@ -199,10 +206,14 @@ where
                             .observe_da_vote_latency::<T::Hasher>(vote.header(), now);
                     }
                 }
-
-                // The batch is all or nothing and preserves order. Any signing failure is fatal
-                // before a completion is constructed. Signatures are independent, so the batch
-                // fans out across the critical pool.
+                // The batch is all-or-nothing and order preserving; any failure is fatal before a
+                // completion is constructed. Signatures are independent, so the batch fans out
+                // across the critical pool.
+                if self.crypto.scheme().ordinary().is_stateful() {
+                    self.crypto
+                        .wait_for_keys(id, generation, requests, span, root);
+                    return Ok(());
+                }
                 let permit = self.reserve_crypto(TaskClass::LocalSigning, workers)?;
                 self.crypto
                     .sign_batch(permit, id, generation, requests, span, root);

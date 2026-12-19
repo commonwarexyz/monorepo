@@ -37,7 +37,8 @@ fn config(name: &str) -> Config {
     Config {
         partition: name.to_owned(),
         capacity: NZUsize!(32),
-        retention: NZUsize!(32),
+        interval: Duration::from_secs(1),
+        burst: NZUsize!(32),
         lease: NZUsize!(4),
         control_reserve: 2,
         retry: Duration::from_millis(50),
@@ -88,6 +89,8 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
         let signer = S::signer(session).unwrap();
         let _run = actor.start(net);
+        let foreign = Round::new(Epoch::new(8), View::new(1));
+        assert!(Nullify::<S>::sign::<Digest>(&signer, foreign).is_none());
         let mut seen = BTreeSet::new();
         let mut votes = Vec::new();
         for i in 1..=36 {
@@ -109,6 +112,31 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
                 .await
                 .unwrap();
         let _read = observer.start(reader);
+        // A block can start with an arbitrary decodable proof. Only a
+        // request for a proof should ever initiate a pull.
+        let check = S::marshal::<Digest>(mailbox.clone());
+        let proof = consensus_simplex::types::Finalization::<S, Digest> {
+            proposal: consensus_simplex::types::Proposal::new(
+                round(2),
+                View::new(1),
+                Digest([4; 32]),
+            ),
+            certificate: Certificate {
+                signers: commonware_cryptography::certificate::Signers::new(
+                    1,
+                    [Participant::new(0)],
+                )
+                .unwrap(),
+                signatures: vec![signature.clone()],
+            },
+        }
+        .encode();
+        let block = consensus_simplex::marshal::resolver::handler::Key::Block(Digest([4; 32]));
+        let finalized = consensus_simplex::marshal::resolver::handler::Key::Finalized {
+            height: Height::new(2),
+        };
+        assert!(check(&a, &block, &proof).is_none());
+        assert!(check(&a, &finalized, &proof).is_some());
         let mut gate = S::votes::<Digest, _>(&mailbox, receive);
         assert!(matches!(
             mailbox
@@ -153,6 +181,13 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
             vec![(name, initial.registration(&key))],
         )
         .unwrap();
+        let cold = Catalog::new(
+            Protocol::Multimmit,
+            NS,
+            EPOCH,
+            vec![(id(17), initial.registration(&key))],
+        )
+        .unwrap();
         let (actor, _) = Actor::open(ctx.child("manager"), config("multi"), catalog, Sequential)
             .await
             .unwrap();
@@ -168,6 +203,7 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
             .unwrap(),
         );
         let scheme = M::signer(&parameters, session).unwrap();
+        let verifier = M::verifier(&parameters, cold.clone()).unwrap();
         let _run = actor.start(channel);
         let cancelled = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
         drop(cancelled);
@@ -219,6 +255,25 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
                     .verify_aggregates::<_, Digest>(&mut ctx, &claims, &Sequential),
                 [true]
             );
+            let have = cold.contains(attestation.signer, sig.forest);
+            assert_eq!(
+                verifier
+                    .ordinary()
+                    .verify_aggregates::<_, Digest>(&mut ctx, &claims, &Sequential),
+                [have]
+            );
+            if !have {
+                let proof = scheme.ordinary().catalog().manifest(sig.forest).unwrap();
+                cold.import(sig.forest, proof.as_ref().clone()).unwrap();
+                assert_eq!(
+                    verifier.ordinary().verify_aggregates::<_, Digest>(
+                        &mut ctx,
+                        &claims,
+                        &Sequential
+                    ),
+                    [true]
+                );
+            }
             let refs = scheme
                 .references::<commonware_cryptography::Sha256>(&Artifact::NoVote(vote))
                 .unwrap();
@@ -347,13 +402,13 @@ use commonware_cryptography::{Sha256, certificate::Roster as _};
 use commonware_runtime::buffer::paged::{self, CacheRef};
 use commonware_utils::{NZDuration, NZU64};
 
-fn committee(
-    protocol: Protocol,
-) -> (
-    Vec<P>,
-    Vec<(P, Registration<E>)>,
-    Vec<(Authority, Initial<E>)>,
-) {
+struct Committee {
+    peers: Vec<P>,
+    roster: Vec<(P, Registration<E>)>,
+    keys: Vec<(Authority, Initial<E>)>,
+}
+
+fn committee(protocol: Protocol) -> Committee {
     let mut rng = TestRng::new(57);
     let mut peers = vec![id(1), id(2)];
     peers.sort();
@@ -365,13 +420,21 @@ fn committee(
         roster.push((name.clone(), initial.registration(&key)));
         keys.push((key, initial));
     }
-    (peers, roster, keys)
+    Committee {
+        peers,
+        roster,
+        keys,
+    }
 }
 
 #[test]
 fn live_multimmit_finalizes_across_refresh_without_announcements() {
     runner().start(|ctx| async move {
-        let (peers, roster, keys) = committee(Protocol::Multimmit);
+        let Committee {
+            peers,
+            roster,
+            keys,
+        } = committee(Protocol::Multimmit);
         let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
         let protocol = keys::test_config(
             EPOCH.get(),
@@ -461,7 +524,11 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
 #[test]
 fn live_simplex_finalizes_across_refresh() {
     runner().start(|ctx| async move {
-        let (peers, roster, keys) = committee(Protocol::Simplex);
+        let Committee {
+            peers,
+            roster,
+            keys,
+        } = committee(Protocol::Simplex);
         let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
         let relay = Arc::new(mocks::relay::Relay::<Digest, _>::new());
         let mut reporters = Vec::new();
@@ -550,5 +617,154 @@ fn live_simplex_finalizes_across_refresh() {
             reporter.assert_no_faults();
             reporter.assert_no_invalid();
         }
+    });
+}
+
+#[test]
+fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
+    let ((roster, used), checkpoint) = runner().start_and_recover(|mut ctx| async move {
+        let owner = id(1);
+        let key = Authority::from_seed(17);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(owner.clone(), initial.registration(&key))];
+        let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
+        let network = start_network(&ctx, vec![owner.clone()], 32768).await;
+        let channel = network
+            .control(owner)
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let mut limits = config("hot");
+        limits.control_reserve = 14;
+        let (actor, _) = Actor::open(ctx.child("service"), limits, catalog, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
+        let _task = actor.start(channel);
+        let mut used = BTreeSet::new();
+        let mut forests = BTreeSet::new();
+        // Two data slots per forest. Do not advance a view between attempts.
+        for _ in 0..2 {
+            let batch = session.issuer.reserve(5, false).await.unwrap();
+            for (id, key) in batch {
+                let slot = key.sign(&[7; 32]).slot;
+                assert!(slot < 2);
+                assert!(used.insert((id, slot)));
+                forests.insert(id);
+            }
+        }
+        assert!(forests.len() >= 5);
+        (roster, used)
+    });
+    deterministic::Runner::from(checkpoint).start(|ctx| async move {
+        let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+        let (actor, _) = Actor::open(ctx.child("reopen"), config("hot"), catalog, Sequential)
+            .await
+            .unwrap();
+        let (_actor, session) = actor.signer(Authority::from_seed(17), None).await.unwrap();
+        for (id, slot) in &used {
+            assert!(session.issuer.issued(*id, *slot));
+        }
+        let (id, key) = session
+            .issuer
+            .take(1, true)
+            .unwrap()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert!(!used.contains(&(id, key.sign(&[8; 32]).slot)));
+    });
+}
+
+#[test]
+fn archive_admission_replenishes_after_competing_manifests() {
+    runner().start(|mut ctx| async move {
+        let a = id(1);
+        let b = id(2);
+        let peers = vec![a.clone(), b.clone()];
+        let net = start_network(&ctx, peers.clone(), 32768).await;
+        let authority = Authority::from_seed(12);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(a.clone(), initial.registration(&authority))];
+        let issuer = Participant::new(0);
+        let source = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let destination = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let (server, origin) = Actor::open(ctx.child("server"), config("out"), source, Sequential)
+            .await
+            .unwrap();
+        let mut one = config("in");
+        one.burst = NZUsize!(1);
+        one.capacity = NZUsize!(1);
+        let (reader, sink) = Actor::open(ctx.child("reader"), one, destination.clone(), Sequential)
+            .await
+            .unwrap();
+        let _server = server.start(
+            net.control(a.clone())
+                .register(0, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+        );
+        let _reader = reader.start(
+            net.control(b.clone())
+                .register(0, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+        );
+        link_all(&net, &peers).await;
+        ctx.sleep(Duration::from_millis(10)).await;
+        let mut ids = Vec::new();
+        for _ in 0..2 {
+            let roots = Initial::<E>::generate(&mut ctx, &Sequential)
+                .registration(&authority)
+                .roots;
+            let manifest = Manifest::sign(&authority, destination.commitment(), issuer, 1, roots);
+            ids.push(manifest.id());
+            origin.install(manifest).await.unwrap();
+        }
+        let (missing, repaired) = futures::join!(sink.ensure(b, issuer, Digest([7; 32])), async {
+            ctx.sleep(Duration::from_millis(5)).await;
+            sink.ensure(a.clone(), issuer, ids[0]).await
+        });
+        assert!(missing.is_err());
+        repaired.unwrap();
+        assert!(sink.ensure(a.clone(), issuer, ids[1]).await.is_err());
+        ctx.sleep(Duration::from_secs(1)).await;
+        sink.ensure(a, issuer, ids[1]).await.unwrap();
+        for id in ids {
+            assert!(destination.contains(issuer, id));
+        }
+    });
+}
+
+#[test]
+fn provisional_registration_survives_crash_but_cannot_reset_a_signer() {
+    let (registration, checkpoint) = runner().start_and_recover(|ctx| async move {
+        let key = Authority::from_seed(427);
+        let initial = Initial::<E>::provision(ctx, &config("pre"), &key, Sequential)
+            .await
+            .unwrap();
+        initial.registration(&key)
+    });
+    deterministic::Runner::from(checkpoint).start(|ctx| async move {
+        let key = Authority::from_seed(427);
+        let cfg = config("pre");
+        let initial = Initial::<E>::provision(ctx.child("load"), &cfg, &key, Sequential)
+            .await
+            .unwrap();
+        assert_eq!(initial.registration(&key), registration);
+        drop(initial);
+        let catalog =
+            Catalog::new(Protocol::Simplex, NS, EPOCH, vec![(id(1), registration)]).unwrap();
+        let (actor, _) = Actor::open(ctx.child("writer"), cfg.clone(), catalog, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(key.clone(), None).await.unwrap();
+        let signer = S::signer(session).unwrap();
+        assert!(Nullify::<S>::sign::<Digest>(&signer, round(1)).is_some());
+        drop(actor);
+        assert!(matches!(
+            Initial::<E>::provision(ctx.child("reset"), &cfg, &key, Sequential).await,
+            Err(Error::Fenced)
+        ));
     });
 }

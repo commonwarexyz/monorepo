@@ -6,6 +6,7 @@ use super::{
 use crate::{
     Epochable,
     multimmit::config::Parameters,
+    types::Epoch,
     wots_c::{self, Catalog, Protocol, Session},
 };
 use commonware_cryptography::{Digest, Hasher, Sha256};
@@ -27,18 +28,33 @@ impl wots_c::Role for Ordinary {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = OrdinarySubject;
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
+        subject.epoch()
+    }
+    fn control<D: Digest>(subject: &Self::Subject<'_, D>) -> bool {
+        !matches!(subject.0, super::Ordinary::TransactionBlock { .. })
+    }
     type Faults = N5f1;
 }
 impl wots_c::Role for Availability {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = &'a DaSubject;
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
+        subject.epoch()
+    }
+    fn control<D: Digest>(_: &Self::Subject<'_, D>) -> bool {
+        false
+    }
     type Faults = Available;
 }
 impl wots_c::Role for Timeout {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = &'a NullifySubject;
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
+        subject.epoch()
+    }
     type Faults = NullifyFaults;
 }
 
@@ -65,6 +81,15 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig> super::Scheme for Sc
     }
     fn da_signers(_: &Self::Da, certificate: &super::DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers.count())
+    }
+    fn producer_evidence(
+        ordinary: &Self::Ordinary,
+        vote: &commonware_cryptography::certificate::Attestation<Self::Ordinary>,
+    ) -> bool {
+        // Leave malformed signatures to normal verification.
+        vote.signature
+            .get()
+            .is_none_or(|sig| ordinary.catalog().contains(vote.signer, sig.forest))
     }
     async fn reserve(
         scheme: &Generic<Self>,

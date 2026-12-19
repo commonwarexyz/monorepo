@@ -5,6 +5,7 @@ use super::{
     Catalog, Certificate, Error, Protocol, Roots, Session, Signature, Wots,
     signing::{Issuer, Key},
 };
+use crate::types::Epoch;
 use commonware_codec::{FixedSize, MaxEncodeSize, Read, types::lazy::Lazy, varint::UInt};
 use commonware_cryptography::{
     Digest, PublicKey,
@@ -33,6 +34,12 @@ pub trait Role: Clone + fmt::Debug + Send + Sync + 'static {
     type Namespace: Namespace;
     /// Domain-separated subject.
     type Subject<'a, D: Digest>: Subject<Namespace = Self::Namespace>;
+    /// Registration epoch required by this subject.
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch;
+    /// Whether a direct signing request may use the control reserve.
+    fn control<D: Digest>(_subject: &Self::Subject<'_, D>) -> bool {
+        true
+    }
     /// Quorum for a signer bitmap.
     type Faults: Faults;
 }
@@ -87,16 +94,40 @@ impl<P: PublicKey, E: EpochConfig, R: Role> Scheme<P, E, R> {
         &self.catalog
     }
 
-    fn item<'a>(
+    fn stage_certificate<'a, D: Digest>(
+        &self,
+        subject: &R::Subject<'_, D>,
+        cert: &'a Certificate<E>,
+        items: &mut Vec<Item<'a, E>>,
+    ) -> bool {
+        if cert.signers.len() != self.participants().len()
+            || cert.signers.count() != cert.signatures.len()
+            || cert.signatures.len() < self.participants().quorum::<R::Faults>() as usize
+        {
+            return false;
+        }
+        let start = items.len();
+        for (signer, signature) in cert.signers.iter().zip(&cert.signatures) {
+            let Some(item) = self.item::<D>(signer, subject, signature) else {
+                items.truncate(start);
+                return false;
+            };
+            items.push(item);
+        }
+        true
+    }
+
+    fn item<'a, D: Digest>(
         &self,
         signer: Participant,
-        subject: &impl Subject<Namespace = R::Namespace>,
+        subject: &R::Subject<'_, D>,
         sig: &'a Signature<E>,
     ) -> Option<Item<'a, E>> {
-        if self
-            .issuer
-            .as_ref()
-            .is_some_and(|me| me.owner == signer && !me.issued(sig.forest, sig.vote.slot))
+        if R::epoch::<D>(subject) != self.catalog.epoch
+            || self
+                .issuer
+                .as_ref()
+                .is_some_and(|me| me.owner == signer && !me.issued(sig.forest, sig.vote.slot))
         {
             return None;
         }
@@ -131,28 +162,36 @@ impl<P: PublicKey, E: EpochConfig, R: Role> Verifier for Scheme<P, E, R> {
 
     fn verify_certificate<G: CryptoRng, D: Digest>(
         &self,
-        _: &mut G,
+        _rng: &mut G,
         subject: Self::Subject<'_, D>,
         cert: &Self::Certificate,
         strategy: &impl Strategy,
     ) -> bool {
-        if cert.signers.len() != self.participants().len()
-            || cert.signers.count() != cert.signatures.len()
-            || cert.signatures.len() < self.participants().quorum::<R::Faults>() as usize
-        {
-            return false;
-        }
-        let Some(items) = cert
-            .signers
-            .iter()
-            .zip(&cert.signatures)
-            .map(|(p, sig)| self.item(p, &subject, sig))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        verify(&items, strategy).into_iter().all(|ok| ok)
+        let mut items = Vec::new();
+        self.stage_certificate::<D>(&subject, cert, &mut items)
+            && verify(&items, strategy).into_iter().all(|ok| ok)
     }
+
+    fn verify_certificates<'a, G: CryptoRng, D: Digest>(
+        &self,
+        _rng: &mut G,
+        certificates: &[(Self::Subject<'a, D>, &'a Self::Certificate)],
+        strategy: &impl Strategy,
+    ) -> Vec<bool> {
+        let mut items = Vec::new();
+        let mut spans = Vec::with_capacity(certificates.len());
+        for (subject, cert) in certificates {
+            let start = items.len();
+            let staged = self.stage_certificate::<D>(subject, cert, &mut items);
+            spans.push(staged.then_some(start..items.len()));
+        }
+        let valid = verify(&items, strategy);
+        spans
+            .into_iter()
+            .map(|span| span.is_some_and(|range| valid[range].iter().all(|&ok| ok)))
+            .collect()
+    }
+
     fn max_certificate_size(n: u32) -> usize {
         BitMap::<1>::max_encode_size(u64::from(n))
             .saturating_add((n as usize).saturating_mul(Signature::<E>::SIZE))
@@ -182,11 +221,14 @@ impl<P: PublicKey, E: EpochConfig, R: Role> certificate::Scheme for Scheme<P, E,
     type Signature = Signature<E>;
 
     fn sign<D: Digest>(&self, subject: Self::Subject<'_, D>) -> Option<Attestation<Self>> {
+        if R::epoch::<D>(&subject) != self.catalog.epoch {
+            return None;
+        }
         let issuer = self.issuer.as_ref()?;
         let signer = issuer.owner;
         let (forest, key) = match &self.reserved {
             Some(batch) => batch.lock().pop()?,
-            None => issuer.take(1, true).ok()??.pop()?,
+            None => issuer.take(1, R::control::<D>(&subject)).ok()??.pop()?,
         };
         let identity = self.participants().get(signer.into())?;
         let digest = refresh::digest::<Wots, E>(
@@ -214,7 +256,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role> certificate::Scheme for Scheme<P, E,
     ) -> bool {
         a.signature
             .get()
-            .and_then(|sig| self.item(a.signer, &subject, sig))
+            .and_then(|sig| self.item::<D>(a.signer, &subject, sig))
             .is_some_and(|item| verify(&[item], strategy)[0])
     }
 
@@ -238,7 +280,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role> certificate::Scheme for Scheme<P, E,
             if let Some(item) = a
                 .signature
                 .get()
-                .and_then(|sig| self.item(a.signer, &subject, sig))
+                .and_then(|sig| self.item::<D>(a.signer, &subject, sig))
             {
                 items.push(item);
                 indices.push(i);
@@ -356,9 +398,27 @@ impl<P: PublicKey, E: EpochConfig, R: Role> Aggregator for Scheme<P, E, R> {
         let mut owners = Vec::new();
         let mut valid = vec![true; claims.len()];
         for (index, claim) in claims.iter().enumerate() {
+            // Known terms may have been checked by an independent verifier.
+            // A shortcut must never let this node accept a proof whose public
+            // dependencies it cannot serve to another reader.
+            if let Claim::Aggregate { terms, aggregate } = claim
+                && terms.iter().zip(*aggregate).any(|(term, listed)| {
+                    term.known.is_some()
+                        && !listed.get().is_some_and(|signature| {
+                            self.catalog.contains(term.signer, signature.forest)
+                                && self.issuer.as_ref().is_none_or(|issuer| {
+                                    issuer.owner != term.signer
+                                        || issuer.issued(signature.forest, signature.vote.slot)
+                                })
+                        })
+                })
+            {
+                valid[index] = false;
+                continue;
+            }
             let start = items.len();
             if !certificate::stage_listed(self.participants(), claim, |p, subject, sig| {
-                let Some(item) = self.item(p, subject, sig) else {
+                let Some(item) = self.item::<D>(p, subject, sig) else {
                     return false;
                 };
                 items.push(item);

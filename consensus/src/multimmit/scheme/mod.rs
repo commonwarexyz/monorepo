@@ -392,6 +392,16 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The count is read without verifying the certificate.
     fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 
+    /// Whether the original producer signature can be checked locally.
+    /// An unknown public dependency leaves the block pending for repair.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn producer_evidence(
+        _ordinary: &Self::Ordinary,
+        _vote: &certificate::Attestation<Self::Ordinary>,
+    ) -> bool {
+        true
+    }
+
     /// Writes a stable, domain-unique identifier for this signature suite into `hasher`.
     ///
     /// Use fixed protocol constants so the commitment is stable across compilers and builds.

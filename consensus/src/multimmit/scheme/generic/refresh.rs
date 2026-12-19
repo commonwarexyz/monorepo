@@ -10,7 +10,7 @@ use crate::{
     multimmit::{
         Planes,
         scheme::wots_c::Scheme,
-        types::{Artifact, ClosingReport, DaCertificate, ViewProof, VoteBody},
+        types::{Anchor, Artifact, ClosingReport, DaCertificate, ViewProof, VoteBody},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
     wots_c::{Error, Gate, Mailbox, References},
@@ -54,6 +54,20 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             match check {
                 RoleCheck::Attestation(_, a) => refs.attestation(a)?,
                 RoleCheck::Certificate(_, c) => refs.certificate(c)?,
+            }
+        }
+        // The reducer verifies these anchors as separate dependencies. A
+        // standalone proof must be portable even if its leader never arrived.
+        let leader = match artifact {
+            Artifact::Vqc(qc) => Some(qc.leader()),
+            Artifact::Lqc(qc) => Some(qc.leader()),
+            _ => None,
+        };
+        if let Some(leader) = leader {
+            for entry in leader.proposals() {
+                if let Anchor::Certificate(cert) = entry.anchor() {
+                    refs.certificate(cert.certificate())?;
+                }
             }
         }
         if let Artifact::Vote(vote) = artifact {

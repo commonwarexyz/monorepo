@@ -231,6 +231,7 @@ pub(crate) enum RuntimeEvent<P: Array, S: Scheme, D: Digest> {
     PersistenceCapacity(Result<(), persistence::Error>),
     Application(Finished<AppResult<D>>),
     Crypto(Finished<CryptoResult<S, D>>),
+    SigningFailed(super::Fatal),
     ChainTask(ChainUpdate<S, D>),
     ViewTimer,
     ProductionTimer,
@@ -258,6 +259,7 @@ impl<P: Array, S: Scheme, D: Digest> RuntimeEvent<P, S, D> {
             Self::Persistence(_)
             | Self::PersistenceCapacity(_)
             | Self::Publication
+            | Self::SigningFailed(_)
             | Self::Heartbeat
             | Self::Inspection(_)
             | Self::InputClosed => None,
@@ -641,9 +643,12 @@ where
             Arm::Application => probe
                 .poll(|cx| self.app.poll_completed(cx))
                 .map(RuntimeEvent::Application),
-            Arm::Crypto => probe
-                .poll(|cx| self.crypto.poll_completed(cx))
-                .map(RuntimeEvent::Crypto),
+            Arm::Crypto => probe.poll(|cx| {
+                if let Err(error) = self.crypto.dispatch_ready(cx, &mut self.tasks) {
+                    return Poll::Ready(RuntimeEvent::SigningFailed(error));
+                }
+                self.crypto.poll_completed(cx).map(RuntimeEvent::Crypto)
+            }),
             Arm::ChainTask => self.chains.updates().map_or(Poll::Pending, |updates| {
                 probe
                     .recv(updates)

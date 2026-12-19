@@ -6,8 +6,8 @@
 //!
 //! # Lifecycle
 //!
-//! 1. Choose a single geometry and protocol for this epoch. Generate an [Initial]
-//!    forest on a background worker. Authenticate each [Registration] together
+//! 1. Choose a single geometry and protocol for this epoch. Use [Initial::provision]
+//!    before publishing roots. Authenticate each [Registration] together
 //!    with its participant identity. Give the committee source its own trust
 //!    anchor. Registrations cannot authenticate themselves.
 //! 2. Construct a fresh [Catalog] per node and [Actor::open] its public store.
@@ -18,16 +18,25 @@
 //! 3. Start the service on its own authenticated epoch channel before starting
 //!    the voter. Supervise the returned handle alongside the engine. Stop the
 //!    engine on service failure. Configure the channel for one [Manifest] plus
-//!    a tag. Configure retention per participant to cover the whole epoch,
-//!    including abandoned announcements and recovery. Each installed forest
-//!    holds one public root list in memory for synchronous verification.
+//!    a tag. Provision storage and memory through epoch retirement.
+//!    Each installed forest holds one root list for synchronous verification.
+//!    Each issuer can cost up to one burst per admission interval in addition
+//!    to local imports and any new window opened by a restart. Choose the
+//!    interval to support the expected rate of honest replacement.
 //! 4. Consume the session in the engine's refresh scheme. Give only a public
-//!    verifier to independent readers. Attach the typed [Gate] to each
-//!    channel that delivers signatures, including proof resolvers. Gates
-//!    park cold inputs for bounded repair from their source. A timeout leaves
-//!    the usual protocol retransmission and resolver rules in charge.
+//!    verifier to independent readers. For Simplex attach the `votes`,
+//!    `certificates` and `resolver` gates. Multimmit's `with_refresh`
+//!    attaches all four. [Gate] parks cold inputs for bounded repair from
+//!    their source. A timeout leaves retransmission to the protocol.
+//!    For Marshal use `init_with_preflight` (Simplex) or the resolver's
+//!    `with_preflight` (Multimmit). For a boundary derive `closing_preflight`
+//!    and `witness_preflight` from the request and combine with [both] when
+//!    both epochs use refresh. Bare verification methods require all public
+//!    dependencies to be present. A missing manifest needs repair before
+//!    attributing a verification failure to the sender.
 //! 5. Stop the voter before sealing. Keep its service running through
-//!    Multimmit's authority fence and any remaining private signing. Before
+//!    Multimmit's authority fence and any remaining private signing, or
+//!    reopen the exclusive writer with [Actor::start_local]. Before
 //!    retiring a supplier, transfer the exact public dependencies of every
 //!    retained object to a reachable archive. This includes the original
 //!    producer's envelope across rotations, both halves of a boundary, and
@@ -40,10 +49,10 @@
 //! signatures occupy 420 bytes and a manifest occupies 270,057 bytes.
 //! An active forest and its replacement together cache at most 256 MiB of
 //! public leaves, plus root lists, current paths and worker scratch. Recovery
-//! rebuilds the active cache from the private seed and checks the roots.
+//! rebuilds one subtree, then checks later subtrees on first use.
 //! Size the lease for a typical burst and the control reserve for view traffic
-//! during preparation. Every atomic signing job must fit a fresh forest after
-//! its reserve. Sustained progress requires preparation to outrun demand.
+//! during preparation. A Multimmit batch can span multiple generations.
+//! Sustained progress requires preparation to outrun demand.
 //!
 //! # Trust and custody
 //!
@@ -56,6 +65,8 @@
 //! resolving its [References].
 
 mod actor;
+#[cfg(feature = "arbitrary")]
+mod arbitrary;
 mod catalog;
 #[cfg(any(test, feature = "fuzz"))]
 pub mod fuzz;
@@ -72,7 +83,7 @@ use commonware_cryptography_wots_c::{
     SEED_LEN, WotsCSha256W512,
     consensus::{EpochRoots, refresh::Forest},
 };
-pub use gate::{Gate, References};
+pub use gate::{Gate, Preflight, References, both};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 pub use wire::{Certificate, Manifest, Signature};
@@ -114,6 +125,9 @@ pub enum Error {
     /// A failed update consumes the store.
     #[error(transparent)]
     Storage(#[from] commonware_storage::metadata::Error),
+    /// A failed archive read or update.
+    #[error(transparent)]
+    Journal(#[from] commonware_storage::journal::Error),
 }
 #[cfg(test)]
 mod tests;

@@ -204,9 +204,16 @@ impl<H: Hasher, T: Strategy, S: Scheme> Reader<H, T> for Native<S, H::Digest> {
             SignedTransactionBlock::<S, H::Digest>::decode(bytes).map_err(|_| Error::Proof)?;
         if block.header().context().origin().is_some()
             || self.protocol.payment_chain(block.header().chain())
-            || !self
-                .scheme
-                .verify_transaction_block(&mut rng, &block, strategy)
+            || self.protocol.producer(block.header().chain()) != Some(block.attestation().signer)
+        {
+            return Err(Error::Proof);
+        }
+        if !S::producer_evidence(self.scheme.ordinary(), block.attestation()) {
+            return Err(Error::Missing);
+        }
+        if !self
+            .scheme
+            .verify_transaction_block(&mut rng, &block, strategy)
         {
             return Err(Error::Proof);
         }
@@ -427,8 +434,9 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
     /// must verify under the origin epoch's verifier, match the carried header, and come from a
     /// producer with the same stable identity.
     ///
-    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch` is
-    /// not registered, for example after [`Self::retire`].
+    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch`
+    /// is not currently registered (for example after [`Self::retire`]), or
+    /// the origin's public signature evidence still needs to be installed.
     pub fn verify_carried(
         &self,
         header: &TransactionBlockHeader<H::Digest>,

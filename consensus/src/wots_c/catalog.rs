@@ -134,6 +134,23 @@ impl<P: PublicKey, E: EpochConfig> Catalog<P, E> {
         self.context
     }
 
+    /// Returns the exact replacement proofs for an object. Initial roots
+    /// travel with the roster. Never export a partial set on a cache miss.
+    pub fn export(&self, refs: &super::References) -> Result<Vec<Arc<Manifest<E>>>, Error> {
+        let mut proofs = Vec::new();
+        for (issuer, id) in refs.iter() {
+            if self.initial.get(usize::from(issuer)) == Some(&id) {
+                continue;
+            }
+            let proof = self.manifest(id).ok_or(Error::Missing(id))?;
+            if proof.issuer != issuer {
+                return Err(Error::Invalid);
+            }
+            proofs.push(proof);
+        }
+        Ok(proofs)
+    }
+
     /// Looks up a retained replacement for serving or portable export.
     pub fn manifest(&self, id: ForestId) -> Option<Arc<Manifest<E>>> {
         self.manifests.lock().proofs.get(&id).cloned()

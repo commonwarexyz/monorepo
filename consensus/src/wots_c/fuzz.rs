@@ -18,6 +18,7 @@ use commonware_parallel::Sequential;
 use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
 use commonware_utils::{NZUsize, Participant, TestRng};
 use std::{
+    collections::BTreeSet,
     sync::{Arc, LazyLock},
     time::Duration,
 };
@@ -79,11 +80,21 @@ fn config(partition: &str) -> Config {
     Config {
         partition: partition.to_owned(),
         capacity: NZUsize!(8),
-        retention: NZUsize!(8),
+        interval: Duration::from_secs(1),
+        burst: NZUsize!(8),
         lease: NZUsize!(4),
         control_reserve: 1,
         retry: Duration::from_millis(20),
     }
+}
+
+static SIMPLEX: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Simplex));
+static MULTIMMIT: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Multimmit));
+
+/// Prepare the SLH-DSA fixtures outside the fuzz target's input deadline.
+pub fn initialize() {
+    LazyLock::force(&SIMPLEX);
+    LazyLock::force(&MULTIMMIT);
 }
 
 /// Drives the bounded codecs and an authenticated two-peer repair session.
@@ -101,8 +112,6 @@ pub fn exercise(input: &[u8]) {
     let Some(&mode) = input.first() else {
         return;
     };
-    static SIMPLEX: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Simplex));
-    static MULTIMMIT: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Multimmit));
     let (keys, protocol) = if mode & 1 == 0 {
         (&*SIMPLEX, Protocol::Simplex)
     } else {
@@ -121,6 +130,9 @@ pub fn exercise(input: &[u8]) {
             catalog.import(id, candidate).is_ok(),
             mutated == fixture.encode()
         );
+    }
+    if mode & 64 != 0 {
+        exercise_leases(keys, protocol, input);
     }
     if mode & 4 == 0 {
         return;
@@ -192,11 +204,59 @@ pub fn exercise(input: &[u8]) {
     });
 }
 
+// Exercise the real writer across a crash with unsubmitted, canceled,
+// and spent permits. Stop before standby preparation to isolate the lease
+// boundary from public announcement and avoid signing a manifest per input.
+fn exercise_leases(keys: &Fixture, protocol: Protocol, input: &[u8]) {
+    let end = 1 + usize::from(input.get(1).copied().unwrap_or_default() % 15);
+    let mut limits = config("recovery");
+    limits.lease = std::num::NonZeroUsize::new(end).unwrap();
+    let mut spent = BTreeSet::new();
+    let mut checkpoint = None;
+    for boot in 0..2 {
+        let runner = checkpoint
+            .take()
+            .map_or_else(deterministic::Runner::default, deterministic::Runner::from);
+        let (slots, state) = runner.start_and_recover(|ctx| {
+            let catalog = keys.catalog(protocol);
+            let authority = Authority::from_seed(71);
+            let initial =
+                (boot == 0).then(|| Initial::<E>::generate(&mut TestRng::new(981), &Sequential));
+            let limits = limits.clone();
+            async move {
+                let (actor, _) = Actor::open(ctx.child("lease"), limits, catalog, Sequential)
+                    .await
+                    .unwrap();
+                let (_actor, session) = actor.signer(authority, initial).await.unwrap();
+                let mut slots = Vec::new();
+                for &op in input.iter().take(16) {
+                    let count = 1 + usize::from(op % 4);
+                    let Some(batch) = session.issuer.take(count, op & 4 != 0).unwrap() else {
+                        continue;
+                    };
+                    for (id, key) in batch {
+                        if op & 8 == 0 {
+                            slots.push((id, key.sign(&[op; 32]).slot));
+                        }
+                    }
+                }
+                slots
+            }
+        });
+        for (id, slot) in slots {
+            let slot_index = slot as usize;
+            assert!(slot_index >= boot * end && slot_index < (boot + 1) * end);
+            assert!(spent.insert((id, slot)));
+        }
+        checkpoint = Some(state);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
     fn byzantine_and_delayed_repair() {
-        for mode in [4, 13, 22, 31, 44, 63] {
+        for mode in [4, 13, 22, 31, 44, 63, 68, 79] {
             super::exercise(&[mode, 91, 0, 128, 13, 0, 1]);
         }
     }

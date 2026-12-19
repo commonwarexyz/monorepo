@@ -270,11 +270,11 @@ impl Client {
 /// next committee needs neither a preferred candidate nor an active engine.
 pub struct Request<'a, H: Hasher, S: Scheme, N: Scheme> {
     protocol: &'a Protocol<H::Digest>,
-    current: &'a Generic<S>,
-    next: Generic<N>,
+    pub(super) current: &'a Generic<S>,
+    pub(super) next: Generic<N>,
     sources: Vec<Option<ChainId>>,
-    closing_limit: usize,
-    witness_limit: usize,
+    pub(super) closing_limit: usize,
+    pub(super) witness_limit: usize,
 }
 
 impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {

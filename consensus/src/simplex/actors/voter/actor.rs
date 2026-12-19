@@ -1417,19 +1417,22 @@ impl<
 
                 // Wait for a timeout to fire or for a message to arrive
                 let (deadline, reason) = self.state.next_timeout();
-                self.waiting_to_sign.retain(|v|self.state.tracks(*v));
-                let pending_view=self.waiting_to_sign.first().copied();
-                let readiness=self.state.signing_ready();
-                let wait_for_key=async move {
-                    if pending_view.is_none(){pending().await}
+                self.waiting_to_sign.retain(|v| self.state.tracks(*v));
+                let pending_view = self.waiting_to_sign.first().copied();
+                let readiness = self.state.signing_ready();
+                let wait_for_key = async move {
+                    if pending_view.is_none() {
+                        pending().await
+                    }
                     readiness.await
                 };
-                let retry=self.state.voted_nullify(self.state.current_view());
-                let timer=self.context.sleep_until(deadline);
-                let readiness=self.state.signing_ready();
-                let timeout=async move {
+                // A retry reuses the journaled vote and needs no fresh slot.
+                let retry = self.state.voted_nullify(self.state.current_view());
+                let timer = self.context.sleep_until(deadline);
+                let readiness = self.state.signing_ready();
+                let timeout = async move {
                     timer.await;
-                    if !retry && !readiness.await { pending::<()>().await; }
+                    retry || readiness.await
                 };
                 let start = self.state.current_view();
                 let mut nullify = None;
@@ -1440,12 +1443,13 @@ impl<
             on_stopped => {
                 debug!("context shutdown, stopping voter");
             },
-            ready=wait_for_key=>{
+            ready = wait_for_key => {
                 if !ready { break; }
-                view=pending_view.expect("only pending views wait for a key");
+                view = pending_view.expect("only pending views wait for a key");
                 self.waiting_to_sign.remove(&view);
             },
-            _ = timeout => {
+            ready = timeout => {
+                if !ready { break; }
                 // Process the timeout (the constructed nullify is staged for the broadcast phase)
                 let current_view = self.state.current_view();
                 let span = info_span!(

@@ -1,100 +1,80 @@
 //! Evidence routing for one native segment and its side of a boundary.
 //! Layer the closing and successor gates when both epochs use refreshed keys.
 
-use super::wire::Proof;
+use super::{
+    boundary::Request,
+    wire::{Key, Proof},
+};
 use crate::{
+    Epochable,
     multimmit::{
-        scheme::{Generic, wots_c::Scheme},
-        types::{Artifact, Lqc},
+        epoch::Sealed,
+        scheme::{Generic, Scheme as Suite, wots_c::Scheme},
+        types::{Artifact, Lqc, SignedTransactionBlock},
     },
-    wots_c::{Error, Gate, Mailbox, References},
+    wots_c::{Error, Mailbox, Manifest, Preflight, References},
 };
 use bytes::Bytes;
-use commonware_codec::{Decode, RangeCfg};
-use commonware_cryptography::{Hasher, PublicKey};
+use commonware_codec::{Decode, DecodeExt, RangeCfg, ReadExt};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::consensus::EpochConfig;
-use commonware_p2p::Receiver;
-use commonware_resolver::p2p::response_value;
+use commonware_utils::sequence::U64;
 use std::sync::Arc;
 
-/// Which proof of a consecutive pair belongs to this verifier.
-#[derive(Clone, Copy, Debug)]
-pub enum Side {
-    /// The closing epoch's L-QC.
-    Closing,
-    /// The successor's selection witness.
-    Witness,
-}
-
 impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
+    /// Collect the exact public evidence for this origin's producer envelopes.
+    /// Call on each retained origin verifier, including for repeated carries.
+    /// Send the descriptors alongside the envelopes and install them before
+    /// calling `Epochs::verify_carried`. This requires no private keys.
+    pub fn sealed_manifests<D: Digest>(
+        &self,
+        seal: &Sealed<D>,
+    ) -> Result<Vec<Arc<Manifest<E>>>, Error> {
+        let mut refs = References::default();
+        for bytes in seal.signed_blocks() {
+            let epoch =
+                crate::types::Epoch::read(&mut bytes.clone()).map_err(|_| Error::Invalid)?;
+            if epoch != self.epoch() {
+                continue;
+            }
+            let block = SignedTransactionBlock::<Scheme<P, E>, D>::decode(bytes.clone())
+                .map_err(|_| Error::Invalid)?;
+            refs.attestation(block.attestation())?;
+        }
+        self.ordinary().catalog().export(&refs)
+    }
+
     /// Resolves exact and history-bearing L-QCs before delivery to the
     /// segment's resolver. Block and tip-record responses pass through.
-    pub fn marshal_gate<H: Hasher, R: Receiver<Name = P>>(
+    pub fn marshal_preflight<H: Hasher>(
         &self,
         mailbox: &Mailbox<P, E>,
-        receiver: R,
-    ) -> Result<Gate<R, E>, Error> {
+    ) -> Result<Preflight<P, Key<H::Digest>>, Error> {
         let scheme = self.public_for(mailbox)?;
+        let mailbox = mailbox.clone();
         let codec = scheme.codec_config();
         let max = codec
             .max_proof_bytes::<Scheme<P, E>, H::Digest>()
             .ok_or(Error::Config)?
             .get();
-        Ok(mailbox.gate(receiver, move |bytes| {
-            let Some(value) = response_value(bytes) else {
-                return Ok(References::default());
-            };
-            if value.len() > max {
-                return Ok(References::default());
-            }
-            let lqc = if let Ok(proof) =
-                Proof::<Scheme<P, E>, H::Digest>::decode_cfg(value.clone(), &codec)
-            {
-                Arc::unwrap_or_clone(proof.lqc)
-            } else if let Ok(lqc) = Lqc::decode_cfg(value, &codec) {
-                lqc
-            } else {
-                return Ok(References::default());
-            };
-            scheme.references::<H>(&Artifact::Lqc(lqc))
-        }))
-    }
-
-    /// Hydrates this epoch's half of a portable boundary. Install a gate per
-    /// refreshed half, with the same trusted size cap as the boundary client.
-    pub fn boundary_gate<H: Hasher, R: Receiver<Name = P>>(
-        &self,
-        mailbox: &Mailbox<P, E>,
-        receiver: R,
-        side: Side,
-        max_pair: usize,
-    ) -> Result<Gate<R, E>, Error> {
-        let scheme = self.public_for(mailbox)?;
-        let codec = scheme.codec_config();
-        let max = codec
-            .max_artifact_bytes::<Scheme<P, E>, H::Digest>()
-            .ok_or(Error::Config)?
-            .get();
-        Ok(mailbox.gate(receiver, move |bytes| {
-            let Some(value) = response_value(bytes) else {
-                return Ok(References::default());
-            };
-            if value.len() > max_pair {
-                return Err(Error::Invalid);
-            }
-            let bounds = (RangeCfg::from(1..=max_pair), RangeCfg::from(1..=max_pair));
-            let (closing, witness) =
-                <(Bytes, Bytes)>::decode_cfg(value, &bounds).map_err(|_| Error::Invalid)?;
-            let half = match side {
-                Side::Closing => closing,
-                Side::Witness => witness,
-            };
-            if half.len() > max {
-                return Err(Error::Invalid);
-            }
-            let lqc = Lqc::decode_cfg(half, &codec).map_err(|_| Error::Invalid)?;
-            scheme.references::<H>(&Artifact::Lqc(lqc))
-        }))
+        Ok(Box::new(
+            move |source: &P, key: &Key<H::Digest>, value: &Bytes| {
+                if value.len() > max {
+                    return None;
+                }
+                let lqc = match key {
+                    Key::Blocks { .. } | Key::Records { .. } => return None,
+                    Key::Proofs { .. } => {
+                        let proof =
+                            Proof::<Scheme<P, E>, H::Digest>::decode_cfg(value.clone(), &codec)
+                                .ok()?;
+                        Arc::unwrap_or_clone(proof.lqc)
+                    }
+                    Key::Lqc { .. } => Lqc::decode_cfg(value.clone(), &codec).ok()?,
+                };
+                mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(lqc)).ok()?)
+            },
+        ))
     }
 
     fn public_for(&self, mailbox: &Mailbox<P, E>) -> Result<Self, Error> {
@@ -102,5 +82,44 @@ impl<P: PublicKey, E: EpochConfig> Generic<Scheme<P, E>> {
             return Err(Error::Config);
         }
         Scheme::verifier(self.parameters(), mailbox.catalog().clone()).map_err(|_| Error::Config)
+    }
+}
+
+impl<H: Hasher, P: PublicKey, E: EpochConfig, N: Suite> Request<'_, H, Scheme<P, E>, N> {
+    /// Resolve the closing L-QC under the outgoing committee.
+    pub fn closing_preflight(&self, mailbox: &Mailbox<P, E>) -> Result<Preflight<P, U64>, Error> {
+        let scheme = self.current.public_for(mailbox)?;
+        let closing = self.closing_limit;
+        let witness = self.witness_limit;
+        let mailbox = mailbox.clone();
+        Ok(Box::new(move |source, key, value| {
+            if u64::from(key.clone()) != scheme.parameters().epoch().get() {
+                return None;
+            }
+            let bounds = (RangeCfg::from(1..=closing), RangeCfg::from(1..=witness));
+            let (bytes, _) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
+            let proof = Lqc::decode_cfg(bytes, &scheme.codec_config()).ok()?;
+            mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(proof)).ok()?)
+        }))
+    }
+}
+
+impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig> Request<'_, H, S, Scheme<P, E>> {
+    /// Decode with the successor parameters derived by this request, even
+    /// before the returning node has opened the successor epoch.
+    pub fn witness_preflight(&self, mailbox: &Mailbox<P, E>) -> Result<Preflight<P, U64>, Error> {
+        let scheme = self.next.public_for(mailbox)?;
+        let closing = self.closing_limit;
+        let witness = self.witness_limit;
+        let mailbox = mailbox.clone();
+        Ok(Box::new(move |source, key, value| {
+            if u64::from(key.clone()).checked_add(1) != Some(scheme.parameters().epoch().get()) {
+                return None;
+            }
+            let bounds = (RangeCfg::from(1..=closing), RangeCfg::from(1..=witness));
+            let (_, bytes) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
+            let proof = Lqc::decode_cfg(bytes, &scheme.codec_config()).ok()?;
+            mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(proof)).ok()?)
+        }))
     }
 }

@@ -68,6 +68,53 @@ where
     R: P2pReceiver<Name = N>,
     N: Array,
 {
+    configure(context, config, backfill, |engine| engine)
+}
+
+type Peer<E, N, C, B, D> =
+    p2p::Engine<E, N, C, B, Key<D>, handler::Handler<D>, handler::Handler<D>>;
+
+/// Initialize backfill with a dependency check for matched responses. A
+/// missing dependency retries the fetch without penalizing the responder.
+#[commonware_macros::stability(ALPHA)]
+pub fn init_with_preflight<E, C, B, D, S, R, N>(
+    context: E,
+    config: Config<N, C, B>,
+    backfill: (S, R),
+    check: impl Fn(&N, &Key<D>, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
+    + Send
+    + Sync
+    + 'static,
+) -> (HandlerReceiver<D>, Mailbox<D, N>)
+where
+    E: Rng + Spawner + Clock + Metrics,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
+    D: Digest,
+    S: Sender<Name = N>,
+    R: P2pReceiver<Name = N>,
+    N: Array,
+{
+    configure(context, config, backfill, |engine| {
+        engine.with_preflight(check)
+    })
+}
+
+fn configure<E, C, B, D, S, R, N>(
+    context: E,
+    config: Config<N, C, B>,
+    backfill: (S, R),
+    configure: impl FnOnce(Peer<E, N, C, B, D>) -> Peer<E, N, C, B, D>,
+) -> (HandlerReceiver<D>, Mailbox<D, N>)
+where
+    E: Rng + Spawner + Clock + Metrics,
+    C: Provider<Name = N>,
+    B: Blocker<Name = N>,
+    D: Digest,
+    S: Sender<Name = N>,
+    R: P2pReceiver<Name = N>,
+    N: Array,
+{
     // Every handler entry is one message the network admitted on the backfill channel, and peer
     // requests are dropped once the ready queue is full, so hold as many as the channel.
     let (sender, receiver) = mailbox::new(context.child("handler"), backfill.1.capacity());
@@ -87,6 +134,6 @@ where
             priority_responses: config.priority_responses,
         },
     );
-    resolver_engine.start(backfill);
+    configure(resolver_engine).start(backfill);
     (HandlerReceiver::new(receiver), resolver)
 }

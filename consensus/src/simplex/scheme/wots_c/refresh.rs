@@ -3,6 +3,7 @@
 use crate::{
     Epochable,
     simplex::{
+        marshal::resolver::handler::Key,
         scheme::Namespace,
         types::{Certificate, Subject, Vote as Ballot},
     },
@@ -23,6 +24,12 @@ impl wots_c::Role for Vote {
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> crate::types::Epoch {
+        match subject {
+            Subject::Notarize { proposal } | Subject::Finalize { proposal } => proposal.epoch(),
+            Subject::Nullify { round } => round.epoch(),
+        }
+    }
 }
 
 /// Opt-in alternative to the fixed-tree [super::Scheme].
@@ -83,26 +90,32 @@ impl<P: PublicKey, E: EpochConfig> Scheme<P, E> {
             Self::references(&certificate, catalog.epoch)
         })
     }
-    /// Resolves the common proposal-and-certificate prefix of notarized and
-    /// finalized Marshal replies. Each epoch's gate handles only its own proofs.
-    pub fn marshal<D: Digest, R: Receiver<Name = P>>(
-        mailbox: &Mailbox<P, E>,
-        receiver: R,
-    ) -> Gate<R, E> {
-        let catalog = mailbox.catalog().clone();
-        mailbox.gate(receiver, move |bytes| {
-            let mut refs = References::default();
-            if let Some(mut value) = commonware_resolver::p2p::response_value(bytes)
-                && let Ok(proof) = crate::simplex::types::Finalization::<Self, D>::read_cfg(
-                    &mut value,
-                    &catalog.members.len(),
-                )
-                && proof.epoch() == catalog.epoch
-            {
-                refs.certificate(&proof.certificate)?;
+    /// Resolves certified backfill responses for this epoch. Pass this
+    /// callback to `marshal::resolver::p2p::init_with_preflight`. For a
+    /// multi-epoch archive, route by the requested height or round.
+    pub fn marshal<D: Digest>(
+        mailbox: Mailbox<P, E>,
+    ) -> impl Fn(&P, &Key<D>, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
+    {
+        move |peer, key, value| {
+            if matches!(key, Key::Block(_)) {
+                return None;
             }
-            Ok(refs)
-        })
+            let catalog = mailbox.catalog();
+            // Notarization and finalization have the same proposal and
+            // certificate prefix. The consumer checks the full typed reply.
+            let proof = crate::simplex::types::Finalization::<Self, D>::read_cfg(
+                &mut value.clone(),
+                &catalog.members.len(),
+            )
+            .ok()?;
+            if proof.epoch() != catalog.epoch {
+                return None;
+            }
+            let mut refs = References::default();
+            refs.certificate(&proof.certificate).ok()?;
+            mailbox.preflight(peer, refs)
+        }
     }
 
     /// References for offline packaging and archival repair.

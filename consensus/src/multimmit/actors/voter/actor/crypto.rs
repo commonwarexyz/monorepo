@@ -1,13 +1,13 @@
 //! Signing, certificate assembly, and nullification recovery on the critical pool.
 
-use super::{DigestOf, Finished, VoterTypes};
+use super::{DigestOf, Fatal, Finished, VoterTypes};
 use crate::{
     Viewable as _,
     multimmit::{
         actors::{
             util::{WorkerPanicked, offload},
             voter::{
-                tasks::TaskPermit,
+                tasks::{TaskClass, TaskError, TaskPermit, TaskReservations},
                 telemetry::{TraceContext, metrics::Metrics},
             },
         },
@@ -21,17 +21,18 @@ use crate::{
     },
     types::View,
 };
-use commonware_cryptography::{Digest, Hasher, certificate::Scheme as _};
+use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
     telemetry::metrics::{Histogram, HistogramExt as _},
 };
 use commonware_utils::{Array, futures::Pool};
-use futures::FutureExt as _;
+use futures::{FutureExt as _, future::BoxFuture};
 use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
 use std::{
+    collections::BTreeMap,
     sync::Arc,
     task::{Context, Poll},
     time::SystemTime,
@@ -138,6 +139,14 @@ impl<H: Hasher, P: Array, S: Scheme> QuorumJob<H, P, S> for LqcAggregateJob<S, H
     }
 }
 
+struct Waiting<S: Scheme, D: Digest> {
+    generation: Generation,
+    requests: Arc<[SignRequest<S, D>]>,
+    span: Span,
+    root: Span,
+    reservation: BoxFuture<'static, Result<Option<Generic<S>>, SchemeError>>,
+}
+
 /// Runs local cryptography on the critical pool and collects the results.
 pub(crate) struct CryptoExecutor<T: VoterTypes> {
     scheme: Arc<Generic<T::Scheme>>,
@@ -146,6 +155,9 @@ pub(crate) struct CryptoExecutor<T: VoterTypes> {
     /// Seeds the randomness of each certificate assembly and nullification recovery.
     rng: StdRng,
     pool: Pool<'static, Finished<CryptoResult<T::Scheme, DigestOf<T>>>>,
+    // Authorized outbox jobs own their bounds until retirement. Control
+    // precedes data and a stalled data lease owns no worker capacity.
+    waiting: BTreeMap<(bool, EffectId), Waiting<T::Scheme, DigestOf<T>>>,
     signing_wait: Histogram,
     aggregation_wait: Histogram,
 }
@@ -164,6 +176,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
             critical,
             clock: Arc::new(clock),
             pool: Pool::default(),
+            waiting: BTreeMap::new(),
             signing_wait: metrics.crypto_submit_wait_signing.clone(),
             aggregation_wait: metrics.crypto_submit_wait_aggregation.clone(),
         }
@@ -186,10 +199,6 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
-        if scheme.ordinary().is_stateful() {
-            self.sign_reserved(permit, id, generation, requests, span, root);
-            return;
-        }
         self.submit(permit, wait, span, root, move |_| {
             requests[0]
                 .sign(&scheme)
@@ -213,10 +222,6 @@ impl<T: VoterTypes> CryptoExecutor<T> {
     ) {
         let scheme = Arc::clone(&self.scheme);
         let wait = self.signing_wait.clone();
-        if scheme.ordinary().is_stateful() {
-            self.sign_reserved(permit, id, generation, requests, span, root);
-            return;
-        }
         self.submit(permit, wait, span, root, move |strategy| {
             strategy
                 .try_map_collect_vec(requests.iter(), |request| request.sign(&scheme))
@@ -228,11 +233,10 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         });
     }
 
-    /// A released effect already owns bounded completion space. Wait for its
-    /// whole lease before submitting any private work to the critical pool.
-    fn sign_reserved(
+    /// Queue a whole durable effect. A generation change or an acknowledged
+    /// retirement drops the wait and burns any already reserved keys.
+    pub(super) fn wait_for_keys(
         &mut self,
-        permit: TaskPermit,
         id: EffectId,
         generation: Generation,
         requests: Arc<[SignRequest<T::Scheme, DigestOf<T>>]>,
@@ -240,39 +244,87 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         root: &Span,
     ) {
         let scheme = self.scheme.clone();
-        let strategy = self.critical.clone();
-        let root = root.clone();
-        self.pool.push(async move {
-            let control = requests.iter().all(|r| r.consensus_view().is_some());
-            let (span, outcome) = match T::Scheme::reserve(&scheme, requests.len(), control).await {
-                Ok(Some(batch)) => {
-                    offload(strategy, requests.len(), span, move |strategy| {
-                        if let [request] = requests.as_ref() {
-                            return request.sign(&batch).map(|artifact| CryptoOutcome::Signed {
-                                id,
-                                generation,
-                                artifact: Arc::new(artifact),
-                            });
-                        }
-                        strategy
-                            .try_map_collect_vec(requests.iter(), |r| r.sign(&batch))
-                            .map(|artifacts| CryptoOutcome::SignedBatch {
-                                id,
-                                generation,
-                                artifacts,
-                            })
-                    })
-                    .await
-                }
-                Ok(None) => (span, Ok(Err(SchemeError::VerifierOnly))),
-                Err(err) => (span, Ok(Err(err))),
-            };
-            Finished {
-                permit,
-                trace: TraceContext::new(span, root),
-                outcome,
+        let control = requests.iter().all(|r| r.consensus_view().is_some());
+        let count = requests.len();
+        self.waiting
+            .entry((!control, id))
+            .or_insert_with(|| Waiting {
+                generation,
+                requests,
+                span,
+                root: root.clone(),
+                reservation: Box::pin(
+                    async move { T::Scheme::reserve(&scheme, count, control).await },
+                ),
+            });
+    }
+
+    pub(super) fn retire(&mut self, retired: &[EffectId]) {
+        if self.waiting.is_empty() {
+            return;
+        }
+        for id in retired {
+            self.waiting.remove(&(false, *id));
+            self.waiting.remove(&(true, *id));
+        }
+    }
+
+    pub(super) fn dispatch_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        tasks: &mut TaskReservations,
+    ) -> Result<(), Fatal> {
+        while let Some((key, batch)) = self.waiting.iter_mut().find_map(|(&key, job)| {
+            match job.reservation.as_mut().poll(cx) {
+                Poll::Ready(result) => Some((key, result)),
+                Poll::Pending => None,
             }
-        });
+        }) {
+            let batch = batch?;
+            let workers = self.waiting[&key].requests.len();
+            let permit = match tasks.reserve_units(TaskClass::LocalSigning, workers) {
+                Ok(permit) => permit,
+                Err(TaskError::ClassFull) => {
+                    // Completion of another task will make this runnable again.
+                    self.waiting.get_mut(&key).expect("ready job").reservation =
+                        Box::pin(std::future::ready(Ok(batch)));
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let Waiting {
+                generation,
+                requests,
+                span,
+                root,
+                ..
+            } = self.waiting.remove(&key).expect("ready job");
+            let scheme = batch.map_or_else(|| self.scheme.clone(), Arc::new);
+            let id = key.1;
+            self.submit(
+                permit,
+                self.signing_wait.clone(),
+                span,
+                &root,
+                move |strategy| {
+                    if let [request] = requests.as_ref() {
+                        return request.sign(&scheme).map(|artifact| CryptoOutcome::Signed {
+                            id,
+                            generation,
+                            artifact: Arc::new(artifact),
+                        });
+                    }
+                    strategy
+                        .try_map_collect_vec(requests.iter(), |r| r.sign(&scheme))
+                        .map(|artifacts| CryptoOutcome::SignedBatch {
+                            id,
+                            generation,
+                            artifacts,
+                        })
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Assembles one V-QC or L-QC from its preverified quorum.
@@ -371,6 +423,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
 
     /// Cancels every operation in flight.
     pub(crate) fn cancel_all(&mut self) {
+        self.waiting.clear();
         self.pool.cancel_all();
     }
 }

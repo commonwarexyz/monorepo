@@ -11,6 +11,7 @@ use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
 use commonware_utils::{Participant, futures::Pool};
+use futures::{StreamExt as _, TryStreamExt as _, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -52,6 +53,27 @@ impl References {
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Participant, ForestId)> + '_ {
         self.0.iter().copied()
     }
+}
+
+/// A matched resolver response may need evidence from the same supplier.
+/// Pass to `commonware_resolver::p2p::Engine::with_preflight`.
+pub type Preflight<P, K> = Box<
+    dyn Fn(&P, &K, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
+        + Send
+        + Sync,
+>;
+
+/// Resolves both halves of a proof spanning two refreshed committees.
+pub fn both<P: PublicKey, K: 'static>(
+    left: Preflight<P, K>,
+    right: Preflight<P, K>,
+) -> Preflight<P, K> {
+    Box::new(
+        move |peer, key, bytes| match (left(peer, key, bytes), right(peer, key, bytes)) {
+            (Some(a), Some(b)) => Some(Box::pin(async move { a.await && b.await })),
+            (a, b) => a.or(b),
+        },
+    )
 }
 
 type Inspect = Box<dyn Fn(IoBuf) -> Result<References, Error> + Send + Sync>;
@@ -98,14 +120,34 @@ impl<P: PublicKey, E: EpochConfig> Mailbox<P, E> {
         }
     }
 
+    /// Prepares a response already matched to its request by the resolver.
+    /// The consumer retains responsibility for malformed proofs.
+    pub(crate) fn preflight(
+        &self,
+        source: &P,
+        refs: References,
+    ) -> Option<futures::future::BoxFuture<'static, bool>> {
+        if refs
+            .iter()
+            .all(|(issuer, id)| self.catalog.contains(issuer, id))
+        {
+            return None;
+        }
+        let mailbox = self.clone();
+        let peer = source.clone();
+        Some(Box::pin(async move {
+            mailbox.resolve(&peer, &refs).await.is_ok()
+        }))
+    }
+
     /// Resolves a complete dependency set. Already-local material requires no messages.
     pub async fn resolve(&self, source: &P, refs: &References) -> Result<(), Error> {
-        for (issuer, id) in refs.iter() {
-            if !self.catalog.contains(issuer, id) {
-                self.ensure(source.clone(), issuer, id).await?;
-            }
-        }
-        Ok(())
+        stream::iter(refs.iter())
+            .filter(|&(issuer, id)| std::future::ready(!self.catalog.contains(issuer, id)))
+            .map(|(issuer, id)| self.ensure(source.clone(), issuer, id))
+            .buffer_unordered(self.parallelism)
+            .try_for_each(|()| std::future::ready(Ok(())))
+            .await
     }
 }
 
@@ -122,14 +164,18 @@ where
                 self.inner.recv().await?
             } else {
                 select! {
-                    (message,ready)=self.pending.next_completed()=>{
-                        let count=self.by_peer.get_mut(&message.0).expect("one entry per pending peer");
-                        *count-=1;
-                        if *count==0{self.by_peer.remove(&message.0);}
-                        if ready{return Ok(message);}
+                    (message, ready) = self.pending.next_completed() => {
+                        let count = self.by_peer.get_mut(&message.0).expect("pending peer");
+                        *count -= 1;
+                        if *count == 0 {
+                            self.by_peer.remove(&message.0);
+                        }
+                        if ready {
+                            return Ok(message);
+                        }
                         continue;
                     },
-                    received=self.inner.recv()=>received?,
+                    received = self.inner.recv() => received?,
                 }
             };
             let Ok(mut refs) = (self.inspect)(input.1.clone()) else {
@@ -142,7 +188,12 @@ where
                 return Ok(input);
             }
             let bound = self.inner.capacity().get();
-            if self.pending.len() >= bound {
+            // Keep one slot per authenticated member beyond the shared
+            // backlog. A withholding source cannot occupy another's slot.
+            if self.pending.len() >= bound
+                && (self.by_peer.contains_key(&input.0)
+                    || self.mailbox.catalog.members.position(&input.0).is_none())
+            {
                 continue;
             }
             let count = self.by_peer.entry(input.0.clone()).or_default();
