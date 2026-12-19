@@ -2264,6 +2264,7 @@ name = "commonware-cryptography-keccak"
 version = "2026.11.0"
 dependencies = [
  "commonware-codec",
+ "commonware-conformance",
  "commonware-cryptography",
  "commonware-macros",
  "commonware-parallel",

@@ -54,14 +54,4 @@ mod tests {
         digest.zeroize();
         assert_eq!(digest, Digest::EMPTY);
     }
-
-    #[cfg(feature = "arbitrary")]
-    mod conformance {
-        use super::*;
-        use commonware_codec::conformance::CodecConformance;
-
-        commonware_conformance::conformance_tests! {
-            CodecConformance<Digest>,
-        }
-    }
 }

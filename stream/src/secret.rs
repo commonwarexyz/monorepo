@@ -44,7 +44,7 @@ impl<H: Hasher> State for Transcript<H> {
     }
 
     fn fork_and_commit(&mut self, label: &'static [u8], packet: &[u8]) {
-        *self = Transcript::fork(self, label);
+        *self = Self::fork(self, label);
         self.commit(packet);
     }
 

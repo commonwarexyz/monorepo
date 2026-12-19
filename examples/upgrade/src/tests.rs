@@ -115,6 +115,34 @@ const fn dead(index: u64) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8_000 + index as u16)
 }
 
+impl Identity {
+    /// Build the suite specified for this era independently of the registered entries.
+    pub(super) fn expected_suite(&self, era: Era) -> Suite {
+        match era {
+            Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
+                sake::X25519,
+                sake::Legacy::V0,
+                cups::Version::V0,
+            ),
+            Era::MlDsa => {
+                Suite::named::<_, _, Sha3_256>(self.ml_dsa.clone(), MlKem768, 0, cups::Version::V1)
+            }
+            Era::FnDsa => {
+                Suite::named::<_, _, Sha3_256>(self.fn_dsa.clone(), MlKem768, 1, cups::Version::V1)
+            }
+            Era::Rekeyed => {
+                Suite::named::<_, _, Sha3_256>(self.rekeyed.clone(), MlKem768, 1, cups::Version::V1)
+            }
+            Era::MlKem1024 => Suite::named::<_, _, Sha3_256>(
+                self.rekeyed.clone(),
+                MlKem1024,
+                2,
+                cups::Version::V1,
+            ),
+        }
+    }
+}
+
 /// The nodes of one test network and what they share.
 struct World {
     context: deterministic::Context,
@@ -296,31 +324,6 @@ impl World {
         self.identities[index as usize].name.clone()
     }
 
-    /// Returns the suite peers connect to the node at position `index` under in `era`: the
-    /// handshake, key exchange, key, transcript hasher, scheme byte and records in the README.
-    fn suite(&self, index: u64, era: Era) -> Suite {
-        let identity = self.identities[index as usize].clone();
-        match era {
-            Era::Classical => Suite::keyed::<PublicKey, _, Blake3>(
-                sake::X25519,
-                sake::Legacy::V0,
-                cups::Version::V0,
-            ),
-            Era::MlDsa => {
-                Suite::named::<_, _, Sha3_256>(identity.ml_dsa, MlKem768, 0, cups::Version::V1)
-            }
-            Era::FnDsa => {
-                Suite::named::<_, _, Sha3_256>(identity.fn_dsa, MlKem768, 1, cups::Version::V1)
-            }
-            Era::Rekeyed => {
-                Suite::named::<_, _, Sha3_256>(identity.rekeyed, MlKem768, 1, cups::Version::V1)
-            }
-            Era::MlKem1024 => {
-                Suite::named::<_, _, Sha3_256>(identity.rekeyed, MlKem1024, 2, cups::Version::V1)
-            }
-        }
-    }
-
     /// Returns the number of handshakes `local` completed with `peer` in `role` under the pair
     /// of `era`: its own suite and the suite of the peer of that era.
     fn handshakes(&self, local: u64, peer: u64, role: Role, era: Era) -> u64 {
@@ -365,10 +368,11 @@ impl World {
         nodes.iter().all(|&local| {
             nodes.iter().filter(|&&peer| peer != local).all(|&peer| {
                 let (from, to) = (self.name(local), self.name(peer));
+                let identity = &self.identities[peer as usize];
                 latest
                     .iter()
                     .find(|(local, peer, _)| *local == from && *peer == to)
-                    .is_some_and(|(_, _, suite)| *suite == self.suite(peer, era))
+                    .is_some_and(|(_, _, suite)| *suite == identity.expected_suite(era))
             })
         })
     }
@@ -713,11 +717,13 @@ fn two_eras_behind(seed: u64) -> String {
         // under one of those suites: its classical dials are answered, and the validators fall
         // back to the ML-DSA suite it registers one era ahead. It syncs every block across
         // both upgrades and both marshals.
-        let older = world.count(Era::Classical) + world.count(Era::MlDsa);
         world.launch(OBSERVER, Reach::Both).await;
         let target = world.catch_up(&NODES, &validators).await;
+        let observer = world.name(OBSERVER);
         assert!(
-            world.count(Era::Classical) + world.count(Era::MlDsa) > older,
+            world.connections.count(|link| {
+                link.local == observer && matches!(link.era, Some(Era::Classical | Era::MlDsa))
+            }) > 0,
             "the node that is behind must connect under a suite older than FN-DSA"
         );
         assert_eq!(

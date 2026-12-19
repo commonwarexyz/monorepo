@@ -58,7 +58,11 @@ impl Hasher for Sha3_256 {
     }
 
     fn hash_many<M: AsRef<[u8]> + Sync>(messages: &[M], strategy: &impl Strategy) -> Vec<Digest> {
+        // The kernel already returns digest bytes. Wrap them without decoding each array.
         hash_many_bytes(messages, NonZeroUsize::MIN, strategy, crate::hash_many)
+            .into_iter()
+            .map(Digest)
+            .collect()
     }
 
     fn strided_layout(len: usize) -> Option<StridedLayout> {
@@ -192,5 +196,15 @@ mod tests {
             assert_eq!(Sha3_256::hash_many(&messages, strategy), expected);
             assert!(Sha3_256::hash_many::<&[u8]>(&[], strategy).is_empty());
         });
+    }
+
+    #[cfg(feature = "arbitrary")]
+    mod conformance {
+        use crate::Sha3_256Digest as Digest;
+        use commonware_codec::conformance::CodecConformance;
+
+        commonware_conformance::conformance_tests! {
+            CodecConformance<Digest>,
+        }
     }
 }

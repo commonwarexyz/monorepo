@@ -466,7 +466,7 @@ mod tests {
                     .primary
                     .get_value(&peer.identity.name)
                     .expect("peer set must name every node");
-                assert_eq!(*suite, entries.suite(&peer.identity, era));
+                assert_eq!(*suite, peer.identity.expected_suite(era));
             }
         }
     }
