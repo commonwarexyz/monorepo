@@ -20,6 +20,7 @@ enum Op {
     IsReferenced(u8),
     ExpectReturningEvicted(u8),
     GetOrInsertMutExpectedWithPriorKey(u8, u16),
+    ExpectOnce(u8),
     Clear,
 }
 
@@ -28,7 +29,7 @@ impl Op {
         let key = key % keys;
         let value = u16::from_le_bytes([low, high]);
         // Keep clears rare so most sequences can build up cache state.
-        match tag % 129 {
+        match tag % 137 {
             0..=7 => Self::Get(key),
             8..=15 => Self::Peek(key),
             16..=23 => Self::Put(key, value),
@@ -45,6 +46,7 @@ impl Op {
             104..=111 => Self::IsReferenced(key),
             112..=119 => Self::ExpectReturningEvicted(key),
             120..=127 => Self::GetOrInsertMutExpectedWithPriorKey(key, value),
+            128..=135 => Self::ExpectOnce(key),
             _ => Self::Clear,
         }
     }
@@ -101,6 +103,12 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
         let slot = cache.find_slot(key).expect("expected entry is resident");
         assert_eq!(cache.topology[slot].location(), Location::Main);
         assert_eq!(cache.slots[slot].state.is_referenced(), referenced);
+    };
+    // A resident's partition and replacement state.
+    let placement = |cache: &Cache<u8, u16>, key: &u8| {
+        cache
+            .find_slot(key)
+            .map(|slot| (cache.topology[slot].location(), cache.bits(slot)))
     };
     for op in ops {
         match op {
@@ -278,6 +286,19 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 }
                 model.insert(key, value);
                 assert_eq!(cache.peek(&key).copied(), Some(value));
+            }
+            Op::ExpectOnce(key) => {
+                let (before, small, len) =
+                    (placement(&cache, &key), cache.small_order(), cache.len());
+                let value = cache.peek(&key).copied();
+                assert_eq!(cache.expect_once(&key), before.is_some());
+                assert_eq!(cache.len(), len);
+                assert_eq!(cache.peek(&key).copied(), value);
+
+                // Expecting a resident once changes neither its partition nor its replacement
+                // state, and leaves Small's order unchanged.
+                assert_eq!(placement(&cache, &key), before);
+                assert_eq!(cache.small_order(), small);
             }
             Op::Clear => {
                 cache.clear();

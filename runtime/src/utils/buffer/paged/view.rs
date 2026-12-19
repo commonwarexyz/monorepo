@@ -6,7 +6,11 @@
 //! back to a blob read. Each type exposes itself as a borrowed [`View`] so this algorithm lives in
 //! exactly one place.
 
-use super::{WarmError, cache::PageLease, tip::Buffer};
+use super::{
+    WarmError,
+    cache::{Expectation, PageLease},
+    tip::Buffer,
+};
 use crate::{Blob, Error, IoBufMut, IoBufs};
 use bytes::{BufMut as _, buf::UninitSlice};
 use commonware_utils::Widen;
@@ -332,8 +336,23 @@ impl<B: Blob> View<'_, B> {
     /// bound are skipped before selecting half of Main (at least one page). See
     /// [super::CacheRef::warm].
     pub async fn warm(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.warm_as(ranges, Expectation::Soon).await
+    }
+
+    /// Like [Self::warm], for pages expected to be read once, selecting half of Small (at least
+    /// one page). See [super::CacheRef::warm].
+    pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
+        self.warm_as(ranges, Expectation::Once).await
+    }
+
+    /// [Self::warm] or [Self::warm_once], as `expectation` selects.
+    async fn warm_as(
+        &self,
+        ranges: &[(u64, u64)],
+        expectation: Expectation,
+    ) -> Result<usize, WarmError> {
         let page_size: u64 = self.lease.cache_ref().page_size().widen();
-        let limit = (self.lease.cache_ref().main_capacity() / 2).max(1);
+        let limit = (expectation.capacity(self.lease.cache_ref()) / 2).max(1);
         let bound = self.lease.pruning_bound();
         let mut pages: Vec<u64> = Vec::with_capacity(ranges.len().min(limit));
         for &(offset, len) in ranges {
@@ -348,7 +367,7 @@ impl<B: Blob> View<'_, B> {
                 break;
             }
         }
-        self.lease.warm(self.blob, &pages).await
+        self.lease.warm(self.blob, &pages, expectation).await
     }
 
     /// Like [`Self::read_many_into`], but synchronous and cache-only.
