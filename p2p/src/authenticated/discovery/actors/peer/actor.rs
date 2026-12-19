@@ -1265,7 +1265,7 @@ mod tests {
                 .map(|(_, _, sender, receiver)| (sender, receiver))
         });
         let remote = Sake::new(
-            Identity::new(name).with(signer, sake::X25519),
+            Identity::new(name).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(10),
             Duration::from_secs(10),
         );

@@ -368,8 +368,8 @@ mod tests {
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
             let identity = Identity::new(local.clone())
-                .with(signer.clone(), sake::X25519)
-                .with(PrivateKey::from_seed(2), sake::X25519);
+                .with::<Blake3>(signer.clone(), sake::X25519)
+                .with::<Blake3>(PrivateKey::from_seed(2), sake::X25519);
             let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
                 identity,
                 Duration::from_secs(5),

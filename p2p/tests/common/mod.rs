@@ -267,9 +267,9 @@ pub fn rollout<N>(
 ) -> SakeCups<N, ChaCha20Poly1305> {
     let mut identity = Identity::new(name);
     if let Some(signer) = ed25519 {
-        identity = identity.with(signer, sake::X25519);
+        identity = identity.with::<Blake3>(signer, sake::X25519);
     }
-    identity = identity.with(key, MlKem768);
+    identity = identity.with::<Blake3>(key, MlKem768);
     Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
 }
 
@@ -279,7 +279,7 @@ pub type Stock = SakeCups<ed25519::PublicKey, ChaCha20Poly1305>;
 /// Returns the stock upgrader of a peer named by its Ed25519 key.
 pub fn stock(signer: ed25519::PrivateKey) -> Stock {
     Cups::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer, sake::X25519),
+        Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
     ))

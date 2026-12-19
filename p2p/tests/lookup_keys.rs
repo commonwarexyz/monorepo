@@ -257,7 +257,7 @@ impl Net {
         // Build the handshake with every key the node holds. The key added last is its default.
         let mut identity = Identity::new(name(index));
         for held in &self.held[index] {
-            identity = identity.with(key(index, *held), sake::X25519);
+            identity = identity.with::<Blake3>(key(index, *held), sake::X25519);
         }
         let handshake: Handshake =
             Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));

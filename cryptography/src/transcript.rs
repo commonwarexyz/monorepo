@@ -1,10 +1,12 @@
 //! Commit to a sequence of packets and derive labeled randomness from it.
 //!
-//! [Transcript::new] and [Transcript::resume] use BLAKE3. To select another
-//! [Hasher], such as [crate::Sha3_256] or [crate::Keccak256], use
-//! [Transcript::with_hasher] and [Transcript::resume_with_hasher].
-//! The protocol fixes both the hasher and the framing [Version]. A [Summary]
-//! encodes only the 32 digest bytes.
+//! Choose a [Hasher] and a framing [Version] for the protocol. [Transcript::new] starts a
+//! transcript and [Transcript::resume] starts one from a [Summary]. The summary stores only the
+//! 32 digest bytes, so both operations need the protocol's choice of hasher and framing.
+//!
+//! The type [Transcript] defaults to BLAKE3. When Rust cannot infer the hasher, specify it on the
+//! constructor, as in `Transcript::<Blake3>::new`. Other built-in hashers include [crate::Sha3_256]
+//! and [crate::Keccak256].
 
 use crate::{Blake3, Signer, Verifier};
 use commonware_codec::{
@@ -24,11 +26,18 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// A streaming [crate::Hasher] that can link transcripts and derive randomness.
 ///
-/// A new transcript absorbs a one-byte tag and the framed namespace.
-/// Resume, fork and noise must each bind a distinct tag and the parent summary.
+/// A new transcript absorbs a one-byte tag and the framed namespace. Resume, fork and noise
+/// each bind a distinct tag and the parent summary.
+///
+/// Clones start with the same state. Updating or clearing one must leave the other unchanged.
+///
+/// Transcript state can contain shared secrets. `zeroize` must clear the state and all buffered
+/// input. Implementations must also wipe any hashers they create for `snapshot` or `noise`.
 pub trait Hasher: crate::Hasher + Clone + Zeroize {
-    /// Start a derived state. By default the tag precedes the fixed-size parent
-    /// summary. BLAKE3 uses the parent as its key and absorbs the tag.
+    /// Start a derived state bound to the operation tag and parent summary.
+    ///
+    /// The default feeds `tag` and then `parent` to `update`. If `update` can panic after
+    /// absorbing a secret parent, the hasher must clear the partial state on unwind.
     fn derive(tag: u8, parent: &[u8; 32]) -> Self {
         let mut hasher = Self::default();
         hasher.update(&[tag]).update(parent);
@@ -38,10 +47,11 @@ pub trait Hasher: crate::Hasher + Clone + Zeroize {
     /// Return the 32-byte digest without disturbing the running state.
     fn snapshot(&self) -> [u8; 32];
 
-    /// Derive a deterministic stream from the tag, parent and framed label.
-    /// The two label slices are the payload and its encoded length, in that order.
-    /// The stream must be unpredictable for a secret, random parent summary.
-    /// Integer draws consume the next four or eight bytes in little-endian order.
+    /// Derive a deterministic byte stream from the tag, parent summary and label. The
+    /// label slices hold the payload and its encoded length, in that order.
+    ///
+    /// The stream must be unpredictable for a secret, random parent summary. Integer
+    /// draws consume the next four or eight bytes in little-endian order.
     fn noise(
         tag: u8,
         parent: &[u8; 32],
@@ -101,10 +111,11 @@ pub enum Version {
     /// round, and one 32-byte public key.
     ///
     /// ```
-    /// # use commonware_cryptography::transcript::{Summary, Transcript, Version};
+    /// # use commonware_cryptography::{Blake3, transcript::{Summary, Transcript, Version}};
     /// fn summarize(round: u64, public_key: [u8; 32]) -> Summary {
     ///     let round = round.to_be_bytes();
-    ///     Transcript::new(b"_COMMONWARE_CRYPTOGRAPHY_TRANSCRIPT_V0_FIXED", Version::V0)
+    ///     let namespace = b"_COMMONWARE_CRYPTOGRAPHY_TRANSCRIPT_V0_FIXED";
+    ///     Transcript::<Blake3>::new(namespace, Version::V0)
     ///         .commit(round.as_slice())
     ///         .commit(public_key.as_slice())
     ///         .summarize()
@@ -116,16 +127,16 @@ pub enum Version {
     /// the same bytes.
     ///
     /// ```
-    /// # use commonware_cryptography::transcript::{Transcript, Version};
+    /// # use commonware_cryptography::{Blake3, transcript::{Transcript, Version}};
     /// let zeros = [0u8; 127];
-    /// let split = Transcript::new(b"", Version::V0)
+    /// let split = Transcript::<Blake3>::new(b"", Version::V0)
     ///     .commit(zeros.as_slice())
     ///     .commit([0x80].as_slice())
     ///     .summarize();
     ///
     /// let mut merged = zeros.to_vec();
     /// merged.push(0x7f);
-    /// let merged = Transcript::new(b"", Version::V0)
+    /// let merged = Transcript::<Blake3>::new(b"", Version::V0)
     ///     .commit(merged.as_slice())
     ///     .summarize();
     ///
@@ -150,16 +161,16 @@ pub enum Version {
     /// The V0 collision above is separated under V1:
     ///
     /// ```
-    /// # use commonware_cryptography::transcript::{Transcript, Version};
+    /// # use commonware_cryptography::{Blake3, transcript::{Transcript, Version}};
     /// let zeros = [0u8; 127];
-    /// let split = Transcript::new(b"", Version::V1)
+    /// let split = Transcript::<Blake3>::new(b"", Version::V1)
     ///     .commit(zeros.as_slice())
     ///     .commit([0x80].as_slice())
     ///     .summarize();
     ///
     /// let mut merged = zeros.to_vec();
     /// merged.push(0x7f);
-    /// let merged = Transcript::new(b"", Version::V1)
+    /// let merged = Transcript::<Blake3>::new(b"", Version::V1)
     ///     .commit(merged.as_slice())
     ///     .summarize();
     ///
@@ -182,10 +193,10 @@ impl Version {
     }
 }
 
-/// A sequence of framed packets hashed with `H`, which defaults to [Blake3].
+/// A sequence of framed packets hashed with `H`. The default hasher is [Blake3].
 ///
-/// Operation tags separate summaries, forks and noise streams. The running
-/// hash state and noise readers are zeroized on drop.
+/// Distinct tags separate new transcripts, resumptions, forks and noise streams. Dropping
+/// a transcript or noise reader clears its running state.
 #[derive(ZeroizeOnDrop)]
 pub struct Transcript<H: Hasher = Blake3> {
     hasher: H,
@@ -194,39 +205,20 @@ pub struct Transcript<H: Hasher = Blake3> {
     version: Version,
 }
 
-impl Transcript {
-    /// Create a BLAKE3 transcript.
+impl<H: Hasher> Transcript<H> {
+    /// Start a transcript in the application's namespace.
     ///
-    /// The namespace serves to disambiguate two transcripts, so that even if they record
-    /// the same information, the results will be different:
+    /// The namespace separates protocols even when they commit the same packets.
+    ///
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"n1", Version::V1).commit(b"A".as_slice()).summarize();
-    /// let s2 = Transcript::new(b"n2", Version::V1).commit(b"A".as_slice()).summarize();
-    /// assert_ne!(s1, s2);
+    /// let mut first: Transcript = Transcript::new(b"n1", Version::V1);
+    /// let mut second: Transcript = Transcript::new(b"n2", Version::V1);
+    /// first.commit(b"A".as_slice());
+    /// second.commit(b"A".as_slice());
+    /// assert_ne!(first.summarize(), second.summarize());
     /// ```
     pub fn new(namespace: &[u8], version: Version) -> Self {
-        Self::with_hasher(namespace, version)
-    }
-
-    /// Resume a BLAKE3 transcript from a summary.
-    ///
-    /// Note that this will not produce the same result as if the transcript
-    /// were never summarized to begin with.
-    /// ```
-    /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"test", Version::V1).commit(b"A".as_slice()).summarize();
-    /// let s2 = Transcript::resume(s1.clone(), Version::V1).summarize();
-    /// assert_ne!(s1, s2);
-    /// ```
-    pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::resume_with_hasher(summary, version)
-    }
-}
-
-impl<H: Hasher> Transcript<H> {
-    /// Start a transcript under the protocol's chosen [Hasher] and [Version].
-    pub fn with_hasher(namespace: &[u8], version: Version) -> Self {
         let mut hasher = H::default();
         hasher.update(&[StartTag::New as u8]);
         let mut out = Self {
@@ -238,8 +230,20 @@ impl<H: Hasher> Transcript<H> {
         out
     }
 
-    /// Resume with the same hasher and framing the protocol used to produce `summary`.
-    pub fn resume_with_hasher(summary: Summary, version: Version) -> Self {
+    /// Start a new transcript from a summary using the same hasher and framing.
+    ///
+    /// Resuming binds the new transcript to the summary. Continuing the original transcript
+    /// produces a different history.
+    ///
+    /// ```
+    /// # use commonware_cryptography::{Blake3, transcript::{Transcript, Version}};
+    /// let mut original = Transcript::<Blake3>::new(b"test", Version::V1);
+    /// original.commit(b"A".as_slice());
+    /// let summary = original.summarize();
+    /// let resumed = Transcript::<Blake3>::resume(summary, Version::V1);
+    /// assert_ne!(summary, resumed.summarize());
+    /// ```
+    pub fn resume(summary: Summary, version: Version) -> Self {
         Self::derive(StartTag::Resume, summary, version)
     }
 
@@ -256,45 +260,44 @@ impl<H: Hasher> Transcript<H> {
         self.pending = 0;
     }
 
-    /// Record data in this transcript.
+    /// Append `data` and close the current packet, even if it is empty.
     ///
-    /// Consecutive calls are treated as separate packets:
+    /// Each call commits a separate packet. Use [Self::append] to supply one packet in parts.
+    ///
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"test", Version::V1).commit(b"A".as_slice()).commit(b"B".as_slice()).summarize();
-    /// let s2 = Transcript::new(b"test", Version::V1).commit(b"AB".as_slice()).summarize();
-    /// assert_ne!(s1, s2);
-    /// ```
+    /// let mut split: Transcript = Transcript::new(b"test", Version::V1);
+    /// split.commit(b"A".as_slice()).commit(b"B".as_slice());
+    /// let mut whole: Transcript = Transcript::new(b"test", Version::V1);
+    /// whole.commit(b"AB".as_slice());
+    /// assert_ne!(split.summarize(), whole.summarize());
     ///
-    /// In particular, even a call with an empty string matters:
+    /// let before = whole.summarize();
+    /// whole.commit(b"".as_slice());
+    /// assert_ne!(before, whole.summarize());
     /// ```
-    /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"test", Version::V1).summarize();
-    /// let s2 = Transcript::new(b"test", Version::V1).commit(b"".as_slice()).summarize();
-    /// assert_ne!(s1, s2);
-    /// ```
-    ///
-    /// If you want to provide data incrementally, use [Self::append].
     pub fn commit(&mut self, data: impl bytes::Buf) -> &mut Self {
         self.append(data);
         self.flush();
         self
     }
 
-    /// Like [Self::commit], except that subsequent calls to [Self::append] or [Self::commit] are
-    /// considered part of the same message.
+    /// Add bytes to the current packet. The next [Self::commit] closes it.
     ///
-    /// Taking a summary, forking or deriving noise treats a nonempty pending packet as
-    /// complete for that operation. The packet stays open for subsequent appends.
+    /// A summary, fork or noise stream includes a nonempty open packet as if it ended at
+    /// that point. The packet stays open for subsequent appends.
     ///
-    /// The packet length is checked before any bytes are hashed. This method panics without
-    /// changing the transcript if the pending packet would exceed `u64::MAX` bytes.
+    /// # Panics
+    ///
+    /// Panics before changing the transcript if the packet would exceed `u64::MAX` bytes.
     ///
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"test", Version::V1).append(b"A".as_slice()).commit(b"B".as_slice()).summarize();
-    /// let s2 = Transcript::new(b"test", Version::V1).commit(b"AB".as_slice()).summarize();
-    /// assert_eq!(s1, s2);
+    /// let mut parts: Transcript = Transcript::new(b"test", Version::V1);
+    /// parts.append(b"A".as_slice()).commit(b"B".as_slice());
+    /// let mut whole: Transcript = Transcript::new(b"test", Version::V1);
+    /// whole.commit(b"AB".as_slice());
+    /// assert_eq!(parts.summarize(), whole.summarize());
     /// ```
     pub fn append(&mut self, mut data: impl bytes::Buf) -> &mut Self {
         let length: u64 = Widen::widen(data.remaining());
@@ -312,13 +315,12 @@ impl<H: Hasher> Transcript<H> {
         self
     }
 
-    /// Create a new instance sharing the same history.
+    /// Start a branch from the current summary and commit `label` as its first packet.
     ///
-    /// This instance will commit to the same data, but it will produce a different
-    /// summary and noise:
+    /// The label separates the branch's summaries and noise from other branches.
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let t = Transcript::new(b"test", Version::V1);
+    /// let t: Transcript = Transcript::new(b"test", Version::V1);
     /// assert_ne!(t.summarize(), t.fork(b"A").summarize());
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
@@ -330,8 +332,8 @@ impl<H: Hasher> Transcript<H> {
 
     /// Derive a deterministic byte stream from the current history and label.
     ///
-    /// Anyone with the summary and label can reproduce the stream. Deriving
-    /// secret keys requires a secret, unpredictable summary.
+    /// Anyone with the summary, label and protocol parameters can reproduce the stream.
+    /// Deriving secret keys requires a secret, unpredictable summary.
     pub fn noise(&self, label: &'static [u8]) -> impl CryptoRng + use<H> {
         let mut buf = [0; MAX_U64_VARINT_SIZE];
         let length = self
@@ -353,7 +355,7 @@ impl<H: Hasher> Transcript<H> {
     /// change the resulting order:
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let t = Transcript::new(b"test", Version::V1);
+    /// let t: Transcript = Transcript::new(b"test", Version::V1);
     /// let mut a = [0u32, 1, 2, 3, 4, 5, 6, 7];
     /// let mut b = a;
     /// t.shuffle(b"A", &mut a);
@@ -376,7 +378,7 @@ impl<H: Hasher> Transcript<H> {
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
     /// # use commonware_utils::NZU64;
-    /// let t = Transcript::new(b"test", Version::V1);
+    /// let t: Transcript = Transcript::new(b"test", Version::V1);
     /// assert_eq!(t.sample(b"A", NZU64!(100)), t.sample(b"A", NZU64!(100)));
     /// assert!(t.sample(b"A", NZU64!(100)) < 100);
     /// ```
@@ -385,14 +387,18 @@ impl<H: Hasher> Transcript<H> {
         sample(self.noise(label), bound)
     }
 
-    /// Extract a compact summary from this transcript.
+    /// Return a commitment to the history so far without closing the current packet.
     ///
-    /// This can be used to compare transcripts for equality:
     /// ```
     /// # use commonware_cryptography::transcript::{Transcript, Version};
-    /// let s1 = Transcript::new(b"test", Version::V1).commit(b"DATA".as_slice()).summarize();
-    /// let s2 = Transcript::new(b"test", Version::V1).commit(b"DATA".as_slice()).summarize();
-    /// assert_eq!(s1, s2);
+    /// let mut open: Transcript = Transcript::new(b"test", Version::V1);
+    /// let mut closed: Transcript = Transcript::new(b"test", Version::V1);
+    /// open.append(b"DATA".as_slice());
+    /// closed.commit(b"DATA".as_slice());
+    /// assert_eq!(open.summarize(), closed.summarize());
+    /// open.commit(b"!".as_slice());
+    /// closed.commit(b"!".as_slice());
+    /// assert_ne!(open.summarize(), closed.summarize());
     /// ```
     pub fn summarize(&self) -> Summary {
         let hash = if self.pending == 0 {
@@ -453,8 +459,7 @@ impl Summary {
     }
 }
 
-/// A 32-byte commitment to a transcript. The protocol determines the hasher
-/// and packet framing used to produce it.
+/// A 32-byte commitment to a transcript. The protocol fixes the hasher and framing.
 #[derive(Debug, Clone, Copy, Eq, Hash, FixedArray)]
 #[allow(clippy::derived_hash_with_manual_eq)]
 pub struct Summary {
@@ -650,10 +655,10 @@ mod test {
         assert_eq!(v0.fork(b"fork").summarize(), v1.fork(b"fork").summarize());
 
         let summary = v0.summarize();
-        let resumed_v0 = Transcript::resume(summary, Version::V0)
+        let resumed_v0 = Transcript::<Blake3>::resume(summary, Version::V0)
             .commit(b"x".as_slice())
             .summarize();
-        let resumed_v1 = Transcript::resume(summary, Version::V1)
+        let resumed_v1 = Transcript::<Blake3>::resume(summary, Version::V1)
             .commit(b"x".as_slice())
             .summarize();
         assert_eq!(resumed_v0, resumed_v1);
@@ -761,7 +766,7 @@ mod test {
     fn test_summarize_resume_is_different_than_new() {
         let s = v0(b"test").summarize();
         let s1 = v0(s.as_ref()).summarize();
-        let s2 = Transcript::resume(s, V0_VERSION).summarize();
+        let s2 = Transcript::<Blake3>::resume(s, V0_VERSION).summarize();
         assert_ne!(s1, s2);
     }
 
@@ -901,26 +906,26 @@ mod test {
                 .collect();
             let split = data.len() / 2;
 
-            let mut transcript = Transcript::new(&namespace, version);
+            let mut transcript = Transcript::<Blake3>::new(&namespace, version);
             transcript.append(&data[..split]);
             transcript.commit(&data[split..]);
 
             let mut log = transcript.summarize().encode().to_vec();
             log.extend(
-                Transcript::new(&namespace, version)
+                Transcript::<Blake3>::new(&namespace, version)
                     .commit(&data[..split])
                     .commit(&data[split..])
                     .summarize()
                     .encode(),
             );
             log.extend(
-                Transcript::new(&namespace, version)
+                Transcript::<Blake3>::new(&namespace, version)
                     .append(data.as_slice())
                     .commit([].as_slice())
                     .summarize()
                     .encode(),
             );
-            let resumed = Transcript::resume(transcript.summarize(), version);
+            let resumed = Transcript::<Blake3>::resume(transcript.summarize(), version);
             log.extend(resumed.summarize().encode());
             log.extend(transcript.fork(b"left").summarize().encode());
             log.extend(transcript.fork(b"right").summarize().encode());
@@ -988,7 +993,7 @@ mod test {
                 .encode(),
             );
 
-            let mut pending = Transcript::new(&namespace, version);
+            let mut pending = Transcript::<Blake3>::new(&namespace, version);
             pending.append(data.as_slice());
             let pending_summary = pending.summarize();
             log.extend(pending_summary.encode());

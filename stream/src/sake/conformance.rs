@@ -88,7 +88,7 @@ fn exchange(
         // entry at V0 and V1, and under V2 the named entry with the key the name encodes.
         let upgrader = |signer: PrivateKey| -> SakeCups<PublicKey, ChaCha20Poly1305> {
             Cups::new(Sake::new(
-                Identity::new(signer.public_key()).with(signer, X25519),
+                Identity::new(signer.public_key()).with::<Blake3>(signer, X25519),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             ))

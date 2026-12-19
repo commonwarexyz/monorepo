@@ -59,7 +59,7 @@ fn fuzz(input: FuzzInput) {
         let (listener_sink, dialer_stream) = mocks::Channel::init();
 
         let dialer_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(dialer_signer.public_key()).with(dialer_signer.clone(), X25519),
+            Identity::new(dialer_signer.public_key()).with::<Blake3>(dialer_signer.clone(), X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
         ));
@@ -67,7 +67,8 @@ fn fuzz(input: FuzzInput) {
         let dialer_handshake = Timeout::new(dialer_handshake, NZDuration!(Duration::from_secs(1)));
 
         let listener_handshake = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(listener_signer.public_key()).with(listener_signer.clone(), X25519),
+            Identity::new(listener_signer.public_key())
+                .with::<Blake3>(listener_signer.clone(), X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
         ));

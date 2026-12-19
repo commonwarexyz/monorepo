@@ -28,8 +28,8 @@ use sha3::{
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-// The sha3/zeroize feature also wipes ordinary SHA-2 and SHA-3 buffers on drop.
-// Wipe only on request. Resetting the block cursor leaves the partial input in place.
+// Enabling `sha3/zeroize` would wipe ordinary SHA-2 and SHA-3 buffers on drop. Clear the full
+// block here because resetting the cursor leaves partial input in place.
 fn wipe<H: CoreProxy<Core: Default>>(hasher: &mut H) {
     let mut block = Buffer::<H::Core>::default();
     block.set(Default::default(), 0);

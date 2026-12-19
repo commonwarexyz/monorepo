@@ -12,7 +12,7 @@ use crate::{
 };
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Sha3_256, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha3_256, Signer as _,
     bls12381::primitives::{
         group::Private,
         ops::compute_public,
@@ -107,8 +107,8 @@ impl Keys {
         }
     }
 
-    /// Registers every handshake key with the KEM and transcript hasher of each entry
-    /// that uses it ([Entries]). A connection takes both from its suite.
+    /// Registers each handshake key with the KEM and transcript hasher of every entry that
+    /// uses the key ([Entries]).
     ///
     /// ```text
     ///   key           key exchange              transcript   entry (scheme byte)
@@ -119,11 +119,11 @@ impl Keys {
     /// ```
     pub fn handshake(&self) -> Handshake {
         let identity = sake::Identity::new(self.identity.public_key())
-            .with(self.identity.clone(), sake::X25519)
-            .with_hasher::<Sha3_256>(self.ml_dsa.clone(), KEM)
-            .with_hasher::<Sha3_256>(self.fn_dsa.clone(), KEM)
-            .with_hasher::<Sha3_256>(self.rekeyed.clone(), KEM)
-            .with_hasher::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
+            .with::<Blake3>(self.identity.clone(), sake::X25519)
+            .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
         Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }

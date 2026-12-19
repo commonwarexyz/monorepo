@@ -20,10 +20,10 @@
 //!
 //! # Transcripts
 //!
-//! [Sha3_256] and [Keccak256] implement [commonware_cryptography::transcript::Hasher].
-//! Each uses its own digest for summaries and SHAKE256 for labeled noise.
-//! The first byte selects the operation. The parent is a 32-byte summary,
-//! and each packet includes its length according to the framing version.
+//! [Sha3_256] and [Keccak256] implement [commonware_cryptography::transcript::Hasher]. Each uses
+//! its own digest for summaries and SHAKE256 for labeled noise. The first byte selects the
+//! operation. `parent` is the 32-byte summary and `packet` appends the length in the chosen
+//! framing.
 //!
 //! ```text
 //! new      0 | packet(namespace) | ...
@@ -36,9 +36,9 @@
 //! use commonware_cryptography::transcript::{Transcript, Version};
 //! use commonware_cryptography_keccak::Sha3_256;
 //!
-//! let mut t = Transcript::<Sha3_256>::with_hasher(b"example", Version::V1);
+//! let mut t = Transcript::<Sha3_256>::new(b"example", Version::V1);
 //! t.commit(b"message".as_slice());
-//! let resumed = Transcript::<Sha3_256>::resume_with_hasher(t.summarize(), Version::V1);
+//! let resumed = Transcript::<Sha3_256>::resume(t.summarize(), Version::V1);
 //! assert_ne!(t.summarize(), resumed.summarize());
 //! ```
 //!

@@ -1,10 +1,8 @@
 //! A wrapper type for secret values that prevents accidental leakage.
 //!
-//! `Secret<T>` provides the following guarantees:
-//! - Debug and Display always show `[REDACTED]` instead of the actual value
-//! - The inner value is zeroized on drop
-//! - [Secret::expose] limits the borrow to a closure
-//! - Comparisons use constant-time operations to prevent timing attacks
+//! `Secret<T>` redacts `Debug` and `Display` output and wipes the value on drop.
+//! [Secret::expose] limits borrows to a closure. Equality uses the inner type's
+//! constant-time comparison.
 //!
 //! # Type Constraints
 //!
@@ -36,11 +34,9 @@ impl<T> Drop for WipeOnDrop<T> {
     }
 }
 
-/// A wrapper for secret values that prevents accidental leakage.
+/// A secret that redacts formatted output and wipes its storage on drop.
 ///
-/// - Debug and Display show `[REDACTED]`
-/// - Zeroized on drop
-/// - Borrow the inner value with [Self::expose]
+/// Use [Self::expose] to borrow the value within a closure.
 ///
 /// # Type Constraints
 ///
@@ -161,14 +157,14 @@ mod tests {
 
     impl Drop for Panics {
         fn drop(&mut self) {
-            panic!("inner destructor");
+            panic!("test destructor must unwind");
         }
     }
 
     fn assert_wiped<T>(value: T, panics: bool) {
         let mut slot = MaybeUninit::new(Secret::new(value));
         let result = catch_unwind(AssertUnwindSafe(|| {
-            // SAFETY: `slot` holds an initialized `Secret`, which is dropped only here.
+            // SAFETY: `slot` holds an initialized `Secret`. This is its only drop.
             unsafe { slot.assume_init_drop() };
         }));
         assert_eq!(result.is_err(), panics);
@@ -191,7 +187,7 @@ mod tests {
 
     #[test]
     fn test_partial_block() {
-        // Only the input and cursor of a partially filled SHA3 block are initialized.
+        // A short message leaves part of the SHA3 input buffer uninitialized.
         let mut hasher = Sha3_256::default();
         hasher.update(b"secret");
         let state = Secret::new(hasher).expose_unwrap();

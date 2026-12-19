@@ -26,26 +26,23 @@ pub enum Version {
     V0,
     /// Commits both identities before every signature and uses injective transcript framing.
     V1,
-    /// Uses the namespace and framing of [Version::V1] and commits mode 2, the scheme byte, and
-    /// the [Names] of the dialer and the listener, followed by the same handshake fields as V1. A
-    /// handshake then completes only between peers that agree on the scheme and on who dialed
-    /// whom by name.
+    /// Uses the namespace and framing of [Version::V1]. Before the V1 fields, both peers commit
+    /// mode `2`, the scheme byte and the [Names] in dialer-first order. The signatures bind both
+    /// names to their roles and to the same registry entry.
     ///
-    /// The scheme byte is an index into the application's protocol registry. An entry of the
-    /// registry fixes the signature key type, KEM, transcript hasher and record protocol.
+    /// Each entry fixes the signature key type, KEM, transcript hasher and record protocol.
     ///
     /// ```text
-    /// Context::namespace    separates applications or networks (arbitrary bytes)
-    /// Version::V2(scheme)   separates registry entries within one application (1 byte)
+    /// application namespace    separates applications or networks (arbitrary bytes)
+    /// Version::V2(scheme)      separates entries within one application (1 byte)
     ///
-    /// Example entries under one namespace:
-    ///   0   Ed25519 + X25519 + BLAKE3   + record v1
-    ///   1   ML-DSA  + ML-KEM + SHA3-256 + record v1
+    /// scheme    signature   KEM       transcript   records
+    ///   0       Ed25519     X25519    BLAKE3       v1
+    ///   1       ML-DSA      ML-KEM    SHA3-256     v1
     /// ```
     ///
-    /// _Give each entry its own byte. A change of any primitive makes a new entry with its own
-    /// byte. The byte does not name a key, so a new key of the same type keeps the byte of its
-    /// entry._
+    /// Assign each entry a distinct byte. Changing any primitive requires a new byte. Rotating a
+    /// key within the same entry keeps its byte.
     V2(u8),
 }
 
@@ -302,8 +299,8 @@ pub struct ListenState<H: Hasher = Blake3> {
     transcript: Transcript<H>,
 }
 
-/// Inputs that start a dialer or listener: the namespace, timing bounds, identities, and
-/// [Version]. Both peers must agree on the KEM `K` and transcript hasher `H`.
+/// Local inputs for starting a handshake. Both peers must agree on the namespace, [Version], KEM
+/// `K` and transcript hasher `H`.
 pub struct Context<S, P, K: Kem = X25519, H: Hasher = Blake3> {
     kem: PhantomData<fn() -> K>,
     version: Version,
@@ -327,10 +324,7 @@ impl<S, P, K: Kem, H: Hasher> Context<S, P, K, H> {
         version: Version,
     ) -> Self {
         let transcript = modes![version].map_or_else(
-            || {
-                Transcript::<H>::with_hasher(namespace, version.transcript())
-                    .fork(version.namespace())
-            },
+            || Transcript::<H>::new(namespace, version.transcript()).fork(version.namespace()),
             |modes| signed::start_transcript(namespace, version.namespace(), modes.encode()),
         );
         Self {
@@ -720,7 +714,7 @@ mod test {
             let mut rng = test_rng();
             let dialer_crypto = PrivateKey::random(&mut rng);
             let listener_crypto = PrivateKey::random(&mut rng);
-            let wrong = Transcript::new(b"wrong", version.transcript()).summarize();
+            let wrong = Transcript::<Blake3>::new(b"wrong", version.transcript()).summarize();
             let start = |rng: &mut _| {
                 let (d_state, msg1) = dial_start(
                     &mut *rng,

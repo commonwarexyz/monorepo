@@ -155,7 +155,7 @@ impl From<Version> for Mode {
 /// can be changed, so the handshake suite of one entry never runs the records of another.
 ///
 /// ```
-/// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// use std::time::Duration;
 ///
@@ -163,7 +163,7 @@ impl From<Version> for Mode {
 /// let key = signer.public_key();
 /// let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 ///     sake::Sake::new(
-///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 ///         Duration::from_secs(5),
 ///         Duration::from_secs(10),
 ///     ),
@@ -178,7 +178,7 @@ impl From<Version> for Mode {
 /// The record version of a suite cannot be set:
 ///
 /// ```compile_fail,E0616
-/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -186,7 +186,7 @@ impl From<Version> for Mode {
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 /// #     sake::Sake::new(
-/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
 /// #     ),
@@ -200,7 +200,7 @@ impl From<Version> for Mode {
 /// A suite cannot be built from the parts of another:
 ///
 /// ```compile_fail,E0451
-/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -208,7 +208,7 @@ impl From<Version> for Mode {
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 /// #     sake::Sake::new(
-/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
 /// #     ),
@@ -783,7 +783,7 @@ mod test {
     impl TestHandshake {
         fn transcript<H: Hasher>(&self, namespace: &[u8]) -> Result<Transcript<H>, std::io::Error> {
             let framing = self.0.ok_or_else(|| std::io::Error::other("rejected"))?;
-            let mut transcript = Transcript::<H>::with_hasher(namespace, framing);
+            let mut transcript = Transcript::<H>::new(namespace, framing);
             transcript.commit(b"test shared secret".as_slice());
             Ok(transcript)
         }

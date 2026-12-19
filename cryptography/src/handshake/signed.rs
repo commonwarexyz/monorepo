@@ -11,7 +11,7 @@ pub fn start_transcript<H: Hasher>(
     protocol: &'static [u8],
     suite: impl Buf,
 ) -> Transcript<H> {
-    let mut transcript = Transcript::<H>::with_hasher(namespace, Version::V1).fork(protocol);
+    let mut transcript = Transcript::<H>::new(namespace, Version::V1).fork(protocol);
     transcript.commit(suite);
     transcript
 }

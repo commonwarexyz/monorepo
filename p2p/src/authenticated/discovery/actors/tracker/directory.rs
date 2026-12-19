@@ -3007,8 +3007,8 @@ mod tests {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
                     Identity::new(ed25519.public_key())
-                        .with(ed25519, X25519)
-                        .with(ml_dsa, X25519),
+                        .with::<Blake3>(ed25519, X25519)
+                        .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );

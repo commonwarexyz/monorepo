@@ -77,7 +77,7 @@ impl From<HandshakeError> for Error {
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
-/// let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+/// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
 /// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::Legacy::V1);
 /// ```
@@ -90,7 +90,7 @@ impl From<HandshakeError> for Error {
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
-/// let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+/// let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
 /// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake::Version::V2(1));
 /// ```
@@ -162,7 +162,7 @@ fn decode_key<P: DecodeExt<()> + Encode>(name: &[u8]) -> Result<P, CodecError> {
     Ok(key)
 }
 
-/// Identifies a SAKE configuration by public key, KEM and transcript hasher.
+/// Identifies a SAKE configuration by public key type, KEM and transcript hasher.
 #[derive(Clone, Copy)]
 struct Id {
     types: TypeId,
@@ -184,8 +184,8 @@ impl Id {
 
 /// How to run SAKE with one peer.
 ///
-/// A suite selects a public key type, KEM and transcript hasher. It also specifies the key
-/// the peer must hold. An [Entry](crate::Entry) makes a suite for each peer.
+/// An [Entry](crate::Entry) creates a suite for each peer. The suite fixes the public key type,
+/// KEM and transcript hasher and identifies the key the peer must hold.
 ///
 /// ```text
 ///   entry   suite of a peer          version      key of the peer
@@ -194,17 +194,17 @@ impl Id {
 ///   Named   its name and its key     V2(scheme)   the key the suite carries
 /// ```
 ///
-/// [Version::V0] and [Version::V1] commit both keys and neither name. They bind a connection to
-/// a name only when the name bytes equal the encoding of that key, so they run only between two
-/// peers named by their keys. [Version::V2] also commits both names and the scheme byte, and its
-/// suite always carries the key, also for a peer whose name encodes it. Two peers connect only
-/// when the suites agree on the public key type, KEM, transcript hasher, SAKE version
-/// and scheme byte under V2. The one exception is two legacy entries over one key
-/// whose signatures convert into each other, across a party on the path that converts them
-/// ([Limits](Sake#limits)).
+/// [Version::V0] and [Version::V1] commit both keys and omit the names. Each peer's name must
+/// therefore encode its public key. [Version::V2] also commits both names and the scheme byte. A
+/// V2 suite carries the peer's key even when its name encodes that key.
 ///
-/// The scheme byte identifies a public key type, KEM, transcript hasher and record protocol
-/// in the application's registry. A peer can rotate keys within one entry and keep its byte.
+/// Peers must agree on the key type, KEM, transcript hasher and SAKE version. A relay that can
+/// convert signatures between two legacy entries over the same key can hide a disagreement about
+/// the entry ([Limits](Sake#limits)).
+///
+/// In V2 both peers must also agree on the scheme byte. It identifies the key type, KEM,
+/// transcript hasher and record protocol in the application's registry. Rotating a key within an
+/// entry keeps the same byte.
 ///
 /// A suite also names a key of the local peer. An own suite is a suite that peers hold for the
 /// local peer: a keyed one names the key the local name encodes, and a named one names its key.
@@ -229,7 +229,7 @@ const KEY_NAMESPACE: &[u8] = b"_COMMONWARE_STREAM_SAKE_KEY";
 /// of a transcript that commits the encoding. The transcript uses the injective framing, as the
 /// keys of different configurations differ in length.
 fn key_hash<H: Hasher>(encoded: &[u8]) -> Summary {
-    let mut transcript = Transcript::<H>::with_hasher(KEY_NAMESPACE, transcript::Version::V1);
+    let mut transcript = Transcript::<H>::new(KEY_NAMESPACE, transcript::Version::V1);
     transcript.commit(encoded);
     transcript.summarize()
 }
@@ -365,12 +365,11 @@ impl fmt::Debug for Suite {
 /// An entry identifies these types without owning any of them.
 type EntryTypes<P, K, H> = PhantomData<fn() -> (P, K, H)>;
 
-/// [Entry](crate::Entry) for a peer named by a label. It binds the public key type `P`,
-/// KEM `K` and transcript hasher `H` to one SAKE V2 scheme byte.
+/// A SAKE V2 [Entry](crate::Entry) for peers identified by labels. Its scheme byte selects the
+/// public key type `P`, KEM `K` and transcript hasher `H`. The default hasher is [Blake3].
 ///
-/// A peer set gives each peer its key, and the entry makes the suite of the peer with that key,
-/// also for a peer whose name encodes the key. [Sake::named] checks that the handshake holds
-/// a signer for the entry. The transcript hasher defaults to [Blake3].
+/// Each peer set supplies a public key for every label, even when the label encodes that key.
+/// [Sake::named] checks that the local node holds a signer for the entry.
 pub struct Named<P, K, H = Blake3> {
     scheme: u8,
     types: EntryTypes<P, K, H>,
@@ -408,12 +407,11 @@ impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Named<P, K, H> {
     }
 }
 
-/// [Entry](crate::Entry) for a peer named by its key of type `P`. It runs the KEM `K` and
-/// transcript hasher `H` at one [Legacy] SAKE version.
+/// A [Legacy] SAKE [Entry](crate::Entry) for peers named by their public keys of type `P`.
 ///
-/// A peer set names each peer and gives it nothing more, and the entry makes the suite of the
-/// peer without a key. [Sake::keyed] checks that the handshake holds the signer whose public
-/// key its own name encodes. The transcript hasher defaults to [Blake3].
+/// The entry selects the version, KEM `K` and transcript hasher `H` (default [Blake3]). The peer
+/// set supplies only names. [Sake::keyed] checks that the local node holds the signer for the
+/// key its own name encodes.
 pub struct Keyed<P, K, H = Blake3> {
     version: Legacy,
     types: EntryTypes<P, K, H>,
@@ -463,7 +461,7 @@ struct Session<'a> {
 /// Completes a dial from the encoded `SynAck`, returning the `Ack` to send and the transcript.
 type DialEnd = Box<dyn FnOnce(IoBufs) -> Result<(Ack, Secret), Error> + Send>;
 
-/// Checks the Ack with the transcript of the suite that verified the Syn.
+/// Verifies the `Ack` against the transcript of the suite that authenticated the `Syn`.
 type ListenEnd = Box<dyn FnOnce(Ack) -> Result<Secret, HandshakeError> + Send>;
 
 /// One signer with its key type, KEM and transcript hasher erased. Each role returns a
@@ -498,8 +496,8 @@ trait Mode: Send + Sync {
         key: &(dyn Any + Send + Sync),
     ) -> (IoBuf, DialEnd);
 
-    /// Checks the encoded `syn` against the holder of `key`, returning the [ListenEnd] that
-    /// checks the dialer's confirmation and the encoded `SynAck`.
+    /// Verify the encoded `syn` with `key`. Return the [ListenEnd] that checks the dialer's
+    /// confirmation, along with the encoded `SynAck` to send.
     ///
     /// # Panics
     ///
@@ -764,9 +762,9 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 ///
 /// # Limits
 ///
-/// A legacy claim names no version and no entry, so a listener tells the legacy suites it
-/// admits for one peer apart only by the `Syn`: by its size, then by its signature under each
-/// version. Two legacy entries whose handshakes it cannot tell apart cannot coexist:
+/// A legacy claim names neither the version nor the entry. The listener filters admitted suites
+/// by `Syn` size and checks the signature under each matching configuration and version in
+/// order. Entries with indistinguishable handshakes cannot coexist.
 ///
 /// ```text
 ///   the two entries have                             the listener
@@ -800,14 +798,14 @@ impl<S: Signer, K: Kem, H: Hasher> Mode for Pair<S, K, H> {
 /// # Examples
 ///
 /// ```
-/// use commonware_cryptography::{Signer as _, ed25519};
+/// use commonware_cryptography::{Blake3, Signer as _, ed25519};
 /// use commonware_stream::sake::{self, Identity, Sake};
 /// use std::time::Duration;
 ///
 /// let signer = ed25519::PrivateKey::from_seed(0);
 /// let identity = Identity::new(signer.public_key())
-///     .with(signer, sake::X25519)
-///     .with(ed25519::PrivateKey::from_seed(1), sake::X25519);
+///     .with::<Blake3>(signer, sake::X25519)
+///     .with::<Blake3>(ed25519::PrivateKey::from_seed(1), sake::X25519);
 /// let handshake = Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10));
 /// ```
 #[derive(Clone)]
@@ -848,7 +846,7 @@ impl<N> Sake<N> {
         let id = Id::of::<P, K, H>();
         assert!(
             self.identity.default_signer(&id).is_some(),
-            "handshake holds no signer of {} with {} and {}",
+            "handshake must hold a signer for {} with {} and {}",
             id.key,
             id.kem,
             id.hasher
@@ -861,15 +859,15 @@ impl<N> Sake<N> {
 }
 
 impl<N: Encode> Sake<N> {
-    /// Creates a [Keyed] entry at the legacy `version` with transcript hasher `H`.
-    /// Under SAKE V2 a peer named by its key takes a [Self::named] entry with that key.
+    /// Creates a [Keyed] entry for the given `version` and transcript hasher `H`.
     ///
-    /// The name type `N` need not be `P`. A name of another type runs the entry when its bytes
-    /// are the encoding of a key of type `P`.
+    /// The local name can have any type `N` whose encoding matches a public key of type `P`. For
+    /// SAKE V2, pass the key to a [Self::named] entry even when the name encodes it.
     ///
     /// # Panics
     ///
-    /// Panics unless a signer registered under `(P, K, H)` holds the key the local name encodes.
+    /// Panics unless the identity holds a signer for `(P, K, H)` whose public key matches the
+    /// local name's encoding.
     pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
         &self,
         _kem: K,
@@ -880,7 +878,7 @@ impl<N: Encode> Sake<N> {
             self.identity
                 .holding(&id, &self.identity.name().encode())
                 .is_some(),
-            "handshake holds no signer of {} with {} and {} whose public key its name encodes",
+            "handshake must hold a signer for {} with {} and {} whose public key its name encodes",
             id.key,
             id.kem,
             id.hasher
@@ -926,26 +924,15 @@ impl<N> Identity<N> {
         &self.name
     }
 
-    /// Returns an identity that also holds `signer` in the configuration that authenticates the
-    /// local peer with its public key type, KEM `K` and BLAKE3 transcripts.
+    /// Register `signer` for its public key type, the given KEM and transcript hasher `H`.
     ///
-    /// A configuration holds any number of signers, so a node can hold several signing keys of
-    /// one algorithm at once. The signer added last is the default signer of its configuration.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a signer with the same public key was already added to the configuration.
-    pub fn with<S: Signer, K: Kem>(self, signer: S, kem: K) -> Self {
-        self.with_hasher::<Blake3>(signer, kem)
-    }
-
-    /// Registers a signer with this KEM and transcript hasher `H`. The same key may serve
-    /// several configurations. The last signer added to each configuration is its default.
+    /// The same key can serve several configurations. Each configuration can hold several keys
+    /// and uses the last signer added as its default.
     ///
     /// # Panics
     ///
     /// Panics if the configuration already holds this public key.
-    pub fn with_hasher<H: Hasher>(mut self, signer: impl Signer, kem: impl Kem) -> Self {
+    pub fn with<H: Hasher>(mut self, signer: impl Signer, kem: impl Kem) -> Self {
         let (id, signer) = Pair::<_, _, H>::erased(signer, kem);
         let key = signer.key();
         assert!(
@@ -1663,7 +1650,7 @@ mod test {
     /// Returns the X25519 handshake of `signer` under `name`.
     fn sake_handshake<N>(name: N, signer: PrivateKey) -> Sake<N> {
         Sake::new(
-            Identity::new(name).with(signer, X25519),
+            Identity::new(name).with::<Blake3>(signer, X25519),
             Duration::from_secs(1),
             Duration::from_secs(1),
         )

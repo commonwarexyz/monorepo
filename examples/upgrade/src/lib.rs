@@ -7,9 +7,9 @@
 //! five eras ([Era](types::Era)). The README describes each era, the tracked peer sets, which
 //! nodes that are behind the others reach, and what a node registers when it restarts.
 //!
-//! The classical suite uses BLAKE3 for SAKE and CUPS. From epoch `A`, the new suites use
-//! SHA3-256 for SAKE and derive CUPS traffic keys with SHAKE256. A node can still answer
-//! classical connections while it tracks a classical peer set.
+//! The classical suite uses BLAKE3 for SAKE and CUPS. From epoch `A`, each new suite uses SHA3-256
+//! for SAKE and SHAKE256 for both CUPS traffic keys. A node can still accept classical connections
+//! while it tracks a classical peer set.
 //!
 //! The hash of a block changes too. The block type of a marshal fixes the hash of its blocks, so
 //! the hash changes where one marshal hands off to another: SHA-256 under the standard marshal
@@ -55,9 +55,9 @@
 //!
 //! Five parts must agree on the era of an epoch, and each follows [Plan](config::Plan):
 //!
-//! - The handshake holds every key from the start, registered with the KEM and transcript
-//!   hasher of every entry that uses it ([Keys::handshake](keys::Keys::handshake),
-//!   [Entries](keys::Entries)). The suites of a connection select the keys and the entry.
+//! - [Keys::handshake](keys::Keys::handshake) registers every signing key at startup with the KEM
+//!   and transcript hasher of each entry that uses it ([Entries](keys::Entries)). The suites on a
+//!   connection select the entry and the two keys.
 //! - The peer sets of an epoch register every node under one entry with one key
 //!   ([Plan::peer_sets](config::Plan::peer_sets)). The network keeps a connection made under
 //!   an older pair of suites until its replacement under a newer one connects.

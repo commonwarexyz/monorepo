@@ -168,8 +168,8 @@ fn handshake(name: Name, keys: &[(Kem, u64)]) -> Handshake {
     let mut identity = Identity::new(name);
     for &(kem, seed) in keys {
         identity = match kem {
-            Kem::X25519 => identity.with(key(seed), sake::X25519),
-            Kem::MlKem768 => identity.with(key(seed), MlKem768),
+            Kem::X25519 => identity.with::<Blake3>(key(seed), sake::X25519),
+            Kem::MlKem768 => identity.with::<Blake3>(key(seed), MlKem768),
         };
     }
     Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))

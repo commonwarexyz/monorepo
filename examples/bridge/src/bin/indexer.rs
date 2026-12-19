@@ -14,7 +14,7 @@ use commonware_consensus::{
     types::View,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Digest, Hasher, Sha256, Signer as _,
+    Blake3, ChaCha20Poly1305, Digest, Hasher, Sha256, Signer as _,
     bls12381::primitives::{
         group::G2,
         variant::{MinSig, Variant},
@@ -240,7 +240,7 @@ fn main() {
         // Start listener
         let mut listener = context.bind(socket).await.expect("failed to bind listener");
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(1),
             Duration::from_secs(60),
         ));

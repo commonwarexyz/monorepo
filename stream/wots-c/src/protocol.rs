@@ -890,7 +890,7 @@ mod tests {
         fn random(rng: impl CryptoRng) -> Self {
             let key = ed25519::PrivateKey::random(rng);
             let bound = Duration::from_secs(30);
-            let identity = Identity::new(key.public_key()).with(key, X25519);
+            let identity = Identity::new(key.public_key()).with::<Blake3>(key, X25519);
             Self(Sake::new(identity, bound, bound))
         }
     }

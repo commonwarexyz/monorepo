@@ -52,8 +52,12 @@ fn multi_identity(name: Name, peer: u64, kinds: &[TestKind]) -> Identity<Name> {
     let mut identity = Identity::new(name);
     for kind in kinds {
         identity = match kind {
-            TestKind::Ed25519 => identity.with(ed25519::PrivateKey::from_seed(peer), X25519),
-            TestKind::Secp256r1 => identity.with(secp256r1::PrivateKey::from_seed(peer), X25519),
+            TestKind::Ed25519 => {
+                identity.with::<Blake3>(ed25519::PrivateKey::from_seed(peer), X25519)
+            }
+            TestKind::Secp256r1 => {
+                identity.with::<Blake3>(secp256r1::PrivateKey::from_seed(peer), X25519)
+            }
         };
     }
     identity
@@ -118,7 +122,7 @@ fn endpoint<H: Hasher>(
 ) -> (SakeCups<Name, ChaCha20Poly1305>, SakeCupsSuite) {
     // Both peers use Ed25519 over X25519 and the same registry entry.
     let signer = ed25519::PrivateKey::from_seed(local);
-    let identity = Identity::new(signer.public_key()).with_hasher::<H>(signer, X25519);
+    let identity = Identity::new(signer.public_key()).with::<H>(signer, X25519);
     let transport = SakeCups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
     // Only the V2 entry carries the peer's key.
@@ -165,8 +169,8 @@ fn test_suite_selects_transcript_hasher() {
     // Register the same local key twice. Each configuration caches its own V2 key hash.
     let signer = ed25519::PrivateKey::from_seed(1);
     let identity = Identity::new(signer.public_key())
-        .with(signer.clone(), X25519)
-        .with_hasher::<Sha3_256>(signer, X25519);
+        .with::<Blake3>(signer.clone(), X25519)
+        .with::<Sha3_256>(signer, X25519);
     let listener = SakeCups::<_, ChaCha20Poly1305>::new(Sake::new(
         identity,
         SYNCHRONY_BOUND,
@@ -779,7 +783,7 @@ fn test_listener_checks_only_the_claimed_version(#[case] v2: bool) {
 fn held_identity(name: Name, peers: &[u64]) -> Identity<Name> {
     let mut identity = Identity::new(name);
     for peer in peers {
-        identity = identity.with(ed25519::PrivateKey::from_seed(*peer), X25519);
+        identity = identity.with::<Blake3>(ed25519::PrivateKey::from_seed(*peer), X25519);
     }
     identity
 }
@@ -1028,7 +1032,7 @@ fn test_clones_share_their_signers() {
     let clone = identity.clone();
     assert!(Arc::ptr_eq(&identity.signers, &clone.signers));
 
-    let built = clone.with(ed25519::PrivateKey::from_seed(10), X25519);
+    let built = clone.with::<Blake3>(ed25519::PrivateKey::from_seed(10), X25519);
     assert!(!Arc::ptr_eq(&identity.signers, &built.signers));
     assert!(built.sign(&labeled(10, 7), NAMESPACE, MESSAGE).is_some());
     assert!(identity.sign(&labeled(10, 7), NAMESPACE, MESSAGE).is_none());
@@ -1084,14 +1088,14 @@ fn test_key_hash<H: Hasher>(#[case] _hasher: PhantomData<H>) {
     let signer = ml_dsa::PrivateKey::<ml_dsa::MlDsa65>::from_seed(0);
     let key = signer.public_key();
     let hash = |framing| {
-        let mut transcript = Transcript::<H>::with_hasher(b"_COMMONWARE_STREAM_SAKE_KEY", framing);
+        let mut transcript = Transcript::<H>::new(b"_COMMONWARE_STREAM_SAKE_KEY", framing);
         transcript.commit(key.encode()).summarize()
     };
     let expected = hash(Framing::V1);
     assert_ne!(expected, hash(Framing::V0));
 
     // Register the same key as a held signer and as a peer under a named entry.
-    let identity = Identity::new(0u64).with_hasher::<H>(signer, X25519);
+    let identity = Identity::new(0u64).with::<H>(signer, X25519);
     let sake = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
     let suite = sake.named::<_, _, H>(X25519, 7).suite(&key);
     let mode = sake.identity().default_signer(&suite.id).unwrap();
@@ -1234,7 +1238,7 @@ fn test_a_relay_cannot_change_a_key_hash(
     let mut listener = holding(label(1), &[1, 11]);
     let checked = counting::<ed25519::PublicKey, X25519>(&mut listener);
     let hash = |peer: u64| {
-        let mut transcript = Transcript::new(
+        let mut transcript = Transcript::<Blake3>::new(
             b"_COMMONWARE_STREAM_SAKE_KEY",
             commonware_cryptography::transcript::Version::V1,
         );
@@ -1348,7 +1352,7 @@ fn test_dial_panics_on_an_own_suite_that_does_not_pair(#[case] suite: Suite, #[c
     deterministic::Runner::default().start(|context| async move {
         let (_peer_sink, mut stream) = mocks::Channel::init();
         let identity = multi_identity(key(0), 0, &[TestKind::Ed25519, TestKind::Secp256r1])
-            .with(ed25519::PrivateKey::from_seed(10), X25519);
+            .with::<Blake3>(ed25519::PrivateKey::from_seed(10), X25519);
         let _ = Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE)
             .dial(
                 context,
@@ -1512,7 +1516,7 @@ fn test_pairs() {
 /// Returns a [Sake] handshake of `peer` under `name` over Ed25519 and X25519.
 fn stock<N>(name: N, peer: u64) -> Sake<N> {
     Sake::new(
-        Identity::new(name).with(ed25519::PrivateKey::from_seed(peer), X25519),
+        Identity::new(name).with::<Blake3>(ed25519::PrivateKey::from_seed(peer), X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
     )
@@ -1655,7 +1659,7 @@ fn test_a_peer_is_keyed_per_configuration() {
     let v1_recoverable = Suite::keyed::<recoverable::PublicKey, _, Blake3>(X25519, Legacy::V1);
     let dialer = || {
         Sake::new(
-            Identity::new(name(signer(0).public_key())).with(signer(0), X25519),
+            Identity::new(name(signer(0).public_key())).with::<Blake3>(signer(0), X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         )
@@ -1668,7 +1672,7 @@ fn test_a_peer_is_keyed_per_configuration() {
 
     // Transport V1 succeeds when the name bytes equal the recoverable key.
     let listener = Sake::new(
-        Identity::new(name(signer(1).public_key())).with(signer(1), X25519),
+        Identity::new(name(signer(1).public_key())).with::<Blake3>(signer(1), X25519),
         SYNCHRONY_BOUND,
         MAX_HANDSHAKE_AGE,
     );
@@ -1702,8 +1706,8 @@ fn test_a_peer_is_keyed_per_configuration() {
     let make_listener = || -> Sake<Wide> {
         Sake::new(
             Identity::new(standard.public_key())
-                .with(standard.clone(), X25519)
-                .with(signer(1), X25519),
+                .with::<Blake3>(standard.clone(), X25519)
+                .with::<Blake3>(signer(1), X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         )
@@ -1724,14 +1728,14 @@ fn test_a_peer_is_keyed_per_configuration() {
     let v1_standard = Suite::keyed::<secp256r1::PublicKey, _, Blake3>(X25519, Legacy::V1);
     let (dialed, listened) = handshake(
         Sake::new(
-            Identity::new(std_a.public_key()).with(std_a, X25519),
+            Identity::new(std_a.public_key()).with::<Blake3>(std_a, X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         ),
         std_b.public_key(),
         v1_standard.clone(),
         Sake::new(
-            Identity::new(std_b.public_key()).with(std_b, X25519),
+            Identity::new(std_b.public_key()).with::<Blake3>(std_b, X25519),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         ),
@@ -1882,8 +1886,8 @@ mod ml_kem_tests {
     fn two_kems<K: Kem>(name: Name, peer: u64, kem: K) -> Sake<Name> {
         Sake::new(
             Identity::new(name)
-                .with(ed25519::PrivateKey::from_seed(peer), X25519)
-                .with(ed25519::PrivateKey::from_seed(peer), kem),
+                .with::<Blake3>(ed25519::PrivateKey::from_seed(peer), X25519)
+                .with::<Blake3>(ed25519::PrivateKey::from_seed(peer), kem),
             SYNCHRONY_BOUND,
             MAX_HANDSHAKE_AGE,
         )
@@ -2099,7 +2103,7 @@ fn application_signatures_exclude_transcript_summaries() {
     let namespace = NonEmptyBytes!(&[0]);
     let signer = multi_identity(key(0), 0, &[TestKind::Ed25519]);
     let suite = named_suite(0, TestKind::Ed25519);
-    let summary = Transcript::new(NAMESPACE.get(), Framing::V1).summarize();
+    let summary = Transcript::<Blake3>::new(NAMESPACE.get(), Framing::V1).summarize();
     let transcript = summary.sign(&ed25519::PrivateKey::from_seed(0)).encode();
 
     // Even a signature over the exact summary bytes belongs to one domain.
@@ -2247,12 +2251,12 @@ fn test_signature_width_follows_the_suite(#[values(false, true)] ml_dsa_first: b
     let identity = Identity::new(label(0));
     let identity = if ml_dsa_first {
         identity
-            .with(ml_dsa_signer.clone(), X25519)
-            .with(ed25519_signer.clone(), X25519)
+            .with::<Blake3>(ml_dsa_signer.clone(), X25519)
+            .with::<Blake3>(ed25519_signer.clone(), X25519)
     } else {
         identity
-            .with(ed25519_signer.clone(), X25519)
-            .with(ml_dsa_signer.clone(), X25519)
+            .with::<Blake3>(ed25519_signer.clone(), X25519)
+            .with::<Blake3>(ml_dsa_signer.clone(), X25519)
     };
     let ed25519_suite = Suite::named::<_, _, Blake3>(ed25519_signer.public_key(), X25519, 0);
     let ml_dsa_suite = Suite::named::<_, _, Blake3>(ml_dsa_signer.public_key(), X25519, 1);
@@ -2354,7 +2358,7 @@ fn test_cups_entry_carries_the_record_version() {
 
 /// Checks that a handshake refuses to create a named entry it holds no signer for.
 #[test]
-#[should_panic(expected = "handshake holds no signer of")]
+#[should_panic(expected = "handshake must hold a signer for")]
 fn test_named_entry_requires_a_signer() {
     let handshake = multi(label(0), 0, &[TestKind::Ed25519]);
     let _ = handshake.named::<secp256r1::PublicKey, _, Blake3>(X25519, 1);
@@ -2362,7 +2366,7 @@ fn test_named_entry_requires_a_signer() {
 
 /// Registering the same key and KEM for BLAKE3 does not configure SHA3-256.
 #[test]
-#[should_panic(expected = "handshake holds no signer of")]
+#[should_panic(expected = "handshake must hold a signer for")]
 fn test_entry_requires_registered_hasher() {
     let handshake = multi(key(0), 0, &[TestKind::Ed25519]);
     let _ = handshake.named::<Name, _, Sha3_256>(X25519, 7);
@@ -2370,7 +2374,7 @@ fn test_entry_requires_registered_hasher() {
 
 /// Checks that a handshake refuses to create a keyed entry it holds no signer for.
 #[test]
-#[should_panic(expected = "handshake holds no signer of")]
+#[should_panic(expected = "handshake must hold a signer for")]
 fn test_keyed_entry_requires_a_signer() {
     let handshake = multi(key(0), 0, &[TestKind::Secp256r1]);
     let _ = handshake.keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1);

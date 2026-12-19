@@ -56,7 +56,7 @@ mod handler;
 mod logger;
 
 use clap::{Arg, Command, value_parser};
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
@@ -151,7 +151,7 @@ fn main() {
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
     ));

@@ -125,7 +125,7 @@ mod tests {
         let (version, len) = framing;
 
         // Frame a namespace and an open packet independently of the transcript.
-        let mut t = Transcript::<H>::with_hasher(b"ns", version);
+        let mut t = Transcript::<H>::new(b"ns", version);
         t.append(&DATA[..17]).append(&DATA[17..]);
         let parent = R::digest([b"\x00ns\x02".as_slice(), DATA, &len].concat());
         let summary = t.summarize();
@@ -133,7 +133,7 @@ mod tests {
 
         // Resume and fork with the same packet. Only the operation tag differs.
         let saved = Summary::decode(summary.encode()).unwrap();
-        let mut resumed = Transcript::<H>::resume_with_hasher(saved, version);
+        let mut resumed = Transcript::<H>::resume(saved, version);
         let derived = |tag| [&[tag][..], parent.as_slice(), LABEL, &len].concat();
         assert_eq!(
             resumed.commit(LABEL).summarize().as_ref(),
@@ -147,7 +147,7 @@ mod tests {
         // The reader keeps the original history while the caller extends the packet.
         let mut rng = t.noise(LABEL);
         t.commit(b"!".as_slice());
-        let mut whole = Transcript::<H>::with_hasher(b"ns", version);
+        let mut whole = Transcript::<H>::new(b"ns", version);
         whole.commit([DATA, b"!"].concat().as_slice());
         assert_eq!(t.summarize(), whole.summarize());
 

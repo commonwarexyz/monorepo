@@ -296,12 +296,14 @@
 //!                  Y accepts under a suite Y registers for X
 //! ```
 //!
-//! With [`SakeCups`](commonware_stream::SakeCups), the upgrader type fixes the cipher.
-//! Both ends must agree on the key type, KEM, transcript hasher, SAKE version, V2 scheme
-//! byte if applicable, and CUPS version. A listener cannot distinguish two suites that
-//! differ only in CUPS version. To change the record version, also change the handshake
-//! suite, for example by assigning a new V2 scheme byte. Configure the new suite on every
-//! peer before registering a shared set that introduces it, using the overlap procedure above.
+//! The [`SakeCups`](commonware_stream::SakeCups) type fixes the cipher. Both peers must agree on
+//! the key type, KEM, transcript hasher, SAKE version and CUPS version. V2 peers must also agree on
+//! the scheme byte.
+//!
+//! The listener cannot distinguish suites that differ only in CUPS version. When changing the
+//! record version, also change the handshake suite, for example by assigning a new V2 scheme byte.
+//! Configure it on every peer before registering the shared set. Keep the old set during the
+//! overlap described above.
 //!
 //! A SAKE configuration mismatch can produce the same error as a wrong key.
 //! An intermediary that can convert signatures between two legacy entries
@@ -314,10 +316,10 @@
 //!
 //! ## Known Limits
 //!
-//! - Two legacy entries with the same SAKE version, key type and transcript hasher cannot
-//!   coexist if their KEMs encode encapsulation keys at the same length or they differ only
-//!   in record protocol. The listener cannot tell their handshakes apart. Such a change
-//!   needs a SAKE V2 entry with its own scheme byte.
+//! - Two legacy entries with the same SAKE version, key type and transcript hasher cannot coexist
+//!   if they differ only in record protocol or if their KEMs have equal-length encapsulation keys.
+//!   The listener cannot distinguish the handshakes. Give the new entry its own SAKE V2 scheme
+//!   byte.
 //! - A SAKE listener reads a first frame of up to the size of a V2 claim before it refuses one of
 //!   any other length, even when it accepts only legacy suites. Valid V0 and V1 peers see no
 //!   difference.
@@ -402,7 +404,9 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::lookup::{self, Network}, Address, AddressableManager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
+//! };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
 //! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{NZU32, NZUsize, ordered::Map};
@@ -441,7 +445,7 @@
 //! let max_peers_per_set = NZUsize!(4); // Local identity and three peers
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+//!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
 //!     ),

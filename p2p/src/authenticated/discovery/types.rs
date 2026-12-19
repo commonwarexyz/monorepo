@@ -2028,8 +2028,8 @@ mod tests {
             let upgrader = |ed25519: ed25519::PrivateKey, ml_dsa: MlDsa| -> MultiUpgrader {
                 let handshake = Sake::new(
                     Identity::new(ed25519.public_key())
-                        .with(ed25519, X25519)
-                        .with(ml_dsa, X25519),
+                        .with::<Blake3>(ed25519, X25519)
+                        .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
@@ -2201,8 +2201,8 @@ mod tests {
                 let ed25519 = ed25519::PrivateKey::from_seed(seed);
                 let handshake = Sake::new(
                     Identity::new(ed25519.public_key())
-                        .with(ed25519, X25519)
-                        .with(ml_dsa, X25519),
+                        .with::<Blake3>(ed25519, X25519)
+                        .with::<Blake3>(ml_dsa, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
@@ -2322,8 +2322,8 @@ mod tests {
             let me = ed25519.public_key();
             let handshake = Sake::new(
                 Identity::new(me.clone())
-                    .with(ed25519, X25519)
-                    .with(ml_dsa.clone(), X25519),
+                    .with::<Blake3>(ed25519, X25519)
+                    .with::<Blake3>(ml_dsa.clone(), X25519),
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             );
@@ -2451,7 +2451,7 @@ mod tests {
             );
             let handshake = |name: Name| -> Labeled {
                 Cups::new(Sake::new(
-                    Identity::new(name).with(key.clone(), X25519),
+                    Identity::new(name).with::<Blake3>(key.clone(), X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 ))
@@ -2519,7 +2519,7 @@ mod tests {
             );
             let handshake = |key: ed25519::PrivateKey| -> Legacy {
                 Cups::new(Sake::new(
-                    Identity::new(key.public_key()).with(key, X25519),
+                    Identity::new(key.public_key()).with::<Blake3>(key, X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 ))

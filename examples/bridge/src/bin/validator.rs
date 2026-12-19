@@ -12,7 +12,7 @@ use commonware_consensus::{
     types::{Epoch, ViewDelta},
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Sha256, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha256, Signer as _,
     bls12381::primitives::{
         group,
         sharing::{ModeVersion, Sharing},
@@ -108,7 +108,7 @@ fn main() {
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
     ));
@@ -179,7 +179,7 @@ fn main() {
     // Configure indexer
     let indexer_upgrader = Timeout::new(
         Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(1),
             Duration::from_secs(60),
         )),

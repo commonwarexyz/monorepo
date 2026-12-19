@@ -172,9 +172,9 @@ mod tests {
         // A pending packet spans several chunks and needs a multi-byte length.
         const DATA: &[u8] = &[0x42; 3 * CHUNK_LEN + 1];
         const LABEL: &[u8] = &[0xa5; 128];
-        let mut native = Transcript::<Blake3>::with_hasher(b"ns", version);
+        let mut native = Transcript::<Blake3>::new(b"ns", version);
         native.append(&DATA[..17]).append(&DATA[17..]);
-        let mut reference = Transcript::new(b"ns", version);
+        let mut reference: Transcript = Transcript::new(b"ns", version);
         reference.commit(DATA);
         assert_eq!(native.summarize(), reference.summarize());
 
@@ -184,8 +184,8 @@ mod tests {
         assert_eq!(branch, expected);
 
         // Each backend can resume the other's summary.
-        let resumed = Transcript::<Blake3>::resume_with_hasher(expected, version);
-        let reference = Transcript::resume(branch, version);
+        let resumed = Transcript::<Blake3>::resume(expected, version);
+        let reference: Transcript = Transcript::resume(branch, version);
         assert_eq!(resumed.summarize(), reference.summarize());
 
         // A word straddles the first output block. The final read also includes whole blocks.

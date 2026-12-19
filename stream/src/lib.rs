@@ -25,10 +25,12 @@ commonware_macros::stability_scope!(BETA {
     /// [CUPS](cups::Cups) with cipher `C` running a [SAKE](sake::Sake) handshake between peers
     /// named by `N`.
     ///
-    /// Each [Entry] selects a public key type, KEM, transcript hasher and SAKE and CUPS
-    /// versions. SAKE hashes the V2 keys and handshake with that hasher. CUPS derives both
-    /// traffic keys from the same transcript. Assign each V2 entry a distinct scheme byte,
-    /// including for a change of hasher. The registry does not check for collisions.
+    /// Each [Entry] fixes the public key type, KEM, transcript hasher, SAKE version and CUPS
+    /// version. SAKE uses the selected hasher for the handshake and both V2 key hashes. CUPS
+    /// derives both traffic keys from the confirmed transcript.
+    ///
+    /// Assign each V2 entry its own scheme byte. Changing the hasher requires a new byte. The
+    /// registry leaves this check to the application.
     ///
     /// Create entries on the node that will use them. [sake::Sake::named] and
     /// [sake::Sake::keyed] panic if the local identity lacks a key for the entry.
@@ -38,19 +40,19 @@ commonware_macros::stability_scope!(BETA {
     ///
     /// # Examples
     ///
-    /// One node can serve two entries with the same key and KEM during a hasher upgrade.
-    /// [sake::Named] and [sake::Keyed] default to BLAKE3. Specify the hasher on the method
-    /// when the entry type is not given.
+    /// A node can serve two entries with the same key and KEM during a hasher upgrade. The types
+    /// [sake::Named] and [sake::Keyed] default to BLAKE3. If the entry type is unknown, specify
+    /// the hasher on the method.
     ///
     /// ```
-    /// use commonware_cryptography::{ChaCha20Poly1305, Keccak256, Signer as _, ed25519};
+    /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Keccak256, Signer as _, ed25519};
     /// use commonware_stream::{SakeCups, cups, sake};
     /// use std::time::Duration;
     ///
     /// let signer = ed25519::PrivateKey::from_seed(0);
     /// let identity = sake::Identity::new(signer.public_key())
-    ///     .with(signer.clone(), sake::X25519)
-    ///     .with_hasher::<Keccak256>(signer, sake::X25519);
+    ///     .with::<Blake3>(signer.clone(), sake::X25519)
+    ///     .with::<Keccak256>(signer, sake::X25519);
     /// let transport: SakeCups<_, ChaCha20Poly1305> = SakeCups::new(
     ///     sake::Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10)),
     /// );
@@ -109,7 +111,8 @@ commonware_macros::stability_scope!(BETA {
         ///
         /// # Panics
         ///
-        /// Panics unless a signer registered under `(P, K, H)` holds the key the local name encodes.
+        /// Panics unless the identity holds a signer for `(P, K, H)` whose public key matches
+        /// the local name's encoding.
         pub fn keyed<P: PublicKey, K: Kem, H: Hasher>(
             &self,
             kem: K,
@@ -133,7 +136,7 @@ commonware_macros::stability_scope!(BETA {
     /// [SakeCups] supports both labels and public keys as peer names.
     ///
     /// ```
-    /// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+    /// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
     /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
     /// use std::time::Duration;
     ///
@@ -141,7 +144,7 @@ commonware_macros::stability_scope!(BETA {
     /// let key = signer.public_key();
     /// let handshake: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
     ///     sake::Sake::new(
-    ///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+    ///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
     ///         Duration::from_secs(5),
     ///         Duration::from_secs(10),
     ///     ),

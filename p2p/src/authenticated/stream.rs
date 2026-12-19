@@ -1,7 +1,7 @@
 //! Connection upgrades shared by the dialer and listener actors.
 
 #[cfg(test)]
-use commonware_cryptography::{ChaCha20Poly1305, Signer};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer};
 use commonware_runtime::{Clock, Sink, Stream};
 use commonware_stream::{Admission, Upgrader};
 #[cfg(test)]
@@ -122,17 +122,14 @@ pub(super) fn test_upgrader<S: Signer>(
     synchrony_bound: Duration,
     max_handshake_age: Duration,
 ) -> SakeCups<S::PublicKey, ChaCha20Poly1305> {
-    let identity = Identity::new(signer.public_key()).with(signer, sake::X25519);
+    let identity = Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519);
     SakeCups::new(Sake::new(identity, synchrony_bound, max_handshake_age))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::{
-        Blake3,
-        ed25519::{PrivateKey, PublicKey},
-    };
+    use commonware_cryptography::ed25519::{PrivateKey, PublicKey};
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
     use commonware_stream::{SakeCupsSuite, cups};
 
