@@ -112,7 +112,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
-use commonware_runtime::{Handle, Metrics, Spawner};
+use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -304,14 +304,14 @@ pub trait ManagedDb<E>: Send + Sync + Sized {
     /// read when it raises the inactivity floor, so processing the child waits on fewer reads.
     ///
     /// The future does not borrow the database, so callers can release their read access before
-    /// awaiting it. Prefetching is best effort and the future can be dropped at any point.
+    /// awaiting it. The future returns read errors and can be dropped at any point.
     /// Callers must finish or drop it before reopening the database. The default implementation
     /// reads nothing, for databases without an inactivity floor.
     fn prefetch_floor(
         &self,
         _batch: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
     }
 
     /// Returns the target of the latest applied checkpoint (which need not be durable yet).
@@ -469,12 +469,13 @@ pub trait DatabaseSet<E>: Send + Sync + Sized + 'static {
 
     /// Choose storage for the next floor raise without waiting for database access.
     /// Skip busy or closed members. The returned reads hold no guards and can be
-    /// dropped at any time (see [`ManagedDb::prefetch_floor`]).
+    /// dropped at any time (see [`ManagedDb::prefetch_floor`]). A failed read takes
+    /// precedence over an interruption in another database.
     fn prefetch_floors(
         _readers: &Self::Readers,
         _batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
-        async {}
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
+        async { Ok(()) }
     }
 
     /// Returns the targets of the latest applied checkpoints (which need not be durable yet).
@@ -588,7 +589,7 @@ where
     fn prefetch_floors(
         readers: &Self::Readers,
         batches: &Self::Merkleized,
-    ) -> impl Future<Output = ()> + Send + 'static {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
         prefetch_floor::<E, T>(readers, batches)
     }
 
@@ -1012,10 +1013,15 @@ macro_rules! impl_database_set {
             fn prefetch_floors(
                 readers: &Self::Readers,
                 batches: &Self::Merkleized,
-            ) -> impl Future<Output = ()> + Send + 'static {
+            ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static {
                 let prefetches = ($(prefetch_floor::<E, $T>(&readers.$idx, &batches.$idx),)+);
                 async move {
-                    join!($(prefetches.$idx,)+);
+                    let results = join!($(prefetches.$idx,)+);
+                    [$(results.$idx,)+]
+                        .into_iter()
+                        .filter_map(Result::err)
+                        .min_by_key(RuntimeError::is_closed_or_aborted)
+                        .map_or(Ok(()), Err)
                 }
             }
 
@@ -1774,9 +1780,9 @@ async fn finalize<E, T: ManagedDb<E>>(
 fn prefetch_floor<E, T: ManagedDb<E>>(
     reader: &Reader<T>,
     batch: &T::Merkleized,
-) -> BoxFuture<'static, ()> {
+) -> BoxFuture<'static, Result<(), RuntimeError>> {
     reader.try_read().map_or_else(
-        || async {}.boxed(),
+        || async { Ok(()) }.boxed(),
         |database| T::prefetch_floor(&database, batch).boxed(),
     )
 }

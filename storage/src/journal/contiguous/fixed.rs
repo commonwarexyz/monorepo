@@ -159,7 +159,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
 use commonware_runtime::{
-    Blob as RBlob, Buf, Handle, IoBuf, ReadOptions, SyncCompletion,
+    Blob as RBlob, Buf, Error as RuntimeError, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
 };
 use commonware_utils::{Cached, Widen, futures::try_join_all};
@@ -1936,7 +1936,7 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
     pub(super) fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, A> {
         let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
         let mut warm = super::blobs::Warm::new(self.metrics.prefetch.clone());
         let mut budget = super::blobs::Budget::default();
@@ -2201,7 +2201,7 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     fn prefetch(
         &self,
         positions: &[u64],
-    ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, A> {
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<'a, E, A> {
         Reader::prefetch(self, positions)
     }
 
@@ -2283,7 +2283,10 @@ impl<E: Context, A: CodecFixedShared> super::Contiguous for Journal<E, A> {
         self.0.reader().probe_items(positions)
     }
 
-    fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, A> {
+    fn prefetch(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = Result<(), RuntimeError>> + Send + 'static + use<E, A> {
         self.0.reader().prefetch(positions)
     }
 
@@ -2543,8 +2546,8 @@ mod tests {
         buffer::paged::{Writer, corrupt_page},
         deterministic::{self, Context},
         mocks::{
-            DelayedSyncContext, MutationFaultContext, MutationFaults, PendingSyncs,
-            RecordingContext, WriteFaultContext, WriteFaults, drive_pending_syncs,
+            DelayedReadContext, DelayedSyncContext, Gates, MutationFaultContext, MutationFaults,
+            PendingSyncs, RecordingContext, WriteFaultContext, WriteFaults, drive_pending_syncs,
             fail_pending_syncs, next_pending_sync, release_pending_syncs,
         },
     };
@@ -2617,9 +2620,12 @@ mod tests {
                 page_cache: cache.clone(),
                 ..test_cfg(NZU64!(10))
             };
-            let mut journal = Journal::<_, Digest>::init(context.child("journal"), cfg)
-                .await
-                .unwrap();
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("journal"),
+                pending: gates.clone(),
+            };
+            let mut journal = Journal::<_, Digest>::init(storage, cfg).await.unwrap();
             for i in 0..25u64 {
                 (journal, _) = journal.append(&test_digest(i)).await.unwrap();
             }
@@ -2633,7 +2639,10 @@ mod tests {
             let cold = journal.try_read_many_sync(&positions);
             assert!(cold[..6].iter().all(Option::is_none));
             let prefetched = || counter(&context.encode(), "prefetched_pages");
-            journal.prefetch(&[0, 3, 9, 10, 19, 21, 24, 30]).await;
+            journal
+                .prefetch(&[0, 3, 9, 10, 19, 21, 24, 30])
+                .await
+                .unwrap();
             let served = journal.try_read_many_sync(&positions);
             for (&pos, item) in positions.iter().zip(&served) {
                 assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");
@@ -2642,15 +2651,27 @@ mod tests {
             // Prefetch reads are counted, and a prefetch of cached items reads nothing.
             let read = prefetched();
             assert!(read > 0);
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             assert_eq!(prefetched(), read);
+
+            // Close the first blob's read after the second has reported an I/O failure.
+            cache.clear();
+            let gate = gates.arm();
+            context.storage().set_read_rate(Some(probability!(1.0)));
+            let mut pending = Box::pin(journal.prefetch(&[1, 12]));
+            assert!(futures::poll!(pending.as_mut()).is_pending());
+            gate.blocked.await.unwrap();
+            drop(gate.release);
+            let result = pending.await;
+            context.storage().set_read_rate(None);
+            assert!(matches!(result, Err(RuntimeError::Io(_))), "{result:?}");
 
             // A prefetch outlives a prune that removes the blob it reads.
             cache.clear();
             let pending = journal.prefetch(&[1, 2]);
             let (journal, pruned) = journal.prune(10).await.unwrap();
             assert!(pruned);
-            pending.await;
+            pending.await.unwrap();
             assert_eq!(journal.read(12).await.unwrap(), test_digest(12));
 
             journal.destroy().await.unwrap();
@@ -2714,7 +2735,7 @@ mod tests {
             // most the budget, starting from its first positions.
             cache.clear();
             let positions: Vec<u64> = (0..300).collect();
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let read = counter(&context.encode(), "prefetched_pages");
             assert!(read > 0 && read <= 22, "read={read}");
             let served = journal.try_read_many_sync(&positions);
@@ -2756,7 +2777,7 @@ mod tests {
                     .iter()
                     .all(Option::is_none)
             );
-            journal.prefetch(&positions).await;
+            journal.prefetch(&positions).await.unwrap();
             let served = journal.try_read_many_sync(&positions);
             for (&pos, item) in positions.iter().zip(&served) {
                 assert_eq!(*item, Some(test_digest(pos)), "pos={pos}");

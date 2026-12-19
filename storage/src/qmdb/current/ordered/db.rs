@@ -19,6 +19,7 @@ use crate::{
 use commonware_codec::Codec;
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
+use commonware_runtime::Error as RuntimeError;
 use core::{borrow::Borrow, future::Future, ops::RangeBounds};
 use futures::stream::Stream;
 
@@ -77,7 +78,10 @@ where
         &self,
         writes: &[W],
         deletes: &[D],
-    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, K, V, I, H, N, S, W, D> {
+    ) -> impl Future<Output = Result<(), RuntimeError>>
+    + Send
+    + 'static
+    + use<F, E, C, K, V, I, H, N, S, W, D> {
         self.any.prefetch_neighbors(writes, deletes)
     }
 

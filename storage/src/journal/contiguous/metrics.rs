@@ -1,7 +1,7 @@
 //! Metrics for contiguous journals.
 
 use commonware_runtime::{
-    Clock, Metrics as RuntimeMetrics,
+    Clock, Error, Metrics as RuntimeMetrics,
     buffer::paged::WarmError,
     telemetry::metrics::{
         Counter, Gauge, GaugeExt as _, MetricsExt as _,
@@ -9,7 +9,6 @@ use commonware_runtime::{
     },
 };
 use std::sync::Arc;
-use tracing::warn;
 
 /// Pages read into the page cache by a journal's prefetches, and the prefetch reads that failed.
 #[derive(Clone)]
@@ -29,17 +28,17 @@ impl PrefetchMetrics {
         }
     }
 
-    /// Record pages read from storage, even on failure. Also count and log any failure.
-    pub(super) fn record(&self, result: Result<usize, WarmError>) {
-        let pages = match result {
-            Ok(pages) => pages,
+    /// Count pages read before a failure as well as those from successful reads.
+    pub(super) fn record(&self, result: Result<usize, WarmError>) -> Result<(), Error> {
+        let (pages, result) = match result {
+            Ok(pages) => (pages, Ok(())),
             Err(err) => {
                 self.failures.inc();
-                warn!(?err, "prefetch failed");
-                err.pages_read
+                (err.pages_read, Err(err.source))
             }
         };
         self.pages.inc_by(pages as u64);
+        result
     }
 }
 
