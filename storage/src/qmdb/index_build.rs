@@ -1098,9 +1098,24 @@ where
         if bucket >= buckets.buckets.len() {
             return (filled, active_keys);
         }
+
+        // Adjacent keys can be far apart in the log. Give each bitmap word time
+        // to reach the cache while the sorter visits the next keys.
         let (mut range, records) = buckets.take(bucket);
-        active_keys +=
-            sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| active.set(offset));
+        let mut pending = [None; 16];
+        let mut slot = 0;
+        active_keys += sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| {
+            active.prefetch(offset);
+            if let Some(bit) = pending[slot].replace(offset) {
+                active.set(bit);
+            }
+            slot = (slot + 1) % pending.len();
+        });
+
+        // Set the last bits before yielding, even for a short bucket.
+        for bit in pending.into_iter().flatten() {
+            active.set(bit);
+        }
         filled.push(range);
         if bucket + 1 >= buckets.buckets.len() {
             return (filled, active_keys);
