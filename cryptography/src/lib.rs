@@ -1086,9 +1086,13 @@ mod tests {
         // Reuse the state returned by finalize.
         test::hasher_multiple_runs::<H>();
 
-        // Erase a complete rate block and a partial one before hashing a fresh message.
+        // Snapshot a full rate block and the longest possible partial block.
+        let message = [0x42; 2 * 136 - 1];
         let mut hasher = H::default();
-        hasher.update(&[0x42; 137]);
+        hasher.update(&message);
+        assert_eq!(hasher.snapshot().as_slice(), H::hash(&[&message]).as_ref());
+
+        // Erase both blocks before hashing a fresh message.
         hasher.zeroize();
         hasher.update(b"fresh");
         assert_eq!(hasher.finalize().1, H::hash(&[b"fresh"]));

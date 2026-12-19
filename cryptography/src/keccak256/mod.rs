@@ -20,7 +20,7 @@
 //! ```
 
 use commonware_codec::FixedArray;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 /// The underlying Keccak-256 implementation.
 pub type CoreKeccak256 = sha3::Keccak256;
@@ -28,7 +28,7 @@ pub type CoreKeccak256 = sha3::Keccak256;
 const DIGEST_LENGTH: usize = 32;
 
 /// Keccak-256 with the original domain suffix. Transcripts use SHAKE256 for noise.
-#[derive(Clone, Debug, Default, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Default)]
 pub struct Keccak256(pub(super) CoreKeccak256);
 
 /// Digest of a Keccak-256 hashing operation.

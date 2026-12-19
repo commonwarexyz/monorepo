@@ -34,10 +34,7 @@ bench = false
 
 [features]
 default = [ "std" ]
-arbitrary = [
-	"commonware-cryptography/arbitrary",
-	"std",
-]
+arbitrary = [ "commonware-cryptography/arbitrary", "std" ]
 std = [
 	"commonware-cryptography/std",
 	"commonware-macros/std",

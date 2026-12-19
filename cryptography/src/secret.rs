@@ -3,7 +3,7 @@
 //! `Secret<T>` provides the following guarantees:
 //! - Debug and Display always show `[REDACTED]` instead of the actual value
 //! - The inner value is zeroized on drop
-//! - Access to the inner value requires an explicit `expose()` call
+//! - [Secret::expose] limits the borrow to a closure
 //! - Comparisons use constant-time operations to prevent timing attacks
 //!
 //! # Type Constraints
@@ -39,7 +39,7 @@ unsafe fn zeroize_ptr<T>(ptr: *mut T) {
 ///
 /// - Debug and Display show `[REDACTED]`
 /// - Zeroized on drop
-/// - Access requires explicit `expose()` call
+/// - Borrow the inner value with [Self::expose]
 ///
 /// # Type Constraints
 ///
@@ -72,6 +72,12 @@ impl<T> Secret<T> {
     #[inline]
     pub fn expose<R>(&self, f: impl for<'a> FnOnce(&'a T) -> R) -> R {
         f(&self.0)
+    }
+
+    /// Mutate the secret in place without letting the borrow escape.
+    #[inline]
+    pub(crate) fn expose_mut<R>(&mut self, f: impl for<'a> FnOnce(&'a mut T) -> R) -> R {
+        f(&mut self.0)
     }
 
     /// Consumes the [Secret] and returns the inner value, zeroizing the original
@@ -194,10 +200,9 @@ mod tests {
 
     #[test]
     fn test_expose() {
-        let secret = Secret::new([1u8, 2, 3, 4]);
-        secret.expose(|v| {
-            assert_eq!(v, &[1u8, 2, 3, 4]);
-        });
+        let mut secret = Secret::new([1u8, 2, 3, 4]);
+        secret.expose_mut(|v| v.reverse());
+        secret.expose(|v| assert_eq!(v, &[4, 3, 2, 1]));
     }
 
     #[test]

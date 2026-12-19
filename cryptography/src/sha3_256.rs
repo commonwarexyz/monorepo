@@ -13,13 +13,13 @@
 //! ```
 
 use commonware_codec::FixedArray;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::Zeroize;
 
 /// The underlying SHA3-256 implementation.
 pub type CoreSha3_256 = sha3::Sha3_256;
 
 /// SHA3-256 with the FIPS 202 domain suffix. Transcripts use SHAKE256 for noise.
-#[derive(Clone, Debug, Default, ZeroizeOnDrop)]
+#[derive(Clone, Debug, Default)]
 pub struct Sha3_256(pub(super) CoreSha3_256);
 
 /// The 32 output bytes of SHA3-256 in digest order.

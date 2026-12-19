@@ -442,6 +442,7 @@ pub fn dial_end<P: PublicKey, K: Kem, H: Hasher>(
 ///
 /// `names` holds the listener's own name and the name the dialer claims. [Version::V2] commits
 /// them, and [Version::V0] and [Version::V1] ignore them.
+#[allow(clippy::type_complexity)]
 pub fn listen_start<S: Signer, P: PublicKey, K: Kem, H: Hasher>(
     rng: impl CryptoRng,
     ctx: Context<S, P, K, H>,

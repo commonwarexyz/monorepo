@@ -74,7 +74,7 @@ impl transcript::Hasher for Blake3 {
 
 impl XofReader for crate::OutputReader {
     fn fill(&mut self, dest: &mut [u8]) {
-        crate::OutputReader::fill(self, dest);
+        Self::fill(self, dest);
     }
 }
 

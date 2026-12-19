@@ -48,7 +48,7 @@ pub trait XofReader: Zeroize + Send + Sync + Sized {
 
 impl XofReader for blake3::OutputReader {
     fn fill(&mut self, dest: &mut [u8]) {
-        blake3::OutputReader::fill(self, dest);
+        Self::fill(self, dest);
     }
 }
 

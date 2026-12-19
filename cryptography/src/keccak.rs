@@ -1,7 +1,7 @@
 //! RustCrypto SHA3-256 and Keccak-256 use distinct digest suffixes and SHAKE256 for noise.
 
 use crate::{
-    Hasher,
+    Hasher, Secret,
     keccak256::{Digest as KeccakDigest, Keccak256},
     sha3_256::{Digest as Sha3Digest, Sha3_256},
     transcript,
@@ -21,9 +21,30 @@ use core::{
 use rand_core::{CryptoRng, TryCryptoRng, TryRng, utils::next_word_via_fill};
 use sha3::{
     Digest as _, Shake256, Shake256Reader,
-    digest::{ExtendableOutput as _, Update, XofReader as _},
+    digest::{
+        ExtendableOutputReset as _, Update, XofReader as _,
+        block_api::{Buffer, CoreProxy},
+    },
 };
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+// The sha3/zeroize feature also wipes ordinary SHA-2 and SHA-3 buffers on drop.
+// Wipe only on request. Resetting the block cursor leaves the partial input in place.
+fn wipe<H: CoreProxy<Core: Default>>(hasher: &mut H) {
+    let mut block = Buffer::<H::Core>::default();
+    block.set(Default::default(), 0);
+    *hasher = H::compose(H::Core::default(), block);
+    zeroize::optimization_barrier(hasher);
+}
+
+// Borrow the working state so installing the guard does not move a second copy.
+struct WipeOnDrop<'a, H: CoreProxy<Core: Default>>(&'a mut H);
+
+impl<H: CoreProxy<Core: Default>> Drop for WipeOnDrop<'_, H> {
+    fn drop(&mut self) {
+        wipe(self.0);
+    }
+}
 
 macro_rules! impl_variant {
     ($hasher:ident, $digest:ident) => {
@@ -59,14 +80,14 @@ macro_rules! impl_variant {
 
         impl Zeroize for $hasher {
             fn zeroize(&mut self) {
-                // Dropping the RustCrypto state wipes both the sponge and the partial block.
-                *self = Self::default();
+                wipe(&mut self.0);
             }
         }
 
         impl transcript::Hasher for $hasher {
             fn snapshot(&self) -> [u8; 32] {
-                self.0.clone().finalize().into()
+                let state = WipeOnDrop(&mut self.0.clone());
+                state.0.finalize_reset().into()
             }
 
             fn noise(
@@ -74,12 +95,12 @@ macro_rules! impl_variant {
                 parent: &[u8; 32],
                 [label, length]: [&[u8]; 2],
             ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
-                let mut shake = Shake256::default();
-                shake.update(&[tag]);
-                shake.update(parent);
-                shake.update(label);
-                shake.update(length);
-                Noise(shake.finalize_xof())
+                let shake = WipeOnDrop(&mut Shake256::default());
+                shake.0.update(&[tag]);
+                shake.0.update(parent);
+                shake.0.update(label);
+                shake.0.update(length);
+                Noise(Secret::new(shake.0.finalize_xof_reset()))
             }
         }
 
@@ -171,10 +192,9 @@ macro_rules! impl_variant {
 impl_variant!(Keccak256, KeccakDigest);
 impl_variant!(Sha3_256, Sha3Digest);
 
-struct Noise(Shake256Reader);
-
-// The sha3 zeroize feature clears both the reader core and its buffered output on drop.
-impl ZeroizeOnDrop for Noise {}
+// The reader stores both the sponge and unread output inline.
+#[derive(ZeroizeOnDrop)]
+struct Noise(Secret<Shake256Reader>);
 
 impl TryRng for Noise {
     type Error = Infallible;
@@ -188,7 +208,7 @@ impl TryRng for Noise {
     }
 
     fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.read(dest);
+        self.0.expose_mut(|reader| reader.read(dest));
         Ok(())
     }
 }
