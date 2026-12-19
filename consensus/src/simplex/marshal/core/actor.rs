@@ -482,27 +482,10 @@ where
     {
         let mut actor = Box::new(self);
         spawn_cell!(actor.context, async move {
-            // Observe the reader even while recovery waits for storage. A runtime that catches
-            // task panics reports a failed reader through its handle.
-            let reader = actor
-                .reader_task
-                .take()
-                .expect("reader task must start exactly once")
-                .start();
-
             // Callers wait for their own verification and certification writes. Keep the
             // actor's remaining receipts here so a stopped worker cannot hide a write failure.
             let mut syncs = SyncPool::new();
-
-            // A clean reader exit can race a failed write held by the current handler.
-            // Let the actor finish that handler and observe its own stop signal.
-            let result = select! {
-                result @ Err(_) = reader => {
-                    let _ = settle(result, "marshal reader failed");
-                    Ok(())
-                },
-                result = actor.run(application, buffer, resolver, &mut syncs) => result,
-            };
+            let result = actor.run(application, buffer, resolver, &mut syncs).await;
             finish_syncs(result, syncs).await;
         })
     }
@@ -531,6 +514,12 @@ where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
         Buf: Buffer<V, Name = N>,
     {
+        // Start the reader before recovery can block on storage.
+        self.reader_task
+            .take()
+            .expect("reader task must start exactly once")
+            .start();
+
         // Create a local pool for waiter futures.
         let mut waiters = AbortablePool::<Result<V::Block, SubscriptionKeyFor<V>>>::default();
 

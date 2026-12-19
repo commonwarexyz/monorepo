@@ -475,7 +475,7 @@ mod tests {
     };
     use commonware_macros::select;
     use commonware_runtime::{
-        Error as RuntimeError, Runner as _, Supervisor as _, deterministic,
+        Runner as _, Supervisor as _, deterministic,
         mocks::{DelayedReadContext, Gates},
         utils::reschedule,
     };
@@ -1123,33 +1123,6 @@ mod tests {
             assert!(mailbox.get_block(Height::new(9)).await.is_none());
             assert!(mailbox.get_info(Height::new(9)).await.is_none());
             assert!(mailbox.get_finalization(Height::new(9)).await.is_none());
-        });
-    }
-
-    /// Catching a reader panic must still fail the store owner.
-    #[test]
-    fn caught_reader_failure_stops_marshal() {
-        let config = deterministic::Config::new()
-            .with_catch_panics(true)
-            .with_timeout(Some(Duration::from_secs(60)));
-        deterministic::Runner::new(config).start(|mut context| async move {
-            let run = Run::<1>::start(
-                &mut context,
-                "reader-caught-failure",
-                1,
-                Application::default(),
-                |_, _, _, _| {},
-            )
-            .await;
-            run.processed(1).await;
-
-            // The actor could answer a retry from its own copy of the block.
-            run.blocks.fail_read.store(true, Ordering::Release);
-            assert!(run.mailbox().get_block(Height::new(1)).await.is_none());
-            assert!(matches!(
-                run.marshal.handle.await,
-                Err(RuntimeError::Exited)
-            ));
         });
     }
 
