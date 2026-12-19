@@ -10,7 +10,7 @@ use commonware_cryptography::hash::{LaneKernel, find_counter, run_chains, run_lo
 use commonware_cryptography_blake3::KeyedBlocks;
 use commonware_cryptography_keccak as keccak;
 use commonware_cryptography_sha2::sha256;
-use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch, emulated::EmulatedScalar};
+use commonware_simd::{ArmV9, Neon, Operation, Simd, X86V4C, dispatch};
 #[cfg(feature = "std")]
 use std::vec;
 use zeroize::Zeroize as _;
@@ -1528,16 +1528,6 @@ impl<T: Copy> Sha256MidCache<T> {
     }
 }
 
-#[inline(always)]
-fn sha256_key_midstate_scalar(key: &[u8; 32]) -> [u32; 8] {
-    let mut block = [EmulatedScalar.u32_splat(0); 16];
-    for (dst, bytes) in block.iter_mut().zip(key.as_chunks::<4>().0) {
-        *dst = EmulatedScalar.u32_splat(u32::from_be_bytes(*bytes));
-    }
-    let iv = sha256::IV.map(|w| EmulatedScalar.u32_splat(w));
-    sha256::compress_many(EmulatedScalar, &iv, block).map(|w| w[0])
-}
-
 /// Persistent-lane word-parallel SHA-256 gear (16 lanes on AVX-512, 8 on AVX2, 1 on scalar).
 struct Sha256WordGear<S: Simd, C> {
     simd: S,
@@ -1575,13 +1565,20 @@ where
 
     #[inline(always)]
     fn load(&mut self, lane: usize, job: &ChainJob) {
-        // Keep an inline closure so LLVM does not emit an out-of-line FnOnce shim.
-        #[allow(clippy::redundant_closure)]
+        // The public tweak fills the first half of a zero-padded key block.
         let mid = self.mid_cache.get_or_compute(
             &job.key,
             #[inline(always)]
-            |k| sha256_key_midstate_scalar(k),
+            |key| {
+                let mut block = [0; 16];
+                for (word, bytes) in block.iter_mut().zip(key.as_chunks::<4>().0) {
+                    *word = u32::from_be_bytes(*bytes);
+                }
+                sha256::compress_scalar(sha256::IV, block)
+            },
         );
+
+        // A later cache eviction must leave the active lane's midstate intact.
         for (row, word) in self.mids.iter_mut().zip(mid) {
             row[lane] = word;
         }
