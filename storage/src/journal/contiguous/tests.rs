@@ -2,8 +2,8 @@
 
 use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
-use bytes::Bytes;
-use commonware_codec::Encode;
+use bytes::{BufMut, Bytes};
+use commonware_codec::{Encode, EncodeSize, Write};
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
@@ -19,11 +19,15 @@ use commonware_runtime::{
 use commonware_utils::{NZU16, NZU64, NZUsize};
 use futures::{FutureExt as _, Stream, StreamExt, future::BoxFuture, stream};
 use std::{
+    borrow::Borrow,
     fmt::Debug,
     future::Future,
     num::NonZeroUsize,
     ops::Range,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 /// Replay `range` of `journal` without decoding and collect one `(position, encoding)` entry per
@@ -2465,5 +2469,113 @@ fn test_fresh_sync_avoids_reset_writes() {
             sync_io.snapshot().writes.len(),
             ordinary_io.snapshot().writes.len()
         );
+    });
+}
+
+/// A value that counts how many times it is encoded.
+struct Counted {
+    value: Vec<u8>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Write for Counted {
+    fn write(&self, buf: &mut impl BufMut) {
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.value.write(buf);
+    }
+}
+
+impl EncodeSize for Counted {
+    fn encode_size(&self) -> usize {
+        self.value.encode_size()
+    }
+}
+
+/// A journal whose replay yields every item in one batch, which inherits
+/// [Contiguous::replay_raw].
+struct OneBatch {
+    values: Vec<Vec<u8>>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl Contiguous for OneBatch {
+    type Item = Counted;
+
+    fn bounds(&self) -> Range<u64> {
+        0..self.values.len() as u64
+    }
+
+    async fn read(&self, _: u64) -> Result<Counted, Error> {
+        unreachable!()
+    }
+
+    async fn read_many(&self, _: &[impl Borrow<u64> + Sync]) -> Result<Vec<Counted>, Error> {
+        unreachable!()
+    }
+
+    fn try_read_sync(&self, _: u64) -> Option<Counted> {
+        unreachable!()
+    }
+
+    fn try_read_many_sync(&self, _: &[impl Borrow<u64> + Sync]) -> Vec<Option<Counted>> {
+        unreachable!()
+    }
+
+    async fn replay(
+        &self,
+        range: Range<u64>,
+        _: NonZeroUsize,
+        _: ReadOptions,
+    ) -> Result<impl Stream<Item = Result<Batch<Counted>, Error>> + Send, Error> {
+        let items = self.values[range.start as usize..range.end as usize]
+            .iter()
+            .map(|value| Counted {
+                value: value.clone(),
+                writes: self.writes.clone(),
+            })
+            .collect();
+        Ok(stream::iter([Ok(Batch {
+            start: range.start,
+            items,
+        })]))
+    }
+}
+
+/// The default raw replay ends a batch once its encodings reach the buffer size, though one
+/// replayed batch holds every item, and encodes no item before the batch that yields it.
+#[test]
+fn test_default_replay_raw_bounds_encoded_batches() {
+    const ITEMS: u64 = 12;
+    const BUFFER: usize = 1024;
+    let executor = deterministic::Runner::default();
+    executor.start(|_| async move {
+        // Each value encodes to 258 bytes, so four reach the buffer size.
+        let journal = OneBatch {
+            values: (0..ITEMS).map(|i| vec![i as u8; 256]).collect(),
+            writes: Arc::default(),
+        };
+        let stream = journal
+            .replay_raw(0..ITEMS, NZUsize!(BUFFER), ReadOptions::default())
+            .await
+            .unwrap();
+        futures::pin_mut!(stream);
+        let (mut batches, mut next) = (0, 0);
+        while let Some(batch) = stream.next().await {
+            let batch = batch.unwrap();
+
+            // Only the items yielded so far have been encoded.
+            let yielded = next as usize + batch.items.len();
+            assert_eq!(journal.writes.load(Ordering::Relaxed), yielded);
+            let (_, before_last) = batch.items.split_last().unwrap();
+            assert!(before_last.iter().map(Bytes::len).sum::<usize>() < BUFFER);
+            for (position, encoded) in batch {
+                assert_eq!(position, next);
+                assert_eq!(encoded, journal.values[position as usize].encode());
+                next += 1;
+            }
+            batches += 1;
+        }
+        assert_eq!(next, ITEMS);
+        assert!(batches > 1);
     });
 }

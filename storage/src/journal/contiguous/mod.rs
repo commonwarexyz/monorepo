@@ -320,11 +320,38 @@ pub trait Contiguous: Send + Sync {
     {
         async move {
             let stream = self.replay(range, buffer, read_options).await?;
-            Ok(stream.map(|batch| {
-                batch.map(|batch| Batch {
-                    start: batch.start,
-                    items: batch.items.iter().map(Encode::encode).collect(),
-                })
+
+            // An item can encode to many more bytes than it was stored in, so split each decoded
+            // batch, encoding items only until their encodings reach `buffer` bytes.
+            Ok(stream.flat_map(move |batch| {
+                let (mut decoded, mut error) = match batch {
+                    Ok(batch) => (Some((batch.start, batch.items.into_iter())), None),
+                    Err(err) => (None, Some(err)),
+                };
+                stream::iter(std::iter::from_fn(move || {
+                    if let Some(err) = error.take() {
+                        return Some(Err(err));
+                    }
+                    let (start, items) = decoded.as_mut()?;
+                    let (mut encoded, mut bytes) = (Vec::new(), 0);
+                    for item in items.by_ref() {
+                        let item = item.encode();
+                        bytes += item.len();
+                        encoded.push(item);
+                        if bytes >= buffer.get() {
+                            break;
+                        }
+                    }
+                    if encoded.is_empty() {
+                        return None;
+                    }
+                    let batch = Batch {
+                        start: *start,
+                        items: encoded,
+                    };
+                    *start += batch.items.len() as u64;
+                    Some(Ok(batch))
+                }))
             }))
         }
     }
