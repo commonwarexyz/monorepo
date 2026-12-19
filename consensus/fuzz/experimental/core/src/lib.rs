@@ -78,8 +78,8 @@ use commonware_utils::{
 };
 #[cfg(any(feature = "mocks", test))]
 pub use simplex::{
-    SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
-    SimplexCertificateMockCustomRoundRobin,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexCertificateMockByzantineFirstLeader, SimplexCertificateMockCustomRoundRobin,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},

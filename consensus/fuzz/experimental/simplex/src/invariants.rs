@@ -3506,9 +3506,12 @@ fn check_fuzz_invariants<E, S, L>(
     // the view (view 1 is the normal case: it is entered from the genesis
     // floor and no certificate unlocks it), the leader is derived directly
     // from the configured elector with no certificate, so consistently wrong
-    // initial contexts cannot pass by key absence. Certificate-less election
-    // is total for the round-robin family; seed-based electors have no audit
-    // instantiations.
+    // initial contexts cannot pass by key absence. A certificate-driven elector
+    // (no early election) names a leader after view 1 only from the certificate
+    // that unlocks the view, and an engine requests application work for that
+    // view before its reporter sees that certificate, so a run can end between
+    // the two: such a round has nothing to compare against and is skipped.
+    // automaton_context_leaders_agree still covers it.
     //
     // Source: the elector contract requires all honest participants to agree on
     // each round's leader, and both sides apply the same deterministic elector
@@ -3530,6 +3533,11 @@ fn check_fuzz_invariants<E, S, L>(
             }
         }
         if compared {
+            continue;
+        }
+        if round.view() != View::new(1)
+            && <L::Elector as ElectorInstance<S>>::Mode::early::<S::Certificate>().is_none()
+        {
             continue;
         }
         let Some(first) = reporters.first() else {
@@ -8801,6 +8809,95 @@ mod tests {
             TermLength::ONE,
             &[rep],
         );
+    }
+
+    type RandomAuditReporter = RecordingReporter<TestRng, ThresholdScheme, Random, Sha256Digest>;
+
+    fn random_audit_reporter(
+        observer: usize,
+        participants: &[Ed25519PublicKey],
+        schemes: &[ThresholdScheme],
+    ) -> RandomAuditReporter {
+        RecordingReporter::new(
+            test_rng(),
+            participants[observer].clone(),
+            0,
+            ReporterConfig {
+                participants: Set::try_from(participants.to_vec()).expect("unique keys"),
+                scheme: schemes[observer].clone(),
+                elector: Random::new(RandomVersion::V1),
+            },
+        )
+    }
+
+    /// Records that the reporter's observer, as the named leader, asked its
+    /// application for a proposal in `view` on top of `parent`.
+    fn record_random_propose_request(reporter: &RandomAuditReporter, view: u64, parent: View) {
+        reporter
+            .audit()
+            .record(Event::Automaton(AutomatonEvent::ProposeRequested {
+                context: Context {
+                    round: round(view),
+                    leader: reporter.audit().observer().clone(),
+                    parent: (parent, digest(0xF)),
+                },
+            }));
+    }
+
+    #[test]
+    fn dynamic_context_after_view_1_without_a_recorded_leader_passes() {
+        // The engine asked for a view 2 proposal, but the run ended before its
+        // reporter saw the certificate that unlocks view 2: there is no seed to
+        // derive the leader from.
+        let (participants, schemes) = threshold_vote_fixture();
+        let rep = random_audit_reporter(2, &participants, &schemes);
+        record_random_propose_request(&rep, 2, View::new(1));
+        check_fuzz_invariants(TermLength::ONE, &[rep]);
+    }
+
+    #[test]
+    #[should_panic(expected = "automaton context leader disagrees with elector-derived leader")]
+    fn dynamic_view_1_context_leader_mismatch_is_rejected() {
+        // Random elects view 1 by round robin, with no certificate.
+        let (participants, schemes) = threshold_vote_fixture();
+        let elector = random_audit_reporter(0, &participants, &schemes);
+        let elected = elector
+            .inner()
+            .participants
+            .key(elector.elector().elect(round(1), None))
+            .expect("elected leader is a participant")
+            .clone();
+        let other = participants
+            .iter()
+            .position(|participant| *participant != elected)
+            .expect("another participant");
+        let rep = random_audit_reporter(other, &participants, &schemes);
+        record_random_propose_request(&rep, 1, View::zero());
+        check_fuzz_invariants(TermLength::ONE, &[rep]);
+    }
+
+    #[test]
+    #[should_panic(expected = "automaton context leader disagrees with certificate-derived leader")]
+    fn dynamic_context_leader_mismatch_against_a_recorded_leader_is_rejected() {
+        let (participants, schemes) = threshold_vote_fixture();
+        let mut recorder = random_audit_reporter(0, &participants, &schemes);
+        recorder.report(Activity::Nullification(threshold_nullification(
+            &schemes, 5,
+        )));
+        let derived = recorder
+            .inner()
+            .leaders
+            .lock()
+            .get(&View::new(6))
+            .cloned()
+            .expect("leader derived from the view 5 seed");
+        let other = participants
+            .iter()
+            .position(|participant| *participant != derived)
+            .expect("another participant");
+        let rep = random_audit_reporter(other, &participants, &schemes);
+        record_random_propose_request(&rep, 6, View::new(4));
+        check_fuzz_invariants(TermLength::ONE, &[recorder, rep]);
     }
 
     // The non-attributable backing tests model the real N4F1C3 audit boundary:

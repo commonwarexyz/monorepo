@@ -59,8 +59,8 @@ use commonware_consensus_fuzz_core::{
 };
 #[cfg(any(feature = "mocks", test))]
 pub use commonware_consensus_fuzz_core::{
-    SimplexCertificateMock, SimplexCertificateMockByzantineFirstLeader,
-    SimplexCertificateMockCustomRoundRobin,
+    SimplexBls12381ThresholdVrf, SimplexCertificateMock,
+    SimplexCertificateMockByzantineFirstLeader, SimplexCertificateMockCustomRoundRobin,
 };
 use commonware_cryptography::{Sha256, certificate::Verifier, sha256::Digest as Sha256Digest};
 use commonware_macros::select;
@@ -2643,6 +2643,13 @@ fn run_audited_standard_once_with<P: simplex::Simplex>(
             input.optimistic_views,
             reporter_only.as_slice(),
         );
+        #[cfg(test)]
+        tests::AUDITED_LEADERS.set(invariants::term_leaders(
+            &summary_reporters,
+            P::elector(term_length, input.optimistic_views),
+            Epoch::new(EPOCH),
+            term_length,
+        ));
         if let Some(after) = honest_terms_after {
             let startup = startup_view(term_length);
             let lost = invariants::handoff_vote_on_startup_view(
@@ -4594,6 +4601,10 @@ mod tests {
         /// second honest participant by the first, as their engines' blockers would.
         pub(super) static PLANT_HONEST_BLOCK: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// The leader of each term start the last valid audited run on this thread
+        /// recorded, as a participant index.
+        pub(super) static AUDITED_LEADERS: std::cell::Cell<BTreeMap<u64, usize>> =
+            const { std::cell::Cell::new(BTreeMap::new()) };
     }
 
     /// Reports a conflicting notarize signed under another namespace through
@@ -4917,6 +4928,59 @@ mod tests {
     #[test]
     fn audited_standard_progress_wait_accepts_normal_input() {
         assert!(run_audited_standard_once::<simplex::SimplexCertificateMock>(audit_input()).0);
+    }
+
+    /// Finalizations the threshold VRF runs wait for. Real BLS signing makes each
+    /// one cost far more than with the certificate mock.
+    const VRF_CONTAINERS: u64 = 3;
+
+    /// A connected run with a Disrupter that waits for eight finalizations under
+    /// threshold VRF leader election. Inside the run, every retained certificate
+    /// must derive the leader the engines named.
+    #[test]
+    fn threshold_vrf_runs_eight_finalizations() {
+        fuzz_audit::<SimplexBls12381ThresholdVrf>(test_input(SEED, 8, TermLength::ONE));
+    }
+
+    /// The threshold VRF variant runs one-view terms with no lookahead whatever the
+    /// input draws, and its certificate-driven elector never pipelines a
+    /// `Handoff::Vote` handoff.
+    #[test]
+    fn threshold_vrf_runs_drawn_terms_lookahead_and_vote_handoffs() {
+        fuzz_audit::<SimplexBls12381ThresholdVrf>(FuzzInput {
+            configuration: N4F0C4,
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Vote(()),
+            ..test_input(SEED, VRF_CONTAINERS, TermLength::new(NZU32!(5)))
+        });
+    }
+
+    /// A static cut, healed at GST, under threshold VRF leader election.
+    #[test]
+    fn threshold_vrf_runs_a_static_cut() {
+        fuzz_audit::<SimplexBls12381ThresholdVrf>(FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..test_input(SEED, VRF_CONTAINERS, TermLength::ONE)
+        });
+    }
+
+    /// A connected and a cut audited threshold VRF run each end in the same state,
+    /// with the same leaders, when they run again.
+    #[test]
+    fn threshold_vrf_audited_runs_are_reproducible() {
+        let connected = test_input(SEED, VRF_CONTAINERS, TermLength::ONE);
+        let cut = FuzzInput {
+            partition: Partition::Static(SetPartition::n4(5)),
+            ..connected.clone()
+        };
+        let run = |input: FuzzInput| {
+            let run =
+                run_audited_standard_once_with::<SimplexBls12381ThresholdVrf>(input, None, None);
+            (run.valid, run.auditor, run.end, AUDITED_LEADERS.take())
+        };
+        for input in [connected, cut] {
+            assert_eq!(run(input.clone()), run(input));
+        }
     }
 
     #[test]
