@@ -4,7 +4,7 @@ use crate::{
         config::Parameters,
         mocks::cluster::{BOUNDED_QUOTA, link_all, start_network},
         scheme::{Scheme as _, wots_c as multi},
-        types::{Artifact, ChainId, PathLimits, TransactionBlockHeader},
+        types::{Artifact, CertificateId, ChainId, PathLimits, TransactionBlockHeader},
     },
     simplex::{
         scheme::wots_c::refresh as simplex,
@@ -135,7 +135,10 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         let finalized = consensus_simplex::marshal::resolver::handler::Key::Finalized {
             height: Height::new(2),
         };
+        let wrong_round =
+            consensus_simplex::marshal::resolver::handler::Key::Notarized { round: round(3) };
         assert!(check(&a, &block, &proof).is_none());
+        assert!(check(&a, &wrong_round, &proof).is_none());
         assert!(check(&a, &finalized, &proof).is_some());
         let mut gate = S::votes::<Digest, _>(&mailbox, receive);
         assert!(matches!(
@@ -435,7 +438,10 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             roster,
             keys,
         } = committee(Protocol::Multimmit);
-        let oracle = start_network(&ctx, peers.clone(), 4 * 1024 * 1024).await;
+        let reader = id(3);
+        let mut network = peers.clone();
+        network.push(reader.clone());
+        let oracle = start_network(&ctx, network.clone(), 4 * 1024 * 1024).await;
         let protocol = keys::test_config(
             EPOCH.get(),
             NS,
@@ -499,22 +505,55 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
         }
         // Each node can prepare its first replacement while the network is partitioned.
         ctx.sleep(Duration::from_millis(100)).await;
-        link_all(&oracle, &peers).await;
+        link_all(&oracle, &network).await;
+        let mut proven = None;
         for (reporter, catalog) in reports {
             let mut offset = 0;
             loop {
                 let events = reporter.since(offset);
                 offset += events.len();
-                if events.iter().any(|event| {
-                    matches!(event,Activity::Proven{proof,..}
-                    if proof.lqc().signature().iter().all(|signature|
-                        catalog.manifest(signature.get().unwrap().forest).is_some()))
+                if let Some(proof) = events.iter().find_map(|event| match event {
+                    Activity::Proven { proof, .. }
+                        if proof.lqc().signature().iter().all(|signature| {
+                            catalog.manifest(signature.get().unwrap().forest).is_some()
+                        }) =>
+                    {
+                        Some(proof)
+                    }
+                    _ => None,
                 }) {
+                    proven.get_or_insert((proof.id(), proof.lqc().encode()));
                     break;
                 }
                 ctx.sleep(Duration::from_millis(20)).await;
             }
         }
+
+        // An archival reader joins with just the roster. A wrong key must
+        // reach Marshal for attribution without starting any dependency work.
+        let (id, bytes) = proven.unwrap();
+        let cold = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+        let verifier = M::verifier(protocol.parameters(), cold.clone()).unwrap();
+        let (actor, mailbox) =
+            Actor::open(ctx.child("archive"), config("archive"), cold, Sequential)
+                .await
+                .unwrap();
+        let _archive = actor.start(
+            oracle
+                .control(reader)
+                .register(4, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+        );
+        let inspect = verifier.marshal_preflight::<Sha256>(&mailbox).unwrap();
+        let wrong = multimmit::marshal::Key::Lqc {
+            id: CertificateId::new(Digest([0; 32])),
+        };
+        let exact = multimmit::marshal::Key::Lqc { id };
+        assert!(inspect(&peers[0], &wrong, &bytes).is_none());
+        assert!(inspect(&peers[0], &exact, &bytes).unwrap().await);
+        assert!(inspect(&peers[0], &exact, &bytes).is_none());
+        assert!(inspect(&peers[0], &wrong, &bytes).is_none());
         for engine in engines {
             engine.abort();
         }
@@ -643,7 +682,16 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
         let _task = actor.start(channel);
         let mut used = BTreeSet::new();
         let mut forests = BTreeSet::new();
-        // Two data slots per forest. Do not advance a view between attempts.
+        // Spend slot zero on control. Even a batch that exceeds the
+        // entire data region must take slot one before it rolls over.
+        let (first, control) = session
+            .issuer
+            .reserve(1, true)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(control.sign(&[6; 32]).slot, 0);
         for _ in 0..2 {
             let batch = session.issuer.reserve(5, false).await.unwrap();
             for (id, key) in batch {
@@ -653,7 +701,8 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
                 forests.insert(id);
             }
         }
-        assert!(forests.len() >= 5);
+        assert!(used.contains(&(first, 1)));
+        assert_eq!(forests.len(), 6);
         (roster, used)
     });
     deterministic::Runner::from(checkpoint).start(|ctx| async move {
@@ -681,20 +730,39 @@ fn archive_admission_replenishes_after_competing_manifests() {
     runner().start(|mut ctx| async move {
         let a = id(1);
         let b = id(2);
-        let peers = vec![a.clone(), b.clone()];
+        let relay = id(3);
+        let peers = vec![a.clone(), b.clone(), relay.clone()];
         let net = start_network(&ctx, peers.clone(), 32768).await;
         let authority = Authority::from_seed(12);
         let initial = Initial::<E>::generate(&mut ctx, &Sequential);
-        let roster = vec![(a.clone(), initial.registration(&authority))];
-        let issuer = Participant::new(0);
+        let roster = vec![
+            (a.clone(), initial.registration(&authority)),
+            (
+                relay.clone(),
+                Initial::<E>::generate(&mut ctx, &Sequential)
+                    .registration(&Authority::from_seed(13)),
+            ),
+        ];
+        let issuer = Participant::from_usize(usize::from(a > relay));
+        let archive = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
+        let (forwarder, copies) =
+            Actor::open(ctx.child("relay"), config("relay"), archive, Sequential)
+                .await
+                .unwrap();
+        let _relay = forwarder.start(
+            net.control(relay.clone())
+                .register(0, BOUNDED_QUOTA)
+                .await
+                .unwrap(),
+        );
         let source = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
         let destination = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
         let (server, origin) = Actor::open(ctx.child("server"), config("out"), source, Sequential)
             .await
             .unwrap();
         let mut one = config("in");
-        one.burst = NZUsize!(1);
-        one.capacity = NZUsize!(1);
+        one.burst = NZUsize!(2);
+        one.capacity = NZUsize!(2);
         let (reader, sink) = Actor::open(ctx.child("reader"), one, destination.clone(), Sequential)
             .await
             .unwrap();
@@ -713,23 +781,37 @@ fn archive_admission_replenishes_after_competing_manifests() {
         link_all(&net, &peers).await;
         ctx.sleep(Duration::from_millis(10)).await;
         let mut ids = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..4 {
             let roots = Initial::<E>::generate(&mut ctx, &Sequential)
                 .registration(&authority)
                 .roots;
             let manifest = Manifest::sign(&authority, destination.commitment(), issuer, 1, roots);
             ids.push(manifest.id());
+            copies.install(manifest.clone()).await.unwrap();
             origin.install(manifest).await.unwrap();
         }
-        let (missing, repaired) = futures::join!(sink.ensure(b, issuer, Digest([7; 32])), async {
-            ctx.sleep(Duration::from_millis(5)).await;
-            sink.ensure(a.clone(), issuer, ids[0]).await
-        });
-        assert!(missing.is_err());
-        repaired.unwrap();
-        assert!(sink.ensure(a.clone(), issuer, ids[1]).await.is_err());
-        ctx.sleep(Duration::from_secs(1)).await;
-        sink.ensure(a, issuer, ids[1]).await.unwrap();
+        // Occupy the shared slots. A member can still repair a whole
+        // parallel batch and spend its entire discovery budget.
+        let start = ctx.current();
+        let (first, second, ()) = futures::join!(
+            sink.ensure(b.clone(), issuer, Digest([7; 32])),
+            sink.ensure(b, issuer, Digest([8; 32])),
+            async {
+                ctx.sleep(Duration::from_millis(5)).await;
+                futures::try_join!(
+                    sink.ensure(a.clone(), issuer, ids[0]),
+                    sink.ensure(a.clone(), issuer, ids[1]),
+                )
+                .unwrap();
+            }
+        );
+        assert!(first.is_err() && second.is_err());
+        // A relay can supply this issuer's proof in the same window.
+        sink.ensure(relay, issuer, ids[2]).await.unwrap();
+        assert!(ctx.current() < start + Duration::from_millis(500));
+        // The original source must wait, but the caller need not resubmit.
+        sink.ensure(a, issuer, ids[3]).await.unwrap();
+        assert!(ctx.current() >= start + Duration::from_millis(900));
         for id in ids {
             assert!(destination.contains(issuer, id));
         }

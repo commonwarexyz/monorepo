@@ -29,6 +29,7 @@ const NS: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_REFRESH_FUZZ";
 
 struct Fixture {
     owner: Name,
+    authority: Authority,
     registration: Registration<E>,
     manifests: [Manifest<E>; 2],
 }
@@ -71,6 +72,7 @@ fn fixture(protocol: Protocol) -> Fixture {
     });
     Fixture {
         owner,
+        authority,
         registration,
         manifests,
     }
@@ -219,7 +221,7 @@ fn exercise_leases(keys: &Fixture, protocol: Protocol, input: &[u8]) {
             .map_or_else(deterministic::Runner::default, deterministic::Runner::from);
         let (slots, state) = runner.start_and_recover(|ctx| {
             let catalog = keys.catalog(protocol);
-            let authority = Authority::from_seed(71);
+            let authority = keys.authority.clone();
             let initial =
                 (boot == 0).then(|| Initial::<E>::generate(&mut TestRng::new(981), &Sequential));
             let limits = limits.clone();
