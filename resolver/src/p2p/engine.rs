@@ -258,6 +258,7 @@ where
                         let subscribers = &self.subscribers;
                         self.fetcher.retain(|key| subscribers.contains(key));
                         let count = self.inflight.retain(|key| subscribers.contains(key)) as u64;
+                        self.inflight.refresh_waiting(subscribers);
                         self.record_cancellations(count);
                     }
                 }

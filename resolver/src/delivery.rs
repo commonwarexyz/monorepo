@@ -195,6 +195,28 @@ where
         self.entries.extract_if(|key, _| !predicate(key)).count()
     }
 
+    /// Refresh subscribers after pruning while a dependency is still pending.
+    /// Once the consumer has the response, its verdict applies to the exact
+    /// subscriber snapshot it received.
+    pub(crate) fn refresh_waiting(
+        &mut self,
+        subscribers: &crate::subscribers::Tracker<Con::Key, Con::Subscriber>,
+    ) where
+        Con::Subscriber: Ord,
+    {
+        for (key, entry) in &self.entries {
+            let Some(active) = &entry.delivery else {
+                continue;
+            };
+            let mut slot = active.pending.lock();
+            if let Some(item) = slot.as_mut()
+                && item.verdict.is_none()
+            {
+                item.delivery.subscribers = subscribers.pending(key).expect("retained demand");
+            }
+        }
+    }
+
     /// Remove all entries and abort all in-progress deliveries.
     ///
     /// Returns the number of entries removed.
@@ -517,6 +539,55 @@ mod tests {
             let done = tracker.try_completion(&key).unwrap();
             assert_eq!(done.context, 3);
             assert_eq!(done.outcome, Some(Outcome::Resolved(Resolution::Complete)));
+        });
+    }
+
+    #[test]
+    fn delayed_dispatch_uses_only_retained_subscribers() {
+        #[derive(Clone)]
+        struct OnlySecond;
+        impl Consumer for OnlySecond {
+            type Key = MockKey;
+            type Value = Bytes;
+            type Subscriber = u8;
+            type Outcome = bool;
+
+            fn deliver(
+                &mut self,
+                delivery: Delivery<MockKey, u8>,
+                _: Bytes,
+            ) -> oneshot::Receiver<bool> {
+                assert_eq!(delivery.subscribers.len().get(), 1);
+                assert_eq!(delivery.subscribers.first().0, 2);
+                let (tx, rx) = oneshot::channel();
+                tx.send(true).unwrap();
+                rx
+            }
+        }
+
+        Runner::default().start(|_| async move {
+            let key = MockKey(7);
+            let mut subscribers = crate::subscribers::Tracker::new();
+            subscribers.insert(key.clone(), non_empty_vec![(1, tracing::Span::none())]);
+            let mut tracker = Tracker::new(OnlySecond);
+            tracker.insert(key.clone());
+            let (tx, rx) = oneshot::channel();
+            tracker.deliver_after(
+                Delivery {
+                    key: key.clone(),
+                    subscribers: subscribers.pending(&key).unwrap(),
+                },
+                (),
+                Bytes::new(),
+                Some(Box::pin(async move { rx.await.unwrap() })),
+            );
+            assert!(tracker.next_completion().now_or_never().is_none());
+            subscribers.insert(key, non_empty_vec![(2, tracing::Span::none())]);
+            subscribers.retain(|_, id| *id == 2);
+            tracker.refresh_waiting(&subscribers);
+            tx.send(true).unwrap();
+            let done = tracker.next_completion().await.unwrap();
+            assert_eq!(done.delivery.subscribers.first().0, 2);
         });
     }
 

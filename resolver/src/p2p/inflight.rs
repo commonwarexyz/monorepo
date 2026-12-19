@@ -76,6 +76,17 @@ where
         self.deliveries.retain(predicate)
     }
 
+    pub(super) fn refresh_waiting(
+        &mut self,
+        subscribers: &crate::subscribers::Tracker<Con::Key, Con::Subscriber>,
+    ) where
+        Con::Subscriber: Ord,
+    {
+        if self.preflight.is_some() {
+            self.deliveries.refresh_waiting(subscribers);
+        }
+    }
+
     /// Drop all entries. Returns the count of dropped entries.
     pub(super) fn drain(&mut self) -> usize {
         self.deliveries.drain()
