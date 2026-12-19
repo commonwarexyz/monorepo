@@ -526,6 +526,7 @@ impl<F: Family> From<authenticated::Error<F>> for Error<F> {
 /// # Panics
 ///
 /// Panics if `key` is not found in the index or if `old_loc` is not found in the cursor.
+#[inline]
 fn update_known_loc<F: Family, I: Index<Value = Location<F>>>(
     index: &mut I,
     key: &[u8],
