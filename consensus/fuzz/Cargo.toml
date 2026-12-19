@@ -188,3 +188,17 @@ path = "fuzz_targets/simplex_slh_dsa_twin.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "simplex_faest"
+path = "fuzz_targets/simplex_faest.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "simplex_faest_twin"
+path = "fuzz_targets/simplex_faest_twin.rs"
+test = false
+doc = false
+bench = false
