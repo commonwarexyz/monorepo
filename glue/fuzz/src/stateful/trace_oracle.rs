@@ -287,7 +287,7 @@ mod tests {
             );
             let _span = tracing::warn_span!(
                 target: "commonware_glue::stateful::actor::processor",
-                "received non-contiguous ancestry"
+                "glue.stateful.processor"
             )
             .entered();
         });
