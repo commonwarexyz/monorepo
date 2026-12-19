@@ -28,7 +28,7 @@ bytes.workspace = true
 commonware-actor.workspace = true
 commonware-codec.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks", "arbitrary"] }
-commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-cryptography = { workspace = true, features = ["bls12381", "mocks"] }
 commonware-cryptography-wots-c = { workspace = true, features = ["std"] }
 commonware-macros.workspace = true
 commonware-math.workspace = true

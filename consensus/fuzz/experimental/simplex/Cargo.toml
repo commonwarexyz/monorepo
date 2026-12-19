@@ -387,6 +387,14 @@ bench = false
 required-features = ["base"]
 
 [[bin]]
+name = "exp_simplex_bls12381_vrf_audit"
+path = "fuzz_targets/exp_simplex_bls12381_vrf_audit.rs"
+test = false
+doc = false
+bench = false
+required-features = ["base"]
+
+[[bin]]
 name = "exp_simplex_ed25519_equivocation_evidence"
 path = "fuzz_targets/exp_simplex_ed25519_equivocation_evidence.rs"
 test = false
