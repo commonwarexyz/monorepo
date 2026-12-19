@@ -945,7 +945,7 @@ mod test {
         });
     }
 
-    /// A peer that sends a finalization-tagged payload that cannot be decoded is blocked.
+    /// While awaiting a reply, the probe blocks a peer that sends a malformed proposal.
     #[test]
     fn test_blocks_peer_sending_malformed_finalization() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
