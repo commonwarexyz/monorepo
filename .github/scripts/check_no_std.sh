@@ -3,6 +3,7 @@ set -eo pipefail
 
 no_std_packages=(
   commonware-codec
+  commonware-coding-reed-solomon
   commonware-utils
   commonware-cryptography
   commonware-cryptography-aes

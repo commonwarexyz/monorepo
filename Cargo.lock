@@ -1938,6 +1938,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-coding-reed-solomon"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-allocator",
+ "commonware-bench",
+ "commonware-codec",
+ "commonware-coding",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-sha2",
+ "commonware-macros",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-storage",
+ "commonware-utils",
+ "criterion",
+ "rand 0.10.2",
+ "rstest",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "commonware-collector"
 version = "2026.11.0"
 dependencies = [
