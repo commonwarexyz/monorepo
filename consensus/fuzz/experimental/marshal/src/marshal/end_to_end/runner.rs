@@ -24,9 +24,9 @@
 //!   target (`required`, or baseline + 1) within the marshal runner's post-GST
 //!   budget; failure to make progress panics with a per-node diagnostic. A
 //!   saturated node is excluded, and an empty checked set is counted and
-//!   reported as unmeasured. Only the pinned extensions get this verdict: under
-//!   a sampled extension (see `Liveness`) the window closes silently and the run
-//!   checks safety only.
+//!   reported as unmeasured. A run that `Liveness` leaves safety-only (a
+//!   `Vote` handoff, a faulty application or a forged height) gets no verdict:
+//!   the window closes silently and the run checks safety only.
 //!
 //! Safety invariants then assert in-order delivery and cross-node agreement.
 //!
@@ -40,8 +40,8 @@
 //! planned downtime starts the node again on the same storage, the same
 //! application sink and fresh network registrations, behind the cut, before
 //! GST. Phase 1 then lasts until GST without the early exit, so every crash run
-//! heals and, under the pinned extensions, requires every honest node below the
-//! epoch boundary, the restarted one included, to progress. The delivery check
+//! heals and, unless the run checks safety only, requires every honest node
+//! below the epoch boundary, the restarted one included, to progress. The delivery check
 //! gets a restart marker for the node: its new incarnation may replay from the height its
 //! marshal recovered, never above its last delivery, and with the digests it
 //! delivered before. On the coding stack the node's shard engine restarts with
@@ -196,7 +196,8 @@ const POST_GST_HEADROOM: u64 = 2;
 const HEADROOM_TRIGGER: u64 = MAX_REQUIRED - POST_GST_HEADROOM;
 /// A checked post-GST phase with at least one honest node below the boundary.
 const POST_GST_MEASURED: &str = "marshal_post_gst_measured";
-/// A checked post-GST phase whose honest nodes are all at the boundary.
+/// A checked post-GST phase, or a checked Twins wait, whose honest nodes are
+/// all at the boundary.
 const POST_GST_UNMEASURED_SATURATED: &str = "marshal_post_gst_unmeasured_saturated";
 /// A checked slow run whose headroom trigger ended phase 1 before GST.
 const POST_GST_HEADROOM_HEAL: &str = "marshal_post_gst_headroom_heal";
@@ -411,8 +412,9 @@ fn post_gst_measurement(nodes: &[usize], baselines: &[u64], required: u64) -> Po
     ))
 }
 
-/// Counts and reports an empty checked watch set.
-fn report_unmeasured(saturated: &[(usize, u64)]) {
+/// Counts and reports a checked wait that measured nothing, as every honest
+/// node in `saturated` (with its height) is at the epoch ceiling.
+pub(super) fn report_unmeasured(saturated: &[(usize, u64)]) {
     reach::record(POST_GST_UNMEASURED_SATURATED);
     if cfg!(not(fuzzing)) || std::env::var_os(FUZZ_LOG_ENV).is_some() {
         eprintln!(
@@ -791,7 +793,7 @@ impl<S: CertificateScheme, C: Digest, D: Digest> AtCrash<S, C, D> {
 
 /// Crypto: `P` (target uses `SimplexCertificateMock`). Marshal: standard,
 /// deferred. Cluster: `N4F1C3`, disrupter only (no Twins). Liveness: checked
-/// under the pinned extensions, else safety only. App: fixed always-accept.
+/// except under a `Vote` handoff or a faulty application. App: from fuzz input.
 pub fn fuzz_marshal_standard_disrupter<P: Simplex>(input: MarshalDisrupterInput) {
     let _ = run_standard_disrupter::<P>(input, None, None, None);
 }
@@ -822,12 +824,12 @@ pub fn fuzz_marshal_standard_inline_disrupter<P: Simplex>(input: MarshalDisrupte
 /// block of a term without a nullification, and the byzantine node proposes at
 /// view 1 alone, so only under a single-view term is that block also the
 /// uncertified parent of the next term's handoff.
-/// Under the always-accepting application, a zero height offset, `Wait` and no
-/// lookahead, honest nodes must still route around the byzantine-led view and
-/// deliver the target number of ordered blocks; every other sample checks
-/// safety only. Liveness: as above. App: from fuzz input. Instantiate with a
-/// `P` whose elector pins the byzantine index to view 1 (see
-/// `SimplexCertificateMockByzantineFirstLeader`).
+/// Under the always-accepting application, a zero height offset and a `Wait` or
+/// `Stage` handoff, at any term length and lookahead, honest nodes must still
+/// route around the byzantine-led first term and deliver the target number of
+/// ordered blocks; every other sample checks safety only. Liveness: as above.
+/// App: from fuzz input. Instantiate with a `P` whose elector pins the byzantine
+/// index to view 1 (see `SimplexCertificateMockByzantineFirstLeader`).
 ///
 /// An input whose `strategy` is `AnyScope` (every input too short to reach that
 /// draw) runs `MarshalBroadcastFault::LateEvict` under the always-accepting
@@ -969,18 +971,15 @@ where
     let term_length = input.term_length;
     // A faulty application (rejecting the byzantine leader's first view on the
     // dissemination target, and the last view of every term in the fault
-    // window on the plain disrupter) or a forged height is a sampled extension
-    // that checks safety only; the poison bases force the always-accepting
-    // application. The dissemination target's term length is pinned
-    // configuration (its elector makes the byzantine a stable leader of the
-    // first term); on the other targets a multi-view term is a sampled
-    // extension.
+    // window on the plain disrupter) or a forged height checks safety only; the
+    // poison bases force the always-accepting application. Otherwise the
+    // handoff decides (see `Liveness::sampled`).
     let application_choice = input.application;
     let liveness = match (application_choice, broadcast_fault) {
         (ApplicationChoice::Faulty, _) => Liveness::SafetyOnly,
         (ApplicationChoice::AlwaysAccept, Some(_)) => {
             if input.height_offset == HeightOffset::Zero {
-                Liveness::sampled(input.handoff, input.optimistic_views, TermLength::ONE)
+                Liveness::sampled(input.handoff, input.optimistic_views, term_length)
             } else {
                 Liveness::SafetyOnly
             }
@@ -1633,8 +1632,7 @@ pub(super) fn check_ingress<T: std::fmt::Display>(
 }
 
 /// Crypto: `P`. Marshal: coding. Cluster: `N4F1C3`, disrupter only (no Twins).
-/// Liveness: checked under the pinned extensions, else safety only. App: fixed
-/// always-accept.
+/// Liveness: checked except under a `Vote` handoff. App: fixed always-accept.
 ///
 /// The Commitment-typed disrupter signs conflicting coding proposals with the
 /// Byzantine identity's key, so notarize and finalize equivocations reach the
@@ -2920,6 +2918,51 @@ mod tests {
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
         }
+    }
+
+    /// A disrupter input with a `Stage` handoff, three-view terms and a
+    /// lookahead of two.
+    fn stage_input(required_containers: u64) -> MarshalDisrupterInput {
+        MarshalDisrupterInput {
+            term_length: TermLength::new(commonware_utils::NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Stage(()),
+            ..smoke_input(vec![0], required_containers)
+        }
+    }
+
+    /// A `Stage` run over multi-view terms with lookahead checks progress: a
+    /// target in the next epoch, which no node can reach, fails it.
+    #[test]
+    #[should_panic(expected = "marshal: no post-GST progress")]
+    fn stage_stall_fails_liveness() {
+        let input = stage_input(MAX_REQUIRED + 1);
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// The coding stack checks the same `Stage` run.
+    #[test]
+    #[should_panic(expected = "marshal: no post-GST progress")]
+    fn coding_stage_stall_fails_liveness() {
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(MAX_REQUIRED + 1));
+    }
+
+    /// The healthy side of [stage_stall_fails_liveness]: under `Vote` the same
+    /// unreachable target passes, as an early handoff checks safety only.
+    #[test]
+    fn vote_stall_stays_safety_only() {
+        let input = MarshalDisrupterInput {
+            handoff: Handoff::Vote(()),
+            ..stage_input(MAX_REQUIRED + 1)
+        };
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(input, None, None, None);
+    }
+
+    /// A `Stage` run over multi-view terms with lookahead passes on both stacks.
+    #[test]
+    fn stage_disrupter_runs_pass() {
+        let _ = run_standard_disrupter::<SimplexCertificateMock>(stage_input(3), None, None, None);
+        fuzz_marshal_coding_disrupter::<SimplexCertificateMock>(stage_input(3));
     }
 
     /// Runs the disrupter on `input` with `crash` armed, over the inline wrapper

@@ -94,17 +94,23 @@ pub(crate) enum Liveness {
 
 impl Liveness {
     /// The decision for a run whose handoff, lookahead and term length are
-    /// sampled: only the pinned configuration (`Wait`, no lookahead, single-view
-    /// terms) keeps the liveness check.
+    /// sampled: every run checks post-GST (or post-prefix) progress except
+    /// under `Handoff::Vote`.
+    ///
+    /// `Handoff::Wait` and `Handoff::Stage` preserve bounded liveness under
+    /// `N4F1C3` across stable multi-view terms and intra-term optimistic
+    /// lookahead, given honest applications and loss-free post-GST links: a
+    /// `Stage` leader holds its vote until the parent certifies and rebuilds
+    /// on a replacement parent. `Handoff::Vote` trusts the outgoing leader and
+    /// can legally lose an incoming term, so it stays safety-only.
     pub(crate) fn sampled(
         handoff: Handoff<()>,
-        optimistic_views: ViewDelta,
-        term_length: TermLength,
+        _optimistic_views: ViewDelta,
+        _term_length: TermLength,
     ) -> Self {
-        if handoff.is_wait() && optimistic_views.is_zero() && term_length == TermLength::ONE {
-            Self::Checked
-        } else {
-            Self::SafetyOnly
+        match handoff {
+            Handoff::Wait | Handoff::Stage(()) => Self::Checked,
+            Handoff::Vote(()) => Self::SafetyOnly,
         }
     }
 }
@@ -1477,24 +1483,22 @@ mod tests {
     }
 
     #[test]
-    fn liveness_is_checked_only_for_the_pinned_configuration() {
-        let one = TermLength::ONE;
-        let three = TermLength::new(commonware_utils::NZU32!(3));
-        assert_eq!(
-            Liveness::sampled(Handoff::Wait, ViewDelta::zero(), one),
-            Liveness::Checked
-        );
-        for (handoff, lookahead, term) in [
-            (Handoff::Vote(()), ViewDelta::zero(), one),
-            (Handoff::Stage(()), ViewDelta::zero(), one),
-            (Handoff::Wait, ViewDelta::new(1), one),
-            (Handoff::Wait, ViewDelta::zero(), three),
-        ] {
-            assert_eq!(
-                Liveness::sampled(handoff, lookahead, term),
-                Liveness::SafetyOnly,
-                "{handoff:?} {lookahead:?} {term:?}"
-            );
+    fn liveness_sampled_matches_protocol_contract() {
+        let terms = [1, 2, 5].map(|views| TermLength::new(commonware_utils::NZU32!(views)));
+        for handoff in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
+            let expected = match handoff {
+                Handoff::Vote(()) => Liveness::SafetyOnly,
+                Handoff::Wait | Handoff::Stage(()) => Liveness::Checked,
+            };
+            for lookahead in [0, 1, 3].map(ViewDelta::new) {
+                for term in terms {
+                    assert_eq!(
+                        Liveness::sampled(handoff, lookahead, term),
+                        expected,
+                        "{handoff:?} {lookahead:?} {term:?}"
+                    );
+                }
+            }
         }
     }
 

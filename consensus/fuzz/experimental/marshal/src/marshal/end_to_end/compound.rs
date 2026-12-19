@@ -16,8 +16,8 @@
 //! validators and one tolerated fault, with its barrier at [`FAULT_PHASE`]:
 //! - an input with no axis gets reliable links, so the empty input runs the
 //!   fault-free baseline;
-//! - a run that checks only safety (a faulty application, or a sampled handoff,
-//!   lookahead or term length) enters [`Phase::SafetyOnly`] first;
+//! - a run that checks only safety (a faulty application on the standard
+//!   stack, or a `Vote` handoff) enters [`Phase::SafetyOnly`] first;
 //! - the Byzantine node is a persistent fault; a crash makes its victim
 //!   [`Fault::Crashed`] until the restart and every node
 //!   [`Fault::Partitioned`] until GST, as does the input's own cut without a
@@ -303,6 +303,39 @@ mod tests {
             strategy: StrategyChoice::AnyScope,
             forwarding: ForwardPolicy::Disabled,
         }
+    }
+
+    /// The budget follows the liveness contract: a `Stage` run over a multi-view
+    /// term with lookahead keeps the measured window on both stacks, while a
+    /// `Vote` run, and a faulty application on the standard stack, check safety
+    /// only. The coding stack always runs the always-accepting application.
+    #[test]
+    fn prepare_keeps_checked_budget_for_stage_and_stable_terms() {
+        let stage = MarshalDisrupterInput {
+            term_length: TermLength::new(commonware_utils::NZU32!(3)),
+            optimistic_views: ViewDelta::new(2),
+            handoff: Handoff::Stage(()),
+            ..checked(Vec::new(), 3)
+        };
+        let vote = MarshalDisrupterInput {
+            handoff: Handoff::Vote(()),
+            ..stage.clone()
+        };
+        let faulty = MarshalDisrupterInput {
+            application: ApplicationChoice::Faulty,
+            ..stage.clone()
+        };
+        let phase = |input: &MarshalDisrupterInput, coding: bool| {
+            let envelope = FaultEnvelope::new(input.clone(), Plans::of(&[], 0));
+            let (_, _, budget) = prepare(envelope, coding);
+            budget.phase()
+        };
+        for coding in [false, true] {
+            assert_eq!(phase(&stage, coding), Phase::PreGst, "coding={coding}");
+            assert_eq!(phase(&vote, coding), Phase::SafetyOnly, "coding={coding}");
+        }
+        assert_eq!(phase(&faulty, false), Phase::SafetyOnly);
+        assert_eq!(phase(&faulty, true), Phase::PreGst);
     }
 
     /// The disrupter run of the stack, without the entry's prints.
