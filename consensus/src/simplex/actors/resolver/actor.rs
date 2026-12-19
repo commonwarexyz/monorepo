@@ -25,13 +25,14 @@ use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, Storage, spawn_cell,
     telemetry::traces::TracedExt as _,
 };
+use commonware_storage::journal;
 use commonware_utils::{
     NonZeroDuration, channel::fallible::OneshotExt, futures::Pool, ordered::Quorum, sequence::U64,
     vec::NonEmptyVec,
 };
 use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, time::Duration};
-use tracing::{Instrument as _, debug, info_span, warn};
+use tracing::{Instrument as _, debug, info_span};
 
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
@@ -57,7 +58,7 @@ pub struct Actor<
     state: State,
 
     reader: Option<JournalReader<E, S, D>>,
-    reads: Pool<'static, ()>,
+    reads: Pool<'static, Result<(), journal::Error>>,
     mailbox_receiver: mailbox::Receiver<MailboxMessage<S::Name, JournalReader<E, S, D>>>,
 }
 
@@ -182,7 +183,11 @@ impl<
                 }
             },
             // A cold section read must not block incoming evidence or other peers.
-            _ = self.reads.next_completed() => {},
+            result = self.reads.next_completed() => match result {
+                Ok(()) => {}
+                Err(journal::Error::Runtime(err)) if err.is_closed_or_aborted() => break,
+                Err(err) => panic!("failed to read certificate: {err}"),
+            },
             Some(message) = handler_rx.recv() else break => {
                 if message.response_closed() {
                     continue;
@@ -491,24 +496,21 @@ impl<
                         };
                         self.reads.push(
                             async move {
-                                let certificate =
-                                    match reader.get(location.section, location.offset).await {
-                                        Ok(Some(Artifact::Nullification(n))) => {
-                                            Certificate::Nullification(n)
-                                        }
-                                        Ok(Some(Artifact::Notarization(n))) => {
-                                            Certificate::Notarization(n)
-                                        }
-                                        Ok(None) => return,
-                                        Ok(Some(_)) => unreachable!(
-                                            "resolver location must name a certificate"
-                                        ),
-                                        Err(err) => {
-                                            warn!(%view, ?err, "failed to read certificate");
-                                            return;
-                                        }
-                                    };
+                                let certificate = match reader
+                                    .get(location.section, location.offset)
+                                    .await?
+                                {
+                                    Some(Artifact::Nullification(n)) => {
+                                        Certificate::Nullification(n)
+                                    }
+                                    Some(Artifact::Notarization(n)) => Certificate::Notarization(n),
+                                    None => return Ok(()),
+                                    Some(_) => {
+                                        unreachable!("resolver location must name a certificate")
+                                    }
+                                };
                                 response.send_lossy(certificate.encode());
+                                Ok(())
                             }
                             .instrument(span),
                         );
@@ -1498,6 +1500,61 @@ mod tests {
                     payload: Payload::Response(original.encode())
                 }
             );
+        });
+    }
+
+    #[rstest::rstest]
+    #[case::closed(false)]
+    #[should_panic(expected = "failed to read certificate")]
+    #[case::failed(true)]
+    fn interrupted_certificate_read(#[case] fail: bool) {
+        deterministic::Runner::timed(Duration::from_secs(10)).start(|mut context| async move {
+            // Serve a certificate too large to stay in the journal cache.
+            let Fixture {
+                participants,
+                schemes,
+                verifier,
+                ..
+            } = ed25519::fixture(&mut context, NAMESPACE, 4);
+            let holder = &participants[0];
+            let ((sender, receiver), mut peers) = serving_network(
+                &context,
+                &participants,
+                holder,
+                Quota::per_second(NZU32!(10)),
+            )
+            .await;
+            let gates = Gates::default();
+            let storage = DelayedReadContext {
+                inner: context.child("storage"),
+                pending: gates.clone(),
+            };
+            let proof = Certificate::Nullification(build_nullification(
+                &schemes,
+                &verifier,
+                EPOCH,
+                View::new(1),
+            ));
+            let (actor, _mailbox, _journal) =
+                serving_actor(&storage, schemes[0].clone(), proof).await;
+            let (voter, _delivered) = mailbox::new(context.child("voter"), NZUsize!(1));
+            let task = actor.start(voter::Mailbox::new(voter), sender, receiver);
+
+            // Interrupt the same read with either a storage fault or a closed worker.
+            let gate = gates.arm();
+            peers[0].0.send(
+                Recipients::One(holder.clone()),
+                request(1, View::new(2)),
+                true,
+            );
+            gate.blocked.await.unwrap();
+            if fail {
+                context.storage().set_read_rate(Some(probability!(1.0)));
+                gate.release.send(()).unwrap();
+            } else {
+                drop(gate.release);
+            }
+            task.await.unwrap();
         });
     }
 
