@@ -2826,7 +2826,9 @@ mod tests {
             let votes: Vec<_> = schemes
                 .iter()
                 .take(3)
-                .map(|scheme| Notarize::sign(scheme, view, notarization.proposal.clone()).unwrap())
+                .map(|scheme| {
+                    Notarize::sign(scheme, View::zero(), notarization.proposal.clone()).unwrap()
+                })
                 .collect();
             let alternate =
                 Notarization::from_notarizes(&verifier, non_empty![@&votes], &Sequential).unwrap();

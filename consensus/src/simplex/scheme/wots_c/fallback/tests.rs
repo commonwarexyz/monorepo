@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    simplex::types::{Notarize, Nullify, Proposal, Vote},
+    simplex::types::{Finalize, Notarize, Nullify, Proposal, Vote},
     types::{Round, View},
 };
 use commonware_codec::{Decode, DecodeExt, EncodeSize, MaxEncodeSize};
@@ -212,24 +212,24 @@ fn valid_signatures_under_the_wrong_key_are_rejected() {
             .unwrap_err();
         assert_eq!(checked.invalid, [bad.signer]);
         assert_eq!(checked.verified, [good.clone()]);
-        assert!(
-            verifier
-                .assemble(
-                    non_empty![bad.clone(), votes[1].clone(), good.clone()],
-                    &Sequential
-                )
-                .is_err()
-        );
 
-        // A homogeneous quorum under the wrong keys is still invalid.
-        let candidate = verifier.assemble(non_empty![@votes], &Sequential).unwrap();
-        assert!(!verifier.verify_certificate(&mut rng, subject, &candidate, &Sequential));
-        assert_eq!(
-            verifier.verify_certificates(&mut rng, &[(subject, &candidate)], &Sequential),
-            [false]
-        );
-        let proof = prover.prove(candidate).unwrap();
-        assert!(!light.verify_certificate(&mut rng, subject, &proof, &Sequential));
+        // Raw assembly has no subject. Only verification can identify a wrong key.
+        for inputs in [
+            [bad, &votes[1], &good],
+            [&good, bad, &votes[1]],
+            [bad, &votes[1], &votes[2]],
+        ] {
+            let candidate = verifier
+                .assemble(non_empty![@inputs.into_iter().cloned()], &Sequential)
+                .unwrap();
+            assert!(!verifier.verify_certificate(&mut rng, subject, &candidate, &Sequential));
+            assert_eq!(
+                verifier.verify_certificates(&mut rng, &[(subject, &candidate)], &Sequential),
+                [false]
+            );
+            let proof = prover.prove(candidate).unwrap();
+            assert!(!light.verify_certificate(&mut rng, subject, &proof, &Sequential));
+        }
     }
 }
 
@@ -253,7 +253,7 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
     // Leave exactly one key for the last mandatory WOTS+C vote.
     spend_pairs(voter, 7);
     let current = proposal(8);
-    let first = Notarize::sign(voter, View::new(8), current)
+    let first = Notarize::sign(voter, View::new(7), current)
         .unwrap()
         .attestation;
     assert!(matches!(first.signature.get(), Some(Proof::Wots(s)) if s.slot == 14));
@@ -261,18 +261,18 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
     // The optimistic vote uses fallback even with a key left.
     let next = proposal(9);
     let future = Subject::Notarize { proposal: &next };
-    let ahead = Notarize::sign(voter, View::new(8), next.clone())
+    let ahead = Notarize::sign(voter, View::new(7), next.clone())
         .unwrap()
         .attestation;
     assert!(matches!(ahead.signature.get(), Some(Proof::Fallback(_))));
     assert!(verifier.verify_attestation(&mut rng, future, &ahead, &Sequential));
     assert_eq!(voter.next_slot(), Some(15));
 
-    // With the same proposal and one key left, a voter in view 9 can spend it.
+    // A finalization covering view 8 releases the last key for the same proposal.
     let caught_up = &schemes[1];
     spend_pairs(caught_up, 7);
-    Notarize::sign(caught_up, View::new(8), proposal(8)).unwrap();
-    let on_time = Notarize::sign(caught_up, View::new(9), next).unwrap();
+    Notarize::sign(caught_up, View::new(7), proposal(8)).unwrap();
+    let on_time = Notarize::sign(caught_up, View::new(8), next).unwrap();
     assert!(matches!(on_time.attestation.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
 
     // A fallback vote cannot advance or erase the counter during recovery.
@@ -305,6 +305,29 @@ fn counter_protects_the_last_timeout_from_optimistic_votes() {
 }
 
 #[test]
+fn counter_reserves_keys_until_the_window_is_finalized() {
+    let Fixture { schemes, .. } = committee(Policy::Counter);
+
+    // A signed view alone says nothing about earlier votes still due.
+    let raw = schemes[0].sign(timeout(9)).unwrap();
+    assert!(matches!(raw.signature.get(), Some(Proof::Fallback(_))));
+
+    // Only the finalized position changes which key signs the same decisions.
+    for (signer, finalized) in [(&schemes[1], 7), (&schemes[2], 8)] {
+        let floor = View::new(finalized);
+        let vote = Finalize::sign(signer, floor, proposal(9)).unwrap();
+        let timeout =
+            Nullify::sign::<Hash>(signer, floor, Round::new(EPOCH, View::new(10))).unwrap();
+        for attestation in [vote.attestation, timeout.attestation] {
+            assert_eq!(
+                matches!(attestation.signature.get().unwrap(), Proof::Wots(_)),
+                finalized == 8
+            );
+        }
+    }
+}
+
+#[test]
 fn counter_counts_each_identity_once_across_both_schemes() {
     let Fixture {
         schemes, verifier, ..
@@ -317,17 +340,23 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     // a key for an earlier view. Neither signature type alone has a quorum.
     //
     // signer       0         1          2           3
-    // local view   9         9          8
-    // vote for 9   slot 1    slot 0     fallback    silent
-    schemes[0].sign(timeout(1)).unwrap();
+    // finalized    8         8          7
+    // vote for 9   slot 2    slot 0     fallback    silent
+    let last = proposal(8);
+    schemes[0]
+        .sign(Subject::Notarize { proposal: &last })
+        .unwrap();
+    schemes[0]
+        .sign(Subject::Finalize { proposal: &last })
+        .unwrap();
     let next = proposal(9);
     let late = Subject::Notarize { proposal: &next };
-    let [a, b, c] = [(0, 9), (1, 9), (2, 8)].map(|(i, current)| {
-        Notarize::sign(&schemes[i], View::new(current), next.clone())
+    let [a, b, c] = [(0, 8), (1, 8), (2, 7)].map(|(i, finalized)| {
+        Notarize::sign(&schemes[i], View::new(finalized), next.clone())
             .unwrap()
             .attestation
     });
-    assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 1));
+    assert!(matches!(a.signature.get(), Some(Proof::Wots(s)) if s.slot == 2));
     assert!(matches!(b.signature.get(), Some(Proof::Wots(s)) if s.slot == 0));
     assert!(matches!(c.signature.get(), Some(Proof::Fallback(_))));
     let votes = [c.clone(), b.clone(), a.clone()];
@@ -369,7 +398,7 @@ fn counter_counts_each_identity_once_across_both_schemes() {
     let mut short = mixed.clone();
     short.fallback = None;
     let mut wrong = mixed.clone();
-    wrong.wots.as_mut().unwrap().signatures[0].slot = 2;
+    wrong.wots.as_mut().unwrap().signatures[0].slot ^= 1;
     let mut bad_fallback = mixed.clone();
     let wrong_view = Subject::Notarize {
         proposal: &proposal(10),
@@ -525,7 +554,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     // A singleton needs one signature to cross the last pair of slots.
     for (view, bytes) in [(1, 4 + 528), (2, 7856)] {
         let round = Round::new(EPOCH, View::new(view));
-        let vote = Nullify::sign::<Hash>(&schemes[0], round).unwrap();
+        let vote = Nullify::sign::<Hash>(&schemes[0], View::zero(), round).unwrap();
         let encoded = vote.attestation.encode();
         assert_eq!(
             encoded.len(),

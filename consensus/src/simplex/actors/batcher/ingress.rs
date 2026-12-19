@@ -230,16 +230,17 @@ mod tests {
 
     fn nullify_vote(view: View) -> Vote<TestScheme, Sha256Digest> {
         Vote::Nullify(
-            Nullify::sign::<Sha256Digest>(&scheme(), Round::new(EPOCH, view)).expect("nullify"),
+            Nullify::sign::<Sha256Digest>(&scheme(), View::zero(), Round::new(EPOCH, view))
+                .expect("nullify"),
         )
     }
 
     fn notarize_vote(view: View) -> Vote<TestScheme, Sha256Digest> {
-        Vote::Notarize(Notarize::sign(&scheme(), view, proposal(view)).expect("notarize"))
+        Vote::Notarize(Notarize::sign(&scheme(), View::zero(), proposal(view)).expect("notarize"))
     }
 
     fn finalize_vote(view: View) -> Vote<TestScheme, Sha256Digest> {
-        Vote::Finalize(Finalize::sign(&scheme(), proposal(view)).expect("finalize"))
+        Vote::Finalize(Finalize::sign(&scheme(), View::zero(), proposal(view)).expect("finalize"))
     }
 
     fn update(current: View, finalized: View) -> Message<TestScheme, Sha256Digest> {
