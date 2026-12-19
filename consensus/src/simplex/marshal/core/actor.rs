@@ -988,6 +988,8 @@ where
                     if stored {
                         self.staged.insert(height, block);
 
+                        // A pending floor pauses repair and dispatch. This finalization
+                        // can prove the floor stale without the missing anchor block.
                         self = self
                             .start_finalized_sync(round, syncs, buffer, application, resolver)
                             .await?;
