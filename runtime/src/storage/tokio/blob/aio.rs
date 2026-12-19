@@ -367,6 +367,18 @@ fn read_positioned_each(
 
 /// Run one submission on the calling (blocking) thread.
 fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSender<Completion>) {
+    // A lone read has the blocking thread to itself and can return its aligned
+    // buffer directly. Keep small results from retaining a whole page.
+    if let [read] = reads.as_slice()
+        && read.len >= Widen::widen(BLOB_PAGE_SIZE)
+        && let Some(buf) = read_direct(file, read.offset, read.len)
+    {
+        #[cfg(test)]
+        file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
+        let _ = tx.send(Ok((read.index, buf.into())));
+        return;
+    }
+
     // Without a direct descriptor (the filesystem rejects direct I/O, or a transient open
     // failure) or a context (for example, the kernel's request limit is exhausted), the
     // submission is served by one buffered positioned read per range, each on its own
@@ -389,8 +401,9 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
 /// it completes. Offsets are relative to `data_offset`. Without an error every range is
 /// yielded exactly once, and an error ends the stream.
 ///
-/// Every [NR_EVENTS] reads run on one blocking task through one AIO context, so the device
-/// sees them all at once and no thread blocks per read. The reads use direct I/O on every
+/// Each blocking task submits up to [NR_EVENTS] reads through one AIO context, so the device
+/// sees them all at once. A lone range of at least a page can use [read_direct] on that
+/// thread and keep the aligned allocation. The reads use direct I/O on every
 /// Linux kernel, so they do not read data the OS page cache holds. Their concurrency assumes
 /// filesystem-native direct I/O (such as ext4 or XFS): a filesystem that serves direct I/O
 /// through a buffered fallback stays correct but completes each submission's reads one at a
