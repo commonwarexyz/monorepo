@@ -393,6 +393,10 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// log's operations for the journal as they replay them, so the log is read once. With 1,
     /// initialization spawns nothing, and the calling task replays the log for the index and
     /// then again while the strategy hashes it.
+    ///
+    /// With multiple tasks, replay of an uncompressed variable-length journal can skip
+    /// decoding values. A value that exceeds its configured limit may then cause a decode
+    /// error on lookup even after initialization succeeds.
     pub init_concurrency: NonZeroUsize,
 }
 

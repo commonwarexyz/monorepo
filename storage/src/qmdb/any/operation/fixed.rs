@@ -45,8 +45,11 @@ where
 {
     type ReadCfg = ();
 
-    fn key_config(cfg: &Self::ReadCfg) -> &() {
-        cfg
+    fn read_key(
+        buf: &mut impl Buf,
+        cfg: &Self::ReadCfg,
+    ) -> Result<Option<(S::Key, bool)>, CodecError> {
+        super::read_key_prefix(buf, cfg)
     }
 
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut) {

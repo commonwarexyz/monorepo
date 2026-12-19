@@ -22,10 +22,10 @@ use crate::{
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
         any::operation::{Operation as AnyOperation, OperationCodec, Update},
-        operation::{COMMIT_CONTEXT, DELETE_CONTEXT, Operation, UPDATE_CONTEXT},
+        operation::Operation,
     },
 };
-use commonware_codec::{Copying, Encode, Error as CodecError, Read, ReadExt as _};
+use commonware_codec::{Copying, Encode};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -744,16 +744,9 @@ where
                 return Ok(());
             }
 
-            // In both encodings the key follows the tag. Its index bytes can differ
-            // from its journal encoding.
-            let mut data = Copying(bytes);
-            match u8::read(&mut data)? {
-                tag @ (UPDATE_CONTEXT | DELETE_CONTEXT) => {
-                    let key = U::Key::read_cfg(&mut data, U::ValueEncoding::key_config(cfg))?;
-                    push(loc, key.as_ref(), tag == DELETE_CONTEXT);
-                }
-                COMMIT_CONTEXT => {}
-                tag => return Err(CodecError::InvalidEnum(tag).into()),
+            // A key's index bytes can differ from its journal encoding.
+            if let Some((key, is_delete)) = U::ValueEncoding::read_key(&mut Copying(bytes), cfg)? {
+                push(loc, key.as_ref(), is_delete);
             }
             Ok(())
         })
@@ -1344,7 +1337,7 @@ mod tests {
         qmdb::operation::{Committable, Key},
         translator::{EightCap, OneCap},
     };
-    use commonware_codec::{Buf, FixedSize, Write, util::ensure_zeros};
+    use commonware_codec::{Buf, FixedSize, Read, Write, util::ensure_zeros};
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{borrow::Borrow, ops::Range, time::Duration};
