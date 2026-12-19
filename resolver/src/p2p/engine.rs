@@ -131,6 +131,22 @@ where
         )
     }
 
+    /// Resolves dependencies after matching the response to its peer and key,
+    /// before dispatching it to the consumer. Return `None` for immediate
+    /// delivery, or a bounded wait. A false result retries without penalizing
+    /// the peer. Pruning the fetch cancels the wait.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn with_preflight(
+        mut self,
+        check: impl Fn(&N, &Key, &Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.inflight.preflight = Some(Box::new(check));
+        self
+    }
+
     /// Runs the actor until the context is stopped.
     ///
     /// The actor will handle:

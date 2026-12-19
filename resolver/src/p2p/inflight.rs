@@ -13,12 +13,16 @@ use std::time::Duration;
 type Verdict<Con, N> =
     Completion<<Con as Consumer>::Key, <Con as Consumer>::Subscriber, (N, Duration, usize)>;
 
+pub(super) type Preflight<N, K> =
+    Box<dyn Fn(&N, &K, &Bytes) -> Option<futures::future::BoxFuture<'static, bool>> + Send + Sync>;
+
 /// Tracks all in-flight fetch state.
 pub(super) struct Inflight<Con, N>
 where
     Con: Consumer<Value = Bytes>,
     N: Array,
 {
+    pub(super) preflight: Option<Preflight<N, Con::Key>>,
     /// Resolver-agnostic delivery state shared with non-P2P resolver implementations.
     deliveries: Tracker<Con, (N, Duration, usize), histogram::Timer>,
 }
@@ -31,6 +35,7 @@ where
     pub(super) fn new(consumer: Con) -> Self {
         Self {
             deliveries: Tracker::new(consumer),
+            preflight: None,
         }
     }
 
@@ -85,8 +90,12 @@ where
         elapsed: Duration,
         value: Con::Value,
     ) {
+        let ready = self
+            .preflight
+            .as_ref()
+            .and_then(|check| check(&peer, &delivery.key, &value));
         self.deliveries
-            .deliver(delivery, (peer, elapsed, value.len()), value);
+            .deliver_after(delivery, (peer, elapsed, value.len()), value, ready);
     }
 
     /// Begin another consumer delivery for an already received response.
