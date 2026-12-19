@@ -893,9 +893,10 @@ stability_scope!(BETA {
         /// partition and removes nothing. It completes with `after`'s result, so it acts as a
         /// barrier for that lineage.
         ///
-        /// A batch naming an invalid partition (see Partition Names) fails at submission. Its
-        /// [Removal] reports [Error::PartitionNameInvalid] without waiting for `after`, and no
-        /// blob of the batch is removed.
+        /// Submission checks each `(partition, name)` pair in order. For the first invalid pair,
+        /// [Removal] reports [Error::PartitionNameInvalid] for invalid partition syntax or
+        /// `Error::Io` with `InvalidInput` for an empty blob name or an overlong name. The batch
+        /// fails without waiting for `after` or removing any blobs.
         ///
         /// # Ordering
         ///
@@ -930,8 +931,8 @@ stability_scope!(BETA {
         /// covers must not depend on this one. While `after` is pending, this batch waits, and
         /// later directory operations through this instance may wait behind it.
         ///
-        /// The default implementation checks every partition name, waits for `after`, then
-        /// removes each blob with [Self::remove] before returning a finished [Removal].
+        /// The default implementation validates the names, waits for `after`, then removes each
+        /// blob with [Self::remove] before returning a finished [Removal].
         // Submission returns a separately awaitable completion.
         #[allow(clippy::async_yields_async)]
         fn start_remove_many(

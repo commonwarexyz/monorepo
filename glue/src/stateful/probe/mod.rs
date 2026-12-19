@@ -47,8 +47,8 @@
 //! Each peer answers with its latest finalization, or not at all if it has none. Upon receiving a
 //! message from a peer that has not replied in the current round, while no floor is selected:
 //!
-//! * Ignore a `Request`. Ignore a finalization below the minimum epoch, or in an epoch with no
-//!   known verifier, without decoding its certificate.
+//! * Ignore a `Request`. Skip a finalization without decoding its certificate if its epoch falls
+//!   below the minimum or the node lacks a verifier or decoder for that epoch.
 //! * Block the peer if the message cannot be decoded, if the peer is not a participant of the
 //!   solicited committee, or if the finalization does not verify under its own epoch's verifier.
 //! * Otherwise, record the finalization as the peer's reply for the round.

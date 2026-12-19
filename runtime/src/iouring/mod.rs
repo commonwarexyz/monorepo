@@ -113,6 +113,10 @@
 //! wait in the kernel. A completion the kernel drops fails its worker, and the
 //! process aborts, since cleanup cannot retire the requests still in flight.
 //!
+//! The worker checks network deadlines at registration. For queued requests,
+//! it rounds each deadline up to a timer tick, so a request can still reach
+//! the kernel just after the requested deadline.
+//!
 //! # Shutdown
 //!
 //! On shutdown, the runner refuses new tasks, including dedicated and blocking
