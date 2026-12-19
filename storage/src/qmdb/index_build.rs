@@ -15,13 +15,17 @@ use crate::{
         partitioned::{PartitionRange, Partitioned},
     },
     journal::{
+        Error as JournalError,
         authenticated::{Chunk, ChunkHasher, LeafSink},
         contiguous::Contiguous,
     },
     merkle::{self, Family, Location, hasher::Hasher as MerkleHasher},
-    qmdb::operation::Operation,
+    qmdb::{
+        any::operation::{Operation as AnyOperation, OperationCodec, Update},
+        operation::{COMMIT_CONTEXT, DELETE_CONTEXT, Operation, UPDATE_CONTEXT},
+    },
 };
-use commonware_codec::Encode;
+use commonware_codec::{Copying, Encode, Error as CodecError, Read, ReadExt as _};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions, Spawner, reschedule};
 use commonware_utils::{
     bitmap::{Atomic, BitMap},
@@ -181,11 +185,19 @@ impl Layout {
 
     /// Read the record at `at` in `data`. Returns its tagged location, where its key starts and
     /// the key's length. The next record follows the key.
+    #[inline(always)]
     fn decode(&self, data: &[u8], at: usize) -> (Tagged, usize, usize) {
         let (len, at) = Self::key_len(data, at);
-        let mut tagged = [0u8; 8];
-        tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
-        (Tagged(u64::from_le_bytes(tagged)), at + self.loc_bytes, len)
+
+        // Load one word when it fits. Bytes past the tag can belong to the next record.
+        let tagged = if let Some(bytes) = data[at..].first_chunk() {
+            u64::from_le_bytes(*bytes) & (u64::MAX >> (8 * (8 - self.loc_bytes)))
+        } else {
+            let mut tagged = [0u8; 8];
+            tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
+            u64::from_le_bytes(tagged)
+        };
+        (Tagged(tagged), at + self.loc_bytes, len)
     }
 
     /// Where the key of the record at `at` in `data` starts and ends. The next record follows
@@ -218,6 +230,7 @@ impl Layout {
 }
 
 /// The first eight bytes of `key` as an integer that orders as they do, padded with zeros.
+#[inline(always)]
 fn key_prefix(key: &[u8]) -> u64 {
     if let Some(first) = key.first_chunk() {
         return u64::from_be_bytes(*first);
@@ -677,6 +690,18 @@ trait ChunkVisitor<F: Family, Item>: Send + 'static {
     /// See the chunk's next operation, in position order.
     fn visit(&mut self, item: &Item);
 
+    /// Visit a whole chunk from its encodings, or return false to request decoded items.
+    fn try_visit_encoded<C: Contiguous<Item = Item>>(
+        &mut self,
+        _log: &C,
+        _chunk: Range<u64>,
+        _buffer: NonZeroUsize,
+        _floor: u64,
+        _push: impl FnMut(u64, &[u8], bool) + Send,
+    ) -> impl Future<Output = Result<bool, JournalError>> + Send {
+        std::future::ready(Ok(false))
+    }
+
     /// The chunk's result, once every operation in it has been visited.
     fn finish(self) -> Result<Self::Output, merkle::Error<F>>;
 }
@@ -691,13 +716,48 @@ impl<F: Family, Item> ChunkVisitor<F, Item> for () {
     }
 }
 
-impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> ChunkVisitor<F, Item>
+impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> ChunkVisitor<F, AnyOperation<F, U>>
     for ChunkHasher<F, H>
+where
+    U::ValueEncoding: OperationCodec<F, U>,
+    AnyOperation<F, U>: Encode,
 {
     type Output = Chunk<F, H::Digest>;
 
-    fn visit(&mut self, item: &Item) {
+    fn visit(&mut self, item: &AnyOperation<F, U>) {
         Self::push(self, item);
+    }
+
+    async fn try_visit_encoded<C: Contiguous<Item = AnyOperation<F, U>>>(
+        &mut self,
+        log: &C,
+        chunk: Range<u64>,
+        buffer: NonZeroUsize,
+        floor: u64,
+        mut push: impl FnMut(u64, &[u8], bool) + Send,
+    ) -> Result<bool, JournalError> {
+        // Every operation contributes to the root. Only keys at or above the floor
+        // contribute to the index.
+        log.try_replay_encoded(chunk, buffer, ReadOptions::DONT_CACHE, |loc, bytes, cfg| {
+            self.push_encoded(bytes);
+            if loc < floor {
+                return Ok(());
+            }
+
+            // In both encodings the key follows the tag. Its index bytes can differ
+            // from its journal encoding.
+            let mut data = Copying(bytes);
+            match u8::read(&mut data)? {
+                tag @ (UPDATE_CONTEXT | DELETE_CONTEXT) => {
+                    let key = U::Key::read_cfg(&mut data, U::ValueEncoding::key_config(cfg))?;
+                    push(loc, key.as_ref(), tag == DELETE_CONTEXT);
+                }
+                COMMIT_CONTEXT => {}
+                tag => return Err(CodecError::InvalidEnum(tag).into()),
+            }
+            Ok(())
+        })
+        .await
     }
 
     fn finish(self) -> Result<Self::Output, merkle::Error<F>> {
@@ -763,7 +823,12 @@ impl<F: Family, Item> Scan<F, Item> for IndexOnly {
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F: Family, H: MerkleHasher<F> + 'static, Item: Encode> Scan<F, Item> for LeafSink<F, H> {
+impl<F: Family, H: MerkleHasher<F> + 'static, U: Update> Scan<F, AnyOperation<F, U>>
+    for LeafSink<F, H>
+where
+    U::ValueEncoding: OperationCodec<F, U>,
+    AnyOperation<F, U>: Encode,
+{
     type Visitor = ChunkHasher<F, H>;
 
     // Starts at the journal's pruning boundary, which initialization keeps at or before the floor.
@@ -804,33 +869,40 @@ where
     let layout = buckets.layout;
     let mut staged = buckets.stage();
 
-    // Init reads every operation once, so the replayed pages are not kept in the OS page cache.
-    let stream = log
-        .replay(chunk, init_buffer, ReadOptions::DONT_CACHE)
-        .await?;
-    pin_mut!(stream);
-    while let Some(batch) = stream.next().await {
-        let batch = batch?;
+    // Both paths route the bytes a lookup probes the index with.
+    let mut push = |loc, key: &[u8], delete| {
+        let bucket = (layout.partition_of)(key) / layout.per_bucket;
+        let stage = &mut staged[bucket];
+        stage.push(layout, key, layout.tag(loc, delete));
+        if stage.records.len() >= STAGE_BYTES {
+            buckets.append(bucket, stage);
+        }
+    };
 
-        // Borrow each operation where the decoder wrote it, rather than moving it out of the batch.
-        for (loc, op) in (batch.start..).zip(&batch.items) {
-            visitor.visit(op);
-            if loc < layout.floor {
-                continue;
-            }
-            let Some(key) = op.key() else { continue };
-            debug_assert_eq!(op.is_update(), !op.is_delete());
-
-            // The bytes a lookup probes the index with.
-            let key: &[u8] = key.as_ref();
-            let bucket = (layout.partition_of)(key) / layout.per_bucket;
-            let stage = &mut staged[bucket];
-            stage.push(layout, key, layout.tag(loc, op.is_delete()));
-            if stage.records.len() >= STAGE_BYTES {
-                buckets.append(bucket, stage);
+    // Init reads each operation once, so neither path needs to cache the replayed pages.
+    if !visitor
+        .try_visit_encoded(log, chunk.clone(), init_buffer, layout.floor, &mut push)
+        .await?
+    {
+        let stream = log
+            .replay(chunk, init_buffer, ReadOptions::DONT_CACHE)
+            .await?;
+        pin_mut!(stream);
+        while let Some(batch) = stream.next().await {
+            let batch = batch?;
+            for (loc, op) in (batch.start..).zip(&batch.items) {
+                visitor.visit(op);
+                if loc >= layout.floor
+                    && let Some(key) = op.key()
+                {
+                    debug_assert_eq!(op.is_update(), !op.is_delete());
+                    push(loc, key.as_ref(), op.is_delete());
+                }
             }
         }
     }
+
+    // Flush the last partial stage of each bucket.
     for (bucket, stage) in staged.iter_mut().enumerate() {
         if !stage.records.is_empty() {
             buckets.append(bucket, stage);
@@ -996,9 +1068,24 @@ where
         if bucket >= buckets.buckets.len() {
             return (filled, active_keys);
         }
+
+        // Adjacent keys can be far apart in the log. Give each bitmap word time
+        // to reach the cache while the sorter visits the next keys.
         let (mut range, records) = buckets.take(bucket);
-        active_keys +=
-            sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| active.set(offset));
+        let mut pending = [None; 16];
+        let mut slot = 0;
+        active_keys += sorter.sort_bucket::<F, _>(&mut range, records, layout, |offset| {
+            active.prefetch(offset);
+            if let Some(bit) = pending[slot].replace(offset) {
+                active.set(bit);
+            }
+            slot = (slot + 1) % pending.len();
+        });
+
+        // Set the last bits before yielding, even for a short bucket.
+        for bit in pending.into_iter().flatten() {
+            active.set(bit);
+        }
         filled.push(range);
         if bucket + 1 >= buckets.buckets.len() {
             return (filled, active_keys);
@@ -1214,7 +1301,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     /// `leaves` and send them to it in order. If `leaves` stops accepting chunks, the journal
     /// reports why and the result is unspecified.
     #[allow(clippy::too_many_arguments)]
-    fn build_index_hashing<E, C, H>(
+    fn build_index_hashing<E, C, H, U>(
         &mut self,
         context: E,
         inactivity_floor_loc: Location<F>,
@@ -1225,7 +1312,10 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
     ) -> impl Future<Output = Result<(usize, BitMap), Error<F>>> + Send
     where
         E: Spawner + crate::Context,
-        C: Contiguous<Item: Operation<F> + Encode> + 'static,
+        U: Update,
+        U::ValueEncoding: OperationCodec<F, U>,
+        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
+        AnyOperation<F, U>: Encode,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1249,12 +1339,12 @@ mod tests {
     use super::*;
     use crate::{
         index::{Factory, ordered, partitioned, unordered},
-        journal::{Error as JournalError, contiguous::Batch},
+        journal::contiguous::Batch,
         merkle::mmr,
         qmdb::operation::{Committable, Key},
         translator::{EightCap, OneCap},
     };
-    use commonware_codec::{Buf, FixedSize, Read, Write, util::ensure_zeros};
+    use commonware_codec::{Buf, FixedSize, Write, util::ensure_zeros};
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
     use core::{borrow::Borrow, ops::Range, time::Duration};
@@ -2074,6 +2164,26 @@ mod tests {
         loc_bytes: 3,
         record_bytes: 12,
     };
+
+    #[test]
+    fn tag_ignores_bytes_past_its_width() {
+        for loc_bytes in 1..=8 {
+            let layout = Layout {
+                loc_bytes,
+                ..SORTER_LAYOUT
+            };
+            let tag = Tagged(0x1234_5678_9abc_def0 >> (8 * (8 - loc_bytes)));
+            let mut data = Vec::new();
+            layout.encode(&mut data, &[], tag);
+            let end = data.len();
+            assert!(layout.decode(&data, 0).0 == tag);
+
+            // The same empty key now has another record after it.
+            layout.encode(&mut data, &[0xff; 8], tag);
+            let (decoded, key, len) = layout.decode(&data, 0);
+            assert_eq!((decoded.0, key, len), (tag.0, end, 0));
+        }
+    }
 
     /// The blocks of a bucket holding the records of `ops`, each a key and a tagged location,
     /// `per_block` records to a block.

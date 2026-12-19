@@ -34,7 +34,7 @@ use crate::{
         self,
         any::{
             Db as AnyDb,
-            operation::{Operation, update::Update},
+            operation::{Operation, OperationCodec, update::Update},
         },
         current::{db, grafting},
         metrics::Metrics as AnyMetrics,
@@ -203,6 +203,7 @@ where
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
     Operation<F, U>: Codec,
 {
@@ -252,6 +253,7 @@ where
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
     Operation<F, U>: Codec,
 {

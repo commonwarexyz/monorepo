@@ -335,12 +335,11 @@ use crate::{
         any::{
             self, Config as AnyConfig,
             operation::{
-                Operation, Update,
+                Operation, OperationCodec, Update,
                 update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
             },
         },
         operation::Key,
-        value::ValueEncoding,
     },
     translator::Translator,
 };
@@ -414,7 +413,7 @@ where
     F: merkle::Graftable,
     E: Context + Spawner,
     K: Key,
-    V: ValueEncoding,
+    V: OperationCodec<F, UnorderedUpdate<K, V>>,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
@@ -442,7 +441,7 @@ where
     F: merkle::Graftable,
     E: Context + Spawner,
     K: Key,
-    V: ValueEncoding,
+    V: OperationCodec<F, OrderedUpdate<K, V>>,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
@@ -480,6 +479,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
+    U::ValueEncoding: OperationCodec<F, U>,
     Operation<F, U>: Codec,
 {
     // TODO: Re-evaluate assertion placement after `generic_const_exprs` is stable.

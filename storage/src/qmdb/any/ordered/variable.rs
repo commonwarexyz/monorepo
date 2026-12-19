@@ -80,6 +80,7 @@ pub mod partitioned {
 pub(crate) mod test {
     use super::*;
     use crate::{
+        journal::Error as JournalError,
         mmr,
         qmdb::{
             Error,
@@ -92,9 +93,12 @@ pub(crate) mod test {
                 test::variable_db_config,
             },
             floor::Bounded,
+            operation::Key,
         },
         translator::TwoCap,
     };
+    use bytes::Bytes;
+    use commonware_codec::{Error as CodecError, RangeCfg};
     use commonware_cryptography::{Hasher as _, Sha256, sha256::Digest};
     use commonware_macros::test_traced;
     use commonware_math::algebra::Random;
@@ -107,21 +111,23 @@ pub(crate) mod test {
     use commonware_utils::{NZU16, NZU64, NZUsize, TestRng, sequence::FixedBytes};
     use core::num::NonZeroUsize;
     use rand::Rng;
+    use rstest::rstest;
+
     // Janky page & cache sizes to exercise boundary conditions.
     const PAGE_SIZE: u16 = 103;
     const PAGE_CACHE_SIZE: usize = 13;
 
-    pub(crate) type VarConfig = any::Config<
-        TwoCap,
-        JournalConfig<((), (commonware_codec::RangeCfg<usize>, ()))>,
-        Sequential,
-    >;
+    pub(crate) type VarConfig<C = ()> = Config<TwoCap, (C, (RangeCfg<usize>, ())), Sequential>;
 
     /// Type alias for the concrete [Db] type used in these unit tests.
     pub(crate) type AnyTest =
         Db<mmr::Family, deterministic::Context, Digest, Vec<u8>, Sha256, TwoCap, Sequential>;
 
     pub(crate) fn create_test_config(seed: u64, init_concurrency: NonZeroUsize) -> VarConfig {
+        config_for_keys(seed, init_concurrency, ())
+    }
+
+    fn config_for_keys<C>(seed: u64, init_concurrency: NonZeroUsize, key_cfg: C) -> VarConfig<C> {
         let page_cache = CacheRef::new(NZU16!(PAGE_SIZE), NZUsize!(PAGE_CACHE_SIZE));
         any::Config {
             merkle: crate::journal::authenticated::Config {
@@ -136,7 +142,7 @@ pub(crate) mod test {
                 write_buffer: NZUsize!(64),
                 replay_buffer: NZUsize!(64),
                 compression: None,
-                codec_config: ((), ((0..=10000).into(), ())),
+                codec_config: (key_cfg, ((0..=10000).into(), ())),
                 page_cache,
             },
             translator: TwoCap,
@@ -184,27 +190,33 @@ pub(crate) mod test {
         });
     }
 
-    /// Serial-vs-parallel init equivalence for the variable-value partitioned db. The parallel
-    /// build streams variable-size ops through the shared log, which the fixed-value equivalence
-    /// tests cannot cover.
+    /// Compare serial and parallel replay for length-prefixed keys and for raw arrays,
+    /// which provide index bytes through AsRef without implementing Deref.
+    #[rstest]
+    #[case::array(|key| key, (), None)]
+    #[case::vec(
+        |key: [u8; 32]| key[..16 + usize::from(key[0] % 17)].to_vec(),
+        ((..=32).into(), ()),
+        Some(((..=15).into(), ()))
+    )]
+    #[case::bytes(
+        |key: [u8; 32]| Bytes::copy_from_slice(&key),
+        (..=32).into(),
+        Some((..=31).into())
+    )]
     #[test_traced("WARN")]
-    fn test_ordered_partitioned_variable_parallel_init_equivalence() {
+    fn test_ordered_partitioned_variable_parallel_init_equivalence<K: Key>(
+        #[case] make_key: fn([u8; 32]) -> K,
+        #[case] allowed: K::Cfg,
+        #[case] rejected: Option<K::Cfg>,
+    ) {
         deterministic::Runner::default().start(|context| async move {
-            type PartDb<S> = partitioned::Db<
-                mmr::Family,
-                deterministic::Context,
-                [u8; 32],
-                Vec<u8>,
-                Sha256,
-                TwoCap,
-                1,
-                S,
-            >;
+            type PartDb<K> =
+                partitioned::Db<mmr::Family, Context, K, Vec<u8>, Sha256, TwoCap, 1, Sequential>;
 
-            // Raw arrays provide key bytes through AsRef without implementing Deref.
-            fn key(i: u64) -> [u8; 32] {
-                Sha256::hash(&[&i.to_be_bytes()]).0
-            }
+            // Derive a reproducible key for each write and lookup.
+            let key = |i: u64| make_key(Sha256::hash(&[&i.to_be_bytes()]).0);
+            let config = |tasks| config_for_keys(77, tasks, allowed.clone());
 
             /// The value each key holds after the two commits below.
             fn expected_value(i: u64) -> Option<Vec<u8>> {
@@ -217,9 +229,9 @@ pub(crate) mod test {
                 }
             }
 
-            // Commit 1: insert every key.
-            let cfg = create_test_config(77, NZUsize!(1));
-            let db = PartDb::<Sequential>::init(context.child("populate"), cfg, None)
+            // Insert every key.
+            let cfg = config(NZUsize!(1));
+            let db = PartDb::<K>::init(context.child("populate"), cfg, None)
                 .await
                 .unwrap();
             let mut batch = db.new_batch();
@@ -231,7 +243,7 @@ pub(crate) mod test {
             let db = db.apply_batch(merkleized).await.unwrap();
             let db = db.commit().await.unwrap();
 
-            // Commit 2: update a third and delete a seventh so the replay carries churn.
+            // Update a third and delete a seventh to exercise both keyed operations.
             let mut batch = db.new_batch();
             for i in (0u64..500).step_by(3) {
                 batch = batch.write(key(i), Some(vec![0xAB; (i % 17 + 1) as usize]));
@@ -246,13 +258,13 @@ pub(crate) mod test {
             let root = db.root();
             drop(db);
 
+            // Both restart paths must recover the committed root and the same live keys.
             for concurrency in [1usize, 4] {
-                let cfg =
-                    create_test_config(77, core::num::NonZeroUsize::new(concurrency).unwrap());
+                let cfg = config(NonZeroUsize::new(concurrency).unwrap());
                 let ctx = context
                     .child("reopen")
                     .with_attribute("concurrency", concurrency);
-                let db = PartDb::<Sequential>::init(ctx, cfg, None).await.unwrap();
+                let db = PartDb::<K>::init(ctx, cfg, None).await.unwrap();
                 assert_eq!(
                     db.root(),
                     root,
@@ -271,6 +283,34 @@ pub(crate) mod test {
                     indices.map(expected_value)
                 );
                 drop(db);
+            }
+
+            // A limit that rejects every value distinguishes key-only replay from decoding
+            // full updates. The log still commits to the value that the lookup rejects.
+            let mut cfg = config(NZUsize!(4));
+            cfg.log.codec_config.1 = ((..=0).into(), ());
+            let db = PartDb::<K>::init(context.child("keys_only"), cfg, None)
+                .await
+                .unwrap();
+            assert_eq!(db.root(), root);
+            assert!(matches!(
+                db.get(&key(2)).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(_)
+                )))
+            ));
+            drop(db);
+
+            // Tightening only the key limit must reject the update during replay.
+            if let Some(limit) = rejected {
+                let mut cfg = config(NZUsize!(4));
+                cfg.log.codec_config.0 = limit;
+                assert!(matches!(
+                    PartDb::<K>::init(context.child("reject_key"), cfg, None).await,
+                    Err(Error::Journal(JournalError::Codec(
+                        CodecError::InvalidLength(16..=32)
+                    )))
+                ));
             }
         });
     }

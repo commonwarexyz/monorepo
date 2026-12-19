@@ -24,6 +24,10 @@ where
 {
     type ReadCfg = (<S::Key as Read>::Cfg, <V as Read>::Cfg);
 
+    fn key_config(cfg: &Self::ReadCfg) -> &<S::Key as Read>::Cfg {
+        &cfg.0
+    }
+
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut) {
         match op {
             Operation::Delete(k) => {

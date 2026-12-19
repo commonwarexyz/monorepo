@@ -45,6 +45,10 @@ where
 {
     type ReadCfg = ();
 
+    fn key_config(cfg: &Self::ReadCfg) -> &() {
+        cfg
+    }
+
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut) {
         let total = total_op_size::<S::Key, V, S>();
         match op {

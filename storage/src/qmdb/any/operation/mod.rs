@@ -25,6 +25,9 @@ pub type Unordered<F, K, V> = Operation<F, update::Unordered<K, V>>;
 pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncoding {
     type ReadCfg: Clone + Send + Sync + 'static;
 
+    /// The settings for reading the key that follows an update or delete tag.
+    fn key_config(cfg: &Self::ReadCfg) -> &<S::Key as Read>::Cfg;
+
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut);
     fn read_operation(
         buf: &mut impl Buf,

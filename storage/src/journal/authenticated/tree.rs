@@ -360,11 +360,12 @@ impl ChunkPlan {
             min_height: self.min_height,
             hasher,
             encoded: Vec::new(),
+            buffer: batch::LeafBuffer::new(),
         }
     }
 }
 
-/// Hashes the operations of one replay chunk, given in position order.
+/// Hashes a replay chunk in groups of equal encoded length, keeping digests in log order.
 pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     chunk: Range<u64>,
     is_subtree: bool,
@@ -373,27 +374,44 @@ pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     hasher: H,
     leaves: Vec<H::Digest>,
     encoded: Vec<u8>,
+    buffer: batch::LeafBuffer<F, H::Digest>,
 }
 
 impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
     /// Hash the chunk's next operation into its leaf.
     pub(crate) fn push(&mut self, item: &impl Encode) {
-        let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
-        self.encoded.clear();
-        item.write(&mut self.encoded);
-        let digest = self
-            .hasher
-            .leaf_digest(F::location_to_position(loc), &self.encoded);
-        self.leaves.push(digest);
+        let mut encoded = core::mem::take(&mut self.encoded);
+        encoded.clear();
+        item.write(&mut encoded);
+        self.push_encoded(&encoded);
+        self.encoded = encoded;
+    }
+
+    /// The leaf's position enters the hash. Its index selects the output slot.
+    #[inline(always)]
+    pub(crate) fn push_encoded(&mut self, encoded: &[u8]) {
+        let index = self.leaves.len();
+        let loc = Location::new(self.chunk.start + index as u64);
+        self.leaves.push(H::Digest::EMPTY);
+        self.buffer.push(
+            &self.hasher,
+            F::location_to_position(loc),
+            encoded,
+            &mut self.leaves,
+            index,
+        );
     }
 
     /// The chunk's digests, once every operation in it has been pushed.
-    pub(crate) fn finish(self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
+    pub(crate) fn finish(mut self) -> Result<Chunk<F, H::Digest>, merkle::Error<F>> {
         if self.leaves.len() as u64 != self.chunk.end - self.chunk.start {
             return Err(merkle::Error::DataCorrupted(
                 "replay ended before its range",
             ));
         }
+
+        // Flush partial groups before returning leaves or reading them to hash parents.
+        self.buffer.finish(&self.hasher, &mut self.leaves);
         if !self.is_subtree {
             return Ok(Chunk::Leaves {
                 start: self.chunk.start,
@@ -442,10 +460,29 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
 }
 
 /// Replace `level`, the nodes of height `h - 1` of the aligned subtree whose first leaf is `start`,
-/// with the nodes of height `h`, hashing two at a time.
+/// with the nodes of height `h`, using the widest layout the hasher offers.
 fn hash_level<F: Family, H: Hasher<F>>(hasher: &H, level: &mut Vec<H::Digest>, start: u64, h: u32) {
     let pos = |i: usize| F::subtree_root_position(Location::new(start + ((i as u64) << h)), h);
     let count = level.len() / 2;
+
+    // Gather the children of a group before its parents overwrite them.
+    if let Some(layout) = hasher
+        .node_layout()
+        .filter(|l| count >= l.min_width().get())
+    {
+        let width = layout.width().get().min(count);
+        let mut nodes = Vec::with_capacity(width);
+        for i in (0..count).step_by(width) {
+            let end = count.min(i + width);
+            nodes.clear();
+            nodes.extend((i..end).map(|j| (pos(j), level[2 * j], level[2 * j + 1])));
+            hasher.node_digest_many(&nodes, &mut level[i..end]);
+        }
+        level.truncate(count);
+        return;
+    }
+
+    // Short rows and hashers without a group layout can read pairs in place.
     let mut i = 0;
     while i + 1 < count {
         let (a, b) = hasher.node_digest_pair([
@@ -1205,7 +1242,11 @@ mod tests {
             authenticated::{Journal, ResidentHeight},
             contiguous::{Batch, Many, Mutable},
         },
-        merkle::{Bagging, hasher::Standard, mmb, mmr},
+        merkle::{
+            Bagging,
+            hasher::{HINTED_SLOTS, Standard, Unbatched, Usable},
+            mmb, mmr,
+        },
     };
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
@@ -1948,6 +1989,46 @@ mod tests {
     #[test]
     fn subtrees_match_batches_mmb() {
         deterministic::Runner::default().start(subtrees_match_batches::<mmb::Family>);
+    }
+
+    #[test]
+    fn chunk_hashes_mixed_lengths_in_position_order() {
+        fn check<F: Family>() {
+            // A nonzero start separates the output slots from the absolute positions.
+            let plan = ChunkPlan {
+                range: 32..64,
+                height: 5,
+                min_height: 0,
+            };
+            let mut grouped = plan.hasher::<F, _>(
+                plan.range.clone(),
+                Standard::<Usable>::new(Bagging::ForwardFold),
+            );
+            let mut scalar = plan.hasher::<F, _>(
+                plan.range.clone(),
+                Unbatched(Standard::<Sha256>::new(Bagging::ForwardFold)),
+            );
+
+            // Interleave four lengths with oversized leaves. Each group ends with a partial fill.
+            HINTED_SLOTS.set(0);
+            for i in 0..32 {
+                let item = vec![i as u8; [0, 7, 13, 96, 1100][i % 5]];
+                grouped.push_encoded(&item.encode());
+                scalar.push(&item);
+            }
+            let (Chunk::Subtree(got), Chunk::Subtree(expected)) =
+                (grouped.finish().unwrap(), scalar.finish().unwrap())
+            else {
+                panic!("expected a full subtree");
+            };
+
+            // All 26 small leaves and the 30 parents below the root use the group layout.
+            assert_eq!(HINTED_SLOTS.replace(0), 26 + 30);
+            assert_eq!(got.rows, expected.rows);
+        }
+
+        check::<mmr::Family>();
+        check::<mmb::Family>();
     }
 
     /// A chunk, whole or partial, that does not start at the tree's end is rejected.
