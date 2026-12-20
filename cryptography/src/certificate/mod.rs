@@ -799,8 +799,10 @@ pub trait Aggregator: Scheme {
         R: CryptoRng,
         D: Digest;
 
-    /// Verifies a mixture of attestations and aggregates, returning one verdict per claim
-    /// in input order. An invalid claim must never cause a valid claim to fail.
+    /// Verifies attestations and aggregates, returning one verdict per claim in input order.
+    ///
+    /// Each verdict must match the result of verifying that claim individually with
+    /// `verify_attestation` or `verify_aggregate`. An aggregate counts as one claim.
     fn verify_claims<R, D>(
         &self,
         rng: &mut R,
