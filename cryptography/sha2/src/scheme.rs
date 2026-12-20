@@ -56,7 +56,7 @@ impl<S: Simd> Operation<S> for Layout {
 }
 
 macro_rules! impl_hasher {
-    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal) => {
+    ($name:ident, $algorithm:literal, $module:ident, $bytes:literal, $lanes:literal, $unit:literal) => {
         #[doc = concat!("Commonware ", $algorithm, " with independent-message batching.")]
         #[derive(Debug, Default)]
         pub struct $name($module::Hasher);
@@ -86,7 +86,7 @@ macro_rules! impl_hasher {
             ) -> Vec<Self::Digest> {
                 hash_many_bytes(
                     messages,
-                    const { NonZeroUsize::new($lanes).unwrap() },
+                    const { NonZeroUsize::new($unit).unwrap() },
                     strategy,
                     $module::hash_many,
                 )
@@ -121,8 +121,11 @@ macro_rules! impl_hasher {
     };
 }
 
-impl_hasher!(Sha256, "SHA-256", sha256, 32, 16);
-impl_hasher!(Sha512, "SHA-512", sha512, 64, 8);
+// SHA-256 can split at any message. Workers can use SHA instructions for
+// short groups and still fill wide batches when enough messages remain.
+// SHA-512 keeps whole batches because its wide kernel pays for every lane.
+impl_hasher!(Sha256, "SHA-256", sha256, 32, 16, 1);
+impl_hasher!(Sha512, "SHA-512", sha512, 64, 8, 8);
 
 #[cfg(test)]
 mod tests {

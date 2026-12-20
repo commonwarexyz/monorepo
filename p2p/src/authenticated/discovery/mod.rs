@@ -500,7 +500,9 @@
 //!
 //! ```rust
 //! use commonware_p2p::{authenticated::discovery::{self, Network}, Ingress, Manager, Sender, Recipients};
-//! use commonware_cryptography::{ed25519, ChaCha20Poly1305, Signer, PrivateKey as _, PublicKey as _, };
+//! use commonware_cryptography::{
+//!     Blake3, ChaCha20Poly1305, PrivateKey as _, PublicKey as _, Signer, ed25519,
+//! };
 //! use commonware_runtime::{deterministic, IoBuf, Metrics, Quota, Runner, Spawner, Supervisor};
 //! use commonware_stream::{Entry as _, cups::{self, Cups}, sake::{self, Identity, Sake}};
 //! use commonware_utils::{ordered::{Map, Set}, NZU32, NZUsize};
@@ -530,17 +532,15 @@
 //! // holds no key for panics.
 //! let handshake = Cups::<_, ChaCha20Poly1305>::new(
 //!     Sake::new(
-//!         Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+//!         Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
 //!         Duration::from_secs(5),
 //!         Duration::from_secs(10),
 //!     ),
 //! );
-//! let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-//!     sake::X25519,
-//!     sake::Legacy::V1,
-//!     cups::Version::V1,
-//! );
-//! let named = handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+//! let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+//!     handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+//! let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+//!     handshake.named(sake::X25519, 1, cups::Version::V1);
 //!
 //! // Configure bootstrappers
 //! //
@@ -780,7 +780,7 @@ mod tests {
     use commonware_actor::{Feedback, Unreliable};
     use commonware_codec::{Decode as _, DecodeExt as _, Encode as _, FixedSize as _};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer, ed25519,
+        Blake3, ChaCha20Poly1305, Signer, ed25519,
         secp256r1::standard,
         transcript::{Transcript, Version as Framing},
     };
@@ -848,7 +848,7 @@ mod tests {
 
     /// Returns the suite [Config::test] gives a peer named by its Ed25519 key.
     fn keyed_suite() -> SakeCupsSuite {
-        SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
             sake::Legacy::V1,
             cups::Version::V1,
@@ -3233,13 +3233,14 @@ mod tests {
         // Give one public key both a legacy suite and a named suite.
         let signer = ed25519::PrivateKey::from_seed(0);
         let key = signer.public_key();
-        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+        let keyed = SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
             sake::X25519,
             sake::Legacy::V1,
             cups::Version::V1,
         );
-        let labeled = SakeCupsSuite::named(key.clone(), sake::X25519, 0, cups::Version::V1);
-        let other = SakeCupsSuite::named(
+        let labeled =
+            SakeCupsSuite::named::<_, _, Blake3>(key.clone(), sake::X25519, 0, cups::Version::V1);
+        let other = SakeCupsSuite::named::<_, _, Blake3>(
             ed25519::PrivateKey::from_seed(1).public_key(),
             sake::X25519,
             0,
@@ -3247,7 +3248,7 @@ mod tests {
         );
 
         // A peer named by its key verifies under a keyed suite.
-        let identity = Identity::new(key.clone()).with(signer.clone(), sake::X25519);
+        let identity = Identity::new(key.clone()).with::<Blake3>(signer.clone(), sake::X25519);
         let signature = Records::sign(&identity, &keyed, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |name, suite| {
             Records::verify(
@@ -3269,7 +3270,7 @@ mod tests {
         assert!(!verify(&label, &other));
 
         // A handshake signature cannot verify as an address record signature.
-        let summary = Transcript::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
+        let summary = Transcript::<Blake3>::new(GOSSIP_NAMESPACE.get(), Framing::V1).summarize();
         let signature = summary.sign(&signer);
         assert!(summary.verify(&key, &signature));
         let signature = signature.encode();
@@ -3293,7 +3294,7 @@ mod tests {
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
-        let identity = Identity::new(name.clone()).with(signer, sake::X25519);
+        let identity = Identity::new(name.clone()).with::<Blake3>(signer, sake::X25519);
         let signature =
             Records::sign(&identity, &labeled, GOSSIP_NAMESPACE, GOSSIP_MESSAGE).unwrap();
         let verify = |suite| {
@@ -3398,13 +3399,16 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
+                    Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {
@@ -3479,8 +3483,9 @@ mod tests {
         /// Returns a set that registers every name as a label for the peer's secp256r1 key, under
         /// the entry every peer's handshake runs with both configurations.
         fn secp256r1_set(&self) -> PeerSet<ed25519::PublicKey, SakeCupsSuite> {
-            let entry = Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
-                .named::<standard::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+            let entry =
+                Cups::<_, ChaCha20Poly1305>::new(self.handshake(0, true))
+                    .named::<standard::PublicKey, _, Blake3>(sake::X25519, 1, cups::Version::V1);
             let keys = self.secp256r1.iter().map(|key| key.public_key());
             entry
                 .peers(Map::from_iter_dedup(self.names().into_iter().zip(keys)))
@@ -3491,9 +3496,9 @@ mod tests {
         /// configuration if `secp256r1` is set.
         fn handshake(&self, i: usize, secp256r1: bool) -> Sake<ed25519::PublicKey> {
             let mut identity = Identity::new(self.ed25519[i].public_key())
-                .with(self.ed25519[i].clone(), sake::X25519);
+                .with::<Blake3>(self.ed25519[i].clone(), sake::X25519);
             if secp256r1 {
-                identity = identity.with(self.secp256r1[i].clone(), sake::X25519);
+                identity = identity.with::<Blake3>(self.secp256r1[i].clone(), sake::X25519);
             }
             Sake::new(identity, Duration::from_secs(5), Duration::from_secs(10))
         }
@@ -3708,8 +3713,8 @@ mod tests {
         let stock = Config::test(signer.clone(), local_address(0), Vec::new(), 0).handshake;
         let multi = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
             Identity::new(name.clone())
-                .with(signer, sake::X25519)
-                .with(Secp256r1::from_seed(0), sake::X25519),
+                .with::<Blake3>(signer, sake::X25519)
+                .with::<Blake3>(Secp256r1::from_seed(0), sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
         ));
@@ -3836,13 +3841,16 @@ mod tests {
             for (i, key) in keys.iter().enumerate() {
                 let context = context.child("peer").with_attribute("index", i);
                 let handshake = Sake::new(
-                    Identity::new(names[i].clone()).with(key.clone(), sake::X25519),
+                    Identity::new(names[i].clone()).with::<Blake3>(key.clone(), sake::X25519),
                     Duration::from_secs(5),
                     Duration::from_secs(10),
                 );
                 let upgrader = Cups::<_, ChaCha20Poly1305>::new(handshake);
-                let entry =
-                    upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 0, cups::Version::V1);
+                let entry = upgrader.named::<ed25519::PublicKey, _, Blake3>(
+                    sake::X25519,
+                    0,
+                    cups::Version::V1,
+                );
                 let bootstrappers = if i == 0 {
                     Vec::new()
                 } else {

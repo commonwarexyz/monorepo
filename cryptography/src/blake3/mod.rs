@@ -50,8 +50,10 @@ use core::{
 use rand_core::CryptoRng;
 use zeroize::Zeroize;
 
+mod transcript;
 mod tree;
 
+pub use transcript::XofReader;
 pub use tree::{Backend, hash_across};
 
 /// Re-export [blake3::Hasher] as `CoreBlake3` for external use if needed.
@@ -60,7 +62,7 @@ pub type CoreBlake3 = blake3::Hasher;
 const DIGEST_LENGTH: usize = blake3::OUT_LEN;
 
 /// BLAKE3 hasher.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Blake3 {
     hasher: CoreBlake3,
 }

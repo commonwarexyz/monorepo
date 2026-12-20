@@ -252,11 +252,15 @@ impl Block {
 #[derive(Clone)]
 pub(super) struct App {
     genesis: Block,
+    handoff: Handoff,
 }
 
 impl App {
     pub(super) fn new(genesis: Block) -> Self {
-        Self { genesis }
+        Self {
+            genesis,
+            handoff: Handoff::default(),
+        }
     }
 
     /// Execute a block against two databases.
@@ -406,10 +410,11 @@ impl<E: Spawner + StorageContext> Application<E> for App {
     async fn finalized(
         &mut self,
         _context: (E, Self::Context),
-        _block: &Self::Block,
+        block: &Self::Block,
         _captured: Self::Captured,
         _readers: <Self::Databases as DatabaseSet<E>>::Readers,
     ) {
+        self.handoff.finalized(block.height);
     }
 
     fn sync_targets(block: &Self::Block) -> <Self::Databases as DatabaseSet<E>>::SyncTargets {
@@ -433,7 +438,7 @@ pub(crate) struct MultiDbEngine {
     participants: Vec<ed25519::PublicKey>,
     schemes: Vec<MockScheme<ed25519::PublicKey>>,
     enable_state_sync: bool,
-    sync_config: SyncEngineConfig,
+    initial_sync_config: SyncEngineConfig,
     retained_marshal_blocks: usize,
     elector: RoundRobin,
 }
@@ -451,11 +456,7 @@ impl MultiDbEngine {
             participants,
             schemes,
             enable_state_sync: false,
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: SYNC_BATCH_SIZE,
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(8),
-            },
+            initial_sync_config: SYNC_CONFIG,
             retained_marshal_blocks: 10,
             elector: RoundRobin::default(),
         }
@@ -466,13 +467,8 @@ impl MultiDbEngine {
         self
     }
 
-    /// Forces state sync to progress in the smallest possible batches.
-    pub(crate) fn with_slow_state_sync(mut self) -> Self {
-        self.sync_config = SyncEngineConfig {
-            fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
-            max_outstanding_requests: NZUsize!(1),
-        };
+    pub(crate) fn with_slow_initial_sync(mut self) -> Self {
+        self.initial_sync_config = SLOW_INITIAL_SYNC;
         self.retained_marshal_blocks = SLOW_SYNC_MARSHAL_RETENTION;
         self
     }
@@ -737,6 +733,7 @@ impl EngineDefinition for MultiDbEngine {
 
         // Stateful actor
         let application = App::new(genesis_block.clone());
+        let handoff = application.handoff.clone();
         let (stateful_actor, stateful_mailbox) = StatefulActor::new(
             context.child("stateful"),
             StatefulConfig {
@@ -748,7 +745,11 @@ impl EngineDefinition for MultiDbEngine {
                 plan,
                 resolvers: (qmdb_sync_resolver_a, qmdb_sync_resolver_b),
                 snapshot_publisher,
-                sync_config: self.sync_config,
+                sync_config: if state_sync_resumed {
+                    SYNC_CONFIG
+                } else {
+                    self.initial_sync_config
+                },
                 prune_config: Some(PruneConfig {
                     maintenance_interval: NZUsize!(5),
                     retained_marshal_blocks: self.retained_marshal_blocks,
@@ -757,6 +758,10 @@ impl EngineDefinition for MultiDbEngine {
                 strategy: Sequential,
             },
         );
+
+        if requested {
+            handoff.watch(&context, &stateful_mailbox);
+        }
 
         // Observe the first readable operation in the full QMDB.
         // The compact db keeps no operation history to observe.
@@ -836,6 +841,7 @@ impl EngineDefinition for MultiDbEngine {
                 marshal: marshal_mailbox,
                 state_sync_resumed,
                 state_sync_height,
+                handoff,
                 pruning_boundary,
             },
         )

@@ -1143,6 +1143,25 @@ impl<'a> Region<'a> {
         Some((first, zeroed))
     }
 
+    /// As [`alloc_chunks_zeroed`](Self::alloc_chunks_zeroed), but searches only part `part`
+    /// without falling back to the rest of the region or waiting on a concurrent purge pass.
+    pub(crate) fn try_alloc_chunks_in_part_zeroed(
+        &self,
+        n: usize,
+        align: usize,
+        hint: usize,
+        part: usize,
+    ) -> Option<(usize, bool)> {
+        let first = self.chunks.alloc_in_part(n, align, hint, self.home(part));
+        if n > WORD {
+            self.start_aging();
+        }
+        let first = first?;
+        let zeroed = self.chunks.is_clean(first, n, sys::DISCARD_ZEROES);
+        self.count_claim(first, n);
+        Some((first, zeroed))
+    }
+
     /// Counts the `n` chunks from `first`, which the caller has just claimed, as in use, and
     /// makes the pages of any that were given back to the OS ready for use.
     fn count_claim(&self, first: usize, n: usize) {
@@ -1179,11 +1198,29 @@ impl<'a> Region<'a> {
     /// transparent huge pages if `huge`.
     ///
     /// The part of each node is split in two. The upper zone is backed by huge pages and holds the
-    /// chunks of heaps that have grown past a threshold, and of blocks of a huge page or more, so
-    /// that a thread that uses little memory never holds a 2 MiB page it barely touches. Each zone
-    /// is one range of addresses, so the advice is given once.
+    /// slabs of heaps that have grown past a threshold, blocks of a huge page or more, and dense
+    /// whole-chunk blocks (filling at least seven eighths of their rounded chunks) of big heaps,
+    /// so that sparse allocations and small threads do not hold 2 MiB pages they barely touch.
+    /// Each zone is one range of addresses, so the advice is given once.
     pub(crate) const fn part(&self, node: usize, huge: bool) -> usize {
         (node % self.nodes) * self.zones + (huge && self.zones > 1) as usize
+    }
+
+    /// Whether chunk `first` lies in a huge-page zone.
+    #[inline(always)]
+    pub(crate) const fn is_huge_zone(&self, first: usize) -> bool {
+        debug_assert!(self.zones == 1 || self.zones == 2);
+        self.zones > 1 && self.chunks.frontier.part_of(first / WORD) & 1 != 0
+    }
+
+    /// Whether any chunk in `first..first + chunks` lies in a huge-page zone.
+    ///
+    /// Checking the two endpoints is exact because zone boundaries lie on bitmap-word boundaries
+    /// (64 chunks), so a run of at most 64 chunks intersects at most two adjacent words.
+    #[inline(always)]
+    pub(crate) const fn touches_huge_zone(&self, first: usize, chunks: usize) -> bool {
+        debug_assert!(chunks > 0 && chunks <= WORD);
+        self.is_huge_zone(first) || self.is_huge_zone(first + chunks - 1)
     }
 
     /// The bitmap words of part `part`. The parts of a node are next to each other.
@@ -1279,6 +1316,12 @@ impl<'a> Region<'a> {
     #[cfg(all(test, not(miri)))]
     pub(crate) fn purging_is_held(&self) -> bool {
         self.clock.purging.load(Ordering::Acquire)
+    }
+
+    /// Marks the chunk allocator as holding chunks for a purge pass, for tests.
+    #[cfg(all(test, not(feature = "loom")))]
+    pub(crate) fn set_purge_held(&self, held: bool) {
+        self.chunks.set_held(held);
     }
 
     /// Whether a fork that pauses this region is under way.

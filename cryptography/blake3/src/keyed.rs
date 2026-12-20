@@ -63,9 +63,28 @@ impl<S: Simd, const WORDS: usize, const GROUPS: usize> KeyedBlocks<S, WORDS, GRO
     pub fn hash(&self, tail: &[[S::U32; WORDS]; GROUPS]) -> [[S::U32; 16]; GROUPS] {
         self.simd.execute(Compress(self, tail))
     }
+
+    /// Returns the first `OUT` little-endian digest words (`OUT <= 8`) per message.
+    ///
+    /// Callers that only need a truncated digest avoid materializing the upper XOF words and get
+    /// a separate `Operation` specialization from [Self::hash].
+    #[inline(always)]
+    pub fn hash_prefix<const OUT: usize>(
+        &self,
+        tail: &[[S::U32; WORDS]; GROUPS],
+    ) -> [[S::U32; OUT]; GROUPS] {
+        const { assert!(OUT <= 8) };
+        self.simd
+            .execute(CompressPrefix::<S, WORDS, GROUPS, OUT>(self, tail))
+    }
 }
 
 struct Compress<'a, S: Simd, const W: usize, const G: usize>(
+    &'a KeyedBlocks<S, W, G>,
+    &'a [[S::U32; W]; G],
+);
+
+struct CompressPrefix<'a, S: Simd, const W: usize, const G: usize, const OUT: usize>(
     &'a KeyedBlocks<S, W, G>,
     &'a [[S::U32; W]; G],
 );
@@ -77,7 +96,7 @@ fn xar<S: ArmV9, const N: u32>(simd: S, a: S::U32, b: S::U32) -> S::U32 {
 
 // Use the block schedule shared by all BLAKE3 kernels. Fixed indices let the compiler
 // remove additions of zero and interleave independent groups within each half round.
-macro_rules! compress {
+macro_rules! compress_rounds {
     ($op:ident, $simd:ident, $rotate:ident) => {{
         macro_rules! round {
             ($state:expr; $m:expr,
@@ -110,6 +129,13 @@ macro_rules! compress {
         }
         let mut state = $op.0.initial;
         unroll_rounds!(round, state; messages);
+        state
+    }};
+}
+
+macro_rules! compress {
+    ($op:ident, $simd:ident, $rotate:ident) => {{
+        let mut state = compress_rounds!($op, $simd, $rotate);
 
         // The upper half of the output also depends on the original key.
         for (v, key) in state.iter_mut().zip(&$op.0.keys) {
@@ -119,6 +145,19 @@ macro_rules! compress {
             }
         }
         state
+    }};
+}
+
+macro_rules! compress_prefix {
+    ($op:ident, $simd:ident, $rotate:ident, $out:ident) => {{
+        let state = compress_rounds!($op, $simd, $rotate);
+        let mut out = [[$simd.u32_splat(0); $out]; G];
+        for (dst, v) in out.iter_mut().zip(&state) {
+            for i in 0..$out {
+                dst[i] = $simd.u32_xor(v[i], v[8 + i]);
+            }
+        }
+        out
     }};
 }
 
@@ -136,6 +175,25 @@ impl<S: Simd, const W: usize, const G: usize> Operation<S> for Compress<'_, S, W
         S: ArmV9,
     {
         compress!(self, simd, xar)
+    }
+}
+
+impl<S: Simd, const W: usize, const G: usize, const OUT: usize> Operation<S>
+    for CompressPrefix<'_, S, W, G, OUT>
+{
+    type Output = [[S::U32; OUT]; G];
+
+    #[inline(always)]
+    fn portable(self, simd: S) -> Self::Output {
+        compress_prefix!(self, simd, xor_rotate, OUT)
+    }
+
+    #[inline(always)]
+    fn arm_v9(self, simd: S) -> Self::Output
+    where
+        S: ArmV9,
+    {
+        compress_prefix!(self, simd, xar, OUT)
     }
 }
 
@@ -164,7 +222,24 @@ mod tests {
                     array::from_fn(|lane| factor.wrapping_mul((g * 16 + lane + w + 1) as u32))
                 })
             });
-            let output = kernel.hash(&tails.map(|group| group.map(|row| simd.u32_load(&row))));
+            let tail_vecs = tails.map(|group| group.map(|row| simd.u32_load(&row)));
+            let output = kernel.hash(&tail_vecs);
+            let prefix4 = kernel.hash_prefix::<4>(&tail_vecs);
+            let prefix8 = kernel.hash_prefix::<8>(&tail_vecs);
+            for g in 0..G {
+                for w in 0..8 {
+                    let mut full_row = [0; 16];
+                    let mut p8_row = [0; 16];
+                    simd.u32_store(output[g][w], &mut full_row);
+                    simd.u32_store(prefix8[g][w], &mut p8_row);
+                    assert_eq!(p8_row[..S::U32_LANES], full_row[..S::U32_LANES]);
+                    if w < 4 {
+                        let mut p4_row = [0; 16];
+                        simd.u32_store(prefix4[g][w], &mut p4_row);
+                        assert_eq!(p4_row[..S::U32_LANES], full_row[..S::U32_LANES]);
+                    }
+                }
+            }
 
             // Reconstruct each complete message independently of the vector layout.
             for g in 0..G {
