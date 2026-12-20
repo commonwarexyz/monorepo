@@ -1954,23 +1954,16 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         warm.run()
     }
 
-    /// Add to `warm`, as far as `budget` allows, each blob's bytes from the first of `positions`
-    /// (strictly increasing) through the last.
-    pub(super) fn push_spans(
+    /// Immutable view, byte offset and length of `count` items within one blob. The range
+    /// can extend past the view if the writer still has items buffered.
+    pub(super) fn immutable_span(
         &self,
-        positions: &[u64],
-        warm: &mut super::blobs::Warm<E::Blob>,
-        budget: &mut super::blobs::Budget,
-    ) {
-        let item_size = Inner::<E, A>::CHUNK_SIZE_U64;
-        for (run, blob, first) in self.immutable_runs(positions) {
-            let (lo, hi) = (positions[run.start], positions[run.end - 1]);
-            let span = (
-                (lo - first).saturating_mul(item_size),
-                (hi - lo + 1).saturating_mul(item_size),
-            );
-            warm.push(blob, [span], budget);
-        }
+        first: u64,
+        count: u64,
+    ) -> Option<(Sealed<E::Blob>, u64, u64)> {
+        let (blob, from) = self.blob_offset(first).ok()?;
+        let len = Inner::<E, A>::items_to_bytes(count).ok()?;
+        Some((self.blobs.immutable(blob)?, from, len))
     }
 
     /// Validate a position to be read. It must lie within the readable range.
@@ -2090,13 +2083,19 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         Ok(result)
     }
 
-    /// Resolve `pos` to its blob and byte offset within the blob.
-    fn locate(&self, pos: u64) -> Result<(Blob<'_, E::Blob>, u64), Error> {
+    /// Resolve `pos` to its blob number and byte offset within the blob.
+    fn blob_offset(&self, pos: u64) -> Result<(u64, u64), Error> {
         self.validate_readable(pos)?;
         let items_per_blob = self.items_per_blob.get();
         let blob = super::position_to_blob(pos, items_per_blob);
         let pos_in_blob = pos - first_in_blob(self.retained.start, blob, items_per_blob)?;
         let offset = Inner::<E, A>::items_to_bytes(pos_in_blob)?;
+        Ok((blob, offset))
+    }
+
+    /// Resolve `pos` to a readable blob and byte offset within it.
+    fn locate(&self, pos: u64) -> Result<(Blob<'_, E::Blob>, u64), Error> {
+        let (blob, offset) = self.blob_offset(pos)?;
         let blob = self
             .blobs
             .get(blob)
@@ -2123,6 +2122,12 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         self.metrics.cache_hits.inc_by(hits);
         self.metrics.items_read.inc_by(hits);
         out
+    }
+
+    /// Probe one item without recording a demand read.
+    pub(super) fn try_read_uncounted(&self, pos: u64) -> Option<A> {
+        let (blob, offset) = self.locate(pos).ok()?;
+        decode_sync::<A>(|buf| blob.try_read_sync_into(buf, offset))
     }
 
     /// [Self::probe_items] without recording metrics, also returning the number of hits.
@@ -2155,10 +2160,19 @@ impl<E: Context, A: CodecFixedShared> Reader<'_, E, A> {
         let mut runs = Vec::new();
         let mut blob_offsets = Vec::new();
         let mut hits = 0u64;
-        for run in self.blob_runs(valid) {
-            let Ok((run, blob_num, first)) = run else {
-                continue;
-            };
+        // Each blob probe takes the shared cache lock. Leave the longest run until
+        // last so a warm waiting to write during that probe cannot stall a later run.
+        // The output slots are indexed by input position, independent of probe order.
+        let mut groups = self.blob_runs(valid).filter_map(Result::ok);
+        let mut last = groups.next();
+        while let Some(mut group) = last {
+            last = groups.next();
+            if let Some(next) = &mut last
+                && next.0.len() < group.0.len()
+            {
+                std::mem::swap(&mut group, next);
+            }
+            let (run, blob_num, first) = group;
             let base = start + run.start;
             let group = &valid[run];
             let Some(blob) = self.blobs.get(blob_num) else {
@@ -2240,8 +2254,7 @@ impl<'a, E: Context, A: CodecFixedShared> super::Contiguous for Reader<'a, E, A>
     }
 
     fn try_read_sync(&self, pos: u64) -> Option<A> {
-        let (blob, offset) = self.locate(pos).ok()?;
-        let item = decode_sync::<A>(|buf| blob.try_read_sync_into(buf, offset));
+        let item = self.try_read_uncounted(pos);
         if item.is_some() {
             self.metrics.cache_hits.inc();
             self.metrics.items_read.inc();
@@ -2691,12 +2704,20 @@ mod tests {
             }
             let journal = journal.sync().await.unwrap();
 
-            // Only the page holding item 0 is cached, so a run of consecutive items is partly
-            // cached. Probing the run, or scattered items with no runs, serves exactly the items
-            // probing each alone serves.
+            // Keep the first page of each blob cached. The longest run can be in any
+            // blob. Its hits, misses and those of the other runs must stay in input order,
+            // including when validation trims an out-of-range suffix.
             cache.clear();
-            assert_eq!(journal.read(0).await.unwrap(), test_digest(0));
-            for positions in [(0..40).collect::<Vec<u64>>(), (0..40).step_by(2).collect()] {
+            for pos in [0, 40, 80] {
+                assert_eq!(journal.read(pos).await.unwrap(), test_digest(pos));
+            }
+            for positions in [
+                (0..40).collect::<Vec<u64>>(),
+                (0..40).step_by(2).collect(),
+                vec![0, 1, 7, 39, 40, 80, 90],
+                vec![0, 40, 41, 55, 79, 80, 90],
+                vec![0, 40, 80, 81, 89, 90],
+            ] {
                 let batched = journal.try_read_many_sync(&positions);
                 let alone: Vec<_> = positions
                     .iter()
@@ -2743,14 +2764,16 @@ mod tests {
             // One page in each of three blobs fits the budget of `prefetch` but not that of
             // `prefetch_dense`, half of Small's 5 pages, which the three blobs share.
             let firsts = [0, 100, 200];
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
             cache.clear();
             let before = counter(&context.encode(), "prefetched_pages");
-            journal.prefetch(&firsts).await;
+            snapshot.prefetch(&firsts).await;
             assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 3);
             cache.clear();
             let before = counter(&context.encode(), "prefetched_pages");
-            journal.prefetch_dense(&firsts).await;
+            snapshot.prefetch_dense(&firsts).await;
             assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 2);
+            drop(snapshot);
 
             journal.destroy().await.unwrap();
         });

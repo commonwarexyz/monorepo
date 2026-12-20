@@ -228,6 +228,8 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 let before = state(&cache);
                 let referenced = cache.is_referenced(&key);
                 assert!(!referenced || before.is_some());
+                let small = matches!(placement(&cache, &key), Some((Location::Small, _)));
+                assert_eq!(cache.can_skip_expect_once(&key), small || referenced);
                 assert_eq!(state(&cache), before);
             }
             Op::GetOrInsertMutExpectedWithPriorKey(key, value) => {

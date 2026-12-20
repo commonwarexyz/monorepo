@@ -528,6 +528,10 @@ impl<B: RBlob> Warm<B> {
     /// read per blob (see [Expectation::warm]), recording each read.
     pub(super) async fn run(self) {
         let expectation = self.expectation;
+        if let [(blob, ranges)] = self.groups.as_slice() {
+            self.metrics.record(expectation.warm(blob, ranges).await);
+            return;
+        }
         let reads = self
             .groups
             .into_iter()
@@ -645,8 +649,8 @@ impl Budget {
         self.exhausted
     }
 
-    /// Keep the ranges (ascending by offset) of `blob` that fit, counting a page shared by
-    /// consecutive ranges once. Once a range does not fit, every later range is skipped.
+    /// Keep the ranges (ascending by offset) of `blob` that fit and cover at least one new
+    /// page. Once a range does not fit, every later range is skipped.
     pub(super) fn admit<B: RBlob>(
         &mut self,
         blob: &Sealed<B>,
@@ -686,16 +690,18 @@ impl Budget {
         let state = self.state(blob);
         let mut admitted = Vec::new();
         let mut skipped = 0;
-        let mut next_page = 0;
+        // Skip ranges already covered by a previous page before computing page numbers.
+        // Many consecutive frames or offsets can share one page.
+        let mut covered = 0;
         for (offset, len) in ranges {
+            let start = offset.max(covered);
             let end = offset.saturating_add(len).min(full_pages_end);
-            if offset >= end {
+            if start >= end {
                 continue;
             }
-            let first = (offset / page_size).max(next_page);
-            let last = (end - 1) / page_size;
-            let pages = (last + 1).saturating_sub(first);
-            next_page = next_page.max(last + 1);
+            let next = end.div_ceil(page_size);
+            let pages = next - start / page_size;
+            covered = next * page_size;
             let fits = usize::try_from(pages)
                 .is_ok_and(|pages| pages <= share.pages && pages <= state.remaining);
             if share.skipping || !fits {
@@ -1253,7 +1259,7 @@ mod tests {
                 (30 * PAGE, 10),
             ];
             let admitted = budget.admit(&view, ranges);
-            assert_eq!(admitted, ranges[..3]);
+            assert_eq!(admitted, [ranges[0], ranges[2]]);
             assert_eq!(budget.state.as_ref().unwrap().remaining, 1);
             assert_eq!(budget.skipped, 3);
             assert!(budget.admit(&view, [(39 * PAGE, 10)]).is_empty());

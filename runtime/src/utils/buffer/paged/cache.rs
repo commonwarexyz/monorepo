@@ -9,7 +9,8 @@
 //! A contiguous read copies the cached prefix first. If the rest fits on one page, it joins
 //! an in-flight read or fetches that page alone. For a longer suffix, consecutive missing pages
 //! share one [Blob::read_at]. Gaps and explicit batches use [Blob::read_many] to fetch only
-//! the pages no reader has claimed, even when a batch contains just one range.
+//! the pages no reader has claimed, even when a batch contains just one range. A warm for
+//! a single read can also use one [Blob::read_at] for a short run of consecutive misses.
 //!
 //! The batch validates and caches each page as it arrives and delivers it to waiting readers.
 //! The read that started the batch receives every page and waits for the batch to end, so a
@@ -168,6 +169,10 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
+/// Limit the buffer a single-page joiner can retain from a coalesced warm. Larger windows
+/// keep their per-page requests so storage can fetch them in parallel.
+const MAX_WARM_READ_BYTES: usize = 256 * 1024;
+
 /// The most pages or slots an eviction examines before it yields the cache's write lock to
 /// waiting threads. This keeps a large prune from blocking readers until it finishes.
 const PAGES_PER_LOCK: usize = 4096;
@@ -248,14 +253,6 @@ struct BatchState {
     error: Option<Error>,
 }
 
-/// The physical reads for a [Batch], in page order.
-enum BatchRequest {
-    /// Consecutive pages of one contiguous read share a single buffer.
-    Contiguous { offset: u64, page_len: usize },
-    /// One range per page, delivered independently.
-    Pages(Vec<(u64, usize)>),
-}
-
 /// An in-flight read of some pages of one blob.
 struct Batch {
     blob_id: u64,
@@ -291,34 +288,42 @@ impl Batch {
         self: Arc<Self>,
         cache: Arc<RwLock<Cache>>,
         blob: Arc<B>,
-        request: BatchRequest,
+        coalesce: bool,
         page_size: NonZeroU16,
         _retire: RetireGuard,
     ) -> Result<(), Error> {
         let result = async {
-            // A contiguous read shares its allocation across the pages it delivers.
-            let physical = match request {
-                BatchRequest::Contiguous { offset, page_len } => {
-                    let len = page_len
-                        .checked_mul(self.pages.len())
-                        .ok_or(Error::OffsetOverflow)?;
-                    let mut buf = blob
-                        .read_at(offset, len, ReadOptions::DONT_CACHE)
-                        .await?
-                        .coalesce()
-                        .freeze();
-                    if buf.len() != len {
-                        return Err(Error::ReadFailed);
-                    }
-                    for (index, &page_num) in self.pages.iter().enumerate() {
-                        let page = validated_page(buf.split_to(page_len), page_num, page_size);
-                        self.publish(&cache, index, page)?;
-                    }
-                    return Ok(());
+            // A contiguous read shares its allocation across pages. Never bridge a
+            // gap left by a cache hit or another read.
+            let size = page_size.widen();
+            let last = self.pages.len() - 1;
+            if coalesce && self.pages[last] - self.pages[0] == Widen::widen(last) {
+                let (offset, page_len) = physical_page(self.pages[0], size)?;
+                let len = page_len
+                    .checked_mul(self.pages.len())
+                    .ok_or(Error::OffsetOverflow)?;
+                let mut buf = blob
+                    .read_at(offset, len, ReadOptions::DONT_CACHE)
+                    .await?
+                    .coalesce()
+                    .freeze();
+                if buf.len() != len {
+                    return Err(Error::ReadFailed);
                 }
-                BatchRequest::Pages(physical) => physical,
-            };
+                for (index, &page_num) in self.pages.iter().enumerate() {
+                    let page = validated_page(buf.split_to(page_len), page_num, page_size);
+                    self.publish(&cache, index, page)?;
+                }
+                return Ok(());
+            }
 
+            // Build the per-page requests outside the cache lock and only for the
+            // pages this batch claimed.
+            let physical = self
+                .pages
+                .iter()
+                .map(|&page| physical_page(page, size))
+                .collect::<Result<Vec<_>, _>>()?;
             // CacheRef keeps its own copy of every page at or above the pruning bound.
             let mut stream = pin!(blob.read_many(&physical, ReadOptions::DONT_CACHE));
             while let Some((index, bufs)) = stream.try_next().await? {
@@ -1121,13 +1126,15 @@ impl CacheRef {
             }
         }
 
-        // Group the waiting pieces by page, which the ranges' offset order keeps adjacent, each
-        // with its page's physical range, computed up front so starting a batch cannot fail.
-        let page_size: u64 = self.page_size.widen();
-        let mut misses = Vec::new();
-        for pieces in waiting.chunk_by_mut(|(a, _, _), (b, _, _)| a == b) {
-            misses.push((physical_page(pieces[0].0, page_size)?, pieces));
-        }
+        // The waiting pieces are in page order. Validate the largest physical offset
+        // before registering any interest in other reads.
+        let Some(&(last, _, _)) = waiting.last() else {
+            return Ok(());
+        };
+        physical_page(last, self.page_size.widen())?;
+        let misses: Vec<_> = waiting
+            .chunk_by_mut(|(a, _, _), (b, _, _)| a == b)
+            .collect();
 
         // Join a source for every page before driving any. Copy pages that became resident, join
         // the fetches and batches other readers have in flight, and read the rest with one batch
@@ -1138,7 +1145,7 @@ impl CacheRef {
             let mut unread = Vec::new();
             let mut cache = self.cache.write();
             cache.batches.unregister_retired();
-            for (i, (physical, pieces)) in misses.into_iter().enumerate() {
+            for (i, pieces) in misses.into_iter().enumerate() {
                 if i > 0 && i % MISSES_PER_LOCK == 0 {
                     RwLockWriteGuard::bump(&mut cache);
                 }
@@ -1162,25 +1169,17 @@ impl CacheRef {
                     });
                     reads[joined].select(index, pieces);
                 } else {
-                    unread.push((physical, pieces));
+                    unread.push(pieces);
                 }
             }
             if !unread.is_empty() {
-                let (physical, pieces): (Vec<_>, Vec<_>) = unread.into_iter().unzip();
-                let pages: Vec<_> = pieces.iter().map(|pieces| pieces[0].0).collect();
+                let pages: Vec<_> = unread.iter().map(|pieces| pieces[0].0).collect();
 
                 // One range can hold several adjacent journal records. Keep a batch's
                 // page requests separate so storage can fetch them in parallel.
-                let last = pages.len() - 1;
-                let request = if coalesce && pages[last] - pages[0] == Widen::widen(last) {
-                    let (offset, page_len) = physical[0];
-                    BatchRequest::Contiguous { offset, page_len }
-                } else {
-                    BatchRequest::Pages(physical)
-                };
                 let (batch, driver) =
-                    self.start_batch(&mut cache, blob, blob_id, pages, request, Cache::cache);
-                reads.push(BatchRead::starting(batch, driver, pieces));
+                    self.start_batch(&mut cache, blob, blob_id, pages, coalesce, Cache::cache);
+                reads.push(BatchRead::starting(batch, driver, unread));
             }
         }
 
@@ -1255,12 +1254,12 @@ impl CacheRef {
     /// this call read from the blob. The count excludes resident pages and pages joined from
     /// another reader's fetch or batch.
     ///
-    /// Pages whose recorded use already gives them an expected entry's survival bound (see
-    /// [cache::Cache::is_referenced]) are found under the read lock and left in place, so a warm
-    /// of such pages never takes the write lock. The others are examined in chunks of
-    /// [MISSES_PER_LOCK], each under one hold of the write lock, like the misses of
-    /// [Self::read_after_misses]. Resident ones are marked as `expectation` selects, without
-    /// recording use.
+    /// Referenced pages and, for a single read, pages in Small already have the protection
+    /// this warm would give them (see [cache::Cache::is_referenced] and
+    /// [cache::Cache::can_skip_expect_once]). A warm of just those pages takes only the read
+    /// lock. The others are examined in chunks of [MISSES_PER_LOCK], each under one hold
+    /// of the write lock, like the misses of [Self::read_after_misses]. Resident ones are
+    /// marked as `expectation` selects, without recording use.
     ///
     /// Pages another reader is fetching, alone or in a batch, are joined rather than read again.
     /// The warm waits on each like any reader, so the read completes even if the reader that
@@ -1285,24 +1284,26 @@ impl CacheRef {
         page_nums: &[u64],
         expectation: Expectation,
     ) -> Result<usize, WarmError> {
-        // Leave referenced pages in place. The rest, by index in `page_nums`, need the write lock.
+        // Only these indices in `page_nums` need the write lock.
         let pending: Vec<usize> = {
             let cache = self.cache.read();
             (0..page_nums.len())
-                .filter(|&i| !cache.cache.is_referenced(&(blob_id, page_nums[i])))
+                .filter(|&i| {
+                    let key = (blob_id, page_nums[i]);
+                    match expectation {
+                        Expectation::Soon => !cache.cache.is_referenced(&key),
+                        Expectation::Once => !cache.cache.can_skip_expect_once(&key),
+                    }
+                })
                 .collect()
         };
-        if pending.is_empty() {
+        let Some(&last) = pending.last() else {
             return Ok(0);
-        }
-
-        // Compute every physical range up front, so starting the batch cannot fail.
-        let page_size: u64 = self.page_size.widen();
-        let physical = pending
-            .iter()
-            .map(|&i| physical_page(page_nums[i], page_size))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|source| WarmError {
+        };
+        // Checking the largest offset covers every pending page, even if a read
+        // in flight supplies one of them.
+        let (_, page_len) =
+            physical_page(page_nums[last], self.page_size.widen()).map_err(|source| WarmError {
                 pages_read: 0,
                 source,
             })?;
@@ -1313,10 +1314,10 @@ impl CacheRef {
         let mut fetches = Vec::new();
         let mut joined: Vec<Subscription> = Vec::new();
         let own = {
-            let mut unread = Vec::new();
+            let mut pages = Vec::new();
             let mut cache = self.cache.write();
             cache.batches.unregister_retired();
-            for (examined, (&i, physical)) in pending.iter().zip(physical).enumerate() {
+            for (examined, i) in pending.into_iter().enumerate() {
                 if examined > 0 && examined % MISSES_PER_LOCK == 0 {
                     RwLockWriteGuard::bump(&mut cache);
                 }
@@ -1341,17 +1342,18 @@ impl CacheRef {
                     });
                     joined[subscription].select(index, i);
                 } else {
-                    unread.push((page_num, physical));
+                    pages.push(page_num);
                 }
             }
-            (!unread.is_empty()).then(|| {
-                let (pages, physical) = unread.into_iter().unzip();
+            (!pages.is_empty()).then(|| {
+                let coalesce = expectation == Expectation::Once
+                    && pages.len().saturating_mul(page_len) <= MAX_WARM_READ_BYTES;
                 let (batch, driver) = self.start_batch(
                     &mut cache,
                     blob,
                     blob_id,
                     pages,
-                    BatchRequest::Pages(physical),
+                    coalesce,
                     expectation.insert(),
                 );
                 (Subscription::starting(batch, driver.clone()), driver)
@@ -1363,6 +1365,9 @@ impl CacheRef {
         // own pages, until it ends. Pages that arrive together are handled under one hold of the
         // write lock.
         let joins = async {
+            if fetches.is_empty() && joined.is_empty() {
+                return Ok(());
+            }
             let fetches = fetches
                 .into_iter()
                 .map(|(page_num, fetch)| async move { Ok((page_num, fetch.wait().await?)) })
@@ -1415,14 +1420,15 @@ impl CacheRef {
     /// Start a batch reading `pages` (non-empty, strictly increasing) of `blob` and
     /// caching each valid page with `insert`. Registers the batch in
     /// `cache`, so readers that miss one of its pages join it, and returns it with its driver,
-    /// which reads nothing until polled.
+    /// which reads nothing until polled. When `coalesce` is set and the pages are
+    /// consecutive, one read supplies all of them.
     fn start_batch<B: Blob>(
         &self,
         cache: &mut Cache,
         blob: &Arc<B>,
         blob_id: u64,
         pages: Vec<u64>,
-        request: BatchRequest,
+        coalesce: bool,
         insert: Insert,
     ) -> (Arc<Batch>, BatchDriver) {
         let batch = Arc::new(Batch::new(blob_id, pages, insert));
@@ -1430,7 +1436,7 @@ impl CacheRef {
         let read = batch.clone().read(
             self.cache.clone(),
             blob.clone(),
-            request,
+            coalesce,
             self.page_size,
             retire,
         );
@@ -4430,6 +4436,180 @@ mod tests {
     }
 
     #[test_traced]
+    fn test_batch_checks_highest_offset_before_starting_reads() {
+        deterministic::Runner::default().start(|_| async move {
+            let (blob, _opens) = GatedBlob::new(1);
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(16));
+            // The last logical page is addressable, but its checksums put it past u64::MAX.
+            let pages = [0, (u64::MAX - 1) / PAGE_SIZE_U64];
+            assert!(matches!(
+                cache.warm(&blob, 0, &pages, Expectation::Once).await,
+                Err(WarmError {
+                    pages_read: 0,
+                    source: Error::OffsetOverflow
+                })
+            ));
+            assert!(matches!(
+                read_first_bytes(&blob, &cache, &pages).await,
+                Err(Error::OffsetOverflow)
+            ));
+            assert!(blob.reads.lock().is_empty());
+            assert_idle(&cache);
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_of_small_pages_takes_only_the_read_lock() {
+        deterministic::Runner::default().start(|context| async move {
+            let blob = checksummed_blob(&context, 2).await;
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(50));
+            let pages = [0, 1];
+            assert_eq!(
+                cache
+                    .warm(&blob, 0, &pages, Expectation::Once)
+                    .await
+                    .unwrap(),
+                2
+            );
+            // Both entries are unreferenced in Small, where a single-use warm leaves them.
+            let held = cache.cache.read();
+            assert!(pages.iter().all(|&p| !held.cache.is_referenced(&(0, p))));
+            assert!(matches!(
+                cache
+                    .warm(&blob, 0, &pages, Expectation::Once)
+                    .now_or_never(),
+                Some(Ok(0))
+            ));
+            drop(held);
+            assert_idle(&cache);
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_coalesces_misses_and_validates_each_page() {
+        deterministic::Runner::default().start(|context| async move {
+            let (recording, recordings) = crate::mocks::RecordingContext::new(context);
+            let blob = checksummed_blob(&recording, 6).await;
+            let physical = PAGE_SIZE_U64 + CHECKSUM_SIZE;
+            blob.write_at(2 * physical, vec![0xff], WriteOptions::default())
+                .await
+                .unwrap();
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(128));
+            let lease = PageLease::new(cache.clone());
+            let view = full_view(&blob, &lease, 6);
+
+            // One read of pages 1..4. A corrupt page doesn't invalidate its neighbors.
+            recordings.clear();
+            assert!(matches!(
+                view.warm_once(&[(PAGE_SIZE_U64, 3 * PAGE_SIZE_U64)]).await,
+                Err(WarmError {
+                    pages_read: 2,
+                    source: Error::InvalidChecksum
+                })
+            ));
+            assert_eq!(recordings.snapshot().reads, [ReadOptions::DONT_CACHE]);
+            assert!(is_cached(&cache, lease.id(), 1));
+            assert!(!is_cached(&cache, lease.id(), 2));
+            assert!(is_cached(&cache, lease.id(), 3));
+
+            // The cached pages split the next request. The batch reads only pages 0, 2 and 4.
+            recordings.clear();
+            assert!(matches!(
+                view.warm_once(&[(0, 5 * PAGE_SIZE_U64)]).await,
+                Err(WarmError {
+                    pages_read: 2,
+                    source: Error::InvalidChecksum
+                })
+            ));
+            assert_eq!(recordings.snapshot().batches, [3]);
+            assert!(is_cached(&cache, lease.id(), 0));
+            assert!(is_cached(&cache, lease.id(), 4));
+
+            // Only the corrupt page is still missing. A single range needs no batch.
+            recordings.clear();
+            let err = view.warm_once(&[(0, 5 * PAGE_SIZE_U64)]).await.unwrap_err();
+            assert_eq!(err.pages_read, 0);
+            assert!(matches!(err.source, Error::InvalidChecksum));
+            let recorded = recordings.snapshot();
+            assert_eq!(recorded.reads, [ReadOptions::DONT_CACHE]);
+            assert!(recorded.batches.is_empty());
+            assert_idle(&cache);
+        });
+    }
+
+    #[test_traced]
+    fn test_short_warm_once_fails_joiners_without_publishing_a_prefix() {
+        deterministic::Runner::default().start(|_| async move {
+            let (started_tx, started_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let blob = Arc::new(ControlledBlob {
+                started: Mutex::new(Some(started_tx)),
+                release: Mutex::new(Some(release_rx)),
+                reads: Arc::new(AtomicUsize::new(0)),
+                result: ControlledBlobResult::Success(full_page(0)),
+            });
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(64));
+            let mut warm = pin!(cache.warm(&blob, 0, &[0, 1], Expectation::Once));
+            assert!(poll!(warm.as_mut()).is_pending());
+            started_rx.await.unwrap();
+            let mut read = pin!(read_first_byte(&blob, &cache, 0));
+            assert!(poll!(read.as_mut()).is_pending());
+
+            // A short read must fail the whole range, even a join on its valid first page.
+            release_tx.send(()).unwrap();
+            assert!(matches!(
+                warm.await,
+                Err(WarmError {
+                    pages_read: 0,
+                    source: Error::ReadFailed
+                })
+            ));
+            assert!(matches!(read.await, Err(Error::ReadFailed)));
+            assert_eq!(blob.reads.load(Ordering::Relaxed), 1);
+            assert!(!is_cached(&cache, 0, 0));
+            assert_idle(&cache);
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_does_not_count_a_racing_fill_as_a_hit() {
+        deterministic::Runner::default().start(|_| async move {
+            let (blob, mut opens) = GatedBlob::new(3);
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(20));
+            let mut warm = pin!(cache.warm(&blob, 0, &[2], Expectation::Once));
+            assert!(poll!(warm.as_mut()).is_pending());
+
+            // A competing read fills Small with pages 0 and 1 and puts page 2 in Main.
+            for page in 0..3 {
+                cache.cache(
+                    0,
+                    &vec![page as u8; PAGE_SIZE.widen()],
+                    page * PAGE_SIZE_U64,
+                );
+            }
+            open(&mut opens);
+            assert_eq!(warm.await.unwrap(), 1);
+            assert!(!cache.cache.read().cache.is_referenced(&(0, 2)));
+            assert!(is_cached(&cache, 0, 2));
+            assert_idle(&cache);
+        });
+    }
+
+    #[test_traced]
+    fn test_warm_once_keeps_large_reads_separate() {
+        deterministic::Runner::default().start(|context| async move {
+            let (recording, recordings) = crate::mocks::RecordingContext::new(context);
+            let count = MAX_WARM_READ_BYTES / (PAGE_SIZE_U64 + CHECKSUM_SIZE) as usize + 1;
+            let blob = checksummed_blob(&recording, count as u64).await;
+            let lease = PageLease::new(CacheRef::new(PAGE_SIZE, NZUsize!(20 * count)));
+            let view = full_view(&blob, &lease, count as u64);
+            recordings.clear();
+            assert_eq!(view.warm_once(&[(0, u64::MAX)]).await.unwrap(), count);
+            assert_eq!(recordings.snapshot().batches, [count]);
+        });
+    }
+
+    #[test_traced]
     fn test_warm_once_admits_pages_like_demand_misses() {
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
@@ -4962,15 +5142,17 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_read_joining_dropped_warm_completes_it() {
+    #[rstest]
+    #[case::batch(Expectation::Soon)]
+    #[case::contiguous(Expectation::Once)]
+    fn test_read_joining_dropped_warm_completes_it(#[case] expectation: Expectation) {
         let executor = deterministic::Runner::default();
         executor.start(|_| async move {
             let (blob, mut opens) = GatedBlob::new(2);
             let cache_ref = CacheRef::new(PAGE_SIZE, NZUsize!(16));
 
             // A warm of both pages blocks in its read, and a read of page 1 joins it.
-            let mut warm = Box::pin(cache_ref.warm(&blob, 0, &[0, 1], Expectation::Soon));
+            let mut warm = Box::pin(cache_ref.warm(&blob, 0, &[0, 1], expectation));
             assert!(poll!(warm.as_mut()).is_pending());
             let mut read = pin!(read_first_byte(&blob, &cache_ref, 1));
             assert!(poll!(read.as_mut()).is_pending());

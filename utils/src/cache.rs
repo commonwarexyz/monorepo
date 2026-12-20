@@ -486,6 +486,16 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             .is_some_and(|slot| self.slots[slot].state.is_referenced())
     }
 
+    /// Returns whether `key` is resident and a caller can skip [Self::expect_once],
+    /// without recording use or requiring exclusive access. A Small entry would stay in
+    /// place. A referenced Main entry already survives the next sweep past it.
+    pub fn can_skip_expect_once(&self, key: &K) -> bool {
+        self.find_slot(key).is_some_and(|slot| {
+            self.slots[slot].state.is_referenced()
+                || self.topology[slot].has_location(Location::Small)
+        })
+    }
+
     /// Removes `key`, returning whether it was present.
     ///
     /// The slot and its allocation are retained for reuse, so the value is not
@@ -1672,6 +1682,12 @@ mod tests {
         assert!(cache.is_referenced(&15));
         assert!(!cache.is_referenced(&50));
         assert!(!cache.is_referenced(&5000));
+
+        // Only a single-use warm can also skip an unreferenced Small entry.
+        assert!(cache.can_skip_expect_once(&15));
+        assert!(!cache.can_skip_expect_once(&50));
+        assert!(!cache.can_skip_expect_once(&5000));
+        assert!(cache.can_skip_expect_once(&2));
 
         // A Small resident counts once a hit outside the correlation window earns its promotion.
         assert!(!cache.is_referenced(&2));
