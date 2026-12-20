@@ -244,6 +244,13 @@ stability_scope!(BETA {
         Io(Arc<IoError>),
     }
 
+    impl Error {
+        /// A closed resource or an aborted wait can leave the operation's outcome unknown.
+        pub const fn is_closed_or_aborted(&self) -> bool {
+            matches!(self, Self::Closed | Self::Aborted)
+        }
+    }
+
     impl From<IoError> for Error {
         fn from(err: IoError) -> Self {
             Self::Io(Arc::new(err))
@@ -1421,6 +1428,15 @@ mod tests {
         task::{Context as TContext, Poll, Waker},
     };
     use utils::reschedule;
+
+    #[test]
+    fn test_closed_or_aborted() {
+        assert!(Error::Closed.is_closed_or_aborted());
+        assert!(Error::Aborted.is_closed_or_aborted());
+        assert!(!Error::Exited.is_closed_or_aborted());
+        assert!(!Error::Timeout.is_closed_or_aborted());
+        assert!(!Error::WriteFailed.is_closed_or_aborted());
+    }
 
     #[test]
     fn test_blob_version() {

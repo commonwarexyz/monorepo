@@ -1,7 +1,7 @@
 //! The roster plan determines who signs. Marshal determines when each engine starts.
 
-use super::{Block, NAMESPACE, SYNC_BATCH_SIZE, SingleDbEngine};
-use crate::{simulate::engine::ChannelPair, stateful::db::SyncEngineConfig};
+use super::{Block, NAMESPACE, SYNC_CONFIG, SingleDbEngine};
+use crate::simulate::engine::ChannelPair;
 use commonware_actor::Feedback;
 use commonware_codec::Read;
 use commonware_consensus::{
@@ -28,7 +28,7 @@ use commonware_p2p::{
 };
 use commonware_runtime::{Clock as _, Handle, IoBuf, Supervisor as _, deterministic::Context};
 use commonware_utils::{
-    Acknowledgement, NZU64, NZUsize, TryCollect,
+    Acknowledgement, NZU64, TryCollect,
     acknowledgement::Exact,
     channel::mpsc,
     ordered::{BiMap, Set},
@@ -126,11 +126,7 @@ impl SingleDbEngine<EpochProvider> {
             providers,
             epochs: Some(nodes),
             enable_state_sync: true,
-            sync_config: SyncEngineConfig {
-                fetch_batch_size: SYNC_BATCH_SIZE,
-                apply_batch_size: NZU64!(64),
-                max_outstanding_requests: NZUsize!(8),
-            },
+            initial_sync_config: SYNC_CONFIG,
             retained_marshal_blocks: 256,
             elector: RoundRobin::default(),
         }

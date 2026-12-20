@@ -5,7 +5,7 @@ use crate::{
     authenticated::{channels, data::EncodedData, stream::test_upgrader},
 };
 use commonware_codec::{Encode, varint::UInt};
-use commonware_cryptography::{ChaCha20Poly1305, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, ed25519};
 use commonware_macros::select;
 use commonware_runtime::{
     Clock, Error, Handle, IoBuf, IoBufs, Listener as _, ListenerOf, Metrics, Network as _,
@@ -97,7 +97,11 @@ fn upgrader(signer: ed25519::PrivateKey) -> SakeCups<ed25519::PublicKey, ChaCha2
 
 /// Use the same handshake and framing versions on both ends of the connection.
 fn suite() -> SakeCupsSuite {
-    SakeCupsSuite::keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+    SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
+        sake::X25519,
+        sake::Legacy::V1,
+        cups::Version::V1,
+    )
 }
 
 /// Match each payload to its authenticated sender and record only probes from the chosen phase.
