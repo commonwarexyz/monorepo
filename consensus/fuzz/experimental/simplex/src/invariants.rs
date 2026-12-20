@@ -160,6 +160,301 @@ pub fn check_at_stops<P, E, L>(
     );
 }
 
+/// A finalization that a driver builds before the run and hands to every
+/// honest engine as its `Floor::Finalized`: no engine of the run proposed,
+/// verified, certified or voted for it, and no nullification of the views its
+/// parent skips exists in the run. A floor that the run itself finalized (a
+/// late joiner's) is not an anchor: its history is in the run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloorAnchor {
+    /// The finalized proposal.
+    pub proposal: Proposal<Sha256Digest>,
+}
+
+impl FloorAnchor {
+    /// The anchor's view.
+    pub fn view(&self) -> u64 {
+        self.proposal.round.view().get()
+    }
+
+    /// Whether the proposal `(view, payload, parent)` is the anchor's.
+    fn matches(&self, view: u64, payload: &Sha256Digest, parent: u64) -> bool {
+        view == self.view()
+            && *payload == self.proposal.payload
+            && parent == self.proposal.parent.get()
+    }
+}
+
+/// [`check`] over the recording reporters of a run whose honest engines all
+/// started from the finalized floor `anchor` (see [`FloorAnchor`]); with `None`
+/// it is [`check`] itself. The anchor is exempt from exactly three checks,
+/// each for that one proposal only: the nullification coverage of its
+/// parent's gap (finalization_ancestry), the notarization that backs a
+/// finalization (finalization_requires_notarization, both forms), and the
+/// certification that backs a finalization certificate
+/// (finalization_certificate_quorum_certified). Every other finalization,
+/// including a conflicting one at the anchor's view, is judged as in [`check`].
+/// `stops` are stop points as in [`check_at_stops`] (none: `&[]`), such as a
+/// restart, so the audit checks a later event can reverse also judge the log
+/// prefix each one ends.
+pub fn check_with_floor<P, E, L>(
+    configuration: Configuration,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    reporters: &[RecordingReporter<E, P::Scheme, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+    anchor: Option<&FloorAnchor>,
+) where
+    P: Simplex,
+    E: CryptoRng,
+    P::Scheme: Scheme<Sha256Digest>,
+    L: Elector<P::Scheme>,
+{
+    let audited = audited_lookahead(reporters);
+    debug_assert_eq!(
+        effective_lookahead(term_length, optimistic_views),
+        audited,
+        "supplied optimistic lookahead disagrees with the audited electors"
+    );
+    check_fuzz_invariants_at_from(anchor, term_length, reporters, stops);
+    check_basic_invariants_from::<P>(
+        anchor,
+        configuration,
+        term_length,
+        audited,
+        extract(summaries(reporters), configuration.n as usize),
+    );
+}
+
+/// [`check_recorded_vote_invariants_with_observers`] for a run whose honest
+/// engines all started from the finalized floor `anchor` (see
+/// [`FloorAnchor`]); with `None` it is that check itself. The anchor's signers
+/// signed it before the run, so its certificate carries no implicit finalize
+/// votes of the run, and no certificate at its view needs entry evidence
+/// (certificate progression starts there). Every vote and every other
+/// certificate is judged as there.
+#[allow(clippy::too_many_arguments)]
+pub fn check_recorded_vote_invariants_with_floor<E, S, L>(
+    byzantine: &HashSet<usize>,
+    elector: L,
+    epoch: Epoch,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    handoff: Handoff<()>,
+    recorders: &[RecordingReporter<E, S, L, Sha256Digest>],
+    observers: &[Reporter<E, S, L, Sha256Digest>],
+    anchor: Option<&FloorAnchor>,
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let mut reporters = summaries(recorders);
+    reporters.extend(observers.iter().cloned());
+    check_vote_invariants_with_byzantine_from(
+        anchor,
+        byzantine,
+        elector,
+        epoch,
+        term_length,
+        optimistic_views,
+        handoff,
+        &reporters,
+    );
+    check_correct_exact_proposals(recorders, byzantine);
+    check_no_honest_accusations(recorders, byzantine, &HashSet::new());
+}
+
+/// The start of the failure message of an own vote at or below a floor
+/// ([`check_floor_invariants`]).
+pub const FLOOR_NO_BELOW_VOTE: &str = "FLOOR-NO-BELOW-VOTE violated";
+
+/// The start of the failure message of an application request at or below a
+/// floor ([`check_floor_invariants`]).
+pub const FLOOR_NO_BELOW_CONTEXT: &str = "FLOOR-NO-BELOW-CONTEXT violated";
+
+/// The start of the failure message of an application context whose parent
+/// lies below a floor ([`check_floor_invariants`]).
+pub const FLOOR_NO_BELOW_PARENT: &str = "FLOOR-NO-BELOW-PARENT violated";
+
+/// The start of the failure message of a certificate that conflicts with a
+/// floor ([`check_floor_invariants`]).
+pub const FLOOR_NO_CONFLICTING_FLOOR: &str = "FLOOR-NO-CONFLICTING-FLOOR violated";
+
+/// The start of the failure message of a journal that lost a floor
+/// ([`check_floor_journal_persisted`]).
+pub const FLOOR_JOURNAL_PERSISTED: &str = "FLOOR-JOURNAL-PERSISTED violated";
+
+/// Invariants of engines started from a finalized floor, `floor` the floor's
+/// finalized proposal at view `f`:
+///
+/// - FLOOR-NO-BELOW-VOTE: no log of `floored` (every incarnation of an engine
+///   started from the floor) holds an own notarize, nullify or finalize vote
+///   at a view at or below `f`.
+/// - FLOOR-NO-BELOW-CONTEXT: no log of `floored` holds a prepare, propose,
+///   verify or certify request for a round at or below `f`.
+/// - FLOOR-NO-BELOW-PARENT: every prepare, propose and verify request in a log
+///   of `floored` names a parent at or above `f`.
+/// - FLOOR-NO-CONFLICTING-FLOOR: no reporter of `honest` (every honest
+///   engine) retains a finalization at `f` other than `floor`; with
+///   `cold_start` (every honest engine started from the floor) none retains a
+///   notarization or nullification at or below `f`, nor a finalization below
+///   `f`.
+///
+/// Only valid activities are judged.
+///
+/// Source: the engine configuration's `Floor` documentation: an engine started
+/// from a finalized floor starts at the view after it, and a later start over
+/// the same storage resumes from the highest floor or finalization recorded
+/// there even when configured with a lower floor. Below its floor an engine
+/// therefore never votes, and the floor is final, so its application is asked
+/// about nothing at or below it and every chain it extends passes through it.
+/// Under `cold_start` no honest participant ever signs at or below `f`, and a
+/// valid certificate needs a quorum, more signers than the Byzantine
+/// participants of a configuration that can finalize.
+pub fn check_floor_invariants<E, S, L>(
+    floor: &Proposal<Sha256Digest>,
+    floored: &[RecordingReporter<E, S, L, Sha256Digest>],
+    honest: &[RecordingReporter<E, S, L, Sha256Digest>],
+    cold_start: bool,
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
+    let f = floor.round.view();
+    for reporter in floored {
+        let audit = reporter.audit();
+        let observer = audit.observer();
+        let participants = &reporter.inner().participants;
+        let me = participants
+            .index(observer)
+            .expect("fuzz reporter observer must be a participant");
+        let observer_bytes = observer.as_ref().to_vec();
+        for recorded in audit.events() {
+            let generation = recorded.generation;
+            match &recorded.event {
+                Event::Activity {
+                    valid: true,
+                    activity,
+                } => {
+                    let (kind, view) = match activity {
+                        Activity::Notarize(vote) if vote.signer() == me => {
+                            ("notarize", vote.proposal.round.view())
+                        }
+                        Activity::Nullify(vote) if vote.signer() == me => {
+                            ("nullify", vote.round.view())
+                        }
+                        Activity::Finalize(vote) if vote.signer() == me => {
+                            ("finalize", vote.proposal.round.view())
+                        }
+                        _ => continue,
+                    };
+                    assert!(
+                        view > f,
+                        "{FLOOR_NO_BELOW_VOTE}: observer {observer_bytes:?} (generation {generation}) cast an own {kind} vote in view {view} at or below its floor {f}"
+                    );
+                }
+                Event::Activity { valid: false, .. } => {}
+                Event::Automaton(event) => {
+                    let (kind, round, parent) = match event {
+                        AutomatonEvent::PrepareRequested { context } => {
+                            ("prepare", context.round, Some(context.parent.0))
+                        }
+                        AutomatonEvent::ProposeRequested { context } => {
+                            ("propose", context.round, Some(context.parent.0))
+                        }
+                        AutomatonEvent::VerifyRequested { context, .. } => {
+                            ("verify", context.round, Some(context.parent.0))
+                        }
+                        AutomatonEvent::CertifyRequested { round, .. } => ("certify", *round, None),
+                        _ => continue,
+                    };
+                    assert!(
+                        round.view() > f,
+                        "{FLOOR_NO_BELOW_CONTEXT}: observer {observer_bytes:?} (generation {generation}) requested {kind} in round {round:?} at or below its floor {f}"
+                    );
+                    if let Some(parent) = parent {
+                        assert!(
+                            parent >= f,
+                            "{FLOOR_NO_BELOW_PARENT}: observer {observer_bytes:?} (generation {generation}) requested {kind} in round {round:?} on parent view {parent} below its floor {f}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    for (index, reporter) in honest.iter().enumerate() {
+        let inner = reporter.inner();
+        let finalizations: BTreeMap<View, Proposal<Sha256Digest>> = inner
+            .finalizations
+            .lock()
+            .iter()
+            .map(|(view, (finalization, _))| (*view, finalization.proposal.clone()))
+            .collect();
+        for (view, proposal) in finalizations.range(..=f) {
+            if *view == f {
+                assert!(
+                    proposal == floor,
+                    "{FLOOR_NO_CONFLICTING_FLOOR}: reporter {index} retains finalization {proposal:?} at the floor view {f}, not the floor {floor:?}"
+                );
+            } else if cold_start {
+                panic!(
+                    "{FLOOR_NO_CONFLICTING_FLOOR}: reporter {index} retains finalization {proposal:?} below the floor view {f}"
+                );
+            }
+        }
+        if !cold_start {
+            continue;
+        }
+        if let Some((view, notarization)) = inner
+            .notarizations
+            .lock()
+            .iter()
+            .filter(|(view, _)| **view <= f)
+            .min_by_key(|(view, _)| **view)
+        {
+            panic!(
+                "{FLOOR_NO_CONFLICTING_FLOOR}: reporter {index} retains notarization {:?} in view {view} at or below the floor view {f}",
+                notarization.proposal
+            );
+        }
+        if let Some(view) = inner
+            .nullifications
+            .lock()
+            .keys()
+            .filter(|view| **view <= f)
+            .min()
+        {
+            panic!(
+                "{FLOOR_NO_CONFLICTING_FLOOR}: reporter {index} retains a nullification in view {view} at or below the floor view {f}"
+            );
+        }
+    }
+}
+
+/// Invariant: floor_journal_persisted
+/// The voter journal of validator `me`, read after a crash of an engine that
+/// started from a finalized floor at view `floor`, holds a finalization at or
+/// above `floor`, so a later start over it with a lower floor resumes from
+/// there. Panics with `FLOOR-JOURNAL-PERSISTED violated: ...` otherwise.
+///
+/// Source: the voter journals its floor finalization at startup unless the
+/// journal already holds one at or above it (the engine configuration's
+/// `Floor` documentation).
+pub fn check_floor_journal_persisted<N: std::fmt::Debug>(
+    me: &N,
+    floor: View,
+    journaled: &JournaledVotes,
+) {
+    assert!(
+        journaled.max_finalized.is_some_and(|view| view >= floor),
+        "{FLOOR_JOURNAL_PERSISTED}: validator {me:?} started from floor {floor} but its journal's highest finalization is {:?}",
+        journaled.max_finalized
+    );
+}
+
 // Intentionally restates View::covers with independent integer arithmetic:
 // the fuzz oracle must not delegate to the production term predicates
 // (same_term, term_start) or a bug in them could hide from the fuzzer.
@@ -386,6 +681,22 @@ fn check_basic_invariants<P: Simplex>(
     optimistic_views: ViewDelta,
     replicas: Vec<ReplicaState>,
 ) {
+    check_basic_invariants_from::<P>(None, configuration, term_length, optimistic_views, replicas);
+}
+
+/// [`check_basic_invariants`] for a run whose honest engines all started from
+/// the finalized floor `anchor` (see [`FloorAnchor`]), or from genesis when it
+/// is `None`.
+fn check_basic_invariants_from<P: Simplex>(
+    anchor: Option<&FloorAnchor>,
+    configuration: Configuration,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    replicas: Vec<ReplicaState>,
+) {
+    let anchored = |view: u64, payload: &Sha256Digest, parent: u64| {
+        anchor.is_some_and(|anchor| anchor.matches(view, payload, parent))
+    };
     let optimistic_views = effective_lookahead(term_length, optimistic_views);
     let threshold = bounds::quorum(configuration.n) as usize;
 
@@ -438,6 +749,15 @@ fn check_basic_invariants<P: Simplex>(
                 finalizations.iter().map(|(&view, d)| (view, d.parent))
             })
             .collect();
+        // The view of the floor anchor, when some replica finalized exactly it
+        // (agreement above makes every finalization at that view the same).
+        let anchor_view = anchor.map(FloorAnchor::view).filter(|&view| {
+            replicas.iter().any(|(_, _, finalizations)| {
+                finalizations
+                    .get(&view)
+                    .is_some_and(|d| anchored(view, &d.payload, d.parent))
+            })
+        });
         // Views any replica nullified. Taking the union across replicas is
         // deliberately permissive: a skip is accepted when the nullification
         // that justifies it was observed anywhere, not necessarily by the
@@ -472,6 +792,11 @@ fn check_basic_invariants<P: Simplex>(
                     view,
                     "Invariant violation: intra-term view {view} finalized with non-immediate parent {parent}",
                 );
+                continue;
+            }
+            // The floor anchor's gap lies below every honest engine's start,
+            // so the run holds no nullification for it.
+            if anchor_view == Some(view) {
                 continue;
             }
             // A nullification abandons its own view and the rest of that
@@ -572,7 +897,8 @@ fn check_basic_invariants<P: Simplex>(
         for (_, _, finalizations) in replicas.iter() {
             for (&v, d) in finalizations.iter() {
                 assert!(
-                    notarized.contains(&(v, d.payload, d.parent)),
+                    notarized.contains(&(v, d.payload, d.parent))
+                        || anchored(v, &d.payload, d.parent),
                     "Invariant violation: finalization without notarization: view {v}, payload={:?}, parent={}",
                     d.payload,
                     d.parent
@@ -720,7 +1046,7 @@ fn check_basic_invariants<P: Simplex>(
     for (&view, &(idx, proposal)) in finalized_by_view.iter() {
         let notarized_proposal = notarized_by_view.get(&view).map(|&(_, p)| p);
         assert!(
-            notarized_proposal == Some(proposal),
+            notarized_proposal == Some(proposal) || anchored(view, &proposal.1, proposal.0),
             "Invariant violation: finalization without notarization in view {view}: replica {idx} finalized {proposal:?} but notarized is {notarized_proposal:?}"
         );
     }
@@ -1175,9 +1501,11 @@ where
 
 /// Invariant: reported_votes_durable
 ///
-/// `reporter` holds what an engine with a `Floor::Genesis` start reported (it may span several
-/// incarnations on the same storage); `journaled` is that engine's voter journal read after a
-/// crash. The own votes of `me` (notarize, nullify, finalize), every notarization,
+/// `reporter` holds what an engine reported (it may span several incarnations on the same
+/// storage); `journaled` is that engine's voter journal read after a crash. An engine started
+/// from a finalized floor reports the floor before its journal holds it (the voter journals the
+/// floor after replay), so it is judged only after its startup completed. The own votes of
+/// `me` (notarize, nullify, finalize), every notarization,
 /// nullification and finalization certificate, and every successful certification in `reporter`
 /// are judged by [`check_reported_durable`]:
 /// nothing reported passes; something reported with an empty journal panics; every vote,
@@ -1952,6 +2280,36 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_vote_invariants_with_byzantine_from(
+        None,
+        byzantine,
+        elector,
+        epoch,
+        term_length,
+        optimistic_views,
+        handoff,
+        reporters,
+    );
+}
+
+/// [`check_vote_invariants_with_byzantine`] for a run whose honest engines all
+/// started from the finalized floor `anchor` (see [`FloorAnchor`]), or from
+/// genesis when it is `None`.
+#[allow(clippy::too_many_arguments)]
+fn check_vote_invariants_with_byzantine_from<E, S, L>(
+    anchor: Option<&FloorAnchor>,
+    byzantine: &HashSet<usize>,
+    elector: L,
+    epoch: Epoch,
+    term_length: TermLength,
+    optimistic_views: ViewDelta,
+    handoff: Handoff<()>,
+    reporters: &[Reporter<E, S, L, Sha256Digest>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     let optimistic_views = effective_lookahead(term_length, optimistic_views);
 
     // Invariant: certificate_derived_leader_agreement
@@ -2083,7 +2441,9 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
         }
     }
     for &view in &certified_views {
-        if view <= 1 {
+        // The floor anchor's view is entered from below every honest
+        // engine's start: its finalization is where the run begins.
+        if view <= 1 || anchor.is_some_and(|anchor| anchor.view() == view) {
             continue;
         }
         let floor = optimistic_issuance_floor(view, term_length, optimistic_views)
@@ -2349,6 +2709,11 @@ fn check_vote_invariants_with_byzantine<E, S, L>(
                 .entry(view)
                 .or_default()
                 .insert(payload);
+            // The floor anchor's signers signed it before the run: their
+            // finalize votes are not votes cast in it.
+            if anchor.is_some_and(|anchor| anchor.proposal == finalization.proposal) {
+                continue;
+            }
             let Some(signers) = get_signers::<S>(&finalization.certificate, max_participants)
             else {
                 continue;
@@ -2725,6 +3090,22 @@ fn check_fuzz_invariants_at<E, S, L>(
     S: Scheme<Sha256Digest>,
     L: Elector<S>,
 {
+    check_fuzz_invariants_at_from(None, term_length, reporters, stops);
+}
+
+/// [`check_fuzz_invariants_at`] for a run whose honest engines all started from
+/// the finalized floor `anchor` (see [`FloorAnchor`]), or from genesis when it
+/// is `None`.
+fn check_fuzz_invariants_at_from<E, S, L>(
+    anchor: Option<&FloorAnchor>,
+    term_length: TermLength,
+    reporters: &[RecordingReporter<E, S, L, Sha256Digest>],
+    stops: &[Vec<usize>],
+) where
+    E: CryptoRng,
+    S: Scheme<Sha256Digest>,
+    L: Elector<S>,
+{
     type ApplicationProposal = (Round, (View, Sha256Digest), Sha256Digest);
     // Each certificate and each piece of evidence maps to the first stop point
     // whose log prefix holds it.
@@ -2840,11 +3221,13 @@ fn check_fuzz_invariants_at<E, S, L>(
         // v with parent p, it must already have observed a nullification
         // covering every discarded view in (p, v): one nullification covers
         // its own view through the end of its term, and the covering
-        // certificate may sit at the notarized parent itself. The dedicated
-        // audit targets start from Floor::Genesis, so the covering
-        // certificates must appear in their retained history. A future
-        // non-genesis audit target must record its floor and begin the
-        // required range above that floor.
+        // certificate may sit at the notarized parent itself. An engine
+        // started from genesis retains every covering certificate. An engine
+        // started from a finalized floor never notarizes a proposal whose
+        // parent lies below its floor (FLOOR-NO-BELOW-PARENT in
+        // `check_floor_invariants`), so every discarded view lies above the
+        // floor, where the engine runs, and its covering certificate is in the
+        // retained history too.
         //
         // Invariant: intra_term_proposals_never_skip
         // (local-vote form) A proposal at a view other than its term start
@@ -3844,6 +4227,11 @@ fn check_fuzz_invariants_at<E, S, L>(
         let threshold =
             (bounds::quorum(n as u32) as usize).saturating_sub(n.saturating_sub(reporters.len()));
         for ((proposal, signers), &step) in &finalization_backing {
+            // No engine certified the floor anchor: it was finalized before
+            // the run.
+            if anchor.is_some_and(|anchor| &anchor.proposal == proposal) {
+                continue;
+            }
             let key = (proposal.round, proposal.payload);
             let holds = |evidence: &BTreeMap<(Round, Sha256Digest), usize>| {
                 evidence.get(&key).is_some_and(|&held| held <= step)
@@ -10680,5 +11068,362 @@ mod tests {
             },
         );
         check_one_time_slots::<SimplexWotsC>(&logs);
+    }
+
+    /// The floor anchor of the floor tests: view 6, the start of the second
+    /// five-view term, whose parent 2 skips views 3 to 5.
+    fn floor_anchor() -> FloorAnchor {
+        FloorAnchor {
+            proposal: proposal(6, 2, 0xA),
+        }
+    }
+
+    const FLOOR_TERM: TermLength = TermLength::new(NZU32!(5));
+
+    #[test]
+    fn floor_anchor_is_exempt_from_basic_coverage_and_backing() {
+        let r = replica(
+            views(vec![(7, notarization(6, 0xB))]),
+            views(vec![]),
+            views(vec![(6, finalization(2, 0xA)), (7, finalization(6, 0xB))]),
+        );
+        check_basic_invariants_from::<SimplexCertificateMockAttributable>(
+            Some(&floor_anchor()),
+            N4F1C3,
+            FLOOR_TERM,
+            ViewDelta::zero(),
+            vec![r],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "view 6 finalized over view 3 (parent 2) with no nullification")]
+    fn floor_anchor_without_the_anchor_needs_coverage() {
+        let r = replica(
+            views(vec![(6, notarization(2, 0xA))]),
+            views(vec![]),
+            views(vec![(6, finalization(2, 0xA))]),
+        );
+        check_basic_invariants_from::<SimplexCertificateMockAttributable>(
+            None,
+            N4F1C3,
+            FLOOR_TERM,
+            ViewDelta::zero(),
+            vec![r],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "view 6 finalized over view 3 (parent 2) with no nullification")]
+    fn another_proposal_at_the_anchor_view_is_not_exempt() {
+        let r = replica(
+            views(vec![(6, notarization(2, 0xB))]),
+            views(vec![]),
+            views(vec![(6, finalization(2, 0xB))]),
+        );
+        check_basic_invariants_from::<SimplexCertificateMockAttributable>(
+            Some(&floor_anchor()),
+            N4F1C3,
+            FLOOR_TERM,
+            ViewDelta::zero(),
+            vec![r],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "finalization without notarization: view 7")]
+    fn a_finalization_above_the_anchor_still_needs_its_notarization() {
+        let r = replica(
+            views(vec![]),
+            views(vec![]),
+            views(vec![(6, finalization(2, 0xA)), (7, finalization(6, 0xB))]),
+        );
+        check_basic_invariants_from::<SimplexCertificateMockAttributable>(
+            Some(&floor_anchor()),
+            N4F1C3,
+            FLOOR_TERM,
+            ViewDelta::zero(),
+            vec![r],
+        );
+    }
+
+    /// A finalization of `proposal(view, parent, payload)` by signers 0 to 2 of
+    /// the attributable base, whose certificates carry their signers.
+    fn attributable_finalization(
+        schemes: &[AttributableScheme],
+        view: u64,
+        parent: u64,
+        payload: u8,
+    ) -> SimplexFinalization<AttributableScheme, Sha256Digest> {
+        let votes: Vec<_> = [0, 1, 2]
+            .iter()
+            .map(|&signer| {
+                Finalize::sign(&schemes[signer], proposal(view, parent, payload)).unwrap()
+            })
+            .collect();
+        SimplexFinalization::from_finalizes(&schemes[0], non_empty![@&votes], &Sequential).unwrap()
+    }
+
+    /// A summary reporter of the attributable base holding the anchor's
+    /// finalization; with `history`, views 1 to 5 are certified as well, so
+    /// the anchor's view has entry evidence.
+    fn anchored_vote_reporter(
+        history: bool,
+    ) -> (
+        Reporter<TestRng, AttributableScheme, RoundRobin, Sha256Digest>,
+        Vec<AttributableScheme>,
+    ) {
+        let (participants, schemes) = attributable_vote_fixture();
+        let mut reporter = Reporter::new(
+            test_rng(),
+            ReporterConfig {
+                participants: Set::try_from(participants).expect("unique keys"),
+                scheme: schemes[0].clone(),
+                elector: RoundRobin::default(),
+            },
+        );
+        if history {
+            reporter.certified.lock().extend((1..=5).map(View::new));
+        }
+        reporter.report(Activity::Finalization(attributable_finalization(
+            &schemes, 6, 2, 0xA,
+        )));
+        (reporter, schemes)
+    }
+
+    /// The vote checks over `reporter`, whose round-robin elector has terms of
+    /// one view, so every view may skip.
+    fn check_anchored_votes(
+        anchor: Option<&FloorAnchor>,
+        reporter: Reporter<TestRng, AttributableScheme, RoundRobin, Sha256Digest>,
+    ) {
+        check_vote_invariants_with_byzantine_from(
+            anchor,
+            &HashSet::new(),
+            RoundRobin::default(),
+            Epoch::new(0),
+            TermLength::ONE,
+            ViewDelta::zero(),
+            Handoff::Wait,
+            &[reporter],
+        );
+    }
+
+    #[test]
+    fn floor_anchor_is_exempt_from_entry_and_implicit_vote_checks() {
+        let (reporter, _) = anchored_vote_reporter(false);
+        check_anchored_votes(Some(&floor_anchor()), reporter);
+    }
+
+    #[test]
+    #[should_panic(expected = "certificate progression reaches view 6")]
+    fn the_anchor_certificate_without_the_anchor_needs_entry() {
+        let (reporter, _) = anchored_vote_reporter(false);
+        check_anchored_votes(None, reporter);
+    }
+
+    #[test]
+    #[should_panic(expected = "finalize vote without notarization in view 6")]
+    fn the_anchor_signers_without_the_anchor_need_a_notarization() {
+        let (reporter, _) = anchored_vote_reporter(true);
+        check_anchored_votes(None, reporter);
+    }
+
+    #[test]
+    #[should_panic(expected = "finalize vote without notarization in view 7")]
+    fn a_finalization_certificate_above_the_anchor_is_judged() {
+        let (mut reporter, schemes) = anchored_vote_reporter(false);
+        reporter.report(Activity::Finalization(attributable_finalization(
+            &schemes, 7, 6, 0xB,
+        )));
+        check_anchored_votes(Some(&floor_anchor()), reporter);
+    }
+
+    /// Recording reporters of the correct participants 1 to 3, the first of
+    /// which retains the anchor's finalization.
+    fn anchored_audit_reporters() -> Vec<AuditReporter> {
+        let (participants, schemes) = vote_fixture();
+        let mut reporters: Vec<_> = (1..4)
+            .map(|observer| term_audit_reporter(observer, &participants, &schemes, FLOOR_TERM))
+            .collect();
+        reporters[0].report(Activity::Finalization(finalization_activity_from(
+            &schemes,
+            &[1, 2, 3],
+            6,
+            2,
+            0xA,
+        )));
+        reporters
+    }
+
+    #[test]
+    fn floor_anchor_is_exempt_from_certification_backing() {
+        check_fuzz_invariants_at_from(
+            Some(&floor_anchor()),
+            FLOOR_TERM,
+            &anchored_audit_reporters(),
+            &[],
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "finalization certificate lacks quorum certification backing")]
+    fn the_anchor_finalization_without_the_anchor_needs_backing() {
+        check_fuzz_invariants_at_from(None, FLOOR_TERM, &anchored_audit_reporters(), &[]);
+    }
+
+    /// A recording reporter of participant 1 that retains the anchor's
+    /// finalization, with the fixture's schemes and participants.
+    fn floored_reporter() -> (AuditReporter, Vec<Ed25519PublicKey>, Vec<MockScheme>) {
+        let (participants, schemes) = vote_fixture();
+        let mut reporter = audit_reporter(1, &participants, &schemes);
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 6, 2, 0xA,
+        )));
+        (reporter, participants, schemes)
+    }
+
+    fn check_floored(reporter: AuditReporter, cold_start: bool) {
+        let floor = floor_anchor().proposal;
+        check_floor_invariants(
+            &floor,
+            std::slice::from_ref(&reporter),
+            std::slice::from_ref(&reporter),
+            cold_start,
+        );
+    }
+
+    #[test]
+    fn floor_invariants_accept_activity_above_the_floor() {
+        let (mut reporter, participants, schemes) = floored_reporter();
+        // Own votes above the floor, a peer's vote below it, and requests
+        // whose round lies above the floor and whose parent is the floor.
+        record_own_notarize(&mut reporter, &schemes, 1, proposal(7, 6, 0xB));
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[1], round(8)).unwrap(),
+        ));
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[2], round(5)).unwrap(),
+        ));
+        record_automaton(
+            &reporter,
+            AutomatonEvent::VerifyRequested {
+                context: automaton_context(participants[0].clone(), &proposal(7, 6, 0xB)),
+                payload: digest(0xB),
+            },
+        );
+        check_floored(reporter, true);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLOOR-NO-BELOW-VOTE violated")]
+    fn an_own_vote_at_the_floor_view_is_rejected() {
+        let (mut reporter, _, schemes) = floored_reporter();
+        reporter.report(Activity::Nullify(
+            Nullify::sign::<Sha256Digest>(&schemes[1], round(6)).unwrap(),
+        ));
+        check_floored(reporter, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLOOR-NO-BELOW-CONTEXT violated")]
+    fn a_request_at_the_floor_view_is_rejected() {
+        let (reporter, participants, _) = floored_reporter();
+        record_automaton(
+            &reporter,
+            AutomatonEvent::ProposeRequested {
+                context: automaton_context(participants[1].clone(), &proposal(6, 5, 0xC)),
+            },
+        );
+        check_floored(reporter, false);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLOOR-NO-BELOW-PARENT violated")]
+    fn a_request_on_a_parent_below_the_floor_is_rejected() {
+        let (reporter, participants, _) = floored_reporter();
+        record_automaton(
+            &reporter,
+            AutomatonEvent::VerifyRequested {
+                context: automaton_context(participants[0].clone(), &proposal(8, 5, 0xC)),
+                payload: digest(0xC),
+            },
+        );
+        check_floored(reporter, false);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "FLOOR-NO-CONFLICTING-FLOOR violated: reporter 0 retains finalization"
+    )]
+    fn another_finalization_at_the_floor_view_is_rejected() {
+        let (participants, schemes) = vote_fixture();
+        let mut reporter = audit_reporter(1, &participants, &schemes);
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 6, 2, 0xB,
+        )));
+        check_floored(reporter, false);
+    }
+
+    #[test]
+    fn a_late_joiner_may_retain_certificates_below_the_floor() {
+        let (mut reporter, _, schemes) = floored_reporter();
+        reporter.report(Activity::Nullification(nullification_activity(&schemes, 4)));
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 2, 1, 0xD,
+        )));
+        check_floored(reporter, false);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "FLOOR-NO-CONFLICTING-FLOOR violated: reporter 0 retains a nullification in view 4"
+    )]
+    fn a_cold_start_retains_no_nullification_below_the_floor() {
+        let (mut reporter, _, schemes) = floored_reporter();
+        reporter.report(Activity::Nullification(nullification_activity(&schemes, 4)));
+        check_floored(reporter, true);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "FLOOR-NO-CONFLICTING-FLOOR violated: reporter 0 retains finalization"
+    )]
+    fn a_cold_start_retains_no_finalization_below_the_floor() {
+        let (mut reporter, _, schemes) = floored_reporter();
+        reporter.report(Activity::Finalization(finalization_activity(
+            &schemes, 2, 1, 0xD,
+        )));
+        check_floored(reporter, true);
+    }
+
+    #[test]
+    fn a_journal_with_the_floor_persists_it() {
+        let journaled = JournaledVotes {
+            max_finalized: Some(View::new(6)),
+            ..JournaledVotes::default()
+        };
+        check_floor_journal_persisted(&"node", View::new(6), &journaled);
+        let higher = JournaledVotes {
+            max_finalized: Some(View::new(9)),
+            ..JournaledVotes::default()
+        };
+        check_floor_journal_persisted(&"node", View::new(6), &higher);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLOOR-JOURNAL-PERSISTED violated")]
+    fn a_journal_below_the_floor_lost_it() {
+        let journaled = JournaledVotes {
+            max_finalized: Some(View::new(5)),
+            ..JournaledVotes::default()
+        };
+        check_floor_journal_persisted(&"node", View::new(6), &journaled);
+    }
+
+    #[test]
+    #[should_panic(expected = "FLOOR-JOURNAL-PERSISTED violated")]
+    fn an_empty_journal_lost_the_floor() {
+        check_floor_journal_persisted(&"node", View::new(6), &JournaledVotes::default());
     }
 }

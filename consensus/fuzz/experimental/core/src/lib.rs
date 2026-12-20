@@ -219,6 +219,14 @@ pub const N4F1C3: Configuration = Configuration::new(4, 1, 3);
 pub const N4F3C1: Configuration = Configuration::new(4, 3, 1);
 /// 4 nodes, 0 faulty, 4 correct (all nodes are correct)
 pub const N4F0C4: Configuration = Configuration::new(4, 0, 4);
+/// 7 nodes, 2 faulty, 5 correct (the most faults 7 nodes tolerate; quorum 5)
+pub const N7F2C5: Configuration = Configuration::new(7, 2, 5);
+/// 7 nodes, 1 faulty, 6 correct
+pub const N7F1C6: Configuration = Configuration::new(7, 1, 6);
+/// 7 nodes, 0 faulty, 7 correct (all nodes are correct)
+pub const N7F0C7: Configuration = Configuration::new(7, 0, 7);
+/// 7 nodes, 5 faulty, 2 correct (adversarial majority, no liveness)
+pub const N7F5C2: Configuration = Configuration::new(7, 5, 2);
 
 /// The link a degraded network gives every edge of its last participant.
 pub fn degraded_link() -> Link {
@@ -1016,8 +1024,12 @@ pub fn start_disrupter_with_epoch_and_relay<P: simplex::Simplex>(
     );
 }
 
+/// Like [`start_disrupter_with_epoch_and_relay`], but tags the mock blocks it
+/// publishes to `block_relay` with `block_relay_tag` (one half of a simulated
+/// twin identity) when given, and moves its fault views, sampled among the
+/// first `required_containers` views, `view_offset` views later.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
+pub fn start_disrupter_with_epoch_relay_and_tag<P: simplex::Simplex>(
     context: deterministic::Context,
     scheme: P::Scheme,
     strategy: &StrategyChoice,
@@ -1580,6 +1592,87 @@ where
     ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
     ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
 {
+    start_validator_engine_with_floor::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+        context,
+        blocker,
+        scheme,
+        elector,
+        automaton,
+        relay,
+        reporter,
+        partition,
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        genesis_floor::<P>(),
+        settings,
+    )
+}
+
+/// The floor every engine starts from unless a driver gives it another: the
+/// genesis payload of epoch [`EPOCH`].
+pub fn genesis_floor<P: simplex::Simplex>() -> Floor<P::Scheme, Sha256Digest> {
+    Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH)))
+}
+
+/// [`start_validator_engine_with_settings`] that starts the engine from `floor`
+/// instead of the epoch genesis: a [`Floor::Finalized`] engine enters the view
+/// after that finalization and journals it.
+#[allow(clippy::too_many_arguments)]
+pub fn start_validator_engine_with_floor<
+    P,
+    EC,
+    Automaton,
+    Relay,
+    R,
+    B,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    context: &deterministic::Context,
+    blocker: B,
+    scheme: P::Scheme,
+    elector: EC,
+    automaton: Automaton,
+    relay: Relay,
+    reporter: R,
+    partition: String,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    floor: Floor<P::Scheme, Sha256Digest>,
+    settings: EngineSettings,
+) -> Handle<()>
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    Automaton: CertifiableAutomaton<
+            Context = SimplexContext<Sha256Digest, PublicKeyOf<P>>,
+            Digest = Sha256Digest,
+        >,
+    Relay:
+        ConsensusRelay<Digest = Sha256Digest, Name = PublicKeyOf<P>, Plan = Plan<PublicKeyOf<P>>>,
+    R: Reporter<Activity = Activity<P::Scheme, Sha256Digest>>,
+    B: commonware_p2p::Blocker<Name = PublicKeyOf<P>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
     let (vote_sender, vote_receiver) = pending;
     let (certificate_sender, certificate_receiver) = recovered;
     let (resolver_sender, resolver_receiver) = resolver;
@@ -1594,7 +1687,7 @@ where
         partition,
         mailbox_size,
         epoch: Epoch::new(EPOCH),
-        floor: Floor::Genesis(application::genesis::<Sha256>(Epoch::new(EPOCH))),
+        floor,
         leader_timeout: NonZeroDuration::new_panic(leader_timeout),
         certification_timeout,
         timeout_retry: NonZeroDuration::new_panic(settings.timeout_retry),
@@ -2113,6 +2206,122 @@ where
     }
 }
 
+/// A managed honest validator backed by the fuzz-local filterable block relay
+/// whose engine starts from `floor` ([`start_validator_engine_with_floor`]) on
+/// the storage partition `partition`, with the engine settings `settings`.
+/// When `existing` is `Some`, that reporter is reused, so a restart on the same
+/// partition keeps the earlier incarnation's history (see
+/// [`build_validator_with_reporter`]); otherwise the family `R` creates one.
+#[allow(clippy::too_many_arguments)]
+pub fn build_filtered_validator_with_floor<
+    P,
+    EC,
+    R,
+    PendingSender,
+    PendingReceiver,
+    RecoveredSender,
+    RecoveredReceiver,
+    ResolverSender,
+    ResolverReceiver,
+>(
+    existing: Option<R>,
+    context: deterministic::Context,
+    oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+    participants: &[PublicKeyOf<P>],
+    scheme: P::Scheme,
+    validator: PublicKeyOf<P>,
+    elector: EC,
+    relay: Arc<block_relay::Relay<PublicKeyOf<P>>>,
+    leader_timeout: Duration,
+    certification_timeout: Duration,
+    mailbox_size: NonZeroUsize,
+    forwarding: ForwardPolicy,
+    partition: String,
+    pending: (PendingSender, PendingReceiver),
+    recovered: (RecoveredSender, RecoveredReceiver),
+    resolver: (ResolverSender, ResolverReceiver),
+    certify: CertifyChoice,
+    handoff: Handoff<()>,
+    wiring: ReporterWiring,
+    floor: Floor<P::Scheme, Sha256Digest>,
+    settings: EngineSettings,
+) -> ManagedValidator<P, R>
+where
+    P: simplex::Simplex,
+    EC: ElectorConfig<P::Scheme>,
+    R: HarnessReporter<P, EC, block_relay::Mailbox<PublicKeyOf<P>>>,
+    PendingSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    PendingReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    RecoveredSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    RecoveredReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+    ResolverSender: commonware_p2p::Sender<Name = PublicKeyOf<P>>,
+    ResolverReceiver: commonware_p2p::Receiver<Name = PublicKeyOf<P>>,
+{
+    let reporter = existing.unwrap_or_else(|| {
+        let reporter_cfg = reporter::Config {
+            participants: participants.try_into().expect("public keys are unique"),
+            scheme: scheme.clone(),
+            elector: elector.clone(),
+        };
+        R::create(context.child("reporter"), validator.clone(), reporter_cfg)
+    });
+
+    let validator_idx = participants
+        .iter()
+        .position(|p| p == &validator)
+        .expect("validator must be in participants");
+    let app_cfg = block_relay::Config::<_> {
+        relay,
+        me: validator.clone(),
+        propose_latency: (10.0, 5.0),
+        verify_latency: (10.0, 5.0),
+        certify_latency: (10.0, 5.0),
+        should_certify: certify.into_certifier(validator_idx),
+    };
+    let (mut actor, application) = block_relay::Application::new(
+        SubscriberContext::new(context.child("application")),
+        app_cfg,
+    );
+    actor.set_handoff(handoff);
+    let app_handle = actor.start();
+    let automaton = reporter.automaton(&context, application.clone());
+
+    let stored_scheme = scheme.clone();
+    let view_retention = settings.view_retention;
+    let engine_handle = start_validator_engine_with_floor::<P, EC, _, _, _, _, _, _, _, _, _, _>(
+        &context,
+        oracle.control(validator.clone()),
+        scheme,
+        elector,
+        automaton,
+        application.clone(),
+        wiring.wire(reporter.clone()),
+        partition.clone(),
+        leader_timeout,
+        certification_timeout,
+        mailbox_size,
+        forwarding,
+        pending,
+        recovered,
+        resolver,
+        floor,
+        settings,
+    );
+
+    ManagedValidator {
+        idx: validator_idx,
+        validator,
+        scheme: stored_scheme,
+        partition,
+        generation: 0,
+        reporter,
+        app_handle: Some(app_handle),
+        engine_handle: Some(engine_handle),
+        lifecycle: ValidatorLifecycle::Running,
+        frontier: durability::JournalFrontier::new(view_retention),
+    }
+}
+
 /// Spawn an honest validator backed by the fuzz-local filterable block relay.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_filtered_honest_validator<
@@ -2595,6 +2804,27 @@ pub fn network_faults(
         }
         .network_faults(required_containers, rng),
     }
+}
+
+/// [`network_faults`] for a network of `n` nodes. For `n = 4` it is
+/// [`network_faults`] itself, so a four-node schedule reads the same draws. For
+/// any other `n` it keeps the views [`network_faults`] schedules and gives each
+/// a partition of `n` nodes from [`SetPartition::sample_nontrivial`], drawn
+/// after the whole four-node schedule.
+pub fn network_faults_for(
+    strategy: StrategyChoice,
+    required_containers: u64,
+    n: usize,
+    rng: &mut impl rand::Rng,
+) -> Vec<(View, SetPartition)> {
+    let schedule = network_faults(strategy, required_containers, rng);
+    if n == 4 {
+        return schedule;
+    }
+    schedule
+        .into_iter()
+        .map(|(view, _)| (view, SetPartition::sample_nontrivial(n, rng)))
+        .collect()
 }
 
 pub type TwinsElector<P> = twins::Elector<<P as simplex::Simplex>::Elector>;
