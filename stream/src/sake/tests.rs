@@ -17,6 +17,8 @@ use commonware_cryptography::{
     secp256r1::{recoverable, standard as secp256r1},
     transcript::Version as Framing,
 };
+use commonware_cryptography_blake3::Blake3 as NativeBlake3;
+use commonware_cryptography_keccak::{Keccak256 as NativeKeccak256, Sha3_256 as NativeSha3_256};
 use commonware_cryptography_ml_dsa as ml_dsa;
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use commonware_cryptography_ml_kem::MlKem768;
@@ -144,17 +146,23 @@ fn endpoint<H: Hasher>(
 /// Matching peers authenticate and open a record in each direction.
 #[rstest]
 // Both peers use the original Keccak padding.
-#[case::keccak256(PhantomData::<Keccak256>)]
+#[case::keccak256(PhantomData::<(Keccak256, Keccak256)>)]
 // Both peers use FIPS 202 padding.
-#[case::sha3_256(PhantomData::<Sha3_256>)]
-fn test_sake_cups_transcript_hasher<H: Hasher>(
-    #[case] _hasher: PhantomData<H>,
+#[case::sha3_256(PhantomData::<(Sha3_256, Sha3_256)>)]
+// BLAKE3 must produce the same keyed branches across providers.
+#[case::native_blake3(PhantomData::<(Blake3, NativeBlake3)>)]
+// The native Keccak dialer must agree with the listener's digest and expander.
+#[case::native_keccak256(PhantomData::<(NativeKeccak256, Keccak256)>)]
+// The native SHA3 listener must also open records from the other provider.
+#[case::native_sha3_256(PhantomData::<(Sha3_256, NativeSha3_256)>)]
+fn test_sake_cups_transcript_hasher<D: Hasher, L: Hasher>(
+    #[case] _hashers: PhantomData<(D, L)>,
     #[values(Some(Legacy::V0), Some(Legacy::V1), None)] legacy: Option<Legacy>,
     #[values(cups::Version::V0, cups::Version::V1)] record: cups::Version,
 ) {
     // Construct each suite on the peer that uses it.
-    let (dialer, dialed) = endpoint::<H>(0, 1, legacy, record);
-    let (listener, accepted) = endpoint::<H>(1, 0, legacy, record);
+    let (dialer, dialed) = endpoint::<D>(0, 1, legacy, record);
+    let (listener, accepted) = endpoint::<L>(1, 0, legacy, record);
 
     // Verify the authenticated name and suite as well as both traffic keys.
     let (name, used, delivered) = upgrade(dialer, key(1), dialed, listener, vec![accepted.clone()]);

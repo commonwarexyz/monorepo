@@ -761,13 +761,14 @@ mod test {
         Blake3, ChaCha20Poly1305, Keccak256, Sha3_256,
         transcript::{Hasher, Transcript, Version as TranscriptVersion},
     };
+    use commonware_cryptography_keccak::Sha3_256 as NativeSha3_256;
     use commonware_math::algebra::Random;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
     use commonware_utils::TestRng;
     use futures::FutureExt as _;
     use rstest::rstest;
-
     use std::iter::repeat_n;
+
     /// Message limit, in bytes, of the test senders and receivers.
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
@@ -817,7 +818,7 @@ mod test {
             O: Sink,
         {
             assert_eq!(namespace, b"application");
-            Ok(((), self.transcript::<Blake3>(namespace)?.into()))
+            Ok(((), self.transcript::<Sha3_256>(namespace)?.into()))
         }
 
         async fn listen<E, I, O, B, F, T>(
@@ -847,7 +848,7 @@ mod test {
                 (),
                 value,
                 (),
-                self.transcript::<Blake3>(namespace)?.into(),
+                self.transcript::<NativeSha3_256>(namespace)?.into(),
             ))
         }
     }
@@ -896,9 +897,8 @@ mod test {
         }
     }
 
-    /// Checks that CUPS uses a custom handshake's transcript to exchange records in both directions,
-    /// and that each role reports the handshake's own suite with the record version of the
-    /// connection.
+    /// A custom handshake can use different SHA3-256 providers at the two ends.
+    /// Each role reports its own suite and opens records sent by its peer.
     #[test]
     fn test_custom_handshake_round_trip() {
         for framing in [TranscriptVersion::V0, TranscriptVersion::V1] {
