@@ -4,6 +4,7 @@ use crate::{
     journal::segmented::{
         glob::Reader,
         oversized::{Config as OversizedConfig, Oversized, Record as OversizedRecord},
+        value_cache::ValueCache,
     },
 };
 use commonware_codec::{
@@ -1137,6 +1138,14 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
         )))
     }
 
+    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
+    /// Replaces any cache set before, dropping the values cached there.
+    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
+        self.0.oversized.set_value_cache(cache);
+    }
+
     /// Put a key-value pair into the [Freezer].
     /// If the key already exists, the value is updated.
     pub async fn put(mut self, key: K, value: &V) -> Result<(Self, Cursor), Error> {
@@ -1193,7 +1202,7 @@ impl<E: Context, K: Array, V: CodecShared> Freezer<E, K, V> {
     ///
     /// Call after [Self::sync]. Buffered values cause
     /// [SectionNotFlushed](crate::journal::Error::SectionNotFlushed) because the reader reads
-    /// directly from the blob.
+    /// from the blob rather than the write buffer.
     pub(crate) fn capture(&self, section: u64) -> Result<Reader<E::Blob, V>, Error> {
         Ok(self.0.oversized.capture_values(section)?)
     }

@@ -46,6 +46,7 @@ use commonware_runtime::{
 };
 use commonware_storage::{
     archive::{Identifier as ArchiveID, Lookup},
+    journal::segmented::value_cache::ValueCache,
     metadata,
 };
 use commonware_utils::{
@@ -191,6 +192,17 @@ where
     A: Acknowledgement,
     N: Array,
 {
+    /// Keep blocks stored or read from now on, in the finalized-blocks store and in every epoch's
+    /// block archives, in `cache`, which then serves reads of them.
+    ///
+    /// A block stored in several of these archives takes an entry in each until its section is
+    /// pruned, so size `cache` in entries rather than blocks. Entries stored from one block
+    /// share it, while entries read back from different archives each hold a copy of their own.
+    pub fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
+        self.finalized_blocks.set_value_cache(cache);
+        self.cache.set_block_cache(cache);
+    }
+
     /// Create a new application actor.
     ///
     /// Sync both stores before passing them in. When the actor starts, it trusts what they hold.

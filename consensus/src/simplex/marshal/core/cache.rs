@@ -14,6 +14,7 @@ use commonware_macros::boxed;
 use commonware_runtime::{Clock, Handle, Metrics, Spawner, Storage, buffer::paged::CacheRef};
 use commonware_storage::{
     archive::{self, Archive as _, Identifier, Lookup, MultiArchive as _, prunable},
+    journal::segmented::value_cache::ValueCache,
     metadata::{self, Metadata},
     translator::TwoCap,
 };
@@ -101,6 +102,13 @@ where
     V: Variant,
     S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
 {
+    /// Keep blocks stored or read from now on in `cache`.
+    fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
+        self.verified_blocks.set_value_cache(cache);
+        self.notarized_blocks.set_value_cache(cache);
+        self.certified_blocks.set_value_cache(cache);
+    }
+
     /// Prune view-indexed archives to the given view.
     async fn prune_by_view(mut self, min_view: View) -> Self {
         // View retention is a minimum. A restart may recover a section still being deleted.
@@ -188,6 +196,9 @@ where
 
     /// A map from epoch to its cache
     caches: BTreeMap<Epoch, Cache<R, V, S>>,
+
+    /// Cache of the values stored in every epoch's block archives, if any.
+    block_cache: Option<ValueCache<V::StoredBlock>>,
 }
 
 impl<R, V, S> Manager<R, V, S>
@@ -225,7 +236,16 @@ where
             certificate_codec_config,
             metadata,
             caches: BTreeMap::new(),
+            block_cache: None,
         }
+    }
+
+    /// Keep blocks stored or read in the block archives of every epoch opened from now on in
+    /// `cache`.
+    ///
+    /// Call this before loading or opening any epoch.
+    pub(crate) fn set_block_cache(&mut self, cache: &ValueCache<V::StoredBlock>) {
+        self.block_cache = Some(cache.clone());
     }
 
     /// Load the persisted epoch caches so that lookups by digest find blocks written before the
@@ -362,16 +382,17 @@ where
                 self.certificate_codec_config.clone(),
             ),
         );
-        let existing = self.caches.insert(
-            epoch,
-            Cache {
-                verified_blocks,
-                notarized_blocks,
-                certified_blocks,
-                notarizations,
-                finalizations,
-            },
-        );
+        let mut cache = Cache {
+            verified_blocks,
+            notarized_blocks,
+            certified_blocks,
+            notarizations,
+            finalizations,
+        };
+        if let Some(block_cache) = &self.block_cache {
+            cache.set_block_cache(block_cache);
+        }
+        let existing = self.caches.insert(epoch, cache);
         assert!(existing.is_none(), "cache already exists for epoch {epoch}");
     }
 

@@ -8,7 +8,7 @@ use crate::{
 };
 use commonware_cryptography::Digestible;
 use commonware_runtime::{Clock as _, Handle, deterministic};
-use commonware_storage::archive::Identifier;
+use commonware_storage::{archive::Identifier, journal::segmented::value_cache::ValueCache};
 use commonware_utils::{channel::oneshot, sync::Mutex};
 use std::{
     error::Error,
@@ -110,6 +110,10 @@ impl<T: Blocks> Blocks for Recording<T> {
 
     fn last_index(&self) -> Option<Height> {
         self.inner.last_index()
+    }
+
+    fn set_value_cache(&mut self, cache: &ValueCache<Self::Block>) {
+        self.inner.set_value_cache(cache);
     }
 }
 
@@ -268,6 +272,10 @@ impl<T: Blocks> Blocks for PacedStore<T> {
 
     fn last_index(&self) -> Option<Height> {
         self.inner.last_index()
+    }
+
+    fn set_value_cache(&mut self, cache: &ValueCache<Self::Block>) {
+        self.inner.set_value_cache(cache);
     }
 }
 
@@ -541,6 +549,10 @@ impl<T: Blocks> Blocks for Held<T> {
 
     fn last_index(&self) -> Option<Height> {
         self.inner.last_index()
+    }
+
+    fn set_value_cache(&mut self, cache: &ValueCache<Self::Block>) {
+        self.inner.set_value_cache(cache);
     }
 }
 

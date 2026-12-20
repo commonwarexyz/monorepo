@@ -9,6 +9,7 @@ use crate::{
             oversized::{
                 Config as OversizedConfig, Oversized, Record as OversizedRecord, SectionReader,
             },
+            value_cache::ValueCache,
         },
     },
     rmap::RMap,
@@ -1028,6 +1029,15 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Archive<T, E, K, V> {
     /// above its section's durable marker.
     pub async fn init(context: E, cfg: Config<T, V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
+    }
+
+    /// Keep values appended or read from now on in `cache`, which then serves reads of them.
+    ///
+    /// The store then asks the OS not to keep the values it writes or reads in the page cache.
+    /// Replaces any cache set before, dropping the values cached there. [Self::reader] may read
+    /// values flushed before the cache is set without it.
+    pub fn set_value_cache(&mut self, cache: &ValueCache<V>) {
+        self.0.oversized.set_value_cache(cache);
     }
 
     /// Hide all indices below `min` from lookups and ignore future puts below that boundary.
