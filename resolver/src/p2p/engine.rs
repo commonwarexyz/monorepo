@@ -39,7 +39,8 @@ where
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
     Key: Span,
-    Con: Consumer<Key = Key, Value = Bytes>,
+    Con: Consumer<Key = Key>,
+    Con::Value: Clone + Send + 'static,
     Pro: Producer<Key = Key>,
 {
     /// Context used to spawn tasks, manage time, etc.
@@ -89,7 +90,8 @@ where
     D: Provider<Name = N>,
     B: Blocker<Name = N>,
     Key: Span,
-    Con: Consumer<Key = Key, Value = Bytes>,
+    Con: Consumer<Key = Key>,
+    Con::Value: Clone + Send + 'static,
     Pro: Producer<Key = Key>,
     Con::Subscriber: Ord,
 {
@@ -99,6 +101,33 @@ where
     pub fn new(
         context: E,
         cfg: Config<N, D, B, Key, Con, Pro>,
+    ) -> (Self, Mailbox<Key, N, Con::Subscriber>)
+    where
+        Con: Consumer<Value = Bytes>,
+    {
+        Self::build(context, cfg, |_, bytes| bytes)
+    }
+
+    /// Creates an engine that delivers the authenticated responder alongside the response bytes.
+    ///
+    /// The responder matched the outstanding request. It may be relaying someone
+    /// else's data. The consumer must still validate the response for the requested
+    /// key. Redelivery to later subscribers preserves the original responder.
+    #[commonware_macros::stability(ALPHA)]
+    pub fn new_with_source(
+        context: E,
+        cfg: Config<N, D, B, Key, Con, Pro>,
+    ) -> (Self, Mailbox<Key, N, Con::Subscriber>)
+    where
+        Con: Consumer<Value = (N, Bytes)>,
+    {
+        Self::build(context, cfg, |peer, bytes| (peer.clone(), bytes))
+    }
+
+    fn build(
+        context: E,
+        cfg: Config<N, D, B, Key, Con, Pro>,
+        value: fn(&N, Bytes) -> Con::Value,
     ) -> (Self, Mailbox<Key, N, Con::Subscriber>) {
         let (sender, receiver) = mailbox::new(context.child("mailbox"), cfg.mailbox_size);
 
@@ -121,7 +150,7 @@ where
                 last_peer_set_id: None,
                 mailbox: receiver,
                 fetcher,
-                inflight: Inflight::new(cfg.consumer),
+                inflight: Inflight::new(cfg.consumer, value),
                 subscribers: subscribers::Tracker::new(),
                 serves: FuturesPool::default(),
                 priority_responses: cfg.priority_responses,
