@@ -2,7 +2,7 @@
 
 use super::{
     Generic,
-    checks::{Checks, aggregate_check},
+    checks::{Checks, OrdinaryCheck},
     transcript::{Transcript, tally_transcript, vqc_transcript},
 };
 use crate::{
@@ -184,7 +184,7 @@ impl<S: Scheme> Generic<S> {
 
     fn certificate_checks<'k, D: Digest>(
         &self,
-        transcript: Transcript<D>,
+        mut transcript: Transcript<'k, S, D>,
         aggregate: &'k AggregateOf<S>,
         known: &[Verified<'k, S, D>],
     ) -> Option<ArtifactChecks<'k, S, D>> {
@@ -201,9 +201,12 @@ impl<S: Scheme> Generic<S> {
         {
             return None;
         }
-        let Transcript { entries, votes } = transcript;
+
+        // Each term keeps its own signer and signature even when subjects are shared.
+        transcript.attach_known(known);
+        let Transcript { terms, votes } = transcript;
         let checks = Checks {
-            ordinary: vec![aggregate_check(entries, aggregate, known)],
+            ordinary: vec![OrdinaryCheck::Aggregate { terms, aggregate }],
             ..Checks::default()
         };
         Some(ArtifactChecks {

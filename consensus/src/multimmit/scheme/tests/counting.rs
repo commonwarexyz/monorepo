@@ -7,7 +7,7 @@
 use super::*;
 use commonware_cryptography::{
     Digest as DigestTrait,
-    certificate::{AssemblyError, Claim, Membership, Term, Verification},
+    certificate::{AssemblyError, Membership, Term, Verification},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::{iter::NonEmpty, ordered::Set};
@@ -258,71 +258,32 @@ impl Aggregator for Counted<OrdinaryRole> {
             .aggregate(NonEmpty::try_new(attestations.iter()).expect("non-empty input"))
     }
 
-    fn verify_aggregates<G, D>(
+    fn verify_aggregate<G, D>(
         &self,
         rng: &mut G,
-        claims: &[Claim<'_, '_, Self, D>],
+        terms: &[Term<'_, Self, D>],
+        aggregate: &Self::Aggregate,
         strategy: &impl Strategy,
-    ) -> Vec<bool>
+    ) -> bool
     where
         G: CryptoRng,
         D: DigestTrait,
     {
-        self.record(claims.len());
-        // Own every attestation first, so the inner claims can borrow them.
-        let mut owned = Vec::new();
-        for claim in claims {
-            match claim {
-                Claim::Attestation { attestation, .. } => owned.push(unwrap(attestation)),
-                Claim::Aggregate { terms, .. } => {
-                    owned.extend(terms.iter().filter_map(|term| term.known.map(unwrap)));
-                }
-            }
-        }
-        let mut next = 0;
-        let mut terms = Vec::with_capacity(claims.len());
-        let mut attestations = Vec::with_capacity(claims.len());
-        for claim in claims {
-            match claim {
-                Claim::Attestation { .. } => {
-                    attestations.push(Some(next));
-                    terms.push(Vec::new());
-                    next += 1;
-                }
-                Claim::Aggregate { terms: outer, .. } => {
-                    attestations.push(None);
-                    terms.push(
-                        outer
-                            .iter()
-                            .map(|term| Term::<'_, OrdinaryRole, D> {
-                                signer: term.signer,
-                                subject: term.subject.clone(),
-                                known: term.known.map(|_| {
-                                    next += 1;
-                                    &owned[next - 1]
-                                }),
-                            })
-                            .collect::<Vec<_>>(),
-                    );
-                }
-            }
-        }
-        let inner = claims
+        self.record(1);
+
+        // The inner terms borrow the unwrapped attestations for this call.
+        let known: Vec<_> = terms.iter().map(|term| term.known.map(unwrap)).collect();
+        let terms: Vec<_> = terms
             .iter()
-            .zip(&terms)
-            .zip(&attestations)
-            .map(|((claim, terms), attestation)| match claim {
-                Claim::Attestation { subject, .. } => Claim::Attestation {
-                    subject: subject.clone(),
-                    attestation: &owned[attestation.expect("attestation claim")],
-                },
-                Claim::Aggregate { aggregate, .. } => Claim::Aggregate {
-                    terms: terms.as_slice(),
-                    aggregate,
-                },
+            .zip(&known)
+            .map(|(term, known)| Term::<'_, OrdinaryRole, D> {
+                signer: term.signer,
+                subject: term.subject.clone(),
+                known: known.as_ref(),
             })
-            .collect::<Vec<_>>();
-        self.inner.verify_aggregates::<_, D>(rng, &inner, strategy)
+            .collect();
+        self.inner
+            .verify_aggregate(rng, &terms, aggregate, strategy)
     }
 
     fn max_aggregate_size(terms: u32) -> usize {

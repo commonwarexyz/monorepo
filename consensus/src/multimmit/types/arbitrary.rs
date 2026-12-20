@@ -121,7 +121,10 @@ macro_rules! arbitrary_individual {
                 u: &mut Unstructured<'_>,
                 terms: usize,
             ) -> ArbitraryResult<AggregateOf<Self>> {
-                (0..terms).map(|_| arbitrary_signature(u)).collect()
+                let signatures = (0..terms)
+                    .map(|_| arbitrary_signature(u))
+                    .collect::<ArbitraryResult<_>>()?;
+                Ok(certificate::individual::Aggregate::new(signatures))
             }
         }
     };

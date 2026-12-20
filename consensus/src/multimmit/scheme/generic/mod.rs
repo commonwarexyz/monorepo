@@ -6,11 +6,11 @@
 //! and aggregates, data-availability attestations and certificates, and nullify attestations and
 //! nullifications. No signature is checked for an artifact that fails its structural checks.
 //! Batch verification checks the ordinary checks of many artifacts with one
-//! [`verify_aggregates`] call, the attestations of the other roles grouped by subject, and the
+//! [`verify_claims`] call, the attestations of the other roles grouped by subject, and the
 //! certificates of each role as one batch, and attributes every failure to the artifact that
 //! contributed the failing check.
 //!
-//! [`verify_aggregates`]: commonware_cryptography::certificate::Aggregator::verify_aggregates
+//! [`verify_claims`]: commonware_cryptography::certificate::Aggregator::verify_claims
 
 /// Declares a method public under the `mocks` feature, so benches and tests outside the crate
 /// can drive it directly, and crate-private otherwise.

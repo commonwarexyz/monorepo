@@ -288,7 +288,7 @@ mod tests {
         },
         types::{Epoch, Height, Participant, Round, View},
     };
-    use commonware_codec::{Encode, types::lazy::Lazy};
+    use commonware_codec::Encode;
     use commonware_cryptography::{
         Hasher, Sha256, certificate::Signers, sha256::Digest as Sha256Digest,
     };
@@ -373,7 +373,7 @@ mod tests {
             let lqc = Lqc::new(
                 leader.clone(),
                 tally(config.view_quorum()),
-                vec![Lazy::from(keys::signature(0)); config.view_quorum()],
+                keys::aggregate(0, config.view_quorum()),
                 config,
             )
             .unwrap();
@@ -402,7 +402,7 @@ mod tests {
                         tally(count),
                         Signers::new(u32::try_from(participants).unwrap(), []).unwrap(),
                         conflicting,
-                        vec![Lazy::from(keys::signature(0)); participants],
+                        keys::aggregate(0, participants),
                         config,
                     )
                     .unwrap()

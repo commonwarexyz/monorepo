@@ -374,7 +374,7 @@ pub(crate) fn symbolic_vqc(
         tally,
         novoters,
         Vec::new(),
-        vec![Lazy::from(keys::signature(0)); messages.len()],
+        keys::aggregate(0, messages.len()),
         codec,
     )
     .expect("a symbolic V-QC is valid")
@@ -397,7 +397,7 @@ pub(crate) fn symbolic_lqc<'a>(
     Lqc::new(
         leader,
         tally,
-        vec![Lazy::from(keys::signature(0)); codec.view_quorum()],
+        keys::aggregate(0, codec.view_quorum()),
         codec,
     )
     .expect("a symbolic L-QC is valid")
