@@ -16,12 +16,11 @@ use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{boxed, select};
 use commonware_runtime::Supervisor as _;
-use commonware_utils::channel::{mpsc, ring};
-use futures::{
-    TryStreamExt as _,
-    future::{Aborted, Either, pending},
-    pin_mut,
+use commonware_utils::{
+    NZU64,
+    channel::{mpsc, ring},
 };
+use futures::future::{Aborted, Either, pending};
 use mpsc::error::TryRecvError;
 use std::{
     collections::BTreeMap,
@@ -29,6 +28,10 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
+
+// Only the pins survive each batch. Limit the temporary tree to about 16K
+// nodes, or 512 KiB of node digests with SHA-256.
+const MAX_PIN_BATCH_SIZE: NonZeroU64 = NZU64!(1 << 13);
 
 /// Type alias for sync engine errors
 type Error<DB, S> =
@@ -439,17 +442,21 @@ where
         let mut pins = self.pinned_nodes.take().unwrap_or_default();
         let hasher = qmdb::hasher::<DB::Hasher>();
         let config = self.config.journal_config();
+        let batch_size = self.apply_batch_size.min(MAX_PIN_BATCH_SIZE);
+
+        // Several small batches can share the digests from one journal read.
         while start < new_start {
-            let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
-            let batches = self.journal.replay(&config, start..end);
-            pin_mut!(batches);
-            while let Some(ops) = batches.try_next().await? {
+            let leaves = self
+                .journal
+                .replay_leaves(&config, start..new_start, batch_size, &hasher)
+                .await?;
+            for chunk in leaves.chunks(batch_size.get() as usize) {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
                 let tree = base
                     .new_batch()
-                    .add_many(&hasher, &ops)
+                    .add_leaf_digests(chunk.iter().copied())
                     .merkleize(&base, &hasher);
-                start += ops.len() as u64;
+                start = tree.leaves();
                 pins = tree.pinned_nodes_at(&base, start)?;
             }
         }
@@ -816,7 +823,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        merkle::{Proof, mmr::Family as MmrFamily},
+        merkle::{Proof, hasher::Hasher as MerkleHasher, mmr::Family as MmrFamily},
         qmdb::{
             operation::Committable,
             sync::{
@@ -831,7 +838,7 @@ pub(crate) mod tests {
     };
     use commonware_cryptography::{Sha256, sha256};
     use commonware_runtime::{Runner as _, deterministic};
-    use commonware_utils::{NZU64, NZUsize, non_empty_range};
+    use commonware_utils::{NZUsize, non_empty_range};
     use std::{
         convert::Infallible,
         ops::Range,
@@ -897,12 +904,14 @@ pub(crate) mod tests {
             Location::new(self.size)
         }
 
-        fn replay(
+        async fn replay_leaves<H: MerkleHasher<MmrFamily>>(
             &self,
             _: &Self::Config,
-            _range: Range<Location<MmrFamily>>,
-        ) -> impl futures::Stream<Item = Result<Vec<i32>, Self::Error>> + Send {
-            futures::stream::poll_fn(|_| unreachable!("the test journal tracks only its size"))
+            _: Range<Location<MmrFamily>>,
+            _: NonZeroU64,
+            _: &H,
+        ) -> Result<Vec<H::Digest>, qmdb::Error<MmrFamily>> {
+            unreachable!("the test journal tracks only its size")
         }
 
         async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {

@@ -42,7 +42,7 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     pin::pin,
     sync::{
-        Arc, Weak,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -1544,12 +1544,9 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
     });
 }
 
-/// Each decoded value holds one weak reference until it leaves the replay batch.
+/// Count attempts to decode a value, even when the caller drops it immediately.
 #[derive(Clone, Debug)]
-struct ReplayValue {
-    tag: u8,
-    _live: Weak<AtomicUsize>,
-}
+struct ReplayValue(u8);
 
 impl FixedSize for ReplayValue {
     const SIZE: usize = 1024;
@@ -1557,7 +1554,7 @@ impl FixedSize for ReplayValue {
 
 impl Write for ReplayValue {
     fn write(&self, buf: &mut impl bytes::BufMut) {
-        [self.tag; Self::SIZE].write(buf);
+        [self.0; Self::SIZE].write(buf);
     }
 }
 
@@ -1566,14 +1563,10 @@ impl Read for ReplayValue {
 
     fn read_cfg(
         buf: &mut impl commonware_codec::Buf,
-        peak: &Self::Cfg,
+        decodes: &Self::Cfg,
     ) -> Result<Self, commonware_codec::Error> {
-        let value = Self {
-            tag: <[u8; Self::SIZE]>::read_cfg(buf, &())?[0],
-            _live: Arc::downgrade(peak),
-        };
-        peak.fetch_max(Arc::weak_count(peak), Ordering::Relaxed);
-        Ok(value)
+        decodes.fetch_add(1, Ordering::Relaxed);
+        Ok(Self(<[u8; Self::SIZE]>::read_cfg(buf, &())?[0]))
     }
 }
 
@@ -1593,10 +1586,7 @@ async fn seed_replay(
     let db = ReplayDb::init(context, cfg.clone(), None).await.unwrap();
     let mut batch = db.new_batch();
     for tag in 0..16 {
-        batch = batch.append(ReplayValue {
-            tag,
-            _live: Weak::new(),
-        });
+        batch = batch.append(ReplayValue(tag));
     }
     let batch = batch.merkleize(&db).await.unwrap();
     db.apply_batch(batch).await.unwrap().sync().await.unwrap()
@@ -1609,8 +1599,8 @@ fn restart_hashes_compressed_operations_without_decoding_values(
 ) {
     deterministic::Runner::default().start(|context| async move {
         // Start from a synced commit, so recovery has no unacknowledged values to scan.
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut cfg = harnesses::variable_config_with_codec("restart", peak.clone());
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("restart", decodes.clone());
         cfg.log.compression = Some(1);
         let db = seed_replay(context.child("seed"), &cfg).await;
         let root = db.root();
@@ -1618,26 +1608,30 @@ fn restart_hashes_compressed_operations_without_decoding_values(
 
         // Reading a value after restart proves that the decoder is counting.
         cfg.init_concurrency = tasks;
-        peak.store(0, Ordering::Relaxed);
+        decodes.store(0, Ordering::Relaxed);
         let db = ReplayDb::init(context.child("reopen"), cfg, None)
             .await
             .unwrap();
         assert_eq!(db.root(), root);
-        assert_eq!(peak.load(Ordering::Relaxed), 0);
-        assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().tag, 15);
-        assert_eq!(peak.load(Ordering::Relaxed), 1);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
+        assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().0, 15);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
     });
 }
 
 #[rstest::rstest]
-#[case::plain(None)]
-#[case::compressed(Some(1))]
+#[case::plain(None, NonZeroU64::MAX)]
+#[case::compressed(Some(1), NonZeroU64::MAX)]
+#[case::one_at_a_time(None, NZU64!(1))]
 #[commonware_macros::test_traced]
-fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
+fn advancing_pins_hashes_the_retained_prefix_without_decoding_values(
+    #[case] compression: Option<u8>,
+    #[case] apply_batch_size: NonZeroU64,
+) {
     deterministic::Runner::default().start(|context| async move {
-        // One value fills the replay buffer before compression. The apply limit covers the log.
-        let peak = Arc::new(AtomicUsize::new(0));
-        let mut config = harnesses::variable_config_with_codec("prefix", peak.clone());
+        // One value fills the buffer before compression. The prefix crosses multiple blobs.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut config = harnesses::variable_config_with_codec("prefix", decodes.clone());
         config.log.replay_buffer = NZUsize!(ReplayValue::SIZE);
         config.log.compression = compression;
         let db = seed_replay(context.child("seed"), &config).await;
@@ -1672,17 +1666,17 @@ fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
             source: SequenceSource::new(vec![reply]),
             fetch_batch_size: NZU64!(1),
             max_outstanding_requests: NZUsize!(1),
-            apply_batch_size: NonZeroU64::MAX,
+            apply_batch_size,
             update_rx: Some(rx),
             finish_rx: None,
             reached_target_tx: None,
         })
         .await
         .unwrap();
-        peak.store(0, Ordering::Relaxed);
+        decodes.store(0, Ordering::Relaxed);
         assert!(tx.send_lossy(next.clone()));
         let synced = engine.sync().await.unwrap();
         assert_eq!(sync::Database::target(&synced), next);
-        assert_eq!(peak.load(Ordering::Relaxed), 1);
+        assert_eq!(decodes.load(Ordering::Relaxed), 0);
     });
 }

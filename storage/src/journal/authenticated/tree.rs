@@ -396,6 +396,26 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
             .await
     }
 
+    /// Hash the next prefix of `range`, keeping at most [super::APPLY_BATCH_SIZE] digests.
+    /// Small apply batches share a read so they do not reread the same disk page.
+    pub(crate) async fn read_window(
+        journal: &impl EncodedReplay,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        batch_size: NonZeroU64,
+        hasher: &H,
+    ) -> Result<Vec<H::Digest>, super::Error<F>> {
+        let capacity = buffer.get() / size_of::<H::Digest>().max(1);
+        let window = (capacity as u64)
+            .max(batch_size.get())
+            .min(super::APPLY_BATCH_SIZE.get());
+        let stop = range.start.saturating_add(window).min(range.end);
+        let mut chunk = Self::new(range.start..stop, hasher.clone(), None);
+        chunk.read(journal, buffer).await?;
+        let (_, digests) = chunk.finish_leaves()?;
+        Ok(digests)
+    }
+
     /// The journal positions this chunk must hash, in order.
     pub(crate) fn range(&self) -> Range<u64> {
         self.chunk.clone()
@@ -678,12 +698,8 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     {
         self.check_replay_end(journal, end)?;
 
-        // Small apply batches can share a disk page. Read at least one batch and
-        // use up to one replay buffer of digests to avoid rereading that page.
         let buffer = self.replay_buffer;
-        let cap = super::APPLY_BATCH_SIZE.get() as usize;
         let max_items = batch_size.min(super::APPLY_BATCH_SIZE).get() as usize;
-        let window = (buffer.get() / size_of::<D>().max(1)).clamp(max_items, cap);
 
         // Each read hashes its borrowed operations before releasing the journal buffer.
         let mut start = *self.leaves();
@@ -691,11 +707,10 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             if start == *end {
                 return Ok::<_, super::Error<F>>(None);
             }
-            let stop = start.saturating_add(window as u64).min(*end);
-            let mut chunk = ChunkHasher::new(start..stop, hasher.clone(), None);
-            chunk.read(journal, buffer).await?;
-            start = stop;
-            let (_, digests) = chunk.finish_leaves()?;
+            let digests =
+                ChunkHasher::<F, _>::read_window(journal, start..*end, buffer, batch_size, hasher)
+                    .await?;
+            start += digests.len() as u64;
             Ok(Some(digests))
         };
 
