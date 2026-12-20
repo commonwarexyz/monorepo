@@ -813,7 +813,7 @@ async fn run_ops<J: FuzzJournal>(
     params: Params,
     cfg: J::Config,
 ) {
-    let faults = ctx.storage_fault_config();
+    let faults = ctx.storage();
     let mut held: Vec<(u64, Handle<()>)> = Vec::new();
     for op in ops {
         // Every durability operation first observes the held start_sync handles, so a completed
@@ -1001,9 +1001,9 @@ async fn run_ops<J: FuzzJournal>(
                 // Remove faults are armed only around the prune drive: blob removals are the
                 // only removes a cycle issues, and a failed removal strands a partially pruned
                 // image for the next recovery to reconcile.
-                *faults.write() = params.prune_fault_config();
+                faults.set_config(params.prune_fault_config());
                 let result = journal.prune(*min_pos).await;
-                *faults.write() = params.fault_config();
+                faults.set_config(params.fault_config());
                 match result {
                     Ok((journal, pruned)) => {
                         // The live boundary moves to the requested position capped at the size,
@@ -1142,7 +1142,8 @@ where
 {
     runner.start_and_recover(move |ctx| async move {
         // Recover with faults disabled to obtain clean ground truth.
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        ctx.storage()
+            .set_config(deterministic::FaultConfig::default());
         let cfg = J::config(&partition, &params);
         let journal = match cycle.recovery {
             Recovery::Init => {
@@ -1199,7 +1200,7 @@ where
         let mut expected = to_expected(&journal).await;
 
         // Faults on for the operation phase. Returning drops the journal (the crash).
-        *ctx.storage_fault_config().write() = params.fault_config();
+        ctx.storage().set_config(params.fault_config());
         run_ops(
             &ctx,
             journal,
@@ -1325,7 +1326,8 @@ where
     // Final fault-free phase: verify the last recovery, then append, sync, drop, and reopen a
     // sentinel to prove the synced state survives restart.
     runner.start(move |ctx| async move {
-        *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+        ctx.storage()
+            .set_config(deterministic::FaultConfig::default());
         let journal = J::init(ctx.child("journal_final"), J::config(&partition, &params))
             .await
             .expect("final recovery must succeed");
@@ -1414,7 +1416,7 @@ mod tests {
                     .await
                     .unwrap();
                 let mut expected = Expected::default();
-                *ctx.storage_fault_config().write() = params.fault_config();
+                ctx.storage().set_config(params.fault_config());
                 run_ops(
                     &ctx,
                     journal,
@@ -1429,7 +1431,8 @@ mod tests {
 
         // Recover the crashed image without faults and verify the retained model.
         deterministic::Runner::from(checkpoint).start(move |ctx| async move {
-            *ctx.storage_fault_config().write() = deterministic::FaultConfig::default();
+            ctx.storage()
+                .set_config(deterministic::FaultConfig::default());
             let journal = J::init(ctx.child("journal_recovery"), J::config(partition, &params))
                 .await
                 .unwrap();

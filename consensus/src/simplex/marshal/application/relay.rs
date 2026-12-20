@@ -86,7 +86,12 @@ where
         _ => Round::new(epoch, View::zero()),
     };
     gates.retain_after(retired);
-    certificate.map_or(Feedback::Ok, |certificate| {
-        marshal.report_certificate(certificate)
-    })
+    match certificate {
+        Some(CertificateActivity::Notarization(proof)) => {
+            let verifying = gates.store_on_delivery(proof.proposal.round, proof.proposal.payload);
+            marshal.report_notarization(proof, verifying)
+        }
+        Some(certificate) => marshal.report_certificate(certificate),
+        None => Feedback::Ok,
+    }
 }

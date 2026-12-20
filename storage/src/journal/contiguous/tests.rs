@@ -4,10 +4,14 @@ use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
 use commonware_macros::boxed;
 use commonware_runtime::{
-    Blob as _, ReadOptions, Runner as _, Spawner as _, Storage as _, Supervisor as _, WriteOptions,
+    Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
+    Supervisor as _, WriteOptions,
     buffer::paged::CacheRef,
     deterministic,
-    mocks::{DelayedSyncContext, PendingSyncs, RecordingContext},
+    mocks::{
+        DelayedSyncContext, PendingSyncs, RecordingContext, next_pending_sync,
+        release_pending_syncs,
+    },
     reschedule,
 };
 use commonware_utils::{NZU16, NZU64, NZUsize};
@@ -1958,6 +1962,121 @@ fn variable_overlap_cfg(partition: &str) -> variable::Config<()> {
         write_buffer: NZUsize!(2048),
         replay_buffer: NZUsize!(2048),
     }
+}
+
+/// A failed watermark must surface even when the data worker stalls or stops.
+async fn check_watermark_failure<J: Mutable<Item = u64>>(
+    journal: J,
+    pending: PendingSyncs,
+    stop_data: bool,
+) {
+    // The first flush establishes the prefix that the next watermark can publish.
+    let (journal, _) = journal.append(&1).await.unwrap();
+    let (journal, first) = journal.start_sync().await.unwrap();
+    release_pending_syncs(&pending);
+    first.await.unwrap();
+
+    // The watermark starts last, after all writes for the second item.
+    let (journal, _) = journal.append(&2).await.unwrap();
+    let (_journal, mut handle) = journal.start_sync().await.unwrap();
+    assert!(futures::poll!(&mut handle).is_pending());
+    let watermark = pending.lock().pop().unwrap();
+    assert!(!pending.lock().is_empty());
+    watermark
+        .release
+        .send(Err(RuntimeError::WriteFailed))
+        .unwrap();
+    if stop_data {
+        drop(next_pending_sync(&pending));
+    }
+    assert!(matches!(
+        handle.now_or_never(),
+        Some(Err(RuntimeError::WriteFailed))
+    ));
+}
+
+#[rstest::rstest]
+fn start_sync_reports_watermark_failure(
+    #[values(false, true)] variable: bool,
+    #[values(false, true)] stop_data: bool,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        if variable {
+            let journal = variable::Journal::init(context, variable_overlap_cfg("variable"))
+                .await
+                .unwrap();
+            check_watermark_failure(journal, pending, stop_data).await;
+        } else {
+            let journal = fixed::Journal::init(context, fixed_overlap_cfg("fixed"))
+                .await
+                .unwrap();
+            check_watermark_failure(journal, pending, stop_data).await;
+        }
+    });
+}
+
+#[rstest::rstest]
+fn start_sync_reports_tail_failure(#[values(false, true)] stop_predecessor: bool) {
+    deterministic::Runner::default().start(|context| async move {
+        // Seal one blob and leave a dirty tail in the next.
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let mut cfg = fixed_overlap_cfg("rollover");
+        cfg.items_per_blob = NZU64!(2);
+        let journal = fixed::Journal::<_, u64>::init(context, cfg).await.unwrap();
+        let (journal, _) = journal.append_many(Many::Flat(&[1, 2, 3])).await.unwrap();
+        assert_eq!(pending.lock().len(), 1);
+
+        // A boundary check can see the stop before the tail reports its failure.
+        if stop_predecessor {
+            drop(next_pending_sync(&pending));
+        }
+        let (_journal, handle) = journal.start_sync().await.unwrap();
+        let tail = pending.lock().pop().unwrap();
+        tail.release.send(Err(RuntimeError::WriteFailed)).unwrap();
+        assert!(matches!(
+            handle.now_or_never(),
+            Some(Err(RuntimeError::WriteFailed))
+        ));
+    });
+}
+
+#[test]
+fn start_sync_reports_offsets_failure() {
+    deterministic::Runner::default().start(|context| async move {
+        // Both writers own the same prefix.
+        let pending = PendingSyncs::default();
+        let context = DelayedSyncContext {
+            inner: context,
+            pending: pending.clone(),
+        };
+        let journal = variable::Journal::<_, u64>::init(context, variable_overlap_cfg("offsets"))
+            .await
+            .unwrap();
+        let (journal, _) = journal.append(&1).await.unwrap();
+        let (_journal, handle) = journal.start_sync().await.unwrap();
+
+        // A stopped data writer must not mask a failure in the offsets.
+        assert_eq!(pending.lock().len(), 2);
+        drop(next_pending_sync(&pending));
+        let offsets = next_pending_sync(&pending);
+        offsets
+            .release
+            .send(Err(RuntimeError::WriteFailed))
+            .unwrap();
+        assert!(matches!(
+            handle.now_or_never(),
+            Some(Err(RuntimeError::WriteFailed))
+        ));
+    });
 }
 
 #[test]

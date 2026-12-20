@@ -101,8 +101,8 @@ impl Teardown {
 ///   own suite (key a)  <------- connection ------->   peer suite (key b)
 /// ```
 ///
-/// Both ends sign the handshake, so a connection is identified by the pair and not by the peer
-/// suite alone. Two pairs are equal when both suites are.
+/// Each end authenticates under its own suite. Two connections use the same pair only
+/// when both suites match.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pair<S> {
     /// Suite the local node authenticates under. `None` leaves the choice to the handshake,
@@ -200,12 +200,27 @@ impl<'a, S: Clone + PartialEq> Local<'a, S> {
     /// The preferred pair has no own suite while no tracked set registers one that pairs with
     /// `latest`. It then stands for a connection under `latest` with any own key, so a node
     /// that no tracked set names never replaces a connection on account of its own key.
-    pub fn candidates(&self, suites: &[(u64, S)], latest: Option<&S>) -> Vec<Pair<S>> {
+    ///
+    /// A session admitted under any own key can be absent from the shared pairs. It
+    /// still outranks sets older than the newest one that names its peer suite.
+    fn candidates(
+        &self,
+        suites: &[(u64, S)],
+        latest: Option<&S>,
+        session: Option<&Pair<S>>,
+    ) -> Vec<Pair<S>> {
         let Some(latest) = latest else {
             return Vec::new();
         };
+        let own = self.newest(latest);
+        if let Some(live) = session
+            && live.peer == *latest
+            && own.is_none_or(|key| live.own.as_ref() == Some(key))
+        {
+            return Vec::new();
+        }
         let preferred = Pair {
-            own: self.newest(latest).cloned(),
+            own: own.cloned(),
             peer: latest.clone(),
         };
         let unnamed = self
@@ -217,12 +232,22 @@ impl<'a, S: Clone + PartialEq> Local<'a, S> {
                 own: Some(own.clone()),
                 peer: latest.clone(),
             });
-        let shared = suites.iter().rev().filter_map(|(index, peer)| {
-            self.at(*index).map(|own| Pair {
-                own: Some(own.clone()),
-                peer: peer.clone(),
-            })
-        });
+
+        // When the listener admits any own key, the dialer and listener
+        // rank the live link by the newest set naming its peer suite.
+        let cutoff = session
+            .map(|live| &live.peer)
+            .filter(|peer| self.newest(peer).is_none());
+        let shared = suites
+            .iter()
+            .rev()
+            .take_while(|(_, peer)| Some(peer) != cutoff)
+            .filter_map(|(index, peer)| {
+                self.at(*index).map(|own| Pair {
+                    own: Some(own.clone()),
+                    peer: peer.clone(),
+                })
+            });
         let mut candidates = vec![preferred];
         for pair in unnamed.chain(shared) {
             if !candidates.contains(&pair) {
@@ -266,10 +291,9 @@ fn rank<S: PartialEq>(candidates: &[Pair<S>], pair: &Pair<S>) -> usize {
 ///     reserve      ---- listen(pair, Decision) ---->  admits under the decision
 /// ```
 ///
-/// A claim is not authenticated, so it writes no tracker state. A party that only sends the name
-/// of a peer therefore cannot keep that peer from connecting, and a second claim with the same
-/// name cannot undo the decision of a handshake that is running. Peer sets registered meanwhile
-/// do not undo it either.
+/// The tracker treats the claimed name as unverified. Claiming a peer's name cannot keep
+/// that peer from connecting or undo a decision for a handshake already in progress.
+/// Peer sets registered meanwhile do not undo it either.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision<S> {
     /// Reservation of the connection the peer had then, if it had connected.
@@ -374,12 +398,15 @@ impl<S: Clone + PartialEq> Sessions<S> {
         }
     }
 
+    fn active(&self) -> Option<&Session<S>> {
+        self.session.as_ref().filter(|session| session.connected)
+    }
+
     /// Returns the pair of the session if a replacement may be reserved for it: the session is
     /// connected and the replacement slot is free.
     fn replaceable(&self) -> Option<&Pair<S>> {
-        self.session
-            .as_ref()
-            .filter(|session| session.connected && self.replacement.is_none())
+        self.active()
+            .filter(|_| self.replacement.is_none())
             .map(|session| &session.pair)
     }
 
@@ -439,7 +466,8 @@ impl<S: Clone + PartialEq> Sessions<S> {
         let Some(session) = self.replaceable() else {
             return Vec::new();
         };
-        let mut pairs: Vec<_> = candidates[..rank(candidates, session)]
+        let mut pairs: Vec<_> = self
+            .ahead(candidates)
             .iter()
             .filter(|candidate| suites.contains(&candidate.peer))
             .map(|candidate| (candidate.peer.clone(), candidate.own.clone()))
@@ -460,10 +488,7 @@ impl<S: Clone + PartialEq> Sessions<S> {
     /// Returns the reservation of the session if it has connected, as a listener notes it
     /// when it decides which pairs may replace the session.
     pub fn live(&self) -> Option<u64> {
-        self.session
-            .as_ref()
-            .filter(|session| session.connected)
-            .map(|session| session.id)
+        self.active().map(|session| session.id)
     }
 
     /// Returns `true` if a connection that a listener admitted while the session was `live`
@@ -751,7 +776,7 @@ impl<S: Clone + PartialEq> Dialing<S> {
         latest: Option<&S>,
         local: &Local<'_, S>,
     ) -> Option<Pair<S>> {
-        let candidates = local.candidates(registered, latest);
+        let candidates = local.candidates(registered, latest, self.sessions.replaceable());
         let ahead = self.sessions.ahead(&candidates);
 
         // Find the place after the pair tried last, compared as dialed. A pair that is not a
@@ -791,8 +816,11 @@ impl<S: Clone + PartialEq> Dialing<S> {
         if !matches!(self.status(), Status::Inert) && self.cooling(now) {
             return Vec::new();
         }
-        self.sessions
-            .open(accepted, &local.candidates(registered, latest), local)
+        self.sessions.open(
+            accepted,
+            &local.candidates(registered, latest, self.sessions.replaceable()),
+            local,
+        )
     }
 
     /// Return what the listener is told for the peer before it answers a handshake: the pairs
@@ -835,7 +863,7 @@ impl<S: Clone + PartialEq> Dialing<S> {
     /// ```
     pub fn reorder(&mut self, registered: &[(u64, S)], latest: Option<&S>, local: &Local<'_, S>) {
         let order: Vec<_> = local
-            .candidates(registered, latest)
+            .candidates(registered, latest, None)
             .into_iter()
             .map(|pair| local.dialed(pair))
             .collect();
@@ -1135,14 +1163,14 @@ mod tests {
         let local = Local::new(&own, &[], same_protocol);
         let peer = [(10, 5), (12, 6)];
         assert_eq!(
-            local.candidates(&peer, Some(&6)),
+            local.candidates(&peer, Some(&6), None),
             vec![pair(2, 6), pair(1, 5)]
         );
 
         // A set that names both under the preferred pair adds nothing.
         let peer = [(10, 5), (11, 6)];
         assert_eq!(
-            local.candidates(&peer, Some(&6)),
+            local.candidates(&peer, Some(&6), None),
             vec![pair(2, 6), pair(1, 5)]
         );
 
@@ -1152,7 +1180,7 @@ mod tests {
         let local = Local::new(&own, &[], same_protocol);
         let peer = [(10, 5), (12, 6)];
         assert_eq!(
-            local.candidates(&peer, Some(&6)),
+            local.candidates(&peer, Some(&6), None),
             vec![pair(1, 6), pair(1, 5)]
         );
     }
@@ -1163,7 +1191,7 @@ mod tests {
     #[test]
     fn test_unregistered_own_suite_ranks_with_any_other() {
         let local = Local::new(&[], &[3, 14], same_protocol);
-        let candidates = local.candidates(&[(10, 5)], Some(&5));
+        let candidates = local.candidates(&[(10, 5)], Some(&5), None);
         assert_eq!(candidates, vec![Pair { own: None, peer: 5 }]);
         assert_eq!(local.retained(&5), Some(3));
         assert_eq!(local.retained(&15), Some(14));
@@ -1226,7 +1254,7 @@ mod tests {
             let own = [(1, 21)];
             let local = Local::new(&own, &last, same_protocol);
             assert_eq!(
-                local.candidates(&peer, Some(&12)),
+                local.candidates(&peer, Some(&12), None),
                 [
                     Pair {
                         own: None,
@@ -1601,7 +1629,7 @@ mod tests {
         // The only candidate is the newest suite of the peer under any own key.
         let local = Local::new(&[], &[], |_, _| true);
         let suites = [3, 2, 1];
-        let candidates = local.candidates(&[(0, 1), (1, 2), (2, 3)], Some(&3));
+        let candidates = local.candidates(&[(0, 1), (1, 2), (2, 3)], Some(&3), None);
         assert_eq!(candidates, [Pair { own: None, peer: 3 }]);
 
         // The session runs under own key 9, which no set registers.
@@ -1621,7 +1649,7 @@ mod tests {
         let own = [(1, 11)];
         let local = Local::new(&own, &[], same_protocol);
         let suites = [25, 12, 21];
-        let candidates = local.candidates(&[(0, 21), (1, 12), (2, 25)], Some(&25));
+        let candidates = local.candidates(&[(0, 21), (1, 12), (2, 25)], Some(&25), None);
         assert_eq!(
             candidates,
             [
@@ -1641,6 +1669,68 @@ mod tests {
             sessions.open(&suites, &candidates, &local),
             [(25, None), (12, Some(11))]
         );
+    }
+
+    /// A listener can accept a pair that no shared set names. Once connected, it must
+    /// not fall back to a pair that the new link just replaced.
+    ///
+    /// ```text
+    ///   set        0    1    2    3
+    ///   local     10   20    -    -
+    ///   peer      11   21   31   32
+    ///   link          (20,21) -> (30,31)
+    /// ```
+    #[test]
+    fn test_link_admitted_under_any_own_key_outranks_older_shared_sets() {
+        deterministic::Runner::default().start(|mut context| async move {
+            let local = Local::new(&[(0, 10), (1, 20)], &[], same_protocol);
+            let registered = [(0, 11), (1, 21), (2, 31), (3, 32)];
+            let accepted = [32, 31, 21, 11];
+            let mut dialing = Dialing::new();
+            dialing.sessions.reserve(0, pair(20, 21));
+            assert_eq!(dialing.connect(&accepted, 20), ConnectResult::Session);
+
+            // A peer that knows set 2 can replace the link under any local key of protocol 3.
+            let decision =
+                dialing.decide(context.current(), &accepted, &registered, Some(&32), &local);
+            assert_eq!(
+                dialing.reserve(
+                    &mut context,
+                    Duration::ZERO,
+                    1,
+                    pair(30, 31),
+                    Some(&decision),
+                    &accepted
+                ),
+                ReserveResult::Reserved
+            );
+            assert_eq!(dialing.connect(&accepted, 30), ConnectResult::Replacement);
+            assert!(dialing.release(0));
+
+            // Even after a failed dial, only the newest peer key is ahead in either direction.
+            let next = || Pair {
+                own: None,
+                peer: 32,
+            };
+            assert_eq!(dialing.target(&registered, Some(&32), &local), Some(next()));
+            assert_eq!(
+                dialing.reserve(&mut context, Duration::ZERO, 2, next(), None, &accepted),
+                ReserveResult::Reserved
+            );
+            assert!(!dialing.release(2));
+            assert_eq!(dialing.target(&registered, Some(&32), &local), Some(next()));
+            assert_eq!(
+                dialing.admitted(context.current(), &accepted, &registered, Some(&32), &local),
+                [(32, None)]
+            );
+
+            // A disconnect restores the ordinary shared fallback.
+            assert!(dialing.release(1));
+            assert_eq!(
+                dialing.target(&registered, Some(&32), &local),
+                Some(pair(20, 21))
+            );
+        });
     }
 
     /// Checks that a connection takes the own suite its handshake used when it connects, so a

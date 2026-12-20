@@ -14,7 +14,7 @@ use commonware_consensus::{
     types::View,
 };
 use commonware_cryptography::{
-    ChaCha20Poly1305, Digest, Hasher, Sha256, Signer as _,
+    Blake3, ChaCha20Poly1305, Digest, Hasher, Sha256, Signer as _,
     bls12381::primitives::{
         group::G2,
         variant::{MinSig, Variant},
@@ -28,7 +28,7 @@ use commonware_runtime::{Listener, Network, Runner, Spawner, Supervisor as _, to
 use commonware_stream::{
     Entry as _, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
     utils::Timeout,
 };
 use commonware_utils::{
@@ -239,19 +239,16 @@ fn main() {
 
         // Start listener
         let mut listener = context.bind(socket).await.expect("failed to bind listener");
-        let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-            Sake::new(
-                signer.public_key(),
-                Duration::from_secs(1),
-                Duration::from_secs(60),
-            )
-            .with(signer, sake::X25519),
-        );
+        let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
+            Duration::from_secs(1),
+            Duration::from_secs(60),
+        ));
 
         // Every validator is named by its Ed25519 key and connects under one suite.
-        let suite = upgrader
-            .keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
-            .suite(&());
+        let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+            upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+        let suite = legacy.suite(&());
         let upgrader = Timeout::new(upgrader, NZDuration!(Duration::from_secs(5)));
         loop {
             // Listen for connection

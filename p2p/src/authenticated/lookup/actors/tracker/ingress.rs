@@ -374,9 +374,9 @@ impl<N: Array, S: Suite> crate::AddressableManager for Oracle<N, S> {
     /// a peer is dialed under, how long a suite stays accepted, and how to change keys.
     ///
     /// A tracker compares suite values, so register a peer whose suite does not change with the
-    /// same value as before. A newer set may give a peer a new key under the SAKE V2 scheme byte
-    /// of an older suite. The peer is then accepted under either key while a tracked set
-    /// registers it, and a connection under the older key moves to the newer one. Register each
+    /// same value as before. A newer set may give a peer a new key under the same registry
+    /// entry. The peer is accepted under either key while a tracked set registers it,
+    /// and a connection under the older key moves to the newer one. Register each
     /// set through one registry entry created from the node's handshake, as in
     /// `oracle.track(index, entry.peers(peers))`.
     ///

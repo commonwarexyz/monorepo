@@ -159,7 +159,6 @@ mod test {
                 },
                 grafted_metadata_partition: base.grafted_metadata_partition.clone(),
                 translator: TwoCap,
-                init_cache: base.init_cache,
                 init_buffer: base.init_buffer,
                 init_concurrency: NZUsize!(2),
             };

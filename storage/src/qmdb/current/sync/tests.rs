@@ -728,8 +728,8 @@ fn test_current_sync_persist_failure_reopens_at_target() {
 
         // Failing every blob removal fails the prune that records the boundary, after the
         // frontier is written.
-        let faults = context.storage_fault_config();
-        faults.write().remove_rate = Some(probability!(1.0));
+        let faults = context.storage();
+        faults.set_remove_rate(Some(probability!(1.0)));
         let result = crate::qmdb::sync::sync::<Db, _>(crate::qmdb::sync::Config {
             context: context.child("sync"),
             db_config: local_config.clone(),
@@ -744,7 +744,7 @@ fn test_current_sync_persist_failure_reopens_at_target() {
         })
         .await;
         assert!(matches!(result, Err(crate::qmdb::sync::Error::Database(_))));
-        faults.write().remove_rate = None;
+        faults.set_remove_rate(None);
 
         // The database opens at the target and finishes the interrupted deletion.
         let reopened: Db = Db::init(context.child("reopened"), local_config, None)

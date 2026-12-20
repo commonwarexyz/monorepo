@@ -285,7 +285,7 @@ impl Strategy for Explorer {
         reduce_op: RD,
     ) -> R
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         INIT: Fn() -> T + Send + Sync,
         T: Send,
         R: Send,
@@ -311,7 +311,7 @@ impl Strategy for Explorer {
         reduce_op: RD,
     ) -> Result<R, E>
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         R: Send,
         E: Send,
         ID: Fn() -> R + Send + Sync,
@@ -329,7 +329,7 @@ impl Strategy for Explorer {
     #[track_caller]
     fn map_collect_vec<I, F, T>(&self, iter: I, map_op: F) -> Vec<T>
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         F: Fn(I::Item) -> T + Send + Sync,
         T: Send,
     {
@@ -344,7 +344,7 @@ impl Strategy for Explorer {
     #[track_caller]
     fn try_map_collect_vec<I, F, T, E>(&self, iter: I, map_op: F) -> Result<Vec<T>, E>
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         F: Fn(I::Item) -> Result<T, E> + Send + Sync,
         T: Send,
         E: Send,
@@ -360,7 +360,7 @@ impl Strategy for Explorer {
     #[track_caller]
     fn map_init_collect_vec<I, INIT, T, F, R>(&self, iter: I, init: INIT, map_op: F) -> Vec<R>
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         INIT: Fn() -> T + Send + Sync,
         T: Send,
         F: Fn(&mut T, I::Item) -> R + Send + Sync,
@@ -383,7 +383,7 @@ impl Strategy for Explorer {
         map_op: F,
     ) -> Vec<R>
     where
-        I: IntoIterator<IntoIter: Send, Item: Send> + Send,
+        I: IntoIterator<Item: Send>,
         INIT: Fn() -> T + Send + Sync,
         T: Send,
         F: Fn(&mut T, I::Item) -> R + Send + Sync,

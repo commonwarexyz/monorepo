@@ -78,6 +78,12 @@ abstract contract LibQMDBGasTest is QMDBTest {
         vm.snapshotGasLastFrame(_qmdbGroup("Any"), "range-383-middle-34-opaque-4-to-37-byte-operations");
         assertTrue(valid);
 
+        // A full range makes the per-node cost visible across all peaks.
+        range = batchBuilder.operationsCase(383, _sequence(0, 383), ProofKind.Range);
+        valid = this.verifyAnyRange(range);
+        vm.snapshotGasLastFrame(_qmdbGroup("Any"), "range-383-full-opaque-4-to-37-byte-operations");
+        assertTrue(valid);
+
         BatchCase memory multi = batchBuilder.operationsCase(383, _sparseLocations(), ProofKind.Multi);
         valid = this.verifyAnyMulti(multi);
         vm.snapshotGasLastFrame(_qmdbGroup("Any"), "sparse-383-three-opaque-4-25-12-byte-operations");

@@ -1201,11 +1201,11 @@ mod tests {
 
             // Fail a sample of syncs and removals so destroy stops at varying depths, from the
             // first metadata blob through the journal's own teardown.
-            context.storage_fault_config().write().sync_rate = Some(probability!(0.3));
-            context.storage_fault_config().write().remove_rate = Some(probability!(0.1));
+            context.storage().set_sync_rate(Some(probability!(0.3)));
+            context.storage().set_remove_rate(Some(probability!(0.1)));
             let result = merkle.destroy().await;
-            context.storage_fault_config().write().sync_rate = None;
-            context.storage_fault_config().write().remove_rate = None;
+            context.storage().set_sync_rate(None);
+            context.storage().set_remove_rate(None);
             if result.is_ok() {
                 return (0, 0);
             }
@@ -1313,7 +1313,7 @@ mod tests {
         context: deterministic::Context,
     ) {
         // Pin the reopen that discards unsynced writes, so it shows only the synced tree.
-        context.storage_fault_config().write().reopen_flush_rate = probability!(0.0);
+        context.storage().set_reopen_flush_rate(probability!(0.0));
 
         // Prune a tree of 100 leaves to 60, so the metadata holds the boundary and the pins for
         // nodes the journal has pruned.
@@ -2766,8 +2766,9 @@ mod tests {
         let hasher = Standard::<Sha256>::new(ForwardFold);
 
         // Fresh initialization must not reset or remove any journal storage.
-        context.storage_fault_config().write().remove_rate =
-            Some(commonware_utils::probability!(1.0));
+        context
+            .storage()
+            .set_remove_rate(Some(commonware_utils::probability!(1.0)));
         let sync_cfg = SyncConfig::<F, sha256::Digest, Sequential> {
             config: test_config(),
             range: non_empty_range!(Location::<F>::new(0), Location::<F>::new(52)),
@@ -2779,7 +2780,7 @@ mod tests {
                 .await
                 .unwrap();
 
-        context.storage_fault_config().write().remove_rate = None;
+        context.storage().set_remove_rate(None);
 
         // Should be fresh structure starting empty
         assert_eq!(sync_mmr.size(), 0);
@@ -2847,8 +2848,9 @@ mod tests {
 
         // A retry over the same range finds the journal already empty at the sync start and keeps
         // it. Any blob removal would fail.
-        context.storage_fault_config().write().remove_rate =
-            Some(commonware_utils::probability!(1.0));
+        context
+            .storage()
+            .set_remove_rate(Some(commonware_utils::probability!(1.0)));
         let mut merkle = Merkle::<F, _, Digest, Sequential>::init_sync(
             context.child("retry"),
             SyncConfig {
@@ -2859,7 +2861,7 @@ mod tests {
         )
         .await
         .unwrap();
-        context.storage_fault_config().write().remove_rate = None;
+        context.storage().set_remove_rate(None);
         assert_eq!(merkle.size(), prune_pos);
 
         // The kept journal extends from the boundary pins to the reference root.
@@ -3217,7 +3219,7 @@ mod tests {
                         let merkle = seed_recovery_tree::<F>(&context, cfg.clone(), leaves).await;
                         let root = merkle.root(&hasher, 0).unwrap();
                         drop(merkle);
-                        *context.storage_fault_config().write() = deterministic::FaultConfig {
+                        context.storage().set_config(deterministic::FaultConfig {
                             write_rate: Some(deterministic::WriteConfig {
                                 failure_rate: commonware_utils::probability!(0.2),
                                 retention_rate: commonware_utils::probability!(0.5),
@@ -3230,7 +3232,7 @@ mod tests {
                                 partial_rate: commonware_utils::probability!(0.5),
                             }),
                             ..Default::default()
-                        };
+                        });
                         let result = Merkle::<F, _, Digest, Sequential>::init_sync(
                             context.child("interrupted"),
                             SyncConfig {
@@ -3245,7 +3247,9 @@ mod tests {
                         (root, succeeded)
                     });
                 deterministic::Runner::from(checkpoint).start(move |context| async move {
-                    *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                    context
+                        .storage()
+                        .set_config(deterministic::FaultConfig::default());
                     let hasher = Standard::<Sha256>::new(ForwardFold);
                     let cfg = test_config();
                     let merkle = Merkle::<F, _, Digest, Sequential>::init(

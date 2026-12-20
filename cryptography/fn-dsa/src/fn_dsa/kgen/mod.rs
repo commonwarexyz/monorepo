@@ -42,13 +42,13 @@
 //! the FN-DSA standard when published (before the 1.0 version
 //! release).**
 
-mod fxp;
-mod gauss;
-mod mp31;
-mod ntru;
-mod poly;
-mod vect;
-mod zint31;
+pub(crate) mod fxp;
+pub(crate) mod gauss;
+pub(crate) mod mp31;
+pub(crate) mod ntru;
+pub(crate) mod poly;
+pub(crate) mod vect;
+pub(crate) mod zint31;
 
 use crate::fn_dsa::{
     PRNG, codec, hashed_vrfykey_from_vrfykey, mq, shake, sign_key_size, vrfy_key_size,

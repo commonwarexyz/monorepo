@@ -179,7 +179,6 @@ where
     where
         R: rand_core::CryptoRng,
         D: Digest,
-        Self::Subject<'a, D>: Copy,
     {
         self.inner.verify_certificates(rng, certificates, strategy)
     }
@@ -263,7 +262,6 @@ where
         R: rand_core::CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: Send,
     {
         let verification = self.inner.verify_attestations(
             rng,
@@ -297,9 +295,8 @@ where
         R: rand_core::CryptoRng,
         D: Digest,
         I: IntoIterator<Item = Attestation<Self>>,
-        I::IntoIter: ExactSizeIterator + Send,
+        I::IntoIter: ExactSizeIterator,
         J: IntoIterator<Item = &'a Attestation<Self>>,
-        J::IntoIter: Send,
     {
         certificate::optimistic_assemble::<Self, _, D, _, _>(
             self, rng, subject, pending, verified, strategy,
@@ -312,7 +309,7 @@ where
         strategy: &impl commonware_parallel::Strategy,
     ) -> Result<Self::Certificate, AssemblyError>
     where
-        I: Iterator<Item = Attestation<Self>> + Send,
+        I: Iterator<Item = Attestation<Self>>,
     {
         let result = self.inner.assemble(
             non_empty![@attestations.into_iter().map(|attestation| Attestation {
@@ -325,6 +322,14 @@ where
             return result.and(Err(AssemblyError::RecoveryFailed));
         }
         result
+    }
+
+    fn is_stateful(&self) -> bool {
+        self.inner.is_stateful()
+    }
+
+    fn recover_signature(&self, signature: &Self::Signature) -> Option<u64> {
+        self.inner.recover_signature(signature)
     }
 
     fn is_attributable() -> bool {

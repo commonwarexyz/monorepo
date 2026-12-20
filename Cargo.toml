@@ -2,26 +2,34 @@
 members = [
     "actor",
     "allocator",
-    "allocator/bcmalloc/bench",
-    "allocator/bcmalloc/bench-apps",
-    "allocator/bcmalloc/bench-data",
-    "allocator/bcmalloc/cabi",
+    "allocator/mailloc/bench",
+    "allocator/mailloc/bench-apps",
+    "allocator/mailloc/bench-data",
+    "allocator/mailloc/cabi",
     "bench",
     "broadcast",
     "clearing",
     "codec",
     "codec/macros",
     "coding",
+    "coding/reed-solomon",
     "collector",
     "conformance",
     "conformance/macros",
     "consensus",
     "cryptography",
+    "cryptography/aes",
+    "cryptography/blake3",
     "cryptography/crc",
     "cryptography/curve25519",
+    "cryptography/faest",
     "cryptography/fn-dsa",
+    "cryptography/keccak",
     "cryptography/ml-dsa",
     "cryptography/ml-kem",
+    "cryptography/sha2",
+    "cryptography/slh-dsa",
+    "cryptography/wots-c",
     "deployer",
     "formatting",
     "glue",
@@ -36,6 +44,7 @@ members = [
     "simd",
     "storage",
     "stream",
+    "stream/wots-c",
     "invariants",
     "utils",
     "examples/bridge",
@@ -136,23 +145,31 @@ clap = "4.6.1"
 colored = "3.1.1"
 commonware-actor = { version = "2026.11.0", path = "actor" }
 commonware-allocator = { version = "2026.11.0", path = "allocator", default-features = false }
-commonware-allocator-bcmalloc-bench-data = { version = "2026.11.0", path = "allocator/bcmalloc/bench-data" }
+commonware-allocator-mailloc-bench-data = { version = "2026.11.0", path = "allocator/mailloc/bench-data" }
 commonware-bench = { version = "2026.11.0", path = "bench" }
 commonware-broadcast = { version = "2026.11.0", path = "broadcast" }
 commonware-clearing = { version = "2026.11.0", path = "clearing" }
 commonware-codec = { version = "2026.11.0", path = "codec", default-features = false }
 commonware-codec-macros = { version = "2026.11.0", path = "codec/macros" }
 commonware-coding = { version = "2026.11.0", path = "coding" }
+commonware-coding-reed-solomon = { version = "2026.11.0", path = "coding/reed-solomon", default-features = false }
 commonware-collector = { version = "2026.11.0", path = "collector" }
 commonware-conformance = { version = "2026.11.0", path = "conformance" }
 commonware-conformance-macros = { version = "2026.11.0", path = "conformance/macros" }
 commonware-consensus = { version = "2026.11.0", path = "consensus" }
 commonware-cryptography = { version = "2026.11.0", path = "cryptography", default-features = false }
+commonware-cryptography-aes = { version = "2026.11.0", path = "cryptography/aes", default-features = false }
+commonware-cryptography-blake3 = { version = "2026.11.0", path = "cryptography/blake3", default-features = false }
 commonware-cryptography-crc = { version = "2026.11.0", path = "cryptography/crc", default-features = false }
 commonware-cryptography-curve25519 = { version = "2026.11.0", path = "cryptography/curve25519", default-features = false }
+commonware-cryptography-faest = { version = "2026.11.0", path = "cryptography/faest", default-features = false }
 commonware-cryptography-fn-dsa = { version = "2026.11.0", path = "cryptography/fn-dsa", default-features = false }
+commonware-cryptography-keccak = { version = "2026.11.0", path = "cryptography/keccak", default-features = false }
 commonware-cryptography-ml-dsa = { version = "2026.11.0", path = "cryptography/ml-dsa", default-features = false }
 commonware-cryptography-ml-kem = { version = "2026.11.0", path = "cryptography/ml-kem", default-features = false }
+commonware-cryptography-sha2 = { version = "2026.11.0", path = "cryptography/sha2", default-features = false }
+commonware-cryptography-slh-dsa = { version = "2026.11.0", path = "cryptography/slh-dsa", default-features = false }
+commonware-cryptography-wots-c = { version = "2026.11.0", path = "cryptography/wots-c", default-features = false }
 commonware-deployer = { version = "2026.11.0", path = "deployer", default-features = false }
 commonware-formatting = { version = "2026.11.0", path = "formatting", default-features = false }
 commonware-invariants = { version = "2026.11.0", path = "invariants" }
@@ -167,6 +184,7 @@ commonware-runtime-macros = { version = "2026.11.0", path = "runtime/macros" }
 commonware-simd = { version = "2026.11.0", path = "simd", default-features = false }
 commonware-storage = { version = "2026.11.0", path = "storage", default-features = false }
 commonware-stream = { version = "2026.11.0", path = "stream" }
+commonware-stream-wots-c = { version = "2026.11.0", path = "stream/wots-c" }
 commonware-utils = { version = "2026.11.0", path = "utils", default-features = false }
 console-subscriber = "0.5.0"
 const-hex = { version = "1.19.1", default-features = false }
@@ -274,10 +292,10 @@ debug = "line-tables-only"
 # "release" although they incur some performance penalty.
 overflow-checks = true
 
-# The build behind bcmalloc's benchmarks.json, which its benchmark recipes and C
+# The build behind mailloc's benchmarks.json, which its benchmark recipes and C
 # library use: one codegen unit, fat LTO and no overflow checks, as the
 # allocators it is compared with are built.
-[profile.bcmalloc]
+[profile.mailloc]
 inherits = "release"
 codegen-units = 1
 lto = "fat"
@@ -286,7 +304,7 @@ overflow-checks = false
 
 # snmalloc-sys 0.7 builds snmalloc as a CMake Debug build at -O0 whenever its
 # build script sees debug info enabled.
-[profile.bcmalloc.package.snmalloc-sys]
+[profile.mailloc.package.snmalloc-sys]
 debug = false
 
 [profile.release-with-debug]
@@ -321,6 +339,9 @@ opt-level = 3
 [profile.test.package.chacha20poly1305]
 opt-level = 3
 
+[profile.test.package.commonware-coding-reed-solomon]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography]
 opt-level = 3
 
@@ -330,10 +351,34 @@ opt-level = 3
 [profile.test.package.commonware-cryptography-fn-dsa]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-keccak]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-ml-dsa]
 opt-level = 3
 
+[profile.test.package.commonware-cryptography-aes]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-blake3]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-faest]
+opt-level = 3
+
 [profile.test.package.commonware-cryptography-ml-kem]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-sha2]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-slh-dsa]
+opt-level = 3
+
+[profile.test.package.commonware-cryptography-wots-c]
+opt-level = 3
+
+[profile.test.package.commonware-stream-wots-c]
 opt-level = 3
 
 [profile.test.package.ctutils]

@@ -1,0 +1,108 @@
+//! WOTS+C one-time signatures for individual messages, ordered streams and consensus votes.
+//!
+//! A [Variant] pairs a [HashFamily] ([Blake3], [Sha256] or [Sha3]) with a [Parameters] profile. The
+//! profile sets the node width `n` in bytes, radix `w`, chain count `l` and target digit sum.
+//!
+//! ```text
+//!   profile        chain bits    n     w    l    target sum   sig bytes   chained sig
+//!   ------------   ----------   --   ---   --   -----------   ---------   -----------
+//!   W512                  128   16   512   14         4,900         240           256
+//!   W256                  128   16   256   16         2,585         272           288
+//!   W256Balanced          128   16   256   16         2,040         272           288
+//!   W16                   128   16    16   32           240         528           544
+//!   W256_192              192   24   256   24         3,060         600           624
+//!   W256_256              256   32   256   32         4,080       1,056         1,088
+//! ```
+//!
+//! The chain nodes have `8 * n` bits. All profiles use a 256-bit message prehash, so classical
+//! collision resistance is at most 128 bits.
+//!
+//! Use each `(seed, label, counter)` with one variant and sign at most once.
+//!
+//! `commonware-simd` selects AVX-512, AVX2, Armv9, NEON or scalar code for chain evaluation, salt
+//! search and batch verification.
+//!
+//! - [PreparedKey] stores the chain tables for one [PublicKey] and [Signature].
+//! - [ChainSigner] and [ChainVerifier] advance one key per [ChainedSignature].
+//! - [consensus] and [impl_certificate_wots_c!] authenticate vote keys with epoch Merkle trees.
+//! - [commonware-stream-wots-c](https://docs.rs/commonware-stream-wots-c) authenticates ordered
+//!   records with chained signatures.
+//!
+//! # Preparing a signature
+//!
+//! The message digest and salt determine one digit per chain for a given key. The signer searches
+//! for a salt that satisfies the profile's digit constraints. A prepared key stores every chain
+//! position, so after the search the signer can gather the selected nodes directly. A stateless
+//! signer computes each chain only as far as its digit.
+//!
+//! For `W16`, each chain has 16 positions. A digit of 5 divides the work between the signer and
+//! verifier.
+//!
+//! ```text
+//! position      0 -----------> 5 ---------------------> 15
+//!               |    5 steps   |       10 steps          |
+//!            secret        signed node                  tip
+//!                              |                         |
+//!                          signature              public key input
+//! ```
+//!
+//! The 32 digits sum to 240. Verification therefore needs `32 * 15 - 240 = 240` chain steps in
+//! total. `verify_batch` checks the digits first, pools chains across signatures that pass this
+//! check, then compares each recovered key with the expected key at the original input index.
+//!
+//! # Searching several salts per compression
+//!
+//! The salt counter is separate from the counter that identifies the one-time key. For BLAKE3
+//! profiles with 16-byte nodes, each keyed output block supplies four candidate digests. The high
+//! counter bits select the block number and the low two bits select the digest.
+//!
+//! ```text
+//! input    [48 zero bytes | 12-byte salt prefix | block number 1]
+//!                                   |
+//!                             keyed BLAKE3
+//!                                   |
+//! output        [  0..16  | 16..32  | 32..48  | 48..64  ]   bytes
+//! counter           4         5         6         7
+//!                                       |
+//!                          salt = prefix || LE32(6)
+//! ```
+//!
+//! The signer derives the salt prefix from secret key material and the message digest. Both parties
+//! derive the BLAKE3 key from the label, one-time key counter and message digest.
+//!
+//! SIMD lanes test consecutive blocks together. If counter 6 is the first match, the signer appends
+//! 6 to the prefix as a little-endian 32-bit integer. The verifier goes directly to bytes 32
+//! through 47 of block 1.
+
+#![doc(
+    html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
+    html_favicon_url = "https://commonware.xyz/favicon.ico"
+)]
+#![cfg_attr(not(any(feature = "std", test)), no_std)]
+
+#[cfg(not(feature = "std"))]
+extern crate alloc;
+
+// Gate the module directly so its exported macro remains accessible by absolute path.
+#[cfg(not(any(
+    commonware_stability_BETA,
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // ALPHA
+pub mod consensus;
+commonware_macros::stability_mod!(ALPHA, mod scheme);
+commonware_macros::stability_mod!(ALPHA, mod simd);
+
+commonware_macros::stability_scope!(ALPHA {
+    pub use scheme::{
+        BatchItem, Blake3, ChainSigner, ChainVerifier, ChainedSignature, Error, HashFamily, LABEL_LEN, Label,
+        Parameters, PreparedKey, PublicKey, SEED_LEN, Sha3, Sha256, Signature, Variant, W16, W256,
+        W256_192, W256_256, W256Balanced, W512, WotsC, WotsCBlake3_192, WotsCBlake3_256,
+        WotsCBlake3W16, WotsCBlake3W256, WotsCBlake3W256Balanced, WotsCBlake3W512, WotsCSha3_192,
+        WotsCSha3_256, WotsCSha3W16, WotsCSha3W256, WotsCSha3W256Balanced, WotsCSha3W512,
+        WotsCSha256_192, WotsCSha256_256, WotsCSha256W16, WotsCSha256W256, WotsCSha256W256Balanced,
+        WotsCSha256W512, verify_batch,
+    };
+});

@@ -189,10 +189,10 @@ where
                     Some(left) => left - 1,
                 };
                 let fault_config = recovery_fault_config(&mut context);
-                let config = context.storage_fault_config();
-                *config.write() = fault_config;
+                let oracle = context.storage();
+                oracle.set_config(fault_config);
                 drop(recover(context).await);
-                *config.write() = deterministic::FaultConfig::default();
+                oracle.set_config(deterministic::FaultConfig::default());
                 left
             },
         );
