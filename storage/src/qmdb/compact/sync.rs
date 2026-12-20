@@ -12,7 +12,6 @@ use crate::{
 use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_utils::range::NonEmptyRange;
-use core::num::NonZeroU64;
 
 impl<F, E, O, H, S> sync::Database for Db<F, E, O, H, S>
 where
@@ -67,7 +66,6 @@ where
         log: Memory<F, E, O>,
         pinned_nodes: Option<Vec<H::Digest>>,
         range: NonEmptyRange<Location<F>>,
-        _apply_batch_size: NonZeroU64,
     ) -> Result<Self, Error<F>> {
         let last_commit_loc = range.start();
         let (start, ops) = log.into_parts();

@@ -1135,7 +1135,7 @@ where
 }
 
 /// The number of items to apply to the Merkle structure in a single batch.
-const APPLY_BATCH_SIZE: NonZeroU64 = NZU64!(1 << 16);
+pub(crate) const APPLY_BATCH_SIZE: NonZeroU64 = NZU64!(1 << 16);
 
 /// The height of the aligned subtrees a replay at initialization hashes whole, apart from the
 /// tree it appends them to. Small in tests, so ordinary logs span many subtrees.

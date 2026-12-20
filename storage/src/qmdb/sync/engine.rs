@@ -31,7 +31,7 @@ use std::{
 
 // Only the pins survive each batch. Limit the temporary tree to about 16K
 // nodes, or 512 KiB of node digests with SHA-256.
-const MAX_PIN_BATCH_SIZE: NonZeroU64 = NZU64!(1 << 13);
+const PIN_BATCH_SIZE: NonZeroU64 = NZU64!(1 << 13);
 
 /// Type alias for sync engine errors
 type Error<DB, S> =
@@ -167,8 +167,6 @@ where
     pub max_outstanding_requests: NonZeroUsize,
     /// Maximum operations to fetch per batch
     pub fetch_batch_size: NonZeroU64,
-    /// Number of operations to apply in a single batch
-    pub apply_batch_size: NonZeroU64,
     /// Database-specific configuration
     pub db_config: DB::Config,
     /// Channel for receiving sync target updates.
@@ -214,9 +212,6 @@ where
 
     /// Maximum operations to fetch in a single batch
     fetch_batch_size: NonZeroU64,
-
-    /// Number of operations to apply in a single batch
-    apply_batch_size: NonZeroU64,
 
     /// Journal that operations are applied to during sync
     journal: DB::Journal,
@@ -320,7 +315,6 @@ where
             target: config.target,
             max_outstanding_requests: config.max_outstanding_requests,
             fetch_batch_size: config.fetch_batch_size,
-            apply_batch_size: config.apply_batch_size,
             journal,
             source: Arc::new(config.source),
             context: config.context,
@@ -442,15 +436,14 @@ where
         let mut pins = self.pinned_nodes.take().unwrap_or_default();
         let hasher = qmdb::hasher::<DB::Hasher>();
         let config = self.config.journal_config();
-        let batch_size = self.apply_batch_size.min(MAX_PIN_BATCH_SIZE);
 
         // Several small batches can share the digests from one journal read.
         while start < new_start {
             let leaves = self
                 .journal
-                .replay_leaves(&config, start..new_start, batch_size, &hasher)
+                .replay_leaves(&config, start..new_start, PIN_BATCH_SIZE, &hasher)
                 .await?;
-            for chunk in leaves.chunks(batch_size.get() as usize) {
+            for chunk in leaves.chunks(PIN_BATCH_SIZE.get() as usize) {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
                 let tree = base
                     .new_batch()
@@ -788,7 +781,6 @@ where
             self.journal,
             self.pinned_nodes,
             self.target.range,
-            self.apply_batch_size,
         )
         .await?;
 
@@ -961,7 +953,6 @@ pub(crate) mod tests {
             _journal: TestJournal,
             _pinned_nodes: Option<Vec<sha256::Digest>>,
             _range: commonware_utils::range::NonEmptyRange<Location<MmrFamily>>,
-            _apply_batch_size: NonZeroU64,
         ) -> Result<Self, qmdb::Error<MmrFamily>> {
             Ok(Self)
         }
@@ -1027,7 +1018,6 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
             db_config: TestConfig {
                 journal_size,
                 local_state_discards: Arc::new(AtomicUsize::new(0)),
@@ -1056,7 +1046,6 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
             update_rx: None,
             finish_rx: None,
             reached_target_tx: None,
@@ -1366,7 +1355,6 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
-                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,
@@ -1434,7 +1422,6 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
-                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,

@@ -284,7 +284,6 @@ where
             target,
             max_outstanding_requests: sync_config.max_outstanding_requests,
             fetch_batch_size: sync_config.fetch_batch_size,
-            apply_batch_size: sync_config.apply_batch_size,
             db_config: config,
             update_rx: Some(tip_updates),
             finish_rx: finish,

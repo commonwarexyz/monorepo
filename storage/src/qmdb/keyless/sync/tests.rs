@@ -97,7 +97,6 @@ where
             context,
             target: target.clone(),
             source,
-            apply_batch_size: NZU64!(2),
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size,
             db_config,
@@ -266,7 +265,6 @@ where
             },
             context: context.child("client"),
             source: source_db.clone(),
-            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(1),
             update_rx: None,
             finish_rx: None,
@@ -378,7 +376,6 @@ pub(crate) fn test_target_updates_preserve_delayed_boundary<H: KeylessSyncTestHa
             },
             fetch_batch_size: NZU64!(4),
             max_outstanding_requests: NZUsize!(1),
-            apply_batch_size: NZU64!(4),
             update_rx: Some(update_rx),
             finish_rx: None,
             reached_target_tx: None,
@@ -513,7 +510,6 @@ where
             },
             fetch_batch_size: NZU64!(3),
             max_outstanding_requests: NZUsize!(2),
-            apply_batch_size: NZU64!(4),
             update_rx: Some(update_rx),
             finish_rx: None,
             reached_target_tx: None,
@@ -598,7 +594,6 @@ pub(crate) fn test_replay_sync_single_op_range<F: Family>() {
                 range: non_empty_range!(bounds.start, bounds.end),
             },
             source: source.clone(),
-            apply_batch_size: NZU64!(1024),
             max_outstanding_requests: NZUsize!(2),
             update_rx: None,
             finish_rx: None,
@@ -1620,13 +1615,11 @@ fn restart_hashes_compressed_operations_without_decoding_values(
 }
 
 #[rstest::rstest]
-#[case::plain(None, NonZeroU64::MAX)]
-#[case::compressed(Some(1), NonZeroU64::MAX)]
-#[case::one_at_a_time(None, NZU64!(1))]
+#[case::plain(None)]
+#[case::compressed(Some(1))]
 #[commonware_macros::test_traced]
 fn advancing_pins_hashes_the_retained_prefix_without_decoding_values(
     #[case] compression: Option<u8>,
-    #[case] apply_batch_size: NonZeroU64,
 ) {
     deterministic::Runner::default().start(|context| async move {
         // One value fills the buffer before compression. The prefix crosses multiple blobs.
@@ -1666,7 +1659,6 @@ fn advancing_pins_hashes_the_retained_prefix_without_decoding_values(
             source: SequenceSource::new(vec![reply]),
             fetch_batch_size: NZU64!(1),
             max_outstanding_requests: NZUsize!(1),
-            apply_batch_size,
             update_rx: Some(rx),
             finish_rx: None,
             reached_target_tx: None,

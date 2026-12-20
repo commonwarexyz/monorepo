@@ -41,7 +41,6 @@ pub(super) const RESTART_MARSHAL_RETENTION: usize = 64;
 pub(super) const SYNC_BATCH_SIZE: NonZeroU64 = NZU64!(16);
 pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
     fetch_batch_size: SYNC_BATCH_SIZE,
-    apply_batch_size: NZU64!(64),
     max_outstanding_requests: NZUsize!(8),
 };
 
@@ -49,7 +48,6 @@ pub(super) const SYNC_CONFIG: SyncEngineConfig = SyncEngineConfig {
 /// the usual fetch capacity to catch up to the advancing chain.
 pub(super) const SLOW_INITIAL_SYNC: SyncEngineConfig = SyncEngineConfig {
     fetch_batch_size: NZU64!(1),
-    apply_batch_size: NZU64!(1),
     max_outstanding_requests: NZUsize!(1),
 };
 

@@ -774,7 +774,6 @@ mod tests {
                 snapshot_publisher,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 prune_config: None,
@@ -1214,7 +1213,6 @@ mod tests {
                 db_config: 0,
                 sync_config: SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
                 resolvers: (),

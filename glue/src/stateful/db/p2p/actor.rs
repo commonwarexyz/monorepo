@@ -2161,8 +2161,8 @@ mod tests {
             )
             .await;
 
-            // Small fetch and apply batches exercise repeated source polling between journal
-            // writes, with several candidate responses allowed to wait in parallel.
+            // Small fetches exercise repeated source polling between journal writes
+            // while several responses can wait in parallel.
             let synced: TestDb = select! {
                 result = sync::sync(sync::Config {
                     context: pair_context.child("destination"),
@@ -2170,7 +2170,6 @@ mod tests {
                     target: target.clone(),
                     max_outstanding_requests: NZUsize!(4),
                     fetch_batch_size: NZU64!(2),
-                    apply_batch_size: NZU64!(1),
                     db_config: db_config("multiple-batches-destination"),
                     update_rx: None,
                     finish_rx: None,
@@ -2270,7 +2269,6 @@ mod tests {
                     target: target.clone(),
                     max_outstanding_requests: NZUsize!(4),
                     fetch_batch_size: NZU64!(2),
-                    apply_batch_size: NZU64!(1),
                     db_config: variable_db_config("variable-destination", MAX_VALUE_SIZE),
                     update_rx: None,
                     finish_rx: None,
@@ -2483,7 +2481,6 @@ mod tests {
                 target: target.clone(),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(16),
-                apply_batch_size: NZU64!(16),
                 db_config: db_config("f7-destination"),
                 update_rx: None,
                 finish_rx: None,

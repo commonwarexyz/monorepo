@@ -28,7 +28,7 @@ use commonware_cryptography::Hasher;
 use commonware_parallel::Strategy;
 use commonware_runtime::Spawner;
 use commonware_utils::range::NonEmptyRange;
-use core::num::{NonZeroU64, NonZeroUsize};
+use core::num::NonZeroUsize;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -42,7 +42,6 @@ async fn build_db<F, E, U, I, H, C, S>(
     translator: I::Translator,
     pinned_nodes: Option<Vec<H::Digest>>,
     range: NonEmptyRange<Location<F>>,
-    apply_batch_size: NonZeroU64,
     init_concurrency: NonZeroUsize,
     init_buffer: NonZeroUsize,
 ) -> Result<Db<F, E, C, I, H, U, S>, qmdb::Error<F>>
@@ -68,7 +67,7 @@ where
         hasher,
         range.start(),
         pinned_nodes.unwrap_or_default(),
-        apply_batch_size,
+        authenticated::APPLY_BATCH_SIZE,
     )
     .await?;
     let index_context = context.child("index_build");
@@ -158,7 +157,6 @@ where
         log: C,
         pinned_nodes: Option<Vec<H::Digest>>,
         range: NonEmptyRange<Location<F>>,
-        apply_batch_size: NonZeroU64,
     ) -> Result<Self, qmdb::Error<F>> {
         build_db::<F, _, U, _, H, _, _>(
             context,
@@ -167,7 +165,6 @@ where
             config.translator,
             pinned_nodes,
             range,
-            apply_batch_size,
             config.init_concurrency,
             config.init_buffer,
         )

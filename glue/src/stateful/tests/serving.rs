@@ -825,7 +825,6 @@ macro_rules! serving_engine {
                         snapshot_publisher,
                         sync_config: SyncEngineConfig {
                             fetch_batch_size: NZU64!(16),
-                            apply_batch_size: NZU64!(64),
                             max_outstanding_requests: NZUsize!(8),
                         },
                         prune_config: Some(PruneConfig {

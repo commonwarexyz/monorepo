@@ -626,9 +626,6 @@ pub struct SyncEngineConfig {
     /// this limit within every peer's capacity so a large gap can make progress.
     pub fetch_batch_size: NonZeroU64,
 
-    /// Number of operations applied per local apply step.
-    pub apply_batch_size: NonZeroU64,
-
     /// Maximum number of outstanding source requests. The request for the pinned nodes counts
     /// toward it.
     pub max_outstanding_requests: NonZeroUsize,
@@ -4011,7 +4008,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             );
@@ -4045,7 +4041,6 @@ mod tests {
                     tip_rx,
                     SyncEngineConfig {
                         fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                        apply_batch_size: NZU64!(1),
                         max_outstanding_requests: NZUsize!(1),
                     },
                 )
@@ -4073,7 +4068,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -4113,7 +4107,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             );
@@ -4161,7 +4154,6 @@ mod tests {
                             tip_rx,
                             SyncEngineConfig {
                                 fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                                apply_batch_size: NZU64!(1),
                                 max_outstanding_requests: NZUsize!(1),
                             },
                         )
@@ -4206,7 +4198,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -4257,7 +4248,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -4313,7 +4303,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             )
@@ -4348,7 +4337,6 @@ mod tests {
                     tip_rx,
                     SyncEngineConfig {
                         fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                        apply_batch_size: NZU64!(1),
                         max_outstanding_requests: NZUsize!(1),
                     },
                 )
@@ -4388,7 +4376,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             )
@@ -4427,7 +4414,6 @@ mod tests {
                     tip_rx,
                     SyncEngineConfig {
                         fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                        apply_batch_size: NZU64!(1),
                         max_outstanding_requests: NZUsize!(1),
                     },
                 )
@@ -4554,7 +4540,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -4617,7 +4602,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -4674,7 +4658,6 @@ mod tests {
                             tip_rx,
                             SyncEngineConfig {
                                 fetch_batch_size: NonZeroU64::new(1).unwrap(),
-                                apply_batch_size: NZU64!(1),
                                 max_outstanding_requests: NZUsize!(1),
                             },
                         )
@@ -4720,7 +4703,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             );
@@ -4880,7 +4862,6 @@ mod tests {
                 tip_rx,
                 SyncEngineConfig {
                     fetch_batch_size: NZU64!(1),
-                    apply_batch_size: NZU64!(1),
                     max_outstanding_requests: NZUsize!(1),
                 },
             )
@@ -4992,7 +4973,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NZU64!(1),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
@@ -5091,7 +5071,6 @@ mod tests {
                         tip_rx,
                         SyncEngineConfig {
                             fetch_batch_size: NZU64!(1),
-                            apply_batch_size: NZU64!(1),
                             max_outstanding_requests: NZUsize!(1),
                         },
                     )
