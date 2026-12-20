@@ -2,7 +2,7 @@
 //!
 //! The impl blocks in this file define shared functionality across all Any QMDB variants.
 
-use super::operation::{Operation, update::Update};
+use super::operation::{Operation, OperationCodec, update::Update};
 use crate::{
     Context,
     index::Unordered as UnorderedIndex,
@@ -669,6 +669,7 @@ where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
+        U::ValueEncoding: OperationCodec<F, U>,
     {
         // Share the log so the index build can hand it to each of its tasks. Sole ownership
         // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.

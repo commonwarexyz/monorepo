@@ -14,7 +14,7 @@ use crate::{
         any::{
             Config,
             db::Db,
-            operation::{Operation, update::Update},
+            operation::{Operation, OperationCodec, update::Update},
         },
         metrics::Metrics,
         sync,
@@ -47,6 +47,7 @@ where
     F: merkle::Family,
     E: Context + Spawner,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + 'static,
@@ -96,6 +97,7 @@ where
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
     Operation<F, U>: Codec,
 {
@@ -143,6 +145,7 @@ where
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     S: Strategy,
     Operation<F, U>: Codec,
 {

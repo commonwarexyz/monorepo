@@ -28,6 +28,10 @@ pub const APPEND_CONTEXT: u8 = 4;
 ///
 /// For any two keys, `a.cmp(b)` must equal `a.as_ref().cmp(b.as_ref())`. This implies
 /// that two keys are equal exactly when their index bytes are equal.
+///
+/// A key's encoding may differ from its index bytes. For proofs and replay to agree,
+/// decoding and re-encoding a stored key must reproduce its exact encoding, even across
+/// codec versions.
 pub trait Key: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}
 
 impl<T> Key for T where T: CodecShared + Clone + 'static + Ord + Hash + AsRef<[u8]> + Debug {}

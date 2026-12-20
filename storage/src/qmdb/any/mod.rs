@@ -126,13 +126,12 @@ use crate::{
     qmdb::{
         Error as QmdbError,
         any::operation::{
-            Operation, Update,
+            Operation, OperationCodec, Update,
             update::{Ordered as OrderedUpdate, Unordered as UnorderedUpdate},
         },
         metrics::Metrics,
         operation::{Committable as _, Key},
         single_operation_root,
-        value::ValueEncoding,
     },
     translator::Translator,
 };
@@ -194,10 +193,11 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
-    /// Tasks that initialization builds the index on. With more than one, they also hash the
-    /// log's operations for the journal as they replay them, so the log is read once. With 1,
-    /// initialization spawns nothing, and the calling task replays the log for the index and
-    /// then again while the strategy hashes it.
+    /// Tasks used to rebuild the index. With one task, the caller builds the index
+    /// first, then hashes the log. Multiple tasks do both in one pass.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -206,7 +206,7 @@ where
     F: Family,
     E: Context + Spawner,
     K: Key,
-    V: ValueEncoding,
+    V: OperationCodec<F, UnorderedUpdate<K, V>>,
     C: authenticated::Backing<E, Item = Operation<F, UnorderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     H: Hasher,
@@ -233,7 +233,7 @@ where
     F: Family,
     E: Context + Spawner,
     K: Key,
-    V: ValueEncoding,
+    V: OperationCodec<F, OrderedUpdate<K, V>>,
     C: authenticated::Backing<E, Item = Operation<F, OrderedUpdate<K, V>>> + 'static,
     I: IndexFactory<Value = Location<F>> + OrderedIndex + crate::qmdb::IndexBuild<F>,
     H: Hasher,
@@ -273,6 +273,7 @@ where
     I: IndexFactory<Value = Location<F>> + crate::qmdb::IndexBuild<F>,
     J: authenticated::Backing<E, Item = Operation<F, U>> + 'static,
     S: Strategy,
+    U::ValueEncoding: OperationCodec<F, U>,
     Operation<F, U>: Codec,
 {
     // Keep the selected commit unpublished until every variant-owned reconstruction constraint has
@@ -382,6 +383,7 @@ pub(crate) mod test {
             ProofExt as _,
             any::{Config, MerkleConfig, db::Db},
             chain::Bounds,
+            value::ValueEncoding,
         },
         translator::{OneCap, TwoCap},
     };

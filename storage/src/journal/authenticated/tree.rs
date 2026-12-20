@@ -364,7 +364,6 @@ pub(crate) struct ChunkHasher<F: Family, H: Hasher<F>> {
     subtree: Option<(u32, u32)>,
     hasher: H,
     leaves: Vec<H::Digest>,
-    encoded: Vec<u8>,
     buffer: batch::LeafBuffer<F, H::Digest>,
 }
 
@@ -377,20 +376,8 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
             chunk,
             subtree,
             hasher,
-            encoded: Vec::new(),
             buffer: batch::LeafBuffer::new(),
         }
-    }
-
-    /// Hash the chunk's next operation into its leaf.
-    pub(crate) fn push(&mut self, item: &impl Encode) {
-        let loc = Location::new(self.chunk.start + self.leaves.len() as u64);
-        self.encoded.clear();
-        item.write(&mut self.encoded);
-        let digest = self
-            .hasher
-            .leaf_digest(F::location_to_position(loc), &self.encoded);
-        self.leaves.push(digest);
     }
 
     /// Hash each item while its encoding is borrowed from the journal.

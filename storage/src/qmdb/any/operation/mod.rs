@@ -2,7 +2,7 @@ use crate::{
     merkle::{Family, Location},
     qmdb::{operation::Committable, value::ValueEncoding},
 };
-use commonware_codec::{Buf, Encode as _, Error as CodecError, Read, Write};
+use commonware_codec::{Buf, Encode as _, Error as CodecError, Read, ReadExt as _, Write};
 use commonware_formatting::hex;
 use commonware_runtime::BufMut;
 use std::fmt;
@@ -25,11 +25,32 @@ pub type Unordered<F, K, V> = Operation<F, update::Unordered<K, V>>;
 pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncoding {
     type ReadCfg: Clone + Send + Sync + 'static;
 
+    /// Read only the tag and primary key. Returns `(key, is_delete)` for updates and
+    /// deletes, or `None` for commits. The rest of the operation stays unread.
+    fn read_key(
+        buf: &mut impl Buf,
+        cfg: &<Operation<F, S> as Read>::Cfg,
+    ) -> Result<Option<(S::Key, bool)>, CodecError>;
+
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut);
     fn read_operation(
         buf: &mut impl Buf,
         cfg: &Self::ReadCfg,
     ) -> Result<Operation<F, S>, CodecError>;
+}
+
+// Both encodings put the primary key immediately after the update or delete tag.
+fn read_key_prefix<K: Read>(
+    buf: &mut impl Buf,
+    cfg: &K::Cfg,
+) -> Result<Option<(K, bool)>, CodecError> {
+    match u8::read(buf)? {
+        tag @ (UPDATE_CONTEXT | DELETE_CONTEXT) => {
+            Ok(Some((K::read_cfg(buf, cfg)?, tag == DELETE_CONTEXT)))
+        }
+        COMMIT_CONTEXT => Ok(None),
+        tag => Err(CodecError::InvalidEnum(tag)),
+    }
 }
 
 #[derive(Clone, Eq, PartialEq, Debug)]
@@ -139,21 +160,32 @@ impl<F: Family, S: Update> fmt::Display for Operation<F, S> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::qmdb::value::{FixedEncoding, VariableEncoding};
-    use commonware_codec::{Codec, Decode, FixedSize, RangeCfg, Read};
+    use crate::qmdb::{
+        operation::Operation as _,
+        value::{FixedEncoding, VariableEncoding},
+    };
+    use commonware_codec::{Decode, Encode, EncodeSize, FixedSize, RangeCfg, Read};
     use commonware_utils::sequence::FixedBytes;
 
     type F = crate::merkle::mmr::Family;
 
-    fn roundtrip<T>(value: &T, cfg: &<T as Read>::Cfg)
+    fn roundtrip<S: Update>(value: &Operation<F, S>, cfg: &<Operation<F, S> as Read>::Cfg)
     where
-        T: Codec + PartialEq + std::fmt::Debug,
+        S::ValueEncoding: OperationCodec<F, S>,
+        Operation<F, S>: Encode + PartialEq + fmt::Debug,
     {
-        let encoded = value.encode();
-        let decoded = T::decode_cfg(encoded.clone(), cfg).expect("decode");
+        // Full decoding must preserve the operation and its encoding.
+        let mut encoded = value.encode();
+        let decoded = Operation::<F, S>::decode_cfg(encoded.clone(), cfg).expect("decode");
         assert_eq!(decoded, *value);
-        let encoded2 = decoded.encode();
-        assert_eq!(encoded, encoded2);
+        assert_eq!(encoded, decoded.encode());
+
+        // Index replay must stop after the primary key, or after the tag for a commit.
+        let prefix = 1 + value.key().map_or(0, EncodeSize::encode_size);
+        let len = encoded.len();
+        let key = S::ValueEncoding::read_key(&mut encoded, cfg).unwrap();
+        assert_eq!(key, value.key().cloned().map(|k| (k, value.is_delete())));
+        assert_eq!(len - encoded.len(), prefix);
     }
 
     #[test]
