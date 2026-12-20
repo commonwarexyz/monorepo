@@ -245,13 +245,13 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(summary, resumed.summarize());
     /// ```
     pub fn resume(summary: Summary, version: Version) -> Self {
-        Self::derive(StartTag::Resume, summary, version)
+        Self::derive(StartTag::Resume, &summary.hash, version)
     }
 
     /// Start at a packet boundary. The tag distinguishes resuming from forking the same summary.
-    fn derive(tag: StartTag, summary: Summary, version: Version) -> Self {
+    fn derive(tag: StartTag, parent: &[u8; 32], version: Version) -> Self {
         Self {
-            hasher: H::derive(tag as u8, &summary.hash),
+            hasher: H::derive(tag as u8, parent),
             pending: 0,
             version,
         }
@@ -328,7 +328,7 @@ impl<H: Hasher> Transcript<H> {
     /// assert_ne!(t.fork(b"A").summarize(), t.fork(b"B").summarize());
     /// ```
     pub fn fork(&self, label: &'static [u8]) -> Self {
-        let mut out = Self::derive(StartTag::Fork, self.summarize(), self.version);
+        let mut out = Self::derive(StartTag::Fork, &self.parent(), self.version);
         out.commit(label);
         out
     }
@@ -342,11 +342,13 @@ impl<H: Hasher> Transcript<H> {
         let length = self
             .version
             .encode_length(Widen::widen(label.len()), &mut buf);
-        H::noise(
-            StartTag::Noise as u8,
-            &self.summarize().hash,
-            [label, length],
-        )
+        H::noise(StartTag::Noise as u8, &self.parent(), [label, length])
+    }
+
+    /// Fork and noise borrow a parent that can contain shared secrets. Wipe it when
+    /// the provider returns or unwinds.
+    fn parent(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.summarize().hash)
     }
 
     /// Shuffle a slice deterministically, based on this transcript.
