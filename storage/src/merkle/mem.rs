@@ -125,23 +125,6 @@ impl<F: Family, D: Digest> Mem<F, D> {
         })
     }
 
-    /// Build a pruned structure that retains nodes above the prune boundary.
-    ///
-    /// Like `from_components` but also accepts retained nodes (stored in the
-    /// `nodes` deque). Used by the grafted MMR which has no disk fallback.
-    #[cfg(feature = "std")]
-    pub(crate) fn from_pruned_with_retained(
-        pruning_boundary: Position<F>,
-        pinned_nodes: BTreeMap<Position<F>, D>,
-        retained_nodes: Vec<D>,
-    ) -> Self {
-        Self {
-            nodes: VecDeque::from(retained_nodes),
-            pruning_boundary,
-            pinned_nodes,
-        }
-    }
-
     /// Compute the root digest for this structure using `inactive_peaks` and the bagging carried by
     /// `hasher`.
     pub fn root(
@@ -297,6 +280,15 @@ impl<F: Family, D: Digest> Mem<F, D> {
         self.pinned_nodes = pinned;
         self.nodes.drain(0..retained_nodes);
         self.pruning_boundary = pos;
+    }
+
+    /// Give memory back after a large prune but leave room for the retained nodes
+    /// to double before the next allocation.
+    #[cfg(feature = "std")]
+    pub(crate) fn shrink_if_sparse(&mut self) {
+        if self.nodes.len() < self.nodes.capacity() / 4 {
+            self.nodes.shrink_to(self.nodes.len() * 2);
+        }
     }
 
     /// Return an inclusion proof for the element at location `loc`.
@@ -594,6 +586,25 @@ mod tests {
         assert_eq!(*mem.leaves(), 0);
         assert_eq!(*mem.size(), 0);
         assert!(mem.bounds().is_empty());
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn shrink_after_pruning() {
+        let hasher: H = Standard::new(ForwardFold);
+        let mut mem = build_raw::<crate::mmr::Family>(&hasher, 256);
+        let capacity = mem.nodes.capacity();
+
+        // Small advances reuse the allocation.
+        mem.prune(Location::new(1)).unwrap();
+        mem.shrink_if_sparse();
+        assert_eq!(mem.nodes.capacity(), capacity);
+
+        // A large cut releases excess space while leaving room for growth.
+        mem.prune(Location::new(248)).unwrap();
+        mem.shrink_if_sparse();
+        assert!(mem.nodes.capacity() < capacity);
+        assert!(mem.nodes.capacity() >= 2 * mem.nodes.len());
     }
 
     fn validity<F: Family>() {
