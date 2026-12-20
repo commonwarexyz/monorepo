@@ -60,7 +60,7 @@ mod tests {
     };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Blake3, ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner as _, Spawner as _, Supervisor as _, deterministic, mocks};
@@ -102,7 +102,7 @@ mod tests {
                         STREAM_NAMESPACE,
                         MAX_MESSAGE_SIZE,
                         |_| async move {
-                            vec![SakeCupsSuite::keyed::<PublicKey, _>(
+                            vec![SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
@@ -127,7 +127,7 @@ mod tests {
                 STREAM_NAMESPACE,
                 MAX_MESSAGE_SIZE,
                 remote_pk.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(
+                SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
                     sake::Legacy::V1,
                     cups::Version::V1,

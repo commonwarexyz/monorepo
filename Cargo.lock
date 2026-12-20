@@ -1938,6 +1938,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "commonware-coding-reed-solomon"
+version = "2026.11.0"
+dependencies = [
+ "arbitrary",
+ "bytes",
+ "commonware-allocator",
+ "commonware-bench",
+ "commonware-codec",
+ "commonware-coding",
+ "commonware-conformance",
+ "commonware-cryptography",
+ "commonware-cryptography-sha2",
+ "commonware-macros",
+ "commonware-parallel",
+ "commonware-simd",
+ "commonware-storage",
+ "commonware-utils",
+ "criterion",
+ "rand 0.10.2",
+ "rstest",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "commonware-collector"
 version = "2026.11.0"
 dependencies = [
@@ -2129,6 +2153,8 @@ dependencies = [
  "commonware-utils",
  "criterion",
  "rand 0.10.2",
+ "rand_core 0.10.1",
+ "rstest",
  "subtle",
  "zeroize",
 ]
@@ -2263,18 +2289,14 @@ dependencies = [
 name = "commonware-cryptography-keccak"
 version = "2026.11.0"
 dependencies = [
- "arbitrary",
- "bytes",
  "commonware-codec",
  "commonware-conformance",
  "commonware-cryptography",
- "commonware-formatting",
  "commonware-macros",
- "commonware-math",
  "commonware-parallel",
  "commonware-simd",
- "commonware-utils",
  "rand_core 0.10.1",
+ "rstest",
  "sha3",
  "zeroize",
 ]

@@ -848,7 +848,7 @@ impl<I: Stream, V: Variant> StreamReceiver for Receiver<I, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonware_cryptography::ed25519;
+    use commonware_cryptography::{Blake3, ed25519};
     use commonware_cryptography_slh_dsa::{PrivateKey as SlhKey, SlhDsaBlake3_128s};
     use commonware_cryptography_wots_c::{WotsCBlake3W16, WotsCBlake3W256, WotsCSha256W16};
     use commonware_math::algebra::Random;
@@ -890,7 +890,7 @@ mod tests {
         fn random(rng: impl CryptoRng) -> Self {
             let key = ed25519::PrivateKey::random(rng);
             let bound = Duration::from_secs(30);
-            let identity = Identity::new(key.public_key()).with(key, X25519);
+            let identity = Identity::new(key.public_key()).with::<Blake3>(key, X25519);
             Self(Sake::new(identity, bound, bound))
         }
     }
@@ -908,7 +908,7 @@ mod tests {
             let namespace = NonEmptyBytes::new(namespace).unwrap_or(NonEmptyBytes!(NS));
             let suite = self
                 .0
-                .keyed::<ed25519::PublicKey, _>(X25519, Legacy::V1)
+                .keyed::<ed25519::PublicKey, _, Blake3>(X25519, Legacy::V1)
                 .suite(&());
             let signature = self.0.identity().sign(&suite, namespace, msg).unwrap();
             ed25519::Signature::decode(signature).unwrap()

@@ -52,7 +52,7 @@ use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _, ed25519, sha256};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha256, Signer as _, ed25519, sha256};
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
@@ -145,12 +145,12 @@ fn main() {
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
     let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-        Identity::new(signer.public_key()).with(signer.clone(), sake::X25519),
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
         Duration::from_secs(5),
         Duration::from_secs(10),
     ));
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
     let suite = legacy.suite(&());

@@ -65,9 +65,6 @@ commonware_macros::stability_scope!(ALPHA {
 
     pub mod hash;
 
-    pub mod keccak256;
-    pub use crate::keccak256::{CoreKeccak256, Keccak256};
-
     pub mod lthash;
     pub use crate::lthash::LtHash;
 
@@ -103,6 +100,11 @@ commonware_macros::stability_scope!(BETA {
     pub use crate::sha256::{CoreSha256, Sha256};
     pub mod blake3;
     pub use crate::blake3::{Blake3, CoreBlake3};
+    mod keccak;
+    pub mod keccak256;
+    pub use crate::keccak256::{CoreKeccak256, Keccak256};
+    pub mod sha3_256;
+    pub use crate::sha3_256::{CoreSha3_256, Sha3_256};
 
     #[cfg(feature = "std")]
     pub mod chacha20_poly1305;
@@ -770,7 +772,8 @@ mod tests {
     use commonware_codec::{DecodeExt, FixedSize};
     use commonware_parallel::mocks::{Explorer, pooled};
     use commonware_utils::{NZUsize, test_rng};
-    use std::collections::HashSet;
+    use rstest::rstest;
+    use std::{collections::HashSet, marker::PhantomData};
 
     fn test_validate<C: PrivateKey>() {
         let mut rng = test_rng();
@@ -1073,9 +1076,26 @@ mod tests {
         assert_eq!(secp256r1::recoverable::Signature::SIZE, 65);
     }
 
-    #[test]
-    fn test_keccak256_hasher_multiple_runs() {
-        test::hasher_multiple_runs::<Keccak256>();
+    /// Both Keccak padding variants start a fresh message after finalization or zeroization.
+    #[rstest]
+    // Ethereum's original padding.
+    #[case::keccak256(PhantomData::<Keccak256>)]
+    // FIPS 202 padding.
+    #[case::sha3_256(PhantomData::<Sha3_256>)]
+    fn test_keccak_hasher_multiple_runs<H: transcript::Hasher>(#[case] _hasher: PhantomData<H>) {
+        // Reuse the state returned by finalize.
+        test::hasher_multiple_runs::<H>();
+
+        // Take a snapshot after one full block and the longest possible partial block.
+        let message = [0x42; 2 * 136 - 1];
+        let mut hasher = H::default();
+        hasher.update(&message);
+        assert_eq!(hasher.snapshot().as_slice(), H::hash(&[&message]).as_ref());
+
+        // After zeroization, the next digest must depend only on the new message.
+        hasher.zeroize();
+        hasher.update(b"fresh");
+        assert_eq!(hasher.finalize().1, H::hash(&[b"fresh"]));
     }
 
     #[test]
@@ -1090,11 +1110,13 @@ mod tests {
 
     #[test]
     fn test_hash_strided() {
-        // The external BLAKE3 and Keccak-256 backends use the default single-message loop.
+        // The external BLAKE3 and Keccak backends use the default single-message loop.
         assert!(Blake3::strided_layout(72).is_none());
         assert!(Keccak256::strided_layout(72).is_none());
+        assert!(Sha3_256::strided_layout(72).is_none());
         test::hash_strided::<Blake3>();
         test::hash_strided::<Keccak256>();
+        test::hash_strided::<Sha3_256>();
         test::hash_strided::<Sha512>();
     }
 

@@ -128,18 +128,6 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Verifies a single attestation from a signer.
     pub fn verify_attestation<S>(
         &self,
-        subject: impl Subject<Namespace = N>,
-        attestation: &Attestation<S>,
-    ) -> bool
-    where
-        S: Scheme<Signature = K::Signature>,
-    {
-        self.verify_attestation_ref(&subject, attestation)
-    }
-
-    /// Borrows the subject so a batch can verify a claim in place.
-    fn verify_attestation_ref<S>(
-        &self,
         subject: &impl Subject<Namespace = N>,
         attestation: &Attestation<S>,
     ) -> bool
@@ -874,8 +862,7 @@ macro_rules! impl_certificate_individual {
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic
-                    .verify_attestation(subject, attestation)
+                self.generic.verify_attestation(&subject, attestation)
             }
 
             fn verify_attestations<R, D, I>(

@@ -243,7 +243,7 @@ mod tests {
     };
     use commonware_actor::mailbox;
     use commonware_cryptography::{
-        Signer as _,
+        Blake3, Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::select;
@@ -307,7 +307,7 @@ mod tests {
                 ingress,
                 Pair {
                     own: None,
-                    peer: SakeCupsSuite::keyed::<PublicKey, _>(
+                    peer: SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1,
@@ -405,7 +405,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,
@@ -566,7 +566,7 @@ mod tests {
                             reservation,
                         }) => {
                             dial_count += 1;
-                            let suite = SakeCupsSuite::keyed::<PublicKey, _>(
+                            let suite = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                                 sake::X25519,
                                 sake::Legacy::V1,
                                 cups::Version::V1,

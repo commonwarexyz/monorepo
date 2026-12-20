@@ -32,7 +32,7 @@ pub struct Aggregate<S: CodecFixed<Cfg = ()> + Eq> {
 
 impl<S: CodecFixed<Cfg = ()> + Eq> Aggregate<S> {
     /// Wraps signatures in term order without verifying them.
-    pub fn new(signatures: Vec<Lazy<S>>) -> Self {
+    pub const fn new(signatures: Vec<Lazy<S>>) -> Self {
         Self { signatures }
     }
 
@@ -198,7 +198,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
             Claim::Attestation {
                 subject,
                 attestation,
-            } => self.verify_attestation_ref(subject, attestation),
+            } => self.verify_attestation(subject, attestation),
             Claim::Aggregate { terms, aggregate } => self.verify_aggregate(terms, aggregate),
         })
     }

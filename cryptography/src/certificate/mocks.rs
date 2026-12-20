@@ -264,7 +264,7 @@ where
     /// Verifies a single mock attestation.
     pub fn verify_attestation<S>(
         &self,
-        subject: impl Subject<Namespace = N>,
+        subject: &impl Subject<Namespace = N>,
         attestation: &Attestation<S>,
     ) -> bool
     where
@@ -277,7 +277,7 @@ where
         let Some(signature) = attestation.signature.get() else {
             return Self::invalid("attestation signature missing");
         };
-        self.matches_signature(attestation.signer, &subject, signature)
+        self.matches_signature(attestation.signer, subject, signature)
             || Self::invalid("attestation not found or subject mismatched")
     }
 
@@ -315,7 +315,7 @@ where
         let mut verified = Vec::new();
 
         for attestation in attestations {
-            if self.verify_attestation(subject.clone(), &attestation) {
+            if self.verify_attestation(&subject, &attestation) {
                 verified.push(attestation);
             } else {
                 invalid.insert(attestation.signer);
@@ -793,7 +793,7 @@ macro_rules! impl_certificate_mock {
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
             {
-                self.generic.verify_attestation(subject, attestation)
+                self.generic.verify_attestation(&subject, attestation)
             }
 
             fn verify_attestations<R, D, I>(
@@ -1021,7 +1021,7 @@ where
 
     /// Aggregates over every signer, over one signer, and verified by a signer all pass.
     fn valid(&self, attestations: &[Attestation<S>]) {
-        let terms = self.terms(attestations);
+        let mut terms = self.terms(attestations);
         let aggregate = self.aggregate(attestations);
         assert!(self.verify_one(&terms, &aggregate));
         assert_eq!(
@@ -1040,9 +1040,8 @@ where
         assert!(self.verify_one(&terms[1..2], &single));
 
         // Signatures in a list follow term order.
-        let mut reversed = terms.clone();
-        reversed.reverse();
-        assert!(!self.verify_one(&reversed, &aggregate));
+        terms.reverse();
+        assert!(!self.verify_one(&terms, &aggregate));
     }
 
     /// A batch mixing valid and invalid attestations and aggregates returns each claim's verdict.
@@ -1069,8 +1068,17 @@ where
             signer: Participant::from_usize(self.verifier.participants().len()),
             signature: attestations[0].signature.clone(),
         };
+        let malformed = Attestation {
+            signer: attestations[0].signer,
+            signature: malformed::<S>(),
+        };
 
-        let claims = [
+        // A malformed signature must not invalidate the same signer's valid claim.
+        let mut claims = [
+            Claim::Attestation {
+                subject: (self.subject)(0),
+                attestation: &malformed,
+            },
             Claim::Attestation {
                 subject: (self.subject)(0),
                 attestation: &attestations[0],
@@ -1112,37 +1120,17 @@ where
                 aggregate: &aggregate,
             },
         ];
-        let expected = vec![
-            true, false, true, false, false, false, false, false, true, false,
+        let mut expected = [
+            false, true, false, true, false, false, false, false, false, true, false,
         ];
         assert_eq!(self.verify(&claims, &Sequential), expected);
         let rayon = Rayon::new(ThreadPoolBuilder::new(NZUsize!(4))).unwrap();
         assert_eq!(self.verify(&claims, &rayon), expected);
 
         // Claims keep their verdicts in any order.
-        let reversed: Vec<_> = claims.iter().rev().cloned().collect();
-        let mut expected_reversed = expected;
-        expected_reversed.reverse();
-        assert_eq!(self.verify(&reversed, &Sequential), expected_reversed);
-
-        // A malformed attestation signature fails only its claim.
-        let malformed = Attestation {
-            signer: attestations[0].signer,
-            signature: malformed::<S>(),
-        };
-        assert_eq!(
-            self.verify(
-                &[
-                    Claim::Attestation {
-                        subject: (self.subject)(0),
-                        attestation: &malformed,
-                    },
-                    claims[0].clone(),
-                ],
-                &Sequential,
-            ),
-            vec![false, true]
-        );
+        claims.reverse();
+        expected.reverse();
+        assert_eq!(self.verify(&claims, &Sequential), expected);
     }
 
     /// Known attestations discharge terms only when they are the terms' signatures.
@@ -1204,23 +1192,22 @@ where
 
     /// A malformed listed signature fails even when the known signature has identical bytes.
     fn malformed_list(&self, attestations: &[Attestation<S>]) {
-        let terms = self.terms(attestations);
-        let mut signatures = self.aggregate(attestations).signatures().to_vec();
+        let terms = self.terms(&attestations[..2]);
         let bad = Attestation {
             signer: attestations[1].signer,
             signature: malformed::<S>(),
         };
-        signatures[1] = bad.signature.clone();
-        let aggregate = Aggregate::new(signatures);
+        let aggregate = Aggregate::new(vec![
+            attestations[0].signature.clone(),
+            bad.signature.clone(),
+        ]);
         assert!(!self.verify_one(&terms, &aggregate));
         for known in [&attestations[1], &bad] {
             assert!(!self.verify_one(&with_known(&terms, &[(1, known)]), &aggregate));
         }
 
         // An earlier wrong signature must not affect the neighboring claim.
-        let mut signatures = aggregate.signatures().to_vec();
-        signatures[0] = attestations[1].signature.clone();
-        let partial = Aggregate::new(signatures);
+        let partial = Aggregate::new(vec![attestations[1].signature.clone(), malformed::<S>()]);
         let claims = [
             Claim::Aggregate {
                 terms: &terms,
