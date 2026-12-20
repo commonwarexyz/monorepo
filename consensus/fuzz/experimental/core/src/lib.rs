@@ -17,6 +17,7 @@ pub mod reach;
 pub mod rollback;
 pub mod simplex;
 pub mod simplex_audit;
+pub mod single_node_tear;
 pub mod slow;
 pub mod state_bounds;
 #[cfg(any(feature = "mocks", test))]
@@ -34,6 +35,7 @@ pub mod yielding_sync;
 use crate::{
     disrupter::Disrupter,
     simplex_audit::{ActivityRecorder, RecordingAutomaton, RecordingReporter},
+    single_node_tear::TornShadowContext,
     strategy::{
         AnyScope, FutureScope, HeaderScope, SmallScope, SplitHeader, Strategy, StrategyChoice,
     },
@@ -1705,7 +1707,10 @@ where
     };
     let engine = Engine::new(
         YieldingSyncContext::new(
-            SubscriberContext::new(context.child("engine")),
+            TornShadowContext::new(
+                SubscriberContext::new(context.child("engine")),
+                single_node_tear::current(),
+            ),
             yielding_sync::turns(),
         ),
         engine_cfg,

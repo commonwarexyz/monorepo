@@ -259,6 +259,15 @@ enum Op {
     VerifyStoredCertificates,
     BisectStoredCertificates,
     DecodeCertificate(Vec<u8>),
+    /// Assembles optimistically from distinct signers. Bit `i` of `verified` moves the `i`-th
+    /// selected signer to the verified attestations; bit `i` of `corrupt` makes the `i`-th
+    /// pending attestation sign another message.
+    OptimisticAssemble {
+        signers: Vec<u8>,
+        verified: u32,
+        corrupt: u32,
+        message: Vec<u8>,
+    },
 }
 
 /// Generates a length-bounded byte vector so mutation budget is not spent on size.
@@ -274,7 +283,7 @@ fn gen_ops(u: &mut Unstructured) -> arbitrary::Result<Vec<Op>> {
     let count = u.int_in_range(1..=MAX_OPERATIONS)?;
     let mut ops = Vec::with_capacity(count);
     for _ in 0..count {
-        let op = match u.int_in_range(0u8..=7)? {
+        let op = match u.int_in_range(0u8..=8)? {
             0 => Op::Sign {
                 signer: u.arbitrary()?,
                 message: bounded_bytes(u, MAX_MESSAGE)?,
@@ -299,7 +308,13 @@ fn gen_ops(u: &mut Unstructured) -> arbitrary::Result<Vec<Op>> {
             },
             5 => Op::VerifyStoredCertificates,
             6 => Op::BisectStoredCertificates,
-            _ => Op::DecodeCertificate(bounded_bytes(u, MAX_CERTIFICATE_BYTES)?),
+            7 => Op::DecodeCertificate(bounded_bytes(u, MAX_CERTIFICATE_BYTES)?),
+            _ => Op::OptimisticAssemble {
+                signers: bounded_bytes(u, MAX_SELECTION)?,
+                verified: u.arbitrary()?,
+                corrupt: u.arbitrary()?,
+                message: bounded_bytes(u, MAX_MESSAGE)?,
+            },
         };
         ops.push(op);
     }
@@ -576,6 +591,80 @@ where
                     );
                     let re = CertOf::<F>::decode_cfg(encoded, &cfg).expect("re-encode roundtrips");
                     assert_eq!(re, certificate);
+                }
+            }
+            Op::OptimisticAssemble {
+                signers: selection,
+                verified: verified_mask,
+                corrupt: corrupt_mask,
+                message,
+            } => {
+                // A pending attestation that signed another message is invalid for `message`.
+                let mut other = message.clone();
+                other.push(0xff);
+                let mut verified = Vec::new();
+                let mut pending = Vec::new();
+                let mut corrupted = BTreeSet::new();
+                for (position, i) in distinct_indices(selection, n).into_iter().enumerate() {
+                    let bit = 1u32.checked_shl(position as u32).unwrap_or(0);
+                    if verified_mask & bit != 0 {
+                        verified.extend(signers[i].sign::<Sha256Digest>(F::subject(message)));
+                    } else if corrupt_mask & 1u32.checked_shl(pending.len() as u32).unwrap_or(0)
+                        != 0
+                    {
+                        let Some(attestation) = signers[i].sign::<Sha256Digest>(F::subject(&other))
+                        else {
+                            continue;
+                        };
+                        corrupted.insert(attestation.signer);
+                        pending.push(attestation);
+                    } else {
+                        pending.extend(signers[i].sign::<Sha256Digest>(F::subject(message)));
+                    }
+                }
+                let honest_pending: BTreeSet<_> = pending
+                    .iter()
+                    .map(|attestation| attestation.signer)
+                    .filter(|signer| !corrupted.contains(signer))
+                    .collect();
+                let honest = verified.len() + honest_pending.len();
+                let result = verifier.optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    F::subject(message),
+                    pending,
+                    verified.iter(),
+                    &Sequential,
+                );
+                match result {
+                    Ok(certificate) => {
+                        // `Ok` authenticates the certificate, so it needs an honest quorum.
+                        assert!(honest >= quorum, "a certificate without an honest quorum");
+                        assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                            &mut rng,
+                            F::subject(message),
+                            &certificate,
+                            &Sequential,
+                        ));
+                    }
+                    Err(result) => {
+                        // An honest quorum with nothing to reject assembles.
+                        assert!(
+                            !corrupted.is_empty() || honest < quorum,
+                            "an honest quorum did not assemble"
+                        );
+                        // The fallback verifies the pending attestations one by one.
+                        let invalid: BTreeSet<_> = result.invalid.iter().copied().collect();
+                        assert_eq!(
+                            invalid, corrupted,
+                            "rejected signers differ from the changed ones"
+                        );
+                        let accepted: BTreeSet<_> = result
+                            .verified
+                            .iter()
+                            .map(|attestation| attestation.signer)
+                            .collect();
+                        assert_eq!(accepted, honest_pending);
+                    }
                 }
             }
         }

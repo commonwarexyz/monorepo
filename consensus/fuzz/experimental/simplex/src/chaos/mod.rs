@@ -32,9 +32,9 @@
 //!
 //! | chaos action | mechanism |
 //! |---|---|
-//! | `Kill` | `mallory::lifecycle::crash_stop` (abort both task handles) |
+//! | `Kill` | `mallory::lifecycle::crash_stop` (abort both task handles), then a single-node tear of the partition |
 //! | `Start` | durable restart: re-register + rebuild on the same partition |
-//! | `Reload` | abort, fixed downtime, then the same durable rebuild |
+//! | `Reload` | abort, single-node tear, fixed downtime, then the same durable rebuild |
 //! | `Disconnect` / `Reconnect` | surgical per-edge oracle link changes |
 //!
 //! The reference rig's doctrine "a seed replays the experiment, not the

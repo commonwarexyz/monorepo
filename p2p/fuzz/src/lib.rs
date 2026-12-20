@@ -33,6 +33,7 @@ use std::{
 };
 
 pub mod hosts;
+pub mod simulated;
 
 /// Stable identifier for a peer (index in the topology).
 pub type PeerId = u8;

@@ -412,3 +412,38 @@ path = "fuzz_targets/faest_operations.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "certificate_indexed"
+path = "fuzz_targets/certificate_indexed.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "banderwagon_operations"
+path = "fuzz_targets/banderwagon_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "hasher_operations"
+path = "fuzz_targets/hasher_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "x25519_operations"
+path = "fuzz_targets/x25519_operations.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ed25519_operations"
+path = "fuzz_targets/ed25519_operations.rs"
+test = false
+doc = false
+bench = false

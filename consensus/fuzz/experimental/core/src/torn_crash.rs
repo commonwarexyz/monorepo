@@ -5,7 +5,8 @@
 //! keeps, for every write no completed sync covers, the bytes its write fault selects. A blob
 //! reopened inside one runtime keeps or discards the unsynced writes of its previous open
 //! whole (`FaultConfig::reopen_flush_rate`), so a harness that restarts a node by aborting
-//! its tasks never sees a torn one.
+//! its tasks never sees a torn one unless it tears the node's blobs itself
+//! ([`crate::single_node_tear`]).
 //!
 //! [`run`] drives a harness through such crashes: a phase is the root future of one runtime,
 //! and a phase that ends in a crash hands a carry of plain data to the next phase, which runs

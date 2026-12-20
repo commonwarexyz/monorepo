@@ -26,6 +26,13 @@
 //! are surgical per-edge link changes, so the harness never drops in-flight
 //! traffic between healthy quorum members. A failed harness operation panics
 //! with wording distinct from `chaos:` oracle findings.
+//!
+//! Kill and Reload crash a node inside a tear scope ([`single_node_tear`]): a
+//! plan drawn from its own stream of the input's bytes may first wait for a
+//! write or resize no sync covers, then the node's tasks are aborted, and
+//! before anything reads its partition again the writes and resizes no sync
+//! covered are cut as a crash cuts them, so the durable restart replays the
+//! torn journal (`consensus/fuzz/experimental/specs/single-node-torn-writes.md`).
 
 use super::{
     log,
@@ -48,10 +55,11 @@ use commonware_consensus::{
     types::{Epoch, TermLength, View, ViewDelta},
 };
 use commonware_consensus_fuzz_core::{
-    CertifyChoice, ManagedValidator, N4F0C4, PublicKeyOf, bounds, build_validator_with_reporter,
-    clog, journaled_votes,
+    CertifyChoice, FUZZ_LOG_ENV, ManagedValidator, N4F0C4, PublicKeyOf, bounds,
+    build_validator_with_reporter, clog, journaled_votes,
     simplex::Simplex,
     simplex_audit::{RecordingReporter, summaries},
+    single_node_tear::{self, ShadowStorage, TEAR_TAG, TearPlan},
     utils::Partition,
     yielding_sync,
 };
@@ -292,6 +300,10 @@ pub(crate) mod seams {
         /// At the terminal liveness gate of a chaos run, the same record, and
         /// a finalization target no node reaches, so the gate times out.
         StalledViolation,
+        /// The shadow of the tear scope counts no write as synced, and every
+        /// tear plan is clean, so a tear cuts every write since the node's
+        /// last open. Never spent.
+        TearForgetsSyncs,
     }
 
     /// View of the planted proposal request: far above any view an episode
@@ -349,6 +361,86 @@ pub(crate) mod seams {
             PLANT.set(None);
         }
         planted
+    }
+
+    /// Whether `plant` is planted, without spending it.
+    pub(crate) fn planted(plant: Plant) -> bool {
+        PLANT.get() == Some(plant)
+    }
+}
+
+/// The single-node tears of one episode: the shadow storage of the tear scope
+/// it runs in and the stream its plans are drawn from, or nothing outside a
+/// tear scope.
+struct Tears {
+    armed: Option<(ShadowStorage, FuzzRng)>,
+}
+
+impl Tears {
+    /// The plans are drawn from the input's runtime tape, each byte XORed with
+    /// [`TEAR_TAG`], so they neither shift the input's decoding nor draw from
+    /// the runtime's random stream. The scope's shadows are reset: the episode
+    /// runs on a new runtime.
+    fn new(input: &commonware_consensus_fuzz_core::FuzzInput) -> Self {
+        let armed = single_node_tear::current().map(|shadow| {
+            shadow.reset();
+            #[cfg(test)]
+            if seams::planted(seams::Plant::TearForgetsSyncs) {
+                shadow.forget_syncs();
+            }
+            let tape = input.runtime_tape().iter().map(|byte| byte ^ TEAR_TAG);
+            (shadow, FuzzRng::new(tape.collect()))
+        });
+        Self { armed }
+    }
+
+    /// Draws the plan of a crash of the node on `partition`. A plan that
+    /// targets unsynced work first waits for some on that partition, for a
+    /// bounded simulated time.
+    async fn plan(
+        &mut self,
+        context: &deterministic::Context,
+        partition: &str,
+    ) -> Option<TearPlan> {
+        let (shadow, rng) = self.armed.as_mut()?;
+        let plan = TearPlan::draw(rng);
+        #[cfg(test)]
+        let plan = if seams::planted(seams::Plant::TearForgetsSyncs) {
+            TearPlan {
+                torn: false,
+                ..plan
+            }
+        } else {
+            plan
+        };
+        if plan.target_unsynced {
+            single_node_tear::wait_for_unsynced(context, shadow, partition).await;
+        }
+        Some(plan)
+    }
+
+    /// Tears the partition of node `node`, whose tasks were aborted and their
+    /// handles awaited, under `plan`, and logs what the tear did.
+    async fn tear(
+        &mut self,
+        context: &deterministic::Context,
+        node: usize,
+        partition: &str,
+        plan: Option<TearPlan>,
+    ) {
+        let (Some((shadow, rng)), Some(plan)) = (self.armed.as_mut(), plan) else {
+            return;
+        };
+        let outcome =
+            single_node_tear::tear_partition(context, partition, shadow, &plan, rng).await;
+        let line = format!(
+            "tear node={node} plan={plan:?} blobs={} lost={} partial={} ops={}",
+            outcome.blobs, outcome.lost, outcome.partial, outcome.ops,
+        );
+        if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+            eprintln!("chaos: {line}");
+        }
+        log::push(line);
     }
 }
 
@@ -429,9 +521,14 @@ async fn enact<P: Simplex>(
     participants: &[PublicKeyOf<P>],
     relay: &Arc<relay::Relay<Sha256Digest, PublicKeyOf<P>>>,
     input: &commonware_consensus_fuzz_core::FuzzInput,
+    tears: &mut Tears,
 ) {
     match action {
-        Action::Kill(i) => lifecycle::crash_stop(&mut managed[i]).await,
+        Action::Kill(i) => {
+            let plan = tears.plan(context, managed[i].partition()).await;
+            lifecycle::crash_stop(&mut managed[i]).await;
+            tears.tear(context, i, managed[i].partition(), plan).await;
+        }
         Action::Start(i) => {
             restart_durable(
                 &mut managed[i],
@@ -445,6 +542,11 @@ async fn enact<P: Simplex>(
             .await
         }
         Action::Reload(i) => {
+            // The tear lands after the abort and before the restart reads the
+            // journal, whose own abort is then a no-op.
+            let plan = tears.plan(context, managed[i].partition()).await;
+            lifecycle::abort_tasks(&mut managed[i]).await;
+            tears.tear(context, i, managed[i].partition(), plan).await;
             restart_durable(
                 &mut managed[i],
                 context,
@@ -613,6 +715,7 @@ async fn paced_enact<P: Simplex>(
     conditions: &[Condition],
     stops: &mut [Vec<usize>],
     reporters: &[ChaosReporter<P>],
+    tears: &mut Tears,
 ) -> StepBoundary {
     enact(
         action,
@@ -623,6 +726,7 @@ async fn paced_enact<P: Simplex>(
         participants,
         relay,
         input,
+        tears,
     )
     .await;
 
@@ -659,6 +763,7 @@ async fn paced_enact<P: Simplex>(
 /// run exactly.
 pub(crate) fn run<P: Simplex>(input: commonware_consensus_fuzz_core::FuzzInput) {
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+    let _tear = single_node_tear::scope();
     let steps = CHAOS_EPISODE_STEPS.max(input.required_containers as usize);
     run_with::<P>(input, steps);
 }
@@ -685,6 +790,7 @@ fn run_with<P: Simplex>(
     let rng = FuzzRng::new(input.runtime_tape().to_vec());
     let cfg = deterministic::Config::new().with_rng(rng);
     let executor = deterministic::Runner::new(cfg);
+    let mut tears = Tears::new(&input);
 
     executor.start(|mut context| async move {
         // `oracle` and `participants` are retained: restarts re-register and
@@ -786,6 +892,7 @@ fn run_with<P: Simplex>(
                 &schedule.conditions(),
                 &mut stops,
                 &reporters,
+                &mut tears,
             )
             .await;
 
@@ -821,6 +928,7 @@ fn run_with<P: Simplex>(
                 &schedule.conditions(),
                 &mut stops,
                 &reporters,
+                &mut tears,
             )
             .await;
         }
@@ -999,11 +1107,13 @@ mod tests {
     const PLANTED_STEPS: usize = 8;
 
     /// The message the chaos episode of `seed` fails with while `plant` is
-    /// planted, with syncs suspending as in the fuzz entry, so its durable
-    /// restarts are judged. The same episode passes unplanted.
+    /// planted, with syncs suspending and crashes tearing as in the fuzz
+    /// entry, so its durable restarts are judged. The same episode passes
+    /// unplanted.
     fn planted_failure(seed: u64, plant: seams::Plant) -> String {
         let _episode = crate::chaos::episode_held();
         let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
         let mut input = chaos_input(seed);
         input.required_containers = PLANTED_STEPS as u64;
         run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
@@ -1091,6 +1201,42 @@ mod tests {
         );
     }
 
+    /// A live control of a single-node tear: its rewrite of the crashed
+    /// node's voter journal reaches the durability check of the restart. The
+    /// planted shadow counts no write as synced and every plan is clean, so
+    /// each tear cuts the votes the node reported since its last open. A tear
+    /// that does nothing, or tears another partition, passes the check.
+    #[test]
+    fn a_tear_that_cuts_synced_votes_fails_a_chaos_restart() {
+        let message = planted_failure(7, seams::Plant::TearForgetsSyncs);
+        assert!(
+            message.starts_with("Invariant violation: validator "),
+            "{message}"
+        );
+    }
+
+    /// A crash input replays the same execution with tears armed: the same
+    /// episode twice gives the same auditor state and the same decision log,
+    /// tear lines included.
+    #[test]
+    fn a_torn_episode_replays_exactly() {
+        let _episode = crate::chaos::episode_held();
+        let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
+        let mut input = chaos_input(7);
+        input.required_containers = PLANTED_STEPS as u64;
+        let _ = log::take();
+        let first = run_with::<SimplexCertificateMock>(input.clone(), PLANTED_STEPS);
+        let first_log = log::take();
+        let second = run_with::<SimplexCertificateMock>(input, PLANTED_STEPS);
+        let second_log = log::take();
+        assert_eq!(first, second, "a replay must reach the same auditor state");
+        assert_eq!(
+            first_log, second_log,
+            "a replay must take the same decisions"
+        );
+    }
+
     /// Full deterministic episodes across several seeds, then a byte-exact
     /// replay check (chaos has no cross-input state). One test, not two: the
     /// decision log is process-global, so concurrent test threads would
@@ -1114,14 +1260,16 @@ mod tests {
         );
     }
 
-    /// With suspended syncs (the mode of the fuzz entry), the durability reads of
-    /// one episode must not depend on earlier episodes in the process: the same
-    /// inputs give the same auditor state as a standalone run and as a second pass.
+    /// With suspended syncs and single-node tears (the modes of the fuzz
+    /// entry), the durability reads of one episode must not depend on earlier
+    /// episodes in the process: the same inputs give the same auditor state as
+    /// a standalone run and as a second pass.
     #[test]
     #[ignore]
     fn auditor_state_replays_with_sync_suspension() {
         let _episode = crate::chaos::episode_held();
         let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
+        let _tear = single_node_tear::scope();
         let input = |seed| {
             let mut input = chaos_input(seed);
             input.required_containers = 30;
