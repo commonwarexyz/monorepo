@@ -3317,6 +3317,8 @@ mod tests {
                 ..Default::default()
             });
             journal.prefetch(&[1, 150]).await;
+            // A dense window in one blob reports its failed offset read once as well.
+            journal.prefetch_dense(&(0..40).collect::<Vec<_>>()).await;
             context
                 .storage()
                 .set_config(deterministic::FaultConfig::default());
@@ -3326,7 +3328,7 @@ mod tests {
                 .filter(|l| l.contains("prefetch_failures") && !l.starts_with('#'))
                 .map(|l| l.split_whitespace().last().unwrap().parse::<u64>().unwrap())
                 .sum();
-            assert_eq!(failures, 2);
+            assert_eq!(failures, 3);
 
             journal.destroy().await.unwrap();
         });
@@ -3381,8 +3383,10 @@ mod tests {
             };
             let read = prefetched();
             assert!(read > 0);
-            journal.prefetch(&positions).await;
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            snapshot.prefetch(&positions).await;
             assert_eq!(prefetched(), read);
+            drop(snapshot);
 
             // A prefetch outlives a prune that removes the blob it reads.
             cache.clear();
@@ -3466,6 +3470,39 @@ mod tests {
                 }
             }
 
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_dense_prefetch_uses_buffered_offsets() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(2048));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                write_buffer: NZUsize!(1024),
+                ..initialization_cfg("buffered-offsets", 100)
+            };
+            let items: Vec<_> = (0..48u8).map(|i| FixedBytes::new([i; 80])).collect();
+            let journal = Journal::<_, FixedBytes<80>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            let (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
+            let journal = journal.sync().await.unwrap();
+
+            // The first offset page is cold. Offset 40 lies in the writer's partial
+            // page, even though its frame is already on disk.
+            cache.clear();
+            let offsets = journal.0.offsets.reader();
+            assert!(offsets.try_read_sync(0).is_none());
+            assert!(offsets.try_read_sync(40).is_some());
+            let probe = [0, 40];
+            assert_eq!(journal.try_read_many_sync(&probe), [None, None]);
+            journal.prefetch_dense(&(0..45).collect::<Vec<_>>()).await;
+            assert_eq!(
+                journal.try_read_many_sync(&probe),
+                [Some(items[0].clone()), Some(items[40].clone())]
+            );
             journal.destroy().await.unwrap();
         });
     }
