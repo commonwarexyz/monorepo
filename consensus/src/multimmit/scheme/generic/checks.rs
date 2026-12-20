@@ -250,35 +250,32 @@ impl<S: Scheme> Generic<S> {
                 owners.push(owner);
             }
         }
-        let verdicts = match claims.as_slice() {
-            [] => Vec::new(),
-            [
+
+        // A single claim can pass its subject directly to the verifier.
+        if let [owner] = owners.as_slice() {
+            valid[*owner] = match claims.pop().expect("each owner entry has a claim") {
                 Claim::Attestation {
                     subject,
                     attestation,
-                },
-            ] => vec![self.ordinary.verify_attestation::<_, RoleDigest>(
-                rng,
-                subject.clone(),
-                attestation,
-                strategy,
-            )],
-            [Claim::Aggregate { terms, aggregate }] => {
-                vec![
-                    self.ordinary
-                        .verify_aggregate(rng, terms, aggregate, strategy),
-                ]
-            }
-            _ => self
+                } => self.ordinary.verify_attestation::<_, RoleDigest>(
+                    rng,
+                    subject,
+                    attestation,
+                    strategy,
+                ),
+                Claim::Aggregate { terms, aggregate } => self
+                    .ordinary
+                    .verify_aggregate(rng, terms, aggregate, strategy),
+            };
+        } else if !claims.is_empty() {
+            let verdicts = self
                 .ordinary
-                .verify_claims::<_, RoleDigest>(rng, &claims, strategy),
-        };
-        drop(claims);
-        for (owner, verdict) in owners.into_iter().zip(verdicts) {
-            if !verdict {
-                valid[owner] = false;
+                .verify_claims::<_, RoleDigest>(rng, &claims, strategy);
+            for (owner, verdict) in owners.into_iter().zip(verdicts) {
+                valid[owner] &= verdict;
             }
         }
+        drop(claims);
 
         // Threshold-role checks of artifacts that are still valid.
         let da = checks
