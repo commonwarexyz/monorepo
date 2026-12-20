@@ -1,6 +1,6 @@
 //! Core sync engine components that are shared across sync clients.
 use crate::{
-    merkle::{Family, Location},
+    merkle::{Family, Location, mem::Mem},
     qmdb::{
         self, ProofExt as _,
         sync::{
@@ -17,7 +17,11 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{boxed, select};
 use commonware_runtime::Supervisor as _;
 use commonware_utils::channel::{mpsc, ring};
-use futures::future::{Aborted, Either, pending};
+use futures::{
+    TryStreamExt as _,
+    future::{Aborted, Either, pending},
+    pin_mut,
+};
 use mpsc::error::TryRecvError;
 use std::{
     collections::BTreeMap,
@@ -417,27 +421,61 @@ where
         }
     }
 
-    /// Reset sync state for a target update.
+    /// Rebuild the pinned nodes at a later boundary if the journal covers the entire gap.
     ///
-    /// Keeps fetched operations. Keeps pinned nodes only while the lower bound is unchanged.
-    /// Keeps outstanding requests, whatever target size they were issued for, except those at or
-    /// below a moved lower bound. Each request verifies against the root it was issued with.
+    /// ```text
+    /// pins at 5 + operations [5, 8) -> pins at 8
+    /// ```
+    async fn advance_pinned_nodes(
+        &mut self,
+        new_start: Location<DB::Family>,
+    ) -> Result<Option<Vec<DB::Digest>>, Error<DB, S>> {
+        if !self.pinned_nodes_ready() || self.journal.size() < new_start {
+            return Ok(None);
+        }
+
+        // Genesis needs no pins. Carry only the pins from one batch to the next.
+        let mut start = self.target.range.start();
+        let mut pins = self.pinned_nodes.take().unwrap_or_default();
+        let hasher = qmdb::hasher::<DB::Hasher>();
+        let config = self.config.journal_config();
+        while start < new_start {
+            let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
+            let batches = self.journal.replay(&config, start..end);
+            pin_mut!(batches);
+            while let Some(ops) = batches.try_next().await? {
+                let base = Mem::from_components(Vec::new(), start, pins)?;
+                let tree = base
+                    .new_batch()
+                    .add_many(&hasher, &ops)
+                    .merkleize(&base, &hasher);
+                start += ops.len() as u64;
+                pins = tree.pinned_nodes_at(&base, start)?;
+            }
+        }
+        Ok(Some(pins))
+    }
+
+    /// Reuse verified operations across targets of the same append-only log.
+    /// Each outstanding request still verifies against its original root.
     pub async fn reset_for_target_update(
         mut self,
         new_target: Target<DB::Family, DB::Digest>,
     ) -> Result<Self, Error<DB, S>> {
         let new_start = new_target.range.start();
-        self.journal = self.journal.resize(new_start).await?;
         if new_start != self.target.range.start() {
-            self.pinned_nodes = None;
+            // Resizing can discard the operations needed to advance the pins.
+            self.pinned_nodes = self.advance_pinned_nodes(new_start).await?;
 
-            // A source may prune up to the new lower bound, so a request below a moved bound
-            // may never be answered. Requests are also tracked by start location, so one kept at the
-            // new bound would block the boundary request there.
-            self.outstanding_requests
-                .retain(|request| request.start() > new_start);
+            // Peers may prune below the new start. A request at the start itself
+            // can stay unless we need its slot to fetch the boundary.
+            self.outstanding_requests.retain(|request| {
+                request.start() > new_start
+                    || (request.start() == new_start && self.pinned_nodes.is_some())
+            });
         }
 
+        self.journal = self.journal.resize(new_start).await?;
         self.target = new_target;
         self.reached_current_target_reported = false;
         Ok(self)
@@ -783,7 +821,10 @@ pub(crate) mod tests {
             operation::Committable,
             sync::{
                 Hooks,
-                harness::{DbOf, InterruptedDestroy, OpOf, SyncTestHarness},
+                harness::{
+                    CompactSyncTestHarness, DbOf, InterruptedDestroy, OpOf, SyncTestHarness,
+                    compact_engine_config,
+                },
                 source::{self, tests::FailSource},
             },
         },
@@ -793,6 +834,7 @@ pub(crate) mod tests {
     use commonware_utils::{NZU64, NZUsize, non_empty_range};
     use std::{
         convert::Infallible,
+        ops::Range,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -843,7 +885,7 @@ pub(crate) mod tests {
         }
 
         async fn resize(mut self, start: Location<MmrFamily>) -> Result<Self, Self::Error> {
-            self.size = *start;
+            self.size = self.size.max(*start);
             Ok(self)
         }
 
@@ -853,6 +895,14 @@ pub(crate) mod tests {
 
         fn size(&self) -> Location<MmrFamily> {
             Location::new(self.size)
+        }
+
+        fn replay(
+            &self,
+            _: &Self::Config,
+            _range: Range<Location<MmrFamily>>,
+        ) -> impl futures::Stream<Item = Result<Vec<i32>, Self::Error>> + Send {
+            futures::stream::poll_fn(|_| unreachable!("the test journal tracks only its size"))
         }
 
         async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -1242,8 +1292,8 @@ pub(crate) mod tests {
         });
     }
 
-    /// Moving the lower bound to the start of an operation request cancels it and the old
-    /// boundary request, and scheduling issues the boundary request at the new lower bound.
+    /// If the old proof is still missing, the new boundary request replaces
+    /// the operation request at the same location.
     pub(crate) fn test_moved_floor_schedules_boundary_without_waiting_for_old_operation<
         H: SyncTestHarness,
     >()
@@ -1457,11 +1507,48 @@ pub(crate) mod tests {
         });
     }
 
-    /// Target updates keep fetched operations and keep pinned nodes only while the lower bound is
-    /// unchanged. Once the lower bound moves, applying drops batches below it and trims a batch
-    /// that straddles it.
+    pub(crate) fn test_compact_advances_pins_across_adjacent_commits<H: CompactSyncTestHarness>() {
+        deterministic::Runner::default().start(|context| async move {
+            // Each commit is the entire prefix between two adjacent targets.
+            let mut source = H::init(context.child("source"), H::config("source"), None).await;
+            let mut targets = Vec::new();
+            for i in 1..=3 {
+                source = H::apply(source, &[], Some(H::value(i)), Location::new(0)).await;
+                source = H::sync(source).await;
+                targets.push(H::target(&source));
+            }
+
+            // Move as soon as each commit arrives. The next request must need only operations.
+            let (tx, rx) = ring::channel(NZUsize!(1));
+            let mut config = compact_engine_config::<H::Db, _>(
+                context.child("client"),
+                Arc::new(source),
+                targets[0].clone(),
+                H::config("client"),
+            );
+            config.update_rx = Some(rx);
+            let mut engine = Engine::new(config).await.unwrap();
+            for target in &targets[1..] {
+                let NextStep::Continue(ready) = engine.step().await.unwrap() else {
+                    panic!("expected a commit")
+                };
+                assert!(ready.is_ready_to_complete().unwrap());
+                assert!(tx.send_lossy(target.clone()));
+                let NextStep::Continue(updated) = ready.step().await.unwrap() else {
+                    panic!("expected a target update")
+                };
+                assert!(updated.pinned_nodes.is_some());
+                engine = updated;
+            }
+            let synced = engine.sync().await.unwrap();
+            assert_eq!(H::target(&synced), targets[2]);
+        });
+    }
+
+    /// Moving past the journal clears the pins. Applying drops batches below the new start
+    /// and trims a batch that straddles it.
     #[test]
-    fn target_updates_keep_operations_and_reset_pins_only_when_floor_moves() {
+    fn target_updates_keep_operations_and_reset_pins_beyond_the_journal() {
         deterministic::Runner::default().start(|context| async move {
             let mut engine = Engine::new(test_engine_config(
                 context,
@@ -1489,7 +1576,7 @@ pub(crate) mod tests {
             assert_eq!(engine.fetched_operations, fetched);
             assert_eq!(engine.pinned_nodes, Some(pinned));
 
-            // An update that moves the lower bound keeps operations and clears pinned nodes.
+            // Moving beyond the journal keeps operations but requires new pins.
             let next = Target {
                 root: sha256::Digest::from([3; 32]),
                 range: non_empty_range!(Location::new(9), Location::new(14)),
@@ -1521,12 +1608,22 @@ pub(crate) mod tests {
     #[test]
     fn new_skips_local_pinned_nodes_when_journal_is_partial() {
         deterministic::Runner::default().start(|context| async move {
+            // Resume operations 5 and 6 without pins at 5.
             let pinned_node_probes = Arc::new(AtomicUsize::new(0));
-            Engine::new(test_engine_config(context, 7, pinned_node_probes.clone()))
+            let engine = Engine::new(test_engine_config(context, 7, pinned_node_probes.clone()))
                 .await
                 .unwrap();
-
             assert_eq!(pinned_node_probes.load(Ordering::SeqCst), 0);
+
+            // Operation 5 alone cannot supply the pins at 6.
+            let next = Target {
+                root: sha256::Digest::from([2; 32]),
+                range: non_empty_range!(Location::new(6), Location::new(12)),
+            };
+            let mut engine = engine.reset_for_target_update(next).await.unwrap();
+            engine.schedule_requests();
+            assert_eq!(engine.journal.size(), Location::new(7));
+            assert!(engine.outstanding_requests.contains(&Location::new(6)));
         });
     }
 

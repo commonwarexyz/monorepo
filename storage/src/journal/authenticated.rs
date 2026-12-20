@@ -717,8 +717,6 @@ where
     /// - Returns [`Error::Merkle`] with [`merkle::Error::StaleBatch`] if the journal is not at
     ///   the chain's base or an ancestor's tip (for example, after a different fork or `batch`
     ///   itself was applied).
-    /// - Returns [`Error::Merkle`] with [`merkle::Error::AncestorDropped`] if the journal lacks
-    ///   changes from an ancestor that `batch` does not retain.
     /// - Returns [`Error::Journal`] if appending the items fails.
     pub async fn apply_batch(
         mut self,
@@ -1318,6 +1316,15 @@ where
         self.journal.prefetch(&positions[first..])
     }
 
+    fn prefetch_dense(
+        &self,
+        positions: &[u64],
+    ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, H, S> {
+        let start = self.bounds().start;
+        let first = positions.partition_point(|&position| position < start);
+        self.journal.prefetch_dense(&positions[first..])
+    }
+
     async fn replay(
         &self,
         range: Range<u64>,
@@ -1434,7 +1441,6 @@ where
     merkle.pinned_nodes_at(items, hasher, location).await
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, H, S> Journal<F, E, C, H, S>
 where
     F: Family,
@@ -1471,10 +1477,8 @@ where
 /// not yet durable. It proves and reads exactly what the journal did at capture while the journal
 /// keeps appending and pruning.
 ///
-/// A long-lived snapshot holds what the journal has since released: resident Merkle segments the
-/// journal trimmed, which the journal's `resident_bytes` metric no longer counts, and the storage
-/// of blobs it pruned.
-#[commonware_macros::stability(ALPHA)]
+/// A snapshot can keep pruned blobs and trimmed Merkle chunks alive. The journal's
+/// `resident_bytes` metric stops counting those chunks when it trims them.
 pub struct Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1492,7 +1496,6 @@ where
     hasher: StandardHasher<H>,
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1548,7 +1551,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> Contiguous for Snapshot<F, R, H, S>
 where
     F: Family,
@@ -1616,7 +1618,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, R, H, S> merkle::storage::Storage<F> for Snapshot<F, R, H, S>
 where
     F: Family,
@@ -2558,7 +2559,7 @@ mod tests {
                     drop(journal);
 
                     // Keep unsynced writes and drop unsynced resizes at the crash.
-                    *context.storage_fault_config().write() = deterministic::FaultConfig {
+                    context.storage().set_config(deterministic::FaultConfig {
                         write_rate: Some(deterministic::WriteConfig {
                             failure_rate: probability!(0.0),
                             retention_rate: probability!(1.0),
@@ -2569,7 +2570,7 @@ mod tests {
                             partial_rate: probability!(0.0),
                         }),
                         ..Default::default()
-                    };
+                    });
                     let mut journal = TestJournal::<F>::init_at_most(
                         context.child("cap"),
                         mc,
@@ -2594,7 +2595,9 @@ mod tests {
             // Recover the selected base commit or a prefix of its replacement branch, with no
             // operations from the discarded branch.
             deterministic::Runner::from(checkpoint).start(move |context| async move {
-                *context.storage_fault_config().write() = deterministic::FaultConfig::default();
+                context
+                    .storage()
+                    .set_config(deterministic::FaultConfig::default());
                 let journal = TestJournal::<F>::new(
                     context.child("reopen"),
                     merkle_config(&suffix),
@@ -4957,8 +4960,8 @@ mod tests {
         journal = journal.sync().await.unwrap();
         let size = *journal.size();
 
-        // In the chain A -> B -> C, A is dropped before C is merkleized. C takes A's items from
-        // B, which holds them beside A's Merkle record.
+        // C is built on B, which is built on A. A is dropped before C is merkleized. C takes A's
+        // items from B, which holds them beside A's Merkle record.
         let a = journal
             .new_batch()
             .add(create_operation::<F>(10))
@@ -6088,11 +6091,11 @@ mod tests {
         loop {
             let journal_cfg = journal_cfg.clone();
             let outcome = deterministic::Runner::default().start(|context| async move {
-                context.storage_fault_config().write().reorder_rate = if reorder {
+                context.storage().set_reorder_rate(if reorder {
                     probability!(0.75)
                 } else {
                     probability!(0.0)
-                };
+                });
 
                 // Record the digest of empty storage. A completed destroy must restore it.
                 let empty = context.storage_audit();

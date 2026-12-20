@@ -1,0 +1,45 @@
+[package]
+name = "commonware-cryptography-keccak"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "SHA-3, SHAKE and Keccak-f[1600] on commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/keccak"
+documentation = "https://docs.rs/commonware-cryptography-keccak"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-parallel.workspace = true
+commonware-simd.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+commonware-codec.workspace = true
+commonware-conformance.workspace = true
+commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-parallel = { workspace = true, features = ["test-utils"] }
+rstest.workspace = true
+sha3.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+arbitrary = [ "commonware-cryptography/arbitrary", "std" ]
+std = [
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"zeroize/std",
+]

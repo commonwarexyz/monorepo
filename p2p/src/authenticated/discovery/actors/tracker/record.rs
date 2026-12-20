@@ -529,15 +529,21 @@ impl<N: Array, S: Clone + PartialEq> Record<N, S> {
             .map(|(_, info)| info.clone())
     }
 
-    /// Whether the record for `suite` predates the newest accepted record for the peer.
-    /// [Self::redial] selects that record whenever we hold one.
-    pub fn outdated(&self, suite: &S) -> bool {
+    /// A bootstrapper link can outlive its suite. On that link its greeting can
+    /// reveal a newer startup time than any record under an accepted suite.
+    pub fn outdated(&self, suite: &S, peer_start: Option<u64>) -> bool {
         let Some(latest) = self.discovered() else {
             return false;
         };
+        let mut timestamp = latest.timestamp();
+        if self.fallback.is_some()
+            && let Some(start) = peer_start
+        {
+            timestamp = timestamp.max(start);
+        }
         self.records
             .iter()
-            .any(|(held, info)| held == suite && info.timestamp() < latest.timestamp())
+            .any(|(held, info)| held == suite && info.timestamp() < timestamp)
     }
 
     /// Returns `true` if we want to ask for updated peer information for this peer, for a peer set
@@ -840,6 +846,13 @@ mod tests {
             assert_eq!(record.connect(0), ConnectResult::Session);
             assert!(record.sharable(&0).is_none());
             assert!(record.sharable(&1).is_none());
+
+            // The learned address and latest suite survive eviction and disconnect.
+            record.unregister(0);
+            assert!(record.release(0));
+            assert_eq!(record.ingress(), Some(learned.ingress()));
+            assert_eq!(record.target(&local()), Some(pair(1)));
+            assert!(!record.update(0, learned));
         });
     }
 

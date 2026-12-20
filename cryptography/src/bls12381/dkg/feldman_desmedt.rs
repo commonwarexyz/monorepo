@@ -355,7 +355,7 @@
 //! ```
 
 use crate::{
-    BatchEntry, BatchVerifier, PublicKey, Secret, Signer,
+    BatchEntry, BatchVerifier, Blake3, PublicKey, Secret, Signer,
     bls12381::primitives::{
         group::{Private, Scalar, ScalarReadCfg, Share},
         sharing::{Mode, ModeVersion, Sharing},
@@ -991,7 +991,7 @@ impl<V: Variant, P: PublicKey> Info<V, P> {
             }
         }
         let summary = {
-            let mut transcript = Transcript::new(NAMESPACE, TRANSCRIPT_VERSION);
+            let mut transcript = Transcript::<Blake3>::new(NAMESPACE, TRANSCRIPT_VERSION);
             transcript
                 .commit(namespace)
                 .commit(round.encode())
@@ -1634,13 +1634,10 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
     where
         P: BatchVerifier,
     {
-        let checks: Vec<_> = dealers
-            .into_iter()
-            .map(|(dealer, log)| {
-                let seed = Summary::random(&mut *rng);
-                ((*dealer).clone(), log, seed)
-            })
-            .collect();
+        let checks = dealers.into_iter().map(|(dealer, log)| {
+            let seed = Summary::random(&mut *rng);
+            ((*dealer).clone(), log, seed)
+        });
 
         // This uses signature batch verification only for a particular dealer's
         // signatures. We could batch across all dealers, but in practice this starts
@@ -1649,7 +1646,7 @@ impl<V: Variant, P: PublicKey, M: Faults> Logs<V, P, M> {
         // path can easily be exercised by an adversary.
         strategy.map_collect_vec(checks, |(dealer, log, seed)| {
             let mut local_rng =
-                Transcript::resume(seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
+                Transcript::<Blake3>::resume(seed, TRANSCRIPT_VERSION).noise(NOISE_PRE_VERIFY);
             let result =
                 info.check_dealer_log::<M>(&mut local_rng, strategy, transcript, &dealer, log);
             (dealer, result)
@@ -5338,7 +5335,7 @@ mod test {
         revealed: Set<ed25519::PublicKey>,
     ) -> Output<V, ed25519::PublicKey> {
         Output {
-            summary: Transcript::new(NAMESPACE, Version::V1).summarize(),
+            summary: Transcript::<Blake3>::new(NAMESPACE, Version::V1).summarize(),
             public: Sharing::new(
                 Mode::NonZeroCounter,
                 NonZeroU32::new(total).expect("total must be non-zero"),

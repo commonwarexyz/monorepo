@@ -46,7 +46,7 @@
 use crate::tests::Cut;
 use crate::{
     application::{Application, CodingApplication},
-    config::{Dissemination, IO_BUFFER_SIZE, MAILBOX_SIZE},
+    config::{Dissemination, IO_BUFFER_SIZE, MAILBOX_SIZE, VIEWS_PER_SECTION},
     epochs::Epochs,
     keys::{Entries, Network, Schemes, Suite},
     lift::{Certificates, Lift},
@@ -709,6 +709,7 @@ where
                 mailbox_size: MAILBOX_SIZE,
                 epoch,
                 floor: Floor::Genesis(floor),
+                views_per_section: VIEWS_PER_SECTION,
                 replay_buffer: IO_BUFFER_SIZE,
                 write_buffer: IO_BUFFER_SIZE,
                 page_cache: self.page_cache.clone(),

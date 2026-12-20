@@ -329,7 +329,6 @@ fn config<E: Strategizer>(ctx: &E, args: &Args) -> AnyConfig<EightCap, Rayon> {
             replay_buffer: REPLAY_BUFFER,
         },
         translator: EightCap,
-        init_cache: Some(NZUsize!(1 << 20)),
         init_buffer: NZUsize!(1 << 22),
         init_concurrency: NZUsize!(args.threads),
     }
@@ -524,7 +523,10 @@ async fn read_phase<E: Ctx + Spawner>(ctx: &E, mut db: AnyDb<E>, args: &Args) ->
                             .entries
                             + updates
                     };
-                    let floor = db.prefetch_floor(span(keys.len()) + span(next_keys.len()));
+                    let floor = db.prefetch_floor(
+                        db.inactivity_floor(),
+                        span(keys.len()) + span(next_keys.len()),
+                    );
                     let keys = db.prefetch(next_keys);
                     async move {
                         join!(keys, floor);

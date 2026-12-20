@@ -1,13 +1,11 @@
 #[cfg(test)]
+use crate::authenticated::stream::test_upgrader;
+#[cfg(test)]
 use commonware_cryptography::{ChaCha20Poly1305, PublicKey, Signer};
 use commonware_runtime::Quota;
-use commonware_stream::Upgrader;
 #[cfg(test)]
-use commonware_stream::{
-    SakeCups,
-    cups::Cups,
-    sake::{self, Sake},
-};
+use commonware_stream::SakeCups;
+use commonware_stream::Upgrader;
 use commonware_utils::{NZDuration, NZU32, NZUsize, NonZeroDuration};
 use std::{
     net::SocketAddr,
@@ -228,14 +226,7 @@ impl<P: PublicKey> Config<SakeCups<P, ChaCha20Poly1305>> {
         max_message_size: u32,
     ) -> Self {
         let mut config = Self::local(
-            Cups::<_, ChaCha20Poly1305>::new(
-                Sake::new(
-                    signer.public_key(),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                )
-                .with(signer, sake::X25519),
-            ),
+            test_upgrader(signer, Duration::from_secs(5), Duration::from_secs(10)),
             b"test_namespace",
             listen,
             NZUsize!(32),

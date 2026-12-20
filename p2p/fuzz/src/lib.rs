@@ -1,6 +1,6 @@
 use arbitrary::Arbitrary;
 use commonware_codec::codec::FixedSize;
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
 use commonware_p2p::{
     Address, AddressableManager as _, Blocker, Channel, Manager as _, Receiver, Recipients, Sender,
     authenticated::{
@@ -15,7 +15,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Entry as _, SakeCupsSuite,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZU32, NZUsize, TryCollect,
@@ -130,14 +130,11 @@ impl<'a> Arbitrary<'a> for FuzzInput {
 
 /// Builds the handshake of a peer that holds only `signer`.
 fn handshake(signer: &ed25519::PrivateKey) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
-    Cups::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    )
+    Cups::new(Sake::new(
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ))
 }
 
 /// Returns the entry every fuzzed peer registers its sets under: Ed25519 names at SAKE V1 and

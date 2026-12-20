@@ -70,6 +70,7 @@ commonware_macros::stability_scope!(BETA {
     pub use hostname::Hostname;
 
     pub mod bitmap;
+    pub mod bplus_tree;
     pub mod cache;
     pub mod handles;
     pub mod iter;
@@ -77,6 +78,7 @@ commonware_macros::stability_scope!(BETA {
     pub mod prefetch;
     pub mod probability;
     pub use probability::Probability;
+    pub mod radix;
     pub mod range;
     pub mod sampling;
 
@@ -227,6 +229,28 @@ commonware_macros::stability_scope!(BETA {
     /// expressions.
     pub const fn max(a: usize, b: usize) -> usize {
         if a > b { a } else { b }
+    }
+
+    /// A borrowed slice containing at least one byte.
+    ///
+    /// Use [Self::new] for runtime input or [`NonEmptyBytes!`] for a constant.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct NonEmptyBytes<'a>(&'a [u8]);
+
+    impl<'a> NonEmptyBytes<'a> {
+        /// Returns `None` if `bytes` is empty.
+        pub const fn new(bytes: &'a [u8]) -> Option<Self> {
+            if bytes.is_empty() {
+                None
+            } else {
+                Some(Self(bytes))
+            }
+        }
+
+        /// Returns the original slice.
+        pub const fn get(self) -> &'a [u8] {
+            self.0
+        }
     }
 
     /// A wrapper around `Duration` that guarantees the duration is non-zero.
@@ -390,6 +414,34 @@ pub use ::commonware_formatting as __formatting;
 macro_rules! fixed_bytes {
     ($s:tt) => {
         const { $crate::sequence::FixedBytes::new($crate::__formatting::hex!($s)) }
+    };
+}
+
+/// Creates a [nonempty byte slice](struct@NonEmptyBytes) from a constant expression.
+/// An empty slice fails to compile. For runtime input, use [`NonEmptyBytes::new`].
+///
+/// ```
+/// use commonware_utils::NonEmptyBytes;
+///
+/// const DOMAIN: NonEmptyBytes<'_> = NonEmptyBytes!(b"gossip");
+/// assert_eq!(DOMAIN.get(), b"gossip");
+/// ```
+///
+/// ```compile_fail,E0080
+/// use commonware_utils::NonEmptyBytes;
+///
+/// let _ = NonEmptyBytes!(b"");
+/// ```
+#[cfg(not(any(
+    commonware_stability_GAMMA,
+    commonware_stability_DELTA,
+    commonware_stability_EPSILON,
+    commonware_stability_RESERVED
+)))] // BETA
+#[macro_export]
+macro_rules! NonEmptyBytes {
+    ($bytes:expr) => {
+        const { $crate::NonEmptyBytes::new($bytes).expect("byte slice must not be empty") }
     };
 }
 
@@ -576,6 +628,15 @@ mod tests {
             NZDuration!(Duration::from_secs(1)).get(),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn test_non_empty_bytes() {
+        let bytes = [0];
+        assert!(NonEmptyBytes::new(&bytes[..0]).is_none());
+        let value = NonEmptyBytes::new(&bytes).unwrap();
+        assert!(core::ptr::eq(value.get(), &bytes[..]));
+        assert_eq!(value, NonEmptyBytes!(&[0]));
     }
 
     #[test]

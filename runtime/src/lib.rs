@@ -7,8 +7,8 @@
 //! pool drives its tasks and I/O together on its own ring, and the first runs
 //! on the calling thread. The `mimalloc` feature exports mimalloc's allocator
 //! statistics as runtime metrics when the process's global allocator is
-//! `commonware_allocator::mimalloc::MiMalloc`, and the `bcmalloc` feature does
-//! the same for `commonware_allocator::bcmalloc::Bcmalloc`. For testing and
+//! `commonware_allocator::mimalloc::MiMalloc`, and the `mailloc` feature does
+//! the same for `commonware_allocator::mailloc::Mailloc`. For testing and
 //! simulation, the `deterministic` module provides a runtime that allows for
 //! deterministic execution of tasks (given a fixed seed).
 //!
@@ -32,7 +32,6 @@ use commonware_macros::stability_scope;
 #[macro_use]
 mod macros;
 
-mod network;
 mod process;
 mod storage;
 
@@ -70,6 +69,8 @@ stability_scope!(BETA {
 
     mod limiter;
     pub use limiter::{KeyedRateLimiter, Quota, RateLimiter};
+
+    pub mod network;
 
     pub mod iobuf;
     pub use iobuf::{Builder as IoBufsBuilder, IoBuf, IoBufMut, IoBufs, IoBufsMut};
@@ -179,6 +180,8 @@ stability_scope!(BETA {
     pub enum Error {
         #[error("exited")]
         Exited,
+        /// The resource is closed. Network and storage operations return this
+        /// error when the runtime revokes the local handle.
         #[error("closed")]
         Closed,
         #[error("aborted")]
@@ -239,6 +242,13 @@ stability_scope!(BETA {
         OffsetOverflow,
         #[error("io error: {0}")]
         Io(Arc<IoError>),
+    }
+
+    impl Error {
+        /// A closed resource or an aborted wait can leave the operation's outcome unknown.
+        pub const fn is_closed_or_aborted(&self) -> bool {
+            matches!(self, Self::Closed | Self::Aborted)
+        }
     }
 
     impl From<IoError> for Error {
@@ -587,6 +597,9 @@ stability_scope!(BETA {
         type Listener: Listener;
 
         /// Bind to the given socket address.
+        ///
+        /// Returns [`Error::Closed`] if the runtime revoked this network and
+        /// [`Error::BindFailed`] if the address cannot be bound.
         fn bind(
             &self,
             socket: SocketAddr,
@@ -1415,6 +1428,15 @@ mod tests {
         task::{Context as TContext, Poll, Waker},
     };
     use utils::reschedule;
+
+    #[test]
+    fn test_closed_or_aborted() {
+        assert!(Error::Closed.is_closed_or_aborted());
+        assert!(Error::Aborted.is_closed_or_aborted());
+        assert!(!Error::Exited.is_closed_or_aborted());
+        assert!(!Error::Timeout.is_closed_or_aborted());
+        assert!(!Error::WriteFailed.is_closed_or_aborted());
+    }
 
     #[test]
     fn test_blob_version() {
@@ -2434,6 +2456,30 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
+    fn test_bind_after_stop<R: Runner>(#[case] runner: R)
+    where
+        R::Context: Spawner + Network,
+    {
+        runner.start(|context| async move {
+            // Keep a listener open across cooperative shutdown.
+            let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+            let listener = context.bind(loopback).await.unwrap();
+            let occupied = listener.local_addr().unwrap();
+            context.child("stop").stop(0, None).await.unwrap();
+
+            // The original binding still conflicts and a free port still works.
+            assert!(matches!(
+                context.bind(occupied).await,
+                Err(Error::BindFailed)
+            ));
+            context.bind(loopback).await.unwrap();
+        });
+    }
+
+    #[rstest]
+    #[case::deterministic(deterministic::Runner::default())]
+    #[case::tokio(tokio::Runner::default())]
+    #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
     fn test_shutdown_multiple_signals<R: Runner>(#[case] runner: R)
     where
         R::Context: Spawner + Metrics + Clock,
@@ -2979,19 +3025,12 @@ mod tests {
     #[case::deterministic(deterministic::Runner::default())]
     #[case::tokio(tokio::Runner::default())]
     #[cfg_attr(target_os = "linux", case::iouring(iouring::Runner::default()))]
-    fn test_spawn_blocking<R: Runner>(
-        #[case] runner: R,
-        #[values(Execution::Shared(true), Execution::Dedicated)] execution: Execution,
-    ) where
+    fn test_spawn_blocking<R: Runner>(#[case] runner: R)
+    where
         R::Context: Spawner,
     {
         runner.start(|context| async move {
-            let context = match execution {
-                Execution::Dedicated => context.dedicated(),
-                Execution::Shared(blocking) => context.shared(blocking),
-            };
-
-            let handle = context.spawn(|_| async move { 42 });
+            let handle = context.shared(true).spawn(|_| async move { 42 });
             let result = handle.await;
             assert!(matches!(result, Ok(42)));
         });

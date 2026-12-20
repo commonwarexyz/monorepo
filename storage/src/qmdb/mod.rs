@@ -48,6 +48,9 @@
 //! takes what it retains of its ancestors from its parent, so dropping an ancestor's handle never
 //! affects its descendants. See [`chain`] for the details.
 //!
+//! A batch must be used only with the database it was created from, and that database must not be
+//! reopened at an earlier commit while the batch is alive. Behavior is unspecified otherwise.
+//!
 //! # Variable-size writes
 //!
 //! Callers must ensure that the journal's [`codec_config`] can decode the keys, values, and commit
@@ -121,7 +124,6 @@ use thiserror::Error;
 
 pub mod any;
 pub(crate) mod bitmap;
-mod cache;
 pub mod chain;
 pub mod compact;
 #[cfg(test)]
@@ -419,8 +421,8 @@ pub enum Error<F: Family> {
     StaleBatch,
 
     /// A read through a batch found the database at no state of the batch's chain (see [`chain`]),
-    /// for example after a sibling or a descendant of the batch was applied, or after the database
-    /// was reinitialized at another state. Build a new batch from the database to read its state.
+    /// for example after a sibling or a descendant of the batch was applied. Build a new batch
+    /// from the database to read its state.
     #[error("stale read: database is at no state of the batch's chain")]
     StaleRead,
 

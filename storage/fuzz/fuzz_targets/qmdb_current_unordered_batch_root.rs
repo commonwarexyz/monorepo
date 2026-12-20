@@ -130,7 +130,6 @@ fn test_config(name: &str) -> Config<OneCap, Sequential> {
         },
         grafted_metadata_partition: format!("{name}-grafted"),
         translator: OneCap,
-        init_cache: Some(NZUsize!(3)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }
@@ -395,7 +394,7 @@ fn fuzz_family<F: Graftable>(input: &FuzzInput, test_name: &str) {
                 let (c, c_walk) =
                     merkleize(&db, batch, floor, &input.parent_plan, &mut model).await;
 
-                // Applying A consumes its last strong reference. B retains only a Weak parent.
+                // Applying A consumes its last strong reference. B keeps A's diff and tip, not A.
                 let db = db.apply_batch(a).await.unwrap().commit().await.unwrap();
 
                 let batch = apply_mutations(c.new_batch(), &input.grandchild);

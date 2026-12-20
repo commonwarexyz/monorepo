@@ -124,7 +124,6 @@ pub(crate) mod test {
                 page_cache,
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             init_concurrency: NZUsize!(2),
         }
@@ -266,14 +265,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in a grandparent's diff must stay correct when that grandparent
-    /// is applied and dropped before `Staged::merkleize`. The recorded base is one transition older
-    /// than the resolved location (it is the database location the grandparent's own write
-    /// superseded), and the grandparent's apply performs that transition, making the resolved
-    /// location the key's database location. Merkleize must therefore supersede the resolved
-    /// location itself (see `StagedLoc`). Trusting the recorded base instead fails at apply: a
-    /// rewritten key's index location no longer matches the stale base (a panic), and a created
-    /// key's `None` base emits a second create that leaks the migrated location's active bit.
+    /// A staged write must replace the update it read even if the
+    /// grandparent that wrote it has since been applied and dropped.
     #[test_traced("WARN")]
     fn unordered_variable_staged_ancestor_applied_before_merkleize() {
         deterministic::Runner::default().start(|context| async move {
@@ -310,8 +303,7 @@ pub(crate) mod test {
             let (staged, values) = parent.new_batch().stage(&keys, &db).await.unwrap();
             assert_eq!(values, vec![Some(to_bytes(1_000)), Some(to_bytes(1_001))]);
 
-            // Apply and drop the grandparent, so the staged resolutions' locations migrate
-            // into the database region, retiring their recorded bases.
+            // Publish the staged locations before merkleizing the child.
             let db = db.apply_batch(grandparent).await.unwrap();
 
             let slots = vec![Slot::Put(to_bytes(2_000)), Slot::Put(to_bytes(2_001))];
@@ -340,15 +332,8 @@ pub(crate) mod test {
         });
     }
 
-    /// A staged read that resolved in an unapplied ancestor's diff keeps its recorded base while
-    /// that ancestor is unapplied at `Staged::merkleize` (see `StagedLoc`). The full lifecycle must
-    /// hold under both apply shapes: one `apply_batch` call applying the unapplied ancestors with
-    /// the staged batch (the recorded bases are used directly), and the ancestors applied first by
-    /// their own calls (the staged batch's apply re-resolves each base in the applied ancestors'
-    /// diffs).
-    ///
-    /// Covers grandparent-updated, grandparent-created, and parent-updated keys plus a staged
-    /// delete, so both `Some` and `None` recorded bases flow through each path.
+    /// The same staged updates and delete must apply separately or together
+    /// with the ancestors that created and updated the affected keys.
     #[test_traced("WARN")]
     fn unordered_variable_staged_ancestor_alive_through_apply() {
         deterministic::Runner::default().start(|context| async move {
@@ -364,7 +349,7 @@ pub(crate) mod test {
 
                 // Committed base state: the grandparent's write of key(0) and the parent's
                 // write of key(1) supersede committed locations. key(100) is created by
-                // the grandparent, so its recorded base is `None`.
+                // the grandparent, so it has no previous location.
                 let mut seed = db.new_batch();
                 for i in 0..8u64 {
                     seed = seed.write(key(i), Some(to_bytes(i)));
@@ -400,8 +385,7 @@ pub(crate) mod test {
                     ]
                 );
 
-                // Merkleize with every ancestor still held, so the ancestor-resolved slots
-                // trust their recorded bases. Slot 2 is a staged delete.
+                // Keep both ancestors alive while deleting the key in slot 2.
                 let slots = vec![
                     Slot::Put(to_bytes(2_000)),
                     Slot::Put(to_bytes(2_001)),
@@ -793,48 +777,6 @@ pub(crate) mod test {
         });
     }
 
-    #[test_traced]
-    fn test_stage_and_expand_reject_foreign_db() {
-        deterministic::Runner::default().start(|context| async move {
-            let db_a = open_db(context.child("a")).await;
-            let db_b = AnyTest::init(context.child("b"), create_test_config(1), None)
-                .await
-                .unwrap();
-            let key_a = Sha256::hash(&[b"a"]);
-            let key_b = Sha256::hash(&[b"b"]);
-
-            let seed_a = db_a
-                .new_batch()
-                .write(key_a, Some(vec![1]))
-                .merkleize(&db_a)
-                .await
-                .unwrap();
-            let db_a = db_a.apply_batch(seed_a).await.unwrap();
-            let seed_b = db_b
-                .new_batch()
-                .write(key_b, Some(vec![2]))
-                .merkleize(&db_b)
-                .await
-                .unwrap();
-            let db_b = db_b.apply_batch(seed_b).await.unwrap();
-
-            assert_eq!(db_a.bounds().end, db_b.bounds().end);
-            assert_ne!(db_a.root(), db_b.root());
-
-            let keys = [&key_a];
-            assert!(matches!(
-                db_a.new_batch().stage(&keys, &db_b).await,
-                Err(Error::StaleRead)
-            ));
-
-            let (staged, _) = db_a.new_batch().stage(&keys, &db_a).await.unwrap();
-            assert!(matches!(
-                staged.expand(&keys, &db_b).await,
-                Err(Error::StaleRead)
-            ));
-        });
-    }
-
     /// Sibling batches with different operation counts are still detected
     /// as stale.
     #[test_traced]
@@ -873,9 +815,7 @@ pub(crate) mod test {
         });
     }
 
-    /// Applying C (grandchild of A) after only A is applied must apply B's data and C's data.
-    /// Unapplied ancestor B's diff entries are applied through `ancestor_diffs`, and A's applied
-    /// diff supplies the superseded location of any key A wrote.
+    /// After A is applied, applying C must publish B followed by C.
     #[test_traced]
     fn test_partial_ancestor_commit() {
         let executor = deterministic::Runner::default();

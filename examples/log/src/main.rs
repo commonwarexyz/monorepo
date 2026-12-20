@@ -52,7 +52,7 @@ use commonware_consensus::{
     simplex::{self, ForwardPolicy, SkipPolicy, elector::RoundRobin},
     types::{Epoch, ViewDelta},
 };
-use commonware_cryptography::{ChaCha20Poly1305, Sha256, Signer as _, ed25519, sha256};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha256, Signer as _, ed25519, sha256};
 use commonware_p2p::{
     Manager as _,
     authenticated::{self, discovery},
@@ -63,10 +63,10 @@ use commonware_runtime::{Quota, Runner, Supervisor as _, buffer::paged::CacheRef
 use commonware_stream::{
     Entry as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
-    NZDuration, NZU16, NZU32, NZUsize, TryCollect,
+    NZDuration, NZU16, NZU32, NZU64, NZUsize, TryCollect,
     ordered::{BiMap, Set},
     union,
 };
@@ -144,16 +144,13 @@ fn main() {
 
     // Configure the handshake and the registry entry every peer runs: peers named by their
     // Ed25519 keys at SAKE V1 and CUPS V1.
-    let upgrader = Cups::<_, ChaCha20Poly1305>::new(
-        Sake::new(
-            signer.public_key(),
-            Duration::from_secs(5),
-            Duration::from_secs(10),
-        )
-        .with(signer.clone(), sake::X25519),
-    );
-    let legacy =
-        upgrader.keyed::<ed25519::PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+    let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
+        Identity::new(signer.public_key()).with::<Blake3>(signer.clone(), sake::X25519),
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+    ));
+    let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        upgrader.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
 
     // Configure bootstrappers (if provided)
     let suite = legacy.suite(&());
@@ -239,6 +236,7 @@ fn main() {
             mailbox_size: NZUsize!(1024),
             epoch: Epoch::zero(),
             floor: simplex::Floor::Genesis(application::genesis::<Sha256>()),
+            views_per_section: NZU64!(1024),
             replay_buffer: NZUsize!(1024 * 1024),
             write_buffer: NZUsize!(1024 * 1024),
             leader_timeout: NZDuration!(Duration::from_secs(1)),

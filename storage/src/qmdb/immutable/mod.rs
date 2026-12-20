@@ -186,15 +186,6 @@ pub(super) mod tests {
                 )*
             }
         };
-        (@fixture pair, $scenario:ident, $family:ident, $ctx:ident) => {
-            let db = Db::<$family::Family, _, Digest, Digest, Sha256, TwoCap, Sequential>::init(
-                $ctx.child("db"), config("db"), None,
-            ).await.unwrap();
-            let foreign = Db::<$family::Family, _, Digest, Digest, Sha256, TwoCap, Sequential>::init(
-                $ctx.child("foreign"), config("foreign"), None,
-            ).await.unwrap();
-            tests::$scenario(db, foreign).await;
-        };
         (@fixture $open:ident, $scenario:ident, $family:ident, $ctx:ident) => {
             tests::$scenario($ctx, $open::<$family::Family>).await;
         };
@@ -424,7 +415,7 @@ pub(super) mod tests {
                 }
 
                 // A clone replaces the fourth batch, so the fifth is built on the clone. The clone
-                // shares the original's operations and keeps its link to the third batch.
+                // shares the original's operations and the ones it retains from the third batch.
                 if cloned && n == 4 {
                     held.push(Arc::new((*batch).clone()));
                 } else {
@@ -2582,49 +2573,6 @@ pub(super) mod tests {
         assert_eq!(db.get_metadata().await.unwrap(), None);
 
         db.destroy().await.unwrap();
-    }
-
-    #[boxed]
-    pub(crate) async fn run_merkleize_foreign_db<F: Family, V, C>(
-        db: TestDb<F, V, C>,
-        foreign: TestDb<F, V, C>,
-    ) where
-        V: ValueEncoding<Value = Digest>,
-        C: Mutable<Item = Operation<F, Digest, V>>,
-        C::Item: EncodeShared,
-    {
-        let key = Sha256::fill(1);
-        let batch = db
-            .new_batch()
-            .set(key, Sha256::fill(11))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let db = db.apply_batch(batch).await.unwrap();
-        let batch = foreign
-            .new_batch()
-            .set(key, Sha256::fill(99))
-            .merkleize(&foreign)
-            .await
-            .unwrap();
-        let foreign = foreign.apply_batch(batch).await.unwrap();
-        assert_eq!(db.bounds().end, foreign.bounds().end);
-        assert_ne!(db.root(), foreign.root());
-
-        let direct = db.new_batch().set(Sha256::fill(2), Sha256::fill(22));
-        let direct = direct.merkleize(&foreign).await;
-        let parent = db
-            .new_batch()
-            .set(Sha256::fill(3), Sha256::fill(33))
-            .merkleize(&db)
-            .await
-            .unwrap();
-        let child = parent.new_batch().set(Sha256::fill(4), Sha256::fill(44));
-        let child = child.merkleize(&foreign).await;
-        assert!(matches!(direct, Err(Error::StaleBatch)));
-        assert!(matches!(child, Err(Error::StaleBatch)));
-        db.destroy().await.unwrap();
-        foreign.destroy().await.unwrap();
     }
 
     #[boxed]

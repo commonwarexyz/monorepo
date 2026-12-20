@@ -10,8 +10,7 @@
 //! handle staying alive. The states of the batch's chain are that boundary, each retained
 //! ancestor's tip, and the batch's own tip. While the database is at one of them, the database is
 //! compatible with the batch. At any other state the batch is stale, for example after a sibling
-//! or a descendant of the batch is applied, or at a state before the boundary, and reads through
-//! it return [`Error::StaleRead`].
+//! or a descendant of the batch is applied, and reads through it return [`Error::StaleRead`].
 //!
 //! Value reads through a batch that the database is compatible with are exact. An exact read
 //! returns the batch's writes, then its ancestors' writes newest first, then the database,

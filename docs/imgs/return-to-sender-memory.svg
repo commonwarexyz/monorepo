@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1640" height="520" viewBox="0 0 820 260" role="img" aria-labelledby="title description">
+  <title id="title">Retained memory across three development workloads</title>
+  <desc id="description">Three-panel bar chart on a common 0 to 280 MiB scale comparing retained resident memory above pre-test baseline across burst retention, random half freed, and phase churn for mailloc, mimalloc, jemalloc, snmalloc, and system. After the burst and settle window, system holds 0.2 MiB, mailloc holds 10.7 MiB (95% bootstrap interval 10.7 to 31.7 MiB), and mimalloc, jemalloc, and snmalloc each remain above 260 MiB. On half freed all four custom allocators are within 4 MiB of each other. On phase churn mailloc holds the most at 185.0 MiB.</desc>
+  <rect width="820" height="260" fill="#fff"/>
+  <style>
+    text { font-family: monospace; }
+    .title { font-size: 14px; font-weight: 700; fill: #111; }
+    .sub { font-size: 10.5px; fill: #666; }
+    .pt { font-size: 12px; font-weight: 700; fill: #111; }
+    .ps { font-size: 10px; fill: #666; }
+    .lbl { font-size: 10.5px; fill: #333; }
+    .lbl-b { font-size: 10.5px; font-weight: 700; fill: #2424d4; }
+    .val { font-size: 10px; fill: #666; }
+    .val-b { font-size: 10px; font-weight: 700; fill: #2424d4; }
+  </style>
+  <rect x="8" y="8" width="804" height="244" rx="4" fill="#fff" stroke="#d6d6d6" stroke-width="1"/>
+  <text class="title" x="22" y="30">Retained memory across three development workloads (MiB, common 0–280 scale)</text>
+  <text class="sub" x="22" y="47">AMD EPYC 9R45 VM, 10 runs (lower is better). Burst retention shows mailloc 95% bootstrap interval [10.7, 31.7].</text>
+  <rect x="22" y="60" width="248" height="180" rx="3" fill="#fafafa" stroke="#d6d6d6" stroke-width="1"/>
+  <text class="pt" x="34" y="80">burst retention</text>
+  <text class="ps" x="34" y="95">after 256 MiB burst + settle</text>
+  <rect x="28" y="106" width="236" height="22" rx="2" fill="#f0f2ff"/>
+  <text class="lbl-b" x="34" y="120">mailloc</text>
+  <rect x="92.0" y="112" width="4.7" height="10" rx="1.5" fill="#2424d4"/>
+  <line x1="96.7" y1="117" x2="105.8" y2="117" stroke="#111" stroke-width="1.4"/>
+  <line x1="105.8" y1="113.5" x2="105.8" y2="120.5" stroke="#111" stroke-width="1.2"/>
+  <text class="val-b" x="258" y="120" text-anchor="end">10.7</text>
+  <text class="lbl" x="34" y="145">mimalloc</text>
+  <rect x="92.0" y="137" width="115.0" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="258" y="145" text-anchor="end">264.0</text>
+  <text class="lbl" x="34" y="170">jemalloc</text>
+  <rect x="92.0" y="162" width="117.0" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="258" y="170" text-anchor="end">268.5</text>
+  <text class="lbl" x="34" y="195">snmalloc</text>
+  <rect x="92.0" y="187" width="113.9" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="258" y="195" text-anchor="end">261.3</text>
+  <text class="lbl" x="34" y="220">system</text>
+  <line x1="93.0" y1="212" x2="93.0" y2="222" stroke="#0e8f3e" stroke-width="2"/>
+  <text class="val" x="258" y="220" text-anchor="end">0.2</text>
+  <rect x="286" y="60" width="248" height="180" rx="3" fill="#fafafa" stroke="#d6d6d6" stroke-width="1"/>
+  <text class="pt" x="298" y="80">half freed</text>
+  <text class="ps" x="298" y="95">random half of blocks freed</text>
+  <rect x="292" y="106" width="236" height="22" rx="2" fill="#f0f2ff"/>
+  <text class="lbl-b" x="298" y="120">mailloc</text>
+  <rect x="356.0" y="112" width="68.6" height="10" rx="1.5" fill="#2424d4"/>
+  <text class="val-b" x="522" y="120" text-anchor="end">157.4</text>
+  <text class="lbl" x="298" y="145">mimalloc</text>
+  <rect x="356.0" y="137" width="68.0" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="522" y="145" text-anchor="end">156.0</text>
+  <text class="lbl" x="298" y="170">jemalloc</text>
+  <rect x="356.0" y="162" width="68.3" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="522" y="170" text-anchor="end">156.8</text>
+  <text class="lbl" x="298" y="195">snmalloc</text>
+  <rect x="356.0" y="187" width="66.8" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="522" y="195" text-anchor="end">153.4</text>
+  <text class="lbl" x="298" y="220">system</text>
+  <rect x="356.0" y="212" width="79.8" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="522" y="220" text-anchor="end">183.2</text>
+  <rect x="550" y="60" width="248" height="180" rx="3" fill="#fafafa" stroke="#d6d6d6" stroke-width="1"/>
+  <text class="pt" x="562" y="80">phase churn</text>
+  <text class="ps" x="562" y="95">mean across shifting sizes</text>
+  <rect x="556" y="106" width="236" height="22" rx="2" fill="#f0f2ff"/>
+  <text class="lbl-b" x="562" y="120">mailloc</text>
+  <rect x="620.0" y="112" width="80.6" height="10" rx="1.5" fill="#2424d4"/>
+  <text class="val-b" x="786" y="120" text-anchor="end">185.0</text>
+  <text class="lbl" x="562" y="145">mimalloc</text>
+  <rect x="620.0" y="137" width="79.6" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="786" y="145" text-anchor="end">182.7</text>
+  <text class="lbl" x="562" y="170">jemalloc</text>
+  <rect x="620.0" y="162" width="69.6" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="786" y="170" text-anchor="end">159.7</text>
+  <text class="lbl" x="562" y="195">snmalloc</text>
+  <rect x="620.0" y="187" width="65.2" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="786" y="195" text-anchor="end">149.7</text>
+  <text class="lbl" x="562" y="220">system</text>
+  <rect x="620.0" y="212" width="60.2" height="10" rx="1.5" fill="#bdbdbd"/>
+  <text class="val" x="786" y="220" text-anchor="end">138.1</text>
+</svg>
