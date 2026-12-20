@@ -47,11 +47,11 @@ use commonware_p2p::{Recipients, simulated::Oracle};
 use commonware_parallel::Sequential;
 use commonware_resolver::Outcome;
 use commonware_runtime::{
-    Clock, Handle, Supervisor as _, buffer::paged::CacheRef, deterministic, reschedule,
-    telemetry::metrics::histogram::Timed,
+    Clock, Handle, Metrics as _, Supervisor as _, buffer::paged::CacheRef, deterministic,
+    reschedule, telemetry::metrics::histogram::Timed,
 };
 use commonware_storage::{
-    archive::{Identifier as ArchiveIdentifier, prunable},
+    archive::{Identifier as ArchiveIdentifier, Lookup, prunable},
     translator::EightCap,
 };
 use commonware_utils::{FuzzRng, NZU64, NZUsize, non_empty, sync::Mutex, vec::NonEmptyVec};
@@ -85,7 +85,19 @@ struct StoreApplication {
     /// in `withheld`, so their acknowledgements never complete.
     withhold_from: Option<Height>,
     withheld: Arc<Mutex<Vec<Update<B>>>>,
+    /// The runtime whose metrics hold the actor's processed-height gauge.
+    metrics: Option<Arc<deterministic::Context>>,
+    /// The height of the last block handed to `inner`.
+    last: Arc<Mutex<Option<Height>>>,
+    /// Every block handed to `inner` at a height other than the one after
+    /// `last` (a first delivery, a jump or a repeat), with the processed
+    /// height the actor reported while handing it.
+    jumps: Arc<Mutex<Vec<Jump>>>,
 }
+
+/// A block handed at `.0` from the processed height `.1` (none for an
+/// application that reads no metrics).
+type Jump = (Height, Option<Height>);
 
 impl Default for StoreApplication {
     fn default() -> Self {
@@ -94,6 +106,9 @@ impl Default for StoreApplication {
             hold: Arc::new(AtomicBool::new(false)),
             withhold_from: None,
             withheld: Arc::default(),
+            metrics: None,
+            last: Arc::default(),
+            jumps: Arc::default(),
         }
     }
 }
@@ -103,6 +118,42 @@ impl StoreApplication {
     fn acknowledge_all(&self) {
         while self.inner.acknowledge_next().is_some() {}
     }
+
+    /// The actor's processed height, read from its gauge. The actor hands a
+    /// block from inside its own task, so the gauge holds the processed height
+    /// it dispatched the block from.
+    fn processed_gauge(&self) -> Option<Height> {
+        self.metrics.as_deref().map(read_processed_gauge)
+    }
+
+    /// Records the processed height a block at `height` was handed from when
+    /// it does not follow the last block handed.
+    fn note_delivery(&self, height: Height) {
+        let mut last = self.last.lock();
+        if last.is_none_or(|last| height != last.next()) {
+            self.jumps.lock().push((height, self.processed_gauge()));
+        }
+        *last = Some(height);
+    }
+}
+
+/// The actor's processed height, read from its gauge in the run's `metrics`.
+fn read_processed_gauge(metrics: &deterministic::Context) -> Height {
+    let metrics = metrics.encode();
+    let mut gauges = metrics.lines().filter_map(|line| {
+        let (name, value) = line.split_once(' ')?;
+        (!name.starts_with('#') && name.ends_with("_processed_height"))
+            .then(|| value.parse::<f64>().ok())
+            .flatten()
+    });
+    let gauge = gauges
+        .next()
+        .expect("the store actor registers its processed height");
+    assert!(
+        gauges.next().is_none(),
+        "the store run holds one processed-height gauge"
+    );
+    Height::new(gauge as u64)
 }
 
 impl Reporter for StoreApplication {
@@ -117,7 +168,13 @@ impl Reporter for StoreApplication {
             self.withheld.lock().push(activity);
             return Feedback::Ok;
         }
-        let block = matches!(activity, Update::Block(..));
+        let block = match &activity {
+            Update::Block(block, _) => {
+                self.note_delivery(block.height());
+                true
+            }
+            Update::Tip(..) => false,
+        };
         let feedback = self.inner.report(activity);
         if block && !self.hold.load(Ordering::Relaxed) {
             self.acknowledge_all();
@@ -126,11 +183,94 @@ impl Reporter for StoreApplication {
     }
 }
 
+/// A prune an actor started on its finalized-block store: the height it
+/// prunes below, and the actor's processed height then (none for a store that
+/// reads no metrics).
+type PruneCall = (Height, Option<Height>);
+
+/// The prunes started on the finalized-block stores of every actor of a run.
+type PruneCalls = Arc<Mutex<Vec<PruneCall>>>;
+
+/// The actor's finalized-block store: the archive, logging each prune the
+/// actor starts. A crash may cut a prune short with some lower sections
+/// already removed, so a prune counts from its start.
+struct PruneLog<T> {
+    inner: T,
+    /// The runtime whose metrics hold the actor's processed-height gauge.
+    metrics: Option<Arc<deterministic::Context>>,
+    calls: PruneCalls,
+}
+
+impl<T: StoreBlocks> StoreBlocks for PruneLog<T> {
+    type Block = T::Block;
+    type Reader = T::Reader;
+    type Error = T::Error;
+
+    fn reader(&self) -> Self::Reader {
+        self.inner.reader()
+    }
+
+    fn prepare_read_by_digest(
+        &self,
+        digest: <Self::Block as Digestible>::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
+    {
+        self.inner.prepare_read_by_digest(digest)
+    }
+
+    async fn put(
+        mut self,
+        digest: <Self::Block as Digestible>::Digest,
+        block: &Self::Block,
+    ) -> Result<Self, Self::Error> {
+        self.inner = self.inner.put(digest, block).await?;
+        Ok(self)
+    }
+
+    async fn sync(mut self) -> Result<Self, Self::Error> {
+        self.inner = self.inner.sync().await?;
+        Ok(self)
+    }
+
+    async fn start_sync(mut self) -> Result<(Self, Handle<()>), Self::Error> {
+        let handle;
+        (self.inner, handle) = self.inner.start_sync().await?;
+        Ok((self, handle))
+    }
+
+    async fn get(
+        &self,
+        id: ArchiveIdentifier<'_, <Self::Block as Digestible>::Digest>,
+    ) -> Result<Option<Self::Block>, Self::Error> {
+        self.inner.get(id).await
+    }
+
+    async fn prune(mut self, min: Height) -> Result<Self, Self::Error> {
+        let processed = self.metrics.as_deref().map(read_processed_gauge);
+        self.calls.lock().push((min, processed));
+        self.inner = self.inner.prune(min).await?;
+        Ok(self)
+    }
+
+    fn missing_items(&self, start: Height, max: usize) -> Vec<Height> {
+        self.inner.missing_items(start, max)
+    }
+
+    fn next_gap(&self, value: Height) -> (Option<Height>, Option<Height>) {
+        self.inner.next_gap(value)
+    }
+
+    fn last_index(&self) -> Option<Height> {
+        self.inner.last_index()
+    }
+}
+
 /// Certificate-mock port of the harness prunable-validator setup: identical
 /// wiring, with the BLS scheme replaced by the certificate mock and the
 /// resolver built around a handler the harness keeps. The archives and the
 /// actor run under `storage`, so aborting the task that owns it stops every
-/// sync they started; the last element is the height the actor starts from.
+/// sync they started, and the actor's finalized-block store logs its prunes
+/// to `prunes`; the last element is the height the actor starts from.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 async fn setup_prunable_validator_cert_mock(
     context: deterministic::Context,
@@ -142,6 +282,7 @@ async fn setup_prunable_validator_cert_mock(
     page_cache: CacheRef,
     unbuffered: bool,
     withhold_from: Option<Height>,
+    prunes: &PruneCalls,
 ) -> (
     Mailbox<CertScheme, StoreVariant>,
     buffered::Mailbox<K, B>,
@@ -231,6 +372,12 @@ async fn setup_prunable_validator_cert_mock(
     )
     .await
     .expect("failed to initialize finalized blocks archive");
+    let metrics = Arc::new(storage.child("application"));
+    let finalized_blocks = PruneLog {
+        inner: finalized_blocks,
+        metrics: Some(metrics.clone()),
+        calls: prunes.clone(),
+    };
 
     let (actor, mailbox, floor) = Actor::init(
         YieldingSyncContext::new(storage.child("actor"), yielding_sync::turns()),
@@ -241,6 +388,7 @@ async fn setup_prunable_validator_cert_mock(
     .await;
     let application = StoreApplication {
         withhold_from,
+        metrics: Some(metrics),
         ..StoreApplication::default()
     };
     let handle = if unbuffered {
@@ -267,13 +415,19 @@ struct RestartLedger {
     /// The parent of the highest floor anchor the driver set: a floor moves the
     /// processed height to just below its anchor with no acknowledgement.
     max_floor: Option<Height>,
-    /// The highest height the driver asked to prune below (an archive keeps
-    /// that height). A floor prunes below its anchor's parent.
-    max_prune: Option<Height>,
+    /// Every prune an actor started on its finalized-block store, across
+    /// restarts.
+    prunes: PruneCalls,
     /// The highest processed height known durable: the actor answered or
     /// recovered it (it answers only a synced height, and never lowers it), or
     /// a stopped incarnation's backpressure implies it.
     durable: Option<Height>,
+    /// The processed height the current actor started from.
+    start: Option<Height>,
+    /// Whether a restart started the current actor.
+    restarted: bool,
+    /// Anchors of the floors the driver set on the current actor.
+    floors: Vec<Height>,
 }
 
 impl RestartLedger {
@@ -284,31 +438,121 @@ impl RestartLedger {
             .get_processed()
             .await
             .map(|processed| processed.height());
-        self.durable = self.durable.max(processed);
+        self.answered(processed);
         processed
     }
 
-    fn prune(&mut self, height: Height) {
-        self.max_prune = self.max_prune.max(Some(height));
+    /// Records a processed height the current actor answered.
+    fn answered(&mut self, processed: Option<Height>) {
+        self.durable = self.durable.max(processed);
     }
 
+    /// Records a floor the driver set at `anchor`.
     fn floor(&mut self, anchor: Height) {
         let parent = Height::new(anchor.get().saturating_sub(1));
         self.max_floor = self.max_floor.max(Some(parent));
-        self.prune(parent);
+        self.floors.push(anchor);
     }
 
     /// Records what the application of a stopped actor was handed and
-    /// acknowledged, and the processed height its backpressure implies.
+    /// acknowledged, and the processed height its backpressure implies, and
+    /// checks the order it was handed them in and the prunes it started.
     ///
     /// Invariant: store_delivered_blocks_survive (redelivery). A height is
     /// finalized once, so a height handed again after a restart carries the
     /// same block.
-    fn stopped(&mut self, application: &StoreApplication) {
-        self.record(
-            application.inner.delivered(),
-            application.inner.pending_ack_heights().len(),
-        );
+    fn stopped(&mut self, application: &StoreApplication, hooks: &StoreHooks) {
+        let mut delivered = application.inner.delivered();
+        if hooks.drop_delivery_after_restart && self.restarted && !delivered.is_empty() {
+            delivered.remove(0);
+        }
+        self.check_order(&delivered, &application.jumps.lock());
+        self.check_prunes();
+        let pending = application.inner.pending_ack_heights().len();
+        self.record(delivered, pending);
+        self.floors.clear();
+    }
+
+    /// Invariant: store_prunes_at_or_below_processed
+    ///
+    /// The actor prunes its finalized blocks only below a height it has
+    /// processed: it ignores a prune request above its processed height, and
+    /// a floor install first moves the processed height to the anchor's
+    /// parent.
+    fn check_prunes(&self) {
+        for &(height, processed) in self.prunes.lock().iter() {
+            assert!(
+                processed.is_none_or(|processed| height <= processed),
+                "Invariant violation: the store actor pruned its finalized blocks below height \
+                 {}, above its processed height {:?}",
+                height.get(),
+                processed.map(Height::get),
+            );
+        }
+    }
+
+    /// The highest height an actor pruned its finalized blocks below, or
+    /// started to: an archive keeps that height, and a crash may cut a prune
+    /// short with some lower sections already removed.
+    fn max_prune(&self) -> Option<Height> {
+        self.prunes.lock().iter().map(|&(height, _)| height).max()
+    }
+
+    /// Whether the current actor showed the install of the floor at `anchor`:
+    /// it was asked for that floor and handed the anchor from the height just
+    /// below it (see [`Self::check_order`]).
+    fn installed(&self, anchor: Height, jumps: &[Jump]) -> bool {
+        self.floors.contains(&anchor)
+            && jumps.iter().any(|&(height, processed)| {
+                height == anchor && processed.is_some() && processed == anchor.previous()
+            })
+    }
+
+    /// Invariant: store_delivery_order
+    ///
+    /// One actor hands heights in order and with no gap: the first one above
+    /// the processed height it started from (genesis when it started from
+    /// none), then each one above the last, or the last again with the same
+    /// block. A floor set on this actor moves the next height up to its anchor
+    /// once the actor installs it. `jumps` holds the processed height the
+    /// actor reported while handing each block that did not follow the last
+    /// one: a floor counts as installed only if the actor handed its anchor
+    /// from the height just below it. With one pending acknowledgement the
+    /// processed height is the last height handed or the one below it, so
+    /// reaching the height below a higher anchor without handing the heights
+    /// between takes a floor install; a requested floor that is still pending,
+    /// stale or superseded leaves the processed height where it was.
+    fn check_order(&self, delivered: &[(Height, D)], jumps: &[Jump]) {
+        let from = self.start.map_or(Height::zero(), Height::next);
+        let mut previous: Option<(Height, D)> = None;
+        for &(height, digest) in delivered {
+            let floor = self.installed(height, jumps);
+            match previous {
+                None => assert!(
+                    height == from || floor,
+                    "Invariant violation: the store actor first delivered height {}, neither \
+                     {} (above its starting processed height {:?}) nor an installed floor \
+                     anchor (requested {:?}, processed heights at jumps {jumps:?}); \
+                     sequence={delivered:?}",
+                    height.get(),
+                    from.get(),
+                    self.start.map(Height::get),
+                    self.floors,
+                ),
+                Some((last, last_digest)) => assert!(
+                    (height == last && digest == last_digest)
+                        || height == last.next()
+                        || (floor && height > last),
+                    "Invariant violation: the store actor delivered height {} after height {} \
+                     (out of order, a gap, or another block); requested floor anchors {:?}, \
+                     processed heights at jumps {jumps:?}; sequence={delivered:?}",
+                    height.get(),
+                    last.get(),
+                    self.floors,
+                ),
+            }
+            previous = Some((height, digest));
+        }
     }
 
     /// [`Self::stopped`] for an application handed `delivered` (in order) that
@@ -359,25 +603,29 @@ impl RestartLedger {
             before.map(Height::get),
         );
         self.durable = after;
+        self.start = after;
+        self.restarted = true;
         before
     }
 
     /// Invariant: store_delivered_blocks_survive
     ///
     /// A block is handed to the application only after a sync covers it, so
-    /// every delivered height above genesis and at or above every prune
-    /// request is still served by height, with the same digest, after a
-    /// restart.
+    /// every delivered height above genesis and at or above every prune an
+    /// actor started on its finalized blocks is still served by height, with
+    /// the same digest, after a restart.
     async fn check_blocks(&self, mailbox: &Mailbox<CertScheme, StoreVariant>) -> Vec<Height> {
-        let lowest = self.max_prune.unwrap_or_default().max(Height::new(1));
+        self.check_prunes();
+        let max_prune = self.max_prune();
+        let lowest = max_prune.unwrap_or_default().max(Height::new(1));
         let mut survived = Vec::new();
         for (&height, &digest) in self.delivered.range(lowest..) {
             let Some(block) = mailbox.get_block(height).await else {
                 panic!(
                     "Invariant violation: the restarted store actor lost the block it \
-                     delivered at height {} (prune requests reach {:?})",
+                     delivered at height {} (its prunes reach {:?})",
                     height.get(),
-                    self.max_prune.map(Height::get),
+                    max_prune.map(Height::get),
                 );
             };
             assert_eq!(
@@ -393,6 +641,38 @@ impl RestartLedger {
     }
 }
 
+/// Prunes the stored finalized blocks of the store actor below `height`.
+async fn prune_finalized_blocks(
+    context: &deterministic::Context,
+    partition_prefix: &str,
+    height: Height,
+) {
+    let blocks = prunable::Archive::<_, _, D, B>::init(
+        context.child("planted_prune"),
+        prunable::Config {
+            translator: EightCap,
+            metadata_partition: format!("{partition_prefix}-finalized-blocks-metadata"),
+            key_partition: format!("{partition_prefix}-finalized-blocks-key"),
+            key_page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
+            value_partition: format!("{partition_prefix}-finalized-blocks-value"),
+            compression: None,
+            codec_config: (),
+            items_per_section: NZU64!(10),
+            key_write_buffer: NZUsize!(1024),
+            value_write_buffer: NZUsize!(1024),
+            replay_buffer: NZUsize!(1024),
+        },
+    )
+    .await
+    .expect("failed to open the finalized blocks archive");
+    drop(
+        blocks
+            .prune(height.get())
+            .await
+            .expect("failed to prune the finalized blocks archive"),
+    );
+}
+
 const NUM_BLOCKS: u64 = 16;
 const FORCED_OPS: usize = 29;
 /// Raised with `FORCED_OPS`, so the byte that draws the extra operations keeps
@@ -402,6 +682,10 @@ const EVENT_SETTLE: Duration = Duration::from_millis(20);
 /// Blocks the actor hands the application before it waits for an
 /// acknowledgement.
 const MAX_PENDING_ACKS: NonZeroUsize = NZUsize!(1);
+// The floor evidence of the delivery order check assumes one pending
+// acknowledgement: with more, an installed floor may hand its anchor again
+// below the last height handed.
+const _: () = assert!(MAX_PENDING_ACKS.get() == 1);
 /// Views of verified blocks the actor keeps below an earlier finalization.
 const VIEW_RETENTION: ViewDelta = ViewDelta::new(10);
 /// How long one ancestry step may wait for the next block.
@@ -956,6 +1240,13 @@ pub(crate) struct StoreHooks {
     /// acknowledging them, so the actor waits on an acknowledgement the
     /// application does not show: a stall SF-1 must report.
     pub(crate) withhold_from: Option<Height>,
+    /// Drops the first delivery of every restarted actor from what the
+    /// application shows, as if the actor had skipped it.
+    pub(crate) drop_delivery_after_restart: bool,
+    /// Prunes the finalized blocks below this height from storage at each
+    /// restart, while no actor runs, as if the actor had applied a prune it
+    /// must ignore.
+    pub(crate) prune_on_restart: Option<Height>,
 }
 
 /// How an `Ancestry` walk ended.
@@ -1212,12 +1503,16 @@ async fn store_phase(
             page_cache.clone(),
             unbuffered,
             hooks.withhold_from,
+            &ledger.prunes,
         )
         .await;
         let mut application = setup.2;
         let mut mailbox = setup.0;
         let mut actor_handle = setup.3;
         let mut resolver = setup.4;
+        if resumed.is_none() {
+            ledger.start = setup.5;
+        }
 
         let genesis = StandardHarness::genesis_block(NUM_VALIDATORS as u16);
         let ancestry_context = context.child("ancestry");
@@ -1435,7 +1730,6 @@ async fn store_phase(
                             .unwrap_or_else(Height::zero);
                         height = height.min(processed);
                     }
-                    ledger.prune(height);
                     mailbox.prune(height);
                 }
                 StoreOp::SetFloor {
@@ -1463,10 +1757,7 @@ async fn store_phase(
                         let idx = (start + i) % NUM_BLOCKS as usize;
                         let height = canonical[idx].height();
                         match i % 8 {
-                            5 => {
-                                ledger.prune(height);
-                                mailbox.prune(height);
-                            }
+                            5 => mailbox.prune(height),
                             6 => {
                                 ledger.floor(height);
                                 model.finalization(idx, finalizations[idx].round());
@@ -1584,7 +1875,7 @@ async fn store_phase(
                     let (_, plan) = crash.expect("the guard matched a crash");
                     plan.wait(&context).await;
                     let waiting = yielding_sync::waiting();
-                    ledger.stopped(&application);
+                    ledger.stopped(&application, &hooks);
                     ledger.delivered.extend(hooks.forge_delivery);
                     trace.record(|| StoreEvent::RuntimeCrash {
                         op: op_index,
@@ -1622,9 +1913,12 @@ async fn store_phase(
                     let _ = node.await;
                     // The executor drops the node's aborted tasks in one more pass.
                     reschedule().await;
-                    ledger.stopped(&application);
+                    ledger.stopped(&application, &hooks);
                     ledger.delivered.extend(hooks.forge_delivery);
                     drop(application);
+                    if let Some(height) = hooks.prune_on_restart {
+                        prune_finalized_blocks(&context, &partition_prefix, height).await;
+                    }
                     let storage;
                     (node, storage) = node_task(&context).await;
                     let setup = setup_prunable_validator_cert_mock(
@@ -1637,6 +1931,7 @@ async fn store_phase(
                         page_cache.clone(),
                         unbuffered,
                         hooks.withhold_from,
+                        &ledger.prunes,
                     )
                     .await;
                     application = setup.2;
@@ -1959,6 +2254,7 @@ async fn store_phase(
                 context.sleep(EVENT_SETTLE).await;
             }
         }
+        ledger.stopped(&application, &hooks);
         trace.release_clocks();
         Phase::Done(trace)
     }
@@ -2297,14 +2593,12 @@ mod tests {
     }
 
     /// The application acknowledges oldest first, so only the blocks it still
-    /// holds are unacknowledged; a floor prunes below its anchor's parent.
+    /// holds are unacknowledged; a requested floor raises the floor bound.
     #[test]
-    fn store_ledger_counts_acknowledgements_floors_and_prunes() {
+    fn store_ledger_counts_acknowledgements_and_floors() {
         let mut ledger = RestartLedger::default();
         ledger.floor(Height::new(7));
-        ledger.prune(Height::new(3));
         assert_eq!(ledger.max_floor, Some(Height::new(6)));
-        assert_eq!(ledger.max_prune, Some(Height::new(6)));
         let delivered: Vec<(Height, u8)> = [1, 2, 3, 3, 4]
             .into_iter()
             .map(|height| (Height::new(height), 0))
@@ -2317,6 +2611,268 @@ mod tests {
             Some(Height::new(3))
         );
         assert_eq!(backpressure_floor(&delivered, NZUsize!(4)), None);
+    }
+
+    /// The block check starts at the highest prune any actor started on its
+    /// finalized blocks, whatever the driver asked for.
+    #[test]
+    fn store_ledger_excuses_only_prunes_an_actor_started() {
+        let ledger = RestartLedger::default();
+        assert_eq!(ledger.max_prune(), None);
+        ledger.prunes.lock().extend([
+            (Height::new(3), Some(Height::new(5))),
+            (Height::new(11), Some(Height::new(11))),
+            (Height::new(8), None),
+        ]);
+        ledger.check_prunes();
+        assert_eq!(ledger.max_prune(), Some(Height::new(11)));
+    }
+
+    /// Planted fault: a prune above the processed height the actor reported
+    /// when it started the prune.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: the store actor pruned its finalized blocks below height \
+                    8, above its processed height Some(5)"
+    )]
+    fn store_ledger_rejects_a_prune_above_the_processed_height() {
+        let ledger = RestartLedger::default();
+        ledger
+            .prunes
+            .lock()
+            .push((Height::new(8), Some(Height::new(5))));
+        ledger.check_prunes();
+    }
+
+    /// Floors let the actor jump to their anchors; anything else in one
+    /// incarnation advances by one or repeats the last block.
+    #[test]
+    fn store_delivery_order_admits_floors_and_repeats() {
+        let chain = make_chain();
+        let at = |height: u64| (Height::new(height), chain[height as usize - 1].digest());
+        let mut ledger = RestartLedger {
+            start: Some(Height::new(1)),
+            floors: vec![Height::new(6)],
+            ..RestartLedger::default()
+        };
+        let installed = [(Height::new(6), Some(Height::new(5)))];
+        ledger.check_order(&[at(2), at(2), at(3), at(6), at(7)], &installed);
+        ledger.check_order(&[at(6), at(7)], &installed);
+        ledger.start = None;
+        ledger.floors.clear();
+        ledger.check_order(&[], &[]);
+    }
+
+    /// Planted gap: the actor jumps to the anchor of a floor it was asked for
+    /// but never installed (still pending), handing it from the processed
+    /// height of the block before.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: the store actor delivered height 6 after height 1"
+    )]
+    fn store_delivery_order_rejects_a_jump_to_an_uninstalled_floor() {
+        let chain = make_chain();
+        let at = |height: u64| (Height::new(height), chain[height as usize - 1].digest());
+        let ledger = RestartLedger {
+            start: Some(Height::zero()),
+            floors: vec![Height::new(6)],
+            ..RestartLedger::default()
+        };
+        ledger.check_order(&[at(1), at(6)], &[(Height::new(6), Some(Height::new(1)))]);
+    }
+
+    /// Planted gap: the actor jumps to the anchor of a stale floor, one at or
+    /// below the processed height it hands the anchor from.
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: the store actor delivered height 4 after height 2"
+    )]
+    fn store_delivery_order_rejects_a_jump_to_a_stale_floor() {
+        let chain = make_chain();
+        let at = |height: u64| (Height::new(height), chain[height as usize - 1].digest());
+        let ledger = RestartLedger {
+            start: Some(Height::zero()),
+            floors: vec![Height::new(4)],
+            ..RestartLedger::default()
+        };
+        ledger.check_order(
+            &[at(1), at(2), at(4)],
+            &[(Height::new(4), Some(Height::new(5)))],
+        );
+    }
+
+    /// Planted gap: a restarted actor's first delivery is the anchor of a
+    /// floor it never installed.
+    #[test]
+    #[should_panic(expected = "Invariant violation: the store actor first delivered height 6")]
+    fn store_delivery_order_rejects_a_first_jump_to_an_uninstalled_floor() {
+        let chain = make_chain();
+        let at = |height: u64| (Height::new(height), chain[height as usize - 1].digest());
+        let ledger = RestartLedger {
+            start: Some(Height::new(2)),
+            floors: vec![Height::new(6)],
+            ..RestartLedger::default()
+        };
+        ledger.check_order(&[at(6)], &[(Height::new(6), Some(Height::new(2)))]);
+    }
+
+    #[test]
+    #[should_panic(
+        expected = "Invariant violation: the store actor delivered height 4 after height 2"
+    )]
+    fn store_delivery_order_rejects_a_gap() {
+        let chain = make_chain();
+        let at = |height: u64| (Height::new(height), chain[height as usize - 1].digest());
+        let ledger = RestartLedger {
+            start: Some(Height::zero()),
+            ..RestartLedger::default()
+        };
+        ledger.check_order(&[at(1), at(2), at(4)], &[]);
+    }
+
+    /// Planted fault: every restarted actor skips its first delivery.
+    #[test]
+    #[should_panic(expected = "Invariant violation: the store actor first delivered height")]
+    fn store_delivery_order_rejects_a_skipped_delivery_after_a_restart() {
+        run_store(
+            MarshalActorStoreInput {
+                raw_bytes: vec![0],
+                ops: bracket_ops(),
+                unbuffered: false,
+            },
+            &StoreHooks {
+                drop_delivery_after_restart: true,
+                ..StoreHooks::default()
+            },
+        );
+    }
+
+    /// Finalizes heights 1 to 12, sends a prune at 16, above the processed
+    /// height, and restarts gracefully.
+    fn ignored_prune_ops() -> Vec<StoreOp> {
+        let mut ops = seeds(0..=11);
+        ops.extend(finalizations(0..=11));
+        ops.push(StoreOp::Prune {
+            block_idx: 15,
+            clamp: false,
+        });
+        ops.push(StoreOp::Restart { abrupt: false });
+        ops
+    }
+
+    fn ignored_prune_run(prune_on_restart: Option<Height>) -> Vec<StoreEvent> {
+        run_store(
+            MarshalActorStoreInput {
+                raw_bytes: vec![0],
+                ops: ignored_prune_ops(),
+                unbuffered: false,
+            },
+            &StoreHooks {
+                prune_on_restart,
+                ..StoreHooks::default()
+            },
+        )
+        .0
+    }
+
+    /// The actor ignores the prune at 16, so its restart finds every
+    /// delivered block again.
+    #[test]
+    fn store_bracket_checks_blocks_below_an_ignored_prune() {
+        ignored_prune_run(None);
+    }
+
+    /// Planted fault: the storage loses the blocks below the ignored prune.
+    #[test]
+    #[should_panic(expected = "Invariant violation: the restarted store actor lost the block")]
+    fn store_bracket_rejects_a_block_lost_below_an_ignored_prune() {
+        ignored_prune_run(Some(Height::new(16)));
+    }
+
+    /// Runs `ops` and a graceful restart, with the storage losing the
+    /// finalized blocks below `plant` during the restart.
+    fn floor_prune_run(mut ops: Vec<StoreOp>, plant: Option<Height>) {
+        ops.push(StoreOp::Restart { abrupt: false });
+        run_store(
+            MarshalActorStoreInput {
+                raw_bytes: vec![0],
+                ops,
+                unbuffered: false,
+            },
+            &StoreHooks {
+                prune_on_restart: plant,
+                ..StoreHooks::default()
+            },
+        );
+    }
+
+    /// Delivers heights 1 to 5, then installs a floor at 12, whose prune
+    /// below 11 removes the archive section that holds them.
+    fn installed_floor_ops() -> Vec<StoreOp> {
+        let mut ops = seeds(0..=11);
+        ops.extend(finalizations(0..=4));
+        ops.push(StoreOp::SetFloor {
+            block_idx: 11,
+            late_round: false,
+        });
+        ops
+    }
+
+    /// The install prunes the blocks the actor delivered below the floor, and
+    /// the block check starts at that prune.
+    #[test]
+    fn store_bracket_excuses_blocks_below_an_installed_floor() {
+        floor_prune_run(installed_floor_ops(), None);
+    }
+
+    /// Finalizes heights 1 to 12 and then sets a floor at 11: the actor has
+    /// handed and processed the anchor by then, so it finds the floor stale.
+    fn stale_floor_ops() -> Vec<StoreOp> {
+        let mut ops = seeds(0..=11);
+        ops.extend(finalizations(0..=11));
+        ops.push(StoreOp::SetFloor {
+            block_idx: 10,
+            late_round: false,
+        });
+        ops
+    }
+
+    #[test]
+    fn store_bracket_checks_blocks_below_a_stale_floor() {
+        floor_prune_run(stale_floor_ops(), None);
+    }
+
+    /// Planted fault: the storage loses the blocks below the stale floor's
+    /// parent, which the actor never pruned.
+    #[test]
+    #[should_panic(expected = "Invariant violation: the restarted store actor lost the block")]
+    fn store_bracket_rejects_a_block_lost_below_a_stale_floor() {
+        floor_prune_run(stale_floor_ops(), Some(Height::new(10)));
+    }
+
+    /// Delivers heights 1 to 5, then sets a floor at 12 whose anchor block
+    /// the actor lacks, so the floor stays pending.
+    fn pending_floor_ops() -> Vec<StoreOp> {
+        let mut ops = seeds(0..=10);
+        ops.extend(finalizations(0..=4));
+        ops.push(StoreOp::SetFloor {
+            block_idx: 11,
+            late_round: false,
+        });
+        ops
+    }
+
+    #[test]
+    fn store_bracket_checks_blocks_below_a_pending_floor() {
+        floor_prune_run(pending_floor_ops(), None);
+    }
+
+    /// Planted fault: the storage loses the blocks below the pending floor's
+    /// parent, which the actor never pruned.
+    #[test]
+    #[should_panic(expected = "Invariant violation: the restarted store actor lost the block")]
+    fn store_bracket_rejects_a_block_lost_below_a_pending_floor() {
+        floor_prune_run(pending_floor_ops(), Some(Height::new(11)));
     }
 
     #[test]
