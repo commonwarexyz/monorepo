@@ -614,8 +614,8 @@ impl<B: RBlob> PrefetchFrames<B> {
 }
 
 impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
-    /// Plan individual frames for [Contiguous::prefetch] or [Contiguous::prefetch_dense].
-    /// Return the warm and whether all the offsets were available without storage I/O.
+    /// Warm individual frames for [Contiguous::prefetch] or as a fallback for
+    /// [Contiguous::prefetch_dense].
     ///
     /// Reads each frame's offset and its same-blob successor's offset from the offsets journal
     /// (through the page cache), then the pages covering the frames. Frames whose offsets are
@@ -627,11 +627,11 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// that still need an offset read. The offset pages may then use half of what remains, and
     /// the frames they resolve the rest. An offset whose page the budget skips is not read, so its
     /// frame is skipped too.
-    fn prefetch_frames(
+    fn prefetch_as(
         &self,
         positions: &[u64],
         expectation: Expectation,
-    ) -> (impl Future<Output = ()> + Send + 'static + use<E, V>, bool) {
+    ) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
         let items_per_blob = self.items_per_blob.get();
         let Range { start, end } = super::within(positions, &self.bounds);
         let mut plan = PrefetchFrames {
@@ -668,7 +668,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         let offset_runs = self.offsets.immutable_runs(&plan.lookups);
         let offset_metrics = self.offsets.prefetch_metrics();
 
-        let warm = async move {
+        async move {
             let mut budget = super::blobs::Budget::new(expectation);
 
             // Warm the frames whose offsets are resolved while reading the others.
@@ -734,8 +734,7 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                 budget.finish();
             };
             futures::join!(early, late);
-        };
-        (warm, resolved)
+        }
     }
 
     /// Warm a single blob's offsets together, then plan its frames in one pass. This avoids
@@ -815,8 +814,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
     /// Warms each blob's bytes from the first of `positions` through the last as one span,
     /// bounded by two offsets read from the page cache, along with the offsets that reading the
     /// span's items uses. With a cold endpoint, try [Self::prefetch_cold_span] for a window
-    /// in one blob. Prefer [Self::prefetch_frames] for sparse windows with cached offsets,
-    /// missing bounds in other windows, or spans larger than the budget.
+    /// in one blob. Fall back to individual frames ([Self::prefetch_as]) if the bounds
+    /// are unavailable and the cold span does not apply, or if the spans exceed the budget.
     pub(super) fn prefetch_dense(
         &self,
         positions: &[u64],
@@ -853,28 +852,9 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
                 {
                     return Either::Right(Either::Left(warm));
                 }
-                return Either::Left(self.prefetch_frames(positions, expectation).0);
+                return Either::Left(self.prefetch_as(positions, expectation));
             };
-            let bytes = to.saturating_sub(from);
-            let count = run.len() as u64;
-            // A locally sparse floor can span more than a page per candidate. Consider
-            // individual frames when they need fewer offsets than the span covers. Keep
-            // the span if locating the frames would add a storage round trip.
-            let page_size = u64::from(view.page_cache().page_size().get());
-            let sparse = run.len() == end - start
-                && next - first > 2 * count
-                && bytes > count.saturating_mul(page_size);
-            // In a moving window the end offset can be cached while the preceding
-            // page is cold. Probe the last candidate at least a page back before
-            // looking up every frame.
-            let probe_interior = || {
-                let distance = page_size.div_ceil(u64::SIZE as u64);
-                run.iter()
-                    .rev()
-                    .find(|&&pos| next - pos >= distance)
-                    .is_none_or(|&pos| self.offsets.try_read_uncounted(pos).is_some())
-            };
-            warm.push(view, [(from, bytes)], &mut budget);
+            warm.push(view, [(from, to.saturating_sub(from))], &mut budget);
 
             // Reading the span's items uses the offsets from its first through the one it ends at.
             let last = if ends_blob { next - 1 } else { next };
@@ -885,11 +865,8 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
             }
 
             // The plans read nothing until they run, so one the budget cut short is dropped.
-            if budget.exhausted() || (sparse && probe_interior()) {
-                let (frames, resolved) = self.prefetch_frames(positions, expectation);
-                if budget.exhausted() || resolved {
-                    return Either::Left(frames);
-                }
+            if budget.exhausted() {
+                return Either::Left(self.prefetch_as(positions, expectation));
             }
         }
         let (spans, offset_spans) = (warm.run(), offsets_warm.run());
@@ -1457,7 +1434,7 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
         &self,
         positions: &[u64],
     ) -> impl Future<Output = ()> + Send + 'static + use<'a, E, V> {
-        self.prefetch_frames(positions, Expectation::Soon).0
+        self.prefetch_as(positions, Expectation::Soon)
     }
 
     fn prefetch_dense(
@@ -3057,10 +3034,7 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
     }
 
     fn prefetch(&self, positions: &[u64]) -> impl Future<Output = ()> + Send + 'static + use<E, V> {
-        self.0
-            .reader()
-            .prefetch_frames(positions, Expectation::Soon)
-            .0
+        self.0.reader().prefetch_as(positions, Expectation::Soon)
     }
 
     fn prefetch_dense(
@@ -3649,41 +3623,18 @@ mod tests {
                 );
             }
 
-            // With cached bounds, a sparse window skips the large frame only when
-            // every requested frame can be located without another storage read.
-            let sparse = [65, 75, 99, 111];
-            for (cached, resolved) in [
-                (vec![65, 112], false),
-                // The interior probe at 99 hits, but frame 75 still needs a cold page.
-                (vec![65, 99, 112], false),
-                ((65..=112).collect(), true),
-            ] {
-                cache.clear();
-                snapshot.offsets.read_many(&cached).await.unwrap();
-                snapshot.prefetch_dense(&sparse).await;
-                assert_eq!(snapshot.try_read_sync(84).is_none(), resolved);
-                assert!(
-                    snapshot
-                        .try_read_many_sync(&sparse)
-                        .iter()
-                        .all(Option::is_some)
+            // With the bounds cached, the span includes the pages of the large
+            // intervening frame even when both requested frames can be located.
+            cache.clear();
+            snapshot.offsets.read_many(&[81, 82, 86, 87]).await.unwrap();
+            assert!(snapshot.try_read_sync(84).is_none());
+            snapshot.prefetch_dense(&[81, 86]).await;
+            for pos in 81..=86 {
+                assert_eq!(
+                    snapshot.try_read_sync(pos).as_ref(),
+                    Some(&items[pos as usize])
                 );
             }
-
-            // With both frames less than one offset page from the end there is
-            // no interior probe. Cached offsets still let us skip the large frame.
-            cache.clear();
-            let nearby = [81, 86];
-            snapshot.offsets.read_many(&[81, 82, 86, 87]).await.unwrap();
-            snapshot.prefetch_dense(&nearby).await;
-            assert!(snapshot.offsets.try_read_sync(84).is_some());
-            assert!(snapshot.try_read_sync(84).is_none());
-            assert!(
-                snapshot
-                    .try_read_many_sync(&nearby)
-                    .iter()
-                    .all(Option::is_some)
-            );
 
             // Two dense clusters with an unused offset page between them. Warm neither
             // that page nor the corresponding frames.
