@@ -228,9 +228,10 @@ impl<B: Blob> Sealed<B> {
     /// admissions would not. Warmed pages stay cached until their first read only while the page
     /// cache's Small section has room for them alongside the pages it admits in the meantime.
     ///
-    /// Consecutive missing pages may share a storage read. A reader joining any of those pages
-    /// waits for that read to finish. If it fails or returns too few bytes, none of those pages
-    /// are cached. A checksum error still affects only the page that failed validation.
+    /// Consecutive misses can share a storage range. A joining reader can use its page as
+    /// soon as that range arrives, without waiting for other ranges. A short or failed
+    /// range publishes no pages. Earlier deliveries remain subject to normal eviction.
+    /// A checksum error affects only its page.
     pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm_once(ranges).await
     }
