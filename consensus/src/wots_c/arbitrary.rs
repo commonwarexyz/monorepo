@@ -1,4 +1,7 @@
-//! Bounded public encodings. Membership and signatures are verified separately.
+//! `Arbitrary` implementations and codec conformance tests for public wire types.
+//!
+//! Generated values satisfy structural and bounded-encoding invariants only.
+//! Membership and cryptographic signatures are verified separately.
 
 use super::{AuthorityKey, Certificate, Manifest, Proof, Registration, Roots, Signature};
 use arbitrary::{Arbitrary, Result, Unstructured};

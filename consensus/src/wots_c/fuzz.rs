@@ -1,10 +1,12 @@
-//! Replays selective delivery and corruption of real refresh proofs. The expensive
-//! authority signs the fixture once. Every execution uses new public catalogs,
-//! fresh network queues and independent durable partitions.
+//! Fuzz harness for refreshable WOTS+C codecs, manifest repair and lease recovery.
+//!
+//! Expensive SLH-DSA fixtures are signed once in [`initialize`]. Every call to
+//! [`exercise`] runs against fresh catalogs, network queues and durable
+//! storage partitions.
 
 use super::{
     Actor, Authority, Catalog, Certificate, Config, Initial, Manifest, Protocol, Registration,
-    Signature,
+    Signature, actor::ANNOUNCE,
 };
 use crate::{
     multimmit::mocks::cluster::{BOUNDED_QUOTA, link_all, start_network},
@@ -19,12 +21,15 @@ use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic
 use commonware_utils::{NZUsize, Participant, TestRng};
 use std::{
     collections::BTreeSet,
+    num::NonZeroUsize,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 type E = Epoch2p4Roots2;
 type Name = ed25519::PublicKey;
+
+/// Namespace used exclusively by the refresh fuzz fixtures.
 const NS: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_REFRESH_FUZZ";
 
 struct Fixture {
@@ -93,14 +98,16 @@ fn config(partition: &str) -> Config {
 static SIMPLEX: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Simplex));
 static MULTIMMIT: LazyLock<Fixture> = LazyLock::new(|| fixture(Protocol::Multimmit));
 
-/// Prepare the SLH-DSA fixtures outside the fuzz target's input deadline.
+/// Precomputes the SLH-DSA fixtures outside the fuzzer's per-input timeout.
 pub fn initialize() {
     LazyLock::force(&SIMPLEX);
     LazyLock::force(&MULTIMMIT);
 }
 
-/// Drives the bounded codecs and an authenticated two-peer repair session.
-/// The low bits select engine, rival declaration, dropped link and tampering.
+/// Exercises bounded codecs, manifest tampering, two-peer repair and lease recovery.
+///
+/// The bits of `input[0]` select the protocol, rival manifest, delayed links,
+/// tampered announcements and crash-recovery lease simulation.
 pub fn exercise(input: &[u8]) {
     if let Ok(sig) = Signature::<E>::decode(Copying(input)) {
         assert_eq!(sig.encode().as_ref(), input);
@@ -167,7 +174,7 @@ pub fn exercise(input: &[u8]) {
         let (reader, mail) = Actor::open(
             ctx.child("reader"),
             config("reader"),
-            target.clone(),
+            Arc::clone(&target),
             Sequential,
         )
         .await
@@ -181,7 +188,7 @@ pub fn exercise(input: &[u8]) {
         link_all(&network, &peers).await;
         ctx.sleep(Duration::from_millis(10)).await;
         if mode & 16 != 0 {
-            let mut bytes = vec![2];
+            let mut bytes = vec![ANNOUNCE];
             bytes.extend(mutated);
             send.send(Recipients::One(b), bytes, false);
             ctx.sleep(Duration::from_millis(10)).await;
@@ -206,13 +213,13 @@ pub fn exercise(input: &[u8]) {
     });
 }
 
-// Exercise the real writer across a crash with unsubmitted, canceled,
-// and spent permits. Stop before standby preparation to isolate the lease
-// boundary from public announcement and avoid signing a manifest per input.
+/// Exercises the lease writer across a crash with unsubmitted, canceled and
+/// spent permits. Stops before standby preparation to isolate the lease
+/// boundary without signing a fresh SLH-DSA manifest per input.
 fn exercise_leases(keys: &Fixture, protocol: Protocol, input: &[u8]) {
     let end = 1 + usize::from(input.get(1).copied().unwrap_or_default() % 15);
     let mut limits = config("recovery");
-    limits.lease = std::num::NonZeroUsize::new(end).unwrap();
+    limits.lease = NonZeroUsize::new(end).unwrap();
     let mut spent = BTreeSet::new();
     let mut checkpoint = None;
     for boot in 0..2 {
@@ -233,9 +240,11 @@ fn exercise_leases(keys: &Fixture, protocol: Protocol, input: &[u8]) {
                 let mut slots = Vec::new();
                 for &op in input.iter().take(16) {
                     let count = 1 + usize::from(op % 4);
-                    let Some(batch) = session.issuer.take(count, op & 4 != 0).unwrap() else {
-                        continue;
-                    };
+                    let mut batch = Vec::with_capacity(count);
+                    session
+                        .issuer
+                        .take(count, op & 4 != 0, |key| batch.push(key))
+                        .unwrap();
                     for (id, key) in batch {
                         if op & 8 == 0 {
                             slots.push((id, key.sign(&[op; 32]).slot));

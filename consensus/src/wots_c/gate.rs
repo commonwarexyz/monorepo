@@ -1,7 +1,12 @@
-//! Resolve missing roots from the authenticated sender before a synchronous
-//! verifier can classify a missing local dependency as a bad signature.
+//! Input staging and resolver preflight for missing forest manifests.
+//!
+//! Synchronous signature verification treats a missing manifest the same as an
+//! invalid signature. [`Gate`] wraps a P2P [`Receiver`] to inspect incoming
+//! frames, pass warm or malformed frames straight through, and park cold frames
+//! while requesting their missing manifests from the authenticated sender.
+//! [`Preflight`] provides the same repair boundary for matched resolver replies.
 
-use super::{Certificate, Error, ForestId, Mailbox, Signature};
+use super::{Certificate, Error, ForestId, Mailbox, Preflight, Signature};
 use commonware_cryptography::{
     PublicKey,
     certificate::{Attestation, Scheme},
@@ -11,62 +16,62 @@ use commonware_macros::select;
 use commonware_p2p::{Message, Receiver};
 use commonware_runtime::IoBuf;
 use commonware_utils::{Participant, futures::Pool};
-use futures::{StreamExt as _, TryStreamExt as _, stream};
+use futures::{StreamExt as _, TryStreamExt as _, future::BoxFuture, stream};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     num::NonZeroUsize,
 };
 
-/// The distinct authenticated roots needed to verify one object.
+/// Deduplicated set of `(Participant, ForestId)` dependencies needed to verify an object.
 #[derive(Default, Debug, Clone)]
 pub struct References(BTreeSet<(Participant, ForestId)>);
 
 impl References {
-    /// Include one signer in a transcript.
+    /// Records a dependency on `id` signed by `signer`.
     pub fn insert(&mut self, signer: Participant, id: ForestId) {
         self.0.insert((signer, id));
     }
 
-    /// Include a single signature.
+    /// Records the forest referenced by a single [`Attestation`].
+    ///
+    /// Returns [`Error::Invalid`] if the attestation's signature is malformed.
     pub fn attestation<E: EpochConfig, V: Variant, S: Scheme<Signature = Signature<E, V>>>(
         &mut self,
-        a: &Attestation<S>,
+        attestation: &Attestation<S>,
     ) -> Result<(), Error> {
-        let signature = a.signature.get().ok_or(Error::Invalid)?;
-        self.insert(a.signer, signature.forest);
+        let signature = attestation.signature.get().ok_or(Error::Invalid)?;
+        self.insert(attestation.signer, signature.forest);
         Ok(())
     }
 
-    /// Include the complete signer bitmap and list, possibly spanning generations.
+    /// Records every signer's forest from a [`Certificate`], possibly spanning generations.
+    ///
+    /// Returns [`Error::Invalid`] if `certificate.signers.count()` does not
+    /// match `certificate.signatures.len()`.
     pub fn certificate<E: EpochConfig, V: Variant>(
         &mut self,
-        c: &Certificate<E, V>,
+        certificate: &Certificate<E, V>,
     ) -> Result<(), Error> {
-        if c.signers.count() != c.signatures.len() {
+        if certificate.signers.count() != certificate.signatures.len() {
             return Err(Error::Invalid);
         }
-        for (owner, vote) in c.signers.iter().zip(&c.signatures) {
+        for (owner, vote) in certificate.signers.iter().zip(&certificate.signatures) {
             self.insert(owner, vote.forest);
         }
         Ok(())
     }
 
-    /// Stable order for archival export.
+    /// Iterates over all recorded `(Participant, ForestId)` pairs in deterministic order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = (Participant, ForestId)> + '_ {
         self.0.iter().copied()
     }
 }
 
-/// A matched resolver response may need evidence from the same supplier.
-/// Pass to `commonware_resolver::p2p::Engine::with_preflight`.
-pub type Preflight<P, K> = Box<
-    dyn Fn(&P, &K, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
-        + Send
-        + Sync,
->;
-
-/// Resolves both halves of a proof spanning two refreshed committees.
+/// Combines two [`Preflight`] callbacks so both halves of a cross-epoch proof repair.
+///
+/// When both sides require repair, the combined future resolves `true` only if
+/// both repairs succeed.
 pub fn both<P: PublicKey, K: 'static>(
     left: Preflight<P, K>,
     right: Preflight<P, K>,
@@ -81,9 +86,17 @@ pub fn both<P: PublicKey, K: 'static>(
 
 type Inspect = Box<dyn Fn(IoBuf) -> Result<References, Error> + Send + Sync>;
 
-/// A bounded input stage. Unresolved jobs survive cancellation of `recv`.
-/// A cold frame cannot block unrelated warm traffic. A dropped pull leaves
-/// the normal protocol retry in charge of retransmission.
+/// Bounded [`Receiver`] wrapper that repairs missing manifests before delivery.
+///
+/// Warm frames (whose referenced forests are already local) and frames that
+/// fail dependency inspection pass through immediately so the protocol retains
+/// responsibility for malformed-message attribution. Cold frames are parked in
+/// a bounded pool without blocking unrelated warm traffic. If repair fails or
+/// the backlog is full, the cold frame is dropped and normal protocol retries
+/// handle retransmission.
+///
+/// [`Receiver::recv`] is cancellation-safe: dropping a pending `recv` future
+/// leaves in-flight repair jobs running inside the gate.
 pub struct Gate<R: Receiver, E: EpochConfig, V: Variant = super::DefaultVariant>
 where
     R::Name: PublicKey,
@@ -106,9 +119,45 @@ where
     }
 }
 
+impl<R: Receiver, E: EpochConfig, V: Variant> Gate<R, E, V>
+where
+    R::Name: PublicKey,
+{
+    /// Admits one cold frame from `source` within the gate's shared and per-peer bounds.
+    ///
+    /// Keeps one reserved slot per authenticated committee member even when the
+    /// shared backlog is saturated, and caps any single peer at half the
+    /// channel capacity so one withholding peer cannot crowd out others.
+    fn try_admit(&mut self, source: &R::Name) -> bool {
+        let bound = self.inner.capacity().get();
+        let current = self.by_peer.get(source).copied().unwrap_or(0);
+        if self.pending.len() >= bound
+            && (current > 0 || self.mailbox.catalog.members.position(source).is_none())
+        {
+            return false;
+        }
+        if current >= bound.div_ceil(2) {
+            return false;
+        }
+        *self.by_peer.entry(source.clone()).or_default() += 1;
+        true
+    }
+
+    fn release(&mut self, source: &R::Name) {
+        let count = self.by_peer.get_mut(source).expect("pending peer");
+        *count -= 1;
+        if *count == 0 {
+            self.by_peer.remove(source);
+        }
+    }
+}
+
 impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
-    /// Attaches a typed dependency collector to a network plane. The collector
-    /// must apply the plane's normal byte limits before decoding.
+    /// Wraps `inner` in a [`Gate`] using `inspect` to extract [`References`].
+    ///
+    /// `inspect` must enforce the channel's normal byte and codec limits before
+    /// decoding. Returning `Err` passes the frame through unchanged so the
+    /// protocol decoder attributes the malformed message.
     pub fn gate<R: Receiver<Name = P>>(
         &self,
         inner: R,
@@ -123,13 +172,14 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         }
     }
 
-    /// Prepares a response already matched to its request by the resolver.
-    /// The consumer retains responsibility for malformed proofs.
+    /// Builds a resolver preflight future for a matched response from `source`.
+    ///
+    /// Returns `None` if every dependency in `refs` is already local.
     pub(crate) fn preflight(
         &self,
         source: &P,
         refs: References,
-    ) -> Option<futures::future::BoxFuture<'static, bool>> {
+    ) -> Option<BoxFuture<'static, bool>> {
         if refs
             .iter()
             .all(|(issuer, id)| self.catalog.contains(issuer, id))
@@ -143,7 +193,10 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         }))
     }
 
-    /// Resolves a complete dependency set. Already-local material requires no messages.
+    /// Resolves every missing manifest in `refs` from `source` with bounded parallelism.
+    ///
+    /// Already-local entries require no network messages. Stops and returns the
+    /// first error if any required manifest cannot be obtained.
     pub async fn resolve(&self, source: &P, refs: &References) -> Result<(), Error> {
         stream::iter(refs.iter())
             .filter(|&(issuer, id)| std::future::ready(!self.catalog.contains(issuer, id)))
@@ -168,11 +221,7 @@ where
             } else {
                 select! {
                     (message, ready) = self.pending.next_completed() => {
-                        let count = self.by_peer.get_mut(&message.0).expect("pending peer");
-                        *count -= 1;
-                        if *count == 0 {
-                            self.by_peer.remove(&message.0);
-                        }
+                        self.release(&message.0);
                         if ready {
                             return Ok(message);
                         }
@@ -190,20 +239,9 @@ where
             if refs.0.is_empty() {
                 return Ok(input);
             }
-            let bound = self.inner.capacity().get();
-            // Keep one slot per authenticated member beyond the shared
-            // backlog. A withholding source cannot occupy another's slot.
-            if self.pending.len() >= bound
-                && (self.by_peer.contains_key(&input.0)
-                    || self.mailbox.catalog.members.position(&input.0).is_none())
-            {
+            if !self.try_admit(&input.0) {
                 continue;
             }
-            let count = self.by_peer.entry(input.0.clone()).or_default();
-            if *count >= bound.div_ceil(2) {
-                continue;
-            }
-            *count += 1;
             let mailbox = self.mailbox.clone();
             self.pending.push(async move {
                 let ready = mailbox.resolve(&input.0, &refs).await.is_ok();

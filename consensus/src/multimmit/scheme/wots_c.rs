@@ -1,7 +1,28 @@
-//! Multimmit's three roles share one refresh service and one sequence of keys.
+//! Refreshable WOTS+C signatures for Multimmit.
+//!
+//! Each participant registers an SLH-DSA authority and an initial forest for
+//! one epoch. A single [session](Session) allocates one-time keys across all
+//! three roles. The roles sign distinct subjects under separate namespaces.
+//! Certificates list one signature per signer and can span multiple forests.
+//!
+//! # Running a validator
+//!
+//! Follow the [refresh service lifecycle](crate::wots_c) with
+//! [Protocol::Multimmit]. Give [Scheme::signer] the session returned by
+//! [Actor::signer](crate::wots_c::Actor::signer). Wrap the engine's receivers
+//! with [Generic::with_refresh] and keep the actor running until the voter
+//! stops. Backfill and epoch transitions also need the
+//! [Marshal dependency checks](crate::multimmit::marshal::refresh).
+//!
+//! A durable signing choice can span several forests. While the next forest
+//! is under construction, the [control reserve](crate::wots_c::Config::control_reserve)
+//! keeps proposals, votes and nullifications moving if the data plane stalls.
+//! The reserve buys time. Sustained signing still requires enough preparation
+//! throughput to keep up with demand.
 
 use super::{
-    Available, DaSubject, Error, Generic, Namespace, NullifyFaults, NullifySubject, OrdinarySubject,
+    Available, DaCertificateOf, DaSubject, Error, Generic, Namespace, NullifyFaults,
+    NullifySubject, Ordinary as OrdinaryMessage, OrdinarySubject, Scheme as Suite,
 };
 use crate::{
     Epochable,
@@ -9,21 +30,23 @@ use crate::{
     types::Epoch,
     wots_c::{self, Catalog, Protocol, Session},
 };
-use commonware_cryptography::{Digest, Hasher, Sha256};
+use commonware_cryptography::{Digest, Hasher, PublicKey, Sha256, certificate::Attestation};
 use commonware_cryptography_wots_c::{
     Variant,
     consensus::{Epoch2p23Roots16384, EpochConfig, suite_id},
 };
-use commonware_utils::{N5f1, sync::Mutex};
+use commonware_utils::N5f1;
 use std::{marker::PhantomData, sync::Arc};
 
-/// Producer, proposal and vote signatures.
+/// Signs transaction blocks, proposals, votes and novotes.
 #[derive(Clone, Debug)]
 pub struct Ordinary;
-/// DA votes and receipts.
+
+/// Signs data-availability votes, including those used for payment receipts.
 #[derive(Clone, Debug)]
 pub struct Availability;
-/// View timeout shares.
+
+/// Signs nullification shares on a view timeout.
 #[derive(Clone, Debug)]
 pub struct Timeout;
 
@@ -31,37 +54,48 @@ impl wots_c::Role for Ordinary {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = OrdinarySubject;
+    type Faults = N5f1;
+
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
     }
+
     fn control<D: Digest>(subject: &Self::Subject<'_, D>) -> bool {
-        !matches!(subject.0, super::Ordinary::TransactionBlock { .. })
+        !matches!(subject.0, OrdinaryMessage::TransactionBlock { .. })
     }
-    type Faults = N5f1;
 }
+
 impl wots_c::Role for Availability {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = &'a DaSubject;
+    type Faults = Available;
+
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
     }
+
     fn control<D: Digest>(_: &Self::Subject<'_, D>) -> bool {
         false
     }
-    type Faults = Available;
 }
+
 impl wots_c::Role for Timeout {
     const PROTOCOL: Protocol = Protocol::Multimmit;
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = &'a NullifySubject;
+    type Faults = NullifyFaults;
+
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         subject.epoch()
     }
-    type Faults = NullifyFaults;
 }
 
-/// Multimmit suite over identity `P`, forest geometry `E` and WOTS+C variant `V`.
+/// Multimmit suite over participant identity `P`, forest geometry `E` and variant `V`.
+///
+/// The defaults allocate 8,388,608 leaves per forest and encode each signature
+/// in 452 bytes, including the forest ID and authentication path. All peers in
+/// the epoch must agree on both parameters before generating registrations.
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct Scheme<P, E = Epoch2p23Roots16384, V = wots_c::DefaultVariant>(PhantomData<(P, E, V)>);
 
@@ -71,58 +105,47 @@ impl<P, E, V> Default for Scheme<P, E, V> {
     }
 }
 
-impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> super::Scheme
-    for Scheme<P, E, V>
-{
+impl<P: PublicKey, E: EpochConfig, V: Variant> Suite for Scheme<P, E, V> {
     type Name = P;
     type Ordinary = wots_c::Scheme<P, E, Ordinary, V>;
     type Da = wots_c::Scheme<P, E, Availability, V>;
     type Nullify = wots_c::Scheme<P, E, Timeout, V>;
-    fn da_certificate_config(n: usize) -> usize {
-        n
+
+    fn da_certificate_config(participants: usize) -> usize {
+        participants
     }
-    fn nullification_config(n: usize) -> usize {
-        n
+
+    fn nullification_config(participants: usize) -> usize {
+        participants
     }
-    fn da_signers(_: &Self::Da, certificate: &super::DaCertificateOf<Self>) -> Option<usize> {
+
+    fn da_signers(_: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize> {
         Some(certificate.signers.count())
     }
-    fn producer_evidence(
-        ordinary: &Self::Ordinary,
-        vote: &commonware_cryptography::certificate::Attestation<Self::Ordinary>,
-    ) -> bool {
+
+    fn producer_evidence(ordinary: &Self::Ordinary, vote: &Attestation<Self::Ordinary>) -> bool {
         // Leave malformed signatures to normal verification.
         vote.signature
             .get()
             .is_none_or(|sig| ordinary.catalog().contains(vote.signer, sig.forest))
     }
+
     async fn reserve(
         scheme: &Generic<Self>,
         count: usize,
         control: bool,
     ) -> Result<Option<Generic<Self>>, Error> {
-        let issuer = scheme
+        scheme.me().ok_or(Error::VerifierOnly)?;
+        let keys = scheme
             .ordinary()
-            .issuer
-            .as_ref()
-            .ok_or(Error::VerifierOnly)?;
-        let mut keys = issuer
             .reserve(count, control)
             .await
             .map_err(|_| Error::Signature)?;
-        keys.reverse();
-        let batch = Arc::new(Mutex::new(keys));
-        let mut ordinary = scheme.ordinary().clone();
-        let mut da = scheme.da().clone();
-        let mut nullify = scheme.nullify().clone();
-        ordinary.reserved = Some(batch.clone());
-        da.reserved = Some(batch.clone());
-        nullify.reserved = Some(batch);
         Generic::new(
             scheme.parameters(),
-            ordinary,
-            da,
-            nullify,
+            scheme.ordinary().with_reservation(Arc::clone(&keys)),
+            scheme.da().with_reservation(Arc::clone(&keys)),
+            scheme.nullify().with_reservation(keys),
             scheme.suite_keys_commitment(),
         )
         .map(Some)
@@ -135,14 +158,20 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> super::S
     }
 }
 
-impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
+impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
     fn check(parameters: &Parameters, catalog: &Catalog<P, E, V>) -> Result<(), Error> {
         if parameters.epoch() != catalog.epoch || parameters.namespace() != catalog.namespace {
             return Err(Error::Context);
         }
         Ok(())
     }
-    /// Creates a validator, consuming its unique local session.
+
+    /// Binds all three signing roles to the same local session.
+    ///
+    /// The session's catalog must match the epoch, namespace, protocol and
+    /// committee size in `parameters`. Cloning the returned handle shares its
+    /// signing authority. Give it to a single engine and use [Self::verifier]
+    /// for independent readers.
     pub fn signer(
         parameters: &Arc<Parameters>,
         session: Session<P, E, V>,
@@ -156,7 +185,12 @@ impl<P: commonware_cryptography::PublicKey, E: EpochConfig, V: Variant> Scheme<P
             session.catalog.commitment(),
         )
     }
-    /// Creates a verifier over the same authenticated roster and public archive.
+
+    /// Builds a verifier from the authenticated roster and its public archive.
+    ///
+    /// Use the catalog opened by the local refresh actor for this epoch.
+    /// Offline readers must install the manifests named by the artifact
+    /// before verification. Use [Generic::references] to collect those IDs.
     pub fn verifier(
         parameters: &Arc<Parameters>,
         catalog: Arc<Catalog<P, E, V>>,

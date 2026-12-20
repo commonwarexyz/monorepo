@@ -1,4 +1,8 @@
-//! Fixed-width signature envelopes and independently verifiable forest descriptors.
+//! Fixed-width signature envelopes and independently verifiable forest manifests.
+//!
+//! Every signature carries the 32-byte [`ForestId`] of the forest that produced
+//! it. Replacement forests travel as self-contained [`Manifest`] records signed
+//! by the validator's registered SLH-DSA authority key.
 
 use super::{Authority, ForestId, Proof, Roots};
 use bytes::BufMut;
@@ -13,11 +17,20 @@ use commonware_cryptography_wots_c::{
 use commonware_utils::Participant;
 use std::sync::Arc;
 
+/// Signature domain for SLH-DSA manifest authentication.
 pub(super) const MANIFEST: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_MANIFEST";
+
+/// Hash domain for computing a canonical [`ForestId`].
 const ID: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_FOREST";
+
+/// Canonical wire version for [`Manifest`] and [`ForestId`] derivation.
 const VERSION: u8 = 1;
 
-/// Signed replacement roots for a single member of an authenticated roster.
+/// Signed replacement forest roots for one member of an authenticated roster.
+///
+/// Generation-zero roots travel in the committee [`super::Registration`], so
+/// decoding a [`Manifest`] rejects `serial == 0`. Rival manifests issued by a
+/// faulty authority are distinguished by [`Manifest::id`], never by `serial`.
 #[derive(Clone, Debug)]
 pub struct Manifest<E: EpochConfig, V: Variant = super::DefaultVariant> {
     pub(super) context: ForestId,
@@ -61,17 +74,23 @@ impl<E: EpochConfig, V: Variant> Manifest<E, V> {
         }
     }
 
-    /// The exact ID named by signatures under this forest.
+    /// Returns the canonical [`ForestId`] named by signatures under this forest.
+    ///
+    /// The ID commits to the catalog context, issuer index, serial and root
+    /// list, and is independent of the SLH-DSA signature bytes.
     pub fn id(&self) -> ForestId {
         forest_id(self.context, self.issuer, self.serial, &self.roots)
     }
 
-    /// The roster position of the owner.
+    /// Returns the roster position of the validator that owns this forest.
     pub const fn issuer(&self) -> Participant {
         self.issuer
     }
 
-    /// Local issuance order. Never used to choose between rival remote manifests.
+    /// Returns the validator's local issuance serial (always `>= 1` on the wire).
+    ///
+    /// Used only for monotonic local ordering on the issuing validator. Never
+    /// use this value to prefer one remote manifest over another.
     pub const fn serial(&self) -> u32 {
         self.serial
     }
@@ -94,6 +113,7 @@ impl<E: EpochConfig, V: Variant> Write for Manifest<E, V> {
 
 impl<E: EpochConfig, V: Variant> Read for Manifest<E, V> {
     type Cfg = ();
+
     fn read_cfg(input: &mut impl Buf, _: &()) -> Result<Self, Error> {
         if u8::read(input)? != VERSION {
             return Err(Error::Invalid("Manifest", "unknown version"));
@@ -117,25 +137,29 @@ impl<E: EpochConfig, V: Variant> Read for Manifest<E, V> {
     }
 }
 
-/// A 32-byte forest reference followed by a fixed-tree signature.
+/// Fixed-width one-time signature carrying the [`ForestId`] of its signing forest.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Signature<E: EpochConfig, V: Variant = super::DefaultVariant> {
-    /// The authenticated forest used by the issuer.
+    /// Authenticated forest ID used by the signer.
     pub forest: ForestId,
-    /// The original one-time signature and authentication path.
+    /// Underlying WOTS+C one-time signature and subtree authentication path.
     pub vote: VoteSignature<V, E>,
 }
+
 impl<E: EpochConfig, V: Variant> FixedSize for Signature<E, V> {
     const SIZE: usize = ForestId::SIZE + VoteSignature::<V, E>::SIZE;
 }
+
 impl<E: EpochConfig, V: Variant> Write for Signature<E, V> {
     fn write(&self, out: &mut impl BufMut) {
         self.forest.write(out);
         self.vote.write(out);
     }
 }
+
 impl<E: EpochConfig, V: Variant> Read for Signature<E, V> {
     type Cfg = ();
+
     fn read_cfg(input: &mut impl Buf, _: &()) -> Result<Self, Error> {
         Ok(Self {
             forest: ForestId::read(input)?,
@@ -144,19 +168,25 @@ impl<E: EpochConfig, V: Variant> Read for Signature<E, V> {
     }
 }
 
-/// A signer bitmap and exactly one signature per set bit, in ascending roster order.
+/// Quorum certificate pairing a signer bitmap with one [`Signature`] per set bit.
+///
+/// Signatures appear in ascending [`Participant`] order matching `signers` and
+/// may reference different forest generations across signers. Decoding rejects
+/// an empty bitmap and bounds the bitmap length by the committee size `max`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Certificate<E: EpochConfig, V: Variant = super::DefaultVariant> {
-    /// Signers in the registered committee.
+    /// Bitmap of participating signers in the committee roster.
     pub signers: Signers,
-    /// Each signature selects its own forest.
+    /// Individual signatures in ascending roster order, one per bit set in `signers`.
     pub signatures: Vec<Signature<E, V>>,
 }
+
 impl<E: EpochConfig, V: Variant> EncodeSize for Certificate<E, V> {
     fn encode_size(&self) -> usize {
         self.signers.encode_size() + self.signatures.len() * Signature::<E, V>::SIZE
     }
 }
+
 impl<E: EpochConfig, V: Variant> Write for Certificate<E, V> {
     fn write(&self, out: &mut impl BufMut) {
         self.signers.write(out);
@@ -165,8 +195,10 @@ impl<E: EpochConfig, V: Variant> Write for Certificate<E, V> {
         }
     }
 }
+
 impl<E: EpochConfig, V: Variant> Read for Certificate<E, V> {
     type Cfg = usize;
+
     fn read_cfg(input: &mut impl Buf, max: &usize) -> Result<Self, Error> {
         let signers = Signers::read_cfg(input, max)?;
         let count = signers.count();

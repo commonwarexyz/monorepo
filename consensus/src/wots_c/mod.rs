@@ -1,18 +1,19 @@
 //! Refreshable hash-based voting keys shared by Simplex and Multimmit.
 //!
-//! A committee binds each member to an SLH-DSA-SHA2-128s authority and an
-//! initial WOTS+C forest. The committee selects one hash family, chain profile
-//! and forest geometry per epoch. Changing any of them requires fresh signing
-//! material and a new registration at an epoch boundary.
-//! Each subsequent forest has an independently authenticated manifest. Signatures
-//! name the exact manifest, so verification does not depend on announcement order.
+//! Each committee member registers an SLH-DSA-SHA2-128s [`AuthorityKey`] and an
+//! initial WOTS+C forest for the epoch. While spending the active forest,
+//! the validator builds the next forest in the background and
+//! signs an independently verifiable [`Manifest`] under its authority key.
+//! Every [`Signature`] names the exact [`ForestId`] that produced it, so
+//! verification does not depend on manifest arrival order.
 //!
-//! # Selecting a variant
+//! # Selecting a variant and geometry
 //!
-//! The final type parameter of both schemes selects a WOTS+C variant. It
-//! defaults to BLAKE3 with W256Balanced. Supply the same variant to [Initial]
-//! when provisioning the signer. The registration determines the types of the
-//! [Catalog], [Actor] and [Mailbox] through inference.
+//! Both consensus schemes default to [`DefaultVariant`] (BLAKE3 with
+//! `W256Balanced`). The committee must agree on one variant and one forest
+//! geometry per epoch. Changing either requires fresh signing material and a
+//! new [`Registration`] at an epoch boundary. Once a [`Catalog`] is built from
+//! the registrations, [`Actor`] and [`Mailbox`] infer the remaining types.
 //!
 //! ```
 //! use commonware_consensus::{multimmit, simplex, wots_c::Initial};
@@ -26,70 +27,63 @@
 //! type Simplex<P> = simplex::scheme::wots_c::refresh::Scheme<P, Geometry, WotsCSha256W512>;
 //! ```
 //!
-//! # Lifecycle
+//! # Lifecycle and ownership
 //!
-//! 1. Choose a single geometry and protocol for this epoch. Use [Initial::provision]
-//!    before publishing roots. Authenticate each [Registration] together
-//!    with its participant identity. Give the committee source its own trust
-//!    anchor. Registrations cannot authenticate themselves.
-//! 2. Construct a fresh [Catalog] per node and [Actor::open] its public store.
-//!    A validator calls [Actor::signer] with its SLH key and the original
-//!    forest on first access, or just the SLH key on recovery. Keep the
-//!    private database confidential. Use exclusive, non-rollback storage
-//!    for this service and the engine journal as a unit.
-//! 3. Start the service on its own authenticated epoch channel before starting
-//!    the voter. Supervise the returned handle alongside the engine. Stop the
-//!    engine on service failure. Configure the channel for one [Manifest] plus
-//!    a tag. Provision storage and memory through epoch retirement.
-//!    Each installed forest holds one root list for synchronous verification.
-//!    Each member and the shared archive pool can cost one burst per interval in addition
-//!    to local imports and any new window opened by a restart. Choose the
-//!    interval to support the expected rate of honest replacement.
-//! 4. Consume the session in the engine's refresh scheme. Give only a public
-//!    verifier to independent readers. For Simplex attach the `votes`,
-//!    `certificates` and `resolver` gates. Multimmit's `with_refresh`
-//!    attaches all four. [Gate] parks cold inputs for bounded repair from
-//!    their source. A timeout leaves retransmission to the protocol.
-//!    For Marshal use `init_with_preflight` (Simplex) or the resolver's
-//!    `with_preflight` (Multimmit). For a boundary derive `closing_preflight`
-//!    and `witness_preflight` from the request and combine with [both] when
-//!    both epochs use refresh. Bare verification methods require all public
-//!    dependencies to be present. A missing manifest needs repair before
-//!    attributing a verification failure to the sender.
-//! 5. Stop the voter before sealing. Keep its service running through
-//!    Multimmit's authority fence and any remaining private signing, or
-//!    reopen the exclusive writer with [Actor::start_local]. Before
-//!    retiring a supplier, transfer the exact public dependencies of every
-//!    retained object to a reachable archive. This includes the original
-//!    producer's envelope across rotations, both halves of a boundary, and
-//!    any proof exported for offline use. An archive can reopen with no
-//!    signing material. Application state sync cannot restore a signer.
+//! 1. Choose the epoch's [`Protocol`], geometry and variant. Use [`Initial::provision`]
+//!    to persist the initial seed before publishing roots. Authenticate each
+//!    member's [`Registration`] together with its identity through the committee
+//!    source.
+//! 2. Build a [`Catalog`] per node. [`Actor::open`] replays the public journal.
+//!    Validators call [`Actor::signer`] with their [`Authority`] and `Some(initial)`
+//!    on first activation. Pass `None` on recovery, including after a crash
+//!    between provisioning and activation. Keep the private partition and
+//!    engine journal together on exclusive, rollback-protected storage.
+//! 3. Call [`Actor::start`] on a dedicated authenticated channel before starting
+//!    the engine. Allow one [`Manifest`] plus a one-byte tag per frame. Supervise
+//!    the returned handle alongside the engine. Stop the engine on service failure.
+//! 4. Give the voter the [`Session`] and independent readers a [`Scheme::verifier`].
+//!    Attach the [Simplex gates](crate::simplex::scheme::wots_c::refresh) or
+//!    [Multimmit gates](crate::multimmit::scheme::Generic::with_refresh) to
+//!    resolve missing forests from a frame's sender. Marshal backfill needs a
+//!    separate [`Preflight`]. Combine both sides of a cross-epoch proof with
+//!    [`both`]. Resolve an object's [`References`] before calling synchronous
+//!    verification so a local miss cannot be mistaken for a bad signature.
+//! 5. Stop the voter before sealing an epoch. Keep the service running through
+//!    any outstanding signing or reopen the writer with [`Actor::start_local`].
+//!    Before retirement, use [`Catalog::export`] to copy each retained object's
+//!    manifests to a reachable archive. Include carried producer envelopes
+//!    and both halves of each boundary. Archives reopen with public data alone.
+//!    Resuming a signer requires its private lease history.
 //!
-//! # Capacity
+//! # Capacity and tuning
 //!
-//! With the defaults, Multimmit uses 16,384 roots with 512 leaves each. Its signatures
-//! occupy 452 bytes and a manifest occupies 270,057 bytes. The Simplex profile
-//! uses 64 roots with 2,048 leaves each and 484-byte signatures.
-//! Each forest caches up to `E::SLOTS * V::N` bytes of public leaves. The
-//! default active and standby Multimmit forests together use up to 256 MiB
-//! for leaves, plus root lists, current paths and worker scratch. Recovery
-//! rebuilds one subtree, then prepares the remaining pages in the background.
-//! [Initial::provision] and [Actor::open] accept a parallel strategy for
-//! subtree generation. A dedicated local worker pool can prepare the next
-//! forest independently of the engine's signing and verification pools.
-//! Size the lease for a typical burst and the control reserve for view traffic
-//! during preparation. A Multimmit batch can span multiple generations.
-//! Sustained progress requires preparation to outrun demand.
+//! With the defaults, Multimmit uses 16,384 roots of 512 leaves each (452-byte
+//! signatures, 270,057-byte manifests) and Simplex uses 64 roots of 2,048
+//! leaves each (484-byte signatures). Each active forest caches up to
+//! `E::SLOTS * V::N` bytes of public leaves (up to 256 MiB combined for active
+//! and standby Multimmit forests), plus root lists, active subtree paths and
+//! worker scratch. Recovery rebuilds only the current subtree before resuming
+//! signing and reconstructs remaining pages in the background.
+//!
+//! Every installed forest retains its root list in memory through epoch
+//! retirement for synchronous verification. Each committee
+//! member (and the shared pool for non-member archives) can spend one
+//! [`Config::burst`] per [`Config::interval`] in addition to local publications
+//! and explicit [`Mailbox::install`] imports. Restarting the actor resets
+//! these admission windows. Size [`Config::lease`] for a
+//! typical burst and [`Config::control_reserve`] to keep view traffic moving
+//! while the next forest prepares. Sustained throughput requires background
+//! preparation to outrun signing demand.
 //!
 //! # Trust and custody
 //!
-//! A member can authorize competing forests. Each still counts as the same
-//! member. The issuer's key binds the roots to this roster, epoch, namespace,
-//! engine, profile and member. Treat compromise of that authority as compromise
-//! of the validator. Public IDs never grant access to a private leaf.
-//! The correctness of an offline proof requires its roster and the exact
-//! manifests named by its signatures. Verify the complete artifact after
-//! resolving its [References].
+//! A compromised [`Authority`] can sign competing manifests for the same
+//! validator. Competing forests remain bound to that same participant, roster,
+//! epoch, namespace, protocol and suite, and are addressed unambiguously by
+//! [`ForestId`]. Treat compromise of the SLH-DSA authority as full compromise
+//! of that validator for the epoch. Public IDs never grant access to private
+//! signing keys. Offline verification requires the authenticated roster and
+//! the exact manifests named by an object's [`References`].
 
 mod actor;
 #[cfg(feature = "arbitrary")]
@@ -110,16 +104,19 @@ use commonware_cryptography_wots_c::{
     SEED_LEN, WotsCBlake3W256Balanced,
     consensus::{EpochRoots, refresh::Forest},
 };
-pub use gate::{Gate, Preflight, References, both};
+pub use commonware_resolver::p2p::Preflight;
+pub use gate::{Gate, References, both};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};
 pub use wire::{Certificate, Manifest, Signature};
 
-/// Authority key used once per refresh.
+/// Private SLH-DSA-SHA2-128s authority key used once per forest refresh.
 pub type Authority = slh::PrivateKey<SlhDsaSha2_128s>;
-/// Registered public authority.
+
+/// Public SLH-DSA-SHA2-128s authority key registered in the committee roster.
 pub type AuthorityKey = slh::PublicKey<SlhDsaSha2_128s>;
-/// Hash of the canonical descriptor, independent of the SLH signature bytes.
+
+/// SHA-256 hash of a forest's canonical descriptor, independent of SLH signature bytes.
 pub type ForestId = Digest;
 
 /// Default WOTS+C variant for both refreshable consensus schemes.
@@ -130,33 +127,34 @@ type Tree<E, V> = Forest<V, E>;
 type Seed = Secret<[u8; SEED_LEN]>;
 type Proof = slh::Signature<SlhDsaSha2_128s>;
 
-/// A failure opening, refreshing or resolving a signing forest.
+/// Error returned while opening, refreshing, exporting or resolving a signing forest.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The registration, owner or configuration is inconsistent.
+    /// The registration, catalog binding, owner or service configuration is inconsistent.
     #[error("invalid WOTS+C configuration")]
     Config,
-    /// A descriptor or signature is malformed or bound to another authority.
+    /// A manifest, reference set or signature is malformed or bound to another context.
     #[error("invalid forest manifest")]
     Invalid,
-    /// Required evidence is not available locally.
+    /// The requested forest manifest is not locally available (or timed out during repair).
     #[error("missing forest {0}")]
     Missing(ForestId),
-    /// No room for additional work.
+    /// The refresh actor's bounded admission queue is full. Retry later.
     #[error("refresh service busy")]
     Busy,
-    /// The actor has stopped.
+    /// The refresh actor or lease writer has stopped.
     #[error("refresh service stopped")]
     Closed,
-    /// Signing history is unavailable, exhausted or mismatched.
+    /// Signing state is missing, mismatched, exhausted or corrupted. Stop the validator.
     #[error("signing authority unavailable")]
     Fenced,
-    /// A failed update consumes the store.
+    /// Private lease metadata update failed and consumed the store.
     #[error(transparent)]
     Storage(#[from] commonware_storage::metadata::Error),
-    /// A failed archive read or update.
+    /// Public manifest journal read or update failed.
     #[error(transparent)]
     Journal(#[from] commonware_storage::journal::Error),
 }
+
 #[cfg(test)]
 mod tests;

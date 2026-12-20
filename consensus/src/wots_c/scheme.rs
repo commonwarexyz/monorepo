@@ -1,5 +1,14 @@
-//! Shared certificate adapter. The engines supply their original typed subjects,
-//! namespaces and quorum functions. Only a signer can obtain a private permit.
+//! Shared certificate adapter for refreshable WOTS+C consensus schemes.
+//!
+//! Consensus engines define their own [`Role`] types carrying their protocol
+//! domain, namespaces, typed subjects and quorum rules. All roles of a
+//! validator share one [`Session`] and therefore allocate one-time keys from a
+//! single monotonic forest sequence.
+//!
+//! Verifier clones hold only the authenticated [`Catalog`] and never possess
+//! signing authority. Synchronous verification methods require every referenced
+//! manifest to be installed in the catalog beforehand (see [`super::Gate`] and
+//! [`super::Mailbox::resolve`]).
 
 use super::{
     Catalog, Certificate, Error, Protocol, Roots, Session, Signature,
@@ -29,34 +38,72 @@ use commonware_utils::{
 use rand_core::CryptoRng;
 use std::{fmt, sync::Arc};
 
-/// Typed protocol role under one shared signing authority.
+/// Protocol-specific signing and verification role backed by a shared WOTS+C authority.
+///
+/// Each consensus engine implements this trait once per distinct certificate
+/// role (for example, Simplex votes or Multimmit ordinary, availability and
+/// timeout roles).
 pub trait Role: Clone + fmt::Debug + Send + Sync + 'static {
-    /// Engine and epoch domain of the registration.
+    /// Engine domain bound into the [`Catalog`] commitment.
     const PROTOCOL: Protocol;
-    /// Original role namespace.
+
+    /// Namespace derived from the catalog's root namespace for this role.
     type Namespace: Namespace;
-    /// Domain-separated subject.
+
+    /// Domain-separated subject signed and verified under this role.
     type Subject<'a, D: Digest>: Subject<Namespace = Self::Namespace>;
-    /// Registration epoch required by this subject.
+
+    /// Fault model defining the quorum threshold for assembled certificates.
+    type Faults: Faults;
+
+    /// Returns the epoch required by `subject`.
+    ///
+    /// Signing and verification reject subjects whose epoch differs from the
+    /// catalog's epoch.
     fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch;
-    /// Whether a direct signing request may use the control reserve.
+
+    /// Returns whether a direct signing request may spend from the control reserve.
+    ///
+    /// Control traffic (such as consensus votes and nullifications) defaults to
+    /// `true` so view progress continues while the next forest is prepared.
+    /// High-volume data roles override this to `false`.
     fn control<D: Digest>(_subject: &Self::Subject<'_, D>) -> bool {
         true
     }
-    /// Quorum for a signer bitmap.
-    type Faults: Faults;
 }
 
-type ReservedKeys<E, V> = Arc<Mutex<Vec<Key<E, V>>>>;
+/// Pre-allocated one-time keys shared across role handles for one durable signing job.
+///
+/// Dropping a reservation before all keys are consumed burns the remaining
+/// slots permanently.
+pub(crate) struct Reservation<E: EpochConfig, V: Variant>(Mutex<Vec<Key<E, V>>>);
 
-/// Certificate implementation for role `R`. All roles of a signer share the
-/// same allocator. Verifier clones only need the authenticated catalog.
+impl<E: EpochConfig, V: Variant> Reservation<E, V> {
+    fn new(mut keys: Vec<Key<E, V>>) -> Arc<Self> {
+        // Reverse so `pop` hands out keys in their original allocation order.
+        keys.reverse();
+        Arc::new(Self(Mutex::new(keys)))
+    }
+
+    fn take(&self) -> Option<Key<E, V>> {
+        self.0.lock().pop()
+    }
+}
+
+/// Refreshable WOTS+C certificate scheme for protocol role `R`.
+///
+/// Construct a public verifier with [`Scheme::verifier`], or bind a validator's
+/// [`Session`] through the engine's constructor (such as Simplex's
+/// `refresh::Scheme::signer` or Multimmit's `wots_c::Scheme::signer`).
+///
+/// All clones of a signing handle share the same underlying key allocator.
+/// Verifier clones only read from the shared [`Catalog`].
 #[derive(Clone)]
 pub struct Scheme<P: PublicKey, E: EpochConfig, R: Role, V: Variant = super::DefaultVariant> {
-    pub(crate) catalog: Arc<Catalog<P, E, V>>,
+    catalog: Arc<Catalog<P, E, V>>,
     namespace: R::Namespace,
-    pub(crate) issuer: Option<Arc<Issuer<E, V>>>,
-    pub(crate) reserved: Option<ReservedKeys<E, V>>,
+    issuer: Option<Arc<Issuer<E, V>>>,
+    reserved: Option<Arc<Reservation<E, V>>>,
 }
 
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> fmt::Debug for Scheme<P, E, R, V> {
@@ -68,14 +115,17 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> fmt::Debug for Scheme<P,
     }
 }
 
-struct Item<'a, E: EpochConfig, V: Variant> {
+struct VerifyItem<'a, E: EpochConfig, V: Variant> {
     roots: Arc<Roots<E, V>>,
     digest: [u8; 32],
     vote: &'a VoteSignature<V, E>,
 }
 
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
-    /// Constructs a public verifier. The catalog must match the engine.
+    /// Constructs a read-only verifier over an authenticated [`Catalog`].
+    ///
+    /// Returns [`Error::Config`] if `catalog` was built for a different
+    /// [`Protocol`] than `R::PROTOCOL`.
     pub fn verifier(catalog: Arc<Catalog<P, E, V>>) -> Result<Self, Error> {
         if catalog.protocol != R::PROTOCOL {
             return Err(Error::Config);
@@ -88,22 +138,53 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         })
     }
 
+    /// Constructs a signing handle bound to `session`.
     pub(crate) fn with_session(session: &Session<P, E, V>) -> Result<Self, Error> {
-        let mut role = Self::verifier(session.catalog.clone())?;
-        role.issuer = Some(session.issuer.clone());
+        let mut role = Self::verifier(Arc::clone(&session.catalog))?;
+        role.issuer = Some(Arc::clone(&session.issuer));
         Ok(role)
     }
 
-    /// The authenticated public inventory, shared with the refresh actor.
+    /// Reserves `count` one-time signing keys for a single multi-signature job.
+    ///
+    /// Waits for lease extension, background page reconstruction or forest
+    /// rollover as needed. The reservation may span multiple forests.
+    pub(crate) async fn reserve(
+        &self,
+        count: usize,
+        control: bool,
+    ) -> Result<Arc<Reservation<E, V>>, Error> {
+        let issuer = self.issuer.as_ref().ok_or(Error::Config)?;
+        let keys = issuer.reserve(count, control).await?;
+        Ok(Reservation::new(keys))
+    }
+
+    /// Clones this handle so subsequent [`certificate::Scheme::sign`] calls
+    /// consume keys exclusively from `reservation`.
+    pub(crate) fn with_reservation(&self, reservation: Arc<Reservation<E, V>>) -> Self {
+        let mut role = self.clone();
+        role.reserved = Some(reservation);
+        role
+    }
+
+    /// Returns the authenticated public [`Catalog`] shared with the refresh actor.
     pub const fn catalog(&self) -> &Arc<Catalog<P, E, V>> {
         &self.catalog
+    }
+
+    /// Rejects signatures attributed to this validator that were never issued
+    /// by its local durable signing history.
+    fn is_recognized_self_signature(&self, signer: Participant, sig: &Signature<E, V>) -> bool {
+        self.issuer
+            .as_ref()
+            .is_none_or(|me| me.owner != signer || me.issued(sig.forest, sig.vote.slot))
     }
 
     fn stage_certificate<'a, D: Digest>(
         &self,
         subject: &R::Subject<'_, D>,
         cert: &'a Certificate<E, V>,
-        items: &mut Vec<Item<'a, E, V>>,
+        items: &mut Vec<VerifyItem<'a, E, V>>,
     ) -> bool {
         if cert.signers.len() != self.participants().len()
             || cert.signers.count() != cert.signatures.len()
@@ -113,7 +194,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         }
         let start = items.len();
         for (signer, signature) in cert.signers.iter().zip(&cert.signatures) {
-            let Some(item) = self.item::<D>(signer, subject, signature) else {
+            let Some(item) = self.prepare_item::<D>(signer, subject, signature) else {
                 items.truncate(start);
                 return false;
             };
@@ -122,17 +203,14 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
         true
     }
 
-    fn item<'a, D: Digest>(
+    fn prepare_item<'a, D: Digest>(
         &self,
         signer: Participant,
         subject: &R::Subject<'_, D>,
         sig: &'a Signature<E, V>,
-    ) -> Option<Item<'a, E, V>> {
+    ) -> Option<VerifyItem<'a, E, V>> {
         if R::epoch::<D>(subject) != self.catalog.epoch
-            || self
-                .issuer
-                .as_ref()
-                .is_some_and(|me| me.owner == signer && !me.issued(sig.forest, sig.vote.slot))
+            || !self.is_recognized_self_signature(signer, sig)
         {
             return None;
         }
@@ -144,7 +222,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
             subject.namespace(&self.namespace),
             &subject.message(),
         );
-        Some(Item {
+        Some(VerifyItem {
             roots,
             digest,
             vote: &sig.vote,
@@ -152,8 +230,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Scheme<P, E, R, V> {
     }
 }
 
-fn verify<E: EpochConfig, V: Variant>(
-    items: &[Item<'_, E, V>],
+fn verify_items<E: EpochConfig, V: Variant>(
+    items: &[VerifyItem<'_, E, V>],
     strategy: &impl Strategy,
 ) -> Vec<bool> {
     let inputs: Vec<_> = items
@@ -177,7 +255,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
     ) -> bool {
         let mut items = Vec::new();
         self.stage_certificate::<D>(&subject, cert, &mut items)
-            && verify(&items, strategy).into_iter().all(|ok| ok)
+            && verify_items(&items, strategy).into_iter().all(|ok| ok)
     }
 
     fn verify_certificates<'a, G: CryptoRng, D: Digest>(
@@ -193,7 +271,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
             let staged = self.stage_certificate::<D>(subject, cert, &mut items);
             spans.push(staged.then_some(start..items.len()));
         }
-        let valid = verify(&items, strategy);
+        let valid = verify_items(&items, strategy);
         spans
             .into_iter()
             .map(|span| span.is_some_and(|range| valid[range].iter().all(|&ok| ok)))
@@ -204,15 +282,19 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Verifier for Scheme<P, E
         BitMap::<1>::max_encode_size(u64::from(n))
             .saturating_add((n as usize).saturating_mul(Signature::<E, V>::SIZE))
     }
+
     fn certificate_codec_config(&self) -> usize {
         self.participants().len()
     }
 }
+
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Roster for Scheme<P, E, R, V> {
     type Name = P;
+
     fn participants(&self) -> &Set<P> {
         &self.catalog.members
     }
+
     fn me(&self) -> Option<Membership> {
         self.issuer
             .as_ref()
@@ -225,6 +307,7 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> UnboundedCodec for Schem
         u32::MAX as usize
     }
 }
+
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for Scheme<P, E, R, V> {
     type Signature = Signature<E, V>;
 
@@ -235,8 +318,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
         let issuer = self.issuer.as_ref()?;
         let signer = issuer.owner;
         let (forest, key) = match &self.reserved {
-            Some(batch) => batch.lock().pop()?,
-            None => issuer.take(1, R::control::<D>(&subject)).ok()??.pop()?,
+            Some(batch) => batch.take()?,
+            None => issuer.take_one(R::control::<D>(&subject)).ok()??,
         };
         let identity = self.participants().get(signer.into())?;
         let digest = refresh::digest::<V, E>(
@@ -257,20 +340,21 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
 
     fn verify_attestation<G: CryptoRng, D: Digest>(
         &self,
-        _: &mut G,
+        _rng: &mut G,
         subject: Self::Subject<'_, D>,
-        a: &Attestation<Self>,
+        attestation: &Attestation<Self>,
         strategy: &impl Strategy,
     ) -> bool {
-        a.signature
+        attestation
+            .signature
             .get()
-            .and_then(|sig| self.item::<D>(a.signer, &subject, sig))
-            .is_some_and(|item| verify(&[item], strategy)[0])
+            .and_then(|sig| self.prepare_item::<D>(attestation.signer, &subject, sig))
+            .is_some_and(|item| verify_items(&[item], strategy)[0])
     }
 
     fn verify_attestations<G, D, I>(
         &self,
-        _: &mut G,
+        _rng: &mut G,
         subject: Self::Subject<'_, D>,
         input: I,
         strategy: &impl Strategy,
@@ -284,32 +368,33 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
         let mut items = Vec::with_capacity(votes.len());
         let mut indices = Vec::with_capacity(votes.len());
         let mut valid = vec![false; votes.len()];
-        for (i, a) in votes.iter().enumerate() {
-            if let Some(item) = a
+        for (i, attestation) in votes.iter().enumerate() {
+            if let Some(item) = attestation
                 .signature
                 .get()
-                .and_then(|sig| self.item::<D>(a.signer, &subject, sig))
+                .and_then(|sig| self.prepare_item::<D>(attestation.signer, &subject, sig))
             {
                 items.push(item);
                 indices.push(i);
             }
         }
-        for (index, ok) in indices.into_iter().zip(verify(&items, strategy)) {
+        for (index, ok) in indices.into_iter().zip(verify_items(&items, strategy)) {
             valid[index] = ok;
         }
         let mut verified = Vec::new();
         let mut invalid = Vec::new();
-        for (a, ok) in votes.into_iter().zip(valid) {
+        for (attestation, ok) in votes.into_iter().zip(valid) {
             if ok {
-                verified.push(a);
+                verified.push(attestation);
             } else {
-                invalid.push(a.signer);
+                invalid.push(attestation.signer);
             }
         }
         invalid.sort_unstable();
         invalid.dedup();
         Verification::new(verified, invalid)
     }
+
     fn optimistic_assemble<'a, G, D, I, J>(
         &self,
         rng: &mut G,
@@ -329,28 +414,30 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
             self, rng, subject, pending, verified, strategy,
         )
     }
+
     fn assemble<I: Iterator<Item = Attestation<Self>>>(
         &self,
         attestations: NonEmpty<I>,
-        _: &impl Strategy,
+        _strategy: &impl Strategy,
     ) -> Result<Self::Certificate, AssemblyError> {
         let mut entries = Vec::new();
-        for a in attestations {
-            if usize::from(a.signer) >= self.participants().len() {
-                return Err(AssemblyError::UnknownSigner(a.signer));
+        for attestation in attestations {
+            if usize::from(attestation.signer) >= self.participants().len() {
+                return Err(AssemblyError::UnknownSigner(attestation.signer));
             }
-            let sig = a
+            let sig = attestation
                 .signature
                 .get()
                 .cloned()
-                .ok_or(AssemblyError::MalformedSignature(a.signer))?;
-            entries.push((a.signer, sig));
+                .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
+            entries.push((attestation.signer, sig));
             if entries.len() > self.participants().len() {
                 break;
             }
         }
-        entries.sort_unstable_by_key(|e| e.0);
-        let signers = Signers::try_from((self.participants(), entries.iter().map(|e| e.0)))?;
+        entries.sort_unstable_by_key(|entry| entry.0);
+        let signers =
+            Signers::try_from((self.participants(), entries.iter().map(|entry| entry.0)))?;
         let required = self.participants().quorum::<R::Faults>();
         if entries.len() < required as usize {
             return Err(AssemblyError::InsufficientAttestations(
@@ -360,24 +447,29 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
         }
         Ok(Certificate {
             signers,
-            signatures: entries.into_iter().map(|e| e.1).collect(),
+            signatures: entries.into_iter().map(|entry| entry.1).collect(),
         })
     }
+
     fn is_batchable() -> bool {
         true
     }
+
     fn is_attributable() -> bool {
         true
     }
+
     async fn signing_ready(&self) -> bool {
         match &self.issuer {
             Some(issuer) => issuer.ready().await,
             None => true,
         }
     }
+
     fn is_stateful(&self) -> bool {
         self.issuer.is_some()
     }
+
     fn recover_signature(&self, signature: &Signature<E, V>) -> Option<u64> {
         let issuer = self.issuer.as_ref()?;
         if !issuer.issued(signature.forest, signature.vote.slot) {
@@ -390,15 +482,17 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> certificate::Scheme for 
 
 impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P, E, R, V> {
     type Aggregate = Vec<Lazy<Signature<E, V>>>;
+
     fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
     where
         I: Iterator<Item = &'a Attestation<Self>>,
     {
         certificate::list_signatures(self.participants(), attestations)
     }
+
     fn verify_aggregates<G: CryptoRng, D: Digest>(
         &self,
-        _: &mut G,
+        _rng: &mut G,
         claims: &[Claim<'_, '_, Self, D>],
         strategy: &impl Strategy,
     ) -> Vec<bool> {
@@ -408,16 +502,14 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P,
         for (index, claim) in claims.iter().enumerate() {
             // Known terms may have been checked by an independent verifier.
             // A shortcut must never let this node accept a proof whose public
-            // dependencies it cannot serve to another reader.
+            // dependencies it cannot serve to another reader, or accept an
+            // unrecognized signature attributed to itself.
             if let Claim::Aggregate { terms, aggregate } = claim
                 && terms.iter().zip(*aggregate).any(|(term, listed)| {
                     term.known.is_some()
                         && !listed.get().is_some_and(|signature| {
                             self.catalog.contains(term.signer, signature.forest)
-                                && self.issuer.as_ref().is_none_or(|issuer| {
-                                    issuer.owner != term.signer
-                                        || issuer.issued(signature.forest, signature.vote.slot)
-                                })
+                                && self.is_recognized_self_signature(term.signer, signature)
                         })
                 })
             {
@@ -425,8 +517,8 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P,
                 continue;
             }
             let start = items.len();
-            if !certificate::stage_listed(self.participants(), claim, |p, subject, sig| {
-                let Some(item) = self.item::<D>(p, subject, sig) else {
+            if !certificate::stage_listed(self.participants(), claim, |signer, subject, sig| {
+                let Some(item) = self.prepare_item::<D>(signer, subject, sig) else {
                     return false;
                 };
                 items.push(item);
@@ -437,16 +529,18 @@ impl<P: PublicKey, E: EpochConfig, R: Role, V: Variant> Aggregator for Scheme<P,
             }
             owners.resize(items.len(), index);
         }
-        for (owner, ok) in owners.into_iter().zip(verify(&items, strategy)) {
+        for (owner, ok) in owners.into_iter().zip(verify_items(&items, strategy)) {
             valid[owner] &= ok;
         }
         valid
     }
+
     fn max_aggregate_size(terms: u32) -> usize {
         (terms as usize)
             .saturating_mul(Signature::<E, V>::SIZE)
             .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
     }
+
     fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg {
         certificate::listed_codec_config(terms)
     }

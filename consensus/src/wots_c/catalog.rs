@@ -1,4 +1,10 @@
-//! The epoch registration is the trust anchor. Manifest order is local to a signer.
+//! Epoch committee trust anchor and shared index of authenticated forests.
+//!
+//! A [`Catalog`] commits to the complete ordered roster, protocol domain,
+//! namespace, epoch and WOTS+C suite. Each catalog operates in one of two
+//! mutually exclusive modes: either bound to a single live [`super::Actor`]
+//! (where every installed manifest is durably synced in the public journal),
+//! or populated manually via [`Catalog::import`] for offline verification.
 
 use super::{
     AuthorityKey, Error, ForestId, Manifest, Roots,
@@ -18,32 +24,39 @@ use std::{
     sync::Arc,
 };
 
+/// Domain separator for hashing a committee roster into its catalog commitment.
 const CONTEXT: &[u8] = b"_COMMONWARE_CONSENSUS_WOTS_SLH_SHA2_128S_CONTEXT";
 
-/// Engine whose subjects are authorized by this committee.
+/// Consensus engine bound into a [`Catalog`] commitment.
+///
+/// Prevents a manifest signed for one engine from being accepted by another
+/// even if both reuse the same namespace and epoch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Protocol {
-    /// Simplex view votes.
+    /// Simplex view votes (notarize, nullify and finalize).
     Simplex = 1,
-    /// Multimmit ordinary, availability and nullification roles.
+    /// Multimmit ordinary, data-availability and timeout roles.
     Multimmit = 2,
 }
 
-/// An authenticated member's long-term refresh key and generation-zero commitment.
+/// Member's registered SLH-DSA authority key and generation-zero WOTS+C roots.
 ///
-/// The encoding includes the WOTS+C suite and geometry. Even variants with
-/// identical key and signature widths require distinct registrations.
+/// The canonical encoding prefixes the 17-byte WOTS+C suite identifier, so
+/// variants with identical key and signature sizes still produce distinct
+/// encodings and reject cross-suite decoding.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Registration<E: EpochConfig, V: Variant = super::DefaultVariant> {
-    /// SLH-DSA key for this epoch.
+    /// Long-term SLH-DSA-SHA2-128s public authority for this epoch.
     pub authority: AuthorityKey,
-    /// Full initial forest, in subtree order.
+    /// Initial (serial-zero) WOTS+C forest roots in subtree order.
     pub roots: Arc<Roots<E, V>>,
 }
+
 impl<E: EpochConfig, V: Variant> FixedSize for Registration<E, V> {
     const SIZE: usize = suite_id::<V, E>().len() + AuthorityKey::SIZE + Roots::<E, V>::SIZE;
 }
+
 impl<E: EpochConfig, V: Variant> Write for Registration<E, V> {
     fn write(&self, buf: &mut impl BufMut) {
         suite_id::<V, E>().write(buf);
@@ -51,8 +64,10 @@ impl<E: EpochConfig, V: Variant> Write for Registration<E, V> {
         self.roots.write(buf);
     }
 }
+
 impl<E: EpochConfig, V: Variant> Read for Registration<E, V> {
     type Cfg = ();
+
     fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, CodecError> {
         if <[u8; 17]>::read(buf)? != suite_id::<V, E>() {
             return Err(CodecError::Invalid("Registration", "wrong WOTS+C suite"));
@@ -69,11 +84,15 @@ struct Inventory<E: EpochConfig, V: Variant> {
     proofs: BTreeMap<ForestId, Arc<Manifest<E, V>>>,
 }
 
-/// Immutable roster and a shared index of authenticated forests for one epoch.
+/// Immutable committee roster and shared index of authenticated forests for one epoch.
 ///
-/// Authenticate the ordered identities and registrations through the committee
-/// source before construction. Each key must be controlled by its registered
-/// participant. Give every engine and epoch independent secret material.
+/// Authenticate each participant identity and [`Registration`] through the
+/// committee source before calling [`Catalog::new`]. Every engine and epoch
+/// must use independent secret material.
+///
+/// Pass a fresh catalog to [`super::Actor::open`] on live nodes so every cached
+/// manifest implies durable custody in the public journal. Offline readers can
+/// instead populate an unbound catalog with [`Catalog::import`].
 pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVariant> {
     pub(super) context: ForestId,
     pub(crate) members: Set<P>,
@@ -86,7 +105,11 @@ pub struct Catalog<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
 }
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
-    /// Orders the roster by identity. Rejects duplicate identities, authorities and forests.
+    /// Constructs a catalog by sorting `roster` by participant identity.
+    ///
+    /// Returns [`Error::Config`] if `roster` is empty, exceeds `u32::MAX`
+    /// members, or contains duplicate participant identities, authority keys
+    /// or initial root sets.
     pub fn new(
         protocol: Protocol,
         namespace: &[u8],
@@ -120,7 +143,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         let initial = keys
             .iter()
             .enumerate()
-            .map(|(i, k)| forest_id(context, Participant::from_usize(i), 0, &k.roots))
+            .map(|(i, entry)| forest_id(context, Participant::from_usize(i), 0, &entry.roots))
             .collect();
         Ok(Arc::new(Self {
             context,
@@ -137,13 +160,17 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         }))
     }
 
-    /// Commits to the entire authenticated registration, including profile and engine.
+    /// Returns the 32-byte commitment binding the roster, suite, namespace, epoch and protocol.
     pub const fn commitment(&self) -> ForestId {
         self.context
     }
 
-    /// Returns the exact replacement proofs for an object. Initial roots
-    /// travel with the roster. Never export a partial set on a cache miss.
+    /// Exports the exact replacement manifests required to verify `refs` offline.
+    ///
+    /// Generation-zero roots are omitted because they travel with the committee
+    /// roster. Returns [`Error::Missing`] if any referenced replacement forest
+    /// is absent, or [`Error::Invalid`] if a manifest belongs to a different
+    /// participant than recorded in `refs`.
     pub fn export(&self, refs: &super::References) -> Result<Vec<Arc<Manifest<E, V>>>, Error> {
         let mut proofs = Vec::new();
         for (issuer, id) in refs.iter() {
@@ -159,12 +186,15 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         Ok(proofs)
     }
 
-    /// Looks up a retained replacement for serving or portable export.
+    /// Looks up a retained replacement [`Manifest`] by its [`ForestId`].
+    ///
+    /// Returns `None` for generation-zero forests (which have no wire manifest)
+    /// and for forests not yet installed.
     pub fn manifest(&self, id: ForestId) -> Option<Arc<Manifest<E, V>>> {
         self.manifests.lock().proofs.get(&id).cloned()
     }
 
-    /// Whether verification material for this exact signer and ID is installed.
+    /// Returns whether verification roots for `(signer, id)` are currently installed.
     pub fn contains(&self, signer: Participant, id: ForestId) -> bool {
         self.lookup(signer, id).is_some()
     }
@@ -174,32 +204,40 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         signer: Participant,
         id: ForestId,
     ) -> Option<(u32, Arc<Roots<E, V>>)> {
-        let i = usize::from(signer);
-        if *self.initial.get(i)? == id {
-            return Some((0, self.keys[i].roots.clone()));
+        let index = usize::from(signer);
+        if *self.initial.get(index)? == id {
+            return Some((0, Arc::clone(&self.keys[index].roots)));
         }
         let manifest = self.manifest(id)?;
-        (manifest.issuer == signer).then(|| (manifest.serial, manifest.roots.clone()))
+        (manifest.issuer == signer).then(|| (manifest.serial, Arc::clone(&manifest.roots)))
     }
 
-    pub(super) fn check(&self, id: ForestId, m: &Manifest<E, V>) -> Result<(), Error> {
-        let owner = self.keys.get(usize::from(m.issuer)).ok_or(Error::Invalid)?;
-        if m.context != self.context
-            || m.serial == 0
-            || m.id() != id
-            || !owner.authority.verify(MANIFEST, id.as_ref(), &m.signature)
+    pub(super) fn check(&self, id: ForestId, manifest: &Manifest<E, V>) -> Result<(), Error> {
+        let owner = self
+            .keys
+            .get(usize::from(manifest.issuer))
+            .ok_or(Error::Invalid)?;
+        if manifest.context != self.context
+            || manifest.serial == 0
+            || manifest.id() != id
+            || !owner
+                .authority
+                .verify(MANIFEST, id.as_ref(), &manifest.signature)
         {
             return Err(Error::Invalid);
         }
         Ok(())
     }
 
-    pub(super) fn insert(&self, id: ForestId, m: Arc<Manifest<E, V>>) {
-        self.manifests.lock().proofs.entry(id).or_insert(m);
+    pub(super) fn insert(&self, id: ForestId, manifest: Arc<Manifest<E, V>>) {
+        self.manifests.lock().proofs.entry(id).or_insert(manifest);
     }
 
-    // A catalog is either an offline proof inventory or the view of one
-    // durable actor. A cache hit on the latter must always imply custody.
+    /// Marks this catalog as owned by one live durable actor.
+    ///
+    /// A catalog is either an offline proof inventory or the live view of one
+    /// actor. Rejecting pre-populated or already-bound catalogs guarantees a
+    /// cache hit on a live node always implies durable custody.
     pub(super) fn bind(&self) -> Result<(), Error> {
         let mut inventory = self.manifests.lock();
         if inventory.live || !inventory.proofs.is_empty() {
@@ -209,8 +247,12 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Catalog<P, E, V> {
         Ok(())
     }
 
-    /// Imports an exact manifest into an offline verifier. Live nodes use
-    /// [super::Mailbox] to make the record durable before publication.
+    /// Verifies and installs `manifest` into an offline verifier catalog.
+    ///
+    /// Returns [`Error::Invalid`] if `manifest` fails authentication or does
+    /// not match `id`, or [`Error::Config`] if this catalog is bound to a live
+    /// [`super::Actor`]. Live nodes must import through [`super::Mailbox::install`]
+    /// so the manifest is synced durably before becoming visible.
     pub fn import(&self, id: ForestId, manifest: Manifest<E, V>) -> Result<(), Error> {
         self.check(id, &manifest)?;
         let mut inventory = self.manifests.lock();

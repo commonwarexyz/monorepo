@@ -1,21 +1,29 @@
 use super::*;
 use crate::{
     multimmit::{
+        self,
         config::Parameters,
-        mocks::cluster::{BOUNDED_QUOTA, link_all, start_network},
+        mocks::{
+            MockApplication, RecordingReporter,
+            cluster::{BOUNDED_QUOTA, link_all, start_network},
+            keys,
+        },
         scheme::{Scheme as _, wots_c as multi},
-        types::{Artifact, CertificateId, ChainId, PathLimits, TransactionBlockHeader},
+        types::{Activity, Artifact, CertificateId, ChainId, PathLimits, TransactionBlockHeader},
     },
     simplex::{
+        self as consensus_simplex,
+        elector::RoundRobin,
+        mocks,
         scheme::wots_c::refresh as simplex,
         types::{Nullify, Subject, Vote},
     },
-    types::{Epoch, Height, Round, View},
+    types::{Epoch, Height, Round, View, ViewDelta},
 };
 use commonware_codec::{DecodeExt, Encode, FixedSize};
 use commonware_cryptography::{
-    Signer as _,
-    certificate::{Aggregator as _, Claim, Scheme as _, Term},
+    Sha256, Signer as _,
+    certificate::{Aggregator as _, Claim, Roster as _, Scheme as _, Term},
     ed25519,
     sha256::Digest,
 };
@@ -25,8 +33,12 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
-use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
-use commonware_utils::{NZUsize, Participant, TestRng, non_empty};
+use commonware_runtime::{
+    Clock as _, Runner as _, Supervisor as _,
+    buffer::paged::{self, CacheRef},
+    deterministic,
+};
+use commonware_utils::{NZDuration, NZU64, NZUsize, Participant, TestRng, non_empty};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 type P = ed25519::PublicKey;
@@ -55,9 +67,11 @@ fn runner() -> deterministic::Runner {
             .with_timeout(Some(Duration::from_secs(60))),
     )
 }
+
 fn id(i: u64) -> P {
     ed25519::PrivateKey::from_seed(i).public_key()
 }
+
 fn round(i: u64) -> Round {
     Round::new(EPOCH, View::new(i))
 }
@@ -446,19 +460,6 @@ fn reopening_requires_the_original_private_record_and_context() {
     });
 }
 
-use crate::{
-    multimmit::{
-        self,
-        mocks::{MockApplication, RecordingReporter, keys},
-        types::Activity,
-    },
-    simplex::{self as consensus_simplex, elector::RoundRobin, mocks},
-    types::ViewDelta,
-};
-use commonware_cryptography::{Sha256, certificate::Roster as _};
-use commonware_runtime::buffer::paged::{self, CacheRef};
-use commonware_utils::{NZDuration, NZU64};
-
 struct Committee {
     peers: Vec<P>,
     roster: Vec<(P, Registration<E>)>,
@@ -768,13 +769,7 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
         for (id, slot) in &used {
             assert!(session.issuer.issued(*id, *slot));
         }
-        let (id, key) = session
-            .issuer
-            .take(1, true)
-            .unwrap()
-            .unwrap()
-            .pop()
-            .unwrap();
+        let (id, key) = session.issuer.take_one(true).unwrap().unwrap();
         assert!(!used.contains(&(id, key.sign(&[8; 32]).slot)));
     });
 }
@@ -907,5 +902,71 @@ fn provisional_registration_survives_crash_but_cannot_reset_a_signer() {
             Initial::<E>::provision(ctx.child("reset"), &cfg, &key, Sequential).await,
             Err(Error::Fenced)
         ));
+    });
+}
+
+#[test]
+fn closing_writer_wakes_pending_signers() {
+    runner().start(|mut ctx| async move {
+        let authority = Authority::from_seed(91);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(id(1), initial.registration(&authority))];
+        let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster).unwrap();
+        let limits = config("close");
+        let lease = limits.lease.get();
+        let (actor, _) = Actor::open(ctx.child("writer"), limits, catalog, Sequential)
+            .await
+            .unwrap();
+        let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
+
+        // Leave the writer unstarted so it cannot extend the first lease.
+        let mut batch = std::pin::pin!(session.issuer.reserve(lease + 1, false));
+        assert!(futures::poll!(&mut batch).is_pending());
+        let mut ready = std::pin::pin!(session.issuer.ready());
+        assert!(futures::poll!(&mut ready).is_pending());
+        drop(actor);
+        assert!(matches!(batch.await, Err(Error::Closed)));
+        assert!(!ready.await);
+    });
+}
+
+#[test]
+fn start_local_serves_installed_manifests_and_rejects_missing() {
+    runner().start(|mut ctx| async move {
+        let a = id(1);
+        let authority = Authority::from_seed(88);
+        let initial = Initial::<E>::generate(&mut ctx, &Sequential);
+        let roster = vec![(a.clone(), initial.registration(&authority))];
+        let catalog = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
+        let (actor, mailbox) = Actor::open(
+            ctx.child("local"),
+            config("local"),
+            Arc::clone(&catalog),
+            Sequential,
+        )
+        .await
+        .unwrap();
+        let _handle = actor.start_local();
+
+        let missing = Digest([5; 32]);
+        assert!(matches!(
+            mailbox.ensure(a.clone(), Participant::new(0), missing).await,
+            Err(Error::Missing(id)) if id == missing
+        ));
+
+        let roots = Initial::<E>::generate(&mut ctx, &Sequential)
+            .registration(&authority)
+            .roots;
+        let manifest = Manifest::sign(
+            &authority,
+            catalog.commitment(),
+            Participant::new(0),
+            1,
+            roots,
+        );
+        let id = manifest.id();
+        mailbox.install(manifest).await.unwrap();
+        mailbox.ensure(a, Participant::new(0), id).await.unwrap();
+        assert!(catalog.contains(Participant::new(0), id));
     });
 }

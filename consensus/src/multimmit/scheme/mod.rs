@@ -392,8 +392,11 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The count is read without verifying the certificate.
     fn da_signers(da: &Self::Da, certificate: &DaCertificateOf<Self>) -> Option<usize>;
 
-    /// Whether the original producer signature can be checked locally.
-    /// An unknown public dependency leaves the block pending for repair.
+    /// Returns whether this verifier has the public material for a carried block.
+    ///
+    /// Return `false` when verification must wait for an external dependency,
+    /// such as a signing forest from an earlier epoch. A malformed signature
+    /// must still reach normal verification so it can be rejected.
     #[cfg(not(target_arch = "wasm32"))]
     fn producer_evidence(
         _ordinary: &Self::Ordinary,
@@ -407,9 +410,15 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Use fixed protocol constants so the commitment is stable across compilers and builds.
     fn write_suite_id(hasher: &mut sha256::Sha256);
 
-    /// Obtains a private signing handle for one complete authorized job. A
-    /// stateful suite can wait for prepaid capacity without occupying a CPU
-    /// worker. Returning `None` uses the caller's ordinary signing handle.
+    /// Reserves signing capacity for `count` requests authorized together.
+    ///
+    /// A stateful signer may wait for fresh keys before the voter assigns
+    /// workers. The returned handle and its clones share the reservation.
+    /// They must never reuse a key, including after a canceled wait or a
+    /// partially completed batch. Returning `None` selects the original signer.
+    ///
+    /// `control` permits use of capacity reserved for view progress or for
+    /// completing outstanding producer signatures after fencing the epoch.
     #[cfg(not(target_arch = "wasm32"))]
     fn reserve(
         _scheme: &Generic<Self>,

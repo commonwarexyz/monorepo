@@ -1,10 +1,15 @@
-//! Authenticated, epoch-scoped manifest exchange. The actor owns the durable
-//! catalogue. A supervisor runs the private lease writer independently of pulls.
+//! Authenticated, epoch-scoped manifest exchange and durable public archive.
+//!
+//! [`Actor`] owns the durable public manifest journal and services P2P
+//! announcements and on-demand fetches (`GET` / `FOUND` / `ANNOUNCE`).
+//! When configured as a validator via [`Actor::signer`], its supervisor runs
+//! the private lease writer independently so slow remote peers never delay
+//! local lease extensions or forest rollovers.
 
 use super::{Authority, Catalog, Error, ForestId, Initial, Manifest, Session, signing::Writer};
 use bytes::Buf as _;
 use commonware_actor::mailbox::{self, UnreliablePolicy};
-use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt};
+use commonware_codec::{DecodeExt, Encode, FixedSize, ReadExt, Write};
 use commonware_cryptography::PublicKey;
 use commonware_cryptography_wots_c::{
     Variant,
@@ -35,46 +40,100 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-/// Limits for one epoch. Provision the dedicated channel for [Manifest] plus one tag byte.
+/// Wire tag requesting a manifest by [`ForestId`].
+const GET: u8 = 0;
+
+/// Wire tag replying to a `GET` request with the serialized [`Manifest`].
+const FOUND: u8 = 1;
+
+/// Wire tag broadcasting a newly prepared local [`Manifest`] to peers.
+pub(super) const ANNOUNCE: u8 = 2;
+
+/// Maximum number of `GET` attempts sent to a single peer for one `(peer, ForestId)`.
+const MAX_FETCH_ATTEMPTS: u8 = 3;
+
+/// Configuration and admission limits for one epoch's refresh service.
+///
+/// Configure the dedicated P2P refresh channel with a frame limit of at least
+/// `1 + Manifest::<E, V>::SIZE` bytes (one tag byte plus one manifest).
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// Deployment-unique private partition prefix for this epoch.
+    /// Deployment-unique partition prefix for this epoch's public and private stores.
+    ///
+    /// Must be non-empty. The public journal partition embeds the WOTS+C suite ID
+    /// while the private lease partition stays shared to fence suite mismatches.
     pub partition: String,
-    /// Shared waiting slots and mailbox depth. Each committee member
-    /// also has one parallel repair batch when shared slots are occupied.
+    /// Shared waiting-slot limit and mailbox queue depth.
+    ///
+    /// Committee members retain one parallel repair batch beyond this shared
+    /// limit so withholding non-members cannot starve validator repairs.
     pub capacity: NonZeroUsize,
-    /// New remote discovery attempts per source in one window. Committee
-    /// members have independent budgets. Other suppliers share one budget.
-    /// Local publication and explicit archive imports bypass this limit.
+    /// Maximum new remote discovery attempts allowed per source in one [`Self::interval`].
+    ///
+    /// Each committee member has an independent budget. Non-member suppliers
+    /// share a single pooled budget. Local publications and [`Mailbox::install`]
+    /// bypass discovery budgets.
     pub burst: NonZeroUsize,
-    /// Window for replenishing each source's discovery budget.
+    /// Window after which each source's discovery [`Self::burst`] replenishes.
+    ///
+    /// Must be non-zero.
     pub interval: Duration,
-    /// How many new leaves to prepay per lease sync.
+    /// Number of one-time slots prepaid per durable metadata sync.
+    ///
+    /// Larger leases amortize metadata syncs at the cost of skipping more
+    /// unused slots after an unclean crash.
     pub lease: NonZeroUsize,
-    /// Protect this many final positions from data traffic while preparing.
+    /// Trailing slots in each forest reserved exclusively for control traffic.
+    ///
+    /// Must satisfy `control_reserve < E::SLOTS - (lease.min(E::SLOTS) / 4).max(1)`
+    /// so every forest has enough non-reserve capacity to trigger rollover.
     pub control_reserve: usize,
-    /// Interval between attempts at the same source.
+    /// Delay between repeated `GET` attempts to the same peer.
+    ///
+    /// Must be non-zero.
     pub retry: Duration,
 }
 
-const GET: u8 = 0;
-const FOUND: u8 = 1;
-const ANNOUNCE: u8 = 2;
+impl Config {
+    /// Start the next sync while a quarter of the current lease remains.
+    pub(super) fn refill_threshold<E: EpochConfig>(&self) -> usize {
+        (self.lease.get().min(E::SLOTS) / 4).max(1)
+    }
+
+    fn validate<E: EpochConfig>(&self, now: SystemTime) -> Result<(), Error> {
+        if self.partition.is_empty()
+            || self.retry.is_zero()
+            || self.interval.is_zero()
+            || now.checked_add(self.interval).is_none()
+            || now.checked_add(self.retry).is_none()
+            || self.control_reserve >= E::SLOTS.saturating_sub(self.refill_threshold::<E>())
+        {
+            return Err(Error::Config);
+        }
+        Ok(())
+    }
+}
 
 type Reply = oneshot::Sender<Result<(), Error>>;
 type Prepared<E, V> = commonware_utils::channel::mpsc::Receiver<(Manifest<E, V>, Reply)>;
+
 enum Message<P: PublicKey, E: EpochConfig, V: Variant> {
     Ensure(P, Participant, ForestId, Reply),
     Install(Box<Manifest<E, V>>, Reply),
 }
+
 impl<P: PublicKey, E: EpochConfig, V: Variant> UnreliablePolicy for Message<P, E, V> {
     type Overflow = VecDeque<Self>;
+
     fn handle(_: &mut Self::Overflow, _: Self) -> bool {
         false
     }
 }
 
-/// Bounded access to the public archive. Clones have no private signing rights.
+/// Bounded handle for querying and repairing the public manifest archive.
+///
+/// Cloning a mailbox shares access to the public [`Catalog`] and actor inbox
+/// without granting any private signing authority.
 #[derive(Clone)]
 pub struct Mailbox<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVariant> {
     sender: mailbox::UnreliableSender<Message<P, E, V>>,
@@ -83,7 +142,7 @@ pub struct Mailbox<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
 }
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
-    /// The local verifier's authenticated inventory.
+    /// Returns the authenticated public [`Catalog`] maintained by this actor.
     pub const fn catalog(&self) -> &Arc<Catalog<P, E, V>> {
         &self.catalog
     }
@@ -96,8 +155,17 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
         rx.await.map_err(|_| Error::Closed)?
     }
 
-    /// Fetches the exact evidence from the authenticated source of an artifact.
-    /// A timeout is inconclusive. Retry a required object from its next supplier.
+    /// Ensures that `id` (issued by `issuer`) is durably installed in the catalog.
+    ///
+    /// Returns immediately if `(issuer, id)` is already present. Otherwise
+    /// requests the manifest from `source` (the authenticated sender of the
+    /// artifact) within that source's discovery budget.
+    ///
+    /// Returns [`Error::Invalid`] if `issuer` is out of range, [`Error::Busy`]
+    /// if the actor's admission queue is saturated, [`Error::Missing`] if
+    /// `source` fails to supply a valid manifest within the retry budget, or
+    /// [`Error::Closed`] if the actor has stopped. A timeout is inconclusive
+    /// and callers may retry against another supplier.
     pub async fn ensure(&self, source: P, issuer: Participant, id: ForestId) -> Result<(), Error> {
         if self.catalog.contains(issuer, id) {
             return Ok(());
@@ -109,7 +177,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
             .await
     }
 
-    /// Validates and syncs an imported manifest before the caller exposes its object.
+    /// Verifies and durably persists an externally supplied [`Manifest`].
+    ///
+    /// Use this on live nodes instead of [`Catalog::import`] so every visible
+    /// manifest is synced in the public journal before the caller exposes
+    /// dependent objects. Bypasses remote discovery budgets.
     pub async fn install(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
         self.request(|tx| Message::Install(Box::new(manifest), tx))
             .await
@@ -119,6 +191,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
 pub(super) struct Publisher<E: EpochConfig, V: Variant>(
     commonware_utils::channel::mpsc::Sender<(Manifest<E, V>, Reply)>,
 );
+
 impl<E: EpochConfig, V: Variant> Publisher<E, V> {
     pub(super) async fn publish(&self, manifest: Manifest<E, V>) -> Result<(), Error> {
         let (tx, rx) = oneshot::channel();
@@ -130,8 +203,10 @@ impl<E: EpochConfig, V: Variant> Publisher<E, V> {
     }
 }
 
-// Charge the source before a GET. A faulty issuer cannot spend the
-// budget an honest relay needs to supply a certificate from that issuer.
+/// Fixed window limiting new manifest discoveries per source.
+///
+/// Charge the peer supplying the artifact before sending a `GET`. A faulty issuer
+/// cannot exhaust the budget an honest relay needs to serve its manifests.
 #[derive(Clone)]
 struct Budget {
     start: SystemTime,
@@ -159,13 +234,26 @@ struct Pending {
     deadline: SystemTime,
 }
 
-/// Background refresh and evidence service. Use one writer for each private
-/// partition. Protect the partition like the engine journal, including against
-/// rollback, and stop both before transferring exclusive ownership.
+fn encode_manifest_frame<E: EpochConfig, V: Variant>(
+    tag: u8,
+    manifest: &Manifest<E, V>,
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(1 + Manifest::<E, V>::SIZE);
+    tag.write(&mut buf);
+    manifest.write(&mut buf);
+    buf
+}
+
+/// Background manifest-exchange and private-lease service for one epoch.
 ///
-/// Start before the engine. Keep the public archive available for the entire
-/// lifetime of every dependent object. A read-only archive needs only the
-/// authenticated roster, the public partition and the network.
+/// Open with [`Actor::open`], optionally bind local signing authority once via
+/// [`Actor::signer`], and launch with [`Actor::start`] (or [`Actor::start_local`]
+/// for offline sealing). Start before the consensus engine and supervise the
+/// returned [`Handle`]. Stop the engine if the service exits with an error.
+///
+/// Protect the private lease partition like the consensus journal (exclusive
+/// single writer, non-rollback storage). A read-only archive requires only the
+/// authenticated [`Catalog`], public partition and network channel.
 pub struct Actor<
     C: Context,
     P: PublicKey,
@@ -180,6 +268,8 @@ pub struct Actor<
     public: fixed::Journal<C, Manifest<E, V>>,
     writer: Option<Writer<C, E, V>>,
     strategy: T,
+    // Keyed by `(source_peer, forest_id)` so a malicious source cannot
+    // multiply pending fetch entries for the same ID across fake issuers.
     pending: BTreeMap<(P, ForestId), Pending>,
     waiting: usize,
     budgets: Vec<Budget>,
@@ -189,23 +279,22 @@ pub struct Actor<
 impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy, V: Variant>
     Actor<C, P, E, T, V>
 {
-    /// Opens and authenticates retained public material. Call [Self::signer]
-    /// once for a validator, or start directly as an archive.
+    /// Opens the public manifest journal, verifies all retained manifests and
+    /// binds `catalog` exclusively to this actor.
+    ///
+    /// Call [`Self::signer`] once before starting if this node participates as
+    /// a validator, or call [`Self::start`] directly for a read-only archive.
+    ///
+    /// Returns [`Error::Config`] if `config` is invalid or `catalog` is already
+    /// bound or populated, [`Error::Invalid`] if a stored manifest fails
+    /// verification against `catalog`, or [`Error::Journal`] on storage failure.
     pub async fn open(
         context: C,
         config: Config,
         catalog: Arc<Catalog<P, E, V>>,
         strategy: T,
     ) -> Result<(Self, Mailbox<P, E, V>), Error> {
-        if config.partition.is_empty()
-            || config.retry.is_zero()
-            || config.interval.is_zero()
-            || context.current().checked_add(config.interval).is_none()
-            || context.current().checked_add(config.retry).is_none()
-            || config.control_reserve >= E::SLOTS - (config.lease.get().min(E::SLOTS) / 4).max(1)
-        {
-            return Err(Error::Config);
-        }
+        config.validate::<E>(context.current())?;
         catalog.bind()?;
         // Fixed journal recovery can truncate a partial record. Isolate suites
         // before opening it, since their root lists can have different widths.
@@ -228,7 +317,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         let budgets = vec![
             Budget {
                 start: context.current(),
-                used: 0
+                used: 0,
             };
             catalog.members.len() + 1
         ];
@@ -262,8 +351,16 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         ))
     }
 
-    /// Binds the authority to this node's durable cursor. Supply fresh initial
-    /// material only when provisioning a new partition. Reopens require `None`.
+    /// Binds this node's SLH-DSA [`Authority`] to its durable private lease cursor.
+    ///
+    /// Pass `Some(initial)` on first activation (or `None` when recovering an
+    /// active partition or finishing activation after [`Initial::provision`]).
+    /// May be called at most once per actor.
+    ///
+    /// Returns [`Error::Config`] if `authority` is not in the catalog roster,
+    /// [`Error::Fenced`] if the private state is missing, mismatched, already
+    /// active while `Some(initial)` was passed, or if `signer` was already
+    /// called, or [`Error::Storage`] on metadata failure.
     pub async fn signer(
         mut self,
         authority: Authority,
@@ -275,7 +372,7 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         let (writer, session) = Writer::open(
             self.context.child("writer"),
             &self.config,
-            self.mailbox.catalog.clone(),
+            Arc::clone(&self.mailbox.catalog),
             authority,
             initial,
         )
@@ -284,7 +381,12 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         Ok((self, session))
     }
 
-    /// Starts the actor and its supervised private worker on the epoch's refresh channel.
+    /// Starts the public manifest actor and supervised private lease writer.
+    ///
+    /// `network` must be a dedicated authenticated P2P channel sized for
+    /// `1 + Manifest::<E, V>::SIZE` bytes. The returned [`Handle`] resolves to
+    /// `Ok(())` on context shutdown or `Err(_)` on a fatal storage, fencing or
+    /// channel error.
     pub fn start(
         self,
         network: (impl Sender<Name = P>, impl Receiver<Name = P>),
@@ -292,9 +394,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         self.supervise(move |actor, prepared| actor.run(network, prepared))
     }
 
-    /// Reopens the exclusive writer for a stopped epoch without a network.
-    /// This lets a producer complete a fenced seal even when every other
-    /// member has retired. Export any new public proofs with the seal.
+    /// Starts the actor and private lease writer without a network channel.
+    ///
+    /// Use this for offline epoch sealing after the voter has stopped. Local
+    /// rollovers and [`Mailbox::install`] still persist into the public journal,
+    /// while [`Mailbox::ensure`] succeeds only for already-local manifests and
+    /// returns [`Error::Missing`] otherwise. Export any newly generated
+    /// manifests via [`Catalog::export`] alongside the seal.
     pub fn start_local(self) -> Handle<Result<(), Error>> {
         self.supervise(|mut actor, mut prepared| async move {
             loop {
@@ -305,8 +411,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                         reply.send_lossy(Ok(()));
                     },
                     request = actor.inbox.recv() => match request.ok_or(Error::Closed)? {
-                        Message::Ensure(_, _, id, reply) => {
-                            reply.send_lossy(Err(Error::Missing(id)));
+                        Message::Ensure(_, issuer, id, reply) => {
+                            let status = if actor.mailbox.catalog.contains(issuer, id) {
+                                Ok(())
+                            } else {
+                                Err(Error::Missing(id))
+                            };
+                            reply.send_lossy(status);
                         }
                         install => actor = actor.handle(install).await?,
                     },
@@ -345,6 +456,14 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         })
     }
 
+    fn peer_waiting(&self, peer: &P) -> usize {
+        self.pending
+            .iter()
+            .filter(|((p, _), _)| p == peer)
+            .map(|(_, pending)| pending.replies.len())
+            .sum()
+    }
+
     async fn retain(mut self, id: ForestId, manifest: Manifest<E, V>) -> Result<Self, Error> {
         if self.mailbox.catalog.manifest(id).is_none() {
             let (journal, _) = self.public.append(&manifest).await?;
@@ -373,8 +492,9 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 update = prepared.recv() => {
                     let (manifest, reply) = update.ok_or(Error::Closed)?;
                     let id = manifest.id();
-                    self = self.retain(id, manifest.clone()).await?;
-                    sender.send(Recipients::All, (ANNOUNCE, manifest).encode(), false);
+                    let frame = encode_manifest_frame(ANNOUNCE, &manifest);
+                    self = self.retain(id, manifest).await?;
+                    sender.send(Recipients::All, frame, false);
                     reply.send_lossy(Ok(()));
                 },
                 _ = timer => self.retry(&mut sender),
@@ -407,26 +527,24 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 }
             }
             Message::Ensure(peer, issuer, id, reply) => {
-                let members = &self.mailbox.catalog.members;
-                let source = members.position(&peer);
                 if self.mailbox.catalog.contains(issuer, id) {
                     reply.send_lossy(Ok(()));
-                } else if self.waiting >= self.config.capacity.get()
-                    && (source.is_none()
-                        || self
-                            .pending
-                            .iter()
-                            .filter(|((p, _), _)| p == &peer)
-                            .map(|(_, pending)| pending.replies.len())
-                            .sum::<usize>()
-                            >= self.mailbox.parallelism)
+                    return Ok(self);
+                }
+                let members = &self.mailbox.catalog.members;
+                let source = members.position(&peer);
+                if self.waiting >= self.config.capacity.get()
+                    && (source.is_none() || self.peer_waiting(&peer) >= self.mailbox.parallelism)
                 {
                     reply.send_lossy(Err(Error::Busy));
-                } else if self
+                    return Ok(self);
+                }
+                let budget = source.unwrap_or(members.len());
+                if self
                     .previews
                     .get(&issuer)
                     .is_some_and(|(key, _)| *key == id)
-                    && self.budgets[source.unwrap_or(members.len())]
+                    && self.budgets[budget]
                         .reserve(self.context.current(), &self.config)
                         .is_ok()
                 {
@@ -434,12 +552,10 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
                         reply.send_lossy(Ok(()));
-                    } else {
-                        self.queue(peer, issuer, id, reply);
+                        return Ok(self);
                     }
-                } else {
-                    self.queue(peer, issuer, id, reply);
                 }
+                self.queue(peer, issuer, id, reply);
             }
         }
         Ok(self)
@@ -473,11 +589,11 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         match tag {
             GET => {
                 if let Ok(id) = ForestId::decode(bytes)
-                    && let Some(m) = self.mailbox.catalog.manifest(id)
+                    && let Some(manifest) = self.mailbox.catalog.manifest(id)
                 {
                     sender.send(
                         Recipients::One(peer),
-                        (FOUND, m.as_ref().clone()).encode(),
+                        encode_manifest_frame(FOUND, manifest.as_ref()),
                         false,
                     );
                 }
@@ -523,13 +639,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     }
 
     fn complete(&mut self, id: ForestId) {
-        self.pending.retain(|(_, key), p| {
+        self.pending.retain(|(_, key), pending| {
             if *key != id {
                 return true;
             }
-            self.waiting -= p.replies.len();
-            for reply in p.replies.drain(..) {
-                reply.send_lossy(if self.mailbox.catalog.contains(p.issuer, id) {
+            self.waiting -= pending.replies.len();
+            for reply in pending.replies.drain(..) {
+                reply.send_lossy(if self.mailbox.catalog.contains(pending.issuer, id) {
                     Ok(())
                 } else {
                     Err(Error::Invalid)
@@ -541,33 +657,33 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
 
     fn retry(&mut self, sender: &mut impl Sender<Name = P>) {
         let now = self.context.current();
-        self.pending.retain(|(peer, id), p| {
-            if p.deadline > now {
+        let members = &self.mailbox.catalog.members;
+        self.pending.retain(|(peer, id), pending| {
+            if pending.deadline > now {
                 return true;
             }
-            self.waiting -= p.replies.len();
-            p.replies.retain(|tx| !tx.is_closed());
-            if p.replies.is_empty() {
+            self.waiting -= pending.replies.len();
+            pending.replies.retain(|tx| !tx.is_closed());
+            if pending.replies.is_empty() {
                 return false;
             }
-            if p.attempts >= 3 {
-                for reply in p.replies.drain(..) {
+            if pending.attempts >= MAX_FETCH_ATTEMPTS {
+                for reply in pending.replies.drain(..) {
                     reply.send_lossy(Err(Error::Missing(*id)));
                 }
                 return false;
             }
-            self.waiting += p.replies.len();
-            if p.attempts == 0 {
-                let members = &self.mailbox.catalog.members;
+            self.waiting += pending.replies.len();
+            if pending.attempts == 0 {
                 let index = members.position(peer).unwrap_or(members.len());
                 if let Err(next) = self.budgets[index].reserve(now, &self.config) {
-                    p.deadline = next;
+                    pending.deadline = next;
                     return true;
                 }
             }
             sender.send(Recipients::One(peer.clone()), (GET, *id).encode(), true);
-            p.attempts += 1;
-            p.deadline = now.checked_add(self.config.retry).unwrap_or(now);
+            pending.attempts += 1;
+            pending.deadline = now.checked_add(self.config.retry).unwrap_or(now);
             true
         });
     }
