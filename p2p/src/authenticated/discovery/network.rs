@@ -335,7 +335,7 @@ mod tests {
     };
     use commonware_codec::Encode;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer,
+        Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_runtime::{Runner, Supervisor as _, deterministic};
@@ -368,15 +368,18 @@ mod tests {
             let peer = peer_signer.public_key();
             let address = SocketAddr::from(([127, 0, 0, 1], 7000));
             let identity = Identity::new(local.clone())
-                .with(signer.clone(), sake::X25519)
-                .with(PrivateKey::from_seed(2), sake::X25519);
+                .with::<Blake3>(signer.clone(), sake::X25519)
+                .with::<Blake3>(PrivateKey::from_seed(2), sake::X25519);
             let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
                 identity,
                 Duration::from_secs(5),
                 Duration::from_secs(10),
             ));
-            let legacy =
-                upgrader.keyed::<PublicKey, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1);
+            let legacy = upgrader.keyed::<PublicKey, _, Blake3>(
+                sake::X25519,
+                sake::Legacy::V1,
+                cups::Version::V1,
+            );
             let cfg = Config::local(
                 upgrader,
                 prefix,
@@ -462,7 +465,7 @@ mod tests {
             );
             let (network, _oracle) = Network::new(context.child("network"), cfg);
             network.tracker.start();
-            let keyed = SakeCupsSuite::keyed::<PublicKey, _>(
+            let keyed = SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,

@@ -607,6 +607,16 @@ pub fn x86_v4c<N: X86V4C, E: X86V4C>(
         bytes(e, e.u8_gf_mul(e.u8_load(&a), e.u8_load(&b)))
     );
     assert_eq!(
+        bytes(
+            n,
+            n.u8_gf_affine::<0x63>(n.u8_load(&a), n.u8_as_u64(n.u8_load(&b)))
+        ),
+        bytes(
+            e,
+            e.u8_gf_affine::<0x63>(e.u8_load(&a), e.u8_as_u64(e.u8_load(&b)))
+        )
+    );
+    assert_eq!(
         bytes(n, n.u8_shuffle128(n.u8_load(&a), n.u8_load(&b))),
         bytes(e, e.u8_shuffle128(e.u8_load(&a), e.u8_load(&b)))
     );

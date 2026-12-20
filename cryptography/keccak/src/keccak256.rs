@@ -5,14 +5,30 @@ use crate::{
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 use commonware_cryptography::{
-    Hasher, StridedLayout, hash::hash_many_bytes, keccak256::Digest, strided,
+    Hasher, StridedLayout, hash::hash_many_bytes, keccak256::Digest, strided, transcript,
 };
 use commonware_parallel::Strategy;
 use core::num::NonZeroUsize;
+use rand_core::CryptoRng;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// Keccak-256 with the original domain suffix (`0x01`).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, Zeroize)]
 pub struct Keccak256(crate::Hasher);
+
+impl transcript::Hasher for Keccak256 {
+    fn snapshot(&self) -> [u8; 32] {
+        self.0.finalize_keccak256()
+    }
+
+    fn noise(
+        tag: u8,
+        parent: &[u8; 32],
+        [label, length]: [&[u8]; 2],
+    ) -> impl CryptoRng + ZeroizeOnDrop + Send + Sync + use<> {
+        crate::sha3_256::noise(&[&[tag], parent, label, length])
+    }
+}
 
 impl Hasher for Keccak256 {
     type Digest = Digest;

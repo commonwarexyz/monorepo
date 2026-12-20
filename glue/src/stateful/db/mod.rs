@@ -112,7 +112,7 @@ use commonware_consensus::{
 };
 use commonware_cryptography::{Digest, Digested, Digestible};
 use commonware_macros::select;
-use commonware_runtime::{Error as RuntimeError, Handle, Metrics, Spawner};
+use commonware_runtime::{Handle, Metrics, Spawner};
 use commonware_utils::{
     NZUsize,
     channel::{fallible::AsyncFallibleExt, mpsc, oneshot, ring},
@@ -375,7 +375,7 @@ impl Barrier {
                 match handle.poll_sync(cx) {
                     Poll::Pending => return true,
                     Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(RuntimeError::Closed | RuntimeError::Aborted)) => {
+                    Poll::Ready(Err(err)) if err.is_closed_or_aborted() => {
                         debug!(
                             db_type = *db_type,
                             "runtime shutdown before database sync completed"

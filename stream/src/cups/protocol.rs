@@ -1,11 +1,11 @@
 use crate::{
-    Admission, Handshake, Upgrader,
+    Admission, Handshake, Secret, Upgrader,
     utils::codec::{Error as FrameError, recv_frame, validate_frame_len},
 };
 use commonware_codec::{
     Copying, DecodeExt, Encode, EncodeSize, FixedSize, Mode, Write, mode, modes, varint::UInt,
 };
-use commonware_cryptography::{Cipher, transcript::Transcript};
+use commonware_cryptography::Cipher;
 use commonware_macros::boxed;
 use commonware_runtime::{
     BufMut, Clock, Error as RuntimeError, IoBuf, IoBufMut, IoBufs, Sink, Stream,
@@ -155,7 +155,7 @@ impl From<Version> for Mode {
 /// can be changed, so the handshake suite of one entry never runs the records of another.
 ///
 /// ```
-/// use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// use std::time::Duration;
 ///
@@ -163,12 +163,13 @@ impl From<Version> for Mode {
 /// let key = signer.public_key();
 /// let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 ///     sake::Sake::new(
-///         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+///         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 ///         Duration::from_secs(5),
 ///         Duration::from_secs(10),
 ///     ),
 /// );
-/// let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+///     upgrader.named(sake::X25519, 1, cups::Version::V1);
 /// let suite = entry.suite(&key);
 /// assert_eq!(suite.version(), cups::Version::V1);
 /// assert_eq!(suite.handshake().scheme(), Some(1));
@@ -177,7 +178,7 @@ impl From<Version> for Mode {
 /// The record version of a suite cannot be set:
 ///
 /// ```compile_fail,E0616
-/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -185,12 +186,13 @@ impl From<Version> for Mode {
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 /// #     sake::Sake::new(
-/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
 /// #     ),
 /// # );
-/// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// # let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+/// #     upgrader.named(sake::X25519, 1, cups::Version::V1);
 /// let mut suite = entry.suite(&key);
 /// suite.version = cups::Version::V0;
 /// ```
@@ -198,7 +200,7 @@ impl From<Version> for Mode {
 /// A suite cannot be built from the parts of another:
 ///
 /// ```compile_fail,E0451
-/// # use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+/// # use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 /// # use commonware_stream::{Entry as _, SakeCups, cups, sake};
 /// # use std::time::Duration;
 /// #
@@ -206,12 +208,13 @@ impl From<Version> for Mode {
 /// # let key = signer.public_key();
 /// # let upgrader: SakeCups<ed25519::PublicKey, ChaCha20Poly1305> = SakeCups::new(
 /// #     sake::Sake::new(
-/// #         sake::Identity::new(key.clone()).with(signer, sake::X25519),
+/// #         sake::Identity::new(key.clone()).with::<Blake3>(signer, sake::X25519),
 /// #         Duration::from_secs(5),
 /// #         Duration::from_secs(10),
 /// #     ),
 /// # );
-/// # let entry = upgrader.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+/// # let entry: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+/// #     upgrader.named(sake::X25519, 1, cups::Version::V1);
 /// let suite = entry.suite(&key);
 /// let _ = cups::Suite {
 ///     handshake: suite.handshake().clone(),
@@ -315,11 +318,10 @@ impl<H, C> Cups<H, C> {
 }
 
 impl<H, C: Cipher> Cups<H, C> {
-    /// Derives listener-to-dialer and dialer-to-listener ciphers from the secret transcript.
-    fn ciphers(mut transcript: Transcript, version: Version) -> (C, C) {
+    /// Derives both traffic keys with the hasher of the confirmed handshake.
+    fn ciphers(mut transcript: Secret, version: Version) -> (C, C) {
         if let Some(modes) = modes![version] {
-            transcript = transcript.fork(CUPS_NAMESPACE);
-            transcript.commit(modes.encode());
+            transcript = transcript.fork_and_commit(CUPS_NAMESPACE, &modes.encode());
         }
         (
             C::random(transcript.noise(LABEL_CIPHER_L2D)),
@@ -755,11 +757,15 @@ impl<C: Cipher, I: Stream> Receiver<C, I> {
 #[cfg(test)]
 mod test {
     use super::*;
-    use commonware_cryptography::{ChaCha20Poly1305, transcript::Version as TranscriptVersion};
+    use commonware_cryptography::{
+        Blake3, ChaCha20Poly1305, Keccak256, Sha3_256,
+        transcript::{Hasher, Transcript, Version as TranscriptVersion},
+    };
     use commonware_math::algebra::Random;
     use commonware_runtime::{Runner as _, Supervisor as _, deterministic, mocks};
     use commonware_utils::TestRng;
     use futures::FutureExt as _;
+    use rstest::rstest;
 
     /// Message limit, in bytes, of the test senders and receivers.
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
@@ -775,9 +781,9 @@ mod test {
     struct TestHandshake(Option<TranscriptVersion>);
 
     impl TestHandshake {
-        fn transcript(&self, namespace: &[u8]) -> Result<Transcript, std::io::Error> {
+        fn transcript<H: Hasher>(&self, namespace: &[u8]) -> Result<Transcript<H>, std::io::Error> {
             let framing = self.0.ok_or_else(|| std::io::Error::other("rejected"))?;
-            let mut transcript = Transcript::new(namespace, framing);
+            let mut transcript = Transcript::<H>::new(namespace, framing);
             transcript.commit(b"test shared secret".as_slice());
             Ok(transcript)
         }
@@ -803,14 +809,14 @@ mod test {
             _own: Option<()>,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<((), Transcript), Self::Error>
+        ) -> Result<((), Secret), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
             O: Sink,
         {
             assert_eq!(namespace, b"application");
-            Ok(((), self.transcript(namespace)?))
+            Ok(((), self.transcript::<Blake3>(namespace)?.into()))
         }
 
         async fn listen<E, I, O, B, F, T>(
@@ -820,7 +826,7 @@ mod test {
             bouncer: B,
             _stream: &mut I,
             _sink: &mut O,
-        ) -> Result<(Self::Name, Self::Suite, T, Self::Suite, Transcript), Self::Error>
+        ) -> Result<(Self::Name, Self::Suite, T, Self::Suite, Secret), Self::Error>
         where
             E: Clock + CryptoRng,
             I: Stream,
@@ -835,45 +841,57 @@ mod test {
                 return Err(std::io::Error::other("rejected"));
             }
             let (((), value), _) = accepted.swap_remove(0);
-            Ok(((), (), value, (), self.transcript(namespace)?))
+            Ok((
+                (),
+                (),
+                value,
+                (),
+                self.transcript::<Blake3>(namespace)?.into(),
+            ))
         }
     }
 
-    /// Pins the CUPS fork, canonical mode, and directional cipher derivation under both framings.
-    #[test]
-    fn test_cipher_derivation() {
-        for framing in [TranscriptVersion::V0, TranscriptVersion::V1] {
-            for version in [Version::V0, Version::V1] {
-                // Derive the traffic ciphers through the CUPS setup path.
-                let transcript = TestHandshake(Some(framing))
-                    .transcript(b"application")
-                    .unwrap();
-                let (actual_l2d, actual_d2l) = TestCups::ciphers(transcript, version);
+    /// Pins the CUPS fork, canonical mode and both directional keys for each hasher.
+    #[rstest]
+    // BLAKE3 expands each key with its native output reader.
+    #[case::blake3(PhantomData::<Blake3>)]
+    // Keccak-256 supplies the parent summary for SHAKE256.
+    #[case::keccak256(PhantomData::<Keccak256>)]
+    // SHA3-256 changes the parent summary while keeping the same expander.
+    #[case::sha3_256(PhantomData::<Sha3_256>)]
+    fn test_cipher_derivation<H: Hasher>(
+        #[case] _hasher: PhantomData<H>,
+        #[values(TranscriptVersion::V0, TranscriptVersion::V1)] framing: TranscriptVersion,
+        #[values(Version::V0, Version::V1)] version: Version,
+    ) {
+        // Derive the traffic ciphers through the CUPS setup path.
+        let transcript = TestHandshake(Some(framing))
+            .transcript::<H>(b"application")
+            .unwrap();
+        let (actual_l2d, actual_d2l) = TestCups::ciphers(transcript.into(), version);
 
-                // Build an oracle from the specified namespace, mode, and direction labels.
-                let mut expected = TestHandshake(Some(framing))
-                    .transcript(b"application")
-                    .unwrap();
-                if version == Version::V1 {
-                    expected = expected.fork(b"_COMMONWARE_STREAM_CUPS");
-                    expected.commit(&[1][..]);
-                }
-                let expected_l2d = RecordCipher::random(expected.noise(b"cipher_l2d"));
-                let expected_d2l = RecordCipher::random(expected.noise(b"cipher_d2l"));
+        // Build an oracle from the specified namespace, mode, and direction labels.
+        let mut expected = TestHandshake(Some(framing))
+            .transcript::<H>(b"application")
+            .unwrap();
+        if version == Version::V1 {
+            expected = expected.fork(b"_COMMONWARE_STREAM_CUPS");
+            expected.commit(&[1][..]);
+        }
+        let expected_l2d = RecordCipher::random(expected.noise(b"cipher_l2d"));
+        let expected_d2l = RecordCipher::random(expected.noise(b"cipher_d2l"));
 
-                // Each directional key must produce the oracle's ciphertext and authentication tag.
-                for (actual, expected) in [(actual_l2d, expected_l2d), (actual_d2l, expected_d2l)] {
-                    let mut actual = Some(actual);
-                    let mut expected = Some(expected);
-                    let mut a = b"oracle".to_vec();
-                    let mut b = a.clone();
-                    assert_eq!(
-                        seal(&mut actual, &mut a).unwrap(),
-                        seal(&mut expected, &mut b).unwrap()
-                    );
-                    assert_eq!(a, b);
-                }
-            }
+        // Each directional key must produce the oracle's ciphertext and authentication tag.
+        for (actual, expected) in [(actual_l2d, expected_l2d), (actual_d2l, expected_d2l)] {
+            let mut actual = Some(actual);
+            let mut expected = Some(expected);
+            let mut a = b"oracle".to_vec();
+            let mut b = a.clone();
+            assert_eq!(
+                seal(&mut actual, &mut a).unwrap(),
+                seal(&mut expected, &mut b).unwrap()
+            );
+            assert_eq!(a, b);
         }
     }
 
