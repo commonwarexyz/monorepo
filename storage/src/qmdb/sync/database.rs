@@ -10,7 +10,7 @@ use crate::{
     },
     translator::Translator,
 };
-use commonware_codec::{Encode, EncodeShared};
+use commonware_codec::Encode;
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{non_empty_range, range::NonEmptyRange};
@@ -216,7 +216,7 @@ pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
     target: &Target<F, H::Digest>,
-    journal: &impl Contiguous<Item: EncodeShared + Committable<F>>,
+    journal: &impl Contiguous<Item: Committable<F>>,
 ) -> Result<Option<Vec<H::Digest>>, Error<F>>
 where
     F: Family,
