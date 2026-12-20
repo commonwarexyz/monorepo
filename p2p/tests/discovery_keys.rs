@@ -25,7 +25,7 @@
 #[path = "common/logged.rs"]
 mod logged;
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_macros::{select, test_traced};
 use commonware_p2p::{
@@ -109,10 +109,18 @@ enum Entry {
 fn suite(entry: Entry, seed: u64) -> Suite {
     let public = key(seed).public_key();
     match entry {
-        Entry::X(scheme) => Suite::named(public, sake::X25519, scheme, cups::Version::V1),
-        Entry::M(scheme) => Suite::named(public, MlKem768, scheme, cups::Version::V1),
-        Entry::V0 => Suite::keyed::<Name, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0),
-        Entry::V1 => Suite::keyed::<Name, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1),
+        Entry::X(scheme) => {
+            Suite::named::<_, _, Blake3>(public, sake::X25519, scheme, cups::Version::V1)
+        }
+        Entry::M(scheme) => {
+            Suite::named::<_, _, Blake3>(public, MlKem768, scheme, cups::Version::V1)
+        }
+        Entry::V0 => {
+            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+        }
+        Entry::V1 => {
+            Suite::keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+        }
     }
 }
 
@@ -160,8 +168,8 @@ fn handshake(name: Name, keys: &[(Kem, u64)]) -> Handshake {
     let mut identity = Identity::new(name);
     for &(kem, seed) in keys {
         identity = match kem {
-            Kem::X25519 => identity.with(key(seed), sake::X25519),
-            Kem::MlKem768 => identity.with(key(seed), MlKem768),
+            Kem::X25519 => identity.with::<Blake3>(key(seed), sake::X25519),
+            Kem::MlKem768 => identity.with::<Blake3>(key(seed), MlKem768),
         };
     }
     Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
@@ -370,25 +378,25 @@ impl Net {
             Entry::X(scheme) => oracle.track(
                 index,
                 handshake
-                    .named::<Name, _>(sake::X25519, scheme, cups::Version::V1)
+                    .named::<Name, _, Blake3>(sake::X25519, scheme, cups::Version::V1)
                     .peers(TrackedPeers::new(keys(&primary), keys(&secondary))),
             ),
             Entry::M(scheme) => oracle.track(
                 index,
                 handshake
-                    .named::<Name, _>(MlKem768, scheme, cups::Version::V1)
+                    .named::<Name, _, Blake3>(MlKem768, scheme, cups::Version::V1)
                     .peers(TrackedPeers::new(keys(&primary), keys(&secondary))),
             ),
             Entry::V0 => oracle.track(
                 index,
                 handshake
-                    .keyed::<Name, _>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
+                    .keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V0, cups::Version::V0)
                     .peers(TrackedPeers::new(names(&primary), names(&secondary))),
             ),
             Entry::V1 => oracle.track(
                 index,
                 handshake
-                    .keyed::<Name, _>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
+                    .keyed::<Name, _, Blake3>(sake::X25519, sake::Legacy::V1, cups::Version::V1)
                     .peers(TrackedPeers::new(names(&primary), names(&secondary))),
             ),
         };

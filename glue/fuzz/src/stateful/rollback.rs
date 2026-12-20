@@ -409,6 +409,7 @@ const fn view_of(routing: Routing) -> Option<View> {
 fn reaches_beyond(intended: &Recipients<PublicKey>, to: &PublicKey) -> bool {
     match intended {
         Recipients::All => true,
+        Recipients::AllBut(_) => true,
         Recipients::Some(peers) => peers.iter().any(|peer| peer != to),
         Recipients::One(peer) => peer != to,
     }
@@ -1023,6 +1024,7 @@ mod tests {
     fn shape(recipients: &Recipients<PublicKey>) -> (u8, Vec<PublicKey>) {
         match recipients {
             Recipients::All => (0, Vec::new()),
+            Recipients::AllBut(excluded) => (3, vec![excluded.clone()]),
             Recipients::Some(peers) => (1, peers.clone()),
             Recipients::One(peer) => (2, vec![peer.clone()]),
         }

@@ -481,7 +481,7 @@ fn run(plan: Plan) {
     runner.start(|mut context| async move {
         assert_eq!(Digest::SIZE, DIGEST_LEN);
         assert_eq!(EMPTY.0, [0; DIGEST_LEN]);
-        assert!(format!("{:?}", Keccak256::default()).starts_with("Keccak256 { hasher: "));
+        assert!(format!("{:?}", Keccak256::default()).starts_with("Keccak256("));
 
         let mut digests = Vec::new();
         for op in ops {

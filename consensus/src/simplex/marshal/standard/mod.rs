@@ -6683,6 +6683,49 @@ mod tests {
     #[case::inline(PhantomData::<InlineHarness>)]
     #[case::deferred(PhantomData::<DeferredHarness>)]
     #[test_traced("WARN")]
+    fn test_standard_shutdown_during_floor_cache_sync<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+    ) {
+        harness::shutdown_during_floor_cache_sync::<H>();
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_shutdown_during_blocking_sync<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(
+            harness::SyncPoint::Progress,
+            harness::SyncPoint::FloorMetadata,
+            harness::SyncPoint::PeerBlock
+        )]
+        point: harness::SyncPoint,
+        #[values(
+            commonware_runtime::Error::Closed,
+            commonware_runtime::Error::Aborted,
+            commonware_runtime::Error::WriteFailed
+        )]
+        error: commonware_runtime::Error,
+    ) {
+        harness::shutdown_during_blocking_sync::<H>(point, error);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
+    fn test_standard_shutdown_observes_archive_failure<H: TestHarness>(
+        #[case] _harness: PhantomData<H>,
+        #[values(false, true)] failed: bool,
+    ) {
+        harness::shutdown_observes_archive_failure::<H>(failed);
+    }
+
+    #[rstest]
+    #[case::inline(PhantomData::<InlineHarness>)]
+    #[case::deferred(PhantomData::<DeferredHarness>)]
+    #[test_traced("WARN")]
     fn test_standard_late_notarized_reply_reuses_verified_block<H: TestHarness>(
         #[case] _harness: PhantomData<H>,
     ) {

@@ -407,6 +407,12 @@ impl CheckedSender for MockCheckedSender {
     fn recipients(&self) -> Vec<Self::Name> {
         match &self.recipients {
             Recipients::All => self.peers.iter().cloned().collect(),
+            Recipients::AllBut(excluded) => self
+                .peers
+                .iter()
+                .filter(|peer| *peer != excluded)
+                .cloned()
+                .collect(),
             Recipients::One(peer) => vec![peer.clone()],
             Recipients::Some(peers) => peers.clone(),
         }
@@ -496,6 +502,11 @@ fn model_recipients(
 ) -> Vec<PublicKey> {
     match recipients {
         Recipients::All => peers.to_vec(),
+        Recipients::AllBut(excluded) => peers
+            .iter()
+            .filter(|peer| *peer != excluded)
+            .cloned()
+            .collect(),
         Recipients::One(peer) => vec![peer.clone()],
         Recipients::Some(peers) => peers.clone(),
     }

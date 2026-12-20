@@ -13,7 +13,7 @@
 
 use arbitrary::{Arbitrary, Unstructured};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _, ed25519, secp256r1::standard as secp256r1,
+    Blake3, ChaCha20Poly1305, Signer as _, ed25519, secp256r1::standard as secp256r1,
 };
 use commonware_runtime::{
     Clock as _, Runner as _, Sink as _, Spawner as _, Stream as _, Supervisor as _, deterministic,
@@ -352,12 +352,12 @@ fn upgrader(owner: Owner, name: Name, held: Held) -> Handshake {
     let mut identity = Identity::new(name);
     for index in 0..KEYS {
         if held.has(Config::Ed25519, index) {
-            identity = identity.with(ed25519_signer(owner, index), X25519);
+            identity = identity.with::<Blake3>(ed25519_signer(owner, index), X25519);
         }
     }
     for index in 0..KEYS {
         if held.has(Config::Secp256r1, index) {
-            identity = identity.with(secp256r1_signer(owner, index), X25519);
+            identity = identity.with::<Blake3>(secp256r1_signer(owner, index), X25519);
         }
     }
     Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
@@ -388,16 +388,16 @@ impl Registry {
                     1
                 };
                 self.0
-                    .named::<ed25519::PublicKey, _>(X25519, scheme, records)
+                    .named::<ed25519::PublicKey, _, Blake3>(X25519, scheme, records)
                     .suite(&ed25519_signer(owner, index).public_key())
             }
             Protocol::Secp256r1Scheme2 => self
                 .0
-                .named::<secp256r1::PublicKey, _>(X25519, 2, records)
+                .named::<secp256r1::PublicKey, _, Blake3>(X25519, 2, records)
                 .suite(&secp256r1_signer(owner, index).public_key()),
             Protocol::KeyedV0 | Protocol::KeyedV1 => self
                 .0
-                .keyed::<ed25519::PublicKey, _>(
+                .keyed::<ed25519::PublicKey, _, Blake3>(
                     X25519,
                     protocol.legacy().expect("keyed protocol"),
                     records,

@@ -1396,6 +1396,12 @@ mod tests {
         ) -> Result<Self::Checked<'_>, SystemTime> {
             let requested = match recipients {
                 Recipients::All => self.participants.clone(),
+                Recipients::AllBut(excluded) => self
+                    .participants
+                    .iter()
+                    .filter(|peer| *peer != &excluded)
+                    .cloned()
+                    .collect(),
                 Recipients::Some(peers) => peers,
                 Recipients::One(peer) => vec![peer],
             };

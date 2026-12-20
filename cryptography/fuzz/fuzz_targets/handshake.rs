@@ -4,7 +4,7 @@ use arbitrary::Arbitrary;
 use bytes::Bytes;
 use commonware_codec::{Copying, DecodeExt, Encode, Read, Write as _};
 use commonware_cryptography::{
-    Signer,
+    Blake3, Signer,
     ed25519::{PrivateKey, Signature as Ed25519Signature},
     handshake::sake::{
         Ack, Context, Error, Names, Syn, SynAck, Version, X25519, dial_end, dial_start, listen_end,
@@ -397,7 +397,7 @@ fn chosen_secp256r1_key(input: &FuzzInput) {
     let ephemeral_bytes = *x25519_dalek::PublicKey::from(&ephemeral).as_bytes();
 
     let mut transcript =
-        Transcript::new(NAMESPACE, transcript::Version::V1).fork(SAKE_V1_NAMESPACE);
+        Transcript::<Blake3>::new(NAMESPACE, transcript::Version::V1).fork(SAKE_V1_NAMESPACE);
     transcript
         .commit(SAKE_V1_MODES.as_slice())
         .commit(CHOSEN_KEY_TIME.encode())

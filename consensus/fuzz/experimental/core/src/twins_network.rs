@@ -41,6 +41,9 @@ pub fn within_mask<P: commonware_utils::Array>(
 ) -> Recipients<P> {
     match intended {
         Recipients::All => Recipients::Some(mask),
+        Recipients::AllBut(excluded) => {
+            Recipients::Some(mask.into_iter().filter(|peer| peer != excluded).collect())
+        }
         Recipients::Some(peers) => Recipients::Some(
             peers
                 .iter()
@@ -130,6 +133,13 @@ pub(crate) fn recording_vote_forwarder<P: simplex::Simplex, D: Digest>(
             };
             let recipients = match forwarded {
                 Recipients::All => indices(participants.as_ref()),
+                Recipients::AllBut(excluded) => indices(
+                    &participants
+                        .iter()
+                        .filter(|peer| *peer != excluded)
+                        .cloned()
+                        .collect::<Vec<_>>(),
+                ),
                 Recipients::Some(peers) => indices(peers),
                 Recipients::One(peer) => indices(std::slice::from_ref(peer)),
             };
@@ -264,7 +274,7 @@ mod tests {
         let peers = |recipients| match recipients {
             Recipients::Some(peers) => peers,
             Recipients::One(peer) => vec![peer],
-            Recipients::All => panic!("a broadcast must become the mask"),
+            Recipients::All | Recipients::AllBut(_) => panic!("a broadcast must become the mask"),
         };
 
         assert_eq!(peers(within_mask(&Recipients::All, mask.clone())), mask);

@@ -12,6 +12,7 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
   epochs          0 .. A-1      A .. B-1      B .. C-1      C .. D-1      D ..
   handshake       SAKE V0       SAKE V2 (0)   SAKE V2 (1)   SAKE V2 (1)   SAKE V2 (2)
   key exchange    X25519        ML-KEM-768    ML-KEM-768    ML-KEM-768    ML-KEM-1024
+  transcript      BLAKE3        SHA3-256      SHA3-256      SHA3-256      SHA3-256
   handshake key   Ed25519       ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
   records         CUPS V0       CUPS V1       CUPS V1       CUPS V1       CUPS V1
   certificates    BLS12-381     ML-DSA-65     FN-DSA-512    FN-DSA-512'   FN-DSA-512'
@@ -21,13 +22,16 @@ ML-KEM-1024. The chain keeps finalizing through all five eras:
 ```
 
 `FN-DSA-512'` is a second FN-DSA-512 key of each node. The number after `SAKE V2` is the scheme
-byte. It names an entry of the network's protocol registry: a key type, a key exchange, and a
-record protocol. It does not name a key. Each boundary changes something else:
+byte. Each byte identifies a key type, key exchange, transcript hasher and record protocol.
+The classical suite keeps BLAKE3 while the V2 suites use SHA3-256 for the two public key
+hashes and the signed handshake transcript. CUPS derives both traffic keys from that same
+transcript, using SHAKE256 for the V2 suites. A node can serve both kinds of connection
+while it tracks peer sets on either side of epoch `A`.
 
 ```text
   at   changes                                                     stays
   A    entry, key, records, certificate scheme and keys, marshal,  names
-       hash of blocks and of the leader order
+       transcript hasher, hash of blocks and of the leader order
   B    entry (key type, scheme byte), key, certificate scheme      key exchange, records, marshal
   C    key of every node, for handshakes and certificates          entry and its scheme byte
   D    entry (key exchange, scheme byte)                           keys, records, certificates

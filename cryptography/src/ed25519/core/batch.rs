@@ -38,7 +38,10 @@
 //! [ZIP215]: https://github.com/zcash/zips/blob/master/zip-0215.rst
 
 use super::{Error, Signature, VerificationKey, VerificationKeyBytes};
-use crate::transcript::{Summary, Transcript, Version};
+use crate::{
+    Blake3,
+    transcript::{Summary, Transcript, Version},
+};
 use ahash::RandomState;
 #[cfg(not(feature = "std"))]
 use alloc::{vec, vec::Vec};
@@ -168,7 +171,7 @@ fn verify_shard<'a>(
 ) -> Result<(), Error> {
     // Each batch commits its ordinal, so batches of one call draw distinct
     // randomizers from the shared seed.
-    let mut rng = Transcript::resume(seed, Version::V1)
+    let mut rng = Transcript::<Blake3>::resume(seed, Version::V1)
         .commit(batch.encode())
         .noise(NOISE_BATCH_VERIFY);
 
