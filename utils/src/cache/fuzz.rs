@@ -97,6 +97,11 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
             .find_slot(key)
             .map(|slot| (cache.topology[slot].location(), cache.bits(slot)))
     };
+    let occupants = |cache: &Cache<u8, u16>| {
+        (0..capacity)
+            .map(|slot| cache.key_at(slot).copied())
+            .collect::<Vec<_>>()
+    };
     // An entry expected soon sits in Main. A Main resident keeps its replacement state, a Small
     // resident enters Main with none, and a missing key is admitted marked, so its first request
     // records no use.
@@ -204,13 +209,30 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 assert!(cache.len() <= usize::from(key).min(capacity));
             }
             Op::Expect(key) => {
-                let (present, len) = (cache.contains(&key), cache.len());
-                let value = cache.peek(&key).copied();
                 let before = placement(&cache, &key);
-                assert_eq!(cache.expect(&key), present);
-                assert_eq!(cache.len(), len);
-                assert_eq!(cache.peek(&key).copied(), value);
-                if present {
+                let slots = occupants(&cache);
+                let mut small = cache.small_order();
+                let admissions = cache.small.admissions;
+                if let Some(i) = small.iter().position(|&slot| slots[slot] == Some(key)) {
+                    if cache.main.len == cache.main.capacity {
+                        // The first unreferenced key, or the hand after a full sweep,
+                        // replaces the promoted key at the same position in Small.
+                        let main = cache.main_order();
+                        small[i] = main
+                            .iter()
+                            .copied()
+                            .find(|&slot| cache.bits(slot) & REFERENCED == 0)
+                            .unwrap_or(main[0]);
+                    } else {
+                        small.remove(i);
+                    }
+                }
+
+                assert_eq!(cache.expect(&key), before.is_some());
+                assert_eq!(occupants(&cache), slots);
+                assert_eq!(cache.small_order(), small);
+                assert_eq!(cache.small.admissions, admissions);
+                if before.is_some() {
                     check_expected(&cache, &key, before);
                 }
             }
@@ -257,12 +279,11 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 assert_eq!(cache.peek(&key).copied(), Some(value));
             }
             Op::ExpectOnce(key) => {
-                let (before, small, len) =
-                    (placement(&cache, &key), cache.small_order(), cache.len());
-                let value = cache.peek(&key).copied();
+                let before = placement(&cache, &key);
+                let small = cache.small_order();
+                let slots = occupants(&cache);
                 assert_eq!(cache.expect_once(&key), before.is_some());
-                assert_eq!(cache.len(), len);
-                assert_eq!(cache.peek(&key).copied(), value);
+                assert_eq!(occupants(&cache), slots);
 
                 // Expecting a resident once changes neither its partition nor Small's order, and of
                 // its replacement state sets only the expected marker of an unreferenced Main

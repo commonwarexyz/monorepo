@@ -2764,15 +2764,29 @@ mod tests {
             // One page in each of three blobs fits the budget of `prefetch` but not that of
             // `prefetch_dense`, half of Small's 5 pages, which the three blobs share.
             let firsts = [0, 100, 200];
+            let prefetched = || counter(&context.encode(), "prefetched_pages");
+            cache.clear();
+            let before = prefetched();
+            journal.prefetch(&firsts).await;
+            assert_eq!(prefetched() - before, 3);
+            cache.clear();
+            let before = prefetched();
+            journal.prefetch_dense(&firsts).await;
+            assert_eq!(prefetched() - before, 2);
+
+            // The snapshot has the same dense budget. Its ordinary prefetch can
+            // then fill the one remaining page, visible through the live journal.
             let (journal, snapshot) = journal.snapshot().await.unwrap();
             cache.clear();
-            let before = counter(&context.encode(), "prefetched_pages");
-            snapshot.prefetch(&firsts).await;
-            assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 3);
-            cache.clear();
-            let before = counter(&context.encode(), "prefetched_pages");
+            let before = prefetched();
             snapshot.prefetch_dense(&firsts).await;
-            assert_eq!(counter(&context.encode(), "prefetched_pages") - before, 2);
+            assert_eq!(prefetched() - before, 2);
+            snapshot.prefetch(&firsts).await;
+            assert_eq!(prefetched() - before, 3);
+            assert_eq!(
+                journal.try_read_many_sync(&firsts),
+                firsts.map(|p| Some(test_digest(p)))
+            );
             drop(snapshot);
 
             journal.destroy().await.unwrap();

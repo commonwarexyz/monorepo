@@ -3652,6 +3652,21 @@ mod tests {
                 );
             }
 
+            // With both frames less than one offset page from the end there is
+            // no interior probe. Cached offsets still let us skip the large frame.
+            cache.clear();
+            let nearby = [81, 86];
+            snapshot.offsets.read_many(&[81, 82, 86, 87]).await.unwrap();
+            snapshot.prefetch_dense(&nearby).await;
+            assert!(snapshot.offsets.try_read_sync(84).is_some());
+            assert!(snapshot.try_read_sync(84).is_none());
+            assert!(
+                snapshot
+                    .try_read_many_sync(&nearby)
+                    .iter()
+                    .all(Option::is_some)
+            );
+
             // Two dense clusters with an unused offset page between them. Warm neither
             // that page nor the corresponding frames.
             cache.clear();
@@ -3684,6 +3699,36 @@ mod tests {
             recordings.clear();
             pending.await;
             assert_eq!(calls(), 2);
+            journal.destroy().await.unwrap();
+        });
+    }
+
+    #[test_traced]
+    fn test_variable_dense_prefetch_bounds_cold_offset_scratch() {
+        deterministic::Runner::default().start(|context| async move {
+            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
+            let cfg = Config {
+                page_cache: cache.clone(),
+                ..initialization_cfg("cold-offset-scratch", 32)
+            };
+            let items = vec![FixedBytes::new([1; 32]); 32];
+            let journal = Journal::<_, FixedBytes<32>>::init(context.child("journal"), cfg)
+                .await
+                .unwrap();
+            let (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            cache.clear();
+
+            // Both spans fit in the first offset page. Including the successor,
+            // two positions can justify four offsets of scratch, but not five.
+            let view = snapshot.data.immutable(0).unwrap();
+            assert!(
+                snapshot
+                    .prefetch_cold_span(&[0, 2], view.clone(), false)
+                    .is_some()
+            );
+            assert!(snapshot.prefetch_cold_span(&[0, 3], view, false).is_none());
+            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }

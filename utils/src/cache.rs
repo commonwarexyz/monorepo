@@ -447,6 +447,8 @@ impl<K: Hash + Eq, V> Cache<K, V> {
     /// A Small resident moves to Main. If Main is full, the resident selected by its hand
     /// takes the vacated position in Small, with its remaining probation. Both keep their
     /// slots. Marking a resident neither evicts another key nor ages Small's other entries.
+    /// A promotion can spend other Main entries' second chances. A later promotion
+    /// can move the just-promoted key back to Small, even before its next request.
     pub fn expect(&mut self, key: &K) -> bool {
         let Some(slot) = self.find_slot(key) else {
             return false;
@@ -780,8 +782,8 @@ impl<K: Hash + Eq, V> Cache<K, V> {
             Location::Main => self.main.unlink(&mut self.topology, slot),
             Location::Small if expectation == Expectation::Once => return,
             Location::Small if self.main.len == self.main.capacity => {
-                // Keep both keys in their slots. Putting the victim at Small's head would
-                // age the other residents and could evict a page just warmed for one read.
+                // Reuse the vacated position. Inserting at Small's head would age
+                // the other residents and shorten their probation.
                 let victim = self.main.select(&self.slots, &self.topology);
                 self.main.unlink(&mut self.topology, victim);
                 self.small.replace(&mut self.topology, slot, victim);
@@ -1683,7 +1685,7 @@ mod tests {
         assert!(!cache.is_referenced(&50));
         assert!(!cache.is_referenced(&5000));
 
-        // Only a single-use warm can also skip an unreferenced Small entry.
+        // Only expect_once leaves an unreferenced Small entry in place.
         assert!(cache.can_skip_expect_once(&15));
         assert!(!cache.can_skip_expect_once(&50));
         assert!(!cache.can_skip_expect_once(&5000));
@@ -1799,16 +1801,43 @@ mod tests {
             cache.put(key, key);
         }
 
-        // Two single-use admissions fit in Small. Between them, a key warm promotes
-        // an older resident. It should not advance the first warm toward eviction.
+        // Promoting the older key must preserve both the position and the age of key 20.
         cache.put(20, 20);
         assert!(cache.expect_once(&20));
+        assert_eq!(cache.small_keys(), [20, 1]);
+        let admissions = cache.small.admissions;
         assert!(cache.expect(&1));
+        assert_eq!(cache.small_keys(), [20, 2]);
+        assert_eq!(cache.small.admissions, admissions);
         cache.put(21, 21);
+        assert_eq!(cache.small_keys(), [21, 20]);
         assert!(cache.expect_once(&21));
         for key in [1, 20, 21] {
             assert_eq!(cache.peek(&key), Some(&key), "lost key {key}");
         }
+        cache.check_invariants();
+    }
+
+    #[test]
+    fn test_expect_can_demote_the_previous_promotion() {
+        let mut cache = Cache::new(NZUsize!(5));
+        for key in 0..5 {
+            cache.put(key, key);
+        }
+        for key in 2..5 {
+            assert_eq!(cache.get(&key), Some(&key));
+        }
+
+        assert!(cache.expect(&0));
+        assert_eq!(cache.small_keys(), [1]);
+        assert_eq!(cache.main_keys(), [2, 3, 4, 0]);
+        assert!((2..5).all(|key| cache.is_referenced(&key)));
+
+        // The hand gives 2, 3 and 4 their second chances and reaches 0 again.
+        assert!(cache.expect(&1));
+        assert_eq!(cache.small_keys(), [0]);
+        assert_eq!(cache.main_keys(), [2, 3, 4, 1]);
+        assert!((2..5).all(|key| !cache.is_referenced(&key)));
         cache.check_invariants();
     }
 

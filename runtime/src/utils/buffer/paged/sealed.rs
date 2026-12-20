@@ -227,6 +227,10 @@ impl<B: Blob> Sealed<B> {
     /// already in Small keeps its place, so the warm displaces no Main page that Small's own
     /// admissions would not. Warmed pages stay cached until their first read only while the page
     /// cache's Small section has room for them alongside the pages it admits in the meantime.
+    ///
+    /// Consecutive missing pages may share a storage read. A reader joining any of those pages
+    /// waits for that read to finish. If it fails or returns too few bytes, none of those pages
+    /// are cached. A checksum error still affects only the page that failed validation.
     pub async fn warm_once(&self, ranges: &[(u64, u64)]) -> Result<usize, WarmError> {
         self.view().warm_once(ranges).await
     }

@@ -169,8 +169,9 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
-/// Limit the buffer a single-page joiner can retain from a coalesced warm. Larger windows
-/// keep their per-page requests so storage can fetch them in parallel.
+/// A point read needs the whole range. A speculative warm can make a reader of just
+/// one page wait for and retain the entire allocation. Bound that exposure to 64
+/// aligned 4 KiB pages, including checksums. Larger windows keep per-page requests.
 const MAX_WARM_READ_BYTES: usize = 256 * 1024;
 
 /// The most pages or slots an eviction examines before it yields the cache's write lock to
@@ -317,8 +318,8 @@ impl Batch {
                 return Ok(());
             }
 
-            // Build the per-page requests outside the cache lock and only for the
-            // pages this batch claimed.
+            // Explicit batches keep one request per missing page so storage can
+            // fetch them in parallel. Build those requests outside the cache lock.
             let physical = self
                 .pages
                 .iter()
@@ -1175,8 +1176,6 @@ impl CacheRef {
             if !unread.is_empty() {
                 let pages: Vec<_> = unread.iter().map(|pieces| pieces[0].0).collect();
 
-                // One range can hold several adjacent journal records. Keep a batch's
-                // page requests separate so storage can fetch them in parallel.
                 let (batch, driver) =
                     self.start_batch(&mut cache, blob, blob_id, pages, coalesce, Cache::cache);
                 reads.push(BatchRead::starting(batch, driver, unread));
@@ -1268,10 +1267,12 @@ impl CacheRef {
     /// was another warm's. If it was evicted after its source cached it, the warm caches it again
     /// from the bytes it received.
     ///
-    /// The remaining pages are read with one batch of this call's own. The batch is registered so
-    /// other readers can join it, and it caches each valid page as it arrives, as `expectation`
-    /// selects. The warm waits for the batch to end, so a read error after its last page still
-    /// fails the warm.
+    /// The remaining pages form a batch that other readers can join. For [Expectation::Once],
+    /// a consecutive run up to [MAX_WARM_READ_BYTES] shares a single read. Joiners then wait
+    /// for the whole buffer. A short or failed read publishes no pages from that buffer, but
+    /// checksum failures still affect only the corrupt pages. With separate requests each
+    /// valid page is cached as it arrives. The warm waits for the batch to end, so a read
+    /// error after its last page still fails the warm.
     ///
     /// A page that fails validation, or that a failed source never supplies, is not cached. A
     /// failure in one source does not stop the others. Once every source finishes, the warm
@@ -1804,10 +1805,9 @@ impl Cache {
     /// slot.
     ///
     /// A blob id is leased once and a retired blob has no handle, so nothing reads or caches a
-    /// retired blob's pages again. Every insert, and every [Self::expect] of a resident page,
-    /// removes one before it can take a slot, so retired pages leave at least as fast as new
-    /// pages arrive. If no new pages arrive they stay in the cache, which wastes nothing, since
-    /// a slot is needed only when a new page arrives.
+    /// retired blob's pages again. Each insert reclaims one first, so retired pages leave
+    /// at least as fast as new pages arrive. [Self::expect] also reclaims one on a hit,
+    /// which can make room in Main for a promotion. The promoted page keeps its slot.
     ///
     /// A retired blob left without a page, by this removal or by inserts that displaced its
     /// pages, is forgotten the next time it is at the front, so each retirement adds at most one
@@ -1883,7 +1883,7 @@ impl Cache {
     fn expect(&mut self, blob_id: u64, page_num: u64) -> bool {
         let key = (blob_id, page_num);
 
-        // A page that is not resident takes no slot, so it removes no retired page.
+        // A miss cannot promote a page, so it needs no room in Main.
         if !self.retired.is_empty() && self.cache.contains(&key) {
             self.reclaim();
         }
@@ -2180,7 +2180,7 @@ fn cacheable_page(page: IoBuf, page_num: u64, page_size: NonZeroU16) -> Result<I
 mod tests {
     use super::{
         super::{
-            Checksum,
+            Checksum, Writer, page_size,
             view::{Tail, View},
         },
         *,
@@ -4449,10 +4449,13 @@ mod tests {
                     source: Error::OffsetOverflow
                 })
             ));
+            // Even a failed batch would leave a weak registration until the next lookup.
+            assert!(cache.cache.read().batches.by_blob.is_empty());
             assert!(matches!(
                 read_first_bytes(&blob, &cache, &pages).await,
                 Err(Error::OffsetOverflow)
             ));
+            assert!(cache.cache.read().batches.by_blob.is_empty());
             assert!(blob.reads.lock().is_empty());
             assert_idle(&cache);
         });
@@ -4589,23 +4592,44 @@ mod tests {
             }
             open(&mut opens);
             assert_eq!(warm.await.unwrap(), 1);
+            // The racing fill still gets the first-hit policy. Only the second
+            // demand lookup earns a second chance.
             assert!(!cache.cache.read().cache.is_referenced(&(0, 2)));
             assert!(is_cached(&cache, 0, 2));
+            assert!(!cache.cache.read().cache.is_referenced(&(0, 2)));
+            assert!(is_cached(&cache, 0, 2));
+            assert!(cache.cache.read().cache.is_referenced(&(0, 2)));
             assert_idle(&cache);
         });
     }
 
     #[test_traced]
-    fn test_warm_once_keeps_large_reads_separate() {
+    fn test_warm_once_coalesces_through_the_physical_page_limit() {
         deterministic::Runner::default().start(|context| async move {
             let (recording, recordings) = crate::mocks::RecordingContext::new(context);
-            let count = MAX_WARM_READ_BYTES / (PAGE_SIZE_U64 + CHECKSUM_SIZE) as usize + 1;
-            let blob = checksummed_blob(&recording, count as u64).await;
-            let lease = PageLease::new(CacheRef::new(PAGE_SIZE, NZUsize!(20 * count)));
-            let view = full_view(&blob, &lease, count as u64);
+            let cache = CacheRef::new(page_size(4096), NZUsize!(2048));
+            let logical: usize = cache.page_size().widen();
+            let (blob, size) = recording.open("warm", b"limit").await.unwrap();
+            let writer = Writer::new(blob, size, 4096, cache.clone()).await.unwrap();
+            let (writer, _) = writer.append(&vec![0; 65 * logical]).await.unwrap();
+            let (sealed, sync) = writer.seal().await.unwrap();
+            sync.await.unwrap();
+
+            // 64 physical pages fit exactly, including their checksums.
+            cache.clear();
             recordings.clear();
-            assert_eq!(view.warm_once(&[(0, u64::MAX)]).await.unwrap(), count);
-            assert_eq!(recordings.snapshot().batches, [count]);
+            assert_eq!(
+                sealed.warm_once(&[(0, 64 * logical as u64)]).await.unwrap(),
+                64
+            );
+            let at_limit = recordings.snapshot();
+            assert_eq!(at_limit.reads, [ReadOptions::DONT_CACHE]);
+            assert!(at_limit.batches.is_empty());
+
+            cache.clear();
+            recordings.clear();
+            assert_eq!(sealed.warm_once(&[(0, u64::MAX)]).await.unwrap(), 65);
+            assert_eq!(recordings.snapshot().batches, [65]);
         });
     }
 
@@ -4728,8 +4752,10 @@ mod tests {
                 open(&mut opens);
                 let cache = CacheRef::new(PAGE_SIZE, NZUsize!(5));
                 let lease = PageLease::new(cache.clone());
-                // Page 0 fills Small. Main's hand starts on page 1. Even if all its
-                // other pages have a second chance, warming 0 must keep 1 resident.
+                // Page 0 fills Small. Main's hand starts on page 1. Promoting 0
+                // puts 1 in Small. If 2..=4 are referenced, promoting 1 spends
+                // their second chances and puts 0 back in Small. Neither move
+                // should cause a read or change which pages are resident.
                 for page in 0..5 {
                     lease.cache(&vec![page as u8; PAGE_SIZE.widen()], page * PAGE_SIZE_U64);
                 }
@@ -6373,7 +6399,7 @@ mod tests {
     /// Marking a page expected can move it from Small into a full Main. With a retired page
     /// resident, the call removes that page first, so the move displaces no leased blob's page.
     #[test]
-    fn test_expect_removes_a_retired_page_before_taking_a_slot() {
+    fn test_expect_reclaims_a_retired_page_before_promotion() {
         // Capacity 20 splits into 2 Small and 18 Main slots. The live blob's first two pages
         // stay in Small, and its other pages and the retired blob's fill Main.
         let page_size: usize = PAGE_SIZE.widen();
@@ -6386,13 +6412,13 @@ mod tests {
         drop(retired);
         assert_eq!(cache_ref.retired_pages(), 10);
 
-        // Page 0 moves to Main in the slot a retired page gave up.
+        // Reclaiming a retired page makes room in Main for page 0.
         assert!(cache_ref.cache.write().expect(live_id, 0));
         assert_eq!(cache_ref.cache.read().residency.len(live_id), 10);
         assert_eq!(cache_ref.retired_pages(), 9);
         cache_ref.cache.read().check_residency();
 
-        // A page that is not resident takes no slot, so the call removes no retired page.
+        // A miss leaves the retired pages alone.
         assert!(!cache_ref.cache.write().expect(live_id, 10));
         assert_eq!(cache_ref.retired_pages(), 9);
         assert_eq!(cache_ref.cache.read().residency.len(live_id), 10);
