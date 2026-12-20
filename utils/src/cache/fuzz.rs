@@ -18,6 +18,7 @@ enum Op {
     Expect(u8),
     GetOrInsertMutExpected(u8, u16),
     IsReferenced(u8),
+    ExpectReturningEvicted(u8),
     GetOrInsertMutExpectedWithPriorKey(u8, u16),
     ExpectOnce(u8),
     Clear,
@@ -28,7 +29,7 @@ impl Op {
         let key = key % keys;
         let value = u16::from_le_bytes([low, high]);
         // Keep clears rare so most sequences can build up cache state.
-        match tag % 129 {
+        match tag % 137 {
             0..=7 => Self::Get(key),
             8..=15 => Self::Peek(key),
             16..=23 => Self::Put(key, value),
@@ -43,8 +44,9 @@ impl Op {
             88..=95 => Self::Expect(key),
             96..=103 => Self::GetOrInsertMutExpected(key, value),
             104..=111 => Self::IsReferenced(key),
-            112..=119 => Self::GetOrInsertMutExpectedWithPriorKey(key, value),
-            120..=127 => Self::ExpectOnce(key),
+            112..=119 => Self::ExpectReturningEvicted(key),
+            120..=127 => Self::GetOrInsertMutExpectedWithPriorKey(key, value),
+            128..=135 => Self::ExpectOnce(key),
             _ => Self::Clear,
         }
     }
@@ -96,32 +98,6 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
         cache
             .find_slot(key)
             .map(|slot| (cache.topology[slot].location(), cache.bits(slot)))
-    };
-    // Every resident keeps its slot during an expectation. A promotion
-    // changes only the vacated position in Small and records no admission.
-    let layout = |cache: &Cache<u8, u16>| {
-        let slots = (0..capacity)
-            .map(|slot| cache.key_at(slot).copied())
-            .collect::<Vec<_>>();
-        (slots, cache.small_order(), cache.small.admissions)
-    };
-    let promoted = |cache: &Cache<u8, u16>, key: u8| {
-        let (slots, mut small, admissions) = layout(cache);
-        if let Some(i) = small.iter().position(|&slot| slots[slot] == Some(key)) {
-            if cache.main.len == cache.main.capacity {
-                // The first unreferenced key, or the hand after a full sweep,
-                // replaces the promoted key at the same position in Small.
-                let main = cache.main_order();
-                small[i] = main
-                    .iter()
-                    .copied()
-                    .find(|&slot| cache.bits(slot) & REFERENCED == 0)
-                    .unwrap_or(main[0]);
-            } else {
-                small.remove(i);
-            }
-        }
-        (slots, small, admissions)
     };
     // An entry expected soon sits in Main. A Main resident keeps its replacement state, a Small
     // resident enters Main with none, and a missing key is admitted marked, so its first request
@@ -230,21 +206,19 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 assert!(cache.len() <= usize::from(key).min(capacity));
             }
             Op::Expect(key) => {
+                let (present, len) = (cache.contains(&key), cache.len());
+                let value = cache.peek(&key).copied();
                 let before = placement(&cache, &key);
-                let expected = promoted(&cache, key);
-                assert_eq!(cache.expect(&key), before.is_some());
-                assert_eq!(layout(&cache), expected);
-                if before.is_some() {
+                assert_eq!(cache.expect(&key), present);
+                assert!(cache.len() <= len);
+                assert_eq!(cache.peek(&key).copied(), value);
+                if present {
                     check_expected(&cache, &key, before);
                 }
             }
             Op::GetOrInsertMutExpected(key, value) => {
                 let before = placement(&cache, &key);
-                let expected = before.map(|_| promoted(&cache, key));
                 *cache.get_or_insert_mut_expected(key, || value).1 = value;
-                if let Some(expected) = expected {
-                    assert_eq!(layout(&cache), expected);
-                }
                 check_expected(&cache, &key, before);
                 model.insert(key, value);
                 assert_eq!(cache.peek(&key).copied(), Some(value));
@@ -260,21 +234,60 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 assert_eq!(cache.can_skip_expect_once(&key), small || referenced);
                 assert_eq!(state(&cache), before);
             }
-            Op::GetOrInsertMutExpectedWithPriorKey(key, value) => {
-                let len = cache.len();
+            Op::ExpectReturningEvicted(key) => {
+                // A resident evicted to make room leaves the cache, and its slot is free.
+                let (present, len) = (cache.contains(&key), cache.len());
+                let value = cache.peek(&key).copied();
                 let before = placement(&cache, &key);
-                let expected = before.map(|_| promoted(&cache, key));
-                let SlotEntry {
+                let (resident, evicted) = cache.expect_returning_evicted(&key);
+                assert_eq!(resident, present);
+                assert_eq!(cache.peek(&key).copied(), value);
+                if present {
+                    check_expected(&cache, &key, before);
+                }
+                if let Some(Evicted {
+                    slot: freed,
+                    key: evicted,
+                }) = evicted
+                {
+                    assert!(present && evicted != key);
+                    assert_eq!(cache.len(), len - 1);
+                    assert_eq!(cache.key_at(freed), None);
+                    assert!(!cache.contains(&evicted));
+                    assert!(model.remove(&evicted).is_some());
+                } else {
+                    assert_eq!(cache.len(), len);
+                }
+            }
+            Op::GetOrInsertMutExpectedWithPriorKey(key, value) => {
+                // The prior key is the key itself on a hit, a resident replaced in the returned
+                // slot, or nothing when the key took unused capacity. Only a hit can also evict a
+                // resident from another slot.
+                let (present, len) = (cache.contains(&key), cache.len());
+                let before = placement(&cache, &key);
+                let ExpectedEntry {
                     slot,
                     value: stored,
                     prior,
+                    evicted,
                 } = cache.get_or_insert_mut_expected_with_prior_key(key, || value);
                 *stored = value;
                 assert_eq!(cache.key_at(slot), Some(&key));
                 check_expected(&cache, &key, before);
-                if let Some(expected) = expected {
-                    assert_eq!(layout(&cache), expected);
+                if let Some(Evicted {
+                    slot: freed,
+                    key: evicted,
+                }) = evicted
+                {
+                    assert!(present && freed != slot && evicted != key);
+                    assert_eq!(cache.len(), len - 1);
+                    assert_eq!(cache.key_at(freed), None);
+                    assert!(!cache.contains(&evicted));
+                    assert!(model.remove(&evicted).is_some());
+                } else if present {
                     assert_eq!(cache.len(), len);
+                }
+                if present {
                     assert_eq!(prior, Some(key));
                 } else if let Some(replaced) = prior {
                     assert_eq!(cache.len(), len);
@@ -287,10 +300,12 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 assert_eq!(cache.peek(&key).copied(), Some(value));
             }
             Op::ExpectOnce(key) => {
-                let before = placement(&cache, &key);
-                let expected = layout(&cache);
+                let (before, small, len) =
+                    (placement(&cache, &key), cache.small_order(), cache.len());
+                let value = cache.peek(&key).copied();
                 assert_eq!(cache.expect_once(&key), before.is_some());
-                assert_eq!(layout(&cache), expected);
+                assert_eq!(cache.len(), len);
+                assert_eq!(cache.peek(&key).copied(), value);
 
                 // Expecting a resident once changes neither its partition nor Small's order, and of
                 // its replacement state sets only the expected marker of an unreferenced Main
@@ -304,6 +319,7 @@ fn exercise_cache(capacity: usize, keys: u8, prefill: bool, ops: Vec<Op>) {
                 } else {
                     assert_eq!(placement(&cache, &key), None);
                 }
+                assert_eq!(cache.small_order(), small);
             }
             Op::Clear => {
                 cache.clear();

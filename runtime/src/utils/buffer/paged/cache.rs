@@ -1827,7 +1827,8 @@ impl Cache {
     }
 
     /// Like [Self::cache], for a page read ahead of its first request, which enters the cache as
-    /// an expected entry (see [cache::Cache::get_or_insert_mut_expected_with_prior_key]).
+    /// an expected entry (see [cache::Cache::get_or_insert_mut_expected_with_prior_key]). A page
+    /// evicted from another slot to make room leaves its blob's list.
     fn cache_expected(&mut self, blob_id: u64, page: &[u8], page_num: u64) {
         let page_size: usize = self.page_size.widen();
         assert_eq!(page.len(), page_size);
@@ -1835,10 +1836,11 @@ impl Cache {
             return;
         }
         self.reclaim();
-        let cache::SlotEntry {
+        let cache::ExpectedEntry {
             slot,
             value: buf,
             prior,
+            evicted,
         } = self
             .cache
             .get_or_insert_mut_expected_with_prior_key((blob_id, page_num), || {
@@ -1848,6 +1850,13 @@ impl Cache {
         let index = u32::try_from(slot).expect("slot index must fit a u32");
         let hint = self.hint_index(blob_id, page_num);
         self.hints[hint] = index;
+        if let Some(cache::Evicted {
+            slot: freed,
+            key: (owner, _),
+        }) = evicted
+        {
+            self.residency.unlink(freed, owner);
+        }
         self.residency
             .link(index, blob_id, prior.map(|(prior, _)| prior));
     }
@@ -1878,8 +1887,13 @@ impl Cache {
     /// Mark page `page_num` of blob `blob_id` expected if it is cached, and return whether it is
     /// cached.
     ///
-    /// A promotion leaves the displaced page in Small, so neither page changes slots.
-    /// Reclaim a retired page first if possible to make room in Main.
+    /// The underlying cache keeps its entries in two queues, Small and Main. Marking a cached page
+    /// expected can move it from Small to Main (see [cache::Cache::expect_returning_evicted]), and
+    /// when Main is full that move evicts another page. To leave room for the move, the call
+    /// first removes one page of a retired blob, if any remains ([Self::reclaim]), as an insert
+    /// does. It removes nothing when the page is not cached, since no page moves then.
+    ///
+    /// A page the move does evict is taken off its blob's list of resident pages.
     fn expect(&mut self, blob_id: u64, page_num: u64) -> bool {
         let key = (blob_id, page_num);
 
@@ -1887,7 +1901,15 @@ impl Cache {
         if !self.retired.is_empty() && self.cache.contains(&key) {
             self.reclaim();
         }
-        self.cache.expect(&key)
+        let (resident, evicted) = self.cache.expect_returning_evicted(&key);
+        if let Some(cache::Evicted {
+            slot: freed,
+            key: (owner, _),
+        }) = evicted
+        {
+            self.residency.unlink(freed, owner);
+        }
+        resident
     }
 
     /// The first page `blob_id` may cache, which is zero for a blob never pruned.
@@ -4720,43 +4742,6 @@ mod tests {
         });
     }
 
-    #[rstest]
-    #[case::full_sweep(5, 2)]
-    #[case::across_lock_holds(8192, 2400)]
-    fn test_warm_of_residents_keeps_every_page_without_reading(
-        #[case] capacity: usize,
-        #[case] end: u64,
-    ) {
-        deterministic::Runner::default().start(|_| async move {
-            for referenced in [false, true] {
-                let (blob, mut opens) = GatedBlob::new(capacity);
-                open(&mut opens);
-                let cache = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
-                let lease = PageLease::new(cache.clone());
-                // Fill Small first, then Main in hand order. With five pages,
-                // promoting 0 puts 1 in Small. If 2..=4 are referenced, promoting
-                // 1 spends their second chances and puts 0 back in Small.
-                for page in 0..capacity as u64 {
-                    lease.cache(&vec![page as u8; PAGE_SIZE.widen()], page * PAGE_SIZE_U64);
-                }
-                if referenced {
-                    for page in end..capacity as u64 {
-                        assert!(is_cached(&cache, lease.id(), page));
-                    }
-                }
-
-                let view = full_view(&blob, &lease, capacity as u64);
-                let fetched = view.warm(&[(0, end * PAGE_SIZE_U64)]).await.unwrap();
-                let reads = blob.reads.lock().len();
-                let lost = (0..capacity as u64)
-                    .filter(|&page| !is_cached(&cache, lease.id(), page))
-                    .count();
-                assert_eq!((fetched, reads, lost), (0, 0, 0), "referenced={referenced}");
-                cache.cache.read().check_residency();
-            }
-        });
-    }
-
     #[test_traced]
     fn test_warm_keeps_resident_pages() {
         let executor = deterministic::Runner::default();
@@ -6463,12 +6448,12 @@ mod tests {
             let resident = |blob_id| cache_ref.cache.read().residency.len(blob_id);
             assert_eq!(resident(first_id), 50);
 
-            // Warming a page in Small exchanges its queue with a Main resident. Both keep
-            // their slots and their places in the blob's list.
+            // Warming a page in Small moves it to Main, which evicts a page from another slot and
+            // leaves that slot free.
             let view = full_view(&blob, &first, 60);
             let small = [(55 * PAGE_SIZE_U64, 5 * PAGE_SIZE_U64)];
             assert_eq!(view.warm(&small).await.unwrap(), 0);
-            assert_eq!(resident(first_id), 50);
+            assert_eq!(resident(first_id), 45);
             cache_ref.cache.read().check_residency();
 
             // Warming another blob's pages displaces the first blob's pages from their slots.
@@ -6476,15 +6461,15 @@ mod tests {
             let second_id = second.id();
             let warmed = full_view(&blob, &second, 25);
             assert_eq!(warmed.warm(&[(0, 20 * PAGE_SIZE_U64)]).await.unwrap(), 20);
-            assert_eq!((resident(first_id), resident(second_id)), (30, 20));
+            assert_eq!((resident(first_id), resident(second_id)), (25, 20));
             cache_ref.cache.read().check_residency();
 
             // Once the first blob is retired, each warmed page first removes one of its pages.
             drop(first);
             let rest = [(20 * PAGE_SIZE_U64, 5 * PAGE_SIZE_U64)];
             assert_eq!(warmed.warm(&rest).await.unwrap(), 5);
-            assert_eq!((resident(first_id), resident(second_id)), (25, 25));
-            assert_eq!(cache_ref.retired_pages(), 25);
+            assert_eq!((resident(first_id), resident(second_id)), (20, 25));
+            assert_eq!(cache_ref.retired_pages(), 20);
             cache_ref.cache.read().check_residency();
         });
     }
