@@ -1329,7 +1329,9 @@ impl CheckedSender for RecordingCheck {
         let recipient = match self.recipients {
             Recipients::One(recipient) => Some(recipient),
             Recipients::All => None,
-            Recipients::Some(_) => panic!("the voter never addresses a recipient subset"),
+            Recipients::Some(_) | Recipients::AllBut(_) => {
+                panic!("the voter never addresses a recipient subset")
+            }
         };
         self.sent.lock().push(recipient);
         Unreliable::Rejected

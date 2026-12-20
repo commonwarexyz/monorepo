@@ -52,7 +52,10 @@ use std::{
     collections::BTreeMap, fmt::Debug, future::Future, num::NonZeroUsize, sync::Arc, time::Duration,
 };
 #[cfg(test)]
-use {crate::types::Height, commonware_cryptography::Hasher as _};
+use {
+    crate::types::Height,
+    commonware_cryptography::{Hasher as _, Signer as _},
+};
 
 /// Committee size for Twins campaigns.
 const PARTICIPANTS: u32 = 6;
@@ -539,21 +542,42 @@ fn participant_mask(participants: impl IntoIterator<Item = usize>) -> u64 {
 
 fn restrict_recipients(
     recipients: &Recipients<ed25519::PublicKey>,
-    mask: &[ed25519::PublicKey],
+    mut mask: Vec<ed25519::PublicKey>,
 ) -> Option<Recipients<ed25519::PublicKey>> {
-    let contains = |identity: &ed25519::PublicKey| mask.contains(identity);
-    match recipients {
-        Recipients::All => Some(Recipients::Some(mask.to_vec())),
-        Recipients::Some(identities) => {
-            let identities = identities
-                .iter()
-                .filter(|identity| contains(identity))
-                .cloned()
-                .collect::<Vec<_>>();
-            (!identities.is_empty()).then_some(Recipients::Some(identities))
+    let peers = match recipients {
+        Recipients::All => return Some(Recipients::Some(mask)),
+        Recipients::AllBut(excluded) => {
+            mask.retain(|peer| peer != excluded);
+            mask
         }
-        Recipients::One(identity) => contains(identity).then(|| Recipients::One(identity.clone())),
+        Recipients::Some(peers) => peers
+            .iter()
+            .filter(|peer| mask.contains(peer))
+            .cloned()
+            .collect(),
+        Recipients::One(peer) => return mask.contains(peer).then(|| Recipients::One(peer.clone())),
+    };
+    (!peers.is_empty()).then_some(Recipients::Some(peers))
+}
+
+#[test]
+fn all_but_respects_the_twin_partition() {
+    let [a, b, c] = [1, 2, 3].map(|seed| ed25519::PrivateKey::from_seed(seed).public_key());
+    let recipients = Recipients::AllBut(b.clone());
+
+    // An excluded peer can be inside or outside the partition.
+    for mask in [
+        vec![a.clone(), b.clone(), c.clone()],
+        vec![a.clone(), c.clone()],
+    ] {
+        let Some(Recipients::Some(actual)) = restrict_recipients(&recipients, mask) else {
+            panic!("expected the remaining peers in the partition");
+        };
+        assert_eq!(actual, [a.clone(), c.clone()]);
     }
+
+    // Excluding the only peer leaves nobody to forward to.
+    assert!(restrict_recipients(&recipients, vec![b]).is_none());
 }
 
 async fn launch_halves<S, R, F: Fixture>(
@@ -646,24 +670,18 @@ async fn launch_scenario_twins<F: Fixture>(
             };
             let (primary, secondary) =
                 forward_scenario.partitions(view, TERM, forward_identities.as_ref());
-            let restricted = restrict_recipients(
-                recipients,
-                match origin {
-                    SplitOrigin::Primary => primary,
-                    SplitOrigin::Secondary => secondary,
-                }
-                .as_ref(),
-            );
+            let mask = match origin {
+                SplitOrigin::Primary => primary,
+                SplitOrigin::Secondary => secondary,
+            };
+            let restricted = restrict_recipients(recipients, mask);
             if let Some(artifact) = consensus {
-                let broadcast_recipients =
-                    matches!(recipients, Recipients::All).then(|| match &restricted {
-                        Some(Recipients::Some(recipients)) => recipients.clone(),
-                        Some(Recipients::One(recipient)) => vec![recipient.clone()],
-                        Some(Recipients::All) => {
-                            unreachable!("recipient restriction makes broadcasts explicit")
-                        }
-                        None => Vec::new(),
-                    });
+                let broadcast_recipients = matches!(recipients, Recipients::All).then(|| {
+                    let Some(Recipients::Some(peers)) = &restricted else {
+                        unreachable!("recipient restriction makes broadcasts explicit")
+                    };
+                    peers.clone()
+                });
                 forward_traffic.lock().push(ConsensusTransmission {
                     origin,
                     artifact,
