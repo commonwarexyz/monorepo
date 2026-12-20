@@ -15,22 +15,37 @@ use crate::{
     },
     wots_c::{Error, Gate, Mailbox, References},
 };
-use commonware_codec::Decode;
+use commonware_codec::{Decode, Error as CodecError};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_p2p::Receiver;
+use commonware_resolver::p2p::response_value;
+use std::sync::Arc;
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
-    /// Collects dependencies after structural checks. The engine must still
-    /// verify the artifact after resolving these IDs.
+    /// Lists the signing forests needed to verify an artifact under this committee.
+    ///
+    /// Export the referenced manifests with an archived artifact, or resolve
+    /// missing manifests from its supplier before synchronous verification.
+    /// Collection checks the structure needed to identify signers. Callers must
+    /// still verify the artifact after installing the manifests.
     pub fn references<H: Hasher>(
         &self,
         artifact: &Artifact<Scheme<P, E, V>, H::Digest>,
     ) -> Result<References, Error> {
+        let mut refs = References::default();
+        self.collect_references::<H>(artifact, &mut refs)?;
+        Ok(refs)
+    }
+
+    fn collect_references<H: Hasher>(
+        &self,
+        artifact: &Artifact<Scheme<P, E, V>, H::Digest>,
+        refs: &mut References,
+    ) -> Result<(), Error> {
         let extracted = self
             .artifact_checks::<H, _>(artifact, &[])
             .ok_or(Error::Invalid)?;
-        let mut refs = References::default();
         for check in extracted.checks.ordinary {
             match check {
                 OrdinaryCheck::Attestation { attestation, .. } => refs.attestation(attestation)?,
@@ -71,14 +86,14 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             }
         }
         if let Artifact::Vote(vote) = artifact {
-            self.report_references(vote.body(), &mut refs)?;
+            self.report_references(vote.body(), refs)?;
         }
         if let Some(votes) = extracted.votes {
             for (_, body) in votes.designated {
-                self.report_references(&body, &mut refs)?;
+                self.report_references(&body, refs)?;
             }
         }
-        Ok(refs)
+        Ok(())
     }
 
     fn report_references<D: Digest>(
@@ -90,28 +105,14 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             return Ok(());
         };
         let cfg = self.codec_config();
-        let windows = cfg
-            .chain_ids()
-            .filter(|&chain| self.parameters.payment_chain(chain))
-            .map(|chain| {
-                (
-                    chain,
-                    self.parameters
-                        .chain_limits()
-                        .get(chain)
-                        .expect("configured chain")
-                        .pipeline_window() as usize,
-                )
-            });
         ClosingReport::<Scheme<P, E, V>, D>::read_chains(
             &mut bytes.clone(),
             cfg,
-            windows,
+            self.parameters.payment_windows(),
             |_, _, report| {
                 if let Some(cert) = report.base().certificate() {
-                    refs.certificate(cert.certificate()).map_err(|_| {
-                        commonware_codec::Error::Invalid("Report", "signature count")
-                    })?;
+                    refs.certificate(cert.certificate())
+                        .map_err(|_| CodecError::Invalid("Report", "signature count"))?;
                 }
                 Ok(())
             },
@@ -119,16 +120,31 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         .map_err(|_| Error::Invalid)
     }
 
-    /// Connects all four engine inputs to the epoch's refresh actor. Only cold
-    /// frames wait. Outgoing frames and the resolver protocol keep their codecs.
+    /// A receiver can resolve evidence only into the catalog its verifier reads.
+    pub(crate) fn public_for(&self, mailbox: &Mailbox<P, E, V>) -> Result<Self, Error> {
+        if !Arc::ptr_eq(self.ordinary().catalog(), mailbox.catalog()) {
+            return Err(Error::Config);
+        }
+        Scheme::verifier(self.parameters(), Arc::clone(mailbox.catalog()))
+            .map_err(|_| Error::Config)
+    }
+
+    /// Wraps the four engine receivers so peers can supply missing manifests.
+    ///
+    /// Pass the returned [Planes] to the engine. Start the refresh actor on a
+    /// separate authenticated channel first. The actor and this scheme must
+    /// share the same [catalog](crate::wots_c::Catalog). Frames whose evidence
+    /// is local pass through immediately. A failed pull drops that frame and
+    /// leaves retransmission to the protocol.
+    ///
+    /// Marshal backfill has its own resolver. Attach [Self::marshal_preflight]
+    /// there so that historical proofs can also recover their dependencies.
     pub fn with_refresh<H: Hasher, Sn, R: Receiver<Name = P>>(
         &self,
         mailbox: &Mailbox<P, E, V>,
         planes: Planes<Sn, R>,
     ) -> Result<Planes<Sn, Gate<R, E, V>>, Error> {
-        if !std::sync::Arc::ptr_eq(self.ordinary().catalog(), mailbox.catalog()) {
-            return Err(Error::Config);
-        }
+        let public = self.public_for(mailbox)?;
         let cfg = self.codec_config();
         let sizes = cfg
             .encoded_bounds::<Scheme<P, E, V>, H::Digest>()
@@ -139,8 +155,6 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             max_frame_bytes,
             payload: cfg,
         };
-        let public = Scheme::verifier(&self.parameters, mailbox.catalog().clone())
-            .map_err(|_| Error::Config)?;
         let data = public.clone();
         let consensus = public.clone();
         let certificates = public.clone();
@@ -166,9 +180,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                     .map_err(|_| Error::Invalid)?;
                     let mut refs = References::default();
                     for artifact in m.into_payload().into_artifacts() {
-                        for (issuer, id) in consensus.references::<H>(&artifact)?.iter() {
-                            refs.insert(issuer, id);
-                        }
+                        consensus.collect_references::<H>(&artifact, &mut refs)?;
                     }
                     Ok(refs)
                 }),
@@ -187,7 +199,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             resolver: (
                 planes.resolver.0,
                 mailbox.gate(planes.resolver.1, move |bytes| {
-                    let Some(value) = commonware_resolver::p2p::response_value(bytes) else {
+                    let Some(value) = response_value(bytes) else {
                         return Ok(References::default());
                     };
                     if value.len() > sizes.max_artifact_bytes() {

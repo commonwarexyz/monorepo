@@ -739,6 +739,8 @@ impl<
         }
     }
 
+    /// Check capacity before a round records its vote. On refill, reconsider
+    /// the view against current evidence, including any late certification.
     fn can_sign(&mut self, view: View) -> bool {
         if self.state.signing_ready().now_or_never() == Some(true) {
             return true;

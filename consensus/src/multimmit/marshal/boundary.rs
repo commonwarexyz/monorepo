@@ -273,8 +273,8 @@ pub struct Request<'a, H: Hasher, S: Scheme, N: Scheme> {
     pub(super) current: &'a Generic<S>,
     pub(super) next: Generic<N>,
     sources: Vec<Option<ChainId>>,
-    pub(super) closing_limit: usize,
-    pub(super) witness_limit: usize,
+    closing_limit: usize,
+    witness_limit: usize,
 }
 
 impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
@@ -364,12 +364,17 @@ impl<'a, H: Hasher, S: Scheme, N: Scheme> Request<'a, H, S, N> {
             .ok_or(TransitionError::Overflow)
     }
 
-    fn decode(&self, bytes: Bytes) -> Result<(Bytes, Bytes), TransitionError> {
-        let bounds = (
+    /// Bound the two proofs independently, including during dependency resolution.
+    pub(super) fn proof_bounds(&self) -> (RangeCfg<usize>, RangeCfg<usize>) {
+        (
             RangeCfg::from(1..=self.closing_limit),
             RangeCfg::from(1..=self.witness_limit),
-        );
-        <(Bytes, Bytes)>::decode_cfg(bytes, &bounds).map_err(|_| TransitionError::Proof)
+        )
+    }
+
+    fn decode(&self, bytes: Bytes) -> Result<(Bytes, Bytes), TransitionError> {
+        <(Bytes, Bytes)>::decode_cfg(bytes, &self.proof_bounds())
+            .map_err(|_| TransitionError::Proof)
     }
 
     /// Authenticate a local or remote pair before requesting any ancestry.

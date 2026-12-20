@@ -43,21 +43,10 @@ impl<S: Scheme> Generic<S> {
         }
         let bytes = body.reports()?;
         let mut buf = bytes.clone();
-        let windows = config
-            .chain_ids()
-            .filter(|&chain| self.parameters.payment_chain(chain))
-            .map(|chain| {
-                let limits = self
-                    .parameters
-                    .chain_limits()
-                    .get(chain)
-                    .expect("every configured payment chain must have path limits");
-                (chain, limits.pipeline_window() as usize)
-            });
         ClosingReport::<S, H::Digest>::read_chains(
             &mut buf,
             config,
-            windows,
+            self.parameters.payment_windows(),
             |chain, offset, report| {
                 let base = report.base();
                 if base.chain() != chain {

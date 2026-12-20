@@ -487,6 +487,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         }
     }
 
+    /// Whether this view is still eligible for a signing retry after pruning.
     pub(super) fn tracks(&self, view: View) -> bool {
         self.views.contains_key(&view)
     }

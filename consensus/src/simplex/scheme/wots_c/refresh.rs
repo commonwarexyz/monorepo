@@ -1,13 +1,25 @@
 //! Simplex votes with independently refreshed WOTS+C forests.
+//!
+//! The [fixed-tree scheme](super::Scheme) requires a budget for the entire
+//! epoch. Here a validator prepares the next forest while it spends the
+//! current one. A signature names its forest, so an archive can verify an
+//! older vote after the validator has rotated.
+//!
+//! Use [Protocol::Simplex] when [provisioning the committee](crate::wots_c).
+//! Start the refresh actor on a dedicated channel. Pass its mailbox to
+//! [Scheme::votes], [Scheme::certificates] and [Scheme::resolver] when wiring
+//! the three receiving channels. Configure [Scheme::marshal] separately for
+//! historical backfill.
 
 use crate::{
     Epochable,
     simplex::{
         marshal::resolver::handler::Key,
         scheme::Namespace,
-        types::{Certificate, Subject, Vote as Ballot},
+        types::{Certificate, Finalization, Subject, Vote as Ballot},
     },
-    wots_c::{self, Error, Gate, Mailbox, Protocol, References, Session},
+    types::Epoch,
+    wots_c::{self, Error, Gate, Mailbox, Preflight, Protocol, References, Session},
 };
 use commonware_codec::{Decode, DecodeExt, Read};
 use commonware_cryptography::{Digest, PublicKey};
@@ -16,6 +28,7 @@ use commonware_cryptography_wots_c::{
     consensus::{Epoch2p17Roots64, EpochConfig},
 };
 use commonware_p2p::Receiver;
+use commonware_resolver::p2p::response_value;
 use commonware_utils::N3f1;
 
 /// Role shared by notarize, nullify and finalize.
@@ -27,7 +40,8 @@ impl wots_c::Role for Vote {
     type Namespace = Namespace;
     type Subject<'a, D: Digest> = Subject<'a, D>;
     type Faults = N3f1;
-    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> crate::types::Epoch {
+
+    fn epoch<D: Digest>(subject: &Self::Subject<'_, D>) -> Epoch {
         match subject {
             Subject::Notarize { proposal } | Subject::Finalize { proposal } => proposal.epoch(),
             Subject::Nullify { round } => round.epoch(),
@@ -35,17 +49,26 @@ impl wots_c::Role for Vote {
     }
 }
 
-/// Opt-in alternative to the fixed-tree [super::Scheme].
+/// A refreshable Simplex signer or verifier over participant identity `P`.
+///
+/// All members select one geometry `E` and variant `V` for the epoch. The
+/// defaults provide 131,072 leaves per forest and 484-byte signatures.
 pub type Scheme<P, E = Epoch2p17Roots64, V = wots_c::DefaultVariant> =
     wots_c::Scheme<P, E, Vote, V>;
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
-    /// Consumes the local session. Give the returned handle to just one voter.
-    pub fn signer(session: Session<P, E, V>) -> Result<Self, wots_c::Error> {
+    /// Consumes the refresh session for one Simplex voter.
+    ///
+    /// A session from another protocol is rejected. Clones share the same
+    /// private cursor. Give independent readers a [Self::verifier] instead.
+    pub fn signer(session: Session<P, E, V>) -> Result<Self, Error> {
         Self::with_session(&session)
     }
 
-    /// Installs the dependency gate on a Simplex vote channel.
+    /// Resolves a vote's signing forest from its sender before batch verification.
+    ///
+    /// Use the engine's digest type `D` on all three receivers. Frames with
+    /// unknown roots may be overtaken by frames that can already be verified.
     pub fn votes<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
@@ -57,17 +80,18 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
                 return Err(Error::Invalid);
             }
             let mut refs = References::default();
-            let a = match &vote {
+            let attestation = match &vote {
                 Ballot::Notarize(v) => &v.attestation,
                 Ballot::Nullify(v) => &v.attestation,
                 Ballot::Finalize(v) => &v.attestation,
             };
-            refs.attestation(a)?;
+            refs.attestation(attestation)?;
             Ok(refs)
         })
     }
 
-    /// Installs the dependency gate on the certificate channel.
+    /// Collects each certificate's missing forests and requests them from the
+    /// sender. The engine still checks the complete certificate.
     pub fn certificates<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
@@ -79,14 +103,16 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
             Self::references(&certificate, catalog.epoch)
         })
     }
-    /// Installs the dependency gate on the Simplex engine resolver channel.
+
+    /// Resolves dependencies of certificates fetched by the engine resolver.
+    /// Requests and error replies pass through to the resolver directly.
     pub fn resolver<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
         receiver: R,
     ) -> Gate<R, E, V> {
         let catalog = mailbox.catalog().clone();
         mailbox.gate(receiver, move |bytes| {
-            let Some(value) = commonware_resolver::p2p::response_value(bytes) else {
+            let Some(value) = response_value(bytes) else {
                 return Ok(References::default());
             };
             let certificate = Certificate::<Self, D>::decode_cfg(value, &catalog.members.len())
@@ -94,25 +120,24 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
             Self::references(&certificate, catalog.epoch)
         })
     }
-    /// Resolves certified backfill responses for this epoch. Pass this
-    /// callback to `marshal::resolver::p2p::init_with_preflight`. For a
-    /// multi-epoch archive, route by the requested height or round.
-    pub fn marshal<D: Digest>(
-        mailbox: Mailbox<P, E, V>,
-    ) -> impl Fn(&P, &Key<D>, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
-    {
-        move |peer, key, value| {
+
+    /// Builds a check for certified Marshal responses from this epoch.
+    ///
+    /// Pass the result to [init_with_preflight](crate::simplex::marshal::resolver::p2p::init_with_preflight).
+    /// For multi-epoch backfill, route by the requested height or round before
+    /// calling the appropriate committee's check. Raw block responses require
+    /// no manifests.
+    pub fn marshal<D: Digest>(mailbox: Mailbox<P, E, V>) -> Preflight<P, Key<D>> {
+        Box::new(move |peer, key, value| {
             if matches!(key, Key::Block(_)) {
                 return None;
             }
             let catalog = mailbox.catalog();
             // Notarization and finalization have the same proposal and
             // certificate prefix. The consumer checks the full typed reply.
-            let proof = crate::simplex::types::Finalization::<Self, D>::read_cfg(
-                &mut value.clone(),
-                &catalog.members.len(),
-            )
-            .ok()?;
+            let proof =
+                Finalization::<Self, D>::read_cfg(&mut value.clone(), &catalog.members.len())
+                    .ok()?;
             if proof.epoch() != catalog.epoch
                 || matches!(key, Key::Notarized { round } if *round != proof.round())
             {
@@ -121,24 +146,28 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
             let mut refs = References::default();
             refs.certificate(&proof.certificate).ok()?;
             mailbox.preflight(peer, refs)
-        }
+        })
     }
 
-    /// References for offline packaging and archival repair.
+    /// Collects the forest IDs needed to verify a certificate offline.
+    ///
+    /// Rejects a different epoch or a mismatch between the signer bitmap
+    /// and signature list. The recipient must verify the certificate after
+    /// importing the referenced manifests.
     pub fn references(
         certificate: &Certificate<Self, impl Digest>,
-        epoch: crate::types::Epoch,
+        epoch: Epoch,
     ) -> Result<References, Error> {
         if certificate.epoch() != epoch {
             return Err(Error::Invalid);
         }
-        let c = match certificate {
+        let proof = match certificate {
             Certificate::Notarization(c) => &c.certificate,
             Certificate::Nullification(c) => &c.certificate,
             Certificate::Finalization(c) => &c.certificate,
         };
         let mut refs = References::default();
-        refs.certificate(c)?;
+        refs.certificate(proof)?;
         Ok(refs)
     }
 }

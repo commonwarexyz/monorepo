@@ -1,5 +1,10 @@
-//! Evidence routing for one native segment and its side of a boundary.
-//! Layer the closing and successor gates when both epochs use refreshed keys.
+//! Repair signing evidence before Marshal verifies a proof.
+//!
+//! Use [Generic::marshal_preflight] for a native segment. A boundary carries
+//! two proofs that can use different signature suites. Build a check for each
+//! side that uses refreshable keys. If both do, combine [Request::closing_preflight]
+//! and [Request::witness_preflight] with [crate::wots_c::both] and pass the result
+//! to [Engine::with_preflight](commonware_resolver::p2p::Engine::with_preflight).
 
 use super::{
     boundary::Request,
@@ -12,28 +17,30 @@ use crate::{
         scheme::{Generic, Scheme as Suite, wots_c::Scheme},
         types::{Artifact, Lqc, SignedTransactionBlock},
     },
+    types::Epoch,
     wots_c::{Error, Mailbox, Manifest, Preflight, References},
 };
 use bytes::Bytes;
-use commonware_codec::{Decode, DecodeExt, RangeCfg, ReadExt};
+use commonware_codec::{Decode, DecodeExt, ReadExt};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_utils::sequence::U64;
 use std::sync::Arc;
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
-    /// Collect the exact public evidence for this origin's producer envelopes.
-    /// Call on each retained origin verifier, including for repeated carries.
-    /// Send the descriptors alongside the envelopes and install them before
-    /// calling `Epochs::verify_carried`. This requires no private keys.
+    /// Exports the manifests for carried blocks originally signed in this epoch.
+    ///
+    /// A seal may carry blocks across several rotations. Call this on each
+    /// retained origin verifier and send the manifests alongside the envelopes.
+    /// Install them in the corresponding origin catalogs before verifying the
+    /// carried blocks. Missing local evidence returns [Error::Missing].
     pub fn sealed_manifests<D: Digest>(
         &self,
         seal: &Sealed<D>,
     ) -> Result<Vec<Arc<Manifest<E, V>>>, Error> {
         let mut refs = References::default();
         for bytes in seal.signed_blocks() {
-            let epoch =
-                crate::types::Epoch::read(&mut bytes.clone()).map_err(|_| Error::Invalid)?;
+            let epoch = Epoch::read(&mut bytes.clone()).map_err(|_| Error::Invalid)?;
             if epoch != self.epoch() {
                 continue;
             }
@@ -44,8 +51,11 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         self.ordinary().catalog().export(&refs)
     }
 
-    /// Resolves exact and history-bearing L-QCs before delivery to the
-    /// segment's resolver. Block and tip-record responses pass through.
+    /// Builds the resolver check for exact and history-bearing L-QC responses.
+    ///
+    /// The mailbox must share this verifier's catalog. Only a matched proof
+    /// response can trigger a pull. The segment checks all signatures and
+    /// handles malformed responses, blocks and tip records directly.
     pub fn marshal_preflight<H: Hasher>(
         &self,
         mailbox: &Mailbox<P, E, V>,
@@ -84,60 +94,59 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             },
         ))
     }
+}
 
-    fn public_for(&self, mailbox: &Mailbox<P, E, V>) -> Result<Self, Error> {
-        if !Arc::ptr_eq(self.ordinary().catalog(), mailbox.catalog()) {
-            return Err(Error::Config);
-        }
-        Scheme::verifier(self.parameters(), mailbox.catalog().clone()).map_err(|_| Error::Config)
+impl<H: Hasher, S: Suite, N: Suite> Request<'_, H, S, N> {
+    /// Both sides are fetched by the outgoing epoch, even when the witness
+    /// uses a different committee, geometry or WOTS+C variant.
+    fn proof_preflight<P: PublicKey, E: EpochConfig, V: Variant>(
+        &self,
+        scheme: &Generic<Scheme<P, E, V>>,
+        mailbox: &Mailbox<P, E, V>,
+        select: fn((Bytes, Bytes)) -> Bytes,
+    ) -> Result<Preflight<P, U64>, Error> {
+        let verifier = scheme.public_for(mailbox)?;
+        let mailbox = mailbox.clone();
+        let epoch = U64::from(self.current.epoch());
+        let bounds = self.proof_bounds();
+        Ok(Box::new(move |source, key, value| {
+            if *key != epoch {
+                return None;
+            }
+            let pair = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
+            let proof = Lqc::decode_cfg(select(pair), &verifier.codec_config()).ok()?;
+            let refs = verifier.references::<H>(&Artifact::Lqc(proof)).ok()?;
+            mailbox.preflight(source, refs)
+        }))
     }
 }
 
 impl<H: Hasher, P: PublicKey, E: EpochConfig, V: Variant, N: Suite>
     Request<'_, H, Scheme<P, E, V>, N>
 {
-    /// Resolve the closing L-QC under the outgoing committee.
+    /// Resolves the closing L-QC's manifests from the boundary supplier.
+    ///
+    /// Use the outgoing committee's mailbox. If the successor also uses
+    /// refreshable keys, combine this check with [Request::witness_preflight].
     pub fn closing_preflight(
         &self,
         mailbox: &Mailbox<P, E, V>,
     ) -> Result<Preflight<P, U64>, Error> {
-        let scheme = self.current.public_for(mailbox)?;
-        let closing = self.closing_limit;
-        let witness = self.witness_limit;
-        let mailbox = mailbox.clone();
-        Ok(Box::new(move |source, key, value| {
-            if u64::from(key.clone()) != scheme.parameters().epoch().get() {
-                return None;
-            }
-            let bounds = (RangeCfg::from(1..=closing), RangeCfg::from(1..=witness));
-            let (bytes, _) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
-            let proof = Lqc::decode_cfg(bytes, &scheme.codec_config()).ok()?;
-            mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(proof)).ok()?)
-        }))
+        self.proof_preflight(self.current, mailbox, |(closing, _)| closing)
     }
 }
 
 impl<H: Hasher, S: Suite, P: PublicKey, E: EpochConfig, V: Variant>
     Request<'_, H, S, Scheme<P, E, V>>
 {
-    /// Decode with the successor parameters derived by this request, even
-    /// before the returning node has opened the successor epoch.
+    /// Resolves the successor witness's manifests from the boundary supplier.
+    ///
+    /// Use the successor committee's mailbox. The request already has the
+    /// successor's decoding parameters, so its engine need not be running.
     pub fn witness_preflight(
         &self,
         mailbox: &Mailbox<P, E, V>,
     ) -> Result<Preflight<P, U64>, Error> {
-        let scheme = self.next.public_for(mailbox)?;
-        let closing = self.closing_limit;
-        let witness = self.witness_limit;
-        let mailbox = mailbox.clone();
-        Ok(Box::new(move |source, key, value| {
-            if u64::from(key.clone()).checked_add(1) != Some(scheme.parameters().epoch().get()) {
-                return None;
-            }
-            let bounds = (RangeCfg::from(1..=closing), RangeCfg::from(1..=witness));
-            let (_, bytes) = <(Bytes, Bytes)>::decode_cfg(value.clone(), &bounds).ok()?;
-            let proof = Lqc::decode_cfg(bytes, &scheme.codec_config()).ok()?;
-            mailbox.preflight(source, scheme.references::<H>(&Artifact::Lqc(proof)).ok()?)
-        }))
+        self.proof_preflight(&self.next, mailbox, |(_, witness)| witness)
     }
 }

@@ -413,6 +413,11 @@ fn check_export_size<S: Scheme, D: Digest>(
 /// Stop and join the engine before calling this. Reopening a fenced or sealed partition fails
 /// closed with [`OpenError::Sealed`].
 ///
+/// With refreshable WOTS+C keys, keep the signing service running until sealing completes.
+/// If the service has stopped, reopen it with [`crate::wots_c::Actor::start_local`]. Export
+/// the [manifests](crate::multimmit::scheme::Generic::sealed_manifests) named by the carried
+/// blocks while their origin catalogs are still available.
+///
 /// Sealing permanently fences the partition before completing any lost native producer
 /// signature. Carried headers keep their original signed envelopes and are never re-signed under
 /// a later epoch's key. The cumulative [`Sealed`] export is persisted so [`Sealed::load`] can
@@ -611,9 +616,8 @@ pub async fn seal_for<E: Context + CryptoRng, H: Hasher, S: Scheme>(
         store
     };
 
-    // Complete lost native producer signatures only after the partition is durably fenced.
+    // Once fenced, the epoch can use its control reserve to finish lost producer signatures.
     for header in missing {
-        // The authority fence is durable before any fresh leaf is acquired.
         let reservation = S::reserve(scheme, 1, true)
             .await
             .map_err(|_| OpenError::SignerRequired)?;

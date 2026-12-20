@@ -74,17 +74,18 @@ where
 type Peer<E, N, C, B, D> =
     p2p::Engine<E, N, C, B, Key<D>, handler::Handler<D>, handler::Handler<D>>;
 
-/// Initialize backfill with a dependency check for matched responses. A
-/// missing dependency retries the fetch without penalizing the responder.
+/// Starts backfill with a [dependency check](p2p::Preflight) for matched responses.
+///
+/// Use this when a proof can refer to verification material outside the
+/// response. Route the check to the committee for the requested round or
+/// height. A missing dependency retries the fetch without penalizing the peer.
+/// For self-contained proofs use [init].
 #[commonware_macros::stability(ALPHA)]
 pub fn init_with_preflight<E, C, B, D, S, R, N>(
     context: E,
     config: Config<N, C, B>,
     backfill: (S, R),
-    check: impl Fn(&N, &Key<D>, &bytes::Bytes) -> Option<futures::future::BoxFuture<'static, bool>>
-    + Send
-    + Sync
-    + 'static,
+    check: p2p::Preflight<N, Key<D>>,
 ) -> (HandlerReceiver<D>, Mailbox<D, N>)
 where
     E: Rng + Spawner + Clock + Metrics,
