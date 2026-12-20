@@ -1662,10 +1662,14 @@ mod tests {
         let run = |wrapped: bool| {
             deterministic::Runner::new(deterministic::Config::new().with_seed(5)).start(
                 |context| async move {
-                    let read = if wrapped {
-                        program(&TornShadowContext::new(context.child("storage"), None)).await
-                    } else {
-                        program(&context.child("storage")).await
+                    let read = {
+                        let storage = context.child("storage");
+                        if wrapped {
+                            let shadowed = TornShadowContext::new(storage, None);
+                            program(&shadowed).await
+                        } else {
+                            program(&storage).await
+                        }
                     };
                     (read, context.auditor().state(), context.storage_audit())
                 },
