@@ -284,7 +284,7 @@ impl<F: Family, D: Digest> Mem<F, D> {
 
     /// Give memory back after a large prune but leave room for the retained nodes
     /// to double before the next allocation.
-    #[cfg(feature = "std")]
+    #[cfg(any(feature = "std", test))]
     pub(crate) fn shrink_if_sparse(&mut self) {
         if self.nodes.len() < self.nodes.capacity() / 4 {
             self.nodes.shrink_to(self.nodes.len() * 2);
@@ -588,7 +588,6 @@ mod tests {
         assert!(mem.bounds().is_empty());
     }
 
-    #[cfg(feature = "std")]
     #[test]
     fn shrink_after_pruning() {
         let hasher: H = Standard::new(ForwardFold);
