@@ -8,10 +8,9 @@
 //!
 //! # Prefetching
 //!
-//! Each call to [`Contiguous::prefetch`](super::Contiguous::prefetch) has a page budget of half
-//! the page cache's Main capacity (rounded down, with a minimum of one page). The journal warms
-//! pages in position order, skips ranges that exceed the budget, and logs a warning if it skips
-//! pages.
+//! Each call to [`Contiguous::prefetch`] has a page budget of half the page cache's Main
+//! capacity (rounded down, with a minimum of one page). The journal warms pages in position
+//! order, skips ranges that exceed the budget, and logs a warning if it skips pages.
 //!
 //! # Format
 //!

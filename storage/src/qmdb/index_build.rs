@@ -194,13 +194,14 @@ impl Layout {
         let (len, at) = Self::key_len(data, at);
 
         // Load one word when it fits. Bytes past the tag can belong to the next record.
-        let tagged = if let Some(bytes) = data[at..].first_chunk() {
-            u64::from_le_bytes(*bytes) & (u64::MAX >> (8 * (8 - self.loc_bytes)))
-        } else {
-            let mut tagged = [0u8; 8];
-            tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
-            u64::from_le_bytes(tagged)
-        };
+        let tagged = data[at..].first_chunk().map_or_else(
+            || {
+                let mut tagged = [0u8; 8];
+                tagged[..self.loc_bytes].copy_from_slice(&data[at..at + self.loc_bytes]);
+                u64::from_le_bytes(tagged)
+            },
+            |bytes| u64::from_le_bytes(*bytes) & (u64::MAX >> (8 * (8 - self.loc_bytes))),
+        );
         (Tagged(tagged), at + self.loc_bytes, len)
     }
 
