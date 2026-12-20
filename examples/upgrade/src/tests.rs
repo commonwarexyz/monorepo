@@ -77,8 +77,8 @@ const BEHIND_JOIN_EPOCH: u64 = 3;
 
 /// How a node and its peers can reach each other during one run of the node.
 ///
-/// The deterministic network never frees a bound port and a peer set names one address for a
-/// node, so a node is dialed in at most one of its runs. The runs choose which:
+/// Each run chooses its listening port and the addresses it registers to control which
+/// side can dial.
 ///
 /// ```text
 ///   reach        the node listens on         the peer sets of the node name
@@ -655,7 +655,9 @@ fn upgrade(seed: u64) -> String {
         let mut samples = Vec::new();
         for era in [Era::Classical, Era::MlDsa, Era::FnDsa, Era::Rekeyed] {
             world.enter(&NODES, world.evicted(era)).await;
-            samples.push((era, world.count(era)));
+            let completed = world.count(era);
+            assert!(completed > 0, "no handshake completed under {era:?}");
+            samples.push((era, completed));
         }
         let target = world.catch_up(&NODES, &validators).await;
         assert_eq!(

@@ -33,7 +33,7 @@ use commonware_p2p::{
     authenticated::discovery::{Config, Network, Oracle},
 };
 use commonware_runtime::{
-    Clock as _, Handle, Listener as _, Metrics as _, Network as _, Quota, Runner as _,
+    Clock as _, Handle, IoBuf, Listener as _, Metrics as _, Network as _, Quota, Runner as _,
     Spawner as _, Supervisor as _, deterministic,
 };
 use commonware_stream::{
@@ -265,18 +265,22 @@ impl Net {
         let (mut sender, mut receiver) = network.register(0, Quota::per_second(NZU32!(100)));
         let network = network.start();
 
-        // Send to every connected peer until stopped.
-        let broadcaster = context.child("broadcaster").spawn(|context| async move {
-            loop {
-                let _ = sender.send(Recipients::All, vec![0u8], true);
-                context.sleep(BROADCAST).await;
-            }
-        });
+        // Send the node's name so the receiver can check the payload against the source.
+        let payload = IoBuf::copy_from_slice(peer.name.as_ref());
+        let broadcaster = context
+            .child("broadcaster")
+            .spawn(move |context| async move {
+                loop {
+                    let _ = sender.send(Recipients::All, payload.clone(), true);
+                    context.sleep(BROADCAST).await;
+                }
+            });
 
         // Log the sender of every message received.
         let (name, delivered) = (peer.name.clone(), self.delivered.clone());
         let recorder = context.child("recorder").spawn(move |context| async move {
-            while let Ok((from, _)) = receiver.recv().await {
+            while let Ok((from, message)) = receiver.recv().await {
+                assert_eq!(message.as_ref(), from.as_ref());
                 delivered
                     .lock()
                     .push((context.current(), from, name.clone()));
@@ -285,9 +289,8 @@ impl Net {
         self.peers[node].running = Some((oracle, vec![network, broadcaster, recorder]));
     }
 
-    /// Stops node `node` and starts it again at a new address, as [Self::start] does. The node
-    /// keeps its keys and tracks no peer set. The deterministic network never frees a bound
-    /// port, so the node listens on another one.
+    /// Restarts the node with the same keys and no tracked sets. A new port forces peers
+    /// to learn its address again.
     fn restart(&mut self, node: usize, bootstrappers: &[(usize, Suite)], tracked: usize) {
         let (_, tasks) = self.peers[node]
             .running
@@ -628,6 +631,7 @@ impl Net {
                 gap = gap.max(time.duration_since(last).unwrap());
                 last = *time;
             }
+            assert!(last > start, "node {to} received nothing from node {from}");
             gap = gap.max(end.duration_since(last).unwrap());
             assert!(
                 gap <= MAX_GAP,

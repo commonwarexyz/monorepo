@@ -1235,6 +1235,7 @@ async fn behind_dials_ahead(context: deterministic::Context, change: Change) {
     let since = net.mark();
     net.register(1, &newer, &[]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 0, 1), [], "node 0 must never dial node 1");
 }
@@ -1287,6 +1288,7 @@ async fn ahead_falls_back(context: deterministic::Context, change: Change, refus
     let since = net.mark();
     net.register(1, &newer, &[0]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 1, 0), [], "node 1 must never dial node 0");
 }
@@ -1772,6 +1774,7 @@ async fn claims_do_not_stop_the_fallback(context: deterministic::Context, change
     let since = net.mark();
     net.register(1, &newer, &[0]);
     net.moved(since, &old, &new).await;
+    net.exchange(1, &[0, 1]).await;
     net.quiet(0, 1).await;
     assert_eq!(net.dials(0, 1, 0), [], "node 1 must never dial node 0");
 }

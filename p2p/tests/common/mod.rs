@@ -1,7 +1,7 @@
 //! Helpers shared by the integration tests of authenticated networks: the handshake suites of a
 //! staged rollout, the upgraders that run them, and an upgrader that records every connection.
 
-use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Sha3_256, Signer, ed25519};
 use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_cryptography_ml_kem::MlKem768;
 use commonware_runtime::{Clock, IoBufs, Sink, Stream, deterministic};
@@ -39,16 +39,16 @@ pub fn current_suite() -> Suite {
 }
 
 /// Returns the suite of a peer whose name is a label for the ML-DSA-65 `key`, with ML-KEM-768
-/// and CUPS V1. A labeled suite runs SAKE V2.
+/// and CUPS V1. SAKE V2 uses the SHA3-256 transcript.
 pub fn post_quantum_suite(key: ml_dsa::PublicKey<MlDsa65>) -> Suite {
-    SakeCupsSuite::named::<_, _, Blake3>(key, MlKem768, 0, cups::Version::V1)
+    SakeCupsSuite::named::<_, _, Sha3_256>(key, MlKem768, 0, cups::Version::V1)
 }
 
 /// Entry of a peer named by its Ed25519 key, with X25519.
 pub type Keyed = cups::Entry<sake::Keyed<ed25519::PublicKey, sake::X25519>>;
 
 /// Entry of a peer whose name is a label for its ML-DSA-65 key, with ML-KEM-768.
-pub type PostQuantum = cups::Entry<sake::Named<ml_dsa::PublicKey<MlDsa65>, MlKem768>>;
+pub type PostQuantum = cups::Entry<sake::Named<ml_dsa::PublicKey<MlDsa65>, MlKem768, Sha3_256>>;
 
 /// Returns the entry that makes [legacy_suite], from the handshake of `upgrader`.
 pub fn legacy_entry<N: Array>(upgrader: &SakeCups<N, ChaCha20Poly1305>) -> Keyed {
@@ -269,7 +269,7 @@ pub fn rollout<N>(
     if let Some(signer) = ed25519 {
         identity = identity.with::<Blake3>(signer, sake::X25519);
     }
-    identity = identity.with::<Blake3>(key, MlKem768);
+    identity = identity.with::<Sha3_256>(key, MlKem768);
     Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
 }
 
@@ -287,7 +287,7 @@ pub fn stock(signer: ed25519::PrivateKey) -> Stock {
 
 /// Returns the port a peer listens on after peer set `set`.
 ///
-/// The deterministic network never frees a bound port, so a restarted peer needs a new one.
+/// A fresh port on restart forces other peers to learn the new address.
 pub fn port(set: u64, index: usize) -> u16 {
     9_000 + 100 * u16::try_from(set).unwrap() + u16::try_from(index).unwrap()
 }
