@@ -169,12 +169,6 @@ impl Drop for PageFetchGuard<'_> {
 /// before this read registers its batch, so overlapping reads can read such a page more than once.
 const MISSES_PER_LOCK: usize = 64;
 
-/// A single-use warm groups four or more consecutive misses on pages up to 4 KiB.
-/// On NVMe, splitting a 24-page floor read into groups of 16 let the first page
-/// arrive sooner than one large read at similar total cost. Combining just two
-/// pages delayed the first one. Each joiner shares at most 64 KiB of grouped data.
-const WARM_PAGES_PER_READ: usize = 16;
-
 /// The most pages or slots an eviction examines before it yields the cache's write lock to
 /// waiting threads. This keeps a large prune from blocking readers until it finishes.
 const PAGES_PER_LOCK: usize = 4096;
@@ -265,6 +259,17 @@ enum BatchRequest {
     Grouped,
 }
 
+/// For four or more consecutive misses on pages up to 4 KiB, use the smallest
+/// group that fits the warm in at most two requests. Two parallel ranges let
+/// the first page of a 24-page warm arrive sooner on NVMe. For larger batches
+/// that need more than two requests, eight-page groups reduced reader stalls.
+fn warm_pages_per_read(pages: usize) -> usize {
+    [4, 8, 16]
+        .into_iter()
+        .find(|&size| pages <= 2 * size)
+        .unwrap_or(8)
+}
+
 /// An in-flight read of some pages of one blob.
 struct Batch {
     blob_id: u64,
@@ -323,7 +328,7 @@ impl Batch {
                         page_size,
                     );
                 }
-                BatchRequest::Grouped if consecutive => WARM_PAGES_PER_READ,
+                BatchRequest::Grouped if consecutive => warm_pages_per_read(self.pages.len()),
                 _ => 1,
             };
 
@@ -1312,10 +1317,10 @@ impl CacheRef {
     /// from the bytes it received.
     ///
     /// The remaining pages form a batch that other readers can join. For [Expectation::Once],
-    /// consecutive misses can share a range of up to [WARM_PAGES_PER_READ] pages. A reader
-    /// can use its page as soon as its range arrives. A short or failed range publishes
-    /// no pages.
-    /// The warm waits for the batch to end, so a read error after its last page still fails it.
+    /// groups of [consecutive misses](warm_pages_per_read) can share a storage range. A
+    /// reader can use its page as soon as that range arrives. A short or failed range
+    /// publishes no pages. The warm waits for the batch to end, so a read error after
+    /// its last page still fails it.
     ///
     /// A page that fails validation, or that a failed source never supplies, is not cached. A
     /// failure in one source does not stop the others. Once every source finishes, the warm
@@ -1390,6 +1395,7 @@ impl CacheRef {
                 }
             }
             (!pages.is_empty()).then(|| {
+                // Combining even two pages can delay a reader joining the first one.
                 let request = match (expectation, pages.len()) {
                     (Expectation::Once, 1) => BatchRequest::Contiguous,
                     (Expectation::Once, 4..) if page_len <= BLOB_PAGE_SIZE as usize => {
@@ -4591,7 +4597,9 @@ mod tests {
 
     #[rstest]
     #[case::two_pages(1, Step::Fail(Error::ReadFailed))]
-    #[case::short_group(WARM_PAGES_PER_READ, Step::Yield(0, full_page(0)))]
+    #[case::four(4, Step::Yield(0, full_page(0)))]
+    #[case::eight(8, Step::Yield(0, full_page(0)))]
+    #[case::sixteen(16, Step::Yield(0, full_page(0)))]
     fn test_warm_once_publishes_one_range_before_another_fails(
         #[case] last: usize,
         #[case] failure: Step,
@@ -4663,7 +4671,10 @@ mod tests {
     }
 
     #[rstest]
-    #[case::aligned(4096, &[(2, 2), (3, 3), (4, 1), (16, 1), (17, 2), (64, 4), (65, 5)])]
+    #[case::aligned(4096, &[
+        (2, 2), (3, 3), (4, 1), (5, 2), (8, 2), (9, 2), (16, 2), (17, 2),
+        (32, 2), (33, 5), (64, 8), (65, 9), (96, 12),
+    ])]
     #[case::large(8192, &[(4, 4)])]
     fn test_warm_once_bounds_each_storage_range(
         #[case] physical: u32,
