@@ -5107,6 +5107,7 @@ mod tests {
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             knobs::input::PLAN_TAG,
             knobs::input::SCENARIO_TAG,
+            commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
         ];
         assert!(!tags.contains(&LEAD_IN_TAG), "{tags:?}");
     }
@@ -5141,6 +5142,7 @@ mod tests {
             commonware_consensus_fuzz_core::rollback::ROLLBACK_TAG,
             knobs::input::PLAN_TAG,
             knobs::input::SCENARIO_TAG,
+            commonware_consensus_fuzz_core::single_node_tear::TEAR_TAG,
         ];
         let unique: std::collections::BTreeSet<u8> = tags.into_iter().collect();
         assert_eq!(
