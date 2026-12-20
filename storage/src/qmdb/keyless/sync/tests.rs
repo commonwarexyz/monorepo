@@ -23,8 +23,9 @@ use crate::{
             },
         },
     },
+    utils::codec::ReplayValue,
 };
-use commonware_codec::{FixedSize, Read, Write};
+use commonware_codec::FixedSize;
 use commonware_cryptography::{Sha256, sha256};
 use commonware_macros::{boxed, select};
 use commonware_runtime::{Runner as _, Supervisor as _, buffer::paged::CacheRef, deterministic};
@@ -1537,32 +1538,6 @@ fn test_keyless_local_pinned_nodes_rejects_target_before_local_lower_bound() {
         );
         drop(journal);
     });
-}
-
-/// Count attempts to decode a value, even when the caller drops it immediately.
-#[derive(Clone, Debug)]
-struct ReplayValue(u8);
-
-impl FixedSize for ReplayValue {
-    const SIZE: usize = 1024;
-}
-
-impl Write for ReplayValue {
-    fn write(&self, buf: &mut impl bytes::BufMut) {
-        [self.0; Self::SIZE].write(buf);
-    }
-}
-
-impl Read for ReplayValue {
-    type Cfg = Arc<AtomicUsize>;
-
-    fn read_cfg(
-        buf: &mut impl commonware_codec::Buf,
-        decodes: &Self::Cfg,
-    ) -> Result<Self, commonware_codec::Error> {
-        decodes.fetch_add(1, Ordering::Relaxed);
-        Ok(Self(<[u8; Self::SIZE]>::read_cfg(buf, &())?[0]))
-    }
 }
 
 type ReplayDb = variable::Db<
