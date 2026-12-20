@@ -4,7 +4,7 @@ use super::{
     cache,
     certified::Certified,
     delivery::PendingVerification,
-    durability::{self, DispatchGate, Interrupted, SyncPool, finish_syncs, observe},
+    durability::{self, DispatchGate, Interrupted, SyncPool, observe},
     floor::{Cutoff, Floor, Processed, State as FloorState, closed_epoch, retained_from},
     mailbox::{CommitmentFallback, Mailbox, Message},
     reader::{self, Reader},
@@ -485,13 +485,12 @@ where
         Buf: Buffer<V, Name = N>,
     {
         let mut actor = Box::new(self);
-        spawn_cell!(actor.context, async move {
-            // Callers wait for their own verification and certification writes. Keep the
-            // actor's remaining receipts here so a stopped worker cannot hide a write failure.
-            let mut syncs = SyncPool::new();
-            let result = actor.run(application, buffer, resolver, &mut syncs).await;
-            finish_syncs(result, syncs).await;
-        })
+        spawn_cell!(
+            actor.context,
+            actor
+                .run(application, buffer, resolver)
+                .unwrap_or_else(|Interrupted| ())
+        )
     }
 
     /// Like [`Self::start`], without a broadcast buffer.
@@ -512,7 +511,6 @@ where
         mut application: impl Reporter<Activity = Update<V::ApplicationBlock, A>>,
         mut buffer: Buf,
         (mut resolver_rx, mut resolver): (handler::Receiver<V::Commitment>, R),
-        syncs: &mut SyncPool,
     ) -> Result<(), Interrupted>
     where
         R: TargetedResolver<Key = ResolverRequestFor<V>, Subscriber = Annotation, Name = N>,
@@ -578,6 +576,7 @@ where
         .instrument(info_span!("marshal.actor.start"))
         .await?;
 
+        let mut syncs = SyncPool::new();
         select_loop! {
             self.context,
             on_start => {
@@ -656,7 +655,7 @@ where
                         message,
                         &mut resolver,
                         &mut waiters,
-                        syncs,
+                        &mut syncs,
                         &mut buffer,
                         &mut application,
                     )
@@ -673,7 +672,7 @@ where
                         message,
                         &mut resolver_rx,
                         &mut resolver,
-                        syncs,
+                        &mut syncs,
                         &mut buffer,
                         &mut application,
                     )
@@ -688,7 +687,7 @@ where
         self.stream = match self.stream.sync().await {
             Ok(stream) => stream,
             Err(metadata::Error::Runtime(err)) if err.is_closed_or_aborted() => {
-                return Err(Interrupted::default());
+                return Err(Interrupted);
             }
             Err(e) => panic!("failed to sync stream metadata: {e}"),
         };
@@ -724,7 +723,7 @@ where
                 }
                 Err(e) => {
                     debug!(?e, %height, "application acknowledgement dropped, stopping marshal");
-                    return Err(Interrupted::default());
+                    return Err(Interrupted);
                 }
             }
 
@@ -909,15 +908,9 @@ where
                     .put_notarization(round, digest, &notarization)
                     .await;
 
-                // Installing a floor can interrupt ingest before we can cache the block.
+                // Include the block in this report when it is available locally.
                 let mut block_sync = None;
-                let result = async {
-                    let Some(block) = self.find_block_by_commitment(buffer, commitment).await
-                    else {
-                        // A notarization alone is insufficient to fetch a missing block.
-                        debug!(?round, "notarized block unavailable locally");
-                        return Ok(self);
-                    };
+                if let Some(block) = self.find_block_by_commitment(buffer, commitment).await {
                     (self, _) = self
                         .ingest(block.clone(), buffer, application, resolver)
                         .await?;
@@ -935,17 +928,17 @@ where
                             self.cache.put_notarized(round, digest, &block).await;
                         block_sync = Some((handle, "notarized"));
                     }
-                    Ok(self)
+                } else {
+                    // A notarization alone is insufficient to fetch a missing block.
+                    debug!(?round, "notarized block unavailable locally");
                 }
-                .await;
 
-                // Register every accepted write before propagating the floor result.
+                // Cache writes can finish while the actor handles other messages.
                 syncs.push(
                     observe(Some(round), (certificate, "notarization"), block_sync)
                         .map_ok(|()| None)
                         .boxed(),
                 );
-                return result;
             }
             Message::Finalization { finalization, .. } => {
                 let round = finalization.round();
@@ -2322,16 +2315,12 @@ where
         let mut cached = durability::wait(sync, Some(round), "finalization");
         loop {
             select! {
-                Some(result) = syncs.next() => match result {
-                    Ok(Some(seq)) => self = self.release_finalized(seq, application).await,
-                    Ok(None) => {}
-                    Err(stopped) => {
-                        // Shutdown must still observe a ready cache write failure.
-                        syncs.push(cached.map(|_| Ok(None)).boxed());
-                        return Err(stopped);
+                Some(result) = syncs.next() => {
+                    if let Some(seq) = result? {
+                        self = self.release_finalized(seq, application).await;
                     }
                 },
-                durable = &mut cached => return durable.then_some(self).ok_or(Interrupted::default()),
+                result = &mut cached => return result.map(|()| self),
             }
         }
     }
@@ -2416,7 +2405,7 @@ where
         )
         .unwrap_or_else(|e| panic!("failed to start finalization archive sync: {e}"));
 
-        // Blocking and pooled callers must observe the same pair on shutdown.
+        // Neither store alone proves the block is ready for delivery.
         let completion = observe(
             round,
             (blocks, "finalized blocks"),

@@ -8296,7 +8296,7 @@ pub fn dispatch_while_next_finalization_syncs<H: TestHarness>() {
     });
 }
 
-/// A stopped archive worker must not hide a failure from the concurrent certificate write.
+/// An interrupted archive sync or failed certificate sync stops delivery while the other waits.
 pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
     let runner = deterministic::Runner::new(
         deterministic::Config::new()
@@ -8304,18 +8304,21 @@ pub fn archive_shutdown_during_finalization_sync<H: TestHarness>(failed: bool) {
             .with_timeout(Some(Duration::from_secs(15))),
     );
     runner.start(|mut context| async move {
-        // Both writes are waiting when the archive worker stops.
+        // Hold the first block's archive write and the next certificate's cache write.
         let (mut run, [one, two]) =
             HeldSyncRun::<H>::start::<2>(&mut context, "archive-shutdown").await;
         let (archive, cache) = run.hold_overlapping_syncs(&one, &two).await;
 
-        // Leave the cache pending or make its error ready before the actor runs.
-        drop(archive);
+        // Finish only the write that stops the actor.
         if failed {
             cache
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
+        } else {
+            drop(archive);
         }
+
+        // Neither block can be delivered.
         let result = run.marshal.handle.await;
         if failed {
             assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
@@ -8450,14 +8453,9 @@ pub fn shutdown_during_blocking_sync<H: TestHarness>(
     });
 }
 
-/// A cooperative stop checks ready failures without waiting for unfinished writes.
-pub fn shutdown_observes_archive_failure<H: TestHarness>(failed: bool) {
-    let runner = deterministic::Runner::new(
-        deterministic::Config::new()
-            .with_catch_panics(true)
-            .with_timeout(Some(Duration::from_secs(15))),
-    );
-    runner.start(|mut context| async move {
+/// A cooperative stop cancels the archive wait before the actor can deliver the block.
+pub fn shutdown_cancels_archive_wait<H: TestHarness>(failed: bool) {
+    deterministic::Runner::timed(Duration::from_secs(15)).start(|mut context| async move {
         // Leave the actor in its outer select with a pending archive receipt.
         let (mut run, [(block, proof)]) =
             HeldSyncRun::<H>::start::<1>(&mut context, "archive-stop").await;
@@ -8472,19 +8470,14 @@ pub fn shutdown_observes_archive_failure<H: TestHarness>(failed: bool) {
             Some(Processed::Block(Height::zero()))
         );
 
-        // Signal shutdown in the same turn as the error, before the actor can poll again.
+        // Stop before the actor can poll either a pending or a failed write again.
         if failed {
             sync.release
                 .send(Err(commonware_runtime::Error::WriteFailed))
                 .unwrap();
         }
         context.child("stop").stop(0, None).await.unwrap();
-        let result = run.marshal.handle.await;
-        if failed {
-            assert!(matches!(result, Err(commonware_runtime::Error::Exited)));
-        } else {
-            result.expect("a pending archive write must not prevent shutdown");
-        }
+        run.marshal.handle.await.unwrap();
         assert!(run.application.pending_ack_heights().is_empty());
     });
 }
