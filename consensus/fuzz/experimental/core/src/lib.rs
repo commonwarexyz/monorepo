@@ -10,6 +10,7 @@ pub mod fault_budget;
 pub mod fault_envelope;
 pub mod fault_log;
 pub mod gray_failure;
+pub mod hosts;
 pub mod ingress;
 pub mod network;
 pub mod progress;
@@ -931,7 +932,7 @@ pub async fn setup_baseline_network<P: simplex::Simplex>(
 }
 
 /// Starts the simulated network of `participants`.
-async fn start_network<P: simplex::Simplex>(
+pub(crate) async fn start_network<P: simplex::Simplex>(
     context: &deterministic::Context,
     participants: &[PublicKeyOf<P>],
 ) -> Oracle<PublicKeyOf<P>, deterministic::Context> {
