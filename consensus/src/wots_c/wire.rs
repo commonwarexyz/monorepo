@@ -57,6 +57,14 @@ pub(super) fn forest_id<E: EpochConfig, V: Variant>(
 }
 
 impl<E: EpochConfig, V: Variant> Manifest<E, V> {
+    /// The version and catalog precede any geometry-dependent fields.
+    pub(super) fn read_context(input: &mut impl Buf) -> Result<ForestId, Error> {
+        if u8::read(input)? != VERSION {
+            return Err(Error::Invalid("Manifest", "unknown version"));
+        }
+        ForestId::read(input)
+    }
+
     pub(super) fn sign(
         authority: &Authority,
         context: ForestId,
@@ -89,8 +97,8 @@ impl<E: EpochConfig, V: Variant> Manifest<E, V> {
 
     /// Returns the validator's local issuance serial (always `>= 1` on the wire).
     ///
-    /// Used only for monotonic local ordering on the issuing validator. Never
-    /// use this value to prefer one remote manifest over another.
+    /// Two authenticated IDs for one issuer and serial prove equivocation.
+    /// Both IDs remain usable for historical verification.
     pub const fn serial(&self) -> u32 {
         self.serial
     }
@@ -115,10 +123,7 @@ impl<E: EpochConfig, V: Variant> Read for Manifest<E, V> {
     type Cfg = ();
 
     fn read_cfg(input: &mut impl Buf, _: &()) -> Result<Self, Error> {
-        if u8::read(input)? != VERSION {
-            return Err(Error::Invalid("Manifest", "unknown version"));
-        }
-        let context = ForestId::read(input)?;
+        let context = Self::read_context(input)?;
         let issuer = Participant::new(u32::read(input)?);
         let serial = u32::read(input)?;
         if serial == 0 {

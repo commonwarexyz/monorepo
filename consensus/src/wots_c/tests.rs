@@ -159,7 +159,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
             .unwrap();
         let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
         let signer = S::signer(session).unwrap();
-        let _run = actor.start(net);
+        let _run = actor.start(net, control.clone());
         let foreign = Round::new(Epoch::new(8), View::new(1));
         assert!(Nullify::<S>::sign::<Digest>(&signer, foreign).is_none());
         let mut seen = BTreeSet::new();
@@ -182,7 +182,7 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
             Actor::open(ctx.child("reader"), config("b"), remote.clone(), Sequential)
                 .await
                 .unwrap();
-        let _read = observer.start(reader);
+        let _read = observer.start(reader, other);
         // A block can start with an arbitrary decodable proof. Only a
         // request for a proof should ever initiate a pull.
         let check = S::marshal::<Digest>(mailbox.clone());
@@ -318,7 +318,7 @@ fn multirole_lease_burns_cancelled_slots_and_preserves_known_terms() {
         );
         let scheme = M::signer(&parameters, session).unwrap();
         let verifier = M::verifier(&parameters, cold.clone()).unwrap();
-        let _run = actor.start(channel);
+        let _run = actor.start(channel, oracle.control(id(17)));
         let cancelled = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
         drop(cancelled);
         let handle = M::reserve(&scheme, 2, false).await.unwrap().unwrap();
@@ -568,7 +568,10 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             .await
             .unwrap();
             let (service, session) = service.signer(authority, Some(initial)).await.unwrap();
-            service.start(control.register(4, BOUNDED_QUOTA).await.unwrap());
+            service.start(
+                control.register(4, BOUNDED_QUOTA).await.unwrap(),
+                control.clone(),
+            );
             let scheme = M::signer(protocol.parameters(), session).unwrap();
             let app = MockApplication::new();
             let reporter = RecordingReporter::<M, Digest>::default();
@@ -637,10 +640,11 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
                 .unwrap();
         let _archive = actor.start(
             oracle
-                .control(reader)
+                .control(reader.clone())
                 .register(4, BOUNDED_QUOTA)
                 .await
                 .unwrap(),
+            oracle.control(reader),
         );
         let inspect = verifier.marshal_preflight::<Sha256>(&mailbox).unwrap();
         let wrong = multimmit::marshal::Key::Lqc {
@@ -684,7 +688,10 @@ fn live_simplex_finalizes_across_refresh() {
             .await
             .unwrap();
             let (actor, session) = actor.signer(authority, Some(initial)).await.unwrap();
-            actor.start(control.register(3, BOUNDED_QUOTA).await.unwrap());
+            actor.start(
+                control.register(3, BOUNDED_QUOTA).await.unwrap(),
+                control.clone(),
+            );
             let scheme = S::signer(session).unwrap();
             let elector = RoundRobin::<Sha256>::default();
             let reporter = mocks::reporter::Reporter::new(
@@ -764,7 +771,7 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
         let catalog = Catalog::new(Protocol::Multimmit, NS, EPOCH, roster.clone()).unwrap();
         let network = start_network(&ctx, vec![owner.clone()], 32768).await;
         let channel = network
-            .control(owner)
+            .control(owner.clone())
             .register(0, BOUNDED_QUOTA)
             .await
             .unwrap();
@@ -774,7 +781,7 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
             .await
             .unwrap();
         let (actor, session) = actor.signer(key, Some(initial)).await.unwrap();
-        let _task = actor.start(channel);
+        let _task = actor.start(channel, network.control(owner));
         let mut used = BTreeSet::new();
         let mut forests = BTreeSet::new();
         // Spend slot zero on control. Even a batch that exceeds the
@@ -815,7 +822,145 @@ fn data_batch_spans_generations_and_restarts_at_the_synced_frontier() {
 }
 
 #[test]
-fn archive_admission_replenishes_after_competing_manifests() {
+fn refresh_faults_are_attributed_to_the_signer_or_the_supplier() {
+    runner().start(|mut ctx| async move {
+        let owner = id(1);
+        let reader = id(2);
+        let bad = id(3);
+        let relay = id(4);
+        let peers = vec![owner.clone(), reader.clone(), bad.clone(), relay.clone()];
+        let net = start_network(&ctx, peers.clone(), 32768).await;
+        let reader_control = net.control(reader.clone());
+        let incoming = reader_control.register(0, BOUNDED_QUOTA).await.unwrap();
+        let (mut sender, mut requests) = net
+            .control(bad.clone())
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let (mut origin, _rx) = net
+            .control(owner.clone())
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let relay_control = net.control(relay.clone());
+        let outgoing = relay_control.register(0, BOUNDED_QUOTA).await.unwrap();
+        link_all(&net, &peers).await;
+        ctx.sleep(Duration::from_millis(10)).await;
+
+        let authority = Authority::from_seed(17);
+        let registration = Initial::<E>::generate(&mut ctx, &Sequential).registration(&authority);
+        let catalog = || {
+            Catalog::new(
+                Protocol::Simplex,
+                NS,
+                EPOCH,
+                vec![(owner.clone(), registration.clone())],
+            )
+            .unwrap()
+        };
+        let (actor, mail) =
+            Actor::open(ctx.child("reader"), config("reader"), catalog(), Sequential)
+                .await
+                .unwrap();
+        let _reader = actor.start(incoming, reader_control);
+        let (server, archive) =
+            Actor::open(ctx.child("relay"), config("relay"), catalog(), Sequential)
+                .await
+                .unwrap();
+        let _server = server.start(outgoing, relay_control);
+        let issuer = Participant::new(0);
+        let make = |rng: &mut deterministic::Context| {
+            let roots = Initial::<E>::generate(rng, &Sequential)
+                .registration(&authority)
+                .roots;
+            Manifest::sign(&authority, mail.catalog().commitment(), issuer, 1, roots)
+        };
+        let first = make(&mut ctx);
+        let second = make(&mut ctx);
+        let mut forged = first.clone();
+        forged.signature = second.signature.clone();
+
+        // A delayed manifest with a different suite and epoch has a different
+        // size. Inspect its catalog context before applying today's bounds.
+        let stale_roots = Initial::<E, WotsCBlake3_256>::generate(&mut ctx, &Sequential)
+            .registration(&authority)
+            .roots;
+        let stale = Manifest::sign(&authority, Digest([13; 32]), issuer, 1, stale_roots);
+        origin.send(
+            Recipients::One(reader.clone()),
+            (actor::ANNOUNCE, stale).encode(),
+            false,
+        );
+
+        // Neither an unsolicited reply nor an unanswered GET proves a fault.
+        sender.send(
+            Recipients::One(reader.clone()),
+            (actor::FOUND, forged.clone()).encode(),
+            false,
+        );
+        assert!(matches!(
+            mail.ensure(relay.clone(), issuer, first.id()).await,
+            Err(Error::Missing(_))
+        ));
+        assert!(net.blocked().await.unwrap().is_empty());
+
+        let (result, ()) = futures::join!(mail.ensure(bad.clone(), issuer, first.id()), async {
+            let (source, _) = requests.recv().await.unwrap();
+            assert_eq!(source, reader);
+            sender.send(
+                Recipients::One(source),
+                (actor::FOUND, forged).encode(),
+                false,
+            );
+        });
+        assert!(matches!(result, Err(Error::Missing(_))));
+        assert_eq!(
+            net.blocked().await.unwrap(),
+            vec![(reader.clone(), bad.clone())]
+        );
+        assert!(!mail.catalog().contains(issuer, first.id()));
+
+        net.unblock(reader.clone(), bad.clone()).await.unwrap();
+        sender.send(Recipients::One(reader.clone()), vec![actor::FOUND], false);
+        ctx.sleep(Duration::from_millis(10)).await;
+        assert_eq!(net.blocked().await.unwrap(), vec![(reader.clone(), bad)]);
+
+        // A bad announcement is checked on demand. The honest supplier can
+        // still complete that same request after the owner is disconnected.
+        let mut preview = first.clone();
+        preview.signature = second.signature.clone();
+        origin.send(
+            Recipients::One(reader.clone()),
+            (actor::ANNOUNCE, preview).encode(),
+            false,
+        );
+        ctx.sleep(Duration::from_millis(10)).await;
+        archive.install(first.clone()).await.unwrap();
+        mail.ensure(relay.clone(), issuer, first.id())
+            .await
+            .unwrap();
+        assert!(
+            net.blocked()
+                .await
+                .unwrap()
+                .contains(&(reader.clone(), owner.clone()))
+        );
+
+        net.unblock(reader.clone(), owner.clone()).await.unwrap();
+        archive.install(second.clone()).await.unwrap();
+        mail.ensure(relay.clone(), issuer, second.id())
+            .await
+            .unwrap();
+        let blocked = net.blocked().await.unwrap();
+        assert!(blocked.contains(&(reader.clone(), owner)));
+        assert!(!blocked.contains(&(reader, relay)));
+        assert!(mail.catalog().contains(issuer, first.id()));
+        assert!(mail.catalog().contains(issuer, second.id()));
+    });
+}
+
+#[test]
+fn archive_admission_replenishes_after_competing_requests() {
     runner().start(|mut ctx| async move {
         let a = id(1);
         let b = id(2);
@@ -843,6 +988,7 @@ fn archive_admission_replenishes_after_competing_manifests() {
                 .register(0, BOUNDED_QUOTA)
                 .await
                 .unwrap(),
+            net.control(relay.clone()),
         );
         let source = Catalog::new(Protocol::Simplex, NS, EPOCH, roster.clone()).unwrap();
         let destination = Catalog::new(Protocol::Simplex, NS, EPOCH, roster).unwrap();
@@ -861,12 +1007,13 @@ fn archive_admission_replenishes_after_competing_manifests() {
             .await
             .unwrap();
         let mut announcements = channel.0.clone();
-        let _server = server.start(channel);
+        let _server = server.start(channel, net.control(a.clone()));
         let _reader = reader.start(
             net.control(b.clone())
                 .register(0, BOUNDED_QUOTA)
                 .await
                 .unwrap(),
+            net.control(b.clone()),
         );
         link_all(&net, &peers).await;
         ctx.sleep(Duration::from_millis(10)).await;
@@ -875,7 +1022,8 @@ fn archive_admission_replenishes_after_competing_manifests() {
             let roots = Initial::<E>::generate(&mut ctx, &Sequential)
                 .registration(&authority)
                 .roots;
-            let manifest = Manifest::sign(&authority, destination.commitment(), issuer, 1, roots);
+            let manifest =
+                Manifest::sign(&authority, destination.commitment(), issuer, i + 1, roots);
             ids.push(manifest.id());
             if i == 2 {
                 // The issuer announces the real ID with a signature over different roots.

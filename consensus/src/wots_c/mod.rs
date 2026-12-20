@@ -41,13 +41,15 @@
 //!    between provisioning and activation. Keep the private partition and
 //!    engine journal together on exclusive, rollback-protected storage.
 //! 3. Call [`Actor::start`] on a dedicated authenticated channel before starting
-//!    the engine. Allow one [`Manifest`] plus a one-byte tag per frame. Supervise
-//!    the returned handle alongside the engine. Stop the engine on service failure.
+//!    the engine. Supply its P2P blocker and allow one [`Manifest`] plus a
+//!    one-byte tag per frame. Supervise the returned handle alongside the
+//!    engine. Stop the engine on service failure.
 //! 4. Give the voter the [`Session`] and independent readers a [`Scheme::verifier`].
-//!    Attach the [Simplex gates](crate::simplex::scheme::wots_c::refresh) or
-//!    [Multimmit gates](crate::multimmit::Engine::start_with_refresh) to
-//!    resolve missing forests from a frame's sender. Marshal backfill needs a
-//!    separate [`Preflight`]. Combine both sides of a cross-epoch proof with
+//!    Start [Simplex](crate::simplex::Engine::start_with_refresh) or
+//!    [Multimmit](crate::multimmit::Engine::start_with_refresh) with the
+//!    mailbox to resolve missing forests from each frame's supplier. For
+//!    Marshal, wrap the resolver consumer in [`Repair`] with a separate
+//!    [`Preflight`]. Combine both sides of a cross-epoch proof with
 //!    [`both`]. Resolve an object's [`References`] before calling synchronous
 //!    verification so a local miss cannot be mistaken for a bad signature.
 //! 5. Stop the voter before sealing an epoch. Keep the service running through

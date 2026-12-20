@@ -104,7 +104,7 @@ pub fn initialize() {
     LazyLock::force(&MULTIMMIT);
 }
 
-/// Exercises bounded codecs, manifest tampering, two-peer repair and lease recovery.
+/// Exercises bounded codecs, manifest tampering, repair through a relay and lease recovery.
 ///
 /// The bits of `input[0]` select the protocol, rival manifest, delayed links,
 /// tampered announcements and crash-recovery lease simulation.
@@ -158,9 +158,12 @@ pub fn exercise(input: &[u8]) {
     runner.start(|ctx| async move {
         let a = keys.owner.clone();
         let b = ed25519::PrivateKey::from_seed(124).public_key();
-        let peers = vec![a.clone(), b.clone()];
+        // Recovery must still succeed through an honest relay if the issuer
+        // is disconnected for a bad announcement or a conflicting serial.
+        let relay = ed25519::PrivateKey::from_seed(125).public_key();
+        let peers = vec![a.clone(), b.clone(), relay.clone()];
         let network = start_network(&ctx, peers.clone(), 32768).await;
-        let (mut send, rx) = network
+        let (mut send, _rx) = network
             .control(a.clone())
             .register(0, BOUNDED_QUOTA)
             .await
@@ -179,7 +182,7 @@ pub fn exercise(input: &[u8]) {
         )
         .await
         .unwrap();
-        let _reader = reader.start(net_b);
+        let _reader = reader.start(net_b, network.control(b.clone()));
         let issuer = Participant::new(0);
         if mode & 8 != 0 {
             assert!(mail.ensure(a.clone(), issuer, id).await.is_err());
@@ -190,7 +193,7 @@ pub fn exercise(input: &[u8]) {
         if mode & 16 != 0 {
             let mut bytes = vec![ANNOUNCE];
             bytes.extend(mutated);
-            send.send(Recipients::One(b), bytes, false);
+            send.send(Recipients::One(b.clone()), bytes, false);
             ctx.sleep(Duration::from_millis(10)).await;
         }
         let (server, source) = Actor::open(
@@ -201,15 +204,23 @@ pub fn exercise(input: &[u8]) {
         )
         .await
         .unwrap();
-        let _server = server.start((send, rx));
+        let control = network.control(relay.clone());
+        let _server = server.start(control.register(0, BOUNDED_QUOTA).await.unwrap(), control);
         if mode & 32 != 0 {
             let rival = keys.manifests[usize::from((mode >> 1) & 1) ^ 1].clone();
             source.install(rival.clone()).await.unwrap();
-            mail.ensure(a.clone(), issuer, rival.id()).await.unwrap();
+            mail.ensure(relay.clone(), issuer, rival.id())
+                .await
+                .unwrap();
         }
         source.install(fixture.clone()).await.unwrap();
-        mail.ensure(a, issuer, id).await.unwrap();
+        mail.ensure(relay.clone(), issuer, id).await.unwrap();
         assert_eq!(target.manifest(id).unwrap().encode(), fixture.encode());
+        let blocked = network.blocked().await.unwrap();
+        assert!(blocked.iter().all(|(_, peer)| peer == &a));
+        if mode & 32 != 0 {
+            assert!(blocked.iter().any(|(from, peer)| from == &b && peer == &a));
+        }
     });
 }
 

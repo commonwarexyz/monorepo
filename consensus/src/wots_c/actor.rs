@@ -17,7 +17,7 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_formatting::hex;
 use commonware_macros::select;
-use commonware_p2p::{Receiver, Recipients, Sender};
+use commonware_p2p::{Blocker, CheckedSender as _, Receiver, Recipients, Sender, block};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Handle, IoBuf, Spawner,
@@ -34,7 +34,7 @@ use commonware_utils::{
 use futures::FutureExt as _;
 use rand_core::CryptoRng;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     num::NonZeroUsize,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -44,7 +44,7 @@ use std::{
 const GET: u8 = 0;
 
 /// Wire tag replying to a `GET` request with the serialized [`Manifest`].
-const FOUND: u8 = 1;
+pub(super) const FOUND: u8 = 1;
 
 /// Wire tag broadcasting a newly prepared local [`Manifest`] to peers.
 pub(super) const ANNOUNCE: u8 = 2;
@@ -276,6 +276,9 @@ pub struct Actor<
     waiting: usize,
     budgets: Vec<Budget>,
     previews: BTreeMap<Participant, (ForestId, Manifest<E, V>)>,
+    // The journal also reconstructs the evidence needed to block issuers on restart.
+    issued: BTreeSet<(Participant, u32)>,
+    faults: BTreeMap<P, &'static str>,
 }
 
 impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy, V: Variant>
@@ -323,34 +326,34 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             };
             catalog.members.len() + 1
         ];
-        for position in 0..public.size() {
-            let manifest = public.read(position).await?;
-            let id = manifest.id();
-            catalog.check(id, &manifest)?;
-            catalog.insert(id, Arc::new(manifest));
-        }
         let (sender, inbox) = mailbox::new_unreliable(context.child("mailbox"), config.capacity);
         let mailbox = Mailbox {
             sender,
             catalog,
             parallelism: config.capacity.get().min(8),
         };
-        Ok((
-            Self {
-                context,
-                config,
-                mailbox: mailbox.clone(),
-                inbox,
-                public,
-                writer: None,
-                strategy,
-                pending: BTreeMap::new(),
-                waiting: 0,
-                budgets,
-                previews: BTreeMap::new(),
-            },
-            mailbox,
-        ))
+        let mut actor = Self {
+            context,
+            config,
+            mailbox: mailbox.clone(),
+            inbox,
+            public,
+            writer: None,
+            strategy,
+            pending: BTreeMap::new(),
+            waiting: 0,
+            budgets,
+            previews: BTreeMap::new(),
+            issued: BTreeSet::new(),
+            faults: BTreeMap::new(),
+        };
+        for position in 0..actor.public.size() {
+            let manifest = actor.public.read(position).await?;
+            let id = manifest.id();
+            mailbox.catalog.check(id, &manifest)?;
+            actor.index(id, manifest);
+        }
+        Ok((actor, mailbox))
     }
 
     /// Binds this node's SLH-DSA [`Authority`] to its durable private lease cursor.
@@ -386,14 +389,18 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     /// Starts the public manifest actor and supervised private lease writer.
     ///
     /// `network` must be a dedicated authenticated P2P channel sized for
-    /// `1 + Manifest::<E, V>::SIZE` bytes. The returned [`Handle`] resolves to
+    /// `1 + Manifest::<E, V>::SIZE` bytes. Set its per-peer quota for that
+    /// response size. Pass the network's [Blocker] to disconnect senders of
+    /// malformed frames or invalid proofs and issuers of conflicting manifests.
+    /// An unavailable manifest is retryable. The returned [`Handle`] resolves to
     /// `Ok(())` on context shutdown or `Err(_)` on a fatal storage, fencing or
     /// channel error.
     pub fn start(
         self,
         network: (impl Sender<Name = P>, impl Receiver<Name = P>),
+        blocker: impl Blocker<Name = P>,
     ) -> Handle<Result<(), Error>> {
-        self.supervise(move |actor, prepared| actor.run(network, prepared))
+        self.supervise(move |actor, prepared| actor.run(network, blocker, prepared))
     }
 
     /// Starts the actor and private lease writer without a network channel.
@@ -466,11 +473,30 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
             .sum()
     }
 
+    /// Index only authenticated, durable manifests. Each serial is reserved
+    /// before preparation. A second ID at that serial implicates the issuer,
+    /// even when an honest archive supplies both proofs.
+    fn index(&mut self, id: ForestId, manifest: Manifest<E, V>) {
+        let catalog = &self.mailbox.catalog;
+        if catalog.manifest(id).is_some() {
+            return;
+        }
+        if !self.issued.insert((manifest.issuer, manifest.serial)) {
+            let issuer = catalog
+                .members
+                .get(usize::from(manifest.issuer))
+                .expect("verified issuer");
+            self.faults
+                .insert(issuer.clone(), "conflicting forest manifests");
+        }
+        catalog.insert(id, Arc::new(manifest));
+    }
+
     async fn retain(mut self, id: ForestId, manifest: Manifest<E, V>) -> Result<Self, Error> {
         if self.mailbox.catalog.manifest(id).is_none() {
             let (journal, _) = self.public.append(&manifest).await?;
             self.public = journal.sync().await?;
-            self.mailbox.catalog.insert(id, Arc::new(manifest));
+            self.index(id, manifest);
         }
         self.complete(id);
         Ok(self)
@@ -479,9 +505,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
     async fn run(
         mut self,
         (mut sender, mut receiver): (impl Sender<Name = P>, impl Receiver<Name = P>),
+        mut blocker: impl Blocker<Name = P>,
         mut prepared: Prepared<E, V>,
     ) -> Result<(), Error> {
         loop {
+            while let Some((peer, reason)) = self.faults.pop_first() {
+                block!(blocker, peer, reason, "invalid forest refresh");
+            }
             let next = self.pending.values().map(|p| p.deadline).min();
             let timeout = next.map(|t| self.context.sleep_until(t));
             let timer = async move {
@@ -557,6 +587,11 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                         reply.send_lossy(Ok(()));
                         return Ok(self);
                     }
+                    let owner = members
+                        .get(usize::from(issuer))
+                        .expect("announcement from owner");
+                    self.faults
+                        .insert(owner.clone(), "invalid forest announcement");
                 }
                 self.queue(peer, issuer, id, reply);
             }
@@ -587,29 +622,44 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
         sender: &mut impl Sender<Name = P>,
     ) -> Result<Self, Error> {
         let Ok(tag) = u8::read(&mut bytes) else {
+            self.faults.insert(peer, "empty refresh frame");
             return Ok(self);
         };
         match tag {
             GET => {
-                if let Ok(id) = ForestId::decode(bytes)
-                    && let Some(manifest) = self.mailbox.catalog.manifest(id)
-                {
-                    sender.send(
-                        Recipients::One(peer),
-                        encode_manifest_frame(FOUND, manifest.as_ref()),
-                        false,
-                    );
-                }
-            }
-            FOUND | ANNOUNCE if bytes.remaining() == Manifest::<E, V>::SIZE => {
-                let Ok(manifest) = Manifest::<E, V>::decode(bytes) else {
+                let Ok(id) = ForestId::decode(bytes) else {
+                    self.faults.insert(peer, "malformed forest request");
                     return Ok(self);
                 };
-                let id = manifest.id();
-                let issuer = manifest.issuer;
-                if self.mailbox.catalog.manifest(id).is_some()
-                    || usize::from(issuer) >= self.mailbox.catalog.members.len()
+                if let Some(manifest) = self.mailbox.catalog.manifest(id)
+                    && let Ok(checked) = sender.check(Recipients::One(peer))
                 {
+                    checked.send(encode_manifest_frame(FOUND, &manifest), false);
+                }
+            }
+            FOUND | ANNOUNCE => {
+                let catalog = &self.mailbox.catalog;
+                // A delayed frame can belong to an epoch with a different forest size.
+                if Manifest::<E, V>::read_context(&mut bytes.clone())
+                    .is_ok_and(|context| context != catalog.context)
+                {
+                    return Ok(self);
+                }
+                if bytes.remaining() != Manifest::<E, V>::SIZE {
+                    self.faults.insert(peer, "invalid forest manifest size");
+                    return Ok(self);
+                }
+                let Ok(manifest) = Manifest::<E, V>::decode(bytes) else {
+                    self.faults.insert(peer, "malformed forest manifest");
+                    return Ok(self);
+                };
+                let issuer = manifest.issuer;
+                if usize::from(issuer) >= catalog.members.len() {
+                    self.faults.insert(peer, "unknown forest issuer");
+                    return Ok(self);
+                }
+                let id = manifest.id();
+                if catalog.manifest(id).is_some() {
                     return Ok(self);
                 }
                 let expected = self.pending.get(&(peer.clone(), id)).is_some_and(|p| {
@@ -620,7 +670,8 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                 if expected {
                     if self.mailbox.catalog.check(id, &manifest).is_ok() {
                         self = self.retain(id, manifest).await?;
-                    } else if let Some(pending) = self.pending.remove(&(peer, id)) {
+                    } else if let Some(pending) = self.pending.remove(&(peer.clone(), id)) {
+                        self.faults.insert(peer, "invalid forest signature");
                         // Consume the attempt. Replaying a bad signature over
                         // the same ID cannot keep forcing SLH verification.
                         self.waiting -= pending.replies.len();
@@ -636,7 +687,9 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     self.previews.insert(issuer, (id, manifest));
                 }
             }
-            _ => {}
+            _ => {
+                self.faults.insert(peer, "unknown refresh tag");
+            }
         }
         Ok(self)
     }
