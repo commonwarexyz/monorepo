@@ -1207,6 +1207,7 @@ mod tests {
         },
         merkle::{Bagging, hasher::Standard, mmb, mmr},
     };
+    use bytes::Bytes;
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -1287,6 +1288,13 @@ mod tests {
             }
             Ok(result)
         }
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            let items = self.read_many(positions).await?;
+            Ok(items.iter().map(Encode::encode).collect())
+        }
         fn try_read_sync(&self, _: u64) -> Option<u64> {
             None
         }
@@ -1310,6 +1318,19 @@ mod tests {
                 let items = vec![self.read(start).await?];
                 Ok(Batch { start, items })
             }))
+        }
+
+        async fn replay_encoded(
+            &self,
+            range: Range<u64>,
+            _: NonZeroUsize,
+            _: ReadOptions,
+            mut visit: impl FnMut(u64, &[u8], &()) -> Result<(), JournalError> + Send,
+        ) -> Result<(), JournalError> {
+            for pos in range {
+                visit(pos, &self.read(pos).await?.to_be_bytes(), &())?;
+            }
+            Ok(())
         }
     }
 

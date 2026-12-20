@@ -12,6 +12,8 @@
 //! recoverable.
 
 use super::Error;
+use bytes::Bytes;
+use commonware_codec::{Buf, Read};
 use commonware_runtime::{Error as RuntimeError, Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
@@ -81,6 +83,41 @@ const fn blob_end_position(blob: u64, items_per_blob: u64, end: u64) -> u64 {
 
     // Earlier blobs have a representable natural boundary
     (blob + 1) * items_per_blob
+}
+
+/// Split a readable range into its nonempty runs of positions within each blob.
+///
+/// ```text
+/// 10 items per blob
+/// 7..23  ->  (0, 7..10)  (1, 10..20)  (2, 20..23)
+/// ```
+fn replay_ranges(
+    bounds: Range<u64>,
+    range: &Range<u64>,
+    items_per_blob: u64,
+) -> Result<impl Iterator<Item = (u64, Range<u64>)>, Error> {
+    // Check the endpoints before pruning, even for an empty range.
+    if range.start > range.end {
+        return Err(Error::ItemOutOfRange(range.start));
+    }
+    if range.end > bounds.end {
+        return Err(Error::ItemOutOfRange(range.end));
+    }
+    if range.start < bounds.start {
+        return Err(Error::ItemPruned(range.start));
+    }
+
+    // Clamp each run before advancing. The last blob can extend past u64::MAX.
+    let mut pos = range.start;
+    Ok(std::iter::from_fn(move || {
+        if pos == range.end {
+            return None;
+        }
+        let blob = position_to_blob(pos, items_per_blob);
+        let start = pos;
+        pos = blob_end_position(blob, items_per_blob, range.end);
+        Some((blob, start..pos))
+    }))
 }
 
 /// The batch decoded by one [BatchDecoder::next] call.
@@ -201,6 +238,17 @@ impl<T> IntoIterator for Batch<T> {
     }
 }
 
+/// An unframed payload. Both batch readers limit the input to exactly one item.
+struct Payload(Bytes);
+
+impl Read for Payload {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        Ok(Self(buf.copy_to_bytes(buf.remaining())))
+    }
+}
+
 /// A read-only, position-based view of a contiguous journal.
 ///
 /// Maintains a monotonically increasing position counter where each appended item receives a unique
@@ -208,8 +256,8 @@ impl<T> IntoIterator for Batch<T> {
 ///
 /// Returned items may retain shared backing allocations larger than their byte fields.
 pub trait Contiguous: Send + Sync {
-    /// The type of items stored in the journal.
-    type Item: Send + Sync;
+    /// The stored item. [Self::replay_encoded] lends its decoder settings with each frame.
+    type Item: Read + Send + Sync;
 
     /// Returns the readable positions [start, end). `start` is the pruning boundary.
     /// [Mutable::prune] raises it to the requested position, at most `end`.
@@ -229,6 +277,13 @@ pub trait Contiguous: Send + Sync {
         &self,
         positions: &[impl Borrow<u64> + Sync],
     ) -> impl Future<Output = Result<Vec<Self::Item>, Error>> + Send;
+
+    /// Read the unframed, decompressed encodings at strictly increasing positions.
+    /// Uses the bounds and order of [Self::read_many] without running the item decoder.
+    fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> impl Future<Output = Result<Vec<Bytes>, Error>> + Send;
 
     /// Read an item if it can be done synchronously (e.g. without I/O), returning `None`
     /// otherwise. Decode failures surface as `None` and the async read path reports the error.
@@ -293,6 +348,19 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
+
+    /// Visit every position in `range` in order, with the bounds and read policy of
+    /// [Self::replay]. The first read, decompression or visitor error ends replay.
+    ///
+    /// Each call borrows the item's unframed, decompressed encoding and the journal's
+    /// decoder settings. The bytes need not have passed the item's decoder.
+    fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), Error> + Send,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Items to append via [`Mutable::append_many`].

@@ -57,7 +57,8 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
-use commonware_codec::{Encode, EncodeShared};
+use bytes::Bytes;
+use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -1317,6 +1318,18 @@ where
         Ok(items)
     }
 
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
+    }
+
     fn try_read_sync(&self, position: u64) -> Option<C::Item> {
         if position < self.bounds().start {
             return None;
@@ -1364,6 +1377,21 @@ where
             return Err(JournalError::ItemPruned(range.start));
         }
         self.journal.replay(range, buffer, read_options).await
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
     }
 }
 
@@ -1615,6 +1643,18 @@ where
         self.journal.read_many(positions).await
     }
 
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
+    }
+
     fn try_read_sync(&self, position: u64) -> Option<R::Item> {
         if position < self.bounds().start {
             return None;
@@ -1653,6 +1693,21 @@ where
             return Err(JournalError::ItemPruned(range.start));
         }
         self.journal.replay(range, buffer, read_options).await
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
     }
 }
 
@@ -1914,7 +1969,7 @@ mod tests {
     use crate::{
         journal::contiguous::{
             fixed::{Config as JConfig, Journal as ContiguousJournal},
-            tests::replay_items,
+            tests::{check_encoded_replay, replay_items},
             variable::{Config as VConfig, Journal as VariableJournal},
         },
         merkle::{
@@ -3552,7 +3607,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetch_skips_positions_below_authenticated_bound() {
+    fn test_prefetch_and_encoded_replay_respect_authenticated_bound() {
         deterministic::Runner::default().start(|context| async move {
             let suffix = "prefetch-bound";
             let cfg = journal_config(suffix);
@@ -3602,6 +3657,17 @@ mod tests {
             assert!(journal.journal.try_read_sync(14).is_none());
             journal.prefetch(&[21]).await.unwrap();
             assert!(journal.try_read_sync(21).is_some());
+
+            // The snapshot must enforce the authenticated boundary before the first visit.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            assert!(matches!(
+                snapshot
+                    .replay_encoded(19..21, NZUsize!(64), ReadOptions::default(), |_, _, _| {
+                        panic!("replay visited a pruned range")
+                    })
+                    .await,
+                Err(JournalError::ItemPruned(19))
+            ));
             journal.destroy().await.unwrap();
         });
     }
@@ -5535,6 +5601,18 @@ mod tests {
         (journal, _) = journal.prune(Location::new(20)).await.unwrap();
         assert!(journal.size() > size);
 
+        // Encoded reads honor each view's pruning boundary and the snapshot's frozen tail.
+        let positions = [0, 3, 51, 54];
+        assert!(matches!(
+            journal.read_many_encoded(&positions).await,
+            Err(JournalError::ItemPruned(0))
+        ));
+        let frozen = snapshot.read_many(&positions).await.unwrap();
+        assert_eq!(
+            snapshot.read_many_encoded(&positions).await.unwrap(),
+            frozen.iter().map(Encode::encode).collect::<Vec<_>>()
+        );
+
         // The snapshot still serves the same proof and the same bytes, including for locations
         // the live journal has since pruned.
         let (snapshot_proof2, snapshot_ops2) = snapshot
@@ -5610,6 +5688,10 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
         assert_eq!(replayed, expected);
+        check_encoded_replay(&snapshot, 0..*size, NZUsize!(7), |pos| {
+            &expected[pos as usize]
+        })
+        .await;
         for (position, item) in snapshot.try_read_many_sync(&positions).iter().enumerate() {
             if let Some(item) = item {
                 assert_eq!(item.encode(), expected[position]);

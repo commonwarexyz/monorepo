@@ -1251,9 +1251,13 @@ mod tests {
         index::{Factory, ordered, partitioned, unordered},
         journal::{Error as JournalError, contiguous::Batch},
         merkle::mmr,
-        qmdb::operation::{Committable, Key},
+        qmdb::{
+            any::unordered::{Update as Unordered, variable},
+            operation::{Committable, Key},
+        },
         translator::{EightCap, OneCap},
     };
+    use bytes::Bytes;
     use commonware_codec::{Buf, FixedSize, Read, Write, util::ensure_zeros};
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
@@ -1266,49 +1270,7 @@ mod tests {
     use rand::RngExt as _;
     use std::collections::HashMap;
 
-    /// An operation of a log held in memory.
-    #[derive(Clone)]
-    enum TestOp<K = Vec<u8>> {
-        Update(K),
-        Delete(K),
-        Commit,
-    }
-
-    impl<K> Committable<mmr::Family> for TestOp<K> {
-        fn inactivity_floor(&self) -> Option<Location<mmr::Family>> {
-            matches!(self, Self::Commit).then(|| Location::new(0))
-        }
-
-        fn initial_commit() -> Self {
-            Self::Commit
-        }
-    }
-
-    impl<K: Key> Operation<mmr::Family> for TestOp<K> {
-        type Key = K;
-
-        fn key(&self) -> Option<&K> {
-            match self {
-                Self::Update(key) | Self::Delete(key) => Some(key),
-                Self::Commit => None,
-            }
-        }
-
-        fn into_key(self) -> Option<K> {
-            match self {
-                Self::Update(key) | Self::Delete(key) => Some(key),
-                Self::Commit => None,
-            }
-        }
-
-        fn is_update(&self) -> bool {
-            matches!(self, Self::Update(_))
-        }
-
-        fn is_delete(&self) -> bool {
-            matches!(self, Self::Delete(_))
-        }
-    }
+    type TestOp<K = Vec<u8>> = variable::Operation<mmr::Family, K, u8>;
 
     /// How the replays of a [MemoryLog] end.
     #[derive(Clone, Copy)]
@@ -1323,16 +1285,24 @@ mod tests {
 
     /// A log held in memory, replayed a few operations at a time, that records the range of each
     /// replay.
-    struct MemoryLog<K = Vec<u8>> {
+    struct MemoryLog<K: Key = Vec<u8>> {
         ops: Vec<TestOp<K>>,
+        cfg: (K::Cfg, ()),
         ending: Ending,
         replayed: Mutex<Vec<Range<u64>>>,
     }
 
-    impl<K> MemoryLog<K> {
-        fn new(ops: Vec<TestOp<K>>, ending: Ending) -> Self {
+    impl MemoryLog {
+        fn new(ops: Vec<TestOp>, ending: Ending) -> Self {
+            Self::with_config(ops, ((..).into(), ()), ending)
+        }
+    }
+
+    impl<K: Key> MemoryLog<K> {
+        fn with_config(ops: Vec<TestOp<K>>, key_cfg: K::Cfg, ending: Ending) -> Self {
             Self {
                 ops,
+                cfg: (key_cfg, ()),
                 ending,
                 replayed: Mutex::new(Vec::new()),
             }
@@ -1361,6 +1331,16 @@ mod tests {
                 .iter()
                 .map(|position| self.ops[*position.borrow() as usize].clone())
                 .collect()))
+        }
+
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            Ok(positions
+                .iter()
+                .map(|position| self.ops[*position.borrow() as usize].encode())
+                .collect())
         }
 
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {
@@ -1410,6 +1390,22 @@ mod tests {
                 .collect();
             Ok(stream::iter(batches))
         }
+
+        async fn replay_encoded(
+            &self,
+            range: Range<u64>,
+            _: NonZeroUsize,
+            options: ReadOptions,
+            mut visit: impl FnMut(u64, &[u8], &(K::Cfg, ())) -> Result<(), JournalError> + Send,
+        ) -> Result<(), JournalError> {
+            assert_eq!(options, ReadOptions::DONT_CACHE);
+
+            // Lend the same operation encoding and settings as a variable journal.
+            for loc in range {
+                visit(loc, &self.ops[loc as usize].encode(), &self.cfg)?;
+            }
+            Ok(())
+        }
     }
 
     /// A log of `ops` operations over the keys `key` draws, ending in a commit. A fifth of the
@@ -1422,13 +1418,13 @@ mod tests {
             log.push(if rng.random_range(0..5) == 0 {
                 TestOp::Delete(key)
             } else {
-                TestOp::Update(key)
+                TestOp::Update(Unordered(key, 0))
             });
             if i % 100 == 99 {
-                log.push(TestOp::Commit);
+                log.push(TestOp::initial_commit());
             }
         }
-        log.push(TestOp::Commit);
+        log.push(TestOp::initial_commit());
         log
     }
 
@@ -1438,7 +1434,7 @@ mod tests {
     /// Counts the operations of a chunk.
     struct Counter(Range<u64>, u64);
 
-    impl<K> ChunkVisitor<mmr::Family, TestOp<K>> for Counter {
+    impl<K: Key> ChunkVisitor<mmr::Family, TestOp<K>> for Counter {
         type Output = (Range<u64>, u64);
 
         fn visit(&mut self, _: &TestOp<K>) {
@@ -1518,13 +1514,13 @@ mod tests {
         let mut expected = HashMap::new();
         for (loc, op) in log.ops.iter().enumerate().skip(floor as usize) {
             match op {
-                TestOp::Update(key) => {
+                TestOp::Update(Unordered(key, _)) => {
                     expected.insert(key.clone(), loc as u64);
                 }
                 TestOp::Delete(key) => {
                     expected.remove(key);
                 }
-                TestOp::Commit => {}
+                TestOp::Commit(..) => {}
             }
         }
         let end = log.ops.len() as u64;
@@ -1581,14 +1577,18 @@ mod tests {
         );
     }
 
+    fn check_builds(log: Vec<TestOp>) {
+        check_builds_with_config(log, ((..).into(), ()));
+    }
+
     /// Run [check_build] on `log` for every index type, with translators that do and do
     /// not make keys collide, from the start of the log and from part way in, inline and on
     /// several tasks, replaying from the floor and from the start of the log.
-    fn check_builds<K: Key>(log: Vec<TestOp<K>>) {
+    fn check_builds_with_config<K: Key>(log: Vec<TestOp<K>>, key_cfg: K::Cfg) {
         deterministic::Runner::default().start(|context| async move {
             let mut case = 0;
             let floors = [0, log.len() as u64 / 3];
-            let log = Arc::new(MemoryLog::new(log, Ending::Complete));
+            let log = Arc::new(MemoryLog::with_config(log, key_cfg, Ending::Complete));
             let replays = [Replay::Floor, Replay::Log];
             for (floor, replay) in floors.into_iter().flat_map(|f| replays.map(|r| (f, r))) {
                 for tasks in [1, 3] {
@@ -1716,12 +1716,15 @@ mod tests {
 
     #[test]
     fn test_build_padded_keys() {
-        check_builds(vec![
-            TestOp::Update(PaddedKey([1, 2, 3])),
-            TestOp::Update(PaddedKey([1, 2, 4])),
-            TestOp::Delete(PaddedKey([1, 2, 3])),
-            TestOp::Commit,
-        ]);
+        check_builds_with_config(
+            vec![
+                TestOp::Update(Unordered(PaddedKey([1, 2, 3]), 0)),
+                TestOp::Update(Unordered(PaddedKey([1, 2, 4]), 0)),
+                TestOp::Delete(PaddedKey([1, 2, 3])),
+                TestOp::initial_commit(),
+            ],
+            (),
+        );
     }
 
     #[test]
@@ -1730,12 +1733,14 @@ mod tests {
             let log: Vec<TestOp<FixedBytes<32>>> = log
                 .into_iter()
                 .map(|op| match op {
-                    TestOp::Update(key) => TestOp::Update(FixedBytes::new(key.try_into().unwrap())),
+                    TestOp::Update(Unordered(key, value)) => {
+                        TestOp::Update(Unordered(FixedBytes::new(key.try_into().unwrap()), value))
+                    }
                     TestOp::Delete(key) => TestOp::Delete(FixedBytes::new(key.try_into().unwrap())),
-                    TestOp::Commit => TestOp::Commit,
+                    TestOp::Commit(metadata, floor) => TestOp::Commit(metadata, floor),
                 })
                 .collect();
-            check_builds(log);
+            check_builds_with_config(log, ());
         }
     }
 
@@ -2021,15 +2026,15 @@ mod tests {
 
     #[test]
     fn test_build_without_keys() {
-        check_builds::<Vec<u8>>(vec![]);
-        check_builds::<Vec<u8>>(vec![TestOp::Commit]);
-        check_builds::<Vec<u8>>(vec![TestOp::Commit; 300]);
+        check_builds(vec![]);
+        check_builds(vec![TestOp::initial_commit()]);
+        check_builds(vec![TestOp::initial_commit(); 300]);
 
         // Task budgets at the top of their range must not overflow.
         deterministic::Runner::default().start(|context| async move {
             for ops in [0, 1] {
-                let log = Arc::new(MemoryLog::<Vec<u8>>::new(
-                    vec![TestOp::Commit; ops],
+                let log = Arc::new(MemoryLog::new(
+                    vec![TestOp::initial_commit(); ops],
                     Ending::Complete,
                 ));
                 for tasks in [usize::MAX / 2, usize::MAX] {
@@ -2058,10 +2063,10 @@ mod tests {
         for i in 0u16..600 {
             let mut key = vec![0u8; 24];
             key[..2].copy_from_slice(&i.to_be_bytes());
-            log.push(TestOp::Update(key.clone()));
+            log.push(TestOp::Update(Unordered(key.clone(), 0)));
             log.push(TestOp::Delete(key));
         }
-        log.push(TestOp::Commit);
+        log.push(TestOp::initial_commit());
         check_builds(log);
     }
 
