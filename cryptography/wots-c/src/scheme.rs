@@ -1201,7 +1201,11 @@ impl<V: Variant> PreparedKey<V> {
             }
         }
         starts.zeroize();
-        <V::Suite as private::HashSuite>::run_chains(&mut jobs, n, None);
+
+        // Equal-length chains can run in independent groups with stack-only schedules.
+        for batch in jobs.chunks_mut(simd::KEYGEN_BATCH_CHAINS) {
+            <V::Suite as private::HashSuite>::run_chains(batch, n, None);
+        }
 
         // Separate the tips by key before hashing them with their counter.
         let mut pks = Vec::with_capacity(count);

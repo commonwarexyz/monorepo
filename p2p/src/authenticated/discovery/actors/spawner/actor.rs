@@ -195,7 +195,7 @@ mod tests {
     };
     use commonware_actor::{Feedback, Unreliable, mailbox};
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer as _,
+        Blake3, ChaCha20Poly1305, Signer as _,
         ed25519::{PrivateKey, PublicKey, Signature as Ed25519Signature},
     };
     use commonware_macros::select;
@@ -359,7 +359,7 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(
+                SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
                     sake::Legacy::V1,
                     cups::Version::V1,
@@ -375,12 +375,12 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
                     ),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
@@ -422,7 +422,7 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(
+                SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
                     sake::Legacy::V1,
                     cups::Version::V1,
@@ -438,12 +438,12 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
                     ),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
@@ -507,7 +507,7 @@ mod tests {
                 &context,
                 peer_signer,
                 signer.clone(),
-                SakeCupsSuite::keyed::<PublicKey, _>(
+                SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                     sake::X25519,
                     sake::Legacy::V1,
                     cups::Version::V1,
@@ -522,12 +522,12 @@ mod tests {
                 spawner.spawn(
                     spawner_connection,
                     reservation,
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
                     ),
-                    SakeCupsSuite::keyed::<PublicKey, _>(
+                    SakeCupsSuite::keyed::<PublicKey, _, Blake3>(
                         sake::X25519,
                         sake::Legacy::V1,
                         cups::Version::V1
@@ -666,7 +666,7 @@ mod tests {
         /// Registers the local node and the peer under `suite` in peer set `index`.
         fn register(&mut self, index: u64, suite: u8) {
             let (sake_version, cups_version) = versions(suite);
-            let entry = upgrader(self.local.clone()).keyed::<PublicKey, _>(
+            let entry = upgrader(self.local.clone()).keyed::<PublicKey, _, Blake3>(
                 sake::X25519,
                 sake_version,
                 cups_version,
@@ -763,7 +763,7 @@ mod tests {
     /// Returns a suite that names the peer by its key, distinct for each `suite` in 1 to 3.
     fn keyed(suite: u8) -> Suite {
         let (sake_version, cups_version) = versions(suite);
-        SakeCupsSuite::keyed::<PublicKey, _>(sake::X25519, sake_version, cups_version)
+        SakeCupsSuite::keyed::<PublicKey, _, Blake3>(sake::X25519, sake_version, cups_version)
     }
 
     /// Returns the channels a router answers a ready connection with.

@@ -79,6 +79,12 @@ fn expand<P: Array>(recipients: &Recipients<P>, participants: &[P], sender_idx: 
             .filter(|(i, _)| *i != sender_idx)
             .map(|(_, p)| p.clone())
             .collect(),
+        Recipients::AllBut(excluded) => participants
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| *i != sender_idx && *p != excluded)
+            .map(|(_, p)| p.clone())
+            .collect(),
         Recipients::Some(v) => v.iter().filter(|p| Some(*p) != sender).cloned().collect(),
         Recipients::One(p) => {
             if Some(p) == sender {

@@ -33,9 +33,7 @@ pub struct Metrics {
     /// Allocator statistics, present when mailloc is the global allocator.
     #[cfg(all(
         feature = "mailloc",
-        commonware_stability_WIP,
         not(any(
-            commonware_stability_ALPHA,
             commonware_stability_BETA,
             commonware_stability_GAMMA,
             commonware_stability_DELTA,
@@ -76,9 +74,7 @@ impl Metrics {
             mimalloc: super::allocator::mimalloc::Metrics::init(registry),
             #[cfg(all(
                 feature = "mailloc",
-                commonware_stability_WIP,
                 not(any(
-                    commonware_stability_ALPHA,
                     commonware_stability_BETA,
                     commonware_stability_GAMMA,
                     commonware_stability_DELTA,
@@ -119,9 +115,7 @@ impl Metrics {
         }
         #[cfg(all(
             feature = "mailloc",
-            commonware_stability_WIP,
             not(any(
-                commonware_stability_ALPHA,
                 commonware_stability_BETA,
                 commonware_stability_GAMMA,
                 commonware_stability_DELTA,
@@ -209,9 +203,7 @@ mod tests {
     /// covers the registered case.
     #[cfg(all(
         feature = "mailloc",
-        commonware_stability_WIP,
         not(any(
-            commonware_stability_ALPHA,
             commonware_stability_BETA,
             commonware_stability_GAMMA,
             commonware_stability_DELTA,

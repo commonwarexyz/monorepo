@@ -224,6 +224,7 @@ pub fn twin_secondary<K: Array, F: SplitForwarder<K>>(
 fn reaches_other<K: Array>(recipients: &Recipients<K>, twin: &K) -> bool {
     match recipients {
         Recipients::All => true,
+        Recipients::AllBut(_) => true,
         Recipients::Some(peers) => peers.iter().any(|peer| peer != twin),
         Recipients::One(peer) => peer != twin,
     }

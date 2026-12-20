@@ -6,9 +6,7 @@
     unix,
     not(feature = "loom"),
     not(miri),
-    commonware_stability_WIP,
     not(any(
-        commonware_stability_ALPHA,
         commonware_stability_BETA,
         commonware_stability_GAMMA,
         commonware_stability_DELTA,

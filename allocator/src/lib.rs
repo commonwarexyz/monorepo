@@ -15,6 +15,6 @@ commonware_macros::stability_scope!(ALPHA, cfg(feature = "mimalloc") {
     pub mod mimalloc;
 });
 
-commonware_macros::stability_scope!(WIP, cfg(feature = "mailloc") {
+commonware_macros::stability_scope!(ALPHA, cfg(feature = "mailloc") {
     pub mod mailloc;
 });

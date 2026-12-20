@@ -769,7 +769,7 @@ mod tests {
 
         fn recipients(&self) -> Vec<Self::Name> {
             match &self.recipients {
-                Recipients::All => Vec::new(),
+                Recipients::All | Recipients::AllBut(_) => Vec::new(),
                 Recipients::Some(peers) => peers.clone(),
                 Recipients::One(peer) => vec![peer.clone()],
             }

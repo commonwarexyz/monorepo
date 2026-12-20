@@ -281,6 +281,18 @@ impl<P: Array> Relay<P> {
                         }
                     }
                 }
+                Recipients::AllBut(excluded) => {
+                    for (public_key, listeners) in registered.iter() {
+                        if public_key == &excluded {
+                            continue;
+                        }
+                        for listener in listeners {
+                            if allow(public_key, listener) {
+                                channels.push((public_key.clone(), listener.sender.clone()));
+                            }
+                        }
+                    }
+                }
                 Recipients::Some(peers) => {
                     for public_key in peers {
                         if let Some(listeners) = registered.get(&public_key) {

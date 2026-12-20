@@ -291,6 +291,12 @@ impl<K: Array> LimitedSender for RecordingSender<K> {
     fn check(&mut self, recipients: Recipients<K>) -> Result<Self::Checked<'_>, SystemTime> {
         let recipients = match recipients {
             Recipients::All => self.recipients.clone(),
+            Recipients::AllBut(excluded) => self
+                .recipients
+                .iter()
+                .filter(|peer| *peer != &excluded)
+                .cloned()
+                .collect(),
             Recipients::Some(recipients) => recipients,
             Recipients::One(recipient) => vec![recipient],
         };

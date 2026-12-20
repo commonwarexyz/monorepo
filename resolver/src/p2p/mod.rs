@@ -278,7 +278,7 @@ mod tests {
     use bytes::Bytes;
     use commonware_codec::Encode;
     use commonware_cryptography::{
-        ChaCha20Poly1305, Signer,
+        Blake3, ChaCha20Poly1305, Signer,
         ed25519::{PrivateKey, PublicKey},
     };
     use commonware_macros::{select, test_traced};
@@ -5158,7 +5158,7 @@ mod tests {
         let context = context.child(label);
         let public_key = signer.public_key();
         let upgrader = Cups::<_, ChaCha20Poly1305>::new(Sake::new(
-            Identity::new(signer.public_key()).with(signer, sake::X25519),
+            Identity::new(signer.public_key()).with::<Blake3>(signer, sake::X25519),
             Duration::from_secs(5),
             Duration::from_secs(10),
         ));

@@ -427,6 +427,12 @@ impl Addressing {
     ) -> Recipients<PublicKey> {
         match (self, intended) {
             (Self::Partition, _) | (Self::Narrowed, Recipients::All) => Recipients::Some(partition),
+            (Self::Narrowed, Recipients::AllBut(excluded)) => Recipients::Some(
+                partition
+                    .into_iter()
+                    .filter(|peer| peer != excluded)
+                    .collect(),
+            ),
             (Self::Narrowed, Recipients::Some(peers)) => Recipients::Some(
                 peers
                     .iter()
@@ -787,7 +793,9 @@ mod tests {
         match recipients.expect("the message is sent") {
             Recipients::One(peer) => (true, vec![peer]),
             Recipients::Some(peers) => (false, peers),
-            Recipients::All => panic!("a partitioned message is never broadcast"),
+            Recipients::All | Recipients::AllBut(_) => {
+                panic!("a partitioned message is never broadcast")
+            }
         }
     }
 

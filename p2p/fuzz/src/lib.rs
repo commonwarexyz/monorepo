@@ -1,6 +1,6 @@
 use arbitrary::Arbitrary;
 use commonware_codec::codec::FixedSize;
-use commonware_cryptography::{ChaCha20Poly1305, Signer, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer, ed25519};
 use commonware_p2p::{
     Address, AddressableManager as _, Blocker, Channel, Manager as _, Receiver, Recipients, Sender,
     authenticated::{
@@ -180,7 +180,7 @@ fn handshake(
     keys: u8,
 ) -> Cups<Sake<ed25519::PublicKey>, ChaCha20Poly1305> {
     let identity = (0..keys).fold(Identity::new(signer.public_key()), |identity, index| {
-        identity.with(key(signer, index), sake::X25519)
+        identity.with::<Blake3>(key(signer, index), sake::X25519)
     });
     Cups::new(Sake::new(
         identity,

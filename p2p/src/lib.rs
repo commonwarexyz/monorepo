@@ -52,25 +52,54 @@ stability_scope!(BETA {
     /// Alias for identifying communication channels.
     pub type Channel = u64;
 
-    /// Enum indicating the set of recipients to send a message to.
+    /// Peers selected to receive a message.
     #[derive(Clone, Debug)]
     pub enum Recipients<N: Array> {
+        /// All connected peers.
         All,
+        /// All connected peers except the named peer, whose quota is left untouched.
+        AllBut(N),
+        /// The listed peers.
         Some(Vec<N>),
+        /// A single peer.
         One(N),
     }
 
     impl<N: Array> Recipients<N> {
+        fn contains(&self, peer: &N) -> bool {
+            match self {
+                Self::All => true,
+                Self::AllBut(excluded) => excluded != peer,
+                Self::Some(peers) => peers.contains(peer),
+                Self::One(recipient) => recipient == peer,
+            }
+        }
+
         /// Adds the recipients in `other` to `self`.
         ///
-        /// [`Recipients::All`] absorbs any other set. Two equal [`Recipients::One`] remain
-        /// [`Recipients::One`]. All other explicit unions become [`Recipients::Some`] with
-        /// sorted, deduplicated peers, including when the result is empty.
+        /// [`Recipients::All`] absorbs any other set. [`Recipients::AllBut`] becomes
+        /// [`Recipients::All`] if the other set includes the excluded peer.
+        /// Two equal [`Recipients::One`] remain [`Recipients::One`]. All other explicit
+        /// unions become [`Recipients::Some`] with sorted, deduplicated peers, even when empty.
         pub fn union_with(&mut self, other: Self) {
             match (&mut *self, other) {
                 (Self::All, _) => return,
                 (_, Self::All) => {
                     *self = Self::All;
+                    return;
+                }
+                (Self::AllBut(excluded), other) => {
+                    if other.contains(excluded) {
+                        *self = Self::All;
+                    }
+                    return;
+                }
+                (_, Self::AllBut(excluded)) => {
+                    *self = if self.contains(&excluded) {
+                        Self::All
+                    } else {
+                        Self::AllBut(excluded)
+                    };
                     return;
                 }
                 (Self::One(left), Self::One(right)) if *left == right => return,
@@ -366,15 +395,12 @@ stability_scope!(BETA {
     ///     keys: Map<Name, ed25519::PublicKey>,
     ///     names: Set<Name>,
     /// ) {
-    ///     let named =
-    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     ///
-    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-    ///         sake::X25519,
-    ///         sake::Legacy::V1,
-    ///         cups::Version::V1,
-    ///     );
+    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
     ///     oracle.track(10, legacy.peers(TrackedPeers::new(names.clone(), Set::default())));
     ///     oracle.track(11, legacy.peers(names));
     /// }
@@ -399,8 +425,8 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     keys: Map<Name, ed25519::PublicKey>,
     /// ) {
-    ///     let named =
-    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     /// }
     /// ```
@@ -418,8 +444,8 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     keys: Map<Name, secp256r1::PublicKey>,
     /// ) {
-    ///     let named =
-    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     /// }
     /// ```
@@ -437,11 +463,8 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     names: Set<Name>,
     /// ) {
-    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-    ///         sake::X25519,
-    ///         sake::Legacy::V1,
-    ///         cups::Version::V1,
-    ///     );
+    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
     ///     oracle.track(10, legacy.peers(names));
     /// }
     /// ```
@@ -457,11 +480,8 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     keys: Map<Name, ed25519::PublicKey>,
     /// ) {
-    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-    ///         sake::X25519,
-    ///         sake::Legacy::V1,
-    ///         cups::Version::V1,
-    ///     );
+    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
     ///     oracle.track(10, legacy.peers(keys));
     /// }
     /// ```
@@ -479,8 +499,8 @@ stability_scope!(BETA {
     ///     handshake: &SakeCups<Name, ChaCha20Poly1305>,
     ///     keys: Map<Name, ed25519::PublicKey>,
     /// ) {
-    ///     let named =
-    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     /// }
     /// ```
@@ -586,15 +606,12 @@ stability_scope!(BETA {
     ///     keys: Map<Name, (Address, ed25519::PublicKey)>,
     ///     addresses: Map<Name, Address>,
     /// ) {
-    ///     let named =
-    ///         handshake.named::<ed25519::PublicKey, _>(sake::X25519, 1, cups::Version::V1);
+    ///     let named: cups::Entry<sake::Named<ed25519::PublicKey, _>> =
+    ///         handshake.named(sake::X25519, 1, cups::Version::V1);
     ///     oracle.track(9, named.peers(keys));
     ///
-    ///     let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-    ///         sake::X25519,
-    ///         sake::Legacy::V1,
-    ///         cups::Version::V1,
-    ///     );
+    ///     let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+    ///         handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
     ///     oracle.track(10, legacy.peers(addresses));
     /// }
     /// ```
@@ -708,11 +725,11 @@ stability_scope!(BETA {
         /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
-        ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-        ///       X25519, sake::Legacy::V1, cups::Version::V1,
-        ///   );
+        ///   let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        ///       handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         ///   oracle.track(7, legacy.peers(names));    // names only: the name is the key
-        ///   let fn_dsa = handshake.named::<fn_dsa::PublicKey, _>(MlKem768, 1, cups::Version::V1);
+        ///   let fn_dsa: cups::Entry<sake::Named<fn_dsa::PublicKey, _>> =
+        ///       handshake.named(MlKem768, 1, cups::Version::V1);
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, Key>
         /// ```
         ///
@@ -766,11 +783,11 @@ stability_scope!(BETA {
         /// The following example uses [`SakeCups`](commonware_stream::SakeCups).
         ///
         /// ```text
-        ///   let legacy = handshake.keyed::<ed25519::PublicKey, _>(
-        ///       X25519, sake::Legacy::V1, cups::Version::V1,
-        ///   );
+        ///   let legacy: cups::Entry<sake::Keyed<ed25519::PublicKey, _>> =
+        ///       handshake.keyed(sake::X25519, sake::Legacy::V1, cups::Version::V1);
         ///   oracle.track(7, legacy.peers(addresses)); // addresses: Map<Name, Address>
-        ///   let fn_dsa = handshake.named::<fn_dsa::PublicKey, _>(MlKem768, 1, cups::Version::V1);
+        ///   let fn_dsa: cups::Entry<sake::Named<fn_dsa::PublicKey, _>> =
+        ///       handshake.named(MlKem768, 1, cups::Version::V1);
         ///   oracle.track(9, fn_dsa.peers(keys));     // keys: Map<Name, (Address, Key)>
         /// ```
         ///
@@ -914,14 +931,45 @@ mod tests {
                     expected.insert(peer.clone());
                 }
                 Recipients::Some(peers) => expected.extend(peers.iter().cloned()),
-                Recipients::All => unreachable!(),
+                Recipients::All | Recipients::AllBut(_) => unreachable!(),
             }
         }
         let actual = match merged {
             Recipients::One(peer) => vec![peer],
             Recipients::Some(peers) => peers,
-            Recipients::All => panic!("explicit recipients must stay explicit"),
+            Recipients::All | Recipients::AllBut(_) => {
+                panic!("explicit recipients must stay explicit")
+            }
         };
         assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+    }
+
+    /// A queued broadcast omits a peer only if both requests omit it.
+    #[test]
+    fn all_but_unions() {
+        let a = PrivateKey::from_seed(1).public_key();
+        let b = PrivateKey::from_seed(2).public_key();
+        let except_a = Recipients::AllBut(a.clone());
+        for (other, includes_a) in [
+            (Recipients::All, true),
+            (Recipients::AllBut(a.clone()), false),
+            (Recipients::AllBut(b.clone()), true),
+            (Recipients::One(a.clone()), true),
+            (Recipients::One(b.clone()), false),
+            (Recipients::Some(vec![b.clone(), a.clone()]), true),
+            (Recipients::Some(vec![b]), false),
+            (Recipients::Some(Vec::new()), false),
+        ] {
+            // Coalescing must be independent of enqueue order.
+            for (mut left, right) in [(except_a.clone(), other.clone()), (other, except_a.clone())]
+            {
+                left.union_with(right);
+                if includes_a {
+                    assert!(matches!(left, Recipients::All));
+                } else {
+                    assert!(matches!(left, Recipients::AllBut(peer) if peer == a));
+                }
+            }
+        }
     }
 }
