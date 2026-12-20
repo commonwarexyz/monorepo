@@ -21,7 +21,7 @@ use crate::{
     },
     types::View,
 };
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::{Digest, Hasher, certificate::Scheme as _};
 use commonware_parallel::Strategy;
 use commonware_runtime::{
     Clock,
@@ -36,12 +36,13 @@ use rand::{SeedableRng as _, rngs::StdRng};
 use rand_core::CryptoRng;
 use std::{
     collections::BTreeMap,
+    ops::Bound::{Excluded, Unbounded},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
     time::SystemTime,
 };
-use tracing::Span;
+use tracing::{Span, debug};
 
 /// One completed signature, certificate assembly, or recovery.
 pub(crate) enum CryptoOutcome<S: Scheme, D: Digest> {
@@ -143,12 +144,48 @@ impl<H: Hasher, P: Array, S: Scheme> QuorumJob<H, P, S> for LqcAggregateJob<S, H
     }
 }
 
-struct Waiting<S: Scheme, D: Digest> {
-    generation: Generation,
+/// A durable signing choice keeps its identity and its request order across a refill.
+struct SigningJob<S: Scheme, D: Digest> {
+    issued: Issued<EffectId>,
     requests: Arc<[SignRequest<S, D>]>,
     span: Span,
+}
+
+/// Control requests may spend the reserved tail and take priority over data.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+enum Priority {
+    Control,
+    Data,
+}
+
+type Reservation<S> = MaybeDone<BoxFuture<'static, Result<Arc<Generic<S>>, SchemeError>>>;
+
+struct Waiting<S: Scheme, D: Digest> {
+    job: SigningJob<S, D>,
     root: Span,
-    reservation: MaybeDone<BoxFuture<'static, Result<Option<Generic<S>>, SchemeError>>>,
+    keys: Reservation<S>,
+}
+
+impl<S: Scheme, D: Digest> Waiting<S, D> {
+    /// Wait for keys before taking worker capacity. Keep the same keys if a
+    /// smaller job fits while this one is waiting for the pool to drain.
+    fn poll_ready(
+        &mut self,
+        cx: &mut Context<'_>,
+        tasks: &mut TaskReservations,
+    ) -> Poll<Result<(TaskPermit, Arc<Generic<S>>), Fatal>> {
+        ready!(self.keys.poll_unpin(cx));
+        let scheme = Pin::new(&mut self.keys)
+            .output_mut()
+            .expect("completed reservation")
+            .as_ref()
+            .map_err(Clone::clone)?;
+        match tasks.reserve_units(TaskClass::LocalSigning, self.job.requests.len()) {
+            Ok(permit) => Poll::Ready(Ok((permit, Arc::clone(scheme)))),
+            Err(TaskError::ClassFull) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error.into())),
+        }
+    }
 }
 
 /// Runs local cryptography on the critical pool and collects the results.
@@ -159,9 +196,8 @@ pub(crate) struct CryptoExecutor<T: VoterTypes> {
     /// Seeds the randomness of each certificate assembly and nullification recovery.
     rng: StdRng,
     pool: Pool<'static, Finished<CryptoResult<T::Scheme, DigestOf<T>>>>,
-    // Authorized outbox jobs own their bounds until retirement. Control
-    // precedes data and a stalled data lease owns no worker capacity.
-    waiting: BTreeMap<(bool, EffectId), Waiting<T::Scheme, DigestOf<T>>>,
+    // At most one reservation per authorized outbox effect.
+    waiting: BTreeMap<(Priority, EffectId), Waiting<T::Scheme, DigestOf<T>>>,
     signing_wait: Histogram,
     aggregation_wait: Histogram,
 }
@@ -191,149 +227,130 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         &self.scheme
     }
 
-    /// Signs the one machine-authorized subject in `requests`.
-    pub(crate) fn sign(
+    /// Stateless jobs go straight to the pool. A stateful job waits for
+    /// enough keys to finish the entire effect, even across forest rotations.
+    pub(super) fn sign(
         &mut self,
-        permit: TaskPermit,
-        id: EffectId,
-        generation: Generation,
+        tasks: &mut TaskReservations,
+        issued: Issued<EffectId>,
         requests: Arc<[SignRequest<T::Scheme, DigestOf<T>>]>,
         span: Span,
         root: &Span,
-    ) {
-        let scheme = Arc::clone(&self.scheme);
-        let wait = self.signing_wait.clone();
-        self.submit(permit, wait, span, root, move |_| {
-            requests[0]
-                .sign(&scheme)
-                .map(|artifact| CryptoOutcome::Signed {
-                    id,
-                    generation,
-                    artifact: Arc::new(artifact),
-                })
-        });
-    }
+    ) -> Result<(), Fatal> {
+        let job = SigningJob {
+            issued,
+            requests,
+            span,
+        };
+        let count = job.requests.len();
+        if !self.scheme.ordinary().is_stateful() {
+            let permit = tasks.reserve_units(TaskClass::LocalSigning, count)?;
+            self.submit_signing(permit, Arc::clone(&self.scheme), job, root);
+            return Ok(());
+        }
 
-    /// Signs a batch of subjects across the pool, all or nothing and in order.
-    pub(crate) fn sign_batch(
-        &mut self,
-        permit: TaskPermit,
-        id: EffectId,
-        generation: Generation,
-        requests: Arc<[SignRequest<T::Scheme, DigestOf<T>>]>,
-        span: Span,
-        root: &Span,
-    ) {
-        let scheme = Arc::clone(&self.scheme);
-        let wait = self.signing_wait.clone();
-        self.submit(permit, wait, span, root, move |strategy| {
-            strategy
-                .try_map_collect_vec(requests.iter(), |request| request.sign(&scheme))
-                .map(|artifacts| CryptoOutcome::SignedBatch {
-                    id,
-                    generation,
-                    artifacts,
-                })
-        });
-    }
-
-    /// Queue a whole durable effect. A generation change or an acknowledged
-    /// retirement drops the wait and burns any already reserved keys.
-    pub(super) fn wait_for_keys(
-        &mut self,
-        id: EffectId,
-        generation: Generation,
-        requests: Arc<[SignRequest<T::Scheme, DigestOf<T>>]>,
-        span: Span,
-        root: &Span,
-    ) {
-        let scheme = self.scheme.clone();
-        let control = requests.iter().all(|r| r.consensus_view().is_some());
-        let count = requests.len();
+        let control = job
+            .requests
+            .iter()
+            .all(|request| request.consensus_view().is_some());
+        let priority = if control {
+            Priority::Control
+        } else {
+            Priority::Data
+        };
         self.waiting
-            .entry((!control, id))
-            .or_insert_with(|| Waiting {
-                generation,
-                requests,
-                span,
-                root: root.clone(),
-                reservation: maybe_done(
-                    async move { T::Scheme::reserve(&scheme, count, control).await }.boxed(),
-                ),
+            .entry((priority, issued.id()))
+            .or_insert_with(|| {
+                let scheme = Arc::clone(&self.scheme);
+                let reserve = async move {
+                    let batch = T::Scheme::reserve(&scheme, count, control).await?;
+                    Ok(batch.map_or(scheme, Arc::new))
+                };
+                Waiting {
+                    job,
+                    root: root.clone(),
+                    keys: maybe_done(reserve.boxed()),
+                }
             });
+        Ok(())
     }
 
+    /// Retirement cancels a pending reservation and burns any keys already taken.
     pub(super) fn retire(&mut self, retired: &[EffectId]) {
         if self.waiting.is_empty() {
             return;
         }
         for id in retired {
-            self.waiting.remove(&(false, *id));
-            self.waiting.remove(&(true, *id));
+            self.waiting.remove(&(Priority::Control, *id));
+            self.waiting.remove(&(Priority::Data, *id));
         }
     }
 
+    /// Poll each reservation at most once per turn, in priority and effect order.
     pub(super) fn dispatch_ready(
         &mut self,
         cx: &mut Context<'_>,
         tasks: &mut TaskReservations,
     ) -> Result<(), Fatal> {
-        while let Some((key, permit)) = self.waiting.iter_mut().find_map(|(&key, job)| {
-            let mut reservation = Pin::new(&mut job.reservation);
-            if reservation.as_mut().poll(cx).is_pending() {
-                return None;
-            }
-            if reservation
-                .output_mut()
-                .expect("completed reservation")
-                .is_err()
-            {
-                return Some((key, None));
-            }
-            // Leave the keys with the job while workers are busy. Smaller
-            // ready jobs may still fit in the remaining signing capacity.
-            match tasks.reserve_units(TaskClass::LocalSigning, job.requests.len()) {
-                Err(TaskError::ClassFull) => None,
-                result => Some((key, Some(result))),
-            }
-        }) {
-            let Waiting {
-                generation,
-                requests,
-                span,
-                root,
-                mut reservation,
-            } = self.waiting.remove(&key).expect("ready job");
-            let batch = Pin::new(&mut reservation)
-                .take_output()
-                .expect("completed reservation")?;
-            let permit = permit.expect("successful reservation")?;
-            let scheme = batch.map_or_else(|| self.scheme.clone(), Arc::new);
-            let id = key.1;
-            self.submit(
-                permit,
-                self.signing_wait.clone(),
-                span,
-                &root,
-                move |strategy| {
-                    if let [request] = requests.as_ref() {
-                        return request.sign(&scheme).map(|artifact| CryptoOutcome::Signed {
-                            id,
-                            generation,
-                            artifact: Arc::new(artifact),
-                        });
-                    }
-                    strategy
-                        .try_map_collect_vec(requests.iter(), |r| r.sign(&scheme))
-                        .map(|artifacts| CryptoOutcome::SignedBatch {
-                            id,
-                            generation,
-                            artifacts,
-                        })
-                },
-            );
+        let mut start = Unbounded;
+        while let Some((key, result)) =
+            self.waiting
+                .range_mut((start, Unbounded))
+                .find_map(|(&key, waiting)| match waiting.poll_ready(cx, tasks) {
+                    Poll::Pending => None,
+                    Poll::Ready(result) => Some((key, result)),
+                })
+        {
+            let waiting = self.waiting.remove(&key).expect("polled job");
+            let (permit, scheme) = result?;
+            self.submit_signing(permit, scheme, waiting.job, &waiting.root);
+            start = Excluded(key);
         }
         Ok(())
+    }
+
+    /// Publish one completion only after all signatures succeed, in request order.
+    fn submit_signing(
+        &mut self,
+        permit: TaskPermit,
+        scheme: Arc<Generic<T::Scheme>>,
+        job: SigningJob<T::Scheme, DigestOf<T>>,
+        root: &Span,
+    ) {
+        let SigningJob {
+            issued,
+            requests,
+            span,
+        } = job;
+        let (id, generation) = (issued.id(), issued.generation());
+        debug!(
+            task = permit.id(),
+            units = requests.len(),
+            class = ?TaskClass::LocalSigning,
+            "reserved crypto task and completion"
+        );
+        self.submit(
+            permit,
+            self.signing_wait.clone(),
+            span,
+            root,
+            move |strategy| {
+                if let [request] = requests.as_ref() {
+                    return request.sign(&scheme).map(|artifact| CryptoOutcome::Signed {
+                        id,
+                        generation,
+                        artifact: Arc::new(artifact),
+                    });
+                }
+                strategy
+                    .try_map_collect_vec(requests.iter(), |request| request.sign(&scheme))
+                    .map(|artifacts| CryptoOutcome::SignedBatch {
+                        id,
+                        generation,
+                        artifacts,
+                    })
+            },
+        );
     }
 
     /// Assembles one V-QC or L-QC from its preverified quorum.

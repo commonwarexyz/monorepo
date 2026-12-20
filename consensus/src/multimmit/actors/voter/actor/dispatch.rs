@@ -24,7 +24,6 @@ use crate::{
     },
     types::{Participant, Round},
 };
-use commonware_cryptography::certificate::Scheme as _;
 use commonware_p2p::{Blocker as _, Sender};
 use commonware_runtime::{
     Clock as _,
@@ -149,74 +148,49 @@ where
         let (id, generation) = (issued.id(), issued.generation());
         self.hooks.issued(id, generation, &effect);
         match effect {
-            DurableEffect::Sign(effect) if effect.requests().len() == 1 => {
-                let requests = Arc::clone(effect.shared());
-                let request = &requests[0];
-
-                // Signing detaches like assembly and recovery. The loop keeps draining ingress
-                // while the critical pool signs, and the completion re-enters as a crypto result.
-                let span = info_span!(
-                    "multimmit.voter.sign",
-                    epoch = self.epoch.get().traced(),
-                    view = tracing::field::Empty,
-                    id = id.get().traced(),
-                    generation = generation.get().traced(),
-                    kind = request.label(),
-                    positions = tracing::field::Empty,
-                    extensions = tracing::field::Empty,
-                    certified_anchors = tracing::field::Empty
-                );
-                if let Some(view) = request.consensus_view() {
-                    span.record("view", view.get().traced());
-                }
-                if let SignRequest::DaVote(vote) = request {
-                    let now = self.context.current();
-                    self.telemetry
-                        .observe_da_vote_latency::<T::Hasher>(vote.header(), now);
-                }
-                self.telemetry.metrics.observe_sign_request(request, &span);
-                if self.crypto.scheme().ordinary().is_stateful() {
-                    self.crypto
-                        .wait_for_keys(id, generation, requests, span, root);
-                    return Ok(());
-                }
-                let permit = self.reserve_crypto(TaskClass::LocalSigning, 1)?;
-                self.crypto
-                    .sign(permit, id, generation, requests, span, root);
-            }
             DurableEffect::Sign(effect) => {
-                let requests = Arc::clone(effect.shared());
-                let workers = requests.len().max(1);
-                let view = requests.first().and_then(SignRequest::consensus_view);
-                let span = info_span!(
-                    "multimmit.voter.sign.batch",
-                    epoch = self.epoch.get().traced(),
-                    view = tracing::field::Empty,
-                    id = id.get().traced(),
-                    generation = generation.get().traced(),
-                    requests = requests.len().traced()
-                );
-                if let Some(view) = view {
+                let requests = effect.requests();
+                let span = if let [request] = requests {
+                    let span = info_span!(
+                        "multimmit.voter.sign",
+                        epoch = self.epoch.get().traced(),
+                        view = tracing::field::Empty,
+                        id = id.get().traced(),
+                        generation = generation.get().traced(),
+                        kind = request.label(),
+                        positions = tracing::field::Empty,
+                        extensions = tracing::field::Empty,
+                        certified_anchors = tracing::field::Empty
+                    );
+                    self.telemetry.metrics.observe_sign_request(request, &span);
+                    span
+                } else {
+                    info_span!(
+                        "multimmit.voter.sign.batch",
+                        epoch = self.epoch.get().traced(),
+                        view = tracing::field::Empty,
+                        id = id.get().traced(),
+                        generation = generation.get().traced(),
+                        requests = requests.len().traced()
+                    )
+                };
+                if let Some(view) = requests.first().and_then(SignRequest::consensus_view) {
                     span.record("view", view.get().traced());
                 }
                 let now = self.context.current();
-                for request in requests.iter() {
+                for request in requests {
                     if let SignRequest::DaVote(vote) = request {
                         self.telemetry
                             .observe_da_vote_latency::<T::Hasher>(vote.header(), now);
                     }
                 }
-                // The batch is all-or-nothing and order preserving; any failure is fatal before a
-                // completion is constructed. Signatures are independent, so the batch fans out
-                // across the critical pool.
-                if self.crypto.scheme().ordinary().is_stateful() {
-                    self.crypto
-                        .wait_for_keys(id, generation, requests, span, root);
-                    return Ok(());
-                }
-                let permit = self.reserve_crypto(TaskClass::LocalSigning, workers)?;
-                self.crypto
-                    .sign_batch(permit, id, generation, requests, span, root);
+                self.crypto.sign(
+                    &mut self.tasks,
+                    issued,
+                    Arc::clone(effect.shared()),
+                    span,
+                    root,
+                )?;
             }
             DurableEffect::Publish(Publication::Broadcast(artifacts)) => {
                 self.broadcast(id, generation, &artifacts)?;
