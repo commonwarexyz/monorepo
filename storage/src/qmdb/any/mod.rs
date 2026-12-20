@@ -193,14 +193,11 @@ pub struct Config<T: Translator, J, S: Strategy> {
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
-    /// Tasks that initialization builds the index on. With more than one, they also hash the
-    /// log's operations for the journal as they replay them, so the log is read once. With 1,
-    /// the caller rebuilds the index from decoded operations, then replays their encodings
-    /// to rebuild the Merkle tree.
+    /// Tasks used to rebuild the index. With one task, the caller builds the index
+    /// first, then hashes the log. Multiple tasks do both in one pass.
     ///
-    /// With multiple tasks, replay hashes each operation's encoding and decodes only
-    /// the keys needed for the index. A value above the configured limit can then
-    /// fail to decode on lookup even after a successful open.
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 

@@ -265,11 +265,13 @@ pub(crate) mod test {
 
             // Both restart paths must recover the committed root and the same live keys.
             for concurrency in [1usize, 4] {
-                let cfg = config(NonZeroUsize::new(concurrency).unwrap());
+                let tasks = NonZeroUsize::new(concurrency).unwrap();
                 let ctx = context
                     .child("reopen")
                     .with_attribute("concurrency", concurrency);
-                let db = PartDb::<K>::init(ctx, cfg, None).await.unwrap();
+                let db = PartDb::<K>::init(ctx.child("read"), config(tasks), None)
+                    .await
+                    .unwrap();
                 assert_eq!(
                     db.root(),
                     root,
@@ -293,34 +295,34 @@ pub(crate) mod test {
                 let (proof, ops) = db.proof(start, NZU64!(17)).await.unwrap();
                 assert!(proof.verify::<Sha256, _>(start, &ops, &root));
                 drop(db);
-            }
 
-            // A limit that rejects every value distinguishes key-only replay from decoding
-            // full updates. The log still commits to the value that the lookup rejects.
-            let mut cfg = config(NZUsize!(4));
-            cfg.log.codec_config.1 = ((..=0).into(), ());
-            let db = PartDb::<K>::init(context.child("keys_only"), cfg, None)
-                .await
-                .unwrap();
-            assert_eq!(db.root(), root);
-            assert!(matches!(
-                db.get(&key(2)).await,
-                Err(Error::Journal(JournalError::Codec(
-                    CodecError::InvalidLength(_)
-                )))
-            ));
-            drop(db);
-
-            // Tightening only the key limit must reject the update during replay.
-            if let Some(limit) = rejected {
-                let mut cfg = config(NZUsize!(4));
-                cfg.log.codec_config.0 = limit;
+                // A limit that rejects every value distinguishes key-only replay from decoding
+                // full updates. The log still commits to the value that the lookup rejects.
+                let mut cfg = config(tasks);
+                cfg.log.codec_config.1 = ((..=0).into(), ());
+                let db = PartDb::<K>::init(ctx.child("keys_only"), cfg, None)
+                    .await
+                    .unwrap();
+                assert_eq!(db.root(), root);
                 assert!(matches!(
-                    PartDb::<K>::init(context.child("reject_key"), cfg, None).await,
+                    db.get(&key(2)).await,
                     Err(Error::Journal(JournalError::Codec(
-                        CodecError::InvalidLength(16..=32)
+                        CodecError::InvalidLength(_)
                     )))
                 ));
+                drop(db);
+
+                // Tightening only the key limit must reject the update during replay.
+                if let Some(limit) = rejected.clone() {
+                    let mut cfg = config(tasks);
+                    cfg.log.codec_config.0 = limit;
+                    assert!(matches!(
+                        PartDb::<K>::init(ctx.child("reject_key"), cfg, None).await,
+                        Err(Error::Journal(JournalError::Codec(
+                            CodecError::InvalidLength(16..=32)
+                        )))
+                    ));
+                }
             }
         });
     }

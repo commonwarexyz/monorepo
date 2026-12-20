@@ -60,8 +60,10 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Tasks that initialization builds the index on. With 1, initialization spawns nothing and
-    /// builds on the calling task.
+    /// Tasks used to rebuild the index. With one task, the caller builds it inline.
+    ///
+    /// The index decodes only the keys it needs. A value above the configured limit
+    /// can fail to decode on lookup even after a successful open.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -804,6 +806,7 @@ mod test {
     use super::*;
     use crate::{
         index,
+        journal::Error as JournalError,
         qmdb::{
             any::{
                 batch::tests::{CountedValue, Evict, Growing},
@@ -821,6 +824,7 @@ mod test {
         translator::{OneCap, TwoCap},
         utils::task_metrics::{SPAWNED, tasks},
     };
+    use commonware_codec::Error as CodecError;
     use commonware_cryptography::{
         Hasher as _, Sha256,
         blake3::{Blake3, Digest},
@@ -1764,6 +1768,40 @@ mod test {
             assert_eq!(values, [None, Some(v2), Some(v4)]);
 
             db.destroy().await.unwrap();
+        });
+    }
+
+    /// Rebuilding the index must leave value decoding to lookups.
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_store_restart_skips_values(
+        #[values(1, 4)] tasks: usize,
+        #[values(None, Some(3))] compression: Option<u8>,
+    ) {
+        deterministic::Runner::default().start(|mut context| async move {
+            // End with a synced commit so recovery has no pending values to decode.
+            let mut cfg = test_config_full(TwoCap, tasks);
+            cfg.log.compression = compression;
+            let db = PartitionedStore::init(context.child("seed"), cfg.clone(), None)
+                .await
+                .unwrap();
+            let keys: Vec<_> = (0..128).map(|_| Digest::random(&mut context)).collect();
+            let batch = keys.iter().map(|&key| (key, Some(vec![7; 64]))).collect();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            drop(db.sync().await.unwrap());
+
+            // The stricter limit distinguishes key-only replay from a full decode.
+            cfg.log.codec_config.1 = ((..=0).into(), ());
+            let db = PartitionedStore::init(context.child("reopen"), cfg, None)
+                .await
+                .unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert!(matches!(
+                db.get(&keys[0]).await,
+                Err(Error::Journal(JournalError::Codec(
+                    CodecError::InvalidLength(64)
+                )))
+            ));
         });
     }
 

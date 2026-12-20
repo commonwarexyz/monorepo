@@ -89,6 +89,7 @@ where
     F: Graftable,
     E: Context + Spawner,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
     J: Mutable<Item = Operation<F, U>> + EncodedReplay + 'static,

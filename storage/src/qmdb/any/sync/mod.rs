@@ -50,6 +50,7 @@ where
     F: merkle::Family,
     E: Context + Spawner,
     U: Update,
+    U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
     C: Mutable<Item = Operation<F, U>> + EncodedReplay + 'static,
