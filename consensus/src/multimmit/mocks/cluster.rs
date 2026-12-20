@@ -441,10 +441,14 @@ where
 
         let allowed = |peer: &ed25519::PublicKey| !blocked.contains(peer);
         let recipients = match recipients {
-            Recipients::All => Recipients::Some(
+            Recipients::All | Recipients::AllBut(_) => Recipients::Some(
                 self.identities
                     .iter()
-                    .filter(|peer| *peer != &self.me && allowed(peer))
+                    .filter(|&peer| {
+                        peer != &self.me
+                            && allowed(peer)
+                            && !matches!(&recipients, Recipients::AllBut(key) if peer == key)
+                    })
                     .cloned()
                     .collect(),
             ),
@@ -1527,8 +1531,26 @@ pub async fn link_all_with(
 mod tests {
     use super::{Cluster, ClusterOptions, LaunchSpec, Plane, engine_label};
     use crate::multimmit::mocks::{FnDsa, RecordingReporter};
+    use commonware_macros::test_traced;
+    use commonware_p2p::{CheckedSender as _, LimitedSender as _, Recipients};
     use commonware_runtime::{Clock as _, Runner as _, deterministic};
     use std::time::Duration;
+
+    #[test_traced]
+    fn broadcasts_skip_both_blocked_and_excluded_peers() {
+        deterministic::Runner::default().start(|context| async move {
+            let mut cluster = Cluster::<FnDsa>::new(&context, ClusterOptions::new(79, 6)).await;
+            cluster.ensure_slot(0);
+            let (mut sender, _receiver) = cluster.own_planes(0).await.data;
+
+            // Peer 0 sends, the network blocks peer 1, and the message excludes peer 2.
+            cluster.block(Plane::Data, 0, 1);
+            let checked = sender
+                .check(Recipients::AllBut(cluster.identity(2)))
+                .unwrap();
+            assert_eq!(checked.recipients(), &cluster.identities[3..]);
+        });
+    }
 
     #[test]
     fn crashed_engine_reports_nothing_after_the_crash() {
