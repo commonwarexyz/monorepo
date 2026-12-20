@@ -19,11 +19,11 @@ Commonware is a Rust workspace of high-performance distributed-systems primitive
 
 Apply these rules at every storage boundary. Raise any proposed exception with a maintainer.
 
-- **Storage failures are fatal.** Return read, write, sync and stored-data validation errors to the data owner, which panics. Preserve the cause even on cache fills, prefetches and peer requests. Never turn a failure into a miss, retry it through another path or log and continue.
+- **Storage failures are fatal.** Propagate read, write, sync and stored-data validation errors with their cause intact. The data owner panics on failures it receives, including during shutdown. This applies equally to cache fills, prefetches and peer requests. Never turn a failure into a miss, retry it through another path or log and continue.
 - **Expected absence is a result.** Decide from in-memory bounds and published state whether data is pruned, unwritten or outside a reader's view. Return `Ok(None)` or a dedicated error for these cases and for out-of-range peer requests.
-- **Shutdown stops the owner.** Return `Error::Closed` or `Error::Aborted` when shutdown interrupts an operation. The owner checks `is_closed_or_aborted` and stops quietly. Never vote, deliver, acknowledge or reply based on an interrupted operation. An interruption must never hide another operation's failure.
+- **Shutdown is not a failure.** Use `is_closed_or_aborted` to recognize interrupted operations and stop quietly. Never vote, deliver, acknowledge or reply based on interrupted work. Cancellation does not require draining outstanding operations or polling other handles for errors. When combining concurrent operations, returning the first error is sufficient unless the API explicitly requires otherwise.
 - **Recovery may truncate only an unacknowledged torn tail.** Propagate read errors and damage to durable data.
-- **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect.
+- **A failed mutation consumes its handle.** Discard that instance. Do not report its inconsistent state as a defect. Dropping a sync handle does not establish durability. A retained store must still honor its durability guarantees.
 
 ## Public API and compatibility
 

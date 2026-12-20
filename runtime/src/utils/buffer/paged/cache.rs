@@ -1142,30 +1142,23 @@ impl CacheRef {
             }
         }
 
-        // Copy pages as they arrive. A failed read returns at once. If one worker closes,
-        // the other sources can still report a failure.
+        // Copy each page into its pieces as its source supplies it. Completing in any order lets
+        // the first error return at once.
         let fetches = fetches
             .into_iter()
             .map(|(fetch, pieces)| async move {
                 copy_page(fetch.wait().await?.as_ref(), pieces);
                 Ok(())
             })
-            .collect::<FuturesUnordered<_>>();
+            .collect::<FuturesUnordered<_>>()
+            .try_collect::<()>();
         let reads = reads
             .into_iter()
             .map(BatchRead::complete)
-            .collect::<FuturesUnordered<_>>();
-        let mut sources = futures::stream::select(fetches, reads);
-        let mut result = Ok(());
-        while let Some(next) = sources.next().await {
-            if let Err(err) = next {
-                if !err.is_closed_or_aborted() {
-                    return Err(err);
-                }
-                result = Err(err);
-            }
-        }
-        result
+            .collect::<FuturesUnordered<_>>()
+            .try_collect::<()>();
+        futures::try_join!(fetches, reads)?;
+        Ok(())
     }
 
     /// Read `ranges` (each `(destination, logical offset)`, in ascending offset order) from `blob`
@@ -1237,8 +1230,9 @@ impl CacheRef {
     /// read error after its last page still fails the warm.
     ///
     /// A page that fails validation, or that a failed source never supplies, is not cached. A
-    /// failure in one source does not stop the others. Report failures before interruptions,
-    /// preferring joined sources over the warm's own batch within each class.
+    /// failure in one source does not stop the others. Once every source finishes, the warm
+    /// returns the first error from the joined sources if any failed, and otherwise the first
+    /// error from its own batch.
     async fn warm<B: Blob>(
         &self,
         blob: &Arc<B>,
@@ -1340,7 +1334,7 @@ impl CacheRef {
                                 cache.cache_expected(blob_id, page.as_ref(), page_num);
                             }
                         }
-                        Err(err) => result = warm_result(result, Err(err)),
+                        Err(err) => result = result.and(Err(err)),
                     }
                 }
             }
@@ -1355,13 +1349,14 @@ impl CacheRef {
             while let Some(page) = subscription.next().await {
                 match page {
                     Ok(_) => pages_read += 1,
-                    Err(err) => result = warm_result(result, Err(err)),
+                    Err(err) => result = result.and(Err(err)),
                 }
             }
-            (pages_read, warm_result(result, driver.await))
+            (pages_read, result.and(driver.await))
         };
         let (joined, (pages_read, own)) = futures::join!(joins, own);
-        warm_result(joined, own)
+        joined
+            .and(own)
             .map(|()| pages_read)
             .map_err(|source| WarmError { pages_read, source })
     }
@@ -2077,14 +2072,6 @@ impl PageLease {
 impl Drop for PageLease {
     fn drop(&mut self) {
         self.cache_ref.retire(self.id);
-    }
-}
-
-/// Keep the first failure, reporting an interruption only if no read failed.
-fn warm_result(first: Result<(), Error>, next: Result<(), Error>) -> Result<(), Error> {
-    match (first, next) {
-        (Err(a), Err(b)) if a.is_closed_or_aborted() && !b.is_closed_or_aborted() => Err(b),
-        (first, next) => first.and(next),
     }
 }
 
@@ -3050,7 +3037,8 @@ mod tests {
         }
     }
 
-    /// Each batched read takes the current script, regardless of the requested ranges.
+    /// A blob whose first batched read yields its script, whatever ranges it is asked for. It
+    /// serves no other read.
     struct ScriptedBlob(Mutex<Vec<Step>>);
 
     impl ScriptedBlob {
@@ -4664,43 +4652,6 @@ mod tests {
             assert!(!is_cached(&cache_ref, 2, 1));
             assert!(is_cached(&cache_ref, 2, 2));
             assert_idle(&cache_ref);
-        });
-    }
-
-    /// A joined read that closes cannot hide a failed read of another page.
-    #[rstest]
-    #[case::warm(true)]
-    #[case::demand(false)]
-    fn test_failure_survives_a_joined_read_closing(#[case] warm: bool) {
-        deterministic::Runner::default().start(|_| async move {
-            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(16));
-            let (release, gate) = oneshot::channel();
-            let blob = ScriptedBlob::new(vec![Step::Wait(gate), Step::Fail(Error::Closed)]);
-            let mut first = pin!(cache.warm(&blob, 0, &[0]));
-            assert!(poll!(first.as_mut()).is_pending());
-
-            // Join page 0 and start an independent read of page 1.
-            let (fail, failed) = oneshot::channel();
-            *blob.0.lock() = vec![Step::Wait(failed), Step::Fail(Error::ReadFailed)];
-            let mut both = pin!(async {
-                if warm {
-                    cache
-                        .warm(&blob, 0, &[0, 1])
-                        .await
-                        .map(drop)
-                        .map_err(|err| err.source)
-                } else {
-                    read_first_bytes(&blob, &cache, &[0, 1]).await.map(drop)
-                }
-            });
-            assert!(poll!(both.as_mut()).is_pending());
-
-            // Both results are ready when the caller observes the interruption first.
-            release.send(()).unwrap();
-            assert!(matches!(first.await.unwrap_err().source, Error::Closed));
-            fail.send(()).unwrap();
-            assert!(matches!(both.await, Err(Error::ReadFailed)));
-            assert_idle(&cache);
         });
     }
 
