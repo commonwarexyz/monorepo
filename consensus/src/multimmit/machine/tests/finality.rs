@@ -31,7 +31,6 @@ use crate::{
     },
     types::{Attributable, Height, Participant, Round, View, ViewDelta},
 };
-use commonware_codec::types::lazy::Lazy;
 use commonware_cryptography::{Sha256, certificate::Signers, sha256::Digest};
 use commonware_utils::NZUsize;
 use core::num::NonZeroUsize;
@@ -823,7 +822,7 @@ fn vqc_constituents_preserve_finality_observation_order() {
             tally,
             Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
             conflicting,
-            vec![Lazy::from(keys::signature(0)); config.view_quorum()],
+            keys::aggregate(0, config.view_quorum()),
             config,
         )
         .unwrap();
@@ -1065,7 +1064,7 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
             tally,
             Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
             conflicting,
-            vec![Lazy::from(keys::signature(0)); config.view_quorum()],
+            keys::aggregate(0, config.view_quorum()),
             config,
         )
         .unwrap(),

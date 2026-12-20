@@ -589,7 +589,6 @@ mod tests {
         mocks::{FnDsa, keys},
         types::{Anchor, ChainId, ChainProposal, Extension, PathLimits, Position},
     };
-    use commonware_codec::types::lazy::Lazy;
     use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
     use commonware_cryptography_fn_dsa::FnDsa1024;
 
@@ -661,7 +660,7 @@ mod tests {
                 ConflictingVote::new(Participant::new(3), conflict.ballot().clone(), config)
                     .unwrap(),
             ],
-            vec![Lazy::from(keys::signature(0)); votes.len() + 1],
+            keys::aggregate(0, votes.len() + 1),
             config,
         )
         .unwrap();
@@ -701,7 +700,7 @@ mod tests {
         let certificate = Lqc::new(
             finalized.clone(),
             tally,
-            vec![Lazy::from(keys::signature(0)); votes.len()],
+            keys::aggregate(0, votes.len()),
             config,
         )
         .unwrap();

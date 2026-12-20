@@ -425,7 +425,7 @@ impl<S: Scheme> Generic<S> {
                 .collect::<Vec<_>>();
             if !self
                 .ordinary
-                .verify_aggregates::<_, RoleDigest>(rng, &claims, strategy)
+                .verify_claims::<_, RoleDigest>(rng, &claims, strategy)
                 .into_iter()
                 .all(core::convert::identity)
             {

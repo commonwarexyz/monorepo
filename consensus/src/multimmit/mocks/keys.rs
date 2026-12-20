@@ -14,7 +14,10 @@ use crate::{
 use commonware_codec::{DecodeExt as _, FixedSize as _};
 use commonware_cryptography::{
     Hasher, Sha256, Signer,
-    certificate::{Signers, individual::Certificate},
+    certificate::{
+        Signers,
+        individual::{Aggregate, Certificate},
+    },
     ed25519,
     sha256::Digest as Sha256Digest,
 };
@@ -163,6 +166,11 @@ pub(crate) fn signature<V: FnDsaVariant>(marker: u64) -> Signature<V> {
     let mut bytes = vec![0; Signature::<V>::SIZE];
     bytes[..8].copy_from_slice(&marker.to_be_bytes());
     Signature::decode(bytes).unwrap()
+}
+
+/// A signature list with one placeholder per transcript term.
+pub(crate) fn aggregate<V: FnDsaVariant>(marker: u64, terms: usize) -> Aggregate<Signature<V>> {
+    Aggregate::new(vec![signature(marker).into(); terms])
 }
 
 /// A certificate listing one placeholder signature per participant.

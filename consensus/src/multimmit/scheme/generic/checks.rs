@@ -4,7 +4,7 @@
 //! verified for a malformed artifact. Every check names the artifact that contributed it, and a
 //! failing check fails exactly that artifact.
 
-use super::{Generic, transcript::Entry};
+use super::Generic;
 use crate::{
     Epochable, Viewable,
     multimmit::{
@@ -91,54 +91,6 @@ impl<'k, S: Scheme> Checks<'k, S> {
             ..Self::default()
         }
     }
-}
-
-/// Builds the aggregate check of a transcript, attaching every known attestation that matches a
-/// transcript term's signer and subject.
-///
-/// A known attestation whose signature does not decode is never attached, so a malformed known
-/// message cannot fail an otherwise valid certificate.
-pub(super) fn aggregate_check<'k, S: Scheme, D: Digest>(
-    entries: Vec<Entry>,
-    aggregate: &'k AggregateOf<S>,
-    known: &[Verified<'k, S, D>],
-) -> OrdinaryCheck<'k, S> {
-    let mut held: HashMap<Participant, (OrdinarySubject, &'k Attestation<S::Ordinary>)> =
-        HashMap::with_capacity(known.len());
-    for message in known {
-        let (signer, subject, attestation) = match *message {
-            Verified::Vote(vote) => (
-                vote.signer(),
-                OrdinarySubject::vote(vote.body()),
-                vote.attestation(),
-            ),
-            Verified::NoVote(novote) => (
-                novote.signer(),
-                OrdinarySubject::novote(novote.round()),
-                novote.attestation(),
-            ),
-            // Certificates discharge leader-block anchors, never aggregate transcripts.
-            Verified::DaCertificate(_) => continue,
-        };
-        if attestation.signature.get().is_some() {
-            held.insert(signer, (subject, attestation));
-        }
-    }
-    let terms = entries
-        .into_iter()
-        .map(|entry| {
-            let known = held
-                .get(&entry.signer)
-                .filter(|(subject, _)| *subject == entry.subject)
-                .map(|(_, attestation)| *attestation);
-            Term {
-                signer: entry.signer,
-                subject: entry.subject,
-                known,
-            }
-        })
-        .collect();
-    OrdinaryCheck::Aggregate { terms, aggregate }
 }
 
 impl<S: Scheme> Generic<S> {
@@ -311,9 +263,15 @@ impl<S: Scheme> Generic<S> {
                 attestation,
                 strategy,
             )],
+            [Claim::Aggregate { terms, aggregate }] => {
+                vec![
+                    self.ordinary
+                        .verify_aggregate(rng, terms, aggregate, strategy),
+                ]
+            }
             _ => self
                 .ordinary
-                .verify_aggregates::<_, RoleDigest>(rng, &claims, strategy),
+                .verify_claims::<_, RoleDigest>(rng, &claims, strategy),
         };
         drop(claims);
         for (owner, verdict) in owners.into_iter().zip(verdicts) {
