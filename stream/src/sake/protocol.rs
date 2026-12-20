@@ -362,14 +362,24 @@ impl fmt::Debug for Suite {
     }
 }
 
-/// An entry identifies these types without owning any of them.
-type EntryTypes<P, K, H> = PhantomData<fn() -> (P, K, H)>;
+/// Suite construction must use the exact types checked at registration. Using the types
+/// in both positions makes the marker invariant without owning any of them.
+type EntryTypes<P, K, H> = PhantomData<fn(P, K, H) -> (P, K, H)>;
 
 /// A SAKE V2 [Entry](crate::Entry) for peers identified by labels. Its scheme byte selects the
 /// public key type `P`, KEM `K` and transcript hasher `H`. The default hasher is [Blake3].
 ///
 /// Each peer set supplies a public key for every label, even when the label encodes that key.
 /// [Sake::named] checks that the local node holds a signer for the entry.
+///
+/// The checked configuration cannot change by coercion.
+///
+/// ```compile_fail
+/// use commonware_stream::sake::Named;
+/// fn retag<P>(entry: Named<P, fn(&())>) -> Named<P, fn(&'static ())> {
+///     entry
+/// }
+/// ```
 pub struct Named<P, K, H = Blake3> {
     scheme: u8,
     types: EntryTypes<P, K, H>,
@@ -412,6 +422,15 @@ impl<P: PublicKey, K: Kem, H: Hasher> crate::Entry for Named<P, K, H> {
 /// The entry selects the version, KEM `K` and transcript hasher `H` (default [Blake3]). The peer
 /// set supplies only names. [Sake::keyed] checks that the local node holds the signer for the
 /// key its own name encodes.
+///
+/// The checked configuration cannot change by coercion.
+///
+/// ```compile_fail
+/// use commonware_stream::sake::Keyed;
+/// fn retag<P>(entry: Keyed<P, fn(&())>) -> Keyed<P, fn(&'static ())> {
+///     entry
+/// }
+/// ```
 pub struct Keyed<P, K, H = Blake3> {
     version: Legacy,
     types: EntryTypes<P, K, H>,
