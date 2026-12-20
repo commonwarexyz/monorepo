@@ -296,6 +296,22 @@ pub(crate) mod test {
                 assert!(proof.verify::<Sha256, _>(start, &ops, &root));
                 drop(db);
 
+                // A limit that rejects every value distinguishes key-only replay from decoding
+                // full updates. The log still commits to the value that the lookup rejects.
+                let mut cfg = config(tasks);
+                cfg.log.codec_config.1 = ((..=0).into(), ());
+                let db = PartDb::<K>::init(ctx.child("keys_only"), cfg, None)
+                    .await
+                    .unwrap();
+                assert_eq!(db.root(), root);
+                assert!(matches!(
+                    db.get(&key(2)).await,
+                    Err(Error::Journal(JournalError::Codec(
+                        CodecError::InvalidLength(_)
+                    )))
+                ));
+                drop(db);
+
                 // Tightening only the key limit must reject the update during replay.
                 if let Some(limit) = rejected.clone() {
                     let mut cfg = config(tasks);

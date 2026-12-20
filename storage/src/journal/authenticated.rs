@@ -657,6 +657,9 @@ where
     /// [Self::persist_boundary], so the frontier and the operations before `start` stay as they
     /// were until the caller has verified the root. The operations must be durable.
     ///
+    /// Each tree update applies at most `apply_batch_size` leaves. Replay hashes up to
+    /// 65,536 operations per window so small updates can share a journal read.
+    ///
     /// Returns [Error::Merkle] with [`merkle::Error::RangeOutOfBounds`] if `start` lies outside
     /// the readable operation range. Its end is a valid start for a fully pruned journal.
     #[boxed]
@@ -701,9 +704,7 @@ where
 
     /// Align the Merkle structure with the journal.
     ///
-    /// The Merkle structure must not extend past the journal end. Missing leaves are read and
-    /// added in batches of `apply_batch_size` to bound peak memory use. Each batch's items are
-    /// buffered in memory so their leaves can be hashed across the strategy.
+    /// The Merkle structure must not extend past the journal end.
     async fn align(
         merkle: Tree<F, H::Digest, S>,
         journal: &C,
@@ -3483,6 +3484,50 @@ mod tests {
                 .unwrap();
             });
         }
+    }
+
+    #[test_traced]
+    fn from_components_reads_a_page_once_across_small_applies() {
+        deterministic::Runner::default().start(|context| async move {
+            // Fill one page with one-byte operations and force replay to read it from storage.
+            let (context, recordings) = RecordingContext::new(context);
+            let mut cfg = journal_config("small-applies");
+            cfg.page_cache = CacheRef::new(NZU16!(4096), PAGE_CACHE_SIZE);
+            cfg.items_per_blob = NZU64!(4096);
+            let items: Vec<_> = (0..4096).map(|i| i as u8).collect();
+            let ops = ContiguousJournal::init(context.child("ops"), cfg.clone())
+                .await
+                .unwrap();
+            let (ops, _) = ops.append_many(Many::Flat(&items)).await.unwrap();
+            let ops = ops.sync().await.unwrap();
+            cfg.page_cache.clear();
+            recordings.clear();
+
+            // Apply 128 leaves at a time without reopening the page for each batch.
+            let hasher = StandardHasher::<Sha256>::new(ForwardFold);
+            let mut config = merkle_config("small-applies");
+            config.replay_buffer = NZUsize!(4096);
+            let journal = Journal::<mmr::Family, _, _, _, _>::from_components(
+                context.child("import"),
+                &config,
+                ops,
+                hasher.clone(),
+                Location::new(0),
+                Vec::new(),
+                NZU64!(128),
+            )
+            .await
+            .unwrap();
+            assert_eq!(recordings.snapshot().reads.len(), 1);
+
+            // Compare with a single append of the typed operations.
+            let base = Mem::<mmr::Family, _>::new();
+            let expected = base
+                .new_batch()
+                .add_many(&hasher, &items)
+                .merkleize(&base, &hasher);
+            assert_eq!(journal.root(0).unwrap(), expected.root(&hasher, 0).unwrap());
+        });
     }
 
     /// A journal built from synced operations records the synced boundary, and reopens there with
