@@ -47,7 +47,7 @@ use crate::{
     Context,
     journal::{
         Error as JournalError,
-        contiguous::{Batch, Contiguous, EncodedReplay, Many, Mutable},
+        contiguous::{Batch, Contiguous, Many, Mutable},
     },
     merkle::{
         self, Bagging, Family, Location, Position, Proof, Readable, batch,
@@ -669,10 +669,7 @@ where
         start: Location<F>,
         pins: Vec<H::Digest>,
         apply_batch_size: NonZeroU64,
-    ) -> Result<Self, Error<F>>
-    where
-        C: EncodedReplay,
-    {
+    ) -> Result<Self, Error<F>> {
         let merkle = Tree::new(start, pins, config, &context)?;
         let bounds = journal.bounds();
         if *start < bounds.start || *start > bounds.end {
@@ -712,10 +709,7 @@ where
         journal: &C,
         hasher: &StandardHasher<H>,
         apply_batch_size: NonZeroU64,
-    ) -> Result<Tree<F, H::Digest, S>, Error<F>>
-    where
-        C: EncodedReplay,
-    {
+    ) -> Result<Tree<F, H::Digest, S>, Error<F>> {
         let end = Location::new(journal.bounds().end);
         merkle.replay(journal, hasher, end, apply_batch_size).await
     }
@@ -1384,22 +1378,13 @@ where
         }
         self.journal.replay(range, buffer, read_options).await
     }
-}
 
-impl<F, E, C, H, S> EncodedReplay for Journal<F, E, C, H, S>
-where
-    F: Family,
-    E: Context,
-    C: EncodedReplay<Item: EncodeShared>,
-    H: Hasher,
-    S: Strategy,
-{
     async fn replay_encoded(
         &self,
         range: Range<u64>,
         buffer: NonZeroUsize,
         read_options: ReadOptions,
-        visit: impl FnMut(u64, &[u8], &<C::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
     ) -> Result<(), JournalError> {
         if range.start < self.bounds().start {
             return Err(JournalError::ItemPruned(range.start));
@@ -1700,6 +1685,21 @@ where
         }
         self.journal.replay(range, buffer, read_options).await
     }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
+    }
 }
 
 impl<F, R, H, S> merkle::storage::Storage<F> for Snapshot<F, R, H, S>
@@ -1813,7 +1813,7 @@ pub trait BackingRecovery: Send + Sync + Sized {
 }
 
 /// A [Mutable] journal that can back an authenticated [Journal].
-pub trait Backing<E: Context>: Mutable + EncodedReplay {
+pub trait Backing<E: Context>: Mutable {
     /// The configuration needed to initialize this journal.
     type Config: Clone + Send + Sync;
 
@@ -1911,7 +1911,7 @@ pub(crate) async fn pinned_nodes_from_frontier<F, E, C, H, S>(
 where
     F: Family,
     E: Context,
-    C: EncodedReplay<Item: EncodeShared>,
+    C: Contiguous,
     H: Hasher,
     S: Strategy,
 {
@@ -1960,7 +1960,7 @@ mod tests {
     use crate::{
         journal::contiguous::{
             fixed::{Config as JConfig, Journal as ContiguousJournal},
-            tests::replay_items,
+            tests::{check_encoded_replay, replay_items},
             variable::{Config as VConfig, Journal as VariableJournal},
         },
         merkle::{
@@ -3598,7 +3598,7 @@ mod tests {
     }
 
     #[test]
-    fn test_prefetch_skips_positions_below_authenticated_bound() {
+    fn test_prefetch_and_encoded_replay_respect_authenticated_bound() {
         deterministic::Runner::default().start(|context| async move {
             let suffix = "prefetch-bound";
             let cfg = journal_config(suffix);
@@ -3648,6 +3648,17 @@ mod tests {
             assert!(journal.journal.try_read_sync(14).is_none());
             journal.prefetch(&[21]).await;
             assert!(journal.try_read_sync(21).is_some());
+
+            // The snapshot must enforce the authenticated boundary before the first visit.
+            let (journal, snapshot) = journal.snapshot().await.unwrap();
+            assert!(matches!(
+                snapshot
+                    .replay_encoded(19..21, NZUsize!(64), ReadOptions::default(), |_, _, _| {
+                        panic!("replay visited a pruned range")
+                    })
+                    .await,
+                Err(JournalError::ItemPruned(19))
+            ));
             journal.destroy().await.unwrap();
         });
     }
@@ -5596,6 +5607,10 @@ mod tests {
             .collect::<Vec<_>>()
             .await;
         assert_eq!(replayed, expected);
+        check_encoded_replay(&snapshot, 0..*size, NZUsize!(7), |pos| {
+            &expected[pos as usize]
+        })
+        .await;
         for (position, item) in snapshot.try_read_many_sync(&positions).iter().enumerate() {
             if let Some(item) = item {
                 assert_eq!(item.encode(), expected[position]);

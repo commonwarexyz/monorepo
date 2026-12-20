@@ -4,7 +4,7 @@ use crate::{
     index::immutable::Index,
     journal::{
         authenticated,
-        contiguous::{Contiguous, EncodedReplay, Mutable},
+        contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
     qmdb::{
@@ -44,7 +44,7 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: EncodedReplay<Item = Operation<F, K, V>>,
+    C: Contiguous<Item = Operation<F, K, V>>,
     Operation<F, K, V>: ReadKey<K>,
     T: Translator,
 {

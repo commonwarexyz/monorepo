@@ -8,7 +8,7 @@ use crate::{
     index::Unordered as UnorderedIndex,
     journal::{
         authenticated,
-        contiguous::{Contiguous, EncodedReplay, Mutable},
+        contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
     qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
@@ -666,7 +666,7 @@ where
     where
         E: Spawner,
         I: crate::qmdb::IndexBuild<F>,
-        C: EncodedReplay + 'static,
+        C: 'static,
         U::ValueEncoding: OperationCodec<F, U>,
     {
         // Share the log so the index build can hand it to each of its tasks. Sole ownership

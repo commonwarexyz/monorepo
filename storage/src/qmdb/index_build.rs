@@ -16,7 +16,7 @@ use crate::{
     },
     journal::{
         authenticated::{Chunk, ChunkHasher, LeafSink},
-        contiguous::{Contiguous, EncodedReplay},
+        contiguous::Contiguous,
     },
     merkle::{Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
@@ -725,7 +725,7 @@ struct IndexOnly;
 impl<F, C, U> Scan<F, C> for IndexOnly
 where
     F: Family,
-    C: EncodedReplay<Item = AnyOperation<F, U>>,
+    C: Contiguous<Item = AnyOperation<F, U>>,
     U: Update,
     U::ValueEncoding: OperationCodec<F, U>,
 {
@@ -774,7 +774,7 @@ where
 impl<F, C, H, U> Scan<F, C> for LeafSink<F, H>
 where
     F: Family,
-    C: EncodedReplay<Item = AnyOperation<F, U>>,
+    C: Contiguous<Item = AnyOperation<F, U>>,
     H: MerkleHasher<F> + 'static,
     U: Update,
     U::ValueEncoding: OperationCodec<F, U>,
@@ -823,7 +823,7 @@ where
 /// Visit every encoding in the chunk, including those below the index floor.
 /// Only the primary key and delete flag enter the index.
 async fn replay_keys<F, U>(
-    log: &impl EncodedReplay<Item = AnyOperation<F, U>>,
+    log: &impl Contiguous<Item = AnyOperation<F, U>>,
     chunk: Range<u64>,
     buffer: NonZeroUsize,
     floor: u64,
@@ -1260,7 +1260,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
         E: Spawner + crate::Context,
         U: Update,
         U::ValueEncoding: OperationCodec<F, U>,
-        C: EncodedReplay<Item = AnyOperation<F, U>> + 'static,
+        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
     {
         build(
             self,
@@ -1290,7 +1290,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
         E: Spawner + crate::Context,
         U: Update,
         U::ValueEncoding: OperationCodec<F, U>,
-        C: EncodedReplay<Item = AnyOperation<F, U>> + 'static,
+        C: Contiguous<Item = AnyOperation<F, U>> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1435,9 +1435,7 @@ mod tests {
                 })
             }))
         }
-    }
 
-    impl<K: Key> EncodedReplay for MemoryLog<K> {
         async fn replay_encoded(
             &self,
             range: Range<u64>,

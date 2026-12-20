@@ -19,7 +19,7 @@
 //! offsets journal only advances after the data it indexes is durable.
 
 use super::{
-    Batch, Contiguous, Decoded, EncodedReplay, Many, Mutable, Payload, blob_first_position,
+    Batch, Contiguous, Decoded, Many, Mutable, Payload, blob_first_position,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
     fixed,
@@ -1434,6 +1434,27 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
         let states = self.replay_states(range, buffer, read_options).await?;
 
         Ok(super::replay_stream_from_states(states))
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        // Choose how to lend each blob's payloads before visiting any of them.
+        for state in self.replay_states(range, buffer, read_options).await? {
+            if state.compressed {
+                // Release each decompressed item before expanding the next one.
+                state
+                    .visit_frames(|pos, payload, cfg| visit(pos, &decompress(payload)?, cfg))
+                    .await?;
+            } else {
+                state.visit_frames(&mut visit).await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -3002,6 +3023,19 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
 
         Ok(super::replay_stream_from_states(states))
     }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        self.0
+            .reader()
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
+    }
 }
 
 impl<E: Context, V: CodecShared> Mutable for Journal<E, V> {
@@ -3098,30 +3132,6 @@ impl<E: Context, V: CodecShared> authenticated::BackingRecovery for Recovery<E, 
 
     async fn finish(self, size: u64) -> Result<Self::Journal, Error> {
         Ok(Journal(Box::new(Self::publish(self, size).await?)))
-    }
-}
-
-impl<E: Context, V: CodecShared> EncodedReplay for Journal<E, V> {
-    async fn replay_encoded(
-        &self,
-        range: Range<u64>,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-        mut visit: impl FnMut(u64, &[u8], &V::Cfg) -> Result<(), Error> + Send,
-    ) -> Result<(), Error> {
-        // Choose how to lend each blob's payloads before visiting any of them.
-        let reader = self.0.reader();
-        for state in reader.replay_states(range, buffer, read_options).await? {
-            if state.compressed {
-                // Release each decompressed item before expanding the next one.
-                state
-                    .visit_frames(|pos, payload, cfg| visit(pos, &decompress(payload)?, cfg))
-                    .await?;
-            } else {
-                state.visit_frames(&mut visit).await?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -12756,14 +12766,15 @@ mod tests {
         });
     }
 
+    #[rstest::rstest]
     #[test_traced]
-    fn test_variable_replay_from_stale_snapshot() {
+    fn test_variable_replay_from_stale_snapshot(#[values(None, Some(3))] compression: Option<u8>) {
         let executor = deterministic::Runner::default();
-        executor.start(|context| async move {
+        executor.start(move |context| async move {
             let cfg = Config {
                 partition: "snapshot-replay".into(),
                 items_per_section: NZU64!(5),
-                compression: None,
+                compression,
                 codec_config: (),
                 page_cache: CacheRef::new(LARGE_PAGE_SIZE, NZUsize!(10)),
                 write_buffer: NZUsize!(1024),
@@ -12789,6 +12800,11 @@ mod tests {
             (journal, pruned) = journal.prune(12).await.unwrap();
             assert!(pruned);
 
+            // Both replay paths must still see the captured tail.
+            check_encoded_replay(&snapshot, 0..7, NZUsize!(32), |pos| {
+                (pos * 100).to_be_bytes()
+            })
+            .await;
             {
                 let stream = replay_items(
                     &snapshot,

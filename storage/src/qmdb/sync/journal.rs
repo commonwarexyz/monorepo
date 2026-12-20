@@ -1,7 +1,7 @@
 use crate::{
     journal::{
         authenticated::ChunkHasher,
-        contiguous::{Contiguous, EncodedReplay, Many},
+        contiguous::{Contiguous, Many},
     },
     merkle::{Family, Location, hasher::Hasher},
     qmdb,
@@ -70,7 +70,7 @@ pub trait Journal<F: Family>: Sized + Send {
 
 /// Replay prepares a handle per blob, so open only the blob at the current position.
 async fn replay_blob<F: Family, H: Hasher<F>>(
-    journal: &impl EncodedReplay,
+    journal: &impl Contiguous,
     range: Range<Location<F>>,
     items_per_blob: NonZeroU64,
     buffer: NonZeroUsize,

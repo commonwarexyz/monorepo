@@ -17,10 +17,7 @@
 
 use super::{Config, metrics::Metrics};
 use crate::{
-    journal::{
-        Error as JournalError,
-        contiguous::{Contiguous, EncodedReplay},
-    },
+    journal::{Error as JournalError, contiguous::Contiguous},
     merkle::{self, Family, Location, Position, Readable, batch, hasher::Hasher, mem::Mem},
 };
 use commonware_cryptography::Digest;
@@ -345,7 +342,7 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
     /// Hash each item while its encoding is borrowed from the journal.
     async fn read(
         &mut self,
-        journal: &impl EncodedReplay,
+        journal: &impl Contiguous,
         buffer: NonZeroUsize,
     ) -> Result<(), JournalError> {
         journal
@@ -364,7 +361,7 @@ impl<F: Family, H: Hasher<F>> ChunkHasher<F, H> {
     /// Hash the next prefix of `range`, keeping at most [super::APPLY_BATCH_SIZE] digests.
     /// Small apply batches share a read so they do not reread the same disk page.
     pub(crate) async fn read_window(
-        journal: &impl EncodedReplay,
+        journal: &impl Contiguous,
         range: Range<u64>,
         buffer: NonZeroUsize,
         batch_size: NonZeroU64,
@@ -658,7 +655,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         batch_size: NonZeroU64,
     ) -> Result<Self, super::Error<F>>
     where
-        C: EncodedReplay,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal, end)?;
@@ -774,7 +771,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
     ) -> Result<Self, super::Error<F>>
     where
         E: Spawner,
-        C: EncodedReplay + 'static,
+        C: Contiguous + 'static,
         H: Hasher<F, Digest = D> + 'static,
     {
         self.check_replay_end(journal.as_ref(), end)?;
@@ -845,7 +842,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         buffer: NonZeroUsize,
     ) -> Result<Chunk<F, D>, super::Error<F>>
     where
-        C: EncodedReplay,
+        C: Contiguous,
         H: Hasher<F, Digest = D>,
     {
         hasher.read(task_journal.journal.as_ref(), buffer).await?;
@@ -1329,9 +1326,7 @@ mod tests {
                 Ok(Batch { start, items })
             }))
         }
-    }
 
-    impl EncodedReplay for Operations {
         async fn replay_encoded(
             &self,
             range: Range<u64>,

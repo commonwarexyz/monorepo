@@ -28,10 +28,7 @@
 use crate::{
     Context,
     index::{Factory as IndexFactory, Unordered as UnorderedIndex},
-    journal::{
-        authenticated,
-        contiguous::{EncodedReplay, Mutable},
-    },
+    journal::{authenticated, contiguous::Mutable},
     merkle::{Graftable, Location, storage::Storage as _},
     qmdb::{
         self,
@@ -91,7 +88,7 @@ where
     U::ValueEncoding: OperationCodec<F, U>,
     I: IndexFactory + crate::qmdb::IndexBuild<F>,
     H: Hasher,
-    J: Mutable<Item = Operation<F, U>> + EncodedReplay + 'static,
+    J: Mutable<Item = Operation<F, U>> + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
 {

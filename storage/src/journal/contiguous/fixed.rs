@@ -142,7 +142,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    Batch, Contiguous, Decoded, EncodedReplay, Payload,
+    Batch, Contiguous, Decoded, Payload,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
@@ -2237,6 +2237,41 @@ impl<'a, E: Context, A: CodecFixedShared> Contiguous for Reader<'a, E, A> {
         let states = self.replay_states(range, buffer, read_options)?;
         Ok(super::replay_stream_from_states(states))
     }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        mut visit: impl FnMut(u64, &[u8], &()) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        // The visitor releases each record before the next one needs the buffer.
+        let mut scratch = Vec::new();
+        for mut state in self.replay_states(range, buffer, read_options)? {
+            while state.pos < state.end_pos {
+                state.ensure_item().await?;
+
+                // Borrow whole records together. The replay stops at the range's last byte.
+                let items = state.replay.chunk().chunks_exact(A::SIZE);
+                let len = items.len() * A::SIZE;
+                if len > 0 {
+                    for item in items {
+                        visit(state.pos, item, &())?;
+                        state.pos += 1;
+                    }
+                    state.replay.advance(len);
+                    continue;
+                }
+
+                // Only records split across pages or live reads need a copy.
+                scratch.resize(A::SIZE, 0);
+                state.replay.copy_to_slice(&mut scratch);
+                visit(state.pos, &scratch, &())?;
+                state.pos += 1;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<E: Context, A: CodecFixedShared> Contiguous for Journal<E, A> {
@@ -2281,6 +2316,19 @@ impl<E: Context, A: CodecFixedShared> Contiguous for Journal<E, A> {
     ) -> Result<impl Stream<Item = Result<Batch<A>, Error>> + Send, Error> {
         let states = self.0.reader().replay_states(range, buffer, read_options)?;
         Ok(super::replay_stream_from_states(states))
+    }
+
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &()) -> Result<(), Error> + Send,
+    ) -> Result<(), Error> {
+        self.0
+            .reader()
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
     }
 }
 
@@ -2348,43 +2396,6 @@ impl<E: Context, A: CodecFixedShared> authenticated::BackingRecovery for Recover
         Journal(Box::new(Self::publish(self, size).await?))
             .commit()
             .await
-    }
-}
-
-impl<E: Context, A: CodecFixedShared> EncodedReplay for Journal<E, A> {
-    async fn replay_encoded(
-        &self,
-        range: Range<u64>,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-        mut visit: impl FnMut(u64, &[u8], &()) -> Result<(), Error> + Send,
-    ) -> Result<(), Error> {
-        // The visitor releases each record before the next one needs the buffer.
-        let mut scratch = Vec::new();
-        for mut state in self.0.reader().replay_states(range, buffer, read_options)? {
-            while state.pos < state.end_pos {
-                state.ensure_item().await?;
-
-                // Borrow whole records together. The replay stops at the range's last byte.
-                let items = state.replay.chunk().chunks_exact(A::SIZE);
-                let len = items.len() * A::SIZE;
-                if len > 0 {
-                    for item in items {
-                        visit(state.pos, item, &())?;
-                        state.pos += 1;
-                    }
-                    state.replay.advance(len);
-                    continue;
-                }
-
-                // Only records split across pages or live reads need a copy.
-                scratch.resize(A::SIZE, 0);
-                state.replay.copy_to_slice(&mut scratch);
-                visit(state.pos, &scratch, &())?;
-                state.pos += 1;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -9482,6 +9493,8 @@ mod tests {
             (journal, pruned) = journal.prune(12).await.unwrap();
             assert!(pruned);
 
+            // Both replay paths must still see the captured tail.
+            check_encoded_replay(&snapshot, 0..7, NZUsize!(32), test_digest).await;
             {
                 let stream = replay_items(
                     &snapshot,

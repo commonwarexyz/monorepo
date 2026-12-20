@@ -1,6 +1,6 @@
 //! Generic test suite for [Contiguous] trait implementations.
 
-use super::{Batch, Contiguous, EncodedReplay, Many, fixed, variable};
+use super::{Batch, Contiguous, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
 use commonware_codec::Encode;
 use commonware_macros::boxed;
@@ -492,8 +492,8 @@ where
 }
 
 /// Check that encoded replay visits every position once with the original item bytes.
-pub(super) async fn check_encoded_replay<B: AsRef<[u8]>>(
-    journal: &impl EncodedReplay,
+pub(crate) async fn check_encoded_replay<B: AsRef<[u8]>>(
+    journal: &impl Contiguous,
     range: Range<u64>,
     buffer: NonZeroUsize,
     expected: impl Fn(u64) -> B + Sync,

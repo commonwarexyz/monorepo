@@ -256,8 +256,8 @@ impl Read for Payload {
 ///
 /// Returned items may retain shared backing allocations larger than their byte fields.
 pub trait Contiguous: Send + Sync {
-    /// The type of items stored in the journal.
-    type Item: Send + Sync;
+    /// The stored item. [Self::replay_encoded] lends its decoder settings with each frame.
+    type Item: Read + Send + Sync;
 
     /// Returns the readable positions [start, end). `start` is the pruning boundary.
     /// [Mutable::prune] raises it to the requested position, at most `end`.
@@ -347,12 +347,9 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
-}
 
-/// A journal that can lend the stored encoding of each item during replay.
-pub trait EncodedReplay: Contiguous<Item: Read> {
     /// Visit every position in `range` in order, with the bounds and read policy of
-    /// [Contiguous::replay]. The first read, decompression or visitor error ends replay.
+    /// [Self::replay]. The first read, decompression or visitor error ends replay.
     ///
     /// Each call borrows the item's unframed, decompressed encoding and the journal's
     /// decoder settings. The bytes need not have passed the item's decoder.
