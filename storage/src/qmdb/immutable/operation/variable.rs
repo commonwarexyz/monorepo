@@ -1,4 +1,4 @@
-use super::{COMMIT_CONTEXT, Operation, SET_CONTEXT};
+use super::{COMMIT_CONTEXT, Operation, ReadKey, SET_CONTEXT};
 use crate::{
     merkle::Family,
     qmdb::{
@@ -8,7 +8,7 @@ use crate::{
         value::{VariableEncoding, VariableValue},
     },
 };
-use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, ReadExt as _, Write};
+use commonware_codec::{Buf, EncodeSize, Error as CodecError, Read, Write};
 use commonware_runtime::BufMut;
 
 impl<F: Family, K: Key, V: VariableValue> EncodeSize for Operation<F, K, VariableEncoding<V>> {
@@ -36,21 +36,25 @@ impl<F: Family, K: Key, V: VariableValue> Write for Operation<F, K, VariableEnco
     }
 }
 
+impl<F: Family, K: Key, V: VariableValue> ReadKey<K> for Operation<F, K, VariableEncoding<V>> {
+    fn read_key(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Option<K>, CodecError> {
+        super::read_key_prefix(buf, &cfg.0)
+    }
+}
+
 impl<F: Family, K: Key, V: VariableValue> Read for Operation<F, K, VariableEncoding<V>> {
     type Cfg = (<K as Read>::Cfg, <V as Read>::Cfg);
 
     fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
-        match u8::read(buf)? {
-            SET_CONTEXT => {
-                let key = K::read_cfg(buf, &cfg.0)?;
+        match Self::read_key(buf, cfg)? {
+            Some(key) => {
                 let value = V::read_cfg(buf, &cfg.1)?;
                 Ok(Self::Set(key, value))
             }
-            COMMIT_CONTEXT => {
+            None => {
                 let (metadata, floor_loc) = read_commit_variable(buf, &cfg.1)?;
                 Ok(Self::Commit(metadata, floor_loc))
             }
-            e => Err(CodecError::InvalidEnum(e)),
         }
     }
 }
