@@ -45,7 +45,7 @@
 //!    the returned handle alongside the engine. Stop the engine on service failure.
 //! 4. Give the voter the [`Session`] and independent readers a [`Scheme::verifier`].
 //!    Attach the [Simplex gates](crate::simplex::scheme::wots_c::refresh) or
-//!    [Multimmit gates](crate::multimmit::scheme::Generic::with_refresh) to
+//!    [Multimmit gates](crate::multimmit::Engine::start_with_refresh) to
 //!    resolve missing forests from a frame's sender. Marshal backfill needs a
 //!    separate [`Preflight`]. Combine both sides of a cross-epoch proof with
 //!    [`both`]. Resolve an object's [`References`] before calling synchronous
@@ -100,6 +100,7 @@ mod scheme;
 mod signing;
 mod wire;
 
+pub use crate::repair::{Preflight, Repair};
 pub use actor::{Actor, Config, Mailbox};
 pub use catalog::{Catalog, Protocol, Registration};
 use commonware_cryptography::{Secret, sha256::Digest};
@@ -108,7 +109,6 @@ use commonware_cryptography_wots_c::{
     SEED_LEN, WotsCBlake3W256Balanced,
     consensus::{EpochRoots, refresh::Forest},
 };
-pub use commonware_resolver::p2p::Preflight;
 pub use gate::{Gate, References, both};
 pub use scheme::{Role, Scheme};
 pub use signing::{Initial, Session};

@@ -24,12 +24,14 @@ use crate::{
         },
         config::{Error as ConfigError, Profile, Protocol, Role, Tuning},
         machine::Inspection,
-        scheme::{Generic, Scheme},
+        scheme::{Generic, Scheme, wots_c::Scheme as Refresh},
         storage::{OpenError, Recovered, RecoveryConfig, recover, valid_partition_prefix},
         types::{Activity, Context},
     },
+    wots_c,
 };
-use commonware_cryptography::{Digest, Hasher};
+use commonware_cryptography::{Digest, Hasher, PublicKey};
+use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_macros::select;
 use commonware_p2p::{Blocker, Receiver, Sender};
 use commonware_parallel::Strategy;
@@ -128,7 +130,7 @@ pub struct Config<H: Hasher, S: Scheme, A, R, F, T, C, B> {
 /// The four network channels one engine runs over, as `(sender, receiver)` pairs.
 ///
 /// Every participant must register the same four distinct channels.
-pub struct Planes<Sn, R> {
+pub struct Planes<Sn, R, ResolverRx = R> {
     /// Carries transaction-block headers, data-availability votes, and data-availability
     /// certificates.
     ///
@@ -149,7 +151,7 @@ pub struct Planes<Sn, R> {
     ///
     /// A node can ask how a view ended, request a nullification for a skipped view, or fetch
     /// a chain's latest durable DA certificate above a given height.
-    pub resolver: (Sn, R),
+    pub resolver: (Sn, ResolverRx),
 }
 
 /// The engine stopped before it became ready.
@@ -550,7 +552,10 @@ where
     ///
     /// The returned handle's [`Running::ready`] resolves after startup or recovery is durable and
     /// the initial producer wake is submitted.
-    pub fn start<Sn, Rx>(self, planes: Planes<Sn, Rx>) -> Running<H::Digest>
+    pub fn start<Sn, Rx>(
+        self,
+        planes: Planes<Sn, Rx, impl Receiver<Name = P>>,
+    ) -> Running<H::Digest>
     where
         Sn: Sender<Name = P>,
         Rx: Receiver<Name = P>,
@@ -677,6 +682,39 @@ where
             .map_err(|_| ConfigError::EpochConfiguration)?;
     }
     Ok(profile)
+}
+
+impl<E, H, P, G, V, A, R, F, T, C, B> Engine<E, H, P, Refresh<P, G, V>, A, R, F, T, C, B>
+where
+    E: CryptoRng + Spawner + StorageContext,
+    H: Hasher,
+    P: PublicKey,
+    G: EpochConfig,
+    V: Variant,
+    A: Automaton<Context = Context<H::Digest>, Digest = H::Digest>,
+    R: Relay<Digest = H::Digest, Name = P, Plan = ()>,
+    F: Reporter<Activity = Activity<Refresh<P, G, V>, H::Digest>>,
+    T: Strategy,
+    C: Strategy,
+    B: Blocker<Name = P>,
+{
+    /// Starts with manifest repair on the broadcast planes and on matched
+    /// resolver responses. Start the refresh actor first and keep it running
+    /// until the engine stops. Configure Marshal backfill separately with
+    /// [Generic::marshal_preflight].
+    ///
+    /// Returns [wots_c::Error::Config] if the mailbox uses a different catalog
+    /// or the committee's wire bounds overflow.
+    pub fn start_with_refresh<Sn: Sender<Name = P>, Rx: Receiver<Name = P>>(
+        mut self,
+        mailbox: &wots_c::Mailbox<P, G, V>,
+        planes: Planes<Sn, Rx>,
+    ) -> Result<Running<H::Digest>, wots_c::Error> {
+        let resolver = &mut self.actors.resolver;
+        let (planes, check) = resolver.scheme.with_refresh::<H, _, _>(mailbox, planes)?;
+        resolver.preflight = Some(check);
+        Ok(self.start(planes))
+    }
 }
 
 #[cfg(test)]

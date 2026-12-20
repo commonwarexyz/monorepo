@@ -94,6 +94,8 @@ use crate::{
     types::{Epoch, TermLength},
 };
 pub use actor::Actor;
+#[commonware_macros::stability(ALPHA)]
+pub(crate) use actor::answers;
 use commonware_cryptography::certificate::{Roster, Scheme};
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;

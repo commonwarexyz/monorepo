@@ -240,8 +240,6 @@
 //! depends on the rate-limiting configuration of the underlying P2P network.
 
 use bytes::Bytes;
-#[commonware_macros::stability(ALPHA)]
-use commonware_codec::{DecodeExt as _, Input};
 use commonware_utils::{Span, channel::oneshot};
 
 mod config;
@@ -250,8 +248,6 @@ mod engine;
 pub use engine::Engine;
 mod fetcher;
 mod inflight;
-#[commonware_macros::stability(ALPHA)]
-pub use inflight::Preflight;
 mod ingress;
 pub use ingress::Mailbox;
 mod metrics;
@@ -261,23 +257,6 @@ pub use wire::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD, max_message_size};
 
 #[cfg(feature = "mocks")]
 pub mod mocks;
-
-/// Extracts the untrusted bytes of a response for receive-side prefetching.
-///
-/// Returns `None` for a request, an error reply, or a malformed frame.
-/// A frame alone cannot establish which key was requested or who may answer.
-/// Use [Engine::with_preflight] when the check depends on the requested key.
-/// Pass the complete frame to the resolver for matching and validation.
-#[commonware_macros::stability(ALPHA)]
-pub fn response_value(input: impl Input) -> Option<Bytes> {
-    match wire::Message::<commonware_utils::sequence::U64>::decode(input)
-        .ok()?
-        .payload
-    {
-        wire::Payload::Response(value) => Some(value),
-        _ => None,
-    }
-}
 
 /// Serves data requested by the network.
 pub trait Producer: Clone + Send + 'static {

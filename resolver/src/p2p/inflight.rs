@@ -5,26 +5,13 @@ use crate::{
 use bytes::Bytes;
 use commonware_runtime::{Clock, telemetry::metrics::histogram};
 use commonware_utils::Array;
-use futures::future::{Aborted, BoxFuture};
+use futures::future::Aborted;
 use std::time::Duration;
 
 /// Verdict on a delivery, with the peer that served the response, how long the
 /// response took, and its size.
 type Verdict<Con, N> =
     Completion<<Con as Consumer>::Key, <Con as Consumer>::Subscriber, (N, Duration, usize)>;
-
-/// A dependency check for a response from a matched peer and request.
-///
-/// The callback receives the authenticated source, the requested key, and
-/// the untrusted response bytes. Return `None` to deliver immediately. A
-/// returned future must bound its own wait. `true` releases the bytes to the
-/// consumer and `false` retries the fetch as [unresolved](crate::Outcome::Unresolved).
-/// Dropping the last subscriber cancels the wait.
-///
-/// Leave malformed responses to the consumer so it can attribute invalid
-/// data to the source. A successful check never replaces normal validation.
-pub type Preflight<N, K> =
-    Box<dyn Fn(&N, &K, &Bytes) -> Option<BoxFuture<'static, bool>> + Send + Sync>;
 
 /// Tracks all in-flight fetch state.
 pub(super) struct Inflight<Con, N>
@@ -34,7 +21,6 @@ where
     N: Array,
 {
     value: fn(&N, Bytes) -> Con::Value,
-    pub(super) preflight: Option<Preflight<N, Con::Key>>,
     /// Resolver-agnostic delivery state shared with non-P2P resolver implementations.
     deliveries: Tracker<Con, (N, Duration, usize), histogram::Timer>,
 }
@@ -49,7 +35,6 @@ where
         Self {
             deliveries: Tracker::new(consumer),
             value,
-            preflight: None,
         }
     }
 
@@ -90,17 +75,6 @@ where
         self.deliveries.retain(predicate)
     }
 
-    pub(super) fn refresh_waiting(
-        &mut self,
-        subscribers: &crate::subscribers::Tracker<Con::Key, Con::Subscriber>,
-    ) where
-        Con::Subscriber: Ord,
-    {
-        if self.preflight.is_some() {
-            self.deliveries.refresh_waiting(subscribers);
-        }
-    }
-
     /// Drop all entries. Returns the count of dropped entries.
     pub(super) fn drain(&mut self) -> usize {
         self.deliveries.drain()
@@ -115,14 +89,10 @@ where
         elapsed: Duration,
         value: Bytes,
     ) {
-        let ready = self
-            .preflight
-            .as_ref()
-            .and_then(|check| check(&peer, &delivery.key, &value));
         let size = value.len();
         let value = (self.value)(&peer, value);
         self.deliveries
-            .deliver_after(delivery, (peer, elapsed, size), value, ready);
+            .deliver(delivery, (peer, elapsed, size), value);
     }
 
     /// Begin another consumer delivery for an already received response.

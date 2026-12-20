@@ -68,13 +68,10 @@ where
     R: P2pReceiver<Name = N>,
     N: Array,
 {
-    configure(context, config, backfill, |engine| engine)
+    configure(context, config, backfill, None)
 }
 
-type Peer<E, N, C, B, D> =
-    p2p::Engine<E, N, C, B, Key<D>, handler::Handler<D>, handler::Handler<D>>;
-
-/// Starts backfill with a [dependency check](p2p::Preflight) for matched responses.
+/// Starts backfill with a [dependency check](crate::wots_c::Preflight) for matched responses.
 ///
 /// Use this when a proof can refer to verification material outside the
 /// response. Route the check to the committee for the requested round or
@@ -85,7 +82,7 @@ pub fn init_with_preflight<E, C, B, D, S, R, N>(
     context: E,
     config: Config<N, C, B>,
     backfill: (S, R),
-    check: p2p::Preflight<N, Key<D>>,
+    check: crate::wots_c::Preflight<N, Key<D>>,
 ) -> (HandlerReceiver<D>, Mailbox<D, N>)
 where
     E: Rng + Spawner + Clock + Metrics,
@@ -96,16 +93,14 @@ where
     R: P2pReceiver<Name = N>,
     N: Array,
 {
-    configure(context, config, backfill, |engine| {
-        engine.with_preflight(check)
-    })
+    configure(context, config, backfill, Some(check))
 }
 
 fn configure<E, C, B, D, S, R, N>(
     context: E,
     config: Config<N, C, B>,
     backfill: (S, R),
-    configure: impl FnOnce(Peer<E, N, C, B, D>) -> Peer<E, N, C, B, D>,
+    check: Option<crate::repair::Preflight<N, Key<D>>>,
 ) -> (HandlerReceiver<D>, Mailbox<D, N>)
 where
     E: Rng + Spawner + Clock + Metrics,
@@ -120,7 +115,7 @@ where
     // requests are dropped once the ready queue is full, so hold as many as the channel.
     let (sender, receiver) = mailbox::new(context.child("handler"), backfill.1.capacity());
     let handler = handler::Handler::new(sender);
-    let (resolver_engine, resolver) = p2p::Engine::new(
+    let (_, resolver) = crate::repair::start(
         context.child("resolver"),
         p2p::Config {
             peer_provider: config.peer_provider,
@@ -134,7 +129,8 @@ where
             priority_requests: config.priority_requests,
             priority_responses: config.priority_responses,
         },
+        backfill,
+        check,
     );
-    configure(resolver_engine).start(backfill);
     (HandlerReceiver::new(receiver), resolver)
 }

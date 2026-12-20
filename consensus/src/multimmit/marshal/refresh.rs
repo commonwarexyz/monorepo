@@ -4,7 +4,8 @@
 //! two proofs that can use different signature suites. Build a check for each
 //! side that uses refreshable keys. If both do, combine [Request::closing_preflight]
 //! and [Request::witness_preflight] with [crate::wots_c::both] and pass the result
-//! to [Engine::with_preflight](commonware_resolver::p2p::Engine::with_preflight).
+//! to [Repair::new](crate::wots_c::Repair::new) around the resolver consumer.
+//! Start the resolver with [Engine::new_with_source](commonware_resolver::p2p::Engine::new_with_source).
 
 use super::{
     boundary::Request,

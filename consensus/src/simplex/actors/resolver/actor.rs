@@ -34,6 +34,21 @@ use rand_core::CryptoRng;
 use std::{num::NonZeroUsize, time::Duration};
 use tracing::{Instrument as _, debug, info_span};
 
+pub(crate) fn answers<S: Scheme<D>, D: Digest>(
+    incoming: &Certificate<S, D>,
+    view: View,
+    terms: crate::types::TermLength,
+) -> bool {
+    // A nullification covers the rest of its term. A notarization or
+    // finalization is servable from a peer's floor, which may sit above the
+    // requested view.
+    match incoming {
+        Certificate::Nullification(nullification) => nullification.view().covers(view, terms),
+        Certificate::Notarization(notarization) => notarization.view() >= view,
+        Certificate::Finalization(finalization) => finalization.view() >= view,
+    }
+}
+
 /// Requests are made concurrently to multiple peers.
 pub struct Actor<
     E: Clock + CryptoRng + Metrics + Spawner + Storage,
@@ -43,7 +58,8 @@ pub struct Actor<
     T: Strategy,
 > {
     context: ContextCell<E>,
-    scheme: S,
+    pub(crate) scheme: S,
+    pub(crate) preflight: Option<crate::repair::Preflight<S::Name, U64>>,
     blocker: Option<B>,
     strategy: T,
 
@@ -76,6 +92,7 @@ impl<
             Self {
                 context: ContextCell::new(context),
                 scheme: cfg.scheme,
+                preflight: None,
                 blocker: Some(cfg.blocker),
                 strategy: cfg.strategy,
 
@@ -92,6 +109,11 @@ impl<
             },
             Mailbox::new(sender),
         )
+    }
+
+    #[commonware_macros::stability(ALPHA)]
+    pub(crate) fn term_length(&self) -> crate::types::TermLength {
+        self.state.term_length()
     }
 
     pub fn start(
@@ -122,7 +144,7 @@ impl<
             mailbox::new(self.context.as_ref().child("handler"), receiver.capacity());
         let handler = Handler::new(handler_tx);
 
-        let (resolver_engine, mut resolver) = p2p::Engine::new(
+        let (mut resolver_task, mut resolver) = crate::repair::start(
             self.context.child("resolver"),
             p2p::Config {
                 peer_provider: StaticProvider::new(self.epoch.get(), participants),
@@ -136,8 +158,9 @@ impl<
                 priority_requests: true,
                 priority_responses: false,
             },
+            (sender, receiver),
+            self.preflight.take(),
         );
-        let mut resolver_task = resolver_engine.start((sender, receiver));
 
         select_loop! {
             self.context,
@@ -353,17 +376,7 @@ impl<
         let incoming =
             Certificate::<S, D>::decode_cfg(data, &self.scheme.certificate_codec_config()).ok()?;
 
-        // A nullification covers the rest of its term. A notarization or
-        // finalization is servable from a peer's floor, which may sit above the
-        // requested view.
-        let servable = match &incoming {
-            Certificate::Nullification(nullification) => {
-                nullification.view().covers(view, self.state.term_length())
-            }
-            Certificate::Notarization(notarization) => notarization.view() >= view,
-            Certificate::Finalization(finalization) => finalization.view() >= view,
-        };
-        if !servable {
+        if !answers(&incoming, view, self.state.term_length()) {
             debug!(%view, received = %incoming.view(), "certificate below requested view");
             return None;
         }

@@ -312,3 +312,44 @@ impl<
         }
     }
 }
+
+commonware_macros::stability_scope!(ALPHA {
+    use crate::{simplex::scheme::wots_c::refresh, wots_c};
+    use commonware_cryptography::PublicKey;
+    use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
+
+    impl<E, P, G, V, L, B, D, A, R, F, T> Engine<E, refresh::Scheme<P, G, V>, L, B, D, A, R, F, T>
+    where
+        E: Clock + CryptoRng + Spawner + Storage + Metrics,
+        P: PublicKey,
+        G: EpochConfig,
+        V: Variant,
+        L: elector::Config<refresh::Scheme<P, G, V>>,
+        B: Blocker<Name = P>,
+        D: Digest,
+        A: CertifiableAutomaton<Context = Context<D, P>, Digest = D>,
+        R: Relay<Digest = D, Name = P, Plan = Plan<P>>,
+        F: Reporter<Activity = Activity<refresh::Scheme<P, G, V>, D>>,
+        T: Strategy,
+    {
+        /// Starts the engine with manifest repair on votes, certificates and
+        /// matched resolver responses. The refresh actor must already be running.
+        ///
+        /// Returns [wots_c::Error::Config] if the mailbox and verifier use
+        /// different catalogs.
+        pub fn start_with_refresh(
+            mut self,
+            mailbox: &wots_c::Mailbox<P, G, V>,
+            votes: (impl Sender<Name = P>, impl Receiver<Name = P>),
+            certificates: (impl Sender<Name = P>, impl Receiver<Name = P>),
+            resolver: (impl Sender<Name = P>, impl Receiver<Name = P>),
+        ) -> Result<Handle<()>, wots_c::Error> {
+            self.resolver.preflight = Some(self.resolver.scheme.resolver::<D>(mailbox, self.resolver.term_length())?);
+            Ok(self.start(
+                (votes.0, refresh::Scheme::votes::<D, _>(mailbox, votes.1)),
+                (certificates.0, refresh::Scheme::certificates::<D, _>(mailbox, certificates.1)),
+                resolver,
+            ))
+        }
+    }
+});

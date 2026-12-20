@@ -10,10 +10,7 @@ use crate::{Consumer, Delivery, Outcome};
 use ahash::AHashMap;
 use commonware_macros::select;
 use commonware_utils::{channel::oneshot, futures::Pool, sync::Mutex};
-use futures::{
-    FutureExt as _,
-    future::{Aborted, BoxFuture},
-};
+use futures::{FutureExt as _, future::Aborted};
 use std::{
     collections::hash_map::Entry as HashMapEntry,
     future::poll_fn,
@@ -56,7 +53,7 @@ struct Response<Context, V> {
 
 // Verdict a delivery awaits, with the completion fields it reports.
 struct Pending<Con: Consumer, Context> {
-    verdict: Option<oneshot::Receiver<Con::Outcome>>,
+    verdict: oneshot::Receiver<Con::Outcome>,
     context: Context,
     delivery: Delivery<Con::Key, Con::Subscriber>,
     previously_accepted: bool,
@@ -198,28 +195,6 @@ where
         self.entries.extract_if(|key, _| !predicate(key)).count()
     }
 
-    /// Refresh subscribers after pruning while a dependency is still pending.
-    /// Once the consumer has the response, its verdict applies to the exact
-    /// subscriber snapshot it received.
-    pub(crate) fn refresh_waiting(
-        &mut self,
-        subscribers: &crate::subscribers::Tracker<Con::Key, Con::Subscriber>,
-    ) where
-        Con::Subscriber: Ord,
-    {
-        for (key, entry) in &self.entries {
-            let Some(active) = &entry.delivery else {
-                continue;
-            };
-            let mut slot = active.pending.lock();
-            if let Some(item) = slot.as_mut()
-                && item.verdict.is_none()
-            {
-                item.delivery.subscribers = subscribers.pending(key).expect("retained demand");
-            }
-        }
-    }
-
     /// Remove all entries and abort all in-progress deliveries.
     ///
     /// Returns the number of entries removed.
@@ -240,25 +215,13 @@ where
         context: Context,
         value: Con::Value,
     ) {
-        self.deliver_after(delivery, context, value, None);
-    }
-
-    // A response may depend on additional evidence from its supplier. Keep
-    // that wait inside the delivery so pruning also cancels the repair.
-    pub(crate) fn deliver_after(
-        &mut self,
-        delivery: Delivery<Con::Key, Con::Subscriber>,
-        context: Context,
-        value: Con::Value,
-        ready: Option<BoxFuture<'static, bool>>,
-    ) {
         let entry = self.entries.get_mut(&delivery.key).expect("delivery entry");
         entry.response = Some(Response {
             context: context.clone(),
             value: value.clone(),
             accepted: false,
         });
-        self.push_delivery(delivery, context, value, ready);
+        self.push_delivery(delivery, context, value);
     }
 
     /// Deliver the cached response to another set of subscribers.
@@ -273,7 +236,7 @@ where
             let response = entry.response.as_ref().expect("response");
             (response.context.clone(), response.value.clone())
         };
-        self.push_delivery(delivery, context, value, None);
+        self.push_delivery(delivery, context, value);
     }
 
     /// Returns true if the cached response for this key has been accepted.
@@ -343,7 +306,7 @@ where
         let entry = self.entries.get_mut(key)?;
         let completed = {
             let mut pending = entry.delivery.as_ref()?.pending.lock();
-            let outcome = match pending.as_mut()?.verdict.as_mut()?.try_recv() {
+            let outcome = match pending.as_mut()?.verdict.try_recv() {
                 Ok(outcome) => Some(outcome.into()),
                 Err(oneshot::error::TryRecvError::Closed) => {
                     debug!(?key, "consumer dropped delivery without a verdict");
@@ -366,18 +329,12 @@ where
         delivery: Delivery<Con::Key, Con::Subscriber>,
         context: Context,
         value: Con::Value,
-        ready: Option<BoxFuture<'static, bool>>,
     ) {
         let entry = self.entries.get_mut(&delivery.key).expect("delivery entry");
         let previously_accepted = entry.response.as_ref().expect("response").accepted;
         let mut consumer = self.consumer.clone();
-        // Preserve synchronous dispatch and try_completion on the common path.
-        let (verdict, delayed) = match ready {
-            Some(ready) => (None, Some(Box::new((ready, consumer, value)))),
-            None => (Some(consumer.deliver(delivery.clone(), value)), None),
-        };
         let pending = Arc::new(Mutex::new(Some(Pending::<Con, Context> {
-            verdict,
+            verdict: consumer.deliver(delivery.clone(), value),
             context,
             delivery,
             previously_accepted,
@@ -388,21 +345,6 @@ where
             pending: pending.clone(),
         };
         self.deliveries.push(async move {
-            let mut canceled = canceled;
-            if let Some(delayed) = delayed {
-                let (ready, mut consumer, value) = *delayed;
-                let available = select! {
-                    _ = &mut canceled => return Err(Aborted),
-                    available = ready => available,
-                };
-                let mut slot = pending.lock();
-                if !available {
-                    let pending = slot.take().ok_or(Aborted)?;
-                    return Ok(pending.complete(Some(Outcome::Unresolved), false));
-                }
-                let item = slot.as_mut().ok_or(Aborted)?;
-                item.verdict = Some(consumer.deliver(item.delivery.clone(), value));
-            }
             // Cancellation takes precedence over a ready verdict so feedback from a
             // removed entry can never complete a replacement. Closing before reading
             // preserves successful sends without waiting for an unfinished verdict.
@@ -410,14 +352,13 @@ where
             // `None` and the wait aborts.
             let completed = select! {
                 _ = canceled => pending.lock().take().and_then(|mut pending| {
-                    let verdict = pending.verdict.as_mut()?;
-                    verdict.close();
-                    let outcome = verdict.try_recv().ok()?;
+                    pending.verdict.close();
+                    let outcome = pending.verdict.try_recv().ok()?;
                     Some(pending.complete(Some(outcome.into()), true))
                 }),
                 completed = poll_fn(|cx| {
                     let mut pending = pending.lock();
-                    let Some(Pending { verdict: Some(verdict), delivery, .. }) = pending.as_mut() else {
+                    let Some(Pending { verdict, delivery, .. }) = pending.as_mut() else {
                         return Poll::Ready(None);
                     };
                     let outcome = match ready!(verdict.poll_unpin(cx)) {
@@ -502,97 +443,6 @@ mod tests {
             self.sender.send_lossy(sender);
             receiver
         }
-    }
-
-    #[test]
-    fn dependencies_are_canceled_and_retried_before_consumer_dispatch() {
-        Runner::default().start(|_| async move {
-            let (consumer, mut events) = PendingConsumer::new();
-            let mut tracker = Tracker::<_, u8>::new(consumer);
-            let key = MockKey(7);
-            tracker.insert(key.clone());
-            tracker.deliver_after(
-                delivery(key.clone()),
-                1,
-                Bytes::new(),
-                Some(Box::pin(std::future::pending())),
-            );
-            assert!(tracker.try_completion(&key).is_none());
-            assert!(tracker.remove(&key));
-            tracker.insert(key.clone());
-            assert!(tracker.next_completion().await.is_err());
-            tracker.deliver_after(
-                delivery(key.clone()),
-                2,
-                Bytes::new(),
-                Some(Box::pin(async { false })),
-            );
-            let failed = tracker.next_completion().await.unwrap();
-            assert_eq!(failed.outcome, Some(Outcome::Unresolved));
-            assert!(events.is_empty());
-            tracker.discard_response(&key);
-            tracker.deliver_after(
-                delivery(key.clone()),
-                3,
-                Bytes::new(),
-                Some(Box::pin(async { true })),
-            );
-            assert!(tracker.next_completion().now_or_never().is_none());
-            events.recv().await.unwrap().send(true).unwrap();
-            let done = tracker.try_completion(&key).unwrap();
-            assert_eq!(done.context, 3);
-            assert_eq!(done.outcome, Some(Outcome::Resolved(Resolution::Complete)));
-        });
-    }
-
-    #[test]
-    fn delayed_dispatch_uses_only_retained_subscribers() {
-        #[derive(Clone)]
-        struct OnlySecond;
-
-        impl Consumer for OnlySecond {
-            type Key = MockKey;
-            type Value = Bytes;
-            type Subscriber = u8;
-            type Outcome = bool;
-
-            fn deliver(
-                &mut self,
-                delivery: Delivery<MockKey, u8>,
-                _: Bytes,
-            ) -> oneshot::Receiver<bool> {
-                assert_eq!(delivery.subscribers.len().get(), 1);
-                assert_eq!(delivery.subscribers.first().0, 2);
-                let (tx, rx) = oneshot::channel();
-                tx.send(true).unwrap();
-                rx
-            }
-        }
-
-        Runner::default().start(|_| async move {
-            let key = MockKey(7);
-            let mut subscribers = crate::subscribers::Tracker::new();
-            subscribers.insert(key.clone(), non_empty_vec![(1, tracing::Span::none())]);
-            let mut tracker = Tracker::new(OnlySecond);
-            tracker.insert(key.clone());
-            let (tx, rx) = oneshot::channel();
-            tracker.deliver_after(
-                Delivery {
-                    key: key.clone(),
-                    subscribers: subscribers.pending(&key).unwrap(),
-                },
-                (),
-                Bytes::new(),
-                Some(Box::pin(async move { rx.await.unwrap() })),
-            );
-            assert!(tracker.next_completion().now_or_never().is_none());
-            subscribers.insert(key, non_empty_vec![(2, tracing::Span::none())]);
-            subscribers.retain(|_, id| *id == 2);
-            tracker.refresh_waiting(&subscribers);
-            tx.send(true).unwrap();
-            let done = tracker.next_completion().await.unwrap();
-            assert_eq!(done.delivery.subscribers.first().0, 2);
-        });
     }
 
     #[test]

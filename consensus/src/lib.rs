@@ -148,6 +148,7 @@ stability_scope!(BETA, cfg(not(target_arch = "wasm32")) {
     };
     use std::future::Future;
 
+    mod repair;
     mod reporter;
     pub use reporter::*;
 

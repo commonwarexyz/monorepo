@@ -160,16 +160,6 @@ where
         )
     }
 
-    /// Installs a [dependency check](super::Preflight) before consumer delivery.
-    ///
-    /// Only the first delivery of a matched response runs the check. Subscribers
-    /// added during validation can reuse the same response without repeating it.
-    #[commonware_macros::stability(ALPHA)]
-    pub fn with_preflight(mut self, check: super::Preflight<N, Key>) -> Self {
-        self.inflight.preflight = Some(check);
-        self
-    }
-
     /// Runs the actor until the context is stopped.
     ///
     /// The actor will handle:
@@ -281,7 +271,6 @@ where
                         let subscribers = &self.subscribers;
                         self.fetcher.retain(|key| subscribers.contains(key));
                         let count = self.inflight.retain(|key| subscribers.contains(key)) as u64;
-                        self.inflight.refresh_waiting(subscribers);
                         self.record_cancellations(count);
                     }
                 }

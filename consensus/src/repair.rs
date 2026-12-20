@@ -1,0 +1,147 @@
+//! Resolve dependencies of matched consensus responses before signature verification.
+
+use bytes::Bytes;
+use commonware_p2p::{Blocker, Provider, Receiver, Sender};
+use commonware_resolver::{Consumer, Outcome, p2p};
+use commonware_runtime::{Clock, Handle, Metrics, Spawner};
+use commonware_utils::Array;
+use futures::future::BoxFuture;
+use rand_core::Rng;
+
+/// Inspects a matched resolver response for missing verification material.
+///
+/// Receives the authenticated supplier, requested key and untrusted response.
+/// Return `None` for a warm response or a malformed one that the consumer can
+/// reject immediately. A pending repair must be bounded and cancellation-safe.
+/// Returning `false` retries the fetch without penalizing the supplier.
+pub type Preflight<N, K> =
+    Box<dyn Fn(&N, &K, &Bytes) -> Option<BoxFuture<'static, bool>> + Send + Sync>;
+
+commonware_macros::stability_scope!(ALPHA {
+    use commonware_macros::select;
+    use commonware_resolver::Delivery;
+    use commonware_utils::channel::{fallible::OneshotExt as _, oneshot};
+    use std::sync::Arc;
+
+    /// A resolver consumer that fetches missing manifests from the peer that
+    /// supplied a proof. The inner consumer still owns the validity decision.
+    ///
+    /// Pass this as the consumer to [p2p::Engine::new_with_source]. Keep the
+    /// original producer, which serves ordinary response bytes.
+    pub struct Repair<E, N, C: Consumer> {
+        inner: C,
+        shared: Arc<(E, Preflight<N, C::Key>)>,
+    }
+
+    impl<E, N, C: Consumer> Clone for Repair<E, N, C> {
+        fn clone(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+                shared: self.shared.clone(),
+            }
+        }
+    }
+
+    impl<E, N, C: Consumer> Repair<E, N, C> {
+        /// Wraps a consumer. Only responses with missing dependencies spawn a task.
+        pub fn new(context: E, inner: C, check: Preflight<N, C::Key>) -> Self {
+            Self {
+                inner,
+                shared: Arc::new((context, check)),
+            }
+        }
+    }
+
+    impl<E, N, C> Consumer for Repair<E, N, C>
+    where
+        E: Spawner,
+        N: Array,
+        C: Consumer<Value = Bytes, Outcome = Outcome>,
+    {
+        type Key = C::Key;
+        type Subscriber = C::Subscriber;
+        type Value = (N, Bytes);
+        type Outcome = Outcome;
+
+        fn deliver(
+            &mut self,
+            delivery: Delivery<Self::Key, Self::Subscriber>,
+            (peer, bytes): Self::Value,
+        ) -> oneshot::Receiver<Outcome> {
+            let (context, check) = self.shared.as_ref();
+            let Some(ready) = check(&peer, &delivery.key, &bytes) else {
+                return self.inner.deliver(delivery, bytes);
+            };
+            let mut inner = self.inner.clone();
+            let (mut reply, result) = oneshot::channel();
+            context.child("repair").spawn(move |_| async move {
+                select! {
+                    _ = reply.closed() => return,
+                    repaired = ready => {
+                        if !repaired {
+                            reply.send_lossy(Outcome::Unresolved);
+                            return;
+                        }
+                    },
+                }
+                let verdict = inner.deliver(delivery, bytes);
+                select! {
+                    _ = reply.closed() => {},
+                    outcome = verdict => {
+                        if let Ok(outcome) = outcome {
+                            reply.send_lossy(outcome);
+                        }
+                    },
+                }
+            });
+            result
+        }
+    }
+});
+
+/// Select the ordinary byte consumer unless the caller supplied a repair check.
+pub(crate) fn start<E, N, D, B, C, P>(
+    context: E,
+    config: p2p::Config<N, D, B, C::Key, C, P>,
+    network: (impl Sender<Name = N>, impl Receiver<Name = N>),
+    check: Option<Preflight<N, C::Key>>,
+) -> (Handle<()>, p2p::Mailbox<C::Key, N, C::Subscriber>)
+where
+    E: Clock + Spawner + Rng + Metrics,
+    N: Array,
+    D: Provider<Name = N>,
+    B: Blocker<Name = N>,
+    C: Consumer<Value = Bytes, Outcome = Outcome>,
+    C::Subscriber: Ord,
+    P: p2p::Producer<Key = C::Key>,
+{
+    #[cfg(not(any(
+        commonware_stability_BETA,
+        commonware_stability_GAMMA,
+        commonware_stability_DELTA,
+        commonware_stability_EPSILON,
+        commonware_stability_RESERVED
+    )))]
+    if let Some(check) = check {
+        let consumer = Repair::new(context.child("manifests"), config.consumer, check);
+        let (engine, mailbox) = p2p::Engine::new_with_source(
+            context,
+            p2p::Config {
+                consumer,
+                producer: config.producer,
+                peer_provider: config.peer_provider,
+                blocker: config.blocker,
+                mailbox_size: config.mailbox_size,
+                me: config.me,
+                fetch_timeout: config.fetch_timeout,
+                fetch_retry_delay: config.fetch_retry_delay,
+                priority_requests: config.priority_requests,
+                priority_responses: config.priority_responses,
+            },
+        );
+        return (engine.start(network), mailbox);
+    }
+    debug_assert!(check.is_none());
+    let (engine, mailbox) = p2p::Engine::new(context, config);
+    (engine.start(network), mailbox)
+}

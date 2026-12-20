@@ -32,7 +32,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::select_loop;
 use commonware_p2p::{Blocker, Receiver, Sender, utils::StaticProvider};
 use commonware_parallel::Strategy;
-use commonware_resolver::{Delivery, Fetch, Resolver, p2p};
+use commonware_resolver::{Delivery, Fetch, Outcome as VerdictOutcome, Resolver, p2p};
 use commonware_runtime::{
     Clock, ContextCell, Handle, Metrics, Spawner, spawn_cell,
     telemetry::{metrics::HistogramExt as _, traces::TracedExt as _},
@@ -112,19 +112,19 @@ impl<B: Blocker> Blocker for NonBlocking<B> {
 }
 
 /// A fetched value to validate or a peer request to serve one.
-type HandlerMessage = util::HandlerMessage<ResolverKey, Subscriber, bool>;
+type HandlerMessage = util::HandlerMessage<ResolverKey, Subscriber, VerdictOutcome>;
 
 /// The result of one proof encode or decode on the codec pool.
 pub(super) enum CodecCompletion<S: Scheme, D: Digest> {
     /// A peer response decoded for each subscribed job, or `None` if it is unusable.
     Decoded {
         proofs: Option<Vec<(ResolutionJob, ViewProof<S, D>)>>,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<VerdictOutcome>,
     },
     /// A peer's DA certificate decoded for each subscribed job, or `None` if it is unusable.
     DecodedCertificate {
         certificates: Option<Vec<(CertificateJob, DaCertificate<S, D>)>>,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<VerdictOutcome>,
     },
     /// A retained DA certificate encoded to serve one peer request.
     EncodedCertificate {
@@ -177,7 +177,7 @@ async fn decode_peer<T: Send + 'static>(
 pub(super) async fn decode_delivery<St, S, D>(
     strategy: St,
     span: Span,
-    response: oneshot::Sender<bool>,
+    response: oneshot::Sender<VerdictOutcome>,
     decode: impl FnOnce() -> Option<Vec<(ResolutionJob, ViewProof<S, D>)>> + Send + 'static,
 ) -> CodecResult<S, D>
 where
@@ -194,7 +194,7 @@ where
 async fn decode_certificate_delivery<St, S, D>(
     strategy: St,
     span: Span,
-    response: oneshot::Sender<bool>,
+    response: oneshot::Sender<VerdictOutcome>,
     decode: impl FnOnce() -> Option<Vec<(CertificateJob, DaCertificate<S, D>)>> + Send + 'static,
 ) -> CodecResult<S, D>
 where
@@ -234,7 +234,7 @@ where
 /// A peer delivery awaiting the first rejection or the last cancellation.
 struct Verdict {
     jobs: BTreeSet<Subscriber>,
-    response: oneshot::Sender<bool>,
+    response: oneshot::Sender<VerdictOutcome>,
 }
 
 /// How the machine settled a job that a peer delivery may be waiting on.
@@ -301,7 +301,7 @@ impl<S: Scheme, D: Digest> State<S, D> {
 }
 
 /// Returns `certificate` if it answers a request for `chain` above `after` in `epoch`.
-fn usable_certificate<S: Scheme, D: Digest>(
+pub(crate) fn usable_certificate<S: Scheme, D: Digest>(
     epoch: Epoch,
     chain: ChainId,
     after: Height,
@@ -323,7 +323,8 @@ where
     T: Strategy,
 {
     context: ContextCell<E>,
-    scheme: Generic<S>,
+    pub(crate) scheme: Generic<S>,
+    pub(crate) preflight: Option<crate::repair::Preflight<P, ResolverKey>>,
     blocker: B,
     strategy: T,
     fetch_timeout: NonZeroDuration,
@@ -353,6 +354,7 @@ where
                 metrics: ActorMetrics::new(&context),
                 context: ContextCell::new(context),
                 scheme: config.scheme,
+                preflight: None,
                 blocker: config.blocker,
                 strategy: config.strategy,
                 fetch_timeout: config.fetch_timeout,
@@ -383,6 +385,7 @@ where
         let Self {
             context,
             scheme,
+            preflight,
             blocker,
             strategy,
             fetch_timeout,
@@ -401,7 +404,7 @@ where
         let (handler_sender, handler) =
             mailbox::new(context.as_ref().child("handler"), mailbox_size);
         let endpoint = Handler::new(handler_sender);
-        let (engine, fetcher) = p2p::Engine::new(
+        let (engine, fetcher) = crate::repair::start(
             context.as_ref().child("p2p"),
             p2p::Config {
                 peer_provider: StaticProvider::new(epoch.get(), participants),
@@ -417,8 +420,9 @@ where
                 priority_requests: true,
                 priority_responses: true,
             },
+            network,
+            preflight,
         );
-        let engine = engine.start(network);
         Service {
             context,
             epoch,
@@ -562,13 +566,13 @@ where
     fn finish_delivery<J: Copy, V>(
         &mut self,
         values: Option<Vec<(J, V)>>,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<VerdictOutcome>,
         subscriber: impl Fn(J) -> Subscriber,
         complete: impl Fn(&Self, J, &Origin, V),
     ) {
         let Some(values) = values else {
             self.metrics.mismatched.inc();
-            response.send_lossy(false);
+            response.send_lossy(VerdictOutcome::Invalid);
             return;
         };
         let mut jobs = BTreeSet::new();
@@ -832,7 +836,7 @@ where
         &mut self,
         delivery: Delivery<ResolverKey, Subscriber>,
         value: Bytes,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<VerdictOutcome>,
     ) {
         let (requested, requirement) = match delivery.key {
             ResolverKey::View(view) => (view, ViewRequirement::Exit),
@@ -884,7 +888,7 @@ where
         after: Height,
         delivery: Delivery<ResolverKey, Subscriber>,
         value: Bytes,
-        response: oneshot::Sender<bool>,
+        response: oneshot::Sender<VerdictOutcome>,
     ) {
         let (_, cause) = delivery.subscribers.first();
         let deliver = info_span!(
@@ -983,9 +987,9 @@ struct Verdicts(Vec<Verdict>);
 
 impl Verdicts {
     /// Tracks the jobs that can still reject this delivery. Accepts it immediately if none remain.
-    fn register(&mut self, jobs: BTreeSet<Subscriber>, response: oneshot::Sender<bool>) {
+    fn register(&mut self, jobs: BTreeSet<Subscriber>, response: oneshot::Sender<VerdictOutcome>) {
         if jobs.is_empty() {
-            response.send_lossy(true);
+            response.send_lossy(true.into());
         } else {
             self.0.push(Verdict { jobs, response });
         }
@@ -1000,7 +1004,9 @@ impl Verdicts {
             verdict.jobs.remove(&job) && (outcome == Outcome::Rejected || verdict.jobs.is_empty())
         });
         for verdict in settled {
-            verdict.response.send_lossy(outcome == Outcome::Cancelled);
+            verdict
+                .response
+                .send_lossy((outcome == Outcome::Cancelled).into());
         }
     }
 }

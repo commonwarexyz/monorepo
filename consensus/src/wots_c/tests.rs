@@ -14,6 +14,7 @@ use crate::{
     simplex::{
         self as consensus_simplex,
         elector::RoundRobin,
+        marshal::resolver::handler,
         mocks,
         scheme::wots_c::refresh as simplex,
         types::{Nullify, Subject, Vote},
@@ -33,12 +34,15 @@ use commonware_cryptography_wots_c::{
 };
 use commonware_p2p::{Receiver as _, Recipients, Sender as _};
 use commonware_parallel::Sequential;
+use commonware_resolver::{Consumer as _, Delivery, Outcome};
 use commonware_runtime::{
     Clock as _, Runner as _, Supervisor as _,
     buffer::paged::{self, CacheRef},
     deterministic,
 };
-use commonware_utils::{NZDuration, NZU64, NZUsize, Participant, TestRng, non_empty};
+use commonware_utils::{
+    NZDuration, NZU64, NZUsize, Participant, TestRng, non_empty, non_empty_vec,
+};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 
 type P = ed25519::PublicKey;
@@ -208,14 +212,53 @@ fn missed_announcement_repairs_from_sender_after_two_rollovers() {
         assert!(check(&a, &wrong_round, &proof).is_none());
         assert!(check(&a, &finalized, &proof).is_some());
         let mut gate = S::votes::<Digest, _>(&mailbox, receive);
-        assert!(matches!(
-            mailbox
-                .ensure(a.clone(), Participant::new(0), signature.forest)
-                .await,
-            Err(Error::Missing(_))
-        ));
+        let (mut deliveries, consumer) = handler::init(ctx.child("marshal"), NZUsize!(4));
+        let mut repair = Repair::new(ctx.child("repair"), consumer, check);
+        let request = || Delivery {
+            key: handler::Key::Notarized { round: round(2) },
+            subscribers: non_empty_vec![(
+                handler::Annotation::Notarization { round: round(2) },
+                tracing::Span::none()
+            )],
+        };
+        // With no link, repair is retryable. A canceled attempt must never
+        // reach the synchronous verifier, even after another request succeeds.
+        let response = || (a.clone(), proof.clone());
+        assert_eq!(
+            repair.deliver(request(), response()).await.unwrap(),
+            Outcome::Unresolved
+        );
+        let canceled = repair.deliver(request(), response());
+        ctx.sleep(Duration::from_millis(1)).await;
+        drop(canceled);
+        assert!(deliveries.try_recv().is_err());
         link_all(&oracle, &peers).await;
         ctx.sleep(Duration::from_millis(20)).await;
+        let verdict = repair.deliver(request(), response());
+        let Some(handler::Message::Deliver {
+            value, response, ..
+        }) = deliveries.recv().await
+        else {
+            panic!("expected a repaired response");
+        };
+        assert_eq!(value, proof);
+        assert!(remote.contains(Participant::new(0), signature.forest));
+        // The inner consumer still owns the verdict on the proof itself.
+        response.send(Outcome::Invalid).unwrap();
+        assert_eq!(verdict.await.unwrap(), Outcome::Invalid);
+        assert!(deliveries.try_recv().is_err());
+
+        // A different cold forest must also resolve on the broadcast path.
+        let vote = votes
+            .into_iter()
+            .find(|vote| {
+                !remote.contains(
+                    Participant::new(0),
+                    vote.attestation.signature.get().unwrap().forest,
+                )
+            })
+            .unwrap();
+        let signature = vote.attestation.signature.get().unwrap();
         let encoded = Vote::<S, Digest>::Nullify(vote.clone()).encode();
         send.send(Recipients::One(b), encoded.clone(), true);
         let (source, bytes) = gate.recv().await.unwrap();
@@ -527,7 +570,6 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             let (service, session) = service.signer(authority, Some(initial)).await.unwrap();
             service.start(control.register(4, BOUNDED_QUOTA).await.unwrap());
             let scheme = M::signer(protocol.parameters(), session).unwrap();
-            let planes = scheme.with_refresh::<Sha256, _, _>(&mail, planes).unwrap();
             let app = MockApplication::new();
             let reporter = RecordingReporter::<M, Digest>::default();
             reports.push((reporter.clone(), catalog));
@@ -553,7 +595,7 @@ fn live_multimmit_finalizes_across_refresh_without_announcements() {
             )
             .await
             .unwrap();
-            engines.push(engine.start(planes));
+            engines.push(engine.start_with_refresh(&mail, planes).unwrap());
         }
         for engine in &mut engines {
             engine.ready().await.unwrap();
@@ -697,11 +739,9 @@ fn live_simplex_finalizes_across_refresh() {
                     track_historical_votes: false,
                 },
             );
-            engine.start(
-                (vs, S::votes::<Digest, _>(&mailbox, vr)),
-                (cs, S::certificates::<Digest, _>(&mailbox, cr)),
-                (rs, S::resolver::<Digest, _>(&mailbox, rr)),
-            );
+            engine
+                .start_with_refresh(&mailbox, (vs, vr), (cs, cr), (rs, rr))
+                .unwrap();
         }
         link_all(&oracle, &peers).await;
         for reporter in reporters {

@@ -10,7 +10,7 @@
 //! Follow the [refresh service lifecycle](crate::wots_c) with
 //! [Protocol::Multimmit]. Give [Scheme::signer] the session returned by
 //! [Actor::signer](crate::wots_c::Actor::signer). Wrap the engine's receivers
-//! with [Generic::with_refresh] and keep the actor running until the voter
+//! with [Engine::start_with_refresh](crate::multimmit::Engine::start_with_refresh) and keep the actor running until the voter
 //! stops. Backfill and epoch transitions also need the
 //! [Marshal dependency checks](crate::multimmit::marshal::refresh).
 //!

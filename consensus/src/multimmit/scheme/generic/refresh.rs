@@ -9,17 +9,18 @@ use crate::{
     Epochable,
     multimmit::{
         Planes,
+        actors::resolver::{ResolverKey, usable_certificate},
+        machine::ViewRequirement,
         scheme::wots_c::Scheme,
         types::{Anchor, Artifact, ClosingReport, DaCertificate, ViewProof, VoteBody},
         wire::{CertificateMessage, ConsensusMessage, DataMessage, Envelope, EnvelopeConfig},
     },
-    wots_c::{Error, Gate, Mailbox, References},
+    wots_c::{Error, Gate, Mailbox, Preflight, References},
 };
 use commonware_codec::{Decode, Error as CodecError};
 use commonware_cryptography::{Digest, Hasher, PublicKey};
 use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_p2p::Receiver;
-use commonware_resolver::p2p::response_value;
 use std::sync::Arc;
 
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
@@ -129,21 +130,13 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
             .map_err(|_| Error::Config)
     }
 
-    /// Wraps the four engine receivers so peers can supply missing manifests.
-    ///
-    /// Pass the returned [Planes] to the engine. Start the refresh actor on a
-    /// separate authenticated channel first. The actor and this scheme must
-    /// share the same [catalog](crate::wots_c::Catalog). Frames whose evidence
-    /// is local pass through immediately. A failed pull drops that frame and
-    /// leaves retransmission to the protocol.
-    ///
-    /// Marshal backfill has its own resolver. Attach [Self::marshal_preflight]
-    /// there so that historical proofs can also recover their dependencies.
-    pub fn with_refresh<H: Hasher, Sn, R: Receiver<Name = P>>(
+    /// Gate broadcast inputs directly. Resolver replies must first match an
+    /// outstanding request, which determines the proof type and supplier.
+    pub(crate) fn with_refresh<H: Hasher, Sn, R: Receiver<Name = P>>(
         &self,
         mailbox: &Mailbox<P, E, V>,
         planes: Planes<Sn, R>,
-    ) -> Result<Planes<Sn, Gate<R, E, V>>, Error> {
+    ) -> Result<(Planes<Sn, Gate<R, E, V>, R>, Preflight<P, ResolverKey>), Error> {
         let public = self.public_for(mailbox)?;
         let cfg = self.codec_config();
         let sizes = cfg
@@ -158,7 +151,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         let data = public.clone();
         let consensus = public.clone();
         let certificates = public.clone();
-        Ok(Planes {
+        let gated = Planes {
             data: (
                 planes.data.0,
                 mailbox.gate(planes.data.1, move |bytes| {
@@ -196,29 +189,45 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
                     certificates.references::<H>(&m.into_payload().into_artifact())
                 }),
             ),
-            resolver: (
-                planes.resolver.0,
-                mailbox.gate(planes.resolver.1, move |bytes| {
-                    let Some(value) = response_value(bytes) else {
-                        return Ok(References::default());
-                    };
-                    if value.len() > sizes.max_artifact_bytes() {
-                        return Err(Error::Invalid);
-                    }
+            resolver: planes.resolver,
+        };
+        let mailbox = mailbox.clone();
+        let check: Preflight<P, ResolverKey> = Box::new(move |peer, key, value| {
+            if value.len() > sizes.max_artifact_bytes() {
+                return None;
+            }
+            let refs = match *key {
+                ResolverKey::Certificate { chain, after } => {
+                    let cert = DaCertificate::<Scheme<P, E, V>, H::Digest>::decode_cfg(
+                        value.clone(),
+                        &cfg,
+                    )
+                    .ok()?;
+                    let cert = usable_certificate(epoch, chain, after, cert)?;
                     let mut refs = References::default();
-                    if let Ok(proof) =
+                    refs.certificate(cert.certificate()).ok()?;
+                    refs
+                }
+                ResolverKey::View(view) | ResolverKey::Nullification(view) => {
+                    let requirement = match key {
+                        ResolverKey::Nullification(_) => ViewRequirement::Nullification,
+                        _ => ViewRequirement::Exit,
+                    };
+                    let proof =
                         ViewProof::<Scheme<P, E, V>, H::Digest>::decode_cfg(value.clone(), &cfg)
-                    {
-                        refs = public.references::<H>(&proof.into_artifact())?;
+                            .ok()?;
+                    if !requirement.accepts(view, &proof) {
+                        return None;
                     }
-                    if let Ok(cert) =
-                        DaCertificate::<Scheme<P, E, V>, H::Digest>::decode_cfg(value, &cfg)
-                    {
-                        refs.certificate(cert.certificate())?;
+                    let artifact = proof.into_artifact();
+                    if artifact.epoch() != epoch {
+                        return None;
                     }
-                    Ok(refs)
-                }),
-            ),
-        })
+                    public.references::<H>(&artifact).ok()?
+                }
+            };
+            mailbox.preflight(peer, refs)
+        });
+        Ok((gated, check))
     }
 }

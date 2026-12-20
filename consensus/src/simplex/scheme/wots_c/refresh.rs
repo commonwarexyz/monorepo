@@ -6,10 +6,9 @@
 //! older vote after the validator has rotated.
 //!
 //! Use [Protocol::Simplex] when [provisioning the committee](crate::wots_c).
-//! Start the refresh actor on a dedicated channel. Pass its mailbox to
-//! [Scheme::votes], [Scheme::certificates] and [Scheme::resolver] when wiring
-//! the three receiving channels. Configure [Scheme::marshal] separately for
-//! historical backfill.
+//! Start the refresh actor on a dedicated channel and pass its mailbox to
+//! [Engine::start_with_refresh](crate::simplex::Engine::start_with_refresh).
+//! Configure [Scheme::marshal] separately for historical backfill.
 
 use crate::{
     Epochable,
@@ -28,8 +27,7 @@ use commonware_cryptography_wots_c::{
     consensus::{Epoch2p17Roots64, EpochConfig},
 };
 use commonware_p2p::Receiver;
-use commonware_resolver::p2p::response_value;
-use commonware_utils::N3f1;
+use commonware_utils::{N3f1, sequence::U64};
 
 /// Role shared by notarize, nullify and finalize.
 #[derive(Clone, Debug)]
@@ -67,7 +65,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
 
     /// Resolves a vote's signing forest from its sender before batch verification.
     ///
-    /// Use the engine's digest type `D` on all three receivers. Frames with
+    /// Use the engine's digest type `D` on both broadcast receivers. Frames with
     /// unknown roots may be overtaken by frames that can already be verified.
     pub fn votes<D: Digest, R: Receiver<Name = P>>(
         mailbox: &Mailbox<P, E, V>,
@@ -104,21 +102,26 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Scheme<P, E, V> {
         })
     }
 
-    /// Resolves dependencies of certificates fetched by the engine resolver.
-    /// Requests and error replies pass through to the resolver directly.
-    pub fn resolver<D: Digest, R: Receiver<Name = P>>(
+    /// Checks dependencies only after matching the supplier, request and view.
+    pub(crate) fn resolver<D: Digest>(
+        &self,
         mailbox: &Mailbox<P, E, V>,
-        receiver: R,
-    ) -> Gate<R, E, V> {
-        let catalog = mailbox.catalog().clone();
-        mailbox.gate(receiver, move |bytes| {
-            let Some(value) = response_value(bytes) else {
-                return Ok(References::default());
-            };
-            let certificate = Certificate::<Self, D>::decode_cfg(value, &catalog.members.len())
-                .map_err(|_| Error::Invalid)?;
-            Self::references(&certificate, catalog.epoch)
-        })
+        terms: crate::types::TermLength,
+    ) -> Result<Preflight<P, U64>, Error> {
+        if !std::sync::Arc::ptr_eq(self.catalog(), mailbox.catalog()) {
+            return Err(Error::Config);
+        }
+        let mailbox = mailbox.clone();
+        Ok(Box::new(move |peer, key, value| {
+            let catalog = mailbox.catalog();
+            let certificate =
+                Certificate::<Self, D>::decode_cfg(value.clone(), &catalog.members.len()).ok()?;
+            let view = crate::types::View::new(key.into());
+            if !crate::simplex::actors::resolver::answers(&certificate, view, terms) {
+                return None;
+            }
+            mailbox.preflight(peer, Self::references(&certificate, catalog.epoch).ok()?)
+        }))
     }
 
     /// Builds a check for certified Marshal responses from this epoch.
