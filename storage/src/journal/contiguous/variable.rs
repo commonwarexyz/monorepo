@@ -265,7 +265,7 @@ struct ReplayState<'a, B: RBlob, V: Codec> {
     end_pos: u64,
     /// Items in the last batch this state yielded, used to size the next batch.
     last_items: usize,
-    /// Encoded size in bytes of the last batch this state yielded, or zero before the first.
+    /// Bytes charged to the last batch, or zero before the first.
     last_bytes: u64,
     /// Byte offset of the next frame in this blob.
     offset: u64,
@@ -299,7 +299,7 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
             usize::try_from(scaled.div_ceil(u128::from(self.last_bytes))).unwrap_or(usize::MAX)
         };
         let mut items = Vec::with_capacity(expected.saturating_add(expected / 16).min(left));
-        let start_offset = self.offset;
+        let mut batch_bytes = 0u64;
         loop {
             if self.pos == self.end_pos {
                 break;
@@ -386,6 +386,14 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
                 .decode::<V>(item_size, &self.codec_config, self.compressed)
             {
                 Ok(item) => {
+                    // Compressed frames can expand far beyond the replay buffer.
+                    let stored = next_offset - self.offset;
+                    let bytes = if self.compressed {
+                        stored.max(item.encode_size() as u64)
+                    } else {
+                        stored
+                    };
+                    batch_bytes = batch_bytes.saturating_add(bytes);
                     self.pos += 1;
                     self.offset = next_offset;
                     items.push(item);
@@ -398,15 +406,13 @@ impl<B: RBlob, V: CodecShared> super::BatchDecoder for ReplayState<'_, B, V> {
 
             // Yield once the replay byte budget is reached. If fewer than MAX_U32_VARINT_SIZE
             // bytes remain, yield as well so the next poll can refill before decoding a header.
-            if self.offset - start_offset >= self.budget
-                || self.replay.remaining() < MAX_U32_VARINT_SIZE
-            {
+            if batch_bytes >= self.budget || self.replay.remaining() < MAX_U32_VARINT_SIZE {
                 break;
             }
         }
 
         self.last_items = items.len();
-        self.last_bytes = self.offset - start_offset;
+        self.last_bytes = batch_bytes;
         Some((
             Decoded {
                 batch: Batch { start, items },

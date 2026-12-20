@@ -16,7 +16,7 @@ use crate::{
 };
 use commonware_codec::{Buf, CodecShared, FixedSize, Read, ReadExt, Write};
 use commonware_runtime::{
-    BufMut, Error as RError, Handle, Removal, SyncCompletion,
+    BufMut, Handle, Removal, SyncCompletion,
     telemetry::metrics::{Counter, Gauge, GaugeExt, MetricsExt as _, raw},
 };
 use commonware_utils::{Array, handles::Table, radix::Map};
@@ -876,7 +876,7 @@ impl<T: Translator, E: Context, K: Array, V: CodecShared> Inner<T, E, K, V> {
             match self.outstanding[i].peek() {
                 None => {}
                 Some(Ok(())) => drop(self.outstanding.swap_remove(i)),
-                Some(Err(RError::Closed | RError::Aborted)) => stopped = true,
+                Some(Err(err)) if err.is_closed_or_aborted() => stopped = true,
                 Some(Err(err)) => {
                     self.oversized.check_marker_on_data_error()?;
                     return Err(crate::journal::Error::Runtime(err).into());
