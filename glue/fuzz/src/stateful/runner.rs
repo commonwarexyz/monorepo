@@ -373,6 +373,8 @@ pub(super) struct NodeConfig<EC> {
     pub(super) prune: Option<PruneConfig>,
     /// Early handoff decision returned by `Application::prepare`.
     pub(super) handoff: Handoff<()>,
+    /// Whether the workload writes the branch key.
+    pub(super) branch_key: bool,
     /// Sync engine tuning.
     pub(super) sync: SyncEngineConfig,
     /// Request peer state sync at every start. The startup plan honours the
@@ -385,13 +387,18 @@ pub(super) struct NodeConfig<EC> {
 }
 
 impl<EC> NodeConfig<EC> {
-    /// A node that never state syncs, with pruning `prune` and early handoff
-    /// decision `handoff`.
-    pub(super) const fn new(elector: EC, prune: Option<PruneConfig>, handoff: Handoff<()>) -> Self {
+    /// A node that never state syncs, with pruning `prune`, and the early
+    /// handoff decision and branch key of `pipeline`.
+    pub(super) const fn new(
+        elector: EC,
+        prune: Option<PruneConfig>,
+        pipeline: PipelineConfig,
+    ) -> Self {
         Self {
             elector,
             prune,
-            handoff,
+            handoff: pipeline.handoff,
+            branch_key: pipeline.branch_key,
             sync: SYNC_CONFIG,
             state_sync: false,
             #[cfg(feature = "stateful-cert-mock-rollback-db")]
@@ -522,6 +529,7 @@ where
             cluster.genesis.clone(),
             observations.clone(),
             config.handoff,
+            config.branch_key,
         ),
         observations: observations.clone(),
         prune: config.prune,
@@ -900,6 +908,7 @@ mod tests {
             pipeline: PipelineConfig {
                 handoff: Handoff::Wait,
                 optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+                branch_key: true,
             },
             outcome: Outcome::Suffix,
             liveness: LivenessOutcome::Skipped(super::super::liveness::LivenessSkip::PruneEnabled),
@@ -929,6 +938,7 @@ mod tests {
         let pipeline = PipelineConfig {
             handoff: Handoff::Wait,
             optimistic_views: commonware_consensus::types::ViewDelta::zero(),
+            branch_key: true,
         };
         assert!(report(Some(1)).measured());
         assert!(report(None).measured());

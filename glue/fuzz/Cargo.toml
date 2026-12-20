@@ -16,6 +16,8 @@ stateful-all = [
 	"stateful-cert-mock-state-sync",
 	"stateful-cert-mock-twins",
 	"stateful-cert-mock-twins-coding",
+	"stateful-cert-mock-twins-coding-db",
+	"stateful-cert-mock-twins-db",
 	"stateful-db-sync",
 	"stateful-probe",
 ]
@@ -34,6 +36,14 @@ stateful-cert-mock-restarts-db-clog = [
 stateful-cert-mock-rollback-db = [ "mocks" ]
 stateful-cert-mock-twins = [ "mocks" ]
 stateful-cert-mock-twins-coding = [ "dep:commonware-coding", "mocks" ]
+stateful-cert-mock-twins-coding-db = [
+	"stateful-cert-mock-restarts-db",
+	"stateful-cert-mock-twins-coding",
+]
+stateful-cert-mock-twins-db = [
+	"stateful-cert-mock-restarts-db",
+	"stateful-cert-mock-twins",
+]
 stateful-cert-mock-state-sync = [ "mocks" ]
 stateful-db-sync = [ "mocks" ]
 stateful-probe = [ "mocks" ]
@@ -86,6 +96,22 @@ bench = false
 name = "stateful_cert_mock_twins_coding"
 path = "fuzz_targets/stateful_cert_mock_twins_coding.rs"
 required-features = [ "stateful-cert-mock-twins-coding" ]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful_cert_mock_twins_db"
+path = "fuzz_targets/stateful_cert_mock_twins_db.rs"
+required-features = [ "stateful-cert-mock-twins-db" ]
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stateful_cert_mock_twins_coding_db"
+path = "fuzz_targets/stateful_cert_mock_twins_coding_db.rs"
+required-features = [ "stateful-cert-mock-twins-coding-db" ]
 test = false
 doc = false
 bench = false

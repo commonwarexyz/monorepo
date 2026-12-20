@@ -668,7 +668,7 @@ async fn run<B: Backend>(
         .collect();
     let mut nodes = Vec::with_capacity(observations.len());
     for (index, node) in observations.iter().enumerate() {
-        let mut config = NodeConfig::new(elector.clone(), prune, pipeline.handoff);
+        let mut config = NodeConfig::new(elector.clone(), prune, pipeline);
         config.rollback = partition.filter(index, roles, &plan);
         nodes.push(
             CorrectEngine::<B, Standard, _>::start(&context, &cluster, index, config, node.clone())

@@ -119,7 +119,7 @@ async fn run<B: Backend>(
                 &context,
                 &cluster,
                 index,
-                NodeConfig::new(elector.clone(), prune, pipeline.handoff),
+                NodeConfig::new(elector.clone(), prune, pipeline),
                 node.clone(),
             )
             .await,
@@ -366,6 +366,47 @@ mod tests {
         runner::failure(|| run_stateful_restarts(input))
     }
 
+    /// The ancestry control of the branch key: one engine builds and
+    /// processes every block at height 2 as a sibling on the same parent in
+    /// the next view would, and takes the result as the block's, as an engine
+    /// that reused a build of a losing sibling does. Under the branch key its
+    /// state departs from the block's commitment, and Stateful's own check of
+    /// the finalized block's reconstruction stops the run.
+    #[test]
+    fn a_sibling_execution_fails_under_the_branch_key() {
+        use commonware_consensus::{Handoff, types::ViewDelta};
+        let mut unpruned = input(4, 1, 0, 0);
+        unpruned.prune = None;
+        let pipeline = PipelineConfig {
+            handoff: Handoff::Wait,
+            optimistic_views: ViewDelta::zero(),
+            branch_key: true,
+        };
+        let _planted = crate::stateful::backend::plant::sibling(2);
+        let message = runner::failure(|| execute_with_pipeline::<Any>(TARGET, unpruned, pipeline));
+        assert!(
+            message.starts_with("finalize reconstruction must match block commitments"),
+            "{message}"
+        );
+    }
+
+    /// Without the branch key, a sibling on the same parent leaves the
+    /// block's own state, so the planted sibling of
+    /// [`a_sibling_execution_fails_under_the_branch_key`] is invisible.
+    #[test]
+    fn a_sibling_execution_without_the_branch_key_smoke() {
+        use commonware_consensus::{Handoff, types::ViewDelta};
+        let mut unpruned = input(4, 1, 0, 0);
+        unpruned.prune = None;
+        let pipeline = PipelineConfig {
+            handoff: Handoff::Wait,
+            optimistic_views: ViewDelta::zero(),
+            branch_key: false,
+        };
+        let _planted = crate::stateful::backend::plant::sibling(2);
+        execute_with_pipeline::<Any>(TARGET, unpruned, pipeline);
+    }
+
     /// A live control of I1: one engine records the block delivered at
     /// height 2 with a forked parent.
     #[test]
@@ -516,6 +557,7 @@ mod tests {
             let pipeline = PipelineConfig {
                 handoff: decision,
                 optimistic_views: ViewDelta::new(2),
+                branch_key: true,
             };
             let report = execute_with_pipeline::<Any>(TARGET, sample.clone(), pipeline);
             assert!(report.measured(), "{report}");

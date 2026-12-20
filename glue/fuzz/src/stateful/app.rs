@@ -26,7 +26,7 @@ use super::{
     Ctx, Digest, PublicKey, Scheme,
     backend::{
         Backend, Batches, Databases, FoldPlan, MerkleizedBatches, Readers, Runtime,
-        StateCommitment, Transition,
+        StateCommitment, Transition, branch_tag,
     },
     invariants::{Applied, EngineObservations},
     marshal::Marshal,
@@ -209,6 +209,7 @@ pub(super) struct CorrectApp<B: Backend, M: Marshal> {
     genesis: Block<M>,
     observations: EngineObservations,
     handoff: Handoff<()>,
+    branch_key: bool,
     backend: PhantomData<B>,
 }
 
@@ -218,6 +219,7 @@ impl<B: Backend, M: Marshal> Clone for CorrectApp<B, M> {
             genesis: self.genesis.clone(),
             observations: self.observations.clone(),
             handoff: self.handoff,
+            branch_key: self.branch_key,
             backend: PhantomData,
         }
     }
@@ -228,11 +230,13 @@ impl<B: Backend, M: Marshal> CorrectApp<B, M> {
         genesis: Block<M>,
         observations: EngineObservations,
         handoff: Handoff<()>,
+        branch_key: bool,
     ) -> Self {
         Self {
             genesis,
             observations,
             handoff,
+            branch_key,
             backend: PhantomData,
         }
     }
@@ -292,12 +296,16 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
             return Ok(None);
         };
         let height = Height::new(parent.height().get() + 1);
+        let view = context.1.round.view();
+        #[cfg(test)]
+        let view = super::backend::plant::sibling_view(height, self.observations.id(), view);
         let merkleized = B::execute(
             Transition {
-                view: context.1.round.view(),
+                view,
                 parent: parent.inner().digest(),
                 height,
                 bump: CORRECT_BUMP,
+                branch_key: self.branch_key,
             },
             batches,
         )
@@ -330,17 +338,25 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
         } else {
             bump
         };
+        let view = tip.inner().context.round.view();
+        #[cfg(test)]
+        let view = super::backend::plant::sibling_view(tip.height(), self.observations.id(), view);
         let merkleized = B::execute(
             Transition {
-                view: tip.inner().context.round.view(),
+                view,
                 parent: tip.inner().parent,
                 height: tip.height(),
                 bump,
+                branch_key: self.branch_key,
             },
             batches,
         )
         .await?;
         let accepted = B::commitment(&merkleized) == tip.inner().commitment;
+        // The planted sibling takes its own result as the block's, as a node
+        // that reused a build of a losing sibling would.
+        #[cfg(test)]
+        let accepted = accepted || view != tip.inner().context.round.view();
         #[cfg(test)]
         let accepted = match planted {
             Some(super::trace_oracle::plant::Candidate::Unmatched) => true,
@@ -389,6 +405,10 @@ impl<B: Backend, M: Marshal> Application<Runtime> for CorrectApp<B, M> {
                 height,
                 highest.map_or(0, |highest| highest.get()),
                 fresh || height.is_power_of_two(),
+            )
+            .with_branch(
+                self.branch_key
+                    .then(|| branch_tag(&block.parent, block.context.round.view())),
             )
         });
         let (root, oldest_retained, fold) = {
@@ -578,6 +598,7 @@ impl<B: Backend, M: Marshal> Application<Runtime> for FaultyApp<B, M> {
                         parent: parent.inner().digest(),
                         height,
                         bump: DIVERGENT_BUMP,
+                        branch_key: self.inner.branch_key,
                     },
                     batches,
                 )
@@ -702,7 +723,7 @@ mod tests {
             // Baseline CorrectApp::propose output for comparison.
             let obs_base = EngineObservations::new();
             let mut base =
-                CorrectApp::<Any, Standard>::new(genesis.clone(), obs_base, Handoff::Wait);
+                CorrectApp::<Any, Standard>::new(genesis.clone(), obs_base, Handoff::Wait, true);
             let proposed = base
                 .propose(
                     (runtime("propose"), ctx.clone()),
@@ -718,7 +739,7 @@ mod tests {
             for decision in [Handoff::Wait, Handoff::Stage(()), Handoff::Vote(())] {
                 let obs = EngineObservations::new();
                 let mut app =
-                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs.clone(), decision);
+                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs.clone(), decision, true);
                 let out = app
                     .prepare(
                         (runtime("correct_prepare"), ctx.clone()),
@@ -749,7 +770,12 @@ mod tests {
             // DivergentProposal, and None.
             let obs_wait = EngineObservations::new();
             let mut faulty_wait = FaultyApp::new(
-                CorrectApp::<Any, Standard>::new(genesis.clone(), obs_wait.clone(), Handoff::Wait),
+                CorrectApp::<Any, Standard>::new(
+                    genesis.clone(),
+                    obs_wait.clone(),
+                    Handoff::Wait,
+                    true,
+                ),
                 schedule_with(Fault::DivergentProposal),
             );
             assert!(
@@ -772,6 +798,7 @@ mod tests {
                     genesis.clone(),
                     obs_decline.clone(),
                     Handoff::Vote(()),
+                    true,
                 ),
                 schedule_with(Fault::DeclineProposal),
             );
@@ -792,7 +819,12 @@ mod tests {
             for decision in [Handoff::Stage(()), Handoff::Vote(())] {
                 let obs_div = EngineObservations::new();
                 let mut faulty_div = FaultyApp::new(
-                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs_div.clone(), decision),
+                    CorrectApp::<Any, Standard>::new(
+                        genesis.clone(),
+                        obs_div.clone(),
+                        decision,
+                        true,
+                    ),
                     schedule_with(Fault::DivergentProposal),
                 );
                 let out = faulty_div
@@ -818,7 +850,12 @@ mod tests {
 
                 let obs_none = EngineObservations::new();
                 let mut faulty_none = FaultyApp::new(
-                    CorrectApp::<Any, Standard>::new(genesis.clone(), obs_none.clone(), decision),
+                    CorrectApp::<Any, Standard>::new(
+                        genesis.clone(),
+                        obs_none.clone(),
+                        decision,
+                        true,
+                    ),
                     schedule_with(Fault::None),
                 );
                 let out_none = faulty_none

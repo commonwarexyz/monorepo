@@ -58,6 +58,12 @@ pub fn fuzz_stateful_cert_mock_state_sync(input: StatefulStateSyncFuzzInput) {
 /// A run is fully determined by its input bytes.
 pub fn run_stateful_state_sync(input: StatefulStateSyncFuzzInput) -> RunReport {
     let pipeline = input.pipeline();
+    execute_with_pipeline(input, pipeline)
+}
+
+/// [`run_stateful_state_sync`] under `pipeline` in place of the one the input
+/// draws.
+fn execute_with_pipeline(input: StatefulStateSyncFuzzInput, pipeline: PipelineConfig) -> RunReport {
     let mode = if input.prune.is_some() {
         HealMode::SafetyOnly(LivenessSkip::PruneEnabled)
     } else {
@@ -107,12 +113,12 @@ async fn run(
     };
     let serving = NodeConfig {
         sync,
-        ..NodeConfig::new(elector.clone(), prune, pipeline.handoff)
+        ..NodeConfig::new(elector.clone(), prune, pipeline)
     };
     let joining = NodeConfig {
         sync,
         state_sync: true,
-        ..NodeConfig::new(elector, prune, pipeline.handoff)
+        ..NodeConfig::new(elector, prune, pipeline)
     };
 
     let observations: Vec<EngineObservations> = (0..NUM_IDENTITIES as usize)
@@ -447,8 +453,14 @@ mod tests {
         use crate::stateful::backend::plant;
         let mut input = input(3, 4, 8, 0, None, 7);
         input.joiner_crash = Some(35);
+        // The crash lands after the joiner's sync completed on the trajectory
+        // this input takes without the branch key.
+        let pipeline = PipelineConfig {
+            branch_key: false,
+            ..input.pipeline()
+        };
         let _planted = plant::report(plant::Reported::SyncedAgain);
-        let message = runner::failure(|| run_stateful_state_sync(input));
+        let message = runner::failure(|| execute_with_pipeline(input, pipeline));
         assert!(
             message.starts_with("I10 violated: engine")
                 && message.contains(" chose peer state sync at event ")

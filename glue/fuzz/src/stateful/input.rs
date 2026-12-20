@@ -170,6 +170,41 @@ impl Arbitrary<'_> for StatefulTwinsFuzzInput {
     }
 }
 
+/// One run of the database-adapter twins target: the twins target's controls
+/// over a selected adapter class.
+#[derive(Clone)]
+pub struct StatefulTwinsDbFuzzInput {
+    /// The database every engine manages.
+    pub database: DatabaseKind,
+    /// The twins target's controls and tape.
+    pub twins: StatefulTwinsFuzzInput,
+}
+
+impl StatefulTwinsDbFuzzInput {
+    /// Deterministic per-run pipeline configuration of the twins run this
+    /// input dispatches to.
+    pub(super) fn pipeline(&self) -> PipelineConfig {
+        self.twins.pipeline()
+    }
+}
+
+impl fmt::Debug for StatefulTwinsDbFuzzInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StatefulTwinsDbFuzzInput")
+            .field("database", &self.database)
+            .field("twins", &self.twins)
+            .finish()
+    }
+}
+
+impl Arbitrary<'_> for StatefulTwinsDbFuzzInput {
+    fn arbitrary(u: &mut arbitrary::Unstructured<'_>) -> arbitrary::Result<Self> {
+        let database = u.arbitrary()?;
+        let twins = u.arbitrary()?;
+        Ok(Self { database, twins })
+    }
+}
+
 /// The periodic pruning every node in a restart run performs.
 ///
 /// The stateful actor prunes marshal and QMDB history behind its

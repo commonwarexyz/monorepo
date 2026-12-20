@@ -114,15 +114,27 @@ pub(super) const HANDOFF_DECISIONS: [Handoff<()>; 3] =
 /// window (`2 * (max(1, optimistic_views) + 2)`).
 pub(super) const LOOKAHEAD_OVERHANG: u64 = 2;
 
-/// Per-run pipelining settings shared by every correct node (P1): the early
-/// handoff decision returned by `Application::prepare` and the optimistic
-/// intra-term lookahead configured on the elector.
+/// Draws of [`BRANCH_KEY_DRAWS`] that arm the branch key: three in four.
+const BRANCH_KEY_ARMED: u8 = 3;
+
+/// Outcomes of the branch-key draw.
+const BRANCH_KEY_DRAWS: u8 = 4;
+
+/// Per-run settings shared by every correct node, drawn from one tagged
+/// stream: the early handoff decision returned by `Application::prepare` and
+/// the optimistic intra-term lookahead configured on the elector (P1), and
+/// whether the workload writes the branch key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PipelineConfig {
     /// Early handoff decision returned by `Application::prepare`.
     pub handoff: Handoff<()>,
     /// Optimistic intra-term lookahead. Always zero for single-view terms.
     pub optimistic_views: ViewDelta,
+    /// Whether every block's execution also records a tag of the block's
+    /// parent and view, so two siblings at one height leave different
+    /// database states. Without it, siblings on the same parent leave the
+    /// same state, the case `Stateful`'s ancestry check alone guards.
+    pub branch_key: bool,
 }
 
 impl PipelineConfig {
@@ -143,9 +155,12 @@ impl PipelineConfig {
             let max = term_length.get() + LOOKAHEAD_OVERHANG;
             ViewDelta::new(stream.random_range(0..=max))
         };
+        // Drawn after the pipelining settings, so it leaves them unchanged.
+        let branch_key = stream.random_range(0..BRANCH_KEY_DRAWS) < BRANCH_KEY_ARMED;
         Self {
             handoff,
             optimistic_views,
+            branch_key,
         }
     }
 
@@ -163,9 +178,10 @@ impl fmt::Display for PipelineConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "handoff={} lookahead={}",
+            "handoff={} lookahead={} branch_key={}",
             self.handoff_label(),
             self.optimistic_views.get(),
+            if self.branch_key { "on" } else { "off" },
         )
     }
 }
@@ -675,6 +691,7 @@ mod tests {
         let stable = TermLength::new(NZU32!(MAX_TERM_LENGTH));
         let mut handoffs = BTreeSet::new();
         let mut lookaheads = BTreeSet::new();
+        let mut branch_keys = BTreeSet::new();
         let mut differs_from_untagged = 0usize;
         for seed in 0..=255u8 {
             let bytes = tape(seed);
@@ -682,6 +699,7 @@ mod tests {
             assert_eq!(drawn, PipelineConfig::draw(&[], &bytes, stable));
             handoffs.insert(drawn.handoff_label());
             lookaheads.insert(drawn.optimistic_views.get());
+            branch_keys.insert(drawn.branch_key);
             let untagged: Vec<u8> = bytes.iter().map(|b| b ^ PIPELINE_TAG).collect();
             if drawn != PipelineConfig::draw(&[], &untagged, stable) {
                 differs_from_untagged += 1;
@@ -696,6 +714,11 @@ mod tests {
             lookaheads,
             (0..=u64::from(MAX_TERM_LENGTH) + LOOKAHEAD_OVERHANG).collect(),
             "every optimistic lookahead up to term_length + LOOKAHEAD_OVERHANG must be reachable"
+        );
+        assert_eq!(
+            branch_keys,
+            BTreeSet::from([false, true]),
+            "the branch key must be drawn both armed and unarmed"
         );
         assert!(
             differs_from_untagged > 180,
@@ -751,9 +774,10 @@ mod tests {
             PipelineConfig {
                 handoff: Handoff::Stage(()),
                 optimistic_views: ViewDelta::new(3),
+                branch_key: true,
             }
             .to_string(),
-            "handoff=stage lookahead=3"
+            "handoff=stage lookahead=3 branch_key=on"
         );
     }
 
