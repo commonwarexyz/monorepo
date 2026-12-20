@@ -20,10 +20,10 @@ use super::{
     marshal::Standard,
     runner::{self, CorrectEngine, NodeConfig, RunReport},
     stack::{PipelineConfig, round_robin},
-    yielding_sync,
+    trace_oracle, yielding_sync,
 };
 use commonware_consensus::types::View;
-use commonware_runtime::{Runner as _, deterministic};
+use commonware_runtime::{Runner as _, deterministic, telemetry::traces::collector::TraceStorage};
 use commonware_utils::FuzzRng;
 use std::time::Duration;
 
@@ -85,10 +85,16 @@ pub(super) fn execute_with_pipeline<B: Backend>(
         .with_timeout(Some(liveness::runtime_timeout(latest_gst, window)));
     // Every engine restarts, so its syncs wait and a crash can land in one.
     let _suspend = yielding_sync::scope(yielding_sync::SYNC_SUSPEND_TURNS);
-    deterministic::Runner::new(config)
-        .start(|context| run::<B>(context, target, input, entropy, pipeline, mode, window))
+    trace_oracle::run_with_oracle(|trace| {
+        deterministic::Runner::new(config).start(|context| {
+            run::<B>(
+                context, target, input, entropy, pipeline, mode, window, trace,
+            )
+        })
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run<B: Backend>(
     mut context: deterministic::Context,
     target: &'static str,
@@ -97,6 +103,7 @@ async fn run<B: Backend>(
     pipeline: PipelineConfig,
     mode: HealMode,
     window: Duration,
+    trace: TraceStorage,
 ) -> RunReport {
     let cluster = runner::setup::<B, Standard>(&mut context).await;
     let elector = round_robin(input.term_length, pipeline.optimistic_views);
@@ -170,6 +177,7 @@ async fn run<B: Backend>(
         &watched,
         commonware_consensus_fuzz_core::ingress::Sample::Required,
     );
+    trace_oracle::check(&trace);
     let counts = runner::check_invariants(&correct, &observations, &cluster.genesis, prune);
     let (outcome, liveness) = wait.finish();
     runner::build_report::<B, Standard>(target, pipeline, outcome, liveness, counts)
@@ -396,6 +404,43 @@ mod tests {
             message.starts_with("I3 violated: correct nodes disagreed on block ")
                 && message.contains(": accepted by {")
                 && message.contains("} but rejected by {"),
+            "{message}"
+        );
+    }
+
+    /// Runs `input`, which passes unplanted, with `planted` in the first
+    /// candidate the correct application processes, and returns the message
+    /// it fails with.
+    fn candidate_failure(
+        input: StatefulRestartsFuzzInput,
+        planted: crate::stateful::trace_oracle::plant::Candidate,
+    ) -> String {
+        let _planted = crate::stateful::trace_oracle::plant::arm(planted);
+        runner::failure(|| run_stateful_restarts(input))
+    }
+
+    /// A live control of I17: the first candidate the correct application
+    /// processes is executed one off the correct bump and handed on as
+    /// accepted, so the processor finds its state off the block's sync
+    /// targets. I17 runs before the safety checks, so it is the one that fires.
+    #[test]
+    fn an_unmatched_candidate_fails_the_trace_oracle() {
+        use crate::stateful::trace_oracle::plant::{Candidate, violation};
+        let message = candidate_failure(input(2, 1, 1, 0), Candidate::Unmatched);
+        assert!(
+            message.starts_with(&violation("processed state must match block commitments")),
+            "{message}"
+        );
+    }
+
+    /// A live control of I17: the correct application declines the first
+    /// candidate it processes, whose commitment matches.
+    #[test]
+    fn a_declined_candidate_fails_the_trace_oracle() {
+        use crate::stateful::trace_oracle::plant::{Candidate, violation};
+        let message = candidate_failure(input(2, 1, 1, 0), Candidate::Declined);
+        assert!(
+            message.starts_with(&violation("application rejected block")),
             "{message}"
         );
     }
