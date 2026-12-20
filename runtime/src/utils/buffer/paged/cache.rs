@@ -4744,33 +4744,38 @@ mod tests {
         });
     }
 
-    #[test_traced]
-    fn test_warm_of_residents_keeps_every_page_without_reading() {
+    #[rstest]
+    #[case::full_sweep(5, 2)]
+    #[case::across_lock_holds(8192, 2400)]
+    fn test_warm_of_residents_keeps_every_page_without_reading(
+        #[case] capacity: usize,
+        #[case] end: u64,
+    ) {
         deterministic::Runner::default().start(|_| async move {
             for referenced in [false, true] {
-                let (blob, mut opens) = GatedBlob::new(5);
+                let (blob, mut opens) = GatedBlob::new(capacity);
                 open(&mut opens);
-                let cache = CacheRef::new(PAGE_SIZE, NZUsize!(5));
+                let cache = CacheRef::new(PAGE_SIZE, NZUsize!(capacity));
                 let lease = PageLease::new(cache.clone());
-                // Page 0 fills Small. Main's hand starts on page 1. Promoting 0
-                // puts 1 in Small. If 2..=4 are referenced, promoting 1 spends
-                // their second chances and puts 0 back in Small. Neither move
-                // should cause a read or change which pages are resident.
-                for page in 0..5 {
+                // Fill Small first, then Main in hand order. With five pages,
+                // promoting 0 puts 1 in Small. If 2..=4 are referenced, promoting
+                // 1 spends their second chances and puts 0 back in Small.
+                for page in 0..capacity as u64 {
                     lease.cache(&vec![page as u8; PAGE_SIZE.widen()], page * PAGE_SIZE_U64);
                 }
                 if referenced {
-                    for page in 2..5 {
+                    for page in end..capacity as u64 {
                         assert!(is_cached(&cache, lease.id(), page));
                     }
                 }
 
-                let view = full_view(&blob, &lease, 5);
-                assert_eq!(view.warm(&[(0, 2 * PAGE_SIZE_U64)]).await.unwrap(), 0);
-                assert!(blob.reads.lock().is_empty());
-                for page in 0..5 {
-                    assert!(is_cached(&cache, lease.id(), page), "page {page}");
-                }
+                let view = full_view(&blob, &lease, capacity as u64);
+                let fetched = view.warm(&[(0, end * PAGE_SIZE_U64)]).await.unwrap();
+                let reads = blob.reads.lock().len();
+                let lost = (0..capacity as u64)
+                    .filter(|&page| !is_cached(&cache, lease.id(), page))
+                    .count();
+                assert_eq!((fetched, reads, lost), (0, 0, 0), "referenced={referenced}");
                 cache.cache.read().check_residency();
             }
         });

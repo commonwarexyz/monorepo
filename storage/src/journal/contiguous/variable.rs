@@ -3631,6 +3631,24 @@ mod tests {
                 }
             }
 
+            // Eight frames allow sixteen offsets of scratch, including the
+            // successor. One more offset splits the data reads into frames
+            // located immediately and frames that must wait for a cold offset.
+            for (last, expected_calls) in [(79, 2), (80, 3)] {
+                cache.clear();
+                let positions = [65, 66, 67, 68, 69, 70, 71, last];
+                snapshot.offsets.read(65).await.unwrap();
+                assert!(snapshot.offsets.try_read_sync(72).is_some());
+                assert!(snapshot.offsets.try_read_sync(last + 1).is_none());
+                recordings.clear();
+                snapshot.prefetch_dense(&positions).await;
+                assert_eq!(calls(), expected_calls, "last={last}");
+                assert_eq!(
+                    snapshot.try_read_many_sync(&positions),
+                    positions.map(|pos| Some(items[pos as usize].clone()))
+                );
+            }
+
             // With cached bounds, a sparse window skips the large frame only when
             // every requested frame can be located without another storage read.
             let sparse = [65, 75, 99, 111];
@@ -3699,36 +3717,6 @@ mod tests {
             recordings.clear();
             pending.await;
             assert_eq!(calls(), 2);
-            journal.destroy().await.unwrap();
-        });
-    }
-
-    #[test_traced]
-    fn test_variable_dense_prefetch_bounds_cold_offset_scratch() {
-        deterministic::Runner::default().start(|context| async move {
-            let cache = CacheRef::new(PAGE_SIZE, NZUsize!(256));
-            let cfg = Config {
-                page_cache: cache.clone(),
-                ..initialization_cfg("cold-offset-scratch", 32)
-            };
-            let items = vec![FixedBytes::new([1; 32]); 32];
-            let journal = Journal::<_, FixedBytes<32>>::init(context.child("journal"), cfg)
-                .await
-                .unwrap();
-            let (journal, _) = journal.append_many(Many::Flat(&items)).await.unwrap();
-            let (journal, snapshot) = journal.snapshot().await.unwrap();
-            cache.clear();
-
-            // Both spans fit in the first offset page. Including the successor,
-            // two positions can justify four offsets of scratch, but not five.
-            let view = snapshot.data.immutable(0).unwrap();
-            assert!(
-                snapshot
-                    .prefetch_cold_span(&[0, 2], view.clone(), false)
-                    .is_some()
-            );
-            assert!(snapshot.prefetch_cold_span(&[0, 3], view, false).is_none());
-            drop(snapshot);
             journal.destroy().await.unwrap();
         });
     }
