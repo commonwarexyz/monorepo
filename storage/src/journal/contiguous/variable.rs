@@ -19,7 +19,7 @@
 //! offsets journal only advances after the data it indexes is durable.
 
 use super::{
-    Batch, Contiguous, Decoded, Many, Mutable, blob_first_position,
+    Batch, Contiguous, Decoded, EncodedReplay, Many, Mutable, blob_first_position,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
     fixed,
@@ -3060,9 +3060,7 @@ impl<E: Context, V: CodecShared> authenticated::BackingRecovery for Recovery<E, 
     }
 }
 
-impl<E: Context, V: CodecShared> authenticated::Backing<E> for Journal<E, V> {
-    type Recovery = Recovery<E, V>;
-
+impl<E: Context, V: CodecShared> EncodedReplay for Journal<E, V> {
     async fn replay_encoded(
         &self,
         range: Range<u64>,
@@ -3084,6 +3082,10 @@ impl<E: Context, V: CodecShared> authenticated::Backing<E> for Journal<E, V> {
         }
         Ok(())
     }
+}
+
+impl<E: Context, V: CodecShared> authenticated::Backing<E> for Journal<E, V> {
+    type Recovery = Recovery<E, V>;
 
     async fn recover(
         context: E,
@@ -3255,7 +3257,7 @@ mod tests {
     use super::*;
     use crate::{
         journal::{
-            authenticated::{self, Backing as _, BackingRecovery as _},
+            authenticated::{self, BackingRecovery as _},
             contiguous::{
                 checkpoint::Checkpoint,
                 tests::{

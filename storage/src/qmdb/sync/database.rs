@@ -1,6 +1,6 @@
 use crate::{
     Context,
-    journal::{authenticated, contiguous::Contiguous},
+    journal::{authenticated, contiguous::EncodedReplay},
     merkle::{Family, Location},
     qmdb::{
         Error,
@@ -216,7 +216,7 @@ pub(crate) async fn local_pinned_nodes<F, E, H, S>(
     context: E,
     config: &authenticated::Config<S>,
     target: &Target<F, H::Digest>,
-    journal: &impl Contiguous<Item: EncodeShared + Committable<F>>,
+    journal: &impl EncodedReplay<Item: EncodeShared + Committable<F>>,
 ) -> Result<Option<Vec<H::Digest>>, Error<F>>
 where
     F: Family,

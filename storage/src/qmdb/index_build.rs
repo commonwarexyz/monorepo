@@ -16,8 +16,8 @@ use crate::{
     },
     journal::{
         Error as JournalError,
-        authenticated::{Backing, Chunk, ChunkHasher, LeafSink},
-        contiguous::{Batch, Contiguous},
+        authenticated::{Chunk, ChunkHasher, LeafSink},
+        contiguous::{Batch, Contiguous, EncodedReplay},
     },
     merkle::{Family, Location, hasher::Hasher as MerkleHasher},
     qmdb::{
@@ -688,7 +688,7 @@ impl<R> Buckets<R> {
 
 /// A build routes keyed operations at or above the floor. A hashing build also
 /// replays earlier operations from the journal's boundary to rebuild the root.
-trait Scan<F: Family, E, C: Contiguous>: Send + Sync {
+trait Scan<F: Family, C: Contiguous>: Send + Sync {
     /// Work owned by one decoder.
     type Work: Send + 'static;
     /// The result passed on in position order after routing.
@@ -722,7 +722,7 @@ trait Scan<F: Family, E, C: Contiguous>: Send + Sync {
 /// A build that only routes, decoding from the floor.
 struct IndexOnly;
 
-impl<F: Family, E, C: Contiguous<Item: Operation<F>>> Scan<F, E, C> for IndexOnly {
+impl<F: Family, C: Contiguous<Item: Operation<F>>> Scan<F, C> for IndexOnly {
     type Work = Range<u64>;
     type Output = ();
 
@@ -767,11 +767,10 @@ impl<F: Family, E, C: Contiguous<Item: Operation<F>>> Scan<F, E, C> for IndexOnl
 }
 
 /// A build that also hashes every operation from the journal's boundary, in the journal's chunks.
-impl<F, E, C, H, U> Scan<F, E, C> for LeafSink<F, H>
+impl<F, C, H, U> Scan<F, C> for LeafSink<F, H>
 where
     F: Family,
-    E: crate::Context,
-    C: Backing<E, Item = AnyOperation<F, U>>,
+    C: EncodedReplay<Item = AnyOperation<F, U>>,
     H: MerkleHasher<F> + 'static,
     U: Update,
     U::ValueEncoding: OperationCodec<F, U>,
@@ -850,7 +849,7 @@ async fn route_decoded<F: Family, O: Operation<F>>(
 }
 
 /// Route the records of one chunk to the buckets that own their keys.
-async fn route<F, E, C, R, S>(
+async fn route<F, C, R, S>(
     log: &C,
     work: S::Work,
     init_buffer: NonZeroUsize,
@@ -860,7 +859,7 @@ where
     F: Family,
     C: Contiguous,
     R: Send,
-    S: Scan<F, E, C>,
+    S: Scan<F, C>,
 {
     // Both paths route the bytes a lookup probes the index with. A key's index bytes
     // can differ from its journal encoding.
@@ -946,7 +945,7 @@ where
     E: Spawner + crate::Context,
     C: Contiguous<Item: Operation<F>> + 'static,
     R: Send + 'static,
-    S: Scan<F, E, C>,
+    S: Scan<F, C>,
 {
     // A decoder beyond the number of chunks would have nothing to replay.
     let chunks: Vec<_> = scan.chunks(floor, end, tasks).collect();
@@ -954,7 +953,7 @@ where
     if decoders <= 1 {
         for chunk in chunks {
             let work = scan.prepare(chunk);
-            let output = route::<F, E, C, R, S>(log, work, init_buffer, buckets).await?;
+            let output = route::<F, C, R, S>(log, work, init_buffer, buckets).await?;
             if !scan.send(output).await {
                 return Ok(false);
             }
@@ -985,7 +984,7 @@ where
                         .dedicated()
                         .spawn(move |_| async move {
                             let output =
-                                route::<F, E, C, R, S>(&log, work, init_buffer, &buckets).await?;
+                                route::<F, C, R, S>(&log, work, init_buffer, &buckets).await?;
                             Ok::<_, Error<F>>((index, output))
                         });
                 running.0.push(decoder);
@@ -1099,7 +1098,7 @@ where
     E: Spawner + crate::Context,
     C: Contiguous<Item: Operation<F>> + 'static,
     I: Partitioned + Index<Value = Location<F>>,
-    S: Scan<F, E, C>,
+    S: Scan<F, C>,
 {
     let floor = *inactivity_floor_loc;
     let end = log.bounds().end;
@@ -1288,7 +1287,7 @@ pub(super) trait Rebuild<F: Family>: Partitioned<Value = Location<F>> + Sized {
         E: Spawner + crate::Context,
         U: Update,
         U::ValueEncoding: OperationCodec<F, U>,
-        C: Backing<E, Item = AnyOperation<F, U>> + 'static,
+        C: EncodedReplay<Item = AnyOperation<F, U>> + 'static,
         H: MerkleHasher<F> + 'static,
     {
         build(
@@ -1505,7 +1504,7 @@ mod tests {
         limit: usize,
     }
 
-    impl<K: Key> Scan<mmr::Family, deterministic::Context, MemoryLog<K>> for Recorder {
+    impl<K: Key> Scan<mmr::Family, MemoryLog<K>> for Recorder {
         type Work = Range<u64>;
         type Output = (Range<u64>, u64);
 

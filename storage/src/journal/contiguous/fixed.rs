@@ -143,7 +143,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    Batch, Contiguous, Decoded,
+    Batch, Contiguous, Decoded, EncodedReplay,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
@@ -2330,9 +2330,7 @@ impl<E: Context, A: CodecFixedShared> authenticated::BackingRecovery for Recover
     }
 }
 
-impl<E: Context, A: CodecFixedShared> authenticated::Backing<E> for Journal<E, A> {
-    type Recovery = Recovery<E, A>;
-
+impl<E: Context, A: CodecFixedShared> EncodedReplay for Journal<E, A> {
     async fn replay_encoded(
         &self,
         range: Range<u64>,
@@ -2367,6 +2365,10 @@ impl<E: Context, A: CodecFixedShared> authenticated::Backing<E> for Journal<E, A
         }
         Ok(())
     }
+}
+
+impl<E: Context, A: CodecFixedShared> authenticated::Backing<E> for Journal<E, A> {
+    type Recovery = Recovery<E, A>;
 
     async fn recover(
         context: E,
@@ -2518,8 +2520,7 @@ mod tests {
     use super::*;
     use crate::{
         journal::{
-            SYNC_READ_STACK_SIZE,
-            authenticated::{self, Backing as _},
+            SYNC_READ_STACK_SIZE, authenticated,
             contiguous::tests::{
                 assert_prune_target, check_encoded_replay, check_replay_batches, replay_items,
                 tear_page_rewrite,

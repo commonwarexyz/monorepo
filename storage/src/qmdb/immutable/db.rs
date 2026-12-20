@@ -1,10 +1,10 @@
-use super::{Config, Operation, batch};
+use super::{Config, Operation, ReadKey, batch};
 use crate::{
     Context,
     index::immutable::Index,
     journal::{
         authenticated,
-        contiguous::{Contiguous, Mutable},
+        contiguous::{Contiguous, EncodedReplay, Mutable},
     },
     merkle::{Family, Location, Proof},
     qmdb::{
@@ -16,7 +16,7 @@ use crate::{
     },
     translator::Translator,
 };
-use commonware_codec::EncodeShared;
+use commonware_codec::{Copying, EncodeShared};
 use commonware_cryptography::Hasher;
 use commonware_macros::boxed;
 use commonware_parallel::Strategy;
@@ -25,7 +25,6 @@ use core::{
     borrow::Borrow,
     num::{NonZeroU64, NonZeroUsize},
 };
-use futures::{StreamExt, pin_mut};
 use std::{ops::Range, sync::Arc};
 use tracing::warn;
 
@@ -45,38 +44,37 @@ where
     E: Context,
     K: Key,
     V: ValueEncoding,
-    C: Contiguous<Item = Operation<F, K, V>>,
+    C: EncodedReplay<Item = Operation<F, K, V>>,
+    Operation<F, K, V>: ReadKey<K>,
     T: Translator,
 {
     // Size the table for every replayed operation, an upper bound on the sets among them, so the
     // replay neither counts them first nor grows the table as it goes. Commits are not indexed,
     // so a log of tiny batches can leave the table one doubling larger than its entries need.
     let end = log.bounds().end;
-    let mut index = Index::new(
+    let mut loader = Index::new(
         context,
         translator,
         *inactivity_floor_loc,
         usize::try_from(end - *inactivity_floor_loc)
             .expect("operations since the floor must fit in usize"),
-    );
+    )
+    .into_loader();
 
-    // Init reads every operation once, so the replayed pages are not kept in the OS page cache.
-    let stream = log
-        .replay(
-            *inactivity_floor_loc..end,
-            init_buffer,
-            ReadOptions::DONT_CACHE,
-        )
-        .await?;
-    pin_mut!(stream);
-    while let Some(batch) = stream.next().await {
-        for (loc, op) in batch? {
-            if let Operation::Set(key, _) = op {
-                index.insert(key.as_ref(), loc);
+    // Only the primary key enters the index. The Merkle replay covers the entire encoding.
+    log.replay_encoded(
+        *inactivity_floor_loc..end,
+        init_buffer,
+        ReadOptions::DONT_CACHE,
+        |loc, bytes, cfg| {
+            if let Some(key) = Operation::<F, K, V>::read_key(&mut Copying(bytes), cfg)? {
+                loader.insert(key.as_ref(), loc);
             }
-        }
-    }
-    Ok(index)
+            Ok(())
+        },
+    )
+    .await?;
+    Ok(loader.finish())
 }
 
 /// An authenticated database that only supports adding new keyed values (no updates or
@@ -162,6 +160,7 @@ where
     where
         E: Spawner,
         C: authenticated::Backing<E> + 'static,
+        Operation<F, K, V>: ReadKey<K>,
     {
         // Index reconstruction replays from the selected commit's inactivity floor, so that
         // floor must remain in the retained operation prefix.

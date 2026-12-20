@@ -391,8 +391,8 @@ pub struct Config<T: Translator, J, S: Strategy> {
 
     /// Tasks that initialization builds the index on. With more than one, they also hash the
     /// log's operations for the journal as they replay them, so the log is read once. With 1,
-    /// initialization spawns nothing, and the calling task replays the log for the index and
-    /// then again while the strategy hashes it.
+    /// the caller rebuilds the index from decoded operations, then replays their encodings
+    /// to rebuild the Merkle tree.
     ///
     /// With multiple tasks, replay hashes each operation's encoding and decodes only
     /// the keys needed for the index. A value above the configured limit can then

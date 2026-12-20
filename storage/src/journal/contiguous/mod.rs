@@ -12,6 +12,7 @@
 //! recoverable.
 
 use super::Error;
+use commonware_codec::Read;
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
@@ -327,6 +328,22 @@ pub trait Contiguous: Send + Sync {
     ) -> impl Future<
         Output = Result<impl Stream<Item = Result<Batch<Self::Item>, Error>> + Send, Error>,
     > + Send;
+}
+
+/// A journal that can lend the stored encoding of each item during replay.
+pub trait EncodedReplay: Contiguous<Item: Read> {
+    /// Visit every position in `range` in order, with the bounds and read policy of
+    /// [Contiguous::replay]. The first read, decompression or visitor error ends replay.
+    ///
+    /// Each call borrows the item's unframed, decompressed encoding and the journal's
+    /// decoder settings. The bytes need not have passed the item's decoder.
+    fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), Error> + Send,
+    ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
 /// Items to append via [`Mutable::append_many`].

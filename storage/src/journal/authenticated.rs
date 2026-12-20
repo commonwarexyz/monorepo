@@ -8,8 +8,9 @@
 //! # Persistence
 //!
 //! Only the operations and the frontier are durable. The frontier is one metadata record holding
-//! the durable boundary and the digests pinned there. Startup replays the retained operations to
-//! rebuild the Merkle digests kept in memory.
+//! the durable boundary and the digests pinned there. Startup hashes each retained item's
+//! stored encoding. For proofs and region fills to agree with these digests, decoding and
+//! re-encoding an item must reproduce its stored bytes.
 //!
 //! ```text
 //!             pins     resident nodes, at or above the resident height
@@ -46,7 +47,7 @@ use crate::{
     Context,
     journal::{
         Error as JournalError,
-        contiguous::{Batch, Contiguous, Many, Mutable},
+        contiguous::{Batch, Contiguous, EncodedReplay, Many, Mutable},
     },
     merkle::{
         self, Bagging, Family, Location, Position, Proof, Readable, batch,
@@ -667,7 +668,10 @@ where
         start: Location<F>,
         pins: Vec<H::Digest>,
         apply_batch_size: NonZeroU64,
-    ) -> Result<Self, Error<F>> {
+    ) -> Result<Self, Error<F>>
+    where
+        C: EncodedReplay,
+    {
         let merkle = Tree::new(start, pins, config, &context)?;
         let bounds = journal.bounds();
         if *start < bounds.start || *start > bounds.end {
@@ -701,14 +705,16 @@ where
     /// Align the Merkle structure with the journal.
     ///
     /// The Merkle structure must not extend past the journal end. Missing leaves are read and
-    /// added in batches of `apply_batch_size` to bound peak memory use. Each batch's items are
-    /// buffered in memory so their leaves can be hashed across the strategy.
+    /// added in batches of at most `apply_batch_size` digests to bound peak memory use.
     async fn align(
         merkle: Tree<F, H::Digest, S>,
         journal: &C,
         hasher: &StandardHasher<H>,
         apply_batch_size: NonZeroU64,
-    ) -> Result<Tree<F, H::Digest, S>, Error<F>> {
+    ) -> Result<Tree<F, H::Digest, S>, Error<F>>
+    where
+        C: EncodedReplay,
+    {
         let end = Location::new(journal.bounds().end);
         merkle.replay(journal, hasher, end, apply_batch_size).await
     }
@@ -1367,6 +1373,30 @@ where
     }
 }
 
+impl<F, E, C, H, S> EncodedReplay for Journal<F, E, C, H, S>
+where
+    F: Family,
+    E: Context,
+    C: EncodedReplay<Item: EncodeShared>,
+    H: Hasher,
+    S: Strategy,
+{
+    async fn replay_encoded(
+        &self,
+        range: Range<u64>,
+        buffer: NonZeroUsize,
+        read_options: ReadOptions,
+        visit: impl FnMut(u64, &[u8], &<C::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
+    ) -> Result<(), JournalError> {
+        if range.start < self.bounds().start {
+            return Err(JournalError::ItemPruned(range.start));
+        }
+        self.journal
+            .replay_encoded(range, buffer, read_options, visit)
+            .await
+    }
+}
+
 impl<F, E, C, H, S> merkle::storage::Storage<F> for Journal<F, E, C, H, S>
 where
     F: Family,
@@ -1758,27 +1788,12 @@ pub trait BackingRecovery: Send + Sync + Sized {
 }
 
 /// A [Mutable] journal that can back an authenticated [Journal].
-pub trait Backing<E: Context>: Mutable {
+pub trait Backing<E: Context>: Mutable + EncodedReplay {
     /// The configuration needed to initialize this journal.
     type Config: Clone + Send + Sync;
 
     /// Initialization-owned storage used to select and validate the retained prefix.
     type Recovery: BackingRecovery<Journal = Self>;
-
-    /// Visit every position in `range` in order, with the bounds and read policy of
-    /// [Contiguous::replay]. The first read, decompression or visitor error ends replay.
-    ///
-    /// Each call borrows the item's unframed, decompressed encoding and the journal's
-    /// decoder settings. The bytes need not have passed the item's decoder.
-    fn replay_encoded(
-        &self,
-        range: Range<u64>,
-        buffer: NonZeroUsize,
-        read_options: ReadOptions,
-        visit: impl FnMut(u64, &[u8], &<Self::Item as Read>::Cfg) -> Result<(), JournalError> + Send,
-    ) -> impl Future<Output = Result<(), JournalError>> + Send
-    where
-        Self::Item: Read;
 
     /// Open recovery storage for an optional exclusive item end. Implementations may inspect
     /// later storage to validate recovery boundaries. Returns [JournalError::ItemPruned] when
@@ -1871,7 +1886,7 @@ pub(crate) async fn pinned_nodes_from_frontier<F, E, C, H, S>(
 where
     F: Family,
     E: Context,
-    C: Contiguous<Item: EncodeShared>,
+    C: EncodedReplay<Item: EncodeShared>,
     H: Hasher,
     S: Strategy,
 {

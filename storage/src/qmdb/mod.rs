@@ -64,9 +64,9 @@
 //! `commit()` makes applied state durable. `start_sync()` is its pipelined form, which also
 //! tries to advance the recovery watermark to bound startup recovery. `sync()` makes applied state
 //! durable and advances the operation journal's recovery watermark. Full databases rebuild their
-//! Merkle digests from retained operations at every startup. Parallel initialization can
-//! hash stored operation bytes directly. For proofs and replay to agree, re-encoding a decoded
-//! key or value must reproduce the bytes the log holds, including writes from earlier versions.
+//! Merkle digests by hashing the retained operation encodings at every startup.
+//! For proofs and replay to agree, re-encoding a decoded key or value must reproduce the bytes
+//! the log holds, including writes from earlier versions.
 //!
 //! # Initialization bounds
 //!

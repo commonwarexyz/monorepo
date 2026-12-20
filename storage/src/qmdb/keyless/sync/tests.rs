@@ -39,7 +39,7 @@ use rand::Rng as _;
 use std::{
     collections::BTreeSet,
     future::Future,
-    num::NonZeroU64,
+    num::{NonZeroU64, NonZeroUsize},
     pin::pin,
     sync::{
         Arc, Weak,
@@ -1577,36 +1577,70 @@ impl Read for ReplayValue {
     }
 }
 
+type ReplayDb = variable::Db<
+    mmr::Family,
+    deterministic::Context,
+    ReplayValue,
+    Sha256,
+    commonware_parallel::Sequential,
+>;
+
+async fn seed_replay(
+    context: deterministic::Context,
+    cfg: &variable::Config<Arc<AtomicUsize>, commonware_parallel::Sequential>,
+) -> ReplayDb {
+    // Retain a whole subtree and a partial chunk with no commit metadata.
+    let db = ReplayDb::init(context, cfg.clone(), None).await.unwrap();
+    let mut batch = db.new_batch();
+    for tag in 0..16 {
+        batch = batch.append(ReplayValue {
+            tag,
+            _live: Weak::new(),
+        });
+    }
+    let batch = batch.merkleize(&db).await.unwrap();
+    db.apply_batch(batch).await.unwrap().sync().await.unwrap()
+}
+
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn restart_hashes_compressed_operations_without_decoding_values(
+    #[values(NZUsize!(1), NZUsize!(2))] tasks: NonZeroUsize,
+) {
+    deterministic::Runner::default().start(|context| async move {
+        // Start from a synced commit, so recovery has no unacknowledged values to scan.
+        let peak = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("restart", peak.clone());
+        cfg.log.compression = Some(1);
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let root = db.root();
+        drop(db);
+
+        // Reading a value after restart proves that the decoder is counting.
+        cfg.init_concurrency = tasks;
+        peak.store(0, Ordering::Relaxed);
+        let db = ReplayDb::init(context.child("reopen"), cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(db.root(), root);
+        assert_eq!(peak.load(Ordering::Relaxed), 0);
+        assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().tag, 15);
+        assert_eq!(peak.load(Ordering::Relaxed), 1);
+    });
+}
+
 #[rstest::rstest]
 #[case::plain(None)]
 #[case::compressed(Some(1))]
 #[commonware_macros::test_traced]
 fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
-    type Db = variable::Db<
-        mmr::Family,
-        deterministic::Context,
-        ReplayValue,
-        Sha256,
-        commonware_parallel::Sequential,
-    >;
     deterministic::Runner::default().start(|context| async move {
         // One value fills the replay buffer before compression. The apply limit covers the log.
         let peak = Arc::new(AtomicUsize::new(0));
         let mut config = harnesses::variable_config_with_codec("prefix", peak.clone());
         config.log.replay_buffer = NZUsize!(ReplayValue::SIZE);
         config.log.compression = compression;
-        let db = Db::init(context.child("seed"), config.clone(), None)
-            .await
-            .unwrap();
-        let mut batch = db.new_batch();
-        for tag in 0..16 {
-            batch = batch.append(ReplayValue {
-                tag,
-                _live: Weak::new(),
-            });
-        }
-        let batch = batch.merkleize(&db).await.unwrap();
-        let db = db.apply_batch(batch).await.unwrap().sync().await.unwrap();
+        let db = seed_replay(context.child("seed"), &config).await;
         let target = sync::Database::target(&db);
 
         // The next commit retires the entire prefix. Supply only its operation proof.
@@ -1631,7 +1665,7 @@ fn advancing_pins_streams_the_retained_prefix(#[case] compression: Option<u8>) {
 
         // Resume at the old target and advance before completing it.
         let (tx, rx) = ring::channel(NZUsize!(1));
-        let engine = Engine::<Db, _>::new(Config {
+        let engine = Engine::<ReplayDb, _>::new(Config {
             context: context.child("client"),
             db_config: config,
             target,

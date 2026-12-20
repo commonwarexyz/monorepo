@@ -7,7 +7,10 @@
 use crate::{
     Context,
     index::Factory as IndexFactory,
-    journal::{authenticated, contiguous::Mutable},
+    journal::{
+        authenticated,
+        contiguous::{EncodedReplay, Mutable},
+    },
     merkle::{self, Location},
     qmdb::{
         self, IndexBuild,
@@ -49,7 +52,7 @@ where
     U: Update,
     I: IndexFactory + IndexBuild<F>,
     H: Hasher,
-    C: Mutable<Item = Operation<F, U>> + 'static,
+    C: Mutable<Item = Operation<F, U>> + EncodedReplay + 'static,
     S: Strategy,
     Operation<F, U>: Codec,
 {

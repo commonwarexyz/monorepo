@@ -29,7 +29,7 @@ pub trait OperationCodec<F: Family, S: Update<ValueEncoding = Self>>: ValueEncod
     /// deletes, or `None` for commits. The rest of the operation stays unread.
     fn read_key(
         buf: &mut impl Buf,
-        cfg: &Self::ReadCfg,
+        cfg: &<Operation<F, S> as Read>::Cfg,
     ) -> Result<Option<(S::Key, bool)>, CodecError>;
 
     fn write_operation(op: &Operation<F, S>, buf: &mut impl BufMut);
