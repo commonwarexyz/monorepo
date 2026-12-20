@@ -2,6 +2,7 @@
 
 use super::{Batch, Contiguous, EncodedReplay, Many, fixed, variable};
 use crate::journal::{Error, contiguous::Mutable};
+use commonware_codec::Encode;
 use commonware_macros::boxed;
 use commonware_runtime::{
     Blob as _, Error as RuntimeError, ReadOptions, Runner as _, Spawner as _, Storage as _,
@@ -225,6 +226,10 @@ where
     }
     assert!(matches!(
         journal.read_many(&below).await,
+        Err(Error::ItemPruned(20))
+    ));
+    assert!(matches!(
+        journal.read_many_encoded(&below).await,
         Err(Error::ItemPruned(20))
     ));
     assert!(
@@ -1159,6 +1164,10 @@ where
 
     let borrowed = [&1u64, &4, &12];
     assert_eq!(journal.read_many(&borrowed).await.unwrap(), items);
+    assert_eq!(
+        journal.read_many_encoded(&borrowed).await.unwrap(),
+        items.iter().map(Encode::encode).collect::<Vec<_>>()
+    );
     assert_eq!(
         journal.try_read_many_sync(&borrowed),
         journal.try_read_many_sync(&[1, 4, 12])

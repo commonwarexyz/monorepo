@@ -23,7 +23,6 @@ use crate::{
     },
     merkle::{self, Family, Location, Position, Readable, batch, hasher::Hasher, mem::Mem},
 };
-use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::Digest;
 use commonware_parallel::Strategy;
 use commonware_runtime::{
@@ -274,40 +273,6 @@ impl Regions {
         let leaf = *F::leftmost_leaf(pos, h);
         let local = (leaf & (self.width() - 1)) >> h;
         (leaf >> self.height, self.row(h) + local as usize)
-    }
-}
-
-/// Leaf encodings packed into one buffer, so hashing a batch allocates nothing per leaf.
-struct Encoded<F: Family> {
-    bytes: Vec<u8>,
-    leaves: Vec<(Position<F>, Range<usize>)>,
-}
-
-impl<F: Family> Encoded<F> {
-    const fn new() -> Self {
-        Self {
-            bytes: Vec::new(),
-            leaves: Vec::new(),
-        }
-    }
-
-    fn push(&mut self, pos: Position<F>, item: &impl Encode) {
-        let start = self.bytes.len();
-        item.write(&mut self.bytes);
-        self.leaves.push((pos, start..self.bytes.len()));
-    }
-
-    /// Hash each leaf, in push order.
-    fn hash<D: Digest, H: Hasher<F, Digest = D>>(
-        &self,
-        strategy: &impl Strategy,
-        hasher: &H,
-    ) -> Vec<D> {
-        strategy.map_init_collect_vec(
-            &self.leaves,
-            || hasher.clone(),
-            |h, (pos, range)| h.leaf_digest(*pos, &self.bytes[range.clone()]),
-        )
     }
 }
 
@@ -1049,7 +1014,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         positions: &[Position<F>],
     ) -> Result<Vec<D>, merkle::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         // Serve each node held in memory. Group the rest by the region that rebuilds them, as
@@ -1102,7 +1067,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         location: Location<F>,
     ) -> Result<Vec<D>, merkle::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         let positions: Vec<_> = F::nodes_to_pin(location).collect();
@@ -1117,7 +1082,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         pos: Position<F>,
     ) -> Result<Option<D>, merkle::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         if !self.available(pos) {
@@ -1134,7 +1099,7 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
         index: u64,
     ) -> Result<Region<D>, merkle::Error<F>>
     where
-        C: Contiguous<Item: EncodeShared>,
+        C: Contiguous,
         H: Hasher<F, Digest = D> + 'static,
     {
         self.metrics.region_fills.inc();
@@ -1156,20 +1121,25 @@ impl<F: Family, D: Digest, S: Strategy> Tree<F, D, S> {
             }
         }
         if !reads.is_empty() {
-            let items = journal.read_many(&reads).await?;
-            let mut encoded = Encoded::new();
-            for (&loc, item) in reads.iter().zip(items) {
-                encoded.push(F::location_to_position(Location::new(loc)), &item);
-            }
+            let items = journal.read_many_encoded(&reads).await?;
             self.metrics.filled_leaves.inc_by(reads.len() as u64);
+
+            // Pinned and pruned leaves leave gaps, so hash at each original location.
             let hasher = hasher.clone();
             let digests = self
                 .strategy
                 .spawn(reads.len(), move |strategy| {
-                    encoded.hash(&strategy, &hasher)
+                    strategy.map_init_collect_vec(
+                        reads.into_iter().zip(items),
+                        || hasher.clone(),
+                        |h, (loc, bytes)| {
+                            let pos = F::location_to_position(Location::new(loc));
+                            (loc, h.leaf_digest(pos, &bytes))
+                        },
+                    )
                 })
                 .await;
-            for (&loc, digest) in reads.iter().zip(digests) {
+            for (loc, digest) in digests {
                 region[(loc - base) as usize] = Some(digest);
             }
         }
@@ -1243,7 +1213,8 @@ mod tests {
             mmb, mmr,
         },
     };
-    use commonware_codec::Write as _;
+    use bytes::Bytes;
+    use commonware_codec::{Encode as _, Write as _};
     use commonware_cryptography::{Sha256, sha256::Digest as D};
     use commonware_parallel::Sequential;
     use commonware_runtime::{
@@ -1326,6 +1297,13 @@ mod tests {
                 result.push(self.read(*position.borrow()).await?);
             }
             Ok(result)
+        }
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            let items = self.read_many(positions).await?;
+            Ok(items.into_iter().map(|item| item.encode()).collect())
         }
         fn try_read_sync(&self, _: u64) -> Option<u64> {
             None

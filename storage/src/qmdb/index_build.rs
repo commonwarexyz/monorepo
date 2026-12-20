@@ -1322,6 +1322,7 @@ mod tests {
         },
         translator::{EightCap, OneCap},
     };
+    use bytes::Bytes;
     use commonware_codec::{Buf, Encode as _, FixedSize, Read, Write, util::ensure_zeros};
     use commonware_runtime::{Clock as _, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, TestRng, sequence::FixedBytes, test_rng};
@@ -1394,6 +1395,16 @@ mod tests {
                 .iter()
                 .map(|position| self.ops[*position.borrow() as usize].clone())
                 .collect()))
+        }
+
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            Ok(positions
+                .iter()
+                .map(|position| self.ops[*position.borrow() as usize].encode())
+                .collect())
         }
 
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {

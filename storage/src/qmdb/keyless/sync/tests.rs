@@ -8,7 +8,7 @@ use crate::{
     journal::{authenticated::Config as MerkleConfig, contiguous::Contiguous},
     merkle::{Family, Location, Proof, mmb, mmr},
     qmdb::{
-        self,
+        self, ProofExt as _,
         keyless::{self, Operation, fixed, variable},
         sync::{
             self, Config, Engine, Target,
@@ -1586,6 +1586,28 @@ fn restart_hashes_compressed_operations_without_decoding_values(
         assert_eq!(decodes.load(Ordering::Relaxed), 0);
         assert_eq!(db.get(Location::new(16)).await.unwrap().unwrap().0, 15);
         assert_eq!(decodes.load(Ordering::Relaxed), 1);
+    });
+}
+
+#[rstest::rstest]
+#[commonware_macros::test_traced]
+fn proof_decodes_only_the_requested_value(#[values(None, Some(1))] compression: Option<u8>) {
+    deterministic::Runner::default().start(|context| async move {
+        // A one-item proof at location five needs siblings from both sides of a blob boundary.
+        let decodes = Arc::new(AtomicUsize::new(0));
+        let mut cfg = harnesses::variable_config_with_codec("proof", decodes.clone());
+        cfg.log.compression = compression;
+        let db = seed_replay(context.child("seed"), &cfg).await;
+        let start = Location::new(5);
+
+        // Start with an empty cache, then repeat with the pages the first proof retained.
+        cfg.log.page_cache.clear();
+        for _ in 0..2 {
+            decodes.store(0, Ordering::Relaxed);
+            let (proof, ops) = db.proof(start, NZU64!(1)).await.unwrap();
+            assert_eq!(decodes.load(Ordering::Relaxed), 1);
+            assert!(proof.verify::<Sha256, _>(start, &ops, &db.root()));
+        }
     });
 }
 

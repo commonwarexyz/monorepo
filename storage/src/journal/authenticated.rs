@@ -8,9 +8,9 @@
 //! # Persistence
 //!
 //! Only the operations and the frontier are durable. The frontier is one metadata record holding
-//! the durable boundary and the digests pinned there. Startup hashes each retained item's
-//! stored encoding. For proofs and region fills to agree with these digests, decoding and
-//! re-encoding an item must reproduce its stored bytes.
+//! the durable boundary and the digests pinned there. Startup and region fills hash each
+//! item's stored encoding. Verifiers re-encode the items returned with a proof, so decoding
+//! and re-encoding an item must reproduce its stored bytes.
 //!
 //! ```text
 //!             pins     resident nodes, at or above the resident height
@@ -58,6 +58,7 @@ use alloc::{
     sync::{Arc, Weak},
     vec::Vec,
 };
+use bytes::Bytes;
 use commonware_codec::{Encode, EncodeShared, Read};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::boxed;
@@ -1323,6 +1324,18 @@ where
         Ok(items)
     }
 
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
+    }
+
     fn try_read_sync(&self, position: u64) -> Option<C::Item> {
         if position < self.bounds().start {
             return None;
@@ -1643,6 +1656,18 @@ where
             }
         }
         self.journal.read_many(positions).await
+    }
+
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, JournalError> {
+        if let Some(position) = positions.first()
+            && *position.borrow() < self.bounds().start
+        {
+            return Err(JournalError::ItemPruned(*position.borrow()));
+        }
+        self.journal.read_many_encoded(positions).await
     }
 
     fn try_read_sync(&self, position: u64) -> Option<R::Item> {
@@ -5483,6 +5508,18 @@ mod tests {
         journal = journal.sync().await.unwrap();
         (journal, _) = journal.prune(Location::new(20)).await.unwrap();
         assert!(journal.size() > size);
+
+        // Encoded reads honor each view's pruning boundary and the snapshot's frozen tail.
+        let positions = [0, 3, 51, 54];
+        assert!(matches!(
+            journal.read_many_encoded(&positions).await,
+            Err(JournalError::ItemPruned(0))
+        ));
+        let frozen = snapshot.read_many(&positions).await.unwrap();
+        assert_eq!(
+            snapshot.read_many_encoded(&positions).await.unwrap(),
+            frozen.iter().map(Encode::encode).collect::<Vec<_>>()
+        );
 
         // The snapshot still serves the same proof and the same bytes, including for locations
         // the live journal has since pruned.

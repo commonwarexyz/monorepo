@@ -12,7 +12,8 @@
 //! recoverable.
 
 use super::Error;
-use commonware_codec::Read;
+use bytes::Bytes;
+use commonware_codec::{Buf, Read};
 use commonware_runtime::{Handle, ReadOptions};
 use futures::{Stream, stream};
 use std::{borrow::Borrow, future::Future, num::NonZeroUsize, ops::Range};
@@ -237,6 +238,17 @@ impl<T> IntoIterator for Batch<T> {
     }
 }
 
+/// An unframed payload. Both batch readers limit the input to exactly one item.
+struct Payload(Bytes);
+
+impl Read for Payload {
+    type Cfg = ();
+
+    fn read_cfg(buf: &mut impl Buf, _: &()) -> Result<Self, commonware_codec::Error> {
+        Ok(Self(buf.copy_to_bytes(buf.remaining())))
+    }
+}
+
 /// A read-only, position-based view of a contiguous journal.
 ///
 /// Maintains a monotonically increasing position counter where each appended item receives a unique
@@ -265,6 +277,13 @@ pub trait Contiguous: Send + Sync {
         &self,
         positions: &[impl Borrow<u64> + Sync],
     ) -> impl Future<Output = Result<Vec<Self::Item>, Error>> + Send;
+
+    /// Read the unframed, decompressed encodings at strictly increasing positions.
+    /// Uses the bounds and order of [Self::read_many] without running the item decoder.
+    fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> impl Future<Output = Result<Vec<Bytes>, Error>> + Send;
 
     /// Read an item if it can be done synchronously (e.g. without I/O), returning `None`
     /// otherwise. Decode failures surface as `None` and the async read path reports the error.

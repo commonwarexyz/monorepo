@@ -483,6 +483,7 @@ mod test {
         },
         translator::{OneCap, TwoCap},
     };
+    use bytes::Bytes;
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::boxed;
     use commonware_parallel::Sequential;
@@ -2011,6 +2012,13 @@ mod test {
             positions: &[impl core::borrow::Borrow<u64> + Sync],
         ) -> Result<Vec<Self::Item>, JournalError> {
             self.inner.read_many(positions).await
+        }
+
+        async fn read_many_encoded(
+            &self,
+            positions: &[impl core::borrow::Borrow<u64> + Sync],
+        ) -> Result<Vec<Bytes>, JournalError> {
+            self.inner.read_many_encoded(positions).await
         }
 
         fn try_read_sync(&self, position: u64) -> Option<Self::Item> {

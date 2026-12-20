@@ -19,7 +19,7 @@
 //! offsets journal only advances after the data it indexes is durable.
 
 use super::{
-    Batch, Contiguous, Decoded, EncodedReplay, Many, Mutable, blob_first_position,
+    Batch, Contiguous, Decoded, EncodedReplay, Many, Mutable, Payload, blob_first_position,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
     fixed,
@@ -39,7 +39,7 @@ use crate::{
 };
 use bytes::{Bytes, BytesMut};
 use commonware_codec::{
-    Buf, Codec, CodecShared, Copying, DecodeExt, Viewing, varint::MAX_U32_VARINT_SIZE,
+    Buf, Codec, CodecShared, Copying, DecodeExt, Read, Viewing, varint::MAX_U32_VARINT_SIZE,
 };
 use commonware_macros::boxed;
 use commonware_runtime::{
@@ -127,7 +127,7 @@ fn cached_frame_header<B: RBlob>(
 /// Decode an item from a `span` that holds exactly its frame, length prefix included. Returns
 /// [Error::OffsetDataMismatch] if the prefix disagrees with `span`'s length. `blob` and `offset`
 /// locate the frame in that error.
-fn decode_frame_span<V: CodecShared>(
+fn decode_frame_span<V: Read>(
     mut span: impl Buf,
     blob: u64,
     offset: u64,
@@ -1001,14 +1001,30 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
         extents
     }
 
+    async fn read_many_as<T: Read + Send>(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+        cfg: &T::Cfg,
+    ) -> Result<Vec<T>, Error> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _timer = self.metrics.read_many_timer();
+        self.metrics.read_many_calls.inc();
+        self.validate_read_many(positions)?;
+        let (items, misses) = self.probe_parts(positions, cfg);
+        complete(self, items, misses, cfg).await
+    }
+
     /// Fill `out[i]` for each readable position whose offset and frame are already in the page
     /// cache or the in-memory tail and whose frame decodes. Returns the positions looked up in the
     /// offsets journal and the offset found for each. Every position is listed, directly followed
     /// by its same-blob successor if it has one.
-    fn read_many_sync_pass(
+    fn read_many_sync_pass<T: Read>(
         &self,
         positions: &[impl Borrow<u64>],
-        out: &mut [Option<V>],
+        out: &mut [Option<T>],
+        cfg: &T::Cfg,
     ) -> (Vec<u64>, Vec<Option<u64>>) {
         if positions.is_empty() {
             return (Vec::new(), Vec::new());
@@ -1087,13 +1103,9 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
                     // A frame that fails to decode stays unserved, so an async read re-reads it
                     // and returns the error.
-                    if let Ok(item) = decode_frame_span(
-                        span,
-                        blob_num,
-                        offset,
-                        &self.codec_config,
-                        self.compressed,
-                    ) {
+                    if let Ok(item) =
+                        decode_frame_span(span, blob_num, offset, cfg, self.compressed)
+                    {
                         out[idx] = Some(item);
                         hits += 1;
                     }
@@ -1107,9 +1119,13 @@ impl<'a, E: Context, V: CodecShared> Reader<'a, E, V> {
 
     /// Run the sync pass over strictly increasing `positions`, returning one item slot per
     /// position and the misses.
-    fn probe_parts(&self, positions: &[impl Borrow<u64>]) -> (Vec<Option<V>>, Vec<Miss>) {
-        let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
-        let (lookups, offsets) = self.read_many_sync_pass(positions, &mut items);
+    fn probe_parts<T: Read>(
+        &self,
+        positions: &[impl Borrow<u64>],
+        cfg: &T::Cfg,
+    ) -> (Vec<Option<T>>, Vec<Miss>) {
+        let mut items: Vec<Option<T>> = (0..positions.len()).map(|_| None).collect();
+        let (lookups, offsets) = self.read_many_sync_pass(positions, &mut items, cfg);
 
         // Each unserved position becomes a miss carrying the offsets found above, so completion
         // only looks up the rest.
@@ -1149,11 +1165,12 @@ struct Miss {
 
 /// Complete a sync pass's item slots: read `misses` (the positions of the `None` slots, in
 /// order) and fill each slot with its item.
-async fn complete<E: Context, V: CodecShared>(
+async fn complete<E: Context, V: CodecShared, T: Read + Send>(
     reader: &Reader<'_, E, V>,
-    items: Vec<Option<V>>,
+    items: Vec<Option<T>>,
     misses: Vec<Miss>,
-) -> Result<Vec<V>, Error> {
+    cfg: &T::Cfg,
+) -> Result<Vec<T>, Error> {
     if misses.is_empty() {
         return Ok(items
             .into_iter()
@@ -1161,7 +1178,7 @@ async fn complete<E: Context, V: CodecShared>(
             .collect());
     }
 
-    let fetched = reader.fetch_misses(&misses).await?;
+    let fetched = reader.fetch_misses::<T>(&misses, cfg).await?;
     let mut fetched = fetched.into_iter().flatten();
     Ok(items
         .into_iter()
@@ -1174,7 +1191,11 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
     /// grouped by data blob. Offsets the sync pass didn't find come from one batched read of the
     /// offsets journal. Each data blob's frames then come from one batched read, and the blobs
     /// are read concurrently.
-    async fn fetch_misses(&self, misses: &[Miss]) -> Result<Vec<Vec<V>>, Error> {
+    async fn fetch_misses<T: Read + Send>(
+        &self,
+        misses: &[Miss],
+        cfg: &T::Cfg,
+    ) -> Result<Vec<Vec<T>>, Error> {
         if misses.is_empty() {
             return Ok(Vec::new());
         }
@@ -1273,7 +1294,7 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
         // Borrow only the codec configuration. Capturing the reader would pull the runtime
         // context behind its metrics into the Send check for each blob read.
         let groups = try_join_all(groups.into_iter().map(|(blob_num, blob, ranges)| {
-            Self::read_frames(blob_num, blob, ranges, &self.codec_config, self.compressed)
+            Self::read_frames::<T>(blob_num, blob, ranges, cfg, self.compressed)
         }))
         .await?;
 
@@ -1285,13 +1306,13 @@ impl<E: Context, V: CodecShared> Reader<'_, E, V> {
     /// Read the frames at `ranges` (sorted, non-overlapping, and inside `blob`) with one batched
     /// read and return their decoded items in `ranges` order. `blob_num` only names the blob in
     /// errors.
-    async fn read_frames(
+    async fn read_frames<T: Read>(
         blob_num: u64,
         blob: Blob<'_, E::Blob>,
         ranges: Vec<(u64, usize)>,
-        codec_config: &V::Cfg,
+        codec_config: &T::Cfg,
         compressed: bool,
-    ) -> Result<Vec<V>, Error> {
+    ) -> Result<Vec<T>, Error> {
         // The checked total bounds both the read buffer and every merged span.
         let total =
             read_buffer_len(ranges.iter().map(|&(_, len)| len)).ok_or(Error::OffsetOverflow)?;
@@ -1374,14 +1395,15 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
     }
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
-        if positions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let _timer = self.metrics.read_many_timer();
-        self.metrics.read_many_calls.inc();
-        self.validate_read_many(positions)?;
-        let (items, misses) = self.probe_parts(positions);
-        complete(self, items, misses).await
+        self.read_many_as(positions, &self.codec_config).await
+    }
+
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, Error> {
+        let items = self.read_many_as::<Payload>(positions, &()).await?;
+        Ok(items.into_iter().map(|item| item.0).collect())
     }
 
     fn try_read_sync(&self, position: u64) -> Option<V> {
@@ -1399,7 +1421,7 @@ impl<'a, E: Context, V: CodecShared> super::Contiguous for Reader<'a, E, V> {
             "positions must be strictly increasing"
         );
         let mut items: Vec<Option<V>> = (0..positions.len()).map(|_| None).collect();
-        self.read_many_sync_pass(positions, &mut items);
+        self.read_many_sync_pass(positions, &mut items, &self.codec_config);
         items
     }
 
@@ -2929,6 +2951,13 @@ impl<E: Context, V: CodecShared> Contiguous for Journal<E, V> {
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<V>, Error> {
         self.0.reader().read_many(positions).await
+    }
+
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, Error> {
+        self.0.reader().read_many_encoded(positions).await
     }
 
     fn try_read_sync(&self, position: u64) -> Option<V> {
@@ -6370,7 +6399,7 @@ mod tests {
             // cache with section-1 frames (five data pages), then warm the offsets page shared
             // by positions 0..64 without touching position 0's frame page (302-byte frames put
             // frame 0 in page 0 and frame 4 in page 2).
-            let (items, _) = reader.probe_parts(&[0]);
+            let (items, _) = reader.probe_parts::<FixedBytes<300>>(&[0], &());
             assert!(items[0].is_none());
             reader
                 .read_many(&(128..136).collect::<Vec<u64>>())
@@ -6379,7 +6408,7 @@ mod tests {
             reader.read(4).await.unwrap();
 
             // The sync pass resolves position 0's offset but cannot serve its frame.
-            let (items, misses) = reader.probe_parts(&[0]);
+            let (items, misses) = reader.probe_parts::<FixedBytes<300>>(&[0], &());
             assert!(items[0].is_none());
             assert_eq!(misses[0].offset, Some(0));
 
@@ -6437,7 +6466,7 @@ mod tests {
             reader.offsets.read(64).await.unwrap();
             assert!(reader.offsets.try_read_sync(63).is_none());
             assert!(reader.offsets.try_read_sync(64).is_some());
-            let (items, misses) = reader.probe_parts(&[63]);
+            let (items, misses) = reader.probe_parts::<FixedBytes<300>>(&[63], &());
             assert!(items[0].is_none());
             assert!(misses[0].offset.is_none());
             assert!(misses[0].end.is_some());
@@ -6833,7 +6862,11 @@ mod tests {
             // the in-memory partial page. With both pages cold and the offsets warm, the only blob
             // access must be one batched read of those two pages.
             page_cache.clear();
-            reader.offsets.read_many_inner(&[0, 1, 3]).await.unwrap();
+            reader
+                .offsets
+                .read_many_inner::<u64>(&[0, 1, 3])
+                .await
+                .unwrap();
             recordings.clear();
             assert_eq!(
                 reader.read_many(&[0, 3]).await.unwrap(),
@@ -7030,26 +7063,32 @@ mod tests {
 
             // With the cache cold, only the tail blob's offsets (held in memory) are found.
             page_cache.clear();
-            let (items, misses) = reader.probe_parts(&positions);
+            let (items, misses) = reader.probe_parts::<FixedBytes<300>>(&positions, &());
             assert!(items.iter().all(Option::is_none));
             let miss = |p: u64| misses.iter().find(|miss| miss.position == p).unwrap();
             assert!(miss(0).offset.is_none() && miss(0).end.is_none());
             assert!(miss(255).offset.is_none() && miss(255).end.is_none());
             assert!(miss(257).offset.is_some() && miss(257).end.is_none());
-            assert_eq!(complete(&reader, items, misses).await.unwrap(), expected);
+            assert_eq!(
+                complete(&reader, items, misses, &()).await.unwrap(),
+                expected
+            );
 
             // With only the offsets page for positions 64 to 127 warm, position 63 knows its end
             // but not its start, 64 to 126 know both, and 127 knows only its start because it
             // ends its blob.
             page_cache.clear();
             reader.offsets.read(64).await.unwrap();
-            let (items, misses) = reader.probe_parts(&positions);
+            let (items, misses) = reader.probe_parts::<FixedBytes<300>>(&positions, &());
             assert!(items.iter().all(Option::is_none));
             let miss = |p: u64| misses.iter().find(|miss| miss.position == p).unwrap();
             assert!(miss(63).offset.is_none() && miss(63).end.is_some());
             assert!(miss(64).offset.is_some() && miss(64).end.is_some());
             assert!(miss(127).offset.is_some() && miss(127).end.is_none());
-            assert_eq!(complete(&reader, items, misses).await.unwrap(), expected);
+            assert_eq!(
+                complete(&reader, items, misses, &()).await.unwrap(),
+                expected
+            );
             drop(reader);
 
             journal.destroy().await.unwrap();

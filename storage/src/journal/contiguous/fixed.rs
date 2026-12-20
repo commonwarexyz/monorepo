@@ -142,7 +142,7 @@
 //! The `replay` method supports fast reading of all unpruned items into memory.
 
 use super::{
-    Batch, Contiguous, Decoded, EncodedReplay,
+    Batch, Contiguous, Decoded, EncodedReplay, Payload,
     blobs::{Blob, Blobs, Partition, Replay as BlobReplay, Writable},
     checkpoint::Checkpoint,
 };
@@ -156,7 +156,7 @@ use crate::{
     },
 };
 use bytes::Bytes;
-use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, ReadExt as _, Viewing};
+use commonware_codec::{CodecFixedShared, Copying, DecodeExt as _, Read, ReadExt as _, Viewing};
 use commonware_runtime::{
     Blob as RBlob, Buf, Handle, IoBuf, ReadOptions, SyncCompletion,
     buffer::paged::{CacheRef, Recovery as PagedRecovery, Sealed},
@@ -1982,13 +1982,25 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
         Ok(())
     }
 
+    async fn read_many_as<T: Read<Cfg = ()> + Send>(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<T>, Error> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let _timer = self.metrics.read_many_timer();
+        self.metrics.read_many_calls.inc();
+        self.read_many_inner(positions).await
+    }
+
     /// Shared body of [`super::Contiguous::read_many`] and the variable journal's offsets
     /// reads; the callers record the batch-read metrics, so routing them through `read_many`
     /// would count every batch twice.
-    pub(super) async fn read_many_inner(
+    pub(super) async fn read_many_inner<T: Read<Cfg = ()>>(
         &self,
         positions: &[impl Borrow<u64> + Sync],
-    ) -> Result<Vec<A>, Error> {
+    ) -> Result<Vec<T>, Error> {
         if positions.is_empty() {
             return Ok(Vec::new());
         }
@@ -2001,7 +2013,7 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
         }
 
         // Sorted positions split into maximal runs that share one blob.
-        let mut result: Vec<A> = Vec::with_capacity(positions.len());
+        let mut result: Vec<T> = Vec::with_capacity(positions.len());
         let mut buf = vec![0u8; positions.len() * A::SIZE];
 
         // The buffer is pre-sized for every position, so each group can own a disjoint slice and
@@ -2046,7 +2058,7 @@ impl<'a, E: Context, A: CodecFixedShared> Reader<'a, E, A> {
         let bytes = Bytes::from(buf);
         let mut items = Viewing::new(&bytes);
         for _ in positions {
-            result.push(A::decode(items.split_to(A::SIZE)).map_err(Error::Codec)?);
+            result.push(T::decode(items.split_to(A::SIZE)).map_err(Error::Codec)?);
         }
 
         self.metrics.cache_hits.inc_by(hits);
@@ -2191,12 +2203,15 @@ impl<'a, E: Context, A: CodecFixedShared> Contiguous for Reader<'a, E, A> {
     }
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
-        if positions.is_empty() {
-            return Ok(Vec::new());
-        }
-        let _timer = self.metrics.read_many_timer();
-        self.metrics.read_many_calls.inc();
-        self.read_many_inner(positions).await
+        self.read_many_as(positions).await
+    }
+
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, Error> {
+        let items = self.read_many_as::<Payload>(positions).await?;
+        Ok(items.into_iter().map(|item| item.0).collect())
     }
 
     fn try_read_sync(&self, pos: u64) -> Option<A> {
@@ -2237,6 +2252,13 @@ impl<E: Context, A: CodecFixedShared> Contiguous for Journal<E, A> {
 
     async fn read_many(&self, positions: &[impl Borrow<u64> + Sync]) -> Result<Vec<A>, Error> {
         self.0.reader().read_many(positions).await
+    }
+
+    async fn read_many_encoded(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+    ) -> Result<Vec<Bytes>, Error> {
+        self.0.reader().read_many_encoded(positions).await
     }
 
     fn try_read_sync(&self, pos: u64) -> Option<A> {
@@ -4851,6 +4873,15 @@ mod tests {
                     assert_eq!(decoded, invalid, "invalid item {invalid}");
                     assert!(stream.next().await.is_none());
                 }
+
+                // Sparse reads return the original bytes even across the invalid item.
+                let items = journal
+                    .read_many_encoded(&[0, invalid, ITEMS - 1])
+                    .await
+                    .unwrap();
+                assert_eq!(items[0].as_ref(), &[0, 1, 0]);
+                assert_eq!(items[1].as_ref(), &[0, 2, 0]);
+                assert_eq!(items[2], items[0]);
 
                 // Encoded replay reaches the invalid bytes and stops on the visitor's error.
                 let mut next = 0;
