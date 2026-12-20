@@ -159,6 +159,7 @@ enum Priority {
 }
 
 type Reservation<S> = MaybeDone<BoxFuture<'static, Result<Arc<Generic<S>>, SchemeError>>>;
+type ReadySigner<S> = (TaskPermit, Arc<Generic<S>>);
 
 struct Waiting<S: Scheme, D: Digest> {
     job: SigningJob<S, D>,
@@ -173,7 +174,7 @@ impl<S: Scheme, D: Digest> Waiting<S, D> {
         &mut self,
         cx: &mut Context<'_>,
         tasks: &mut TaskReservations,
-    ) -> Poll<Result<(TaskPermit, Arc<Generic<S>>), Fatal>> {
+    ) -> Poll<Result<ReadySigner<S>, Fatal>> {
         ready!(self.keys.poll_unpin(cx));
         let scheme = Pin::new(&mut self.keys)
             .output_mut()
@@ -243,6 +244,7 @@ impl<T: VoterTypes> CryptoExecutor<T> {
             span,
         };
         let count = job.requests.len();
+        debug_assert!(count > 0, "a signing effect must contain a request");
         if !self.scheme.ordinary().is_stateful() {
             let permit = tasks.reserve_units(TaskClass::LocalSigning, count)?;
             self.submit_signing(permit, Arc::clone(&self.scheme), job, root);

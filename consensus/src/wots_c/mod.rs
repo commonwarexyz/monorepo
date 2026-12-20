@@ -15,6 +15,8 @@
 //! new [`Registration`] at an epoch boundary. Once a [`Catalog`] is built from
 //! the registrations, [`Actor`] and [`Mailbox`] infer the remaining types.
 //!
+//! For example, select SHA-256 with W512 explicitly for both protocols.
+//!
 //! ```
 //! use commonware_consensus::{multimmit, simplex, wots_c::Initial};
 //! use commonware_cryptography_wots_c::{
@@ -65,15 +67,17 @@
 //! worker scratch. Recovery rebuilds only the current subtree before resuming
 //! signing and reconstructs remaining pages in the background.
 //!
-//! Every installed forest retains its root list in memory through epoch
-//! retirement for synchronous verification. Each committee
-//! member (and the shared pool for non-member archives) can spend one
-//! [`Config::burst`] per [`Config::interval`] in addition to local publications
-//! and explicit [`Mailbox::install`] imports. Restarting the actor resets
-//! these admission windows. Size [`Config::lease`] for a
-//! typical burst and [`Config::control_reserve`] to keep view traffic moving
-//! while the next forest prepares. Sustained throughput requires background
-//! preparation to outrun signing demand.
+//! The catalog keeps installed manifests in memory and on disk through epoch
+//! retirement. With `n` members, remote discovery can add up to
+//! `(n + 1) * burst` manifests per interval. The extra budget covers all
+//! non-member suppliers. Multiply by the number of windows and the manifest
+//! size to budget for encoded data. Restarts open fresh windows. Account for
+//! local publications, explicit imports and index overhead separately.
+//!
+//! Each restart skips up to one [lease](Config::lease) of unused slots and
+//! discards any prepared standby. Near exhaustion, data signing may wait for
+//! a complete forest build. Size [`Config::control_reserve`] for view traffic
+//! during preparation. Sustained signing requires preparation to keep up.
 //!
 //! # Trust and custody
 //!

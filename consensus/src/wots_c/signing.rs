@@ -309,6 +309,8 @@ pub struct Session<P: PublicKey, E: EpochConfig, V: Variant = super::DefaultVari
     pub(super) issuer: Arc<Issuer<E, V>>,
 }
 
+type PreparedForest<E, V> = (Initial<E, V>, Manifest<E, V>);
+
 pub(super) struct Writer<C: Context, E: EpochConfig, V: Variant> {
     state: Metadata<C, Unit, Private<E, V>>,
     cursor: Cursor,
@@ -325,7 +327,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         &self,
         context: C,
         strategy: impl Strategy,
-    ) -> Handle<Result<(Initial<E, V>, Manifest<E, V>), Error>> {
+    ) -> Handle<Result<PreparedForest<E, V>, Error>> {
         let issuer = Arc::clone(&self.issuer);
         let progress = self.progress.clone();
         let authority = self.authority.clone();
@@ -542,8 +544,7 @@ impl<C: Context + Spawner + CryptoRng, E: EpochConfig, V: Variant> Writer<C, E, 
         Ok(self)
     }
 
-    /// Runs lease extension, background page reconstruction and rollover
-    /// independently of the public manifest network actor.
+    /// Extend leases while the builder prepares and publishes the next forest.
     pub(super) async fn run(
         mut self,
         context: C,
