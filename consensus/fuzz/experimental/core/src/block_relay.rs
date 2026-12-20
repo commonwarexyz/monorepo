@@ -717,7 +717,9 @@ pub fn mock_block_view(contents: &Bytes) -> Option<View> {
     mock_block_round(contents).map(|round| round.view())
 }
 
-pub(crate) fn mock_block(round: Round, parent: Sha256Digest, nonce: u64) -> (Sha256Digest, Bytes) {
+/// The payload and contents of the mock block at `round` whose contents name
+/// `parent` and carry `nonce`, as the fuzz application proposes it.
+pub fn mock_block(round: Round, parent: Sha256Digest, nonce: u64) -> (Sha256Digest, Bytes) {
     let contents = (round, parent, nonce).encode();
     let payload = Sha256::hash(&[&contents]);
     (payload, contents)

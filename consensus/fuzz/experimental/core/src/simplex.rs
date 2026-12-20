@@ -1,6 +1,6 @@
-#[cfg(any(feature = "mocks", test))]
-use crate::N4F1C3;
 use crate::{BYZANTINE_IDX, Configuration};
+#[cfg(any(feature = "mocks", test))]
+use crate::{N4F1C3, N7F1C6, N7F2C5};
 #[cfg(any(feature = "mocks", test))]
 use crate::{attributable_mock, simplex_certificate_mock as cert_mock};
 use commonware_codec::Read;
@@ -216,7 +216,11 @@ impl Simplex for SimplexCertificateMock {
     }
 
     fn audit_rejection_view(configuration: Configuration) -> Option<View> {
-        (configuration == N4F1C3).then(|| View::new(3))
+        // Round robin elects participant (EPOCH + view) % n at term length 1:
+        // view 3 elects participant 0 for both n = 4 and n = 7.
+        [N4F1C3, N7F2C5, N7F1C6]
+            .contains(&configuration)
+            .then(|| View::new(3))
     }
 }
 
@@ -244,7 +248,11 @@ impl Simplex for SimplexCertificateMockAttributable {
     }
 
     fn audit_rejection_view(configuration: Configuration) -> Option<View> {
-        (configuration == N4F1C3).then(|| View::new(3))
+        // Round robin elects participant (EPOCH + view) % n at term length 1:
+        // view 3 elects participant 0 for both n = 4 and n = 7.
+        [N4F1C3, N7F2C5, N7F1C6]
+            .contains(&configuration)
+            .then(|| View::new(3))
     }
 }
 
@@ -778,6 +786,46 @@ mod tests {
             assert!(!result(5));
             assert!(result(6));
         }
+    }
+
+    /// The rejection view of the round-robin instantiations is led by the
+    /// first faulty participant in every configuration that samples it, n = 4
+    /// and n = 7 alike, and no other configuration samples one.
+    #[test]
+    fn n7_audit_rejection_view_selects_byzantine_leader() {
+        fn leader_of<P: Simplex>(configuration: Configuration, view: View) -> usize {
+            use commonware_consensus::simplex::elector::Mode as _;
+            use commonware_runtime::Runner as _;
+
+            let participants = deterministic::Runner::seeded(0).start(|mut context| async move {
+                P::setup(&mut context, b"rejection-view", configuration.n).0
+            });
+            let participants = participants
+                .into_iter()
+                .try_collect::<Set<_>>()
+                .expect("public keys are unique");
+            let input =
+                <<P::Elector as ElectorConfig<P::Scheme>>::Elector as Elector<P::Scheme>>::Mode::input(
+                    None,
+                );
+            P::elector(TermLength::ONE, ViewDelta::zero())
+                .build(&participants)
+                .elect(Round::new(Epoch::new(crate::EPOCH), view), input)
+                .get() as usize
+        }
+        fn check<P: Simplex>() {
+            for configuration in [N4F1C3, N7F2C5, N7F1C6] {
+                let view = P::audit_rejection_view(configuration)
+                    .expect("a configuration with a Byzantine participant samples a view");
+                assert_eq!(view, View::new(3));
+                assert_eq!(leader_of::<P>(configuration, view), BYZANTINE_IDX);
+            }
+            for configuration in [crate::N4F0C4, crate::N4F3C1, crate::N7F0C7, crate::N7F5C2] {
+                assert_eq!(P::audit_rejection_view(configuration), None);
+            }
+        }
+        check::<SimplexCertificateMock>();
+        check::<SimplexCertificateMockAttributable>();
     }
 
     #[test]

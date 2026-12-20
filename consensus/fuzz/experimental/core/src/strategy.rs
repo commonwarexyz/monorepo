@@ -155,7 +155,7 @@ fn sample_fault_views(count: u64, min_view: u64, max_view: u64, rng: &mut impl R
 /// Uniform sampler over the 14 non-trivial set partitions of `{0, 1, 2, 3}`.
 /// Index 0 (the trivial single-block partition) is excluded because it equals
 /// fully-connected and would be a no-op fault.
-fn sample_network_fault(rng: &mut impl Rng) -> SetPartition {
+pub(crate) fn sample_network_fault(rng: &mut impl Rng) -> SetPartition {
     let idx = rng.random_range(1..15);
     SetPartition::n4(idx)
 }

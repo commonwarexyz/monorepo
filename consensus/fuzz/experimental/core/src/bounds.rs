@@ -145,4 +145,21 @@ mod tests {
         assert!(!Configuration::new(4, 1, 2).is_valid());
         assert!(!Configuration::new(4, 1, 4).is_valid());
     }
+
+    #[test]
+    fn n7_configuration_presets_match_bft_bounds() {
+        use crate::{N7F0C7, N7F1C6, N7F2C5, N7F5C2};
+
+        assert_eq!(quorum(7), 5);
+        assert_eq!(max_faults(7), 2);
+        for configuration in [N7F2C5, N7F1C6, N7F0C7, N7F5C2] {
+            assert_eq!(configuration.n, 7);
+            assert_eq!(configuration.faults + configuration.correct, 7);
+        }
+        assert!(N7F2C5.is_valid() && N7F2C5.can_finalize());
+        assert!(N7F1C6.is_valid() && N7F1C6.can_finalize());
+        assert!(N7F0C7.is_valid() && N7F0C7.can_finalize());
+        assert!(!N7F5C2.is_valid());
+        assert!(!N7F5C2.can_finalize());
+    }
 }

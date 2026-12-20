@@ -9,12 +9,14 @@ pub mod compound;
 pub mod evidence;
 #[cfg(any(feature = "mocks", test))]
 pub mod flood;
+pub mod floor;
 pub mod ghost;
 pub mod gray;
 pub mod happens_before;
 pub mod invariants;
 pub mod knobs;
 pub(crate) mod mallory;
+pub mod n7;
 #[cfg(any(feature = "mocks", test))]
 pub mod proposal_switch;
 pub mod rollback;
@@ -45,7 +47,7 @@ use commonware_consensus_fuzz_core::{
     network::{
         FinalizationOmissionChannel, FinalizationOmissionReceiver, NotarizeOmissionReceiver,
     },
-    network_faults, print_fuzz_input,
+    network_faults_for, print_fuzz_input,
     progress::{self, HealMode, Phase, TargetPolicy, Watch},
     run_twins_with_backend_and_hook, scheduled_partition, setup_baseline_network,
     setup_degraded_network, setup_network, simplex,
@@ -78,7 +80,9 @@ use commonware_utils::{
     Array, FuzzRng, NZDuration, NZUsize, NonZeroDuration, SystemTimeExt as _, probability,
     sequence::U64, sync::Once,
 };
+pub use floor::{FloorFuzzInput, FloorMode, fuzz_floor_audit};
 use futures::future::join_all;
+pub use n7::{N7FuzzInput, fuzz_n7_audit};
 use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -1378,9 +1382,12 @@ async fn standard_network<P: simplex::Simplex>(
     trusted: bool,
 ) -> StandardNetwork<P> {
     if matches!(input.partition, Partition::Adaptive(_)) {
-        input.partition = Partition::Adaptive(network_faults(
+        // A four-node run draws its schedule with `network_faults`; a larger
+        // one gets partitions of all its nodes on the same views.
+        input.partition = Partition::Adaptive(network_faults_for(
             input.strategy,
             input.required_containers,
+            input.configuration.n as usize,
             context,
         ));
     }
@@ -5208,7 +5215,7 @@ mod tests {
 
     /// Runs `run` with every lead-in waiting for `blocks` finalized views; the
     /// earlier setting comes back when `run` returns or unwinds.
-    fn with_lead_in<R>(blocks: u64, run: impl FnOnce() -> R) -> R {
+    pub(super) fn with_lead_in<R>(blocks: u64, run: impl FnOnce() -> R) -> R {
         struct Restore(Option<u64>);
         impl Drop for Restore {
             fn drop(&mut self) {
@@ -5217,6 +5224,22 @@ mod tests {
         }
         let _restore = Restore(LEAD_IN.replace(Some(blocks)));
         run()
+    }
+
+    /// The panic message of `run` with the planted fault `flag` set during it.
+    pub(super) fn failure(
+        flag: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+        run: impl FnOnce(),
+    ) -> String {
+        flag.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+        flag.set(false);
+        let payload = result.expect_err("a planted run must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
     }
 
     /// A reporter standing in for an engine's: the finalized view of its node,

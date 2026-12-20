@@ -1,0 +1,1431 @@
+//! The finalized-floor audited Simplex profile: [`FloorFuzzInput`],
+//! [`FloorMode`] and [`fuzz_floor_audit`].
+//!
+//! Every other Standard driver starts its engines from the epoch genesis. Here
+//! honest engines start from a finalized floor (`Floor::Finalized`) in one of
+//! two ways ([`FloorMode`]): a late joiner that starts from a finalization the
+//! rest of the cluster produced, and may restart over its journal with the
+//! lower genesis floor, or a whole cluster that starts cold from a floor built
+//! before the run. The run is checked by the audited Standard oracles, made
+//! floor-aware where a pre-built floor has no history in the run
+//! ([`invariants::check_with_floor`]), and by the floor invariants
+//! ([`invariants::check_floor_invariants`]).
+
+use crate::{
+    CLOG_DRAIN_BOUND, FuzzInput, NO_PROGRESS, SIMPLEX_GST_MAX, StandardNetwork,
+    check_honest_blocks, check_state_bounds, connected_window, end_fault_phase, fault_schedule,
+    invariants::{self, FloorAnchor},
+    join_finalizers,
+    mallory::lifecycle,
+    n7::{pick, pick_delivery, pick_strategy},
+    post_gst_window, spawn_disrupter_with_relay, spawn_finalizers, standard_network,
+    standard_phase, start_fault_phase, with_fault_summary,
+};
+use arbitrary::{Arbitrary, Unstructured};
+use commonware_consensus::{
+    Monitor,
+    simplex::{
+        Floor,
+        mocks::application,
+        types::{Finalization, Finalize, Proposal},
+    },
+    types::{Epoch, Round, TermLength, View, ViewDelta},
+};
+use commonware_consensus_fuzz_core::{
+    BlockFilterChoice, CertifyChoice, Configuration, EPOCH, EngineSettings, FUZZ_LOG_ENV,
+    HANDOFF_DECISIONS, MAX_RAW_BYTES, MAX_TERM_LENGTH, MIN_TERM_LENGTH, ManagedValidator, Mode,
+    N4F0C4, N4F1C3, N7F1C6, N7F2C5, NAMESPACE, PublicKeyOf, ReporterWiring, block_relay,
+    bounded_fuzz_runtime_config, build_filtered_validator_with_floor, genesis_floor,
+    journaled_votes, print_fuzz_input,
+    progress::{self, HealMode, Phase},
+    sample_optimistic_views, simplex, start_disrupter_with_epoch_relay_and_tag, state_bounds,
+    utils::{self, Partition, SetPartition},
+};
+use commonware_cryptography::{Sha256, sha256::Digest as Sha256Digest};
+use commonware_macros::select;
+use commonware_p2p::simulated::Oracle;
+use commonware_parallel::Sequential;
+use commonware_runtime::{Clock, Runner, Supervisor as _, deterministic};
+use commonware_utils::{FuzzRng, NZU32, TestRng, non_empty};
+use std::{
+    collections::HashSet,
+    panic,
+    time::{Duration, SystemTime},
+};
+
+/// How the honest engines of a floor run start ([`FloorFuzzInput::mode`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorMode {
+    /// Every node but the last starts from the genesis floor (the faulty ones
+    /// as Byzantine participants) and finalizes up to the floor view; the last,
+    /// honest node then joins from the lowest finalization at or above that
+    /// view. With `restart_lower_floor` the joiner is later crashed and
+    /// restarted over its journal with the genesis floor, which must not take
+    /// it below the finalized floor.
+    LateJoiner {
+        /// Whether the joiner restarts with the genesis floor.
+        restart_lower_floor: bool,
+    },
+    /// Every honest engine starts from one finalization built before the run
+    /// ([`build_bootstrap_floor`]) and signed by a quorum of honest keys.
+    ClusterBootstrap,
+}
+
+/// The most views a late joiner's floor view lies above genesis.
+pub const LATE_JOINER_MAX_FLOOR: u64 = 6;
+
+/// The most views a cluster bootstrap's floor view lies above genesis.
+pub const BOOTSTRAP_MAX_FLOOR: u64 = 12;
+
+/// The most containers above the floor every honest node must finalize.
+pub const MAX_REQUIRED_ABOVE_FLOOR: u64 = 10;
+
+/// How long a late joiner that restarts may take to finalize past its floor
+/// before it is crashed anyway.
+pub const RESTART_WAIT: Duration = Duration::from_secs(10);
+
+/// How long before GST a restarting late joiner is crashed at the latest. A
+/// restart takes a few milliseconds of simulated time and a fault phase lasts a
+/// second or more, so the restart ends inside the fault phase.
+pub const RESTART_MARGIN: Duration = Duration::from_millis(500);
+
+/// The prefix of the harness failure of a late joiner whose restart ended after
+/// the network heal.
+pub const RESTART_AFTER_HEAL: &str = "floor harness: the late joiner restarted after the heal";
+
+/// A finalized-floor audited Simplex input.
+///
+/// `base` carries the run shape the audited Standard driver reads (term
+/// length, lookahead, handoff, partition, strategy, mailbox size, forwarding,
+/// degraded links, reporter wiring, tapes) with the floor run's configuration
+/// and `required_containers = floor_view + required_above_floor`; the floor
+/// run always certifies and never withholds a block.
+///
+/// Decoding picks the mode first (25% a late joiner that keeps running, 25% one
+/// that restarts with the genesis floor, 50% a cluster bootstrap), then the
+/// configuration: 70% `N4F0C4` and 30% `N7F1C6` for a late joiner, whose
+/// genesis nodes are then an honest quorum on their own; 60% `N4F1C3`, 20%
+/// `N4F0C4` and 20% `N7F2C5` for a cluster bootstrap. Every selector falls back
+/// to its first arm once the bytes run out.
+#[derive(Debug, Clone)]
+pub struct FloorFuzzInput {
+    /// How the honest engines start.
+    pub mode: FloorMode,
+    /// The view the floor is taken at: 1 to [`LATE_JOINER_MAX_FLOOR`] for a
+    /// late joiner (which takes the lowest finalization at or above it), 1 to
+    /// [`BOOTSTRAP_MAX_FLOOR`] for a cluster bootstrap.
+    pub floor_view: View,
+    /// Picks the parent view of a cluster bootstrap's floor at a term start:
+    /// `floor_view - 1 - delta % floor_view`. A floor inside a term always has
+    /// parent `floor_view - 1`.
+    pub bootstrap_parent_delta: u8,
+    /// How many views above the floor every honest node must finalize, 1 to
+    /// [`MAX_REQUIRED_ABOVE_FLOOR`].
+    pub required_above_floor: u64,
+    /// The rest of the run, as the audited Standard driver reads it.
+    pub base: FuzzInput,
+}
+
+impl Arbitrary<'_> for FloorFuzzInput {
+    fn arbitrary(u: &mut Unstructured<'_>) -> arbitrary::Result<Self> {
+        decode(u)
+    }
+}
+
+fn decode(u: &mut Unstructured<'_>) -> arbitrary::Result<FloorFuzzInput> {
+    // Runtime entropy peeked before any draw.
+    let tape = u
+        .peek_bytes(u.len().min(MAX_RAW_BYTES))
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+
+    let mode = pick(
+        u,
+        [
+            (
+                25,
+                FloorMode::LateJoiner {
+                    restart_lower_floor: false,
+                },
+            ),
+            (
+                25,
+                FloorMode::LateJoiner {
+                    restart_lower_floor: true,
+                },
+            ),
+            (50, FloorMode::ClusterBootstrap),
+        ],
+    )?;
+    let max_floor = match mode {
+        FloorMode::LateJoiner { .. } => LATE_JOINER_MAX_FLOOR,
+        FloorMode::ClusterBootstrap => BOOTSTRAP_MAX_FLOOR,
+    };
+    let floor_view = View::new(u.int_in_range(1..=max_floor)?);
+    let bootstrap_parent_delta = u8::arbitrary(u)?;
+    let required_above_floor = u.int_in_range(1..=MAX_REQUIRED_ABOVE_FLOOR)?;
+    let configuration: Configuration = match mode {
+        FloorMode::LateJoiner { .. } => pick(u, [(70, N4F0C4), (30, N7F1C6)])?,
+        FloorMode::ClusterBootstrap => pick(u, [(60, N4F1C3), (20, N4F0C4), (20, N7F2C5)])?,
+    };
+    let required_containers = floor_view.get() + required_above_floor;
+
+    let term_length = TermLength::new(NZU32!(u.int_in_range(MIN_TERM_LENGTH..=MAX_TERM_LENGTH)?));
+    let optimistic_views = ViewDelta::new(sample_optimistic_views(u, term_length)?);
+    let handoff = *u.choose(&HANDOFF_DECISIONS)?;
+
+    // The static partition's seed is drawn for every input, so the bytes after
+    // it keep their position whichever arm is picked.
+    let static_seed = u64::arbitrary(u)?;
+    let static_partition = SetPartition::sample_nontrivial(
+        configuration.n as usize,
+        &mut FuzzRng::new(static_seed.to_le_bytes().to_vec()),
+    );
+    let partition = pick(
+        u,
+        [
+            (30, Partition::Connected),
+            (20, Partition::Static(static_partition)),
+            (50, Partition::Adaptive(Vec::new())),
+        ],
+    )?;
+    let degraded = pick(u, [(99, false), (1, true)])?;
+    let degraded_network = degraded && partition == Partition::Connected;
+
+    let (strategy, _) = pick_strategy(u, required_containers)?;
+    let (mailbox_size, forwarding) = pick_delivery(u)?;
+    let reporting = ReporterWiring::arbitrary(u)?;
+    let remaining = u.len().min(MAX_RAW_BYTES);
+    let raw_bytes = u.bytes(remaining)?.to_vec();
+
+    Ok(FloorFuzzInput {
+        mode,
+        floor_view,
+        bootstrap_parent_delta,
+        required_above_floor,
+        base: FuzzInput {
+            required_containers,
+            term_length,
+            optimistic_views,
+            slow_certifiers: false,
+            handoff,
+            degraded_network,
+            configuration,
+            partition,
+            strategy,
+            mailbox_size,
+            forwarding,
+            certify: CertifyChoice::Always,
+            block_filter: BlockFilterChoice::None,
+            reporting,
+            tape,
+            raw_bytes,
+        },
+    })
+}
+
+/// The parent view of a cluster bootstrap's floor at `floor_view` (see
+/// [`FloorFuzzInput::bootstrap_parent_delta`]): `floor_view - 1` inside a
+/// term, where a proposal always extends the preceding view, and at a term
+/// start `floor_view - 1 - delta % floor_view`, a parent whose skipped views
+/// the cluster nullified before the floor.
+pub fn bootstrap_parent(floor_view: View, term_length: TermLength, delta: u8) -> View {
+    let view = floor_view.get();
+    assert!(view >= 1, "a finalized floor lies above genesis");
+    let term_start = (view - 1) / term_length.get() * term_length.get() + 1;
+    if view != term_start {
+        return View::new(view - 1);
+    }
+    View::new(view - 1 - u64::from(delta) % view)
+}
+
+/// A finalization of the mock block at round (`epoch`, `floor_view`) whose
+/// parent view is `parent` and whose contents carry `nonce`, signed with the
+/// schemes of `signers` (indices into `schemes`, a quorum of honest ones).
+///
+/// # Panics
+///
+/// Panics if `parent` is not below `floor_view`, or if the signers do not
+/// assemble a certificate that verifies.
+pub fn build_bootstrap_floor<P: simplex::Simplex>(
+    schemes: &[P::Scheme],
+    epoch: Epoch,
+    floor_view: View,
+    parent: View,
+    nonce: u64,
+    signers: impl IntoIterator<Item = usize>,
+) -> Finalization<P::Scheme, Sha256Digest> {
+    assert!(parent < floor_view, "the floor's parent precedes it");
+    let round = Round::new(epoch, floor_view);
+    let (payload, _) = block_relay::mock_block(round, application::genesis::<Sha256>(epoch), nonce);
+    let proposal = Proposal::new(round, parent, payload);
+    let votes: Vec<_> = signers
+        .into_iter()
+        .map(|signer| {
+            Finalize::sign(&schemes[signer], proposal.clone()).expect("an honest scheme signs")
+        })
+        .collect();
+    let finalization =
+        Finalization::from_finalizes(&schemes[0], non_empty![@votes.iter()], &Sequential)
+            .expect("a quorum assembles the floor");
+    assert!(
+        finalization.verify(&mut TestRng::new(0), &schemes[0], &Sequential),
+        "the floor verifies"
+    );
+    finalization
+}
+
+/// The recorder of an honest engine of a floor run.
+type Recorder<P> = commonware_consensus_fuzz_core::simplex_audit::RecordingReporter<
+    deterministic::Context,
+    <P as simplex::Simplex>::Scheme,
+    <P as simplex::Simplex>::Elector,
+    Sha256Digest,
+>;
+
+/// Fuzz the audited Standard harness with honest engines that start from a
+/// finalized floor (see [`FloorMode`]).
+pub fn fuzz_floor_audit<P: simplex::Simplex>(input: FloorFuzzInput) {
+    print_floor_input::<P>(&input);
+    let raw_bytes = input.base.raw_bytes.clone();
+    let run_result = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+        with_fault_summary(|| run::<P>(input))
+    }));
+    if let Err(payload) = run_result {
+        println!("Panicked with raw_bytes: {raw_bytes:?}");
+        panic::resume_unwind(payload);
+    }
+}
+
+/// Prints the floor fields and then the base input when the fuzz log is on.
+fn print_floor_input<P: simplex::Simplex>(input: &FloorFuzzInput) {
+    if std::env::var_os(FUZZ_LOG_ENV).is_some() {
+        eprintln!(
+            "consensus fuzz floor: mode={:?} floor_view={} required_above_floor={} bootstrap_parent_delta={} n={} faults={}",
+            input.mode,
+            input.floor_view,
+            input.required_above_floor,
+            input.bootstrap_parent_delta,
+            input.base.configuration.n,
+            input.base.configuration.faults,
+        );
+    }
+    print_fuzz_input::<P>(Mode::Standard, &input.base);
+}
+
+/// How a floor run ended.
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "the auditor state and the floor are for tests")
+)]
+pub(crate) struct FloorRun {
+    /// The runtime's auditor state at the end.
+    pub(crate) auditor: String,
+    /// The view of the floor the floored engines started from.
+    pub(crate) floor: u64,
+}
+
+/// The runtime of a floor run: its tape's randomness and a timeout past the end
+/// of every window the run waits in, so the named failure of a wait always
+/// comes first. A late joiner first waits for its genesis nodes (a
+/// [`connected_window`] of the floor view) and, on a connected run, for a
+/// restart ([`RESTART_WAIT`]); then any fault phase (a lead-in, up to
+/// [`SIMPLEX_GST_MAX`] of faults, inside which a restart ends, and the drain
+/// of a heal) and the progress window.
+fn runtime_config(input: &FloorFuzzInput) -> deterministic::Config {
+    let base = &input.base;
+    let required = base.required_containers + LATE_JOINER_MAX_FLOOR;
+    let prefix = match input.mode {
+        FloorMode::LateJoiner { .. } => connected_window(input.floor_view.get()) + RESTART_WAIT,
+        FloorMode::ClusterBootstrap => Duration::ZERO,
+    };
+    let faults = crate::LEAD_IN_TIMEOUT + SIMPLEX_GST_MAX + CLOG_DRAIN_BOUND;
+    let window = connected_window(required).max(post_gst_window(required));
+    bounded_fuzz_runtime_config(base.runtime_tape(), base.required_containers, 0).with_timeout(
+        Some(prefix + faults + window + progress::DEADLINE_MARGIN * 2),
+    )
+}
+
+/// One floor run, checked by the audited Standard oracles with the floor
+/// extensions.
+fn run<P: simplex::Simplex>(input: FloorFuzzInput) -> FloorRun {
+    let executor = deterministic::Runner::new(runtime_config(&input));
+    executor.start(move |mut context| async move {
+        let FloorFuzzInput {
+            mode,
+            floor_view,
+            bootstrap_parent_delta,
+            required_above_floor,
+            base: mut input,
+        } = input;
+        let started = context.current();
+        let schedule = fault_schedule(&input, false);
+        let StandardNetwork {
+            mut oracle,
+            participants,
+            schemes,
+            mut registrations,
+            baseline,
+            relay,
+            cut,
+            healed,
+        } = standard_network::<P>(&mut context, &mut input, false).await;
+        #[cfg(test)]
+        tests::plant_isolated_joiner(&mut input);
+        let config = input.configuration;
+        let n = config.n as usize;
+        let faults = config.faults as usize;
+        let term_length = P::effective_term_length(input.term_length);
+        let optimistic_views = input.optimistic_views;
+        let (mailbox_size, forwarding, handoff, reporting) = (
+            input.mailbox_size,
+            input.forwarding,
+            input.handoff,
+            input.reporting,
+        );
+        let elector = || P::elector(term_length, optimistic_views);
+
+        // The Byzantine participants. A cluster bootstrap executes no view at
+        // or below its floor, so its Disrupters sample their fault views among
+        // the views above it.
+        let byzantine: HashSet<usize> = (0..faults).collect();
+        for (i, validator) in participants.iter().enumerate().take(faults) {
+            let channels = registrations.remove(validator).expect("registered");
+            let ctx = context
+                .child("validator")
+                .with_attribute("public_key", validator);
+            match mode {
+                FloorMode::ClusterBootstrap => {
+                    let (vote, certificate, resolver) = channels;
+                    start_disrupter_with_epoch_relay_and_tag::<P>(
+                        ctx.child("disrupter"),
+                        schemes[i].clone(),
+                        &input.strategy,
+                        required_above_floor,
+                        Epoch::new(EPOCH),
+                        vote,
+                        certificate,
+                        resolver,
+                        Some(relay.clone()),
+                        None,
+                        floor_view.get(),
+                    );
+                }
+                FloorMode::LateJoiner { .. } => spawn_disrupter_with_relay::<P>(
+                    ctx,
+                    schemes[i].clone(),
+                    &input,
+                    channels,
+                    Some(relay.clone()),
+                ),
+            }
+        }
+
+        // Builds honest engine `i` from `floor` over its own partition.
+        let build = |oracle: &Oracle<PublicKeyOf<P>, deterministic::Context>,
+                     i: usize,
+                     existing: Option<Recorder<P>>,
+                     scheme: P::Scheme,
+                     channels: commonware_consensus_fuzz_core::NetworkChannels<PublicKeyOf<P>>,
+                     floor: Floor<P::Scheme, Sha256Digest>| {
+            let validator = participants[i].clone();
+            let ctx = context
+                .child("validator")
+                .with_attribute("public_key", &validator);
+            let (pending, recovered, resolver) = channels;
+            build_filtered_validator_with_floor::<P, P::Elector, Recorder<P>, _, _, _, _, _, _>(
+                existing,
+                ctx,
+                oracle,
+                &participants,
+                scheme,
+                validator.clone(),
+                elector(),
+                relay.clone(),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                mailbox_size,
+                forwarding,
+                validator.to_string(),
+                pending,
+                recovered,
+                resolver,
+                CertifyChoice::Always,
+                handoff,
+                reporting,
+                floor,
+                EngineSettings::default(),
+            )
+        };
+
+        let mut managed: Vec<ManagedValidator<P, Recorder<P>>> = Vec::new();
+        let mut reporters: Vec<(PublicKeyOf<P>, Recorder<P>)> = Vec::new();
+        let (floor, anchor, joined_at) = match mode {
+            FloorMode::ClusterBootstrap => {
+                let parent = bootstrap_parent(floor_view, term_length, bootstrap_parent_delta);
+                let finalization = build_bootstrap_floor::<P>(
+                    &schemes,
+                    Epoch::new(EPOCH),
+                    floor_view,
+                    parent,
+                    u64::from(bootstrap_parent_delta),
+                    (faults..n)
+                        .take(commonware_consensus_fuzz_core::bounds::quorum(config.n) as usize),
+                );
+                for i in faults..n {
+                    let channels = registrations.remove(&participants[i]).expect("registered");
+                    let validator = build(
+                        &oracle,
+                        i,
+                        None,
+                        schemes[i].clone(),
+                        channels,
+                        Floor::Finalized(finalization.clone()),
+                    );
+                    reporters.push((participants[i].clone(), validator.reporter()));
+                    managed.push(validator);
+                }
+                let anchor = FloorAnchor {
+                    proposal: finalization.proposal.clone(),
+                };
+                (finalization, Some(anchor), started)
+            }
+            FloorMode::LateJoiner { .. } => {
+                // The joiner is offline until its genesis peers finalize the
+                // floor view: its channels are dropped, as a crashed node's.
+                let joiner = n - 1;
+                drop(registrations.remove(&participants[joiner]));
+                for i in faults..joiner {
+                    let channels = registrations.remove(&participants[i]).expect("registered");
+                    let validator = build(
+                        &oracle,
+                        i,
+                        None,
+                        schemes[i].clone(),
+                        channels,
+                        genesis_floor::<P>(),
+                    );
+                    reporters.push((participants[i].clone(), validator.reporter()));
+                    managed.push(validator);
+                }
+                // The genesis nodes are an honest quorum on a connected
+                // network, so they must finalize the floor view.
+                let (finalizers, watches) = spawn_finalizers(
+                    &context,
+                    &participants,
+                    &mut reporters,
+                    floor_view.get(),
+                    None,
+                    None,
+                )
+                .await;
+                join_finalizers(
+                    &context,
+                    &standard_phase(started, None, floor_view.get()),
+                    finalizers,
+                    &watches,
+                    &participants,
+                    &mut reporters,
+                )
+                .await;
+                let finalization = reporters[0]
+                    .1
+                    .inner()
+                    .finalizations
+                    .lock()
+                    .iter()
+                    .filter(|(view, _)| **view >= floor_view)
+                    .min_by_key(|(view, _)| **view)
+                    .map(|(_, (finalization, _))| finalization.clone())
+                    .expect("a node that finalized the floor view retains a finalization there");
+                let channels = utils::register(&context, &mut oracle, &participants[joiner..])
+                    .await
+                    .remove(&participants[joiner])
+                    .expect("registered");
+                let validator = build(
+                    &oracle,
+                    joiner,
+                    None,
+                    schemes[joiner].clone(),
+                    channels,
+                    Floor::Finalized(finalization.clone()),
+                );
+                reporters.push((participants[joiner].clone(), validator.reporter()));
+                managed.push(validator);
+                (finalization, None, context.current())
+            }
+        };
+        let floor_view = floor.proposal.round.view();
+        let required = floor_view.get() + required_above_floor;
+        input.required_containers = input.required_containers.max(required);
+
+        let mut phase = match &schedule {
+            Some(schedule) => {
+                // Every engine starts at or above the floor, so the lead-in
+                // counts its finalized views from there. A cluster bootstrap
+                // always waits for the floor, which its engines report at
+                // startup, so the onset's offset is at least the floor and its
+                // adaptive cut falls above it; a late joiner's genesis nodes
+                // finalized the floor before it joined.
+                let mut schedule = *schedule;
+                if schedule.lead_in_blocks > 0 || mode == FloorMode::ClusterBootstrap {
+                    schedule.lead_in_blocks += floor_view.get();
+                }
+                Some(
+                    start_fault_phase::<P, _>(
+                        &context,
+                        &schedule,
+                        &mut input,
+                        &oracle,
+                        &participants,
+                        &baseline,
+                        cut.as_ref(),
+                        &mut reporters,
+                    )
+                    .await,
+                )
+            }
+            None => None,
+        };
+
+        // The restart runs alongside the end of the fault phase and ends a margin
+        // before GST (`restart_deadline`). A restart is a crash and, like the
+        // crash runs of the unified GST model, a restarting run keeps its fixed
+        // GST: an adaptive cut that ends early does not heal it early, so the
+        // heal comes at GST, after the restart.
+        let restart = matches!(
+            mode,
+            FloorMode::LateJoiner {
+                restart_lower_floor: true
+            }
+        );
+        #[cfg(test)]
+        let follows_heal = !tests::RESTART_IGNORES_HEAL.get();
+        #[cfg(not(test))]
+        let follows_heal = true;
+        if restart
+            && follows_heal
+            && let Some(phase) = phase.as_mut()
+        {
+            phase.early_heal = false;
+        }
+        let gst = phase.as_ref().map(|phase| phase.gst);
+        let mut restart_oracle = oracle.clone();
+        let audited: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
+        let joiner = managed.last_mut().expect("an honest engine runs");
+        let restarting = async {
+            if !restart {
+                return None;
+            }
+            let stop = restart_joiner::<P, _>(
+                &context,
+                &mut restart_oracle,
+                joiner,
+                &audited,
+                floor_view,
+                gst.filter(|_| follows_heal),
+                |oracle, existing, scheme, channels| {
+                    build(
+                        oracle,
+                        n - 1,
+                        Some(existing),
+                        scheme,
+                        channels,
+                        genesis_floor::<P>(),
+                    )
+                },
+            )
+            .await;
+            Some((context.current(), stop))
+        };
+        let healing = async {
+            match phase {
+                Some(phase) => Some(
+                    end_fault_phase(
+                        &context,
+                        phase,
+                        &oracle,
+                        &participants,
+                        &baseline,
+                        &healed,
+                        true,
+                        required,
+                        &mut reporters,
+                    )
+                    .await,
+                ),
+                None => None,
+            }
+        };
+        let (restarted, heal) = futures::join!(restarting, healing);
+        let (restarted_at, stop) = restarted.unzip();
+        if let (Some(restarted_at), Some(heal)) = (restarted_at, &heal) {
+            assert!(
+                restarted_at <= heal.at,
+                "{RESTART_AFTER_HEAL}: {:?} after it, and the heal came {:?} before the scheduled GST",
+                restarted_at.duration_since(heal.at).unwrap_or_default(),
+                gst.and_then(|gst| gst.duration_since(heal.at).ok())
+                    .unwrap_or_default(),
+            );
+        }
+        let restarted = restarted_at.is_some();
+        // The crash is a stop point of the audit checks whose verdict a later
+        // event can reverse, so the joiner's first incarnation is judged too.
+        let stops: Vec<Vec<usize>> = stop
+            .map(|stop| stop.into_iter().map(|len| vec![len]).collect())
+            .unwrap_or_default();
+        let target = heal.as_ref().map_or(required, |heal| heal.target);
+        #[cfg(test)]
+        let target = crate::tests::unreachable_or(target);
+        let (finalizers, watches) = spawn_finalizers(
+            &context,
+            &participants,
+            &mut reporters,
+            target,
+            None,
+            heal.as_ref().map(|heal| heal.views.as_slice()),
+        )
+        .await;
+        let progress = match &heal {
+            Some(_) => standard_phase(started, heal.as_ref(), required),
+            None => Phase {
+                failure: NO_PROGRESS,
+                name: "connected",
+                since: joined_at,
+                window: connected_window(required),
+                mode: HealMode::Progress,
+            },
+        };
+        join_finalizers(
+            &context,
+            &progress,
+            finalizers,
+            &watches,
+            &participants,
+            &mut reporters,
+        )
+        .await;
+
+        // Oracles.
+        let honest: Vec<Recorder<P>> = reporters.iter().map(|(_, r)| r.clone()).collect();
+        let floored: Vec<Recorder<P>> = match mode {
+            FloorMode::ClusterBootstrap => honest.clone(),
+            FloorMode::LateJoiner { .. } => vec![honest.last().expect("the joiner runs").clone()],
+        };
+        let summary = commonware_consensus_fuzz_core::simplex_audit::summaries(&honest);
+        invariants::check_no_invalid_certificates(&honest);
+        if byzantine.is_empty() {
+            invariants::check_no_invalid_reports(&summary);
+        }
+        invariants::check_recorded_vote_invariants_with_floor(
+            &byzantine,
+            elector(),
+            Epoch::new(EPOCH),
+            term_length,
+            input.optimistic_views,
+            input.handoff,
+            &honest,
+            &[],
+            anchor.as_ref(),
+        );
+        invariants::check_with_floor::<P, _, _>(
+            config,
+            term_length,
+            input.optimistic_views,
+            &honest,
+            &stops,
+            anchor.as_ref(),
+        );
+        invariants::check_floor_invariants(
+            &floor.proposal,
+            &floored,
+            &honest,
+            matches!(mode, FloorMode::ClusterBootstrap),
+        );
+        let run = FloorRun {
+            auditor: context.auditor().state(),
+            floor: floor_view.get(),
+        };
+        check_honest_blocks(&oracle, &participants, &byzantine).await;
+        // A restarted engine's gauges belong to its last incarnation and its
+        // log to both, so it is not measured.
+        let whole_run: Vec<_> = reporters
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(restarted && *index == reporters.len() - 1))
+            .map(|(_, (validator, reporter))| {
+                (state_bounds::Node::public_key(validator), reporter.clone())
+            })
+            .collect();
+        check_state_bounds::<P, _>(
+            &context,
+            config,
+            term_length,
+            input.optimistic_views,
+            &whole_run,
+        );
+        run
+    })
+}
+
+/// When a late joiner that restarts is crashed at the latest: [`RESTART_WAIT`]
+/// after `now`, and, when a fault phase with GST `gst` runs, [`RESTART_MARGIN`]
+/// before GST (at once if that has passed), so its restart ends before GST.
+pub fn restart_deadline(now: SystemTime, gst: Option<SystemTime>) -> SystemTime {
+    let wait = now + RESTART_WAIT;
+    match gst {
+        Some(gst) => {
+            let cap = gst
+                .checked_sub(RESTART_MARGIN)
+                .map_or(now, |cap| cap.max(now));
+            wait.min(cap)
+        }
+        None => wait,
+    }
+}
+
+/// Crashes the late joiner `joiner` once it finalized past its floor at
+/// `floor_view`, or at [`restart_deadline`] (with the fault phase's GST
+/// `gst`), and restarts it over its journal
+/// through `rebuild` (with the same recorder, its scheme after a restart and
+/// fresh channels), which starts it from the genesis floor. Before the restart
+/// its journal must hold the floor ([`invariants::check_floor_journal_persisted`])
+/// and everything it reported ([`invariants::check_reported_votes_durable`]),
+/// and must not lose ground ([`ManagedValidator::advance_journal_frontier`]).
+/// Returns the audit-log length of each recorder of `audited` at the crash, a
+/// stop point of [`invariants::check_with_floor`].
+///
+/// The wait (until a view above the floor, at most [`RESTART_WAIT`], and about
+/// half a second or more when a fault phase runs) also lets the voter finish its
+/// startup, which reports the floor before it journals it, so both checks
+/// judge a started engine. Syncs never
+/// suspend in this runner, so a reported artifact is almost always journaled
+/// already and the durability check judges little; the floor check has its
+/// own planted control (a journal removed before the restart).
+async fn restart_joiner<P, F>(
+    context: &deterministic::Context,
+    oracle: &mut Oracle<PublicKeyOf<P>, deterministic::Context>,
+    joiner: &mut ManagedValidator<P, Recorder<P>>,
+    audited: &[Recorder<P>],
+    floor_view: View,
+    gst: Option<SystemTime>,
+    rebuild: F,
+) -> Vec<usize>
+where
+    P: simplex::Simplex,
+    F: FnOnce(
+        &Oracle<PublicKeyOf<P>, deterministic::Context>,
+        Recorder<P>,
+        P::Scheme,
+        commonware_consensus_fuzz_core::NetworkChannels<PublicKeyOf<P>>,
+    ) -> ManagedValidator<P, Recorder<P>>,
+{
+    let mut reporter = joiner.reporter();
+    let (mut latest, mut monitor) = reporter.subscribe().await;
+    let past_floor = async move {
+        while latest <= floor_view {
+            match monitor.recv().await {
+                Some(view) => latest = view,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    };
+    let deadline = restart_deadline(context.current(), gst);
+    select! {
+        _ = past_floor => {},
+        _ = context.sleep_until(deadline) => {},
+    }
+
+    lifecycle::abort_tasks(joiner).await;
+    let stop = audited
+        .iter()
+        .map(|recorder| recorder.audit().len())
+        .collect();
+    #[cfg(test)]
+    tests::wipe_planted_journal(context, joiner.partition()).await;
+    let journaled = journaled_votes::<P>(
+        context
+            .child("durability")
+            .with_attribute("public_key", joiner.validator()),
+        joiner.scheme(),
+        joiner.partition(),
+        u64::from(joiner.generation()),
+    )
+    .await;
+    invariants::check_floor_journal_persisted(joiner.validator(), floor_view, &journaled);
+    invariants::check_reported_votes_durable(
+        joiner.validator(),
+        joiner.reporter().inner(),
+        &journaled,
+    );
+    joiner.advance_journal_frontier(&journaled);
+
+    let validator = joiner.validator().clone();
+    let channels = utils::register(context, oracle, std::slice::from_ref(&validator))
+        .await
+        .remove(&validator)
+        .expect("registered");
+    let scheme = P::restart_scheme(joiner.scheme(), NAMESPACE);
+    let rebuilt = rebuild(oracle, joiner.reporter(), scheme, channels);
+    joiner.adopt(rebuilt);
+    joiner.reporter().set_generation(joiner.generation());
+    stop
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        SimplexCertificateMockAttributable,
+        tests::{PLANT_HONEST_BLOCK, UNREACHABLE, failure, with_lead_in},
+    };
+    use commonware_consensus::{Handoff, simplex::ForwardPolicy};
+    use commonware_consensus_fuzz_core::{
+        DEFAULT_MAILBOX_SIZE, simplex::Simplex as _, strategy::StrategyChoice,
+    };
+    use std::{cell::Cell, num::NonZeroU32};
+
+    type P = SimplexCertificateMockAttributable;
+
+    thread_local! {
+        /// Makes every restart on this thread ignore the heal: the run keeps the
+        /// adaptive cut's early heal and the wait is not capped by GST.
+        pub(super) static RESTART_IGNORES_HEAL: Cell<bool> = const { Cell::new(false) };
+
+        /// Replaces the adaptive schedule of every run on this thread with one
+        /// that isolates the last participant on every view it schedules.
+        static ISOLATED_JOINER: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// With [`ISOLATED_JOINER`] set, replaces the adaptive schedule drawn for
+    /// `input` with one that cuts the last participant (a late joiner) off from
+    /// the others on every view up to its required containers, past which the
+    /// scheduler stops.
+    pub(super) fn plant_isolated_joiner(input: &mut FuzzInput) {
+        if !ISOLATED_JOINER.get() || !matches!(input.partition, Partition::Adaptive(_)) {
+            return;
+        }
+        let n = input.configuration.n as usize;
+        let mut blocks = vec![0; n];
+        blocks[n - 1] = 1;
+        let cut = SetPartition::from_blocks(&blocks);
+        input.partition = Partition::Adaptive(
+            (1..=input.required_containers)
+                .map(|view| (View::new(view), cut))
+                .collect(),
+        );
+    }
+
+    /// Runs `run` with [`ISOLATED_JOINER`] set, then clears it.
+    fn with_isolated_joiner<R>(run: impl FnOnce() -> R) -> R {
+        ISOLATED_JOINER.set(true);
+        let result = panic::catch_unwind(panic::AssertUnwindSafe(run));
+        ISOLATED_JOINER.set(false);
+        result.unwrap_or_else(|payload| panic::resume_unwind(payload))
+    }
+
+    thread_local! {
+        /// Makes the next late-joiner restart on this thread remove the
+        /// joiner's journal before reading it, as a journal that lost the floor.
+        static WIPE_JOURNAL: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Removes the joiner's journal partition before its restart reads it,
+    /// once, when a test planted that ([`WIPE_JOURNAL`]).
+    pub(super) async fn wipe_planted_journal(context: &deterministic::Context, partition: &str) {
+        use commonware_runtime::Storage as _;
+
+        if WIPE_JOURNAL.take() {
+            context
+                .remove(partition, None)
+                .await
+                .expect("the planted wipe removes the journal");
+        }
+    }
+
+    fn decode_bytes(bytes: &[u8]) -> FloorFuzzInput {
+        FloorFuzzInput::arbitrary(&mut Unstructured::new(bytes)).expect("every byte string decodes")
+    }
+
+    /// A hand-built floor input.
+    fn input(
+        mode: FloorMode,
+        configuration: Configuration,
+        floor_view: u64,
+        required_above_floor: u64,
+        partition: Partition,
+    ) -> FloorFuzzInput {
+        FloorFuzzInput {
+            mode,
+            floor_view: View::new(floor_view),
+            bootstrap_parent_delta: 1,
+            required_above_floor,
+            base: FuzzInput {
+                tape: Vec::new(),
+                raw_bytes: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                required_containers: floor_view + required_above_floor,
+                term_length: TermLength::ONE,
+                optimistic_views: ViewDelta::zero(),
+                slow_certifiers: false,
+                handoff: Handoff::Wait,
+                degraded_network: false,
+                configuration,
+                partition,
+                strategy: StrategyChoice::AnyScope,
+                mailbox_size: DEFAULT_MAILBOX_SIZE,
+                forwarding: ForwardPolicy::Disabled,
+                certify: CertifyChoice::Always,
+                block_filter: BlockFilterChoice::None,
+                reporting: ReporterWiring::Solo,
+            },
+        }
+    }
+
+    const JOIN: FloorMode = FloorMode::LateJoiner {
+        restart_lower_floor: false,
+    };
+    const RESTART: FloorMode = FloorMode::LateJoiner {
+        restart_lower_floor: true,
+    };
+
+    #[test]
+    fn short_inputs_decode_to_a_connected_late_joiner() {
+        for bytes in [&[][..], &[0x00][..]] {
+            let input = decode_bytes(bytes);
+            assert_eq!(input.mode, JOIN);
+            assert_eq!(input.floor_view, View::new(1));
+            assert_eq!(input.required_above_floor, 1);
+            assert_eq!(input.base.configuration, N4F0C4);
+            assert_eq!(input.base.partition, Partition::Connected);
+            assert_eq!(input.base.required_containers, 2);
+        }
+    }
+
+    #[test]
+    fn decoded_inputs_stay_in_the_floor_profile() {
+        let mut modes = HashSet::new();
+        for seed in 0..128u8 {
+            let bytes: Vec<u8> = (0..64u8)
+                .map(|i| i.wrapping_mul(89).wrapping_add(seed.wrapping_mul(53)))
+                .collect();
+            let input = decode_bytes(&bytes);
+            assert_eq!(format!("{input:?}"), format!("{:?}", decode_bytes(&bytes)));
+            let floor = input.floor_view.get();
+            match input.mode {
+                FloorMode::LateJoiner { .. } => {
+                    assert!((1..=LATE_JOINER_MAX_FLOOR).contains(&floor));
+                    assert!([N4F0C4, N7F1C6].contains(&input.base.configuration));
+                }
+                FloorMode::ClusterBootstrap => {
+                    assert!((1..=BOOTSTRAP_MAX_FLOOR).contains(&floor));
+                    assert!([N4F1C3, N4F0C4, N7F2C5].contains(&input.base.configuration));
+                }
+            }
+            modes.insert(format!("{:?}", input.mode));
+            assert!((1..=MAX_REQUIRED_ABOVE_FLOOR).contains(&input.required_above_floor));
+            assert_eq!(
+                input.base.required_containers,
+                floor + input.required_above_floor
+            );
+            assert_eq!(input.base.certify, CertifyChoice::Always);
+            assert_eq!(input.base.block_filter, BlockFilterChoice::None);
+            assert!(!input.base.slow_certifiers);
+            if let Partition::Static(partition) = &input.base.partition {
+                assert_eq!(partition.nodes(), input.base.configuration.n as usize);
+                assert!(partition.block_count() >= 2);
+            }
+        }
+        assert_eq!(modes.len(), 3, "{modes:?}");
+    }
+
+    #[test]
+    fn bootstrap_parents_follow_the_term_rule() {
+        let one = TermLength::ONE;
+        let five = TermLength::new(NZU32!(5));
+        // Inside a term the parent is the preceding view.
+        for delta in [0, 1, 7, 255] {
+            assert_eq!(bootstrap_parent(View::new(7), five, delta), View::new(6));
+        }
+        // At a term start the parent skips `delta % floor_view` views.
+        assert_eq!(bootstrap_parent(View::new(6), five, 0), View::new(5));
+        assert_eq!(bootstrap_parent(View::new(6), five, 3), View::new(2));
+        assert_eq!(bootstrap_parent(View::new(6), five, 5), View::new(0));
+        assert_eq!(bootstrap_parent(View::new(6), five, 6), View::new(5));
+        assert_eq!(bootstrap_parent(View::new(1), one, 9), View::new(0));
+        assert_eq!(bootstrap_parent(View::new(4), one, 2), View::new(1));
+    }
+
+    #[test]
+    fn a_bootstrap_floor_verifies_and_carries_the_mock_block() {
+        let (schemes, floor) = deterministic::Runner::seeded(0).start(|mut context| async move {
+            let (_, schemes) = P::setup(&mut context, NAMESPACE, 7);
+            let floor = build_bootstrap_floor::<P>(
+                &schemes,
+                Epoch::new(EPOCH),
+                View::new(4),
+                View::new(3),
+                9,
+                2..7,
+            );
+            (schemes, floor)
+        });
+        assert_eq!(
+            floor.proposal.round,
+            Round::new(Epoch::new(EPOCH), View::new(4))
+        );
+        assert_eq!(floor.proposal.parent, View::new(3));
+        assert!(floor.verify(&mut TestRng::new(1), &schemes[6], &Sequential));
+        // The payload is the mock block the fuzz application would propose
+        // there. The block relay verifies a child by its round and parent
+        // digest only, so a child of the floor needs no parent bytes; the live
+        // bootstrap runs propose and verify such children.
+        let (payload, _) = block_relay::mock_block(
+            floor.proposal.round,
+            application::genesis::<Sha256>(Epoch::new(EPOCH)),
+            9,
+        );
+        assert_eq!(floor.proposal.payload, payload);
+    }
+
+    #[test]
+    fn a_restart_crashes_the_joiner_a_margin_before_gst() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert_eq!(restart_deadline(now, None), now + RESTART_WAIT);
+        for millis in (0..=20_000).step_by(250) {
+            let gst = now + Duration::from_millis(millis);
+            let deadline = restart_deadline(now, Some(gst));
+            assert!(deadline >= now, "{millis}");
+            assert!(deadline <= now + RESTART_WAIT, "{millis}");
+            if gst >= now + RESTART_MARGIN {
+                assert_eq!(
+                    deadline,
+                    (gst - RESTART_MARGIN).min(now + RESTART_WAIT),
+                    "{millis}"
+                );
+            } else {
+                assert_eq!(deadline, now, "{millis}");
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a quorum assembles the floor")]
+    fn a_bootstrap_floor_below_quorum_does_not_assemble() {
+        deterministic::Runner::seeded(0).start(|mut context| async move {
+            let (_, schemes) = P::setup(&mut context, NAMESPACE, 7);
+            build_bootstrap_floor::<P>(
+                &schemes,
+                Epoch::new(EPOCH),
+                View::new(4),
+                View::new(3),
+                0,
+                3..7,
+            );
+        });
+    }
+
+    /// The empty input, the first a fuzzer runs, and two short byte strings,
+    /// decoded and run: a restarting late joiner on `N4F0C4` under a static
+    /// cut and an `N7F2C5` cluster bootstrap under an adaptive one, both with
+    /// the default strategy and a runtime tape. Each decoded shape is asserted
+    /// before its run.
+    #[test]
+    fn decoded_inputs_run_without_a_violation() {
+        let bootstrap: Vec<u8> = (0..56u32).map(|i| (i * 13 + 200) as u8).collect();
+        for (bytes, mode, configuration, kind) in [
+            (&[][..], JOIN, N4F0C4, "connected"),
+            (&[0x5a; 24][..], RESTART, N4F0C4, "static"),
+            (
+                &bootstrap[..],
+                FloorMode::ClusterBootstrap,
+                N7F2C5,
+                "adaptive",
+            ),
+        ] {
+            let input = decode_bytes(bytes);
+            assert_eq!(input.mode, mode, "{bytes:?}");
+            assert_eq!(input.base.configuration, configuration, "{bytes:?}");
+            let decoded = match input.base.partition {
+                Partition::Connected => "connected",
+                Partition::Static(_) => "static",
+                Partition::Adaptive(_) => "adaptive",
+            };
+            assert_eq!(decoded, kind, "{bytes:?}");
+            fuzz_floor_audit::<P>(input);
+        }
+    }
+
+    /// Runs under a cut whose fault phase starts after a lead-in above the
+    /// floor, and a cluster bootstrap whose Byzantine participant draws its
+    /// fault views with `SmallScope` (above the floor).
+    #[test]
+    fn lead_in_floor_smokes_run_without_a_violation() {
+        let cut4 = Partition::Static(SetPartition::n4(5));
+        let cut7 = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 0, 1, 1]));
+        let mut small_scope = input(FloorMode::ClusterBootstrap, N4F1C3, 4, 3, cut4.clone());
+        small_scope.base.strategy = StrategyChoice::SmallScope {
+            fault_rounds: 2,
+            fault_rounds_bound: 7,
+        };
+        with_lead_in(2, || {
+            for input in [
+                input(JOIN, N4F0C4, 2, 2, cut4.clone()),
+                input(RESTART, N7F1C6, 2, 2, cut7),
+                input(FloorMode::ClusterBootstrap, N4F1C3, 3, 2, cut4),
+                input(
+                    FloorMode::ClusterBootstrap,
+                    N7F2C5,
+                    3,
+                    2,
+                    Partition::Adaptive(Vec::new()),
+                ),
+                small_scope,
+            ] {
+                fuzz_floor_audit::<P>(input);
+            }
+        });
+    }
+
+    /// Cluster bootstraps under an adaptive cut with no lead-in: the onset
+    /// still waits for the floor, so the cut's scheduled views lie above it.
+    #[test]
+    fn zero_lead_in_bootstraps_run_without_a_violation() {
+        let small_scope = |configuration, floor_view, above| {
+            let mut input = input(
+                FloorMode::ClusterBootstrap,
+                configuration,
+                floor_view,
+                above,
+                Partition::Adaptive(Vec::new()),
+            );
+            input.base.strategy = StrategyChoice::SmallScope {
+                fault_rounds: 2,
+                fault_rounds_bound: floor_view + above,
+            };
+            input
+        };
+        with_lead_in(0, || {
+            for input in [small_scope(N4F1C3, 6, 3), small_scope(N7F2C5, 8, 2)] {
+                fuzz_floor_audit::<P>(input);
+            }
+        });
+    }
+
+    #[test]
+    fn floor_smokes_run_without_a_violation() {
+        let cut4 = Partition::Static(SetPartition::n4(5));
+        let cut7 = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 0, 1, 1]));
+        for input in [
+            input(JOIN, N4F0C4, 2, 2, Partition::Connected),
+            input(JOIN, N7F1C6, 3, 1, Partition::Adaptive(Vec::new())),
+            input(RESTART, N4F0C4, 3, 2, Partition::Connected),
+            input(RESTART, N7F1C6, 2, 2, cut7.clone()),
+            input(
+                FloorMode::ClusterBootstrap,
+                N4F1C3,
+                5,
+                2,
+                Partition::Connected,
+            ),
+            input(FloorMode::ClusterBootstrap, N4F0C4, 1, 2, cut4),
+            input(FloorMode::ClusterBootstrap, N7F2C5, 4, 2, cut7),
+        ] {
+            with_lead_in(0, || fuzz_floor_audit::<P>(input));
+        }
+        // A bootstrap at a term start whose parent skips views, pipelined.
+        let mut skipping = input(
+            FloorMode::ClusterBootstrap,
+            N4F1C3,
+            6,
+            3,
+            Partition::Connected,
+        );
+        skipping.base.term_length = TermLength::new(NZU32!(5));
+        skipping.base.optimistic_views = ViewDelta::new(2);
+        skipping.base.handoff = Handoff::Vote(());
+        skipping.bootstrap_parent_delta = 3;
+        fuzz_floor_audit::<P>(skipping);
+    }
+
+    /// `input` with terms of `term` views, `lookahead` optimistic views and
+    /// `handoff`.
+    fn with_terms(
+        mut input: FloorFuzzInput,
+        term: u32,
+        lookahead: u64,
+        handoff: Handoff<()>,
+    ) -> FloorFuzzInput {
+        input.base.term_length = TermLength::new(NonZeroU32::new(term).expect("a term has views"));
+        input.base.optimistic_views = ViewDelta::new(lookahead);
+        input.base.handoff = handoff;
+        input
+    }
+
+    /// Floors inside a term, and late joiners, under terms of several views.
+    #[test]
+    fn multi_view_term_floor_smokes_run_without_a_violation() {
+        let cut4 = Partition::Static(SetPartition::n4(5));
+        let cut7 = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 0, 1, 1]));
+        // View 5 lies inside the term of views 4 to 6, so the floor's parent
+        // is view 4.
+        assert_eq!(
+            bootstrap_parent(View::new(5), TermLength::new(NZU32!(3)), 1),
+            View::new(4)
+        );
+        for input in [
+            with_terms(
+                input(
+                    FloorMode::ClusterBootstrap,
+                    N7F2C5,
+                    5,
+                    4,
+                    Partition::Connected,
+                ),
+                3,
+                0,
+                Handoff::Wait,
+            ),
+            with_terms(
+                input(FloorMode::ClusterBootstrap, N7F2C5, 5, 3, cut7.clone()),
+                3,
+                1,
+                Handoff::Stage(()),
+            ),
+            with_terms(
+                input(FloorMode::ClusterBootstrap, N4F1C3, 5, 3, cut4),
+                3,
+                1,
+                Handoff::Stage(()),
+            ),
+            with_terms(
+                input(RESTART, N4F0C4, 4, 3, Partition::Connected),
+                3,
+                0,
+                Handoff::Wait,
+            ),
+            with_terms(
+                input(JOIN, N7F1C6, 5, 2, Partition::Adaptive(Vec::new())),
+                2,
+                1,
+                Handoff::Vote(()),
+            ),
+            with_terms(input(RESTART, N7F1C6, 3, 2, cut7), 2, 0, Handoff::Wait),
+        ] {
+            with_lead_in(0, || fuzz_floor_audit::<P>(input));
+        }
+    }
+
+    #[test]
+    fn floor_runs_repeat() {
+        for input in [
+            input(RESTART, N4F0C4, 2, 2, Partition::Connected),
+            input(
+                FloorMode::ClusterBootstrap,
+                N7F2C5,
+                3,
+                2,
+                Partition::Connected,
+            ),
+        ] {
+            let state = || {
+                let run = run::<P>(input.clone());
+                (run.auditor, run.floor)
+            };
+            assert_eq!(state(), state());
+        }
+    }
+
+    /// A late joiner cut off by an adaptive schedule that ends before GST
+    /// (the genesis nodes are a quorum without it) restarts before the heal.
+    #[test]
+    fn an_isolated_joiner_restarts_before_an_adaptive_heal() {
+        with_lead_in(0, || {
+            with_isolated_joiner(|| {
+                fuzz_floor_audit::<P>(input(
+                    RESTART,
+                    N4F0C4,
+                    2,
+                    1,
+                    Partition::Adaptive(Vec::new()),
+                ))
+            })
+        });
+    }
+
+    /// A restart that ignores the heal fails the harness check: under an
+    /// adaptive cut that heals early, the joiner restarts after the heal.
+    #[test]
+    fn a_restart_after_an_adaptive_heal_fails_the_harness_check() {
+        let message = with_lead_in(0, || {
+            with_isolated_joiner(|| {
+                failure(&RESTART_IGNORES_HEAL, || {
+                    fuzz_floor_audit::<P>(input(
+                        RESTART,
+                        N4F0C4,
+                        2,
+                        1,
+                        Partition::Adaptive(Vec::new()),
+                    ))
+                })
+            })
+        });
+        assert!(message.starts_with(RESTART_AFTER_HEAL), "{message}");
+    }
+
+    /// A restart that ignores the heal fails the harness check: under a static
+    /// cut that isolates the joiner, it restarts after the heal at GST.
+    #[test]
+    fn a_restart_after_a_static_heal_fails_the_harness_check() {
+        let cut = Partition::Static(SetPartition::from_blocks(&[0, 0, 0, 0, 0, 0, 1]));
+        let message = with_lead_in(0, || {
+            failure(&RESTART_IGNORES_HEAL, || {
+                fuzz_floor_audit::<P>(input(RESTART, N7F1C6, 2, 1, cut))
+            })
+        });
+        assert!(message.starts_with(RESTART_AFTER_HEAL), "{message}");
+    }
+
+    /// A late joiner whose journal lost its floor before the restart fails the
+    /// persistence check.
+    #[test]
+    fn a_wiped_journal_fails_the_floor_persistence_check() {
+        let message = failure(&WIPE_JOURNAL, || {
+            fuzz_floor_audit::<P>(input(RESTART, N4F0C4, 2, 1, Partition::Connected))
+        });
+        assert!(
+            message.starts_with(invariants::FLOOR_JOURNAL_PERSISTED),
+            "{message}"
+        );
+    }
+
+    /// A planted block of an honest peer fails a cluster bootstrap with a
+    /// Byzantine participant.
+    #[test]
+    fn an_honest_block_fails_a_floor_run() {
+        let message = failure(&PLANT_HONEST_BLOCK, || {
+            fuzz_floor_audit::<P>(input(
+                FloorMode::ClusterBootstrap,
+                N4F1C3,
+                2,
+                1,
+                Partition::Connected,
+            ))
+        });
+        assert!(message.starts_with(invariants::HONEST_BLOCK), "{message}");
+    }
+
+    /// An unreachable progress target fails a connected floor run within its
+    /// window.
+    #[test]
+    fn an_unreachable_target_fails_a_floor_run() {
+        for mode in [JOIN, FloorMode::ClusterBootstrap] {
+            let message = failure(&UNREACHABLE, || {
+                fuzz_floor_audit::<P>(input(mode, N4F0C4, 2, 1, Partition::Connected))
+            });
+            assert!(
+                message.starts_with("simplex: no progress within"),
+                "{message}"
+            );
+        }
+    }
+}

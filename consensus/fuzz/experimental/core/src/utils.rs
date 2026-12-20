@@ -3,8 +3,10 @@ use commonware_consensus::types::View;
 use commonware_p2p::simulated::{Error, Link, Oracle, Receiver, Sender};
 use commonware_runtime::{Clock, Quota, deterministic};
 use commonware_utils::{Array, NZU32};
+use rand::RngExt as _;
 use std::{
     collections::{BTreeMap, HashMap},
+    fmt,
     time::Duration,
 };
 
@@ -42,12 +44,21 @@ pub enum Action {
     Unlink,
 }
 
-/// A set partition of `{0, 1, 2, 3}` (n = 4) stored as block-id assignments.
-/// Two nodes can communicate iff they share a block id. Replaces the previous
-/// hand-picked `NetworkFault` shapes with a uniform sample over Bell(4) = 15
-/// canonical partitions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SetPartition([u8; 4]);
+/// The most nodes a [`SetPartition`] can hold.
+pub const MAX_PARTITION_NODES: usize = 8;
+
+/// A set partition of `{0, ..., n - 1}` (`n` at most [`MAX_PARTITION_NODES`])
+/// stored as block-id assignments in canonical form: each new block is
+/// numbered sequentially as it first appears. Two nodes can communicate iff
+/// they share a block id. The `n = 4` table [`Self::N4`] lists all Bell(4) = 15
+/// canonical partitions of four nodes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct SetPartition {
+    /// Number of nodes.
+    len: u8,
+    /// Block id of each node; the slots at and above `len` are zero.
+    blocks: [u8; MAX_PARTITION_NODES],
+}
 
 impl SetPartition {
     /// All 15 canonical set partitions of `{0, 1, 2, 3}` in canonical form
@@ -56,35 +67,182 @@ impl SetPartition {
     /// Index 0 is the trivial single-block partition (= fully connected);
     /// index 14 is the all-singleton "Isolated" partition.
     pub const N4: [Self; 15] = [
-        Self([0, 0, 0, 0]), // {{0,1,2,3}}      - trivial / fully connected
-        Self([0, 0, 0, 1]), // {{0,1,2},{3}}
-        Self([0, 0, 1, 0]), // {{0,1,3},{2}}
-        Self([0, 1, 0, 0]), // {{0,2,3},{1}}
-        Self([0, 1, 1, 1]), // {{0},{1,2,3}}
-        Self([0, 0, 1, 1]), // {{0,1},{2,3}}
-        Self([0, 1, 0, 1]), // {{0,2},{1,3}}
-        Self([0, 1, 1, 0]), // {{0,3},{1,2}}
-        Self([0, 0, 1, 2]), // {{0,1},{2},{3}}
-        Self([0, 1, 0, 2]), // {{0,2},{1},{3}}
-        Self([0, 1, 2, 0]), // {{0,3},{1},{2}}
-        Self([0, 1, 1, 2]), // {{0},{1,2},{3}}
-        Self([0, 1, 2, 1]), // {{0},{1,3},{2}}
-        Self([0, 1, 2, 2]), // {{0},{1},{2,3}}
-        Self([0, 1, 2, 3]), // {{0},{1},{2},{3}} - Isolated
+        Self::four([0, 0, 0, 0]), // {{0,1,2,3}}      - trivial / fully connected
+        Self::four([0, 0, 0, 1]), // {{0,1,2},{3}}
+        Self::four([0, 0, 1, 0]), // {{0,1,3},{2}}
+        Self::four([0, 1, 0, 0]), // {{0,2,3},{1}}
+        Self::four([0, 1, 1, 1]), // {{0},{1,2,3}}
+        Self::four([0, 0, 1, 1]), // {{0,1},{2,3}}
+        Self::four([0, 1, 0, 1]), // {{0,2},{1,3}}
+        Self::four([0, 1, 1, 0]), // {{0,3},{1,2}}
+        Self::four([0, 0, 1, 2]), // {{0,1},{2},{3}}
+        Self::four([0, 1, 0, 2]), // {{0,2},{1},{3}}
+        Self::four([0, 1, 2, 0]), // {{0,3},{1},{2}}
+        Self::four([0, 1, 1, 2]), // {{0},{1,2},{3}}
+        Self::four([0, 1, 2, 1]), // {{0},{1,3},{2}}
+        Self::four([0, 1, 2, 2]), // {{0},{1},{2,3}}
+        Self::four([0, 1, 2, 3]), // {{0},{1},{2},{3}} - Isolated
     ];
+
+    /// A four-node partition from canonical block ids.
+    const fn four(blocks: [u8; 4]) -> Self {
+        Self {
+            len: 4,
+            blocks: [blocks[0], blocks[1], blocks[2], blocks[3], 0, 0, 0, 0],
+        }
+    }
 
     /// Returns the canonical partition at index `idx` in `N4`.
     pub const fn n4(idx: usize) -> Self {
         Self::N4[idx]
     }
 
+    /// The partition with block ids `blocks` (node `i` in block `blocks[i]`),
+    /// renumbered into canonical form: the first block to appear is 0, the next
+    /// new one 1, and so on.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `blocks` is empty or holds more than [`MAX_PARTITION_NODES`]
+    /// nodes.
+    pub fn from_blocks(blocks: &[u8]) -> Self {
+        assert!(
+            !blocks.is_empty() && blocks.len() <= MAX_PARTITION_NODES,
+            "a set partition holds 1 to {MAX_PARTITION_NODES} nodes, not {}",
+            blocks.len()
+        );
+        let mut renamed: [Option<u8>; 256] = [None; 256];
+        let mut next = 0u8;
+        let mut canonical = [0u8; MAX_PARTITION_NODES];
+        for (slot, &block) in canonical.iter_mut().zip(blocks) {
+            let id = renamed[usize::from(block)].get_or_insert_with(|| {
+                let id = next;
+                next += 1;
+                id
+            });
+            *slot = *id;
+        }
+        Self {
+            len: blocks.len() as u8,
+            blocks: canonical,
+        }
+    }
+
+    /// The single-block partition of `n` nodes: every pair is connected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is 0 or above [`MAX_PARTITION_NODES`].
+    pub fn connected_all(n: usize) -> Self {
+        Self::from_blocks(&vec![0; n])
+    }
+
+    /// The all-singleton partition of `n` nodes: no pair is connected.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is 0 or above [`MAX_PARTITION_NODES`].
+    pub fn isolated_all(n: usize) -> Self {
+        let ids: Vec<u8> = (0..n).map(|i| i as u8).collect();
+        Self::from_blocks(&ids)
+    }
+
+    /// Number of nodes the partition covers.
+    pub const fn nodes(&self) -> usize {
+        self.len as usize
+    }
+
+    /// The canonical block id of each node, in node order.
+    pub fn blocks(&self) -> &[u8] {
+        &self.blocks[..self.nodes()]
+    }
+
+    /// Number of blocks.
+    pub fn block_count(&self) -> usize {
+        self.blocks()
+            .iter()
+            .max()
+            .map_or(0, |&max| usize::from(max) + 1)
+    }
+
+    /// A partition of `n` nodes with at least two blocks, drawn from `rng`.
+    ///
+    /// For `n = 4` it reads exactly what the strategies' partition draw reads
+    /// and returns one of `N4[1..15]`, so a four-node schedule is unchanged.
+    /// For `n = 7` it picks one of seven block shapes uniformly (5+2 and 6+1
+    /// keep a quorum of 5 on one side, 4+3 leaves no side a quorum, 3+2+2,
+    /// 3+3+1 and 2+2+2+1 split three or four ways, and 7 singletons isolate
+    /// every node) and then assigns the nodes to its blocks in a random order.
+    /// Any other `n` from 2 to [`MAX_PARTITION_NODES`] gets a random block count
+    /// from 2 to `n`, with the first two nodes of a random order in different
+    /// blocks and every other node in a random block.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `n` is below 2 or above [`MAX_PARTITION_NODES`].
+    pub fn sample_nontrivial(n: usize, rng: &mut impl rand::Rng) -> Self {
+        assert!(
+            (2..=MAX_PARTITION_NODES).contains(&n),
+            "a non-trivial set partition needs 2 to {MAX_PARTITION_NODES} nodes, not {n}"
+        );
+        if n == 4 {
+            return Self::n4(rng.random_range(1..15));
+        }
+        let mut order = [0u8; MAX_PARTITION_NODES];
+        for (i, slot) in order.iter_mut().enumerate().take(n) {
+            *slot = i as u8;
+        }
+        for i in (1..n).rev() {
+            order.swap(i, rng.random_range(0..=i));
+        }
+        let mut blocks = [0u8; MAX_PARTITION_NODES];
+        if n == 7 {
+            const SHAPES: [&[u8]; 7] = [
+                &[5, 2],
+                &[6, 1],
+                &[4, 3],
+                &[3, 2, 2],
+                &[3, 3, 1],
+                &[2, 2, 2, 1],
+                &[1, 1, 1, 1, 1, 1, 1],
+            ];
+            let shape = SHAPES[rng.random_range(0..SHAPES.len())];
+            let mut position = 0;
+            for (block, &size) in shape.iter().enumerate() {
+                for &node in &order[position..position + usize::from(size)] {
+                    blocks[usize::from(node)] = block as u8;
+                }
+                position += usize::from(size);
+            }
+        } else {
+            let count = rng.random_range(2..=n) as u8;
+            for (rank, &node) in order[..n].iter().enumerate() {
+                blocks[usize::from(node)] = match rank {
+                    0 => 0,
+                    1 => 1,
+                    _ => rng.random_range(0..count),
+                };
+            }
+        }
+        Self::from_blocks(&blocks[..n])
+    }
+
     /// True iff nodes `i` and `j` are in the same block (and thus permitted
     /// to communicate). Returns false for out-of-range indices.
     pub fn connected(&self, i: usize, j: usize) -> bool {
-        if i >= self.0.len() || j >= self.0.len() {
+        let len = self.nodes();
+        if i >= len || j >= len {
             return false;
         }
-        self.0[i] == self.0[j]
+        self.blocks[i] == self.blocks[j]
+    }
+}
+
+// Prints `SetPartition([0, 0, 1, 2])`: the block ids of the covered nodes only,
+// as a tuple struct of the block array prints them.
+impl fmt::Debug for SetPartition {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SetPartition").field(&self.blocks()).finish()
     }
 }
 
@@ -349,4 +507,162 @@ async fn register_with<P: Array, E: Clock>(
         );
     }
     registrations
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonware_utils::{FuzzRng, TestRng};
+    use std::collections::BTreeSet;
+
+    /// The block ids of each four-node partition of `SetPartition::N4`, by
+    /// index.
+    const N4_BLOCKS: [[u8; 4]; 15] = [
+        [0, 0, 0, 0],
+        [0, 0, 0, 1],
+        [0, 0, 1, 0],
+        [0, 1, 0, 0],
+        [0, 1, 1, 1],
+        [0, 0, 1, 1],
+        [0, 1, 0, 1],
+        [0, 1, 1, 0],
+        [0, 0, 1, 2],
+        [0, 1, 0, 2],
+        [0, 1, 2, 0],
+        [0, 1, 1, 2],
+        [0, 1, 2, 1],
+        [0, 1, 2, 2],
+        [0, 1, 2, 3],
+    ];
+
+    mod tuple_debug {
+        /// A tuple struct of four block ids, for its derived `Debug`.
+        #[derive(Debug)]
+        pub(super) struct SetPartition(
+            #[allow(dead_code, reason = "read by Debug")] pub(super) [u8; 4],
+        );
+    }
+
+    #[test]
+    fn set_partition_n4_matches_its_block_table() {
+        for (idx, blocks) in N4_BLOCKS.iter().enumerate() {
+            let partition = SetPartition::n4(idx);
+            assert_eq!(partition.nodes(), 4);
+            assert_eq!(partition.blocks(), blocks);
+            assert_eq!(partition, SetPartition::from_blocks(blocks));
+            // A four-node partition prints as a tuple struct of its block ids.
+            let tuple = tuple_debug::SetPartition(*blocks);
+            assert_eq!(format!("{partition:?}"), format!("{tuple:?}"));
+            assert_eq!(format!("{partition:#?}"), format!("{tuple:#?}"));
+            for i in 0..6 {
+                for j in 0..6 {
+                    let expected = i < 4 && j < 4 && blocks[i] == blocks[j];
+                    assert_eq!(partition.connected(i, j), expected, "N4[{idx}] ({i}, {j})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn set_partition_from_blocks_canonicalizes_and_bounds() {
+        let partition = SetPartition::from_blocks(&[7, 7, 3, 9, 3, 7, 1]);
+        assert_eq!(partition.blocks(), &[0, 0, 1, 2, 1, 0, 3]);
+        assert_eq!(partition.nodes(), 7);
+        assert_eq!(partition.block_count(), 4);
+        assert_eq!(partition, SetPartition::from_blocks(&[0, 0, 1, 2, 1, 0, 3]));
+        for i in 0..7 {
+            assert!(partition.connected(i, i));
+            assert!(!partition.connected(i, 7));
+            assert!(!partition.connected(7, i));
+            for j in 0..7 {
+                assert_eq!(partition.connected(i, j), partition.connected(j, i));
+                for k in 0..7 {
+                    if partition.connected(i, j) && partition.connected(j, k) {
+                        assert!(partition.connected(i, k));
+                    }
+                }
+            }
+        }
+        assert!(partition.connected(0, 5));
+        assert!(partition.connected(2, 4));
+        assert!(!partition.connected(0, 2));
+        assert!(!partition.connected(3, 6));
+
+        let connected = SetPartition::connected_all(7);
+        assert_eq!(connected.blocks(), &[0; 7]);
+        assert_eq!(connected.block_count(), 1);
+        let isolated = SetPartition::isolated_all(7);
+        assert_eq!(isolated.blocks(), &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(isolated.block_count(), 7);
+        assert_eq!(SetPartition::isolated_all(4), SetPartition::n4(14));
+        assert_eq!(SetPartition::connected_all(4), SetPartition::n4(0));
+        assert_eq!(
+            SetPartition::from_blocks(&[5; MAX_PARTITION_NODES]).nodes(),
+            MAX_PARTITION_NODES
+        );
+        assert!(std::panic::catch_unwind(|| SetPartition::from_blocks(&[])).is_err());
+        assert!(
+            std::panic::catch_unwind(|| SetPartition::from_blocks(&[0; MAX_PARTITION_NODES + 1]))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn sample_nontrivial_n4_reads_as_the_strategy_draw() {
+        for seed in 0..64 {
+            let bytes: Vec<u8> = (0..32u8).map(|i| i.wrapping_mul(31) ^ seed).collect();
+            let mut sampled = FuzzRng::new(bytes.clone());
+            let mut strategy = FuzzRng::new(bytes);
+            let partition = SetPartition::sample_nontrivial(4, &mut sampled);
+            assert_eq!(
+                partition,
+                crate::strategy::sample_network_fault(&mut strategy)
+            );
+            assert_eq!(sampled.random::<u64>(), strategy.random::<u64>());
+        }
+    }
+
+    #[test]
+    fn sample_nontrivial_n7_always_splits_seven_nodes() {
+        let mut shapes = BTreeSet::new();
+        for seed in 0..256 {
+            let mut rng = TestRng::new(seed);
+            let partition = SetPartition::sample_nontrivial(7, &mut rng);
+            assert_eq!(partition.nodes(), 7);
+            assert_eq!(partition, SetPartition::from_blocks(partition.blocks()));
+            assert!(partition.block_count() >= 2, "{partition:?}");
+            let mut sizes = vec![0u8; partition.block_count()];
+            for &block in partition.blocks() {
+                sizes[usize::from(block)] += 1;
+            }
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            shapes.insert(sizes);
+        }
+        let expected: BTreeSet<Vec<u8>> = [
+            vec![5, 2],
+            vec![6, 1],
+            vec![4, 3],
+            vec![3, 2, 2],
+            vec![3, 3, 1],
+            vec![2, 2, 2, 1],
+            vec![1; 7],
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(shapes, expected);
+    }
+
+    #[test]
+    fn sample_nontrivial_splits_every_supported_size() {
+        for n in 2..=MAX_PARTITION_NODES {
+            for seed in 0..32 {
+                let partition = SetPartition::sample_nontrivial(n, &mut TestRng::new(seed));
+                assert_eq!(partition.nodes(), n);
+                assert!(partition.block_count() >= 2, "n = {n}: {partition:?}");
+            }
+            // An exhausted stream still splits.
+            let partition = SetPartition::sample_nontrivial(n, &mut FuzzRng::new(Vec::new()));
+            assert!(partition.block_count() >= 2, "n = {n}: {partition:?}");
+        }
+    }
 }

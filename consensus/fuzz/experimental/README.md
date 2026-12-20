@@ -85,6 +85,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_bls12381_vrf_audit`
 - `exp_simplex_cert_mock`
 - `exp_simplex_cert_mock_attributable_audit`
+- `exp_simplex_cert_mock_attributable_n7_audit`
 - `exp_simplex_cert_mock_attributable_twins_campaign_audit`
 - `exp_simplex_cert_mock_audit`
 - `exp_simplex_cert_mock_audit_notarize_omission`
@@ -96,6 +97,7 @@ cargo +nightly fuzz run --fuzz-dir consensus/fuzz/experimental/simplex exp_simpl
 - `exp_simplex_cert_mock_compound`
 - `exp_simplex_cert_mock_faulty_net`
 - `exp_simplex_cert_mock_flood`
+- `exp_simplex_cert_mock_floor_audit`
 - `exp_simplex_cert_mock_gray_failure`
 - `exp_simplex_cert_mock_harsh`
 - `exp_simplex_cert_mock_hb`
@@ -179,6 +181,11 @@ it exposes mutation-based adversarial behaviors that can be used to test the pro
 
 The test execution continues until the correct nodes successfully produce the target number of blocks,
 if possible in the current configuration, demonstrating the protocol's resilience.
+
+Most targets run four nodes from the epoch genesis. `exp_simplex_cert_mock_attributable_n7_audit`
+runs the audited harness on seven nodes with up to two Byzantine participants, and
+`exp_simplex_cert_mock_floor_audit` starts honest engines from a finalized floor, as a late joiner
+or as a whole cluster; see [the design note](./specs/simplex-n7-and-floor-profiles.md).
 
 ### Invariant Checking
 

@@ -1224,10 +1224,10 @@ enum Inner<P: Array, R> {
     },
 }
 
-/// The senders that share a receiver's capacity: every harness that receives
-/// through this module has a committee of four, on a network that retains one
-/// peer set or more of the same four. Each origin's burst is the capacity over
-/// this count; the receiver's own allowance keeps the total within the
+/// The pacing divisor of a receiver's capacity: four senders, the committee of
+/// most harnesses that receive through this module. Each origin's burst is the
+/// capacity over this count, also in a larger committee (seven nodes), whose
+/// origins share it; the receiver's own allowance keeps the total within the
 /// capacity whatever the count of origins.
 const SENDERS: usize = 4;
 
