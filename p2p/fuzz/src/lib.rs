@@ -32,6 +32,8 @@ use std::{
     time::Duration,
 };
 
+pub mod hosts;
+
 /// Stable identifier for a peer (index in the topology).
 pub type PeerId = u8;
 
@@ -338,7 +340,7 @@ impl NetworkScheme for Discovery {
         let bootstrappers = if peer.id > 0 {
             vec![(
                 peer.topo.peers[0].public_key.clone(),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), peer.topo.base_port).into(),
+                peer.topo.peers[0].address.into(),
                 legacy(&peer.info.signer).suite(&()),
             )]
         } else {

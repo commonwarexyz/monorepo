@@ -55,3 +55,17 @@ path = "fuzz_targets/types.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "lookup_hosts"
+path = "fuzz_targets/lookup_hosts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "discovery_hosts"
+path = "fuzz_targets/discovery_hosts.rs"
+test = false
+doc = false
+bench = false
