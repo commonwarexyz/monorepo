@@ -14,6 +14,7 @@ use crate::{
         any::{
             BITMAP_CHUNK_BYTES,
             batch::PendingRead,
+            operation::UpdateKey,
             read_many_map,
             unordered::{Update, variable::Operation},
         },
@@ -21,7 +22,7 @@ use crate::{
         delete_known_loc,
         floor::{Action, Entry, Limits, Policy, Proportional, Walk},
         metrics::Metrics,
-        operation::{Committable as _, Key, Operation as _},
+        operation::{Committable as _, Key},
         selection_error, update_known_loc, validate_initialization_bound,
         validate_initialization_commit,
         value::{VariableEncoding, VariableValue},
@@ -666,12 +667,13 @@ where
             candidates.sort_unstable_by_key(|(loc, _)| *loc);
             positions.clear();
             positions.extend(candidates.iter().map(|(loc, _)| **loc));
-            let read = self.log.read_many(&positions).await?;
+            let keys = self
+                .log
+                .read_many_as::<UpdateKey<K>>(&positions, |cfg| &cfg.0)
+                .await?;
 
-            // A read update resolves its key when the batch writes that key. A collision sibling
-            // the batch leaves alone is passed over.
-            for ((loc, index), op) in candidates.iter().zip(read) {
-                let key = op.into_key().expect("index operation has key");
+            // Only a full key match resolves a write. Other keys can share the bucket.
+            for ((loc, index), UpdateKey(key)) in candidates.iter().zip(keys) {
                 if diff.contains_key(&key) {
                     resolved.insert(key, *loc);
                     buckets[*index].pending -= 1;
@@ -1771,10 +1773,10 @@ mod test {
         });
     }
 
-    /// Rebuilding the index must leave value decoding to lookups.
+    /// Rebuilding the index and resolving writes both leave value decoding to lookups.
     #[rstest]
     #[test_traced("WARN")]
-    fn test_store_restart_skips_values(
+    fn test_store_restart_and_write_resolution_skip_values(
         #[values(1, 4)] tasks: usize,
         #[values(None, Some(3))] compression: Option<u8>,
     ) {
@@ -1802,6 +1804,12 @@ mod test {
                     CodecError::InvalidLength(64)
                 )))
             ));
+
+            // Hold the floor so only write resolution reads the old updates.
+            let writes = keys.iter().map(|&key| (key, Some(Vec::new()))).collect();
+            let db = db.apply_batch_with(writes, &mut Hold).await.unwrap();
+            assert_eq!(db.active_keys, keys.len());
+            assert_eq!(db.get(&keys[0]).await.unwrap(), Some(Vec::new()));
         });
     }
 
@@ -2600,6 +2608,15 @@ mod test {
                     .unwrap();
             assert_eq!(db.get(&short).await.unwrap(), Some(vec![1]));
             assert_eq!(db.get(&long).await.unwrap(), Some(vec![2]));
+
+            // Resolve both colliding keys with the journal's key length limit.
+            let writes = [(short.clone(), None), (long.clone(), Some(vec![3]))];
+            let db = db
+                .apply_batch_with(writes.into_iter().collect(), &mut Hold)
+                .await
+                .unwrap();
+            assert_eq!(db.get(&short).await.unwrap(), None);
+            assert_eq!(db.get(&long).await.unwrap(), Some(vec![3]));
             db.destroy().await.unwrap();
         });
     }

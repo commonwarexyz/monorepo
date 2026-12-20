@@ -2801,6 +2801,18 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
         Ok(self)
     }
 
+    /// Decode each frame as `T` using the relevant part of the journal's codec settings.
+    pub(crate) async fn read_many_as<T: Read + Send>(
+        &self,
+        positions: &[impl Borrow<u64> + Sync],
+        config: impl FnOnce(&V::Cfg) -> &T::Cfg,
+    ) -> Result<Vec<T>, Error> {
+        let reader = self.0.reader();
+        reader
+            .read_many_as(positions, config(&reader.codec_config))
+            .await
+    }
+
     /// Append a new item to the journal, returning its position.
     ///
     /// The position returned is a stable, consecutively increasing value starting from 0.

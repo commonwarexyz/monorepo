@@ -53,6 +53,22 @@ fn read_key_prefix<K: Read>(
     }
 }
 
+/// The primary key of an indexed update. The journal bounds the input to one
+/// operation, so the rest of the frame can be skipped without decoding the value.
+pub(crate) struct UpdateKey<K>(pub K);
+
+impl<K: Read> Read for UpdateKey<K> {
+    type Cfg = K::Cfg;
+
+    fn read_cfg(buf: &mut impl Buf, cfg: &Self::Cfg) -> Result<Self, CodecError> {
+        let Some((key, false)) = read_key_prefix(buf, cfg)? else {
+            return Err(CodecError::Invalid("UpdateKey", "expected an update"));
+        };
+        buf.advance(buf.remaining());
+        Ok(Self(key))
+    }
+}
+
 #[derive(Clone, Eq, PartialEq, Debug)]
 pub enum Operation<F: Family, S: Update> {
     Delete(S::Key),
