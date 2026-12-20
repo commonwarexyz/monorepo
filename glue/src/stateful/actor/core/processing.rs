@@ -259,6 +259,9 @@ where
         }
 
         // Observe ready failures without waiting or releasing any receipts.
+        if let Some(barrier) = self.processor.hook_barrier {
+            let _ = barrier.durable().now_or_never();
+        }
         let _ = durability.completion().now_or_never();
         verifications.check_builds();
     }
@@ -2576,32 +2579,45 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::closed(RuntimeError::Closed, false)]
-    #[case::aborted(RuntimeError::Aborted, false)]
+    #[case::closed(RuntimeError::Closed, None)]
+    #[case::aborted(RuntimeError::Aborted, None)]
+    #[case::flushed(RuntimeError::Closed, Some(Ok(())))]
     #[should_panic(expected = "floor prefetch failed")]
-    #[case::failed(RuntimeError::ReadFailed, false)]
+    #[case::failed(RuntimeError::ReadFailed, None)]
     #[should_panic(expected = "database sync failed")]
-    #[case::failed_flush(RuntimeError::Closed, true)]
+    #[case::failed_flush(RuntimeError::Closed, Some(Err(RuntimeError::WriteFailed)))]
     fn floor_prefetch_error_stops_processing(
         #[case] error: RuntimeError,
-        #[case] fail_flush: bool,
+        #[case] flush_result: Option<Result<(), RuntimeError>>,
+        #[values(false, true)] hold_hook: bool,
     ) {
         deterministic::Runner::timed(Duration::from_secs(5)).start(|context| async move {
-            let (mut mailbox, control, _subscriber, _marshal, actor) =
-                spawn_processing(&context, "prefetch-error", None).await;
+            // A sync can finish before the application returns from its hook.
+            let (hook, started, resume) = application_gate();
+            let app = ReplayGatedApp::new(Height::new(1), []);
+            *app.finalized_gate.lock() = Some(hook);
+            let control = FlushControl::default();
+            let databases = Single::from(TestDb::gated(control.clone()));
+            let (mut mailbox, _guards, mut processing) =
+                application_processing(&context, "prefetch-error", app, databases).await;
+            let actor = spawn_cell!(processing.context, processing.run());
             let (release, read) = oneshot::channel();
             *control.prefetch.lock() = Some(Handle::from_receiver(read));
 
             // Rebuilding the finalized block starts a floor read with its write still pending.
+            if !hold_hook {
+                resume.send(()).unwrap();
+            }
             let block = TestBlock::child(&TestBlock::new(0, 0), 1);
             let (ack, waiter) = Exact::handle();
             let _ = mailbox.report(Update::Block(digested(block), ack));
+            started.await.unwrap();
             control.prefetched_at_least(1).await;
             let flush = control.next_flush().await;
 
             // Make both results visible on the same poll.
-            if fail_flush {
-                flush.send(Err(RuntimeError::WriteFailed)).unwrap();
+            if let Some(result) = flush_result {
+                flush.send(result).unwrap();
             }
             release.send(Err(error)).unwrap();
             actor.await.unwrap();

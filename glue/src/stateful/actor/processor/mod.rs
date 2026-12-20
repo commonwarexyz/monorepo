@@ -506,6 +506,8 @@ where
     app: A,
     /// The database set, absent once a mutation was interrupted.
     databases: Option<A::Databases>,
+    /// Keeps the sync observable if processing stops inside the application's `finalized` hook.
+    pub(super) hook_barrier: Option<Barrier>,
     execution: Execution<E, A>,
     build_failure: Arc<BuildFailure>,
     pruning: Option<Pruning<SyncTargets<A, E>>>,
@@ -542,6 +544,7 @@ where
                 warmer: Arc::default(),
             },
             databases: Some(databases),
+            hook_barrier: None,
             build_failure: Arc::default(),
             pruning,
             publisher,
@@ -814,11 +817,9 @@ where
         self.publisher.begin_apply();
         let databases = self.take_databases().apply(batch).await;
         self.databases = Some(databases);
-        let barrier = if start_barrier {
-            Some(self.start_sync().await)
-        } else {
-            None
-        };
+        if start_barrier {
+            self.hook_barrier = Some(self.start_sync().await);
+        }
         self.app
             .finalized(
                 (context.child("finalized"), block.context()),
@@ -846,7 +847,10 @@ where
         advanced.notify_waiters();
         timer.observe(context);
 
-        Applied { barrier, prune }
+        Applied {
+            barrier: self.hook_barrier.take(),
+            prune,
+        }
     }
 }
 
