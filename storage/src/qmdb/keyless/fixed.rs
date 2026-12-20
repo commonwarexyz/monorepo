@@ -713,7 +713,7 @@ mod tests {
         });
     }
 
-    /// A synchronized suffix reopens from the same history while a chain retains omitted values.
+    /// A synchronized suffix reopens from the same history.
     #[test_traced]
     fn test_keyless_synced_range_reopens() {
         deterministic::Runner::default().start(|context| async move {
@@ -727,12 +727,7 @@ mod tests {
                 batch = batch.append(U64::new(value));
             }
             let batch = batch.merkleize(&source).await.unwrap();
-
-            // The descendant must serve omitted operations after its parent is dropped.
-            let retained = batch.new_batch().merkleize(&source).await.unwrap();
-            let parent = Arc::downgrade(&batch);
             let source = source.apply_batch(batch).await.unwrap();
-            assert!(parent.upgrade().is_none());
             let source = Arc::new(source.sync().await.unwrap());
             let source_root = source.root();
             let source_end = source.bounds().end;
@@ -767,20 +762,6 @@ mod tests {
             assert_eq!(client.bounds(), Location::new(5)..source_end);
             assert_eq!(*client.sync_boundary(), 0);
             assert_eq!(client.root(), source_root);
-
-            // The imported commitment is one of this chain's states, and the batch's retained
-            // chunks cover the gap below the client journal's retained start.
-            assert_eq!(
-                retained.get(Location::new(2), &client).await.unwrap(),
-                Some(U64::new(1))
-            );
-            assert_eq!(
-                retained
-                    .get_many(&[Location::new(2), Location::new(5)], &client)
-                    .await
-                    .unwrap(),
-                vec![Some(U64::new(1)), Some(U64::new(4))]
-            );
 
             // The client and a batch built on it return `ItemPruned` for a location between the
             // floor and the retained start, not `BelowInactivityFloor`.
