@@ -10,13 +10,13 @@ use super::{
     CodecConfig, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify, SignedLeaderBlock,
     SignedTransactionBlock, TipRecord, Vote, Vqc,
 };
-use crate::multimmit::scheme::{AggregateOf, Scheme};
+use crate::multimmit::scheme::{BundleOf, Scheme};
 use commonware_codec::{
     Buf, EncodeSize as _, Error as CodecError, FixedSize as _, Read, varint::UInt,
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Aggregator, Verifier},
+    certificate::{Bundler, Verifier},
 };
 use std::num::NonZeroUsize;
 
@@ -195,22 +195,22 @@ pub(super) fn max_nullification_size<S: Scheme>(codec: CodecConfig) -> Option<us
     Some(<S::Nullify as Verifier>::max_certificate_size(participants))
 }
 
-/// Largest encoding of a suite's aggregate over `terms` transcript terms.
-pub(super) fn max_aggregate_size<S: Scheme>(terms: usize) -> Option<usize> {
-    Some(<S::Ordinary as Aggregator>::max_aggregate_size(
+/// Largest encoding of a suite's bundle over `terms` transcript terms.
+pub(super) fn max_bundle_size<S: Scheme>(terms: usize) -> Option<usize> {
+    Some(<S::Ordinary as Bundler>::max_bundle_size(
         u32::try_from(terms).ok()?,
     ))
 }
 
-/// Decodes a suite's aggregate over `terms` transcript terms.
-pub(super) fn read_aggregate<S: Scheme>(
+/// Decodes a suite's bundle over `terms` transcript terms.
+pub(super) fn read_bundle<S: Scheme>(
     reader: &mut impl Buf,
     terms: usize,
-) -> Result<AggregateOf<S>, CodecError> {
-    let terms = u32::try_from(terms).map_err(|_| CodecError::Invalid("Aggregate", "terms"))?;
-    AggregateOf::<S>::read_cfg(
+) -> Result<BundleOf<S>, CodecError> {
+    let terms = u32::try_from(terms).map_err(|_| CodecError::Invalid("Bundle", "terms"))?;
+    BundleOf::<S>::read_cfg(
         reader,
-        &<S::Ordinary as Aggregator>::aggregate_codec_config(terms),
+        &<S::Ordinary as Bundler>::bundle_codec_config(terms),
     )
 }
 
@@ -373,7 +373,7 @@ mod tests {
             let lqc = Lqc::new(
                 leader.clone(),
                 tally(config.view_quorum()),
-                keys::aggregate(0, config.view_quorum()),
+                keys::bundle(0, config.view_quorum()),
                 config,
             )
             .unwrap();
@@ -402,7 +402,7 @@ mod tests {
                         tally(count),
                         Signers::new(u32::try_from(participants).unwrap(), []).unwrap(),
                         conflicting,
-                        keys::aggregate(0, participants),
+                        keys::bundle(0, participants),
                         config,
                     )
                     .unwrap()

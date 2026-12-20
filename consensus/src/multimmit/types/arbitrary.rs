@@ -7,7 +7,7 @@
 use super::*;
 use crate::{
     multimmit::{
-        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa, ml_dsa},
+        scheme::{BundleOf, DaCertificateOf, NullificationOf, Scheme, fn_dsa, ml_dsa},
         types::{CodecConfig, PathLimits},
     },
     types::{Epoch, Height, Round, View},
@@ -24,7 +24,7 @@ use commonware_cryptography_fn_dsa::FnDsa512;
 use commonware_utils::{Array, Participant};
 use core::num::NonZeroUsize;
 
-/// A suite whose attestations, certificates, and aggregates can be generated arbitrarily.
+/// A suite whose attestations, certificates, and bundles can be generated arbitrarily.
 ///
 /// Generated signatures are arbitrary bytes of the right shape, not valid signatures.
 pub trait ArbitraryScheme: Scheme {
@@ -43,8 +43,8 @@ pub trait ArbitraryScheme: Scheme {
     /// Generates a nullification certificate.
     fn nullification(u: &mut Unstructured<'_>) -> ArbitraryResult<NullificationOf<Self>>;
 
-    /// Generates an aggregate over `terms` transcript terms.
-    fn aggregate(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<AggregateOf<Self>>;
+    /// Generates a bundle over `terms` transcript terms.
+    fn bundle(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<BundleOf<Self>>;
 }
 
 fn arbitrary_signature<T: Signature>(u: &mut Unstructured<'_>) -> ArbitraryResult<Lazy<T>> {
@@ -117,14 +117,11 @@ macro_rules! arbitrary_individual {
                 arbitrary_listed_certificate(u)
             }
 
-            fn aggregate(
-                u: &mut Unstructured<'_>,
-                terms: usize,
-            ) -> ArbitraryResult<AggregateOf<Self>> {
+            fn bundle(u: &mut Unstructured<'_>, terms: usize) -> ArbitraryResult<BundleOf<Self>> {
                 let signatures = (0..terms)
                     .map(|_| arbitrary_signature(u))
                     .collect::<ArbitraryResult<_>>()?;
-                Ok(certificate::individual::Aggregate::new(signatures))
+                Ok(certificate::individual::Bundle::new(signatures))
             }
         }
     };
@@ -716,7 +713,7 @@ where
             tally,
             signers(config.participants(), novoters),
             conflicting,
-            S::aggregate(u, config.view_quorum())?,
+            S::bundle(u, config.view_quorum())?,
             config,
         )
         .expect("generated V-QC has a canonical transcript"))
@@ -737,13 +734,10 @@ where
             config,
         )?;
 
-        Ok(Self::new(
-            leader,
-            tally,
-            S::aggregate(u, config.view_quorum())?,
-            config,
+        Ok(
+            Self::new(leader, tally, S::bundle(u, config.view_quorum())?, config)
+                .expect("generated L-QC has a canonical transcript"),
         )
-        .expect("generated L-QC has a canonical transcript"))
     }
 }
 

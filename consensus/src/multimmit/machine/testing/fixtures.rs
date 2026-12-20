@@ -374,7 +374,7 @@ pub(crate) fn symbolic_vqc(
         tally,
         novoters,
         Vec::new(),
-        keys::aggregate(0, messages.len()),
+        keys::bundle(0, messages.len()),
         codec,
     )
     .expect("a symbolic V-QC is valid")
@@ -394,13 +394,8 @@ pub(crate) fn symbolic_lqc<'a>(
         codec,
     )
     .expect("symbolic votes tally");
-    Lqc::new(
-        leader,
-        tally,
-        keys::aggregate(0, codec.view_quorum()),
-        codec,
-    )
-    .expect("a symbolic L-QC is valid")
+    Lqc::new(leader, tally, keys::bundle(0, codec.view_quorum()), codec)
+        .expect("a symbolic L-QC is valid")
 }
 
 /// Where a crash interrupts one persistence barrier.

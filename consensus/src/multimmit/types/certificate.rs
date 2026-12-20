@@ -1,4 +1,4 @@
-//! Aggregate and recovered certificates for Multimmit.
+//! View, leader, data-availability, and nullification certificates for Multimmit.
 
 use super::{
     Ballot, BlockRef, CertificateId, ConflictingVote, Error, LeaderBlock, Tally,
@@ -6,8 +6,8 @@ use super::{
     artifact::{ArtifactKind, artifact_digest},
     bounds::{
         MAX_U64_VARINT_SIZE, VARINT_BOUNDARIES, checked_product, checked_sum, encoded_len,
-        largest_index_width_sum, max_aggregate_size, max_da_certificate_size,
-        max_nullification_size, read_aggregate, signers_size,
+        largest_index_width_sum, max_bundle_size, max_da_certificate_size, max_nullification_size,
+        read_bundle, signers_size,
     },
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -17,7 +17,7 @@ use crate::types::Participant;
 use crate::{
     Epochable, Heightable, Viewable,
     multimmit::{
-        scheme::{AggregateOf, DaCertificateOf, NullificationOf, Scheme},
+        scheme::{BundleOf, DaCertificateOf, NullificationOf, Scheme},
         types::CodecConfig,
     },
     types::{Epoch, Height, Round, View},
@@ -182,7 +182,7 @@ pub struct Vqc<S: Scheme, D: Digest> {
     tally: Tally<D>,
     novoters: Signers,
     conflicting: Vec<ConflictingVote<D>>,
-    signature: AggregateOf<S>,
+    bundle: BundleOf<S>,
 }
 
 impl<S: Scheme, D: Digest> Vqc<S, D> {
@@ -191,7 +191,7 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
         tally: Tally<D>,
         novoters: Signers,
         conflicting: Vec<ConflictingVote<D>>,
-        signature: AggregateOf<S>,
+        bundle: BundleOf<S>,
         config: CodecConfig,
     ) -> Result<Self, Error> {
         let certificate = Self {
@@ -199,7 +199,7 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
             tally,
             novoters,
             conflicting,
-            signature,
+            bundle,
         };
         certificate.validate(config)?;
         Ok(certificate)
@@ -225,9 +225,9 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
         &self.conflicting
     }
 
-    /// Returns the aggregate authenticating the complete view messages.
-    pub const fn signature(&self) -> &AggregateOf<S> {
-        &self.signature
+    /// Returns the bundle authenticating the complete view messages.
+    pub const fn bundle(&self) -> &BundleOf<S> {
+        &self.bundle
     }
 
     /// Returns the identifier used by leader blocks to reference this V-QC.
@@ -285,7 +285,7 @@ impl<S: Scheme, D: Digest> Vqc<S, D> {
                 novoters,
                 encoded_len(conflicting)?,
                 checked_product(conflicting, conflicting_vote)?,
-                max_aggregate_size::<S>(maximum)?,
+                max_bundle_size::<S>(maximum)?,
             ])?;
             largest = largest.max(candidate);
         }
@@ -352,7 +352,7 @@ impl<S: Scheme, D: Digest> Write for Vqc<S, D> {
         self.tally.write(writer);
         self.novoters.write(writer);
         self.conflicting.write(writer);
-        self.signature.write(writer);
+        self.bundle.write(writer);
     }
 }
 
@@ -362,7 +362,7 @@ impl<S: Scheme, D: Digest> EncodeSize for Vqc<S, D> {
             + self.tally.encode_size()
             + self.novoters.encode_size()
             + self.conflicting.encode_size()
-            + self.signature.encode_size()
+            + self.bundle.encode_size()
     }
 }
 
@@ -378,7 +378,7 @@ impl<S: Scheme, D: Digest> Read for Vqc<S, D> {
             &(RangeCfg::from(0..=config.vqc_max_messages()), *config),
         )?;
         let terms = tally.signers().count() + novoters.count() + conflicting.len();
-        let signature = read_aggregate::<S>(reader, terms)?;
+        let bundle = read_bundle::<S>(reader, terms)?;
         validate_vqc_participants(&tally, &novoters, &conflicting, *config)
             .map_err(|error| CodecError::Wrapped("Vqc", error.into()))?;
         Ok(Self {
@@ -386,7 +386,7 @@ impl<S: Scheme, D: Digest> Read for Vqc<S, D> {
             tally,
             novoters,
             conflicting,
-            signature,
+            bundle,
         })
     }
 }
@@ -396,20 +396,20 @@ impl<S: Scheme, D: Digest> Read for Vqc<S, D> {
 pub struct Lqc<S: Scheme, D: Digest> {
     leader: LeaderBlock<S, D>,
     tally: Tally<D>,
-    signature: AggregateOf<S>,
+    bundle: BundleOf<S>,
 }
 
 impl<S: Scheme, D: Digest> Lqc<S, D> {
     pub(crate) fn new(
         leader: LeaderBlock<S, D>,
         tally: Tally<D>,
-        signature: AggregateOf<S>,
+        bundle: BundleOf<S>,
         config: CodecConfig,
     ) -> Result<Self, Error> {
         let certificate = Self {
             leader,
             tally,
-            signature,
+            bundle,
         };
         certificate.validate(config)?;
         Ok(certificate)
@@ -425,9 +425,9 @@ impl<S: Scheme, D: Digest> Lqc<S, D> {
         &self.tally
     }
 
-    /// Returns the aggregate authenticating the tallied votes.
-    pub const fn signature(&self) -> &AggregateOf<S> {
-        &self.signature
+    /// Returns the bundle authenticating the tallied votes.
+    pub const fn bundle(&self) -> &BundleOf<S> {
+        &self.bundle
     }
 
     /// Returns the identifier of this L-QC.
@@ -453,20 +453,20 @@ impl<S: Scheme, D: Digest> Lqc<S, D> {
         expand_tally(&self.leader, &self.tally, leader_digest, config)
     }
 
-    /// Returns whether a V-QC carries this exact all-vote transcript and aggregate.
+    /// Returns whether a V-QC carries this exact all-vote transcript and bundle.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn equivalent_vqc(&self, certificate: &Vqc<S, D>) -> bool {
         certificate.leader() == &self.leader
             && certificate.tally() == &self.tally
             && certificate.novoters().count() == 0
             && certificate.conflicting_votes().is_empty()
-            && certificate.signature() == self.signature()
+            && certificate.bundle() == self.bundle()
     }
 
-    /// Derives the equivalent all-vote V-QC without re-aggregating signatures.
+    /// Derives the equivalent all-vote V-QC by reusing the L-QC bundle.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn derive_vqc(&self, config: CodecConfig) -> Result<Vqc<S, D>, Error> {
-        let signature = self.signature.clone();
+        let bundle = self.bundle.clone();
         Vqc::new(
             self.leader.clone(),
             self.tally.clone(),
@@ -479,7 +479,7 @@ impl<S: Scheme, D: Digest> Lqc<S, D> {
             )
             .map_err(|_| Error::Participants)?,
             Vec::new(),
-            signature,
+            bundle,
             config,
         )
     }
@@ -489,7 +489,7 @@ impl<S: Scheme, D: Digest> Lqc<S, D> {
         checked_sum(&[
             LeaderBlock::<S, D>::max_encode_size(codec)?,
             Tally::<D>::max_encode_size(codec, codec.view_quorum())?,
-            max_aggregate_size::<S>(codec.view_quorum())?,
+            max_bundle_size::<S>(codec.view_quorum())?,
         ])
     }
 }
@@ -510,13 +510,13 @@ impl<S: Scheme, D: Digest> Write for Lqc<S, D> {
     fn write(&self, writer: &mut impl BufMut) {
         self.leader.write(writer);
         self.tally.write(writer);
-        self.signature.write(writer);
+        self.bundle.write(writer);
     }
 }
 
 impl<S: Scheme, D: Digest> EncodeSize for Lqc<S, D> {
     fn encode_size(&self) -> usize {
-        self.leader.encode_size() + self.tally.encode_size() + self.signature.encode_size()
+        self.leader.encode_size() + self.tally.encode_size() + self.bundle.encode_size()
     }
 }
 
@@ -526,13 +526,13 @@ impl<S: Scheme, D: Digest> Read for Lqc<S, D> {
     fn read_cfg(reader: &mut impl Buf, config: &Self::Cfg) -> Result<Self, CodecError> {
         let leader = LeaderBlock::<S, D>::read_cfg(reader, config)?;
         let tally = Tally::decode_for_leader(reader, &leader, *config)?;
-        let signature = read_aggregate::<S>(reader, tally.signers().count())?;
+        let bundle = read_bundle::<S>(reader, tally.signers().count())?;
         validate_signers(tally.signers(), *config)
             .map_err(|error| CodecError::Wrapped("Lqc", error.into()))?;
         Ok(Self {
             leader,
             tally,
-            signature,
+            bundle,
         })
     }
 }
@@ -660,7 +660,7 @@ mod tests {
                 ConflictingVote::new(Participant::new(3), conflict.ballot().clone(), config)
                     .unwrap(),
             ],
-            keys::aggregate(0, votes.len() + 1),
+            keys::bundle(0, votes.len() + 1),
             config,
         )
         .unwrap();
@@ -700,7 +700,7 @@ mod tests {
         let certificate = Lqc::new(
             finalized.clone(),
             tally,
-            keys::aggregate(0, votes.len()),
+            keys::bundle(0, votes.len()),
             config,
         )
         .unwrap();

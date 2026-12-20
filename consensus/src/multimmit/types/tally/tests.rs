@@ -426,13 +426,9 @@ fn certificate_extension_deviations<S: Fixture>() {
                     let tampered =
                         Tally::from_votes(DigestedLeader::new::<Sha256>(leader), altered, config)
                             .unwrap();
-                    let tampered = Lqc::new(
-                        leader.clone(),
-                        tampered,
-                        decoded.signature().clone(),
-                        config,
-                    )
-                    .unwrap();
+                    let tampered =
+                        Lqc::new(leader.clone(), tampered, decoded.bundle().clone(), config)
+                            .unwrap();
                     assert!(
                         committee
                             .verifier
@@ -577,18 +573,13 @@ fn certificate_decoding_matches_constructor_tally_validation() {
     cases.push(duplicate);
 
     for (index, tally) in cases.into_iter().enumerate() {
-        let lqc_result = Lqc::new(
-            leader.clone(),
-            tally.clone(),
-            lqc.signature().clone(),
-            config,
-        );
+        let lqc_result = Lqc::new(leader.clone(), tally.clone(), lqc.bundle().clone(), config);
         let vqc_result = Vqc::new(
             leader.clone(),
             tally.clone(),
             vqc.novoters().clone(),
             Vec::new(),
-            vqc.signature().clone(),
+            vqc.bundle().clone(),
             config,
         );
         assert_eq!(lqc_result.is_ok(), index == 0);

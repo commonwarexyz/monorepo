@@ -150,7 +150,7 @@ pub enum Activity<S: Scheme, D: Digest> {
     },
     /// The engine verified an L-QC: portable proof that its leader is final.
     ///
-    /// Reported once for every L-QC the engine verifies, aggregated locally or received, in
+    /// Reported once for every L-QC the engine verifies, assembled locally or received, in
     /// the drain that verifies it or once the local signatures it may carry are durable.
     /// A restarted engine may report a certificate again.
     Proven {
@@ -169,7 +169,7 @@ pub enum Activity<S: Scheme, D: Digest> {
         /// [`LeaderBlock::history`]: crate::multimmit::types::LeaderBlock::history
         records: Arc<[Arc<TipRecord<D>>]>,
     },
-    /// An authenticated artifact entered the ready set. Local signatures and aggregates
+    /// An authenticated artifact entered the ready set. Local signatures and certificates
     /// are reported only after the journal covers the signatures they can expose.
     /// A producer's locally assembled DA certificate also waits for its durable record.
     ProtocolAccepted {

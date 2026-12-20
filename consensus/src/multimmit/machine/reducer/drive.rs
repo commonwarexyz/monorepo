@@ -775,7 +775,7 @@ impl<H: Hasher, S: Scheme> Machine<H, S> {
 
     /// Makes the all-vote V-QC carried by an L-QC visible to the normal forwarding selector.
     ///
-    /// Reusing the L-QC aggregate preserves the original observation order without another
+    /// Reusing the L-QC bundle preserves the original observation order without another
     /// cryptographic job.
     fn observe_derived_vqc(
         &mut self,

@@ -560,7 +560,7 @@ finality, signing authority, or durable bytes.
 
 ### Objective equivocation
 
-Core compares claims after verifying the individual signatures or the aggregate transcript.
+Core compares claims after verifying individual signatures or checking the bundle against its transcript.
 A V-QC or L-QC contributes the votes in its transcript, and a V-QC also contributes its novotes.
 Core checks for the following conflicts from the same participant:
 
@@ -821,7 +821,7 @@ that times out. Neither supplies an unpredictable seed for every view.
    yet fulfilled the first-new forwarding duty, the derived V-QC does so before the floor advances.
    A different V-QC that already fulfilled the duty is not forwarded again; the derived anchor is
    instead attached if a later proposal selects it. The specification treats a certificate derivable
-   from received constituents as present in local state, and reusing the L-QC aggregate keeps the
+   from received constituents as present in local state, and reusing the L-QC bundle keeps the
    original observation order without another cryptographic job. This is state synchronization for
    agreement, not dense producer ordering. The re-anchored engine then resumes ordinary proposal, production,
    and finality transitions in the same epoch.

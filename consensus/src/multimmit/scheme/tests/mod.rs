@@ -58,7 +58,7 @@ use bytes::Bytes;
 use commonware_codec::{Decode, Encode, EncodeSize as _, FixedSize, Read, types::lazy::Lazy};
 use commonware_cryptography::{
     Hasher, Sha256, Signer as _,
-    certificate::{self, Aggregator, Subject as _, Verifier},
+    certificate::{self, Bundler, Subject as _, Verifier},
     ed25519::{PrivateKey as Ed25519PrivateKey, PublicKey as Ed25519PublicKey},
     sha256::Digest,
 };

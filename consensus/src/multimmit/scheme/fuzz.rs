@@ -276,22 +276,22 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
                 .is_err()
         );
 
-        // Substituting a signature from another round keeps the artifact structurally
-        // valid while proving that cached terms cannot manufacture an aggregate signature.
+        // A bundle from another round preserves the structure but must fail verification
+        // even when every term is cached.
         let donor = committee.vqc(View::new(view + 100));
         let forged_vqc = Vqc::new(
             leader.clone(),
             vqc.tally().clone(),
             vqc.novoters().clone(),
             vqc.conflicting_votes().to_vec(),
-            donor.signature().clone(),
+            donor.bundle().clone(),
             codec,
         )
         .unwrap();
         let forged_lqc = Lqc::new(
             leader.clone(),
             lqc.tally().clone(),
-            donor.signature().clone(),
+            donor.bundle().clone(),
             codec,
         )
         .unwrap();
@@ -300,17 +300,12 @@ fn campaign<S: Fixture>(committee: &Committee<S>, input: &[u8]) {
             vqc.tally().clone(),
             vqc.novoters().clone(),
             vqc.conflicting_votes().to_vec(),
-            vqc.signature().clone(),
+            vqc.bundle().clone(),
             codec,
         )
         .unwrap();
-        let context_lqc = Lqc::new(
-            alternate,
-            lqc.tally().clone(),
-            lqc.signature().clone(),
-            codec,
-        )
-        .unwrap();
+        let context_lqc =
+            Lqc::new(alternate, lqc.tally().clone(), lqc.bundle().clone(), codec).unwrap();
         let artifacts = [
             &Artifact::Vqc(vqc.clone()),
             &Artifact::Lqc(lqc),

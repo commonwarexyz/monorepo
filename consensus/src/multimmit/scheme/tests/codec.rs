@@ -142,7 +142,7 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
             <= bounds.max_ingress_group_bytes()
     );
 
-    // Each suite's certificates and aggregates stay within the bounds the codec relies on.
+    // Each suite's certificates and bundles stay within the bounds the codec relies on.
     assert!(
         da_certificate.certificate().encode_size() <= <S::Da as Verifier>::max_certificate_size(n)
     );
@@ -150,14 +150,12 @@ fn artifacts_round_trip_within_bounds<S: Suite>() {
         nullification.certificate().encode_size()
             <= <S::Nullify as Verifier>::max_certificate_size(n)
     );
-    for (certificate, terms) in [
-        (vqc.signature(), n),
-        (lqc.signature(), codec.view_quorum() as u32),
-        (mixed_vqc.signature(), mixed.len() as u32),
+    for (bundle, terms) in [
+        (vqc.bundle(), n),
+        (lqc.bundle(), codec.view_quorum() as u32),
+        (mixed_vqc.bundle(), mixed.len() as u32),
     ] {
-        assert!(
-            certificate.encode_size() <= <S::Ordinary as Aggregator>::max_aggregate_size(terms)
-        );
+        assert!(bundle.encode_size() <= <S::Ordinary as Bundler>::max_bundle_size(terms));
     }
 
     // Decoding under a smaller committee rejects every certificate that names more signers.

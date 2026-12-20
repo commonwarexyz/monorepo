@@ -397,7 +397,7 @@ impl<S: Scheme, D: Digest> Read for ConsensusMessage<S, D> {
     }
 }
 
-/// A certificate-plane message: recovered or aggregated exit and finality proofs.
+/// A certificate-plane message carrying an exit or finality proof.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CertificateMessage<S: Scheme, D: Digest> {
     /// See [`Artifact::Nullification`].

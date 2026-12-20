@@ -245,7 +245,7 @@ pub(super) fn malformed<T: Read<Cfg = ()> + FixedSize>() -> Lazy<T> {
     Lazy::deferred(&mut Bytes::from(vec![0xFF; T::SIZE]), ())
 }
 
-/// Flips the last encoded byte of `value`, which lies in the trailing signature or aggregate of
+/// Flips the last encoded byte of `value`, which lies in the trailing signature or bundle of
 /// every certificate, and decodes the result.
 ///
 /// Signatures decode lazily, so the tampered value still decodes and fails only verification.

@@ -2,15 +2,12 @@
 //!
 //! # Verification
 //!
-//! Every artifact decomposes into role checks after its structural checks: ordinary attestations
-//! and aggregates, data-availability attestations and certificates, and nullify attestations and
-//! nullifications. No signature is checked for an artifact that fails its structural checks.
-//! Batch verification checks the ordinary checks of many artifacts with one
-//! [`verify_claims`] call, the attestations of the other roles grouped by subject, and the
-//! certificates of each role as one batch, and attributes every failure to the artifact that
-//! contributed the failing check.
+//! Only structurally valid artifacts reach signature verification. For multiple ordinary
+//! claims, [`verify_claims`] checks attestations and bundles together. The data-availability
+//! and nullification roles group attestations by subject and check certificates in a batch
+//! per role. A failed check invalidates the artifact that supplied it.
 //!
-//! [`verify_claims`]: commonware_cryptography::certificate::Aggregator::verify_claims
+//! [`verify_claims`]: commonware_cryptography::certificate::Bundler::verify_claims
 
 /// Declares a method public under the `mocks` feature, so benches and tests outside the crate
 /// can drive it directly, and crate-private otherwise.
@@ -64,7 +61,7 @@ pub enum Error {
     /// The local key does not own the producer or leader role.
     #[error("unexpected signer")]
     Signer,
-    /// A signature, aggregate, attestation, or certificate is invalid.
+    /// A signature, bundle, attestation, or certificate is invalid.
     #[error("invalid signature")]
     Signature,
     /// The supplied messages do not form the required certificate quorum.
@@ -336,7 +333,7 @@ impl<S: Scheme> Generic<S> {
         self.codec_config().view_quorum()
     }
 
-    /// Returns how many distinct signers a DA certificate aggregates, or `None` when the suite's
+    /// Returns how many distinct signers a DA certificate represents, or `None` when the suite's
     /// DA certificates do not reveal their signers. The certificate is not verified.
     pub fn da_signers(&self, certificate: &DaCertificateOf<S>) -> Option<usize> {
         S::da_signers(self.da(), certificate)

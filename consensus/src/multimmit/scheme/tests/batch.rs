@@ -267,21 +267,21 @@ pub(super) fn certificate_cohort<S: Suite>(fixture: &Fixture<S>) -> Cohort<S> {
     let vqc = fixture.vqc(&leader);
     let bad_vqc = corrupt_tail(&vqc, &fixture.codec);
     let bad_lqc = corrupt_tail(&lqc, &fixture.codec);
-    // A structurally valid aggregate over the same number of terms from another proposal.
+    // A structurally valid bundle over the same number of terms from another proposal.
     let donor = fixture.leader(96);
     let donor_vqc = Vqc::new(
         leader.clone(),
         vqc.tally().clone(),
         vqc.novoters().clone(),
         vqc.conflicting_votes().to_vec(),
-        fixture.vqc(&donor).signature().clone(),
+        fixture.vqc(&donor).bundle().clone(),
         fixture.codec,
     )
     .unwrap();
     let donor_lqc = Lqc::new(
         leader,
         lqc.tally().clone(),
-        fixture.lqc(&donor).signature().clone(),
+        fixture.lqc(&donor).bundle().clone(),
         fixture.codec,
     )
     .unwrap();

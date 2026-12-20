@@ -9,7 +9,7 @@ use crate::{
     },
     types::Attributable as _,
 };
-use commonware_cryptography::certificate::Aggregator as _;
+use commonware_cryptography::certificate::Bundler as _;
 use commonware_utils::iter::NonEmpty;
 
 #[test]
@@ -699,12 +699,12 @@ fn unknown_predecessor_closing_quorum_signals_candidate_required_only_when_valid
         next.codec(),
     )
     .unwrap();
-    let bad_aggregate = next
+    let bad_bundle = next
         .verifier
         .ordinary()
-        .aggregate(NonEmpty::try_new(bad_votes.iter().map(Vote::attestation)).unwrap())
+        .bundle(NonEmpty::try_new(bad_votes.iter().map(Vote::attestation)).unwrap())
         .unwrap();
-    let malformed_lqc = Lqc::new(closing_block, bad_tally, bad_aggregate, next.codec()).unwrap();
+    let malformed_lqc = Lqc::new(closing_block, bad_tally, bad_bundle, next.codec()).unwrap();
 
     let profile = Profile::new::<Old>(
         missing,

@@ -5,7 +5,7 @@ use super::DaRecoveryError;
 use super::{Error, Generic};
 use crate::{
     multimmit::{
-        scheme::{AggregateOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme},
+        scheme::{BundleOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme},
         types::{
             ConflictingVote, DaCertificate, DaVote, DigestedLeader, LeaderBlock, Lqc,
             Nullification, Nullify, Tally, ViewMessage, Vote, Vqc,
@@ -15,7 +15,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest, Hasher,
-    certificate::{self, Aggregator as _, AssemblyError, Attestation, Claim, Signers},
+    certificate::{self, AssemblyError, Attestation, Bundler as _, Claim, Signers},
 };
 use commonware_parallel::Strategy;
 #[cfg(not(target_arch = "wasm32"))]
@@ -29,8 +29,8 @@ use std::collections::BTreeSet;
 /// [`Self::Preverified`] is for inputs already verified individually or batch-verified upstream.
 /// A data-availability certificate or nullification assembled from preverified attestations is
 /// still verified once before it is returned, because a certificate formed from attestations
-/// that verify individually need not verify itself. Aggregation (V-QCs and L-QCs) runs no
-/// verification at all in that mode.
+/// that verify individually need not verify itself. V-QC and L-QC assembly skips signature
+/// verification in this mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignatureVerification {
     /// Verify every input signature before assembling.
@@ -337,13 +337,13 @@ impl<S: Scheme> Generic<S> {
                 return Err(Error::Quorum);
             }
 
-            let aggregate = self.aggregate(rng, signed, verification, strategy)?;
+            let bundle = self.bundle(rng, signed, verification, strategy)?;
             conflicting.sort_by_key(ConflictingVote::signer);
             novoters.sort_unstable();
             let tally = Tally::from_votes(digested, target, codec)?;
             let novoters = Signers::try_from((self.participants(), novoters))
                 .map_err(|_| Error::Transcript)?;
-            Ok(Vqc::new(leader, tally, novoters, conflicting, aggregate, codec)?)
+            Ok(Vqc::new(leader, tally, novoters, conflicting, bundle, codec)?)
         }
     }
 
@@ -399,21 +399,20 @@ impl<S: Scheme> Generic<S> {
                 signed.push((OrdinarySubject::vote(vote.body()), vote.attestation()));
             }
 
-            let aggregate = self.aggregate(rng, signed, verification, strategy)?;
+            let bundle = self.bundle(rng, signed, verification, strategy)?;
             let tally = Tally::from_votes(digested, tally_votes, codec)?;
-            Ok(Lqc::new(leader, tally, aggregate, codec)?)
+            Ok(Lqc::new(leader, tally, bundle, codec)?)
         }
     }
 
-    /// Aggregates ordinary attestations over their subjects in ascending signer order, the order
-    /// a certificate transcript reconstructs them in.
-    fn aggregate<R: CryptoRng>(
+    /// Bundles attestations in the signer order reconstructed by the certificate transcript.
+    fn bundle<R: CryptoRng>(
         &self,
         rng: &mut R,
         mut signed: Vec<(OrdinarySubject, &Attestation<S::Ordinary>)>,
         verification: SignatureVerification,
         strategy: &impl Strategy,
-    ) -> Result<AggregateOf<S>, Error> {
+    ) -> Result<BundleOf<S>, Error> {
         signed.sort_by_key(|(_, attestation)| attestation.signer);
         if verification == SignatureVerification::Checked {
             let claims = signed
@@ -434,9 +433,7 @@ impl<S: Scheme> Generic<S> {
         }
         let attestations = NonEmpty::try_new(signed.iter().map(|(_, attestation)| *attestation))
             .ok_or(Error::Quorum)?;
-        self.ordinary
-            .aggregate(attestations)
-            .map_err(assembly_error)
+        self.ordinary.bundle(attestations).map_err(assembly_error)
     }
 }
 

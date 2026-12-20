@@ -2009,7 +2009,7 @@ mod tests {
         let lqc = Lqc::new(
             leader,
             tally,
-            keys::aggregate(seed, protocol.view_quorum()),
+            keys::bundle(seed, protocol.view_quorum()),
             protocol,
         )
         .unwrap();

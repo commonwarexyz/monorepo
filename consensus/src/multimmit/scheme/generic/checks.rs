@@ -9,7 +9,7 @@ use crate::{
     Epochable, Viewable,
     multimmit::{
         scheme::{
-            AggregateOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme, Verified,
+            BundleOf, DaSubject, NullifySubject, OrdinarySubject, RoleDigest, Scheme, Verified,
         },
         types::{
             Anchor, DaCertificate, DaVote, Lqc, NoVote, Nullification, Nullify, SignedLeaderBlock,
@@ -21,28 +21,28 @@ use crate::{
 use bytes::Bytes;
 use commonware_cryptography::{
     Digest, Hasher,
-    certificate::{self, Aggregator as _, Attestation, Claim, Scheme as _, Subject, Term},
+    certificate::{self, Attestation, Bundler as _, Claim, Scheme as _, Subject, Term},
 };
 use commonware_parallel::Strategy;
 use commonware_utils::Participant;
 use rand_core::CryptoRng;
 use std::collections::{HashMap, HashSet};
 
-/// An ordinary attestation or aggregate to verify.
+/// An ordinary attestation or bundle to verify.
 pub(super) enum OrdinaryCheck<'k, S: Scheme> {
     /// One attestation over one subject.
     Attestation {
         subject: OrdinarySubject,
         attestation: &'k Attestation<S::Ordinary>,
     },
-    /// An aggregate over a transcript, whose terms may carry known attestations.
-    Aggregate {
+    /// A bundle over a transcript, whose terms may carry known attestations.
+    Bundle {
         terms: Vec<Term<'k, S::Ordinary, RoleDigest>>,
-        aggregate: &'k AggregateOf<S>,
+        bundle: &'k BundleOf<S>,
     },
 }
 
-/// An attestation or certificate of a role without aggregation.
+/// A data-availability or nullification check over one subject.
 pub(super) enum RoleCheck<'k, R: certificate::Scheme, T> {
     /// One attestation over one subject.
     Attestation(T, &'k Attestation<R>),
@@ -242,9 +242,9 @@ impl<S: Scheme> Generic<S> {
                         subject: subject.clone(),
                         attestation: *attestation,
                     },
-                    OrdinaryCheck::Aggregate { terms, aggregate } => Claim::Aggregate {
+                    OrdinaryCheck::Bundle { terms, bundle } => Claim::Bundle {
                         terms: terms.as_slice(),
-                        aggregate: *aggregate,
+                        bundle: *bundle,
                     },
                 });
                 owners.push(owner);
@@ -263,9 +263,9 @@ impl<S: Scheme> Generic<S> {
                     attestation,
                     strategy,
                 ),
-                Claim::Aggregate { terms, aggregate } => self
-                    .ordinary
-                    .verify_aggregate(rng, terms, aggregate, strategy),
+                Claim::Bundle { terms, bundle } => {
+                    self.ordinary.verify_bundle(rng, terms, bundle, strategy)
+                }
             };
         } else if !claims.is_empty() {
             let verdicts = self

@@ -59,8 +59,7 @@ fn known_da_certificates_discharge_only_matching_anchors_for_both_variants() {
     for_each_suite!(known_da_certificates_discharge_only_matching_anchors);
 }
 
-/// A V-QC and L-QC over one leader, their tampered variants, and every view message they
-/// aggregate.
+/// A V-QC and L-QC over one leader, their tampered variants, and the underlying view messages.
 struct Certified<S: Suite> {
     vqc: Vqc<S, Digest>,
     lqc: Lqc<S, Digest>,
@@ -102,7 +101,7 @@ impl<S: Suite> Certified<S> {
         }
     }
 
-    /// Every message the V-QC aggregates.
+    /// Every message in the V-QC transcript.
     fn vqc_known(&self) -> Vec<Verified<'_, S, Digest>> {
         let quorum = self.votes.len();
         self.votes[..quorum - 1]
@@ -112,7 +111,7 @@ impl<S: Suite> Certified<S> {
             .collect()
     }
 
-    /// Every message the L-QC aggregates.
+    /// Every message in the L-QC transcript.
     fn lqc_known(&self) -> Vec<Verified<'_, S, Digest>> {
         self.votes.iter().map(Verified::Vote).collect()
     }
@@ -193,7 +192,7 @@ fn known_messages_discharge_certificate_transcripts_for_both_variants() {
 }
 
 /// Forged, misattributed, and malformed known messages never pass an invalid certificate, and
-/// a correct known set never passes a wrong aggregate.
+/// a correct known set never passes a wrong bundle.
 fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let verifier = &fixture.verifier;
@@ -244,12 +243,12 @@ fn hostile_known_messages_never_pass_a_certificate<S: Suite>() {
         ],
     ];
 
-    // A wrong aggregate over a transcript the node fully holds.
+    // A wrong bundle over a transcript the node fully holds.
     let donor = fixture.leader(9);
     let donor_lqc = Lqc::new(
         leader.clone(),
         certified.lqc.tally().clone(),
-        fixture.lqc(&donor).signature().clone(),
+        fixture.lqc(&donor).bundle().clone(),
         fixture.codec,
     )
     .unwrap();

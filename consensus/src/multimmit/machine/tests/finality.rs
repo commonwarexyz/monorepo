@@ -822,7 +822,7 @@ fn vqc_constituents_preserve_finality_observation_order() {
             tally,
             Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
             conflicting,
-            keys::aggregate(0, config.view_quorum()),
+            keys::bundle(0, config.view_quorum()),
             config,
         )
         .unwrap();
@@ -1064,7 +1064,7 @@ fn finality_owner_reservation_waits_for_the_earliest_claim() {
             tally,
             Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
             conflicting,
-            keys::aggregate(0, config.view_quorum()),
+            keys::bundle(0, config.view_quorum()),
             config,
         )
         .unwrap(),

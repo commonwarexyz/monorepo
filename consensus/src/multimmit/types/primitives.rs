@@ -9,8 +9,7 @@ use commonware_codec::{
 use commonware_cryptography::{Digest, Hasher, certificate};
 use core::fmt::{self, Display, Formatter};
 
-/// An attributed ordinary signature: a vote, novote, or signed block attestation, or a term of an
-/// aggregate transcript.
+/// An ordinary signature and its signer, carried alone or as an input to a bundle.
 pub type Attestation<S> = certificate::Attestation<<S as Scheme>::Ordinary>;
 
 /// An attributed data-availability signature.

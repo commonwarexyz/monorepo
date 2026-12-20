@@ -16,7 +16,7 @@ use commonware_cryptography::{
     Hasher, Sha256, Signer,
     certificate::{
         Signers,
-        individual::{Aggregate, Certificate},
+        individual::{Bundle, Certificate},
     },
     ed25519,
     sha256::Digest as Sha256Digest,
@@ -169,8 +169,8 @@ pub(crate) fn signature<V: FnDsaVariant>(marker: u64) -> Signature<V> {
 }
 
 /// A signature list with one placeholder per transcript term.
-pub(crate) fn aggregate<V: FnDsaVariant>(marker: u64, terms: usize) -> Aggregate<Signature<V>> {
-    Aggregate::new(vec![signature(marker).into(); terms])
+pub(crate) fn bundle<V: FnDsaVariant>(marker: u64, terms: usize) -> Bundle<Signature<V>> {
+    Bundle::new(vec![signature(marker).into(); terms])
 }
 
 /// A certificate listing one placeholder signature per participant.

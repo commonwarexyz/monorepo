@@ -18,9 +18,9 @@
 //!
 //! A [`VoteBody`] casts a [`Ballot`] (a leader digest plus one position and one extension per
 //! chain) in a round and is signed as a [`Vote`]; a [`NoVote`] abstains instead. Either is a
-//! [`ViewMessage`]. A [`Vqc`] aggregates `n-f..=n` view messages and an [`Lqc`] exactly `n-f`
-//! votes for one leader; both store their votes compactly in a [`Tally`]. `2f+1` [`Nullify`]
-//! shares for a round recover a [`Nullification`].
+//! [`ViewMessage`]. A [`Vqc`] covers `n-f..=n` view messages and an [`Lqc`] exactly `n-f`
+//! votes for one leader. Both carry a compact [`Tally`] and a bundle of attestations.
+//! `2f+1` [`Nullify`] shares for a round recover a [`Nullification`].
 //!
 //! ```text
 //! TransactionBlockHeader -> SignedTransactionBlock

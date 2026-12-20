@@ -14,10 +14,9 @@
 //! - Quorums: a certificate assembles only from the role's quorum of distinct signers whose
 //!   recorded attestations share one subject, and the ledger reports a DA certificate's signers,
 //!   so payment-chain receipts can count them.
-//! - Aggregates: as with [`fn_dsa`](crate::multimmit::scheme::fn_dsa), V-QC and L-QC aggregates
-//!   list one signature per term, and a term's known attestation stands in only for a listed
-//!   signature equal to it byte for byte, so a forged or mismatched known attestation fails its
-//!   item.
+//! - V-QC and L-QC bundles list one signature per term, as in
+//!   [`fn_dsa`](crate::multimmit::scheme::fn_dsa). A verified attestation lets the verifier
+//!   skip a ledger lookup only when its signature matches the listed signature exactly.
 //!
 //! # What it does not model
 //!

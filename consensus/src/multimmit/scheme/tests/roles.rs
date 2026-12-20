@@ -160,7 +160,7 @@ fn signatures_never_verify_across_roles_or_kinds_for_every_suite() {
 }
 
 /// A vote and novote for one view sign under different namespaces, so neither signature verifies
-/// as the other, and an L-QC aggregate never verifies as a V-QC with the same signers abstaining.
+/// as the other, and an L-QC bundle never verifies as a V-QC with the same signers abstaining.
 fn votes_and_novotes_stay_separated<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let leader = fixture.leader(13);
@@ -189,7 +189,7 @@ fn votes_and_novotes_stay_separated<S: Suite>() {
         tally,
         novoters,
         Vec::new(),
-        lqc.signature().clone(),
+        lqc.bundle().clone(),
         fixture.codec,
     )
     .unwrap();

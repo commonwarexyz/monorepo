@@ -175,7 +175,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
         )
         .unwrap(),
         Vec::new(),
-        keys::aggregate(0, config.participants()),
+        keys::bundle(0, config.participants()),
         config,
     )
     .unwrap();
@@ -210,7 +210,7 @@ fn proposal_anchor_prefers_more_accounted_messages() {
         tally,
         Signers::new(u32::try_from(config.participants()).unwrap(), []).unwrap(),
         conflicting,
-        keys::aggregate(0, config.view_quorum()),
+        keys::bundle(0, config.view_quorum()),
         config,
     )
     .unwrap();

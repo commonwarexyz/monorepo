@@ -203,7 +203,7 @@ fn vqc_signature_binds_every_tally_field<S: Suite>() {
         tally,
         certificate.novoters().clone(),
         certificate.conflicting_votes().to_vec(),
-        certificate.signature().clone(),
+        certificate.bundle().clone(),
         fixture.codec,
     )
     .unwrap();
@@ -232,7 +232,7 @@ fn vqc_signature_binds_every_tally_field<S: Suite>() {
                 .unwrap()
             })
             .collect(),
-        certificate.signature().clone(),
+        certificate.bundle().clone(),
         fixture.codec,
     )
     .unwrap();
@@ -291,7 +291,7 @@ fn vqc_accepts_more_than_n_minus_f_messages_for_both_variants() {
     for_each_suite!(vqc_accepts_more_than_n_minus_f_messages);
 }
 
-fn lqc_uses_only_the_exact_vote_aggregate<S: Suite>() {
+fn lqc_uses_only_the_exact_vote_bundle<S: Suite>() {
     let fixture = Fixture::<S>::new();
     let leader = fixture.leader(1);
     let votes = fixture
@@ -424,13 +424,7 @@ fn lqc_uses_only_the_exact_vote_aggregate<S: Suite>() {
         fixture.codec,
     )
     .unwrap();
-    let mutated = Lqc::new(
-        leader,
-        tally,
-        certificate.signature().clone(),
-        fixture.codec,
-    )
-    .unwrap();
+    let mutated = Lqc::new(leader, tally, certificate.bundle().clone(), fixture.codec).unwrap();
     assert!(
         fixture
             .verifier
@@ -440,8 +434,8 @@ fn lqc_uses_only_the_exact_vote_aggregate<S: Suite>() {
 }
 
 #[test]
-fn lqc_uses_only_the_exact_vote_aggregate_for_both_variants() {
-    for_each_suite!(lqc_uses_only_the_exact_vote_aggregate);
+fn lqc_uses_only_the_exact_vote_bundle_for_both_variants() {
+    for_each_suite!(lqc_uses_only_the_exact_vote_bundle);
 }
 
 /// Returns every rotation and the reversal of `items`.

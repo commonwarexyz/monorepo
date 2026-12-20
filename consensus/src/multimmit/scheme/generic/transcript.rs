@@ -1,4 +1,4 @@
-//! Reconstruction of the ordinary subjects a V-QC or L-QC aggregates.
+//! Reconstructs the signer and subject of each term in a V-QC or L-QC bundle.
 
 use super::{Error, batch::CertificateVotes};
 use crate::{

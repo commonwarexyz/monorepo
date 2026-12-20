@@ -8,7 +8,7 @@ use super::{
 use crate::{
     Epochable,
     multimmit::{
-        scheme::{AggregateOf, Scheme, Verified},
+        scheme::{BundleOf, Scheme, Verified},
         types::{Artifact, Lqc, VoteBody, Vqc},
     },
 };
@@ -156,7 +156,7 @@ impl<S: Scheme> Generic<S> {
             return None;
         }
         let transcript = vqc_transcript::<S, D, H>(certificate, self.codec_config()).ok()?;
-        self.certificate_checks(transcript, certificate.signature(), known)
+        self.certificate_checks(transcript, certificate.bundle(), known)
     }
 
     /// Builds the checks for an L-QC after its structural checks.
@@ -179,13 +179,13 @@ impl<S: Scheme> Generic<S> {
             self.codec_config(),
         )
         .ok()?;
-        self.certificate_checks(transcript, certificate.signature(), known)
+        self.certificate_checks(transcript, certificate.bundle(), known)
     }
 
     fn certificate_checks<'k, D: Digest>(
         &self,
         mut transcript: Transcript<'k, S, D>,
-        aggregate: &'k AggregateOf<S>,
+        bundle: &'k BundleOf<S>,
         known: &[Verified<'k, S, D>],
     ) -> Option<ArtifactChecks<'k, S, D>> {
         // Designated bodies are rebuilt under this epoch's codec, but conflicting ballots are kept
@@ -206,7 +206,7 @@ impl<S: Scheme> Generic<S> {
         transcript.attach_known(known);
         let Transcript { terms, votes } = transcript;
         let checks = Checks {
-            ordinary: vec![OrdinaryCheck::Aggregate { terms, aggregate }],
+            ordinary: vec![OrdinaryCheck::Bundle { terms, bundle }],
             ..Checks::default()
         };
         Some(ArtifactChecks {

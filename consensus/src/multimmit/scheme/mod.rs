@@ -2,16 +2,14 @@
 //!
 //! # Roles
 //!
-//! Multimmit signs with three independent key roles, each a shared
-//! [`certificate`] scheme over its own subject type:
+//! Multimmit uses a separate certificate scheme for each of three roles.
 //!
-//! - an ordinary [`Aggregator`] signs [`OrdinarySubject`]s: transaction blocks, leader blocks,
-//!   votes, and novotes. V-QCs and L-QCs aggregate ordinary attestations over different subjects
-//!   into one [`Aggregate`](Aggregator::Aggregate), keyed by their compact signer-to-message
-//!   transcripts;
-//! - a data-availability [`certificate::Scheme`] signs [`DaSubject`]s and forms DA certificates at
-//!   `n - 2f` ([`Available`]); and
-//! - a nullification [`certificate::Scheme`] signs [`NullifySubject`]s and forms nullifications
+//! - The ordinary [`Bundler`] signs transaction blocks, leader blocks, votes, and novotes.
+//!   V-QCs and L-QCs carry a [`Bundle`](Bundler::Bundle) of attestations. Each certificate's
+//!   transcript identifies the [`OrdinarySubject`] each signer attested to.
+//! - The data-availability [`certificate::Scheme`] signs [`DaSubject`]s and forms DA certificates
+//!   at `n - 2f` ([`Available`]).
+//! - The nullification [`certificate::Scheme`] signs [`NullifySubject`]s and forms nullifications
 //!   at `2f + 1` ([`NullifyFaults`]).
 //!
 //! A role can only sign its own subject type, and every subject kind signs under its own
@@ -70,8 +68,7 @@ use commonware_codec::{Encode, Read};
 use commonware_cryptography::{
     Digest,
     certificate::{
-        self, Aggregator, Namespace as CertificateNamespace, Subject as CertificateSubject,
-        Verifier,
+        self, Bundler, Namespace as CertificateNamespace, Subject as CertificateSubject, Verifier,
     },
     sha256,
 };
@@ -339,8 +336,8 @@ pub type DaCertificateOf<S> = <<S as Scheme>::Da as Verifier>::Certificate;
 /// The nullification certificate type of a suite.
 pub type NullificationOf<S> = <<S as Scheme>::Nullify as Verifier>::Certificate;
 
-/// The V-QC and L-QC aggregate type of a suite.
-pub type AggregateOf<S> = <<S as Scheme>::Ordinary as Aggregator>::Aggregate;
+/// The V-QC and L-QC bundle type of a suite.
+pub type BundleOf<S> = <<S as Scheme>::Ordinary as Bundler>::Bundle;
 
 /// The signature type of a suite's ordinary keys.
 pub type OrdinarySignature<S> = <<S as Scheme>::Ordinary as certificate::Scheme>::Signature;
@@ -359,15 +356,15 @@ pub type NullifySignature<S> = <<S as Scheme>::Nullify as certificate::Scheme>::
 ///
 /// # Security
 ///
-/// - [`Self::Ordinary`] aggregates attestations over different subjects, so its keys must be
-///   registered in a way that rules out rogue-key aggregates.
+/// - Key registration for [`Self::Ordinary`] must rule out rogue-key attacks when bundling
+///   attestations across subjects.
 /// - [`Self::Da`] forms certificates at `n - 2f` ([`Available`]), and [`Self::Nullify`] at `2f + 1`.
 pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// The name identifying each participant in the roster.
     type Name: Array;
 
-    /// Signs transaction blocks, leader blocks, votes, and novotes, and aggregates them.
-    type Ordinary: for<'a> Aggregator<Name = Self::Name, Subject<'a, RoleDigest> = OrdinarySubject>;
+    /// Signs blocks and view messages and bundles the attestations for V-QCs and L-QCs.
+    type Ordinary: for<'a> Bundler<Name = Self::Name, Subject<'a, RoleDigest> = OrdinarySubject>;
 
     /// Signs data-availability votes and forms DA certificates.
     type Da: for<'a> certificate::Scheme<
@@ -389,7 +386,7 @@ pub trait Scheme: Clone + Debug + Default + Eq + Hash + Send + Sync + 'static {
     /// Returns the decoding configuration of a nullification in a committee of `participants`.
     fn nullification_config(participants: usize) -> <NullificationOf<Self> as Read>::Cfg;
 
-    /// Returns how many distinct signers a DA certificate aggregates, or `None` when the suite's
+    /// Returns how many distinct signers a DA certificate represents, or `None` when the suite's
     /// DA certificates do not reveal their signers (threshold signatures).
     ///
     /// The count is read without verifying the certificate.

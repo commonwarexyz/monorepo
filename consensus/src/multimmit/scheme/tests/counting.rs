@@ -1,7 +1,7 @@
 //! Structural checks run before any signature check.
 //!
 //! [`Counting`] is the FN-DSA suite with every role wrapped to count the signatures,
-//! aggregates, and certificates it is asked to verify, so these tests observe exactly which
+//! bundles, and certificates it is asked to verify, so these tests observe exactly which
 //! artifacts reach the role schemes.
 
 use super::*;
@@ -36,7 +36,7 @@ impl<R> Counted<R> {
         self.checks.fetch_add(checks, Ordering::SeqCst);
     }
 
-    /// Returns how many signatures, aggregates, and certificates this role has verified.
+    /// Returns how many signatures, bundles, and certificates this role has verified.
     pub(super) fn checks(&self) -> usize {
         self.checks.load(Ordering::SeqCst)
     }
@@ -246,23 +246,23 @@ impl<R: certificate::Scheme> certificate::Scheme for Counted<R> {
 
 type OrdinaryRole = fn_dsa::ordinary::Scheme<Ed25519PublicKey, FnDsa512>;
 
-impl Aggregator for Counted<OrdinaryRole> {
-    type Aggregate = <OrdinaryRole as Aggregator>::Aggregate;
+impl Bundler for Counted<OrdinaryRole> {
+    type Bundle = <OrdinaryRole as Bundler>::Bundle;
 
-    fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
+    fn bundle<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Bundle, AssemblyError>
     where
         I: Iterator<Item = &'a certificate::Attestation<Self>>,
     {
         let attestations = attestations.into_iter().map(unwrap).collect::<Vec<_>>();
         self.inner
-            .aggregate(NonEmpty::try_new(attestations.iter()).expect("non-empty input"))
+            .bundle(NonEmpty::try_new(attestations.iter()).expect("non-empty input"))
     }
 
-    fn verify_aggregate<G, D>(
+    fn verify_bundle<G, D>(
         &self,
         rng: &mut G,
         terms: &[Term<'_, Self, D>],
-        aggregate: &Self::Aggregate,
+        bundle: &Self::Bundle,
         strategy: &impl Strategy,
     ) -> bool
     where
@@ -282,16 +282,15 @@ impl Aggregator for Counted<OrdinaryRole> {
                 known: known.as_ref(),
             })
             .collect();
-        self.inner
-            .verify_aggregate(rng, &terms, aggregate, strategy)
+        self.inner.verify_bundle(rng, &terms, bundle, strategy)
     }
 
-    fn max_aggregate_size(terms: u32) -> usize {
-        OrdinaryRole::max_aggregate_size(terms)
+    fn max_bundle_size(terms: u32) -> usize {
+        OrdinaryRole::max_bundle_size(terms)
     }
 
-    fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg {
-        OrdinaryRole::aggregate_codec_config(terms)
+    fn bundle_codec_config(terms: u32) -> <Self::Bundle as Read>::Cfg {
+        OrdinaryRole::bundle_codec_config(terms)
     }
 }
 
