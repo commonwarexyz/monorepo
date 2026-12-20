@@ -201,8 +201,8 @@
 //! ### A Replacement Is Judged Once at Each End
 //!
 //! The dialer judges a replacement when it reserves the dial, and the listener before it answers
-//! the handshake. Neither judges it again when the handshake completes, whatever sets were
-//! registered meanwhile, so the dialer installs what it dialed:
+//! the handshake. A new set can change the order of the pairs during the handshake.
+//! Neither end ranks the replacement again at installation.
 //!
 //! ```text
 //!   dialer, link (a0, b0)                         listener, link (a0, b0)
@@ -212,11 +212,11 @@
 //!     installs (a1, b0), closes (a0, b0)
 //! ```
 //!
-//! The listener switches to the replacement when the handshake completes, without hearing from
-//! the dialer again. A dialer that judged the replacement again at that point, and dropped it
-//! because a set registered meanwhile ranks it behind, would leave both ends without a link. If
-//! the sets now prefer another pair, the node upgrades again as it does from any link: it dials
-//! the pairs ahead of the one it has.
+//! After the handshake the listener can install the replacement without hearing from the
+//! dialer again. If the dialer drops it just because a new set ranks it lower, both ends
+//! could lose their link. Instead each end dials any pairs now ahead of the one it has.
+//! If the tracker withdraws only the replacement before the router handles it, the
+//! router skips it and keeps sending on the old link.
 //!
 //! A replacement connects while the old connection carries traffic:
 //!
@@ -226,9 +226,10 @@
 //!   (a1, b0) up       each end installs it in its router, then its tracker closes (a0, b0)
 //! ```
 //!
-//! Only eviction of the peer's suite closes a link. The own suite leaving the tracked sets never
-//! does. When sets name compatible local keys, a pair outside the candidate list ranks
-//! last. Peers never named together in a tracked set have no assurance of connecting.
+//! Evicting the peer's suite closes a link. Evicting only the local suite leaves it open.
+//! When sets name compatible local keys, a pair outside the candidate list ranks last.
+//! Even a pair with an older accepted peer key can then replace it. Peers never named
+//! together in a tracked set have no assurance of connecting.
 //!
 //! When a replacement takes over, this end's router has installed it before the tracker asks the
 //! old connection to close. The tracker asks only if the replacement is still its pending
@@ -311,8 +312,9 @@
 //! ([SAKE limits](commonware_stream::sake::Sake#limits)). Peers that differ only in CUPS
 //! version complete the handshake and then fail to open each other's records.
 //!
-//! Both ends log handshake failures at debug level. The dialer logs the pair it tried.
-//! The listener logs the claimed name and admission decision if it received a claim.
+//! On an upgrade error, the dialer logs the pair it tried at debug level. A timeout of
+//! the whole dial reports the peer and address. The listener can log the claimed name
+//! and admission decision once the tracker has answered.
 //!
 //! ## Known Limits
 //!
@@ -555,10 +557,10 @@ mod tests {
         Admission, Entry as _, Peers, Receiver as StreamReceiver, SakeCups, SakeCupsSuite,
         Sender as StreamSender, Upgrader, cups, sake,
     };
+    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
-    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
-        channel::mpsc,
+        channel::{mpsc, oneshot},
         hostname,
         ordered::{Map, Set},
         sync::Mutex,
@@ -1213,6 +1215,7 @@ mod tests {
         });
     }
 
+    /// Stopping a connected network shuts down both halves of its live peers.
     #[test_traced]
     fn test_graceful_shutdown() {
         let base_port = 3000;
@@ -1317,9 +1320,14 @@ mod tests {
                 );
             }
 
-            // All peers are connected, so trigger graceful shutdown
+            // Exercise shutdown with live connections in both directions.
+            for half in ["sender", "receiver"] {
+                let name = format!("peer_network_spawner_peer_{half}");
+                assert!(tasks_running(&metrics_before, &name).is_some_and(|n| n > 0));
+            }
+
+            // Trigger graceful shutdown.
             context.child("shutdown").spawn(move |context| async move {
-                // Trigger graceful shutdown
                 let result = context.stop(0, Some(Duration::from_secs(5))).await;
 
                 // Shutdown should complete successfully without timeout
@@ -1335,16 +1343,8 @@ mod tests {
             // Give the runtime a tick to process task completions and update metrics
             context.sleep(Duration::from_millis(100)).await;
 
-            // Verify that all network actors stopped
-            let metrics_after = context.encode();
-            for actor in ["tracker", "router", "spawner", "listener", "dialer"] {
-                let name = format!("peer_network_{actor}");
-                assert_eq!(
-                    tasks_running(&metrics_after, &name),
-                    Some(0),
-                    "{name} should be stopped"
-                );
-            }
+            // Include the peer tasks and their children in the shutdown check.
+            assert_eq!(count_running_tasks(&context, "peer_network"), 0);
         });
     }
 
@@ -2575,16 +2575,24 @@ mod tests {
             let slow_peer = ed25519::PrivateKey::from_seed(0).public_key();
             let (slow_relay, _slow_receivers) =
                 Relay::new(context.child("slow_relay"), NZUsize!(10));
+            let (_slow_active, kill) = oneshot::channel();
             assert!(
-                mailbox.ready(slow_peer, 0, slow_relay).await.is_some(),
+                mailbox
+                    .ready(slow_peer, 0, slow_relay, kill)
+                    .await
+                    .is_some(),
                 "Failed to register slow peer"
             );
 
             let fast_peer = ed25519::PrivateKey::from_seed(1).public_key();
             let (fast_relay, mut fast_receivers) =
                 Relay::new(context.child("fast_relay"), NZUsize!(100));
+            let (_fast_active, kill) = oneshot::channel();
             assert!(
-                mailbox.ready(fast_peer, 0, fast_relay).await.is_some(),
+                mailbox
+                    .ready(fast_peer, 0, fast_relay, kill)
+                    .await
+                    .is_some(),
                 "Failed to register fast peer"
             );
 
@@ -4520,7 +4528,6 @@ mod tests {
             }
         });
     }
-}
 
     /// A lookup broadcast reaches both WOTS+C links with the same message boundaries.
     #[test_traced]
@@ -4576,3 +4583,4 @@ mod tests {
             }
         });
     }
+}

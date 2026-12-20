@@ -114,7 +114,7 @@ where
                             move |context| async move {
                                 // Create peer
                                 debug!(?peer, "peer started");
-                                let (peer_actor, peer_mailbox, messenger) = peer::Actor::new(
+                                let (mut peer_actor, peer_mailbox, messenger) = peer::Actor::new(
                                     context,
                                     peer::Config {
                                         sent_messages,
@@ -145,13 +145,14 @@ where
                                 let connection_id = reservation.id();
                                 let _registration =
                                     router.register(peer.clone(), connection_id, reservation);
-                                let Some(channels) = router
-                                    .ready(peer.clone(), connection_id, messenger)
+                                let Some((channels, kill)) = router
+                                    .ready(peer.clone(), connection_id, messenger, peer_actor.control.kill)
                                     .await
                                 else {
-                                    debug!(?peer, "router shut down during peer setup");
+                                    debug!(?peer, "connection was not installed");
                                     return;
                                 };
+                                peer_actor.control.kill = kill;
 
                                 // Let the tracker close the connection this one replaces, now
                                 // that the router has installed this one
@@ -203,7 +204,7 @@ mod tests {
     use commonware_stream::{
         Entry as _, SakeCups, SakeCupsSuite, Upgrader, cups, sake, utils::Timeout,
     };
-    use commonware_utils::{NZDuration, NZUsize, SystemTimeExt, channel::oneshot, ordered::Set};
+    use commonware_utils::{NZDuration, NZUsize, SystemTimeExt, ordered::Set};
     use rstest::rstest;
     use std::{
         net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -557,6 +558,7 @@ mod tests {
             let Some(router::Message::Ready {
                 id,
                 relay,
+                kill,
                 channels,
                 ..
             }) = router_receiver.recv().await
@@ -567,7 +569,7 @@ mod tests {
                 let channels_value =
                     Channels::new(Messenger::unbound(), MAX_MESSAGE_SIZE, NZUsize!(1));
                 assert!(
-                    channels.send(channels_value).is_ok(),
+                    channels.send((channels_value, kill)).is_ok(),
                     "the task must receive the router's answer"
                 );
                 context.sleep(Duration::from_secs(1)).await;
@@ -699,19 +701,19 @@ mod tests {
             );
         }
 
-        /// Returns the id of the next connection the router is told is ready, and the channel
-        /// that answers it.
-        async fn ready(&mut self) -> (u64, oneshot::Sender<Channels<PublicKey>>) {
+        /// Holds the router's reply until the test accepts or drops the connection.
+        async fn ready(&mut self) -> (u64, impl FnOnce() -> bool + use<>) {
             match self.router.recv().await {
                 Some(router::Message::Ready {
                     peer,
                     id,
                     relay,
+                    kill,
                     channels,
                 }) => {
                     assert_eq!(peer, self.peer.public_key());
                     self.relays.push(relay);
-                    (id, channels)
+                    (id, move || channels.send((answer(), kill)).is_ok())
                 }
                 _ => panic!("expected the router to be told a connection is ready"),
             }
@@ -742,7 +744,7 @@ mod tests {
             let reservation = self.listen(1).await.expect("peer must reserve");
             self.spawn(reservation, 1).await;
             let (id, channels) = self.ready().await;
-            let _ = channels.send(answer());
+            assert!(channels());
             self.register(1, 2);
             self.context.sleep(COOLDOWN).await;
             id
@@ -798,7 +800,7 @@ mod tests {
             );
 
             // Once the router answers, the old connection closes and the new one stays.
-            let _ = channels.send(answer());
+            assert!(channels());
             harness.released(old).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(
@@ -829,7 +831,7 @@ mod tests {
             let _ = harness.tracker.dialable().await;
 
             // Once the router answers, the replacement closes and the old connection stays.
-            let _ = channels.send(answer());
+            assert!(channels());
             harness.released(new).await;
             context.sleep(Duration::from_secs(1)).await;
             assert!(

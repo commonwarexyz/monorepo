@@ -9,7 +9,10 @@ use crate::{
 use commonware_actor::mailbox;
 use commonware_macros::select_loop;
 use commonware_runtime::{ContextCell, Handle, Metrics, Spawner, spawn_cell};
-use commonware_utils::{Array, channel::ring};
+use commonware_utils::{
+    Array,
+    channel::{oneshot, ring},
+};
 use std::collections::BTreeMap;
 use tracing::debug;
 
@@ -109,14 +112,22 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     peer,
                     id,
                     relay,
+                    mut kill,
                     channels,
                 } => {
+                    // The tracker can withdraw a replacement while Ready waits in the queue.
+                    // Leave the old relay in use until a live replacement takes over.
+                    if !matches!(kill.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                        continue;
+                    }
+
+                    // Install the relay before the tracker can retire the old connection.
                     debug!(?peer, id, "peer ready");
                     let relays = self.connections.entry(peer).or_default();
                     let first = relays.is_empty();
                     let position = relays.partition_point(|(ready, _)| *ready < id);
                     relays.insert(position, (id, relay));
-                    let _ = channels.send(routing.clone());
+                    let _ = channels.send((routing.clone(), kill));
                     if first {
                         self.notify_subscribers();
                     }
@@ -164,15 +175,14 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::authenticated::router::ingress::Messenger;
+    use crate::{authenticated::router::ingress::Messenger, utils::limited::Connected as _};
     use commonware_cryptography::{
         Signer as _,
         ed25519::{PrivateKey, PublicKey},
     };
-    use commonware_runtime::{Clock as _, IoBuf, Runner as _, Supervisor as _, deterministic};
+    use commonware_runtime::{IoBuf, Runner as _, Supervisor as _, deterministic};
     use commonware_utils::NZUsize;
     use rstest::rstest;
-    use std::time::Duration;
 
     /// An unmetered broadcast skips the named peer even when its connection is ready.
     #[test]
@@ -239,11 +249,17 @@ mod tests {
             messenger.bind(mailbox.clone());
             let _handle = router.start(Channels::new(messenger.clone(), 1_024, NZUsize!(2)));
             let peer = PrivateKey::from_seed(1).public_key();
+            let mut peers = messenger.subscribe();
+            assert_eq!(peers.recv().await.unwrap(), Vec::<PublicKey>::new());
             let mut receivers = Vec::new();
             for id in ready {
                 let (relay, receiver) =
                     Relay::new(context.child("relay").with_attribute("id", id), NZUsize!(8));
-                assert!(mailbox.ready(peer.clone(), id, relay).await.is_some());
+                let (_active, kill) = oneshot::channel();
+                assert!(mailbox.ready(peer.clone(), id, relay, kill).await.is_some());
+                if receivers.is_empty() {
+                    assert_eq!(peers.recv().await.unwrap(), [peer.clone()]);
+                }
                 receivers.push((id, receiver));
             }
             receivers.sort_by_key(|(id, _)| *id);
@@ -265,10 +281,13 @@ mod tests {
             assert!(receivers[remaining].low.recv().await.is_some());
             assert!(receivers[1 - remaining].low.try_recv().is_err());
 
+            // Neither installing a replacement nor releasing one of two links changes membership.
+            assert!(peers.try_recv().is_err());
+
             // With no connection left, the message is dropped.
             let _ = mailbox.release(peer.clone(), 1 - released);
             let _ = send();
-            context.sleep(Duration::from_millis(10)).await;
+            assert!(peers.recv().await.unwrap().is_empty());
             assert!(receivers.iter_mut().all(|r| r.low.try_recv().is_err()));
         });
     }

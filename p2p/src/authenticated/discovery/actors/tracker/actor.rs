@@ -2718,7 +2718,7 @@ mod tests {
             let _ = mailbox.dialable().await;
             assert!(
                 closed(&mut new_receiver),
-                "a released replacement must be forgotten without Kill"
+                "releasing a replacement must close its mailbox without a kill signal"
             );
             assert!(idle(&mut old_receiver), "the old connection must stay open");
         });
@@ -2774,8 +2774,8 @@ mod tests {
             let _ = mailbox.routed(pk.clone(), id);
             let _ = mailbox.dialable().await;
 
-            // The report leaves live connections open. For a connection that already ended,
-            // the kill channel must be closed without a signal.
+            // The report leaves live connections open. A release closes the channel
+            // without a signal. On revocation we already received the signal above.
             let ended = match before {
                 Before::Session => [false, false],
                 Before::Promoted => [true, false],
@@ -2786,7 +2786,10 @@ mod tests {
                 (&mut new_receiver, ended[1], "replacement"),
             ] {
                 if ended {
-                    assert!(closed(receiver), "the {name} must end without Kill");
+                    assert!(
+                        closed(receiver),
+                        "the {name} must have no pending kill signal"
+                    );
                 } else {
                     assert!(idle(receiver), "the {name} must stay open");
                 }

@@ -38,7 +38,7 @@ pub struct Actor<E: Spawner + Clock + Metrics, N: Array> {
     send_batch_size: usize,
     max_message_size: usize,
 
-    kill: oneshot::Receiver<()>,
+    pub(in crate::authenticated::lookup::actors) kill: oneshot::Receiver<()>,
     receivers: Receivers<EncodedData>,
 
     sent_messages: CounterFamily<metrics::Message<N>>,

@@ -27,7 +27,8 @@ pub enum Message<N: Array> {
         peer: N,
         id: u64,
         relay: Relay<EncodedData>,
-        channels: oneshot::Sender<Channels<N>>,
+        kill: oneshot::Receiver<()>,
+        channels: oneshot::Sender<(Channels<N>, oneshot::Receiver<()>)>,
     },
     /// Notify the router that connection `id` with a peer is no longer available.
     Release { peer: N, id: u64 },
@@ -80,15 +81,21 @@ impl<N: Array> Mailbox<N> {
     ///
     /// `id` must be unique among the peer's connections.
     ///
-    /// Returns once the router has installed connection `id`, or `None` if the router has shut
-    /// down. The router sends over the peer's connection with the greatest `id`, which need not
-    /// be this one.
-    pub async fn ready(&self, peer: N, id: u64, relay: Relay<EncodedData>) -> Option<Channels<N>> {
+    /// The router checks for withdrawal at installation and returns the same kill receiver
+    /// to the writer. Returns `None` if the tracker withdrew the connection or the router stopped.
+    pub async fn ready(
+        &self,
+        peer: N,
+        id: u64,
+        relay: Relay<EncodedData>,
+        kill: oneshot::Receiver<()>,
+    ) -> Option<(Channels<N>, oneshot::Receiver<()>)> {
         let (channels, receiver) = oneshot::channel();
         let _ = self.0.enqueue(Message::Ready {
             peer,
             id,
             relay,
+            kill,
             channels,
         });
         receiver.await.ok()
