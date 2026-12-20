@@ -597,6 +597,9 @@ const _: () = assert!(KEYGEN_BATCH_CHAINS <= STACK_SCHEDULE_JOBS);
 /// Minimum steps on the `min_live`-th longest job to use a wide gear with a short queue.
 const MIN_WIDE_BURST: u32 = 8;
 
+/// Marginal-cost crossover for 8-lane vs 4-lane NEON BLAKE3 (`ceil(4 * t8 / t4)`).
+const BLAKE3_X8_MIN_LIVE: usize = 6;
+
 /// Marginal-cost crossover for 32-lane vs 16-lane AVX-512 BLAKE3 (`ceil(16 * t32 / t16)`).
 const BLAKE3_X32_MIN_LIVE: usize = 22;
 
@@ -901,7 +904,7 @@ impl<S: Simd, const WORDS: usize, const OUT: usize, const GROUPS: usize> GearKer
     }
 }
 
-/// For 16-byte nodes on AVX-512, BLAKE3 can switch from 32 lanes to 16.
+/// Interleave two independent groups of 16-byte nodes, then finish the tail with one.
 struct Blake3GearOp<'a> {
     jobs: &'a mut [ChainJob],
     active: &'a mut [usize],
@@ -917,9 +920,14 @@ impl<S: Simd> Operation<S> for Blake3GearOp<'_> {
         let mut n = self.n_active;
         match self.n {
             16 => {
-                if S::U32_LANES == 16 {
+                let min_live = match S::U32_LANES {
+                    4 => Some(BLAKE3_X8_MIN_LIVE),
+                    16 => Some(BLAKE3_X32_MIN_LIVE),
+                    _ => None,
+                };
+                if let Some(min_live) = min_live {
                     let mut wide = Blake3Gear::<S, 5, 4, 2>::new(simd);
-                    n = run_gear_lpt(&mut wide, self.jobs, self.active, n, BLAKE3_X32_MIN_LIVE);
+                    n = run_gear_lpt(&mut wide, self.jobs, self.active, n, min_live);
                 }
                 if n > 0 {
                     let mut narrow = Blake3Gear::<S, 5, 4, 1>::new(simd);
@@ -3118,6 +3126,23 @@ mod tests {
 
     #[test]
     fn gear_schedulers_match_scalar_across_all_backends() {
+        // Straddle the eight-lane BLAKE3 crossover, then refill a lane before
+        // handing unfinished chains back to the four-lane kernel.
+        for count in [5, 6, 8, 11] {
+            let mut jobs = make_jobs(count, 16, false);
+            for (i, job) in jobs.iter_mut().enumerate() {
+                job.steps = 511 - i as u32 * 41;
+            }
+            check_gear_schedulers(&jobs, 16);
+        }
+
+        // Full-length W256 chains finish both groups together.
+        let mut jobs = make_jobs(16, 16, true);
+        for job in &mut jobs {
+            job.steps = 255;
+        }
+        check_gear_schedulers(&jobs, 16);
+
         // Vary lane occupancy, key reuse and the size of the schedule.
         for &(count, max_steps, same_key) in &[
             (16usize, 32u32, true),
