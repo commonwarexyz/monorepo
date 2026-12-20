@@ -122,7 +122,7 @@ hash = "dcc604b71699aa675d3f3a033a6975b8fb9e1dde6809ba5c37d516cf13dce75d"
 n_cases = 65536
 hash = "d764de51d89d256bfd2ffcf39a3497fa3e5e27a60cc7da5363b47f5a9390f655"
 
-["commonware_cryptography::certificate::individual::aggregate::conformance::CodecConformance<Aggregate<Signature>>"]
+["commonware_cryptography::certificate::individual::bundle::conformance::CodecConformance<Bundle<Signature>>"]
 n_cases = 65536
 hash = "e9d0b2e8489b02920f7da362e0d236b250269bf7f634d1c69f68b1d23a68a30a"
 

@@ -6,9 +6,9 @@
 //! batches when the public key implements [`BatchVerifier`]. Each scheme module provides a macro
 //! that wraps it in a protocol's [`Scheme`] implementation.
 
-commonware_macros::stability_mod!(ALPHA, mod aggregate);
+commonware_macros::stability_mod!(ALPHA, mod bundle);
 #[commonware_macros::stability(ALPHA)]
-pub use aggregate::Aggregate;
+pub use bundle::Bundle;
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
@@ -930,34 +930,34 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        $crate::cfg_aggregator! {
-            impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Aggregator
+        $crate::cfg_bundler! {
+            impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Bundler
                 for Scheme<N $(, $param)?>
             {
-                type Aggregate = $crate::certificate::individual::Aggregate<Self::Signature>;
+                type Bundle = $crate::certificate::individual::Bundle<Self::Signature>;
 
-                fn aggregate<'a, I>(
+                fn bundle<'a, I>(
                     &self,
                     attestations: commonware_utils::iter::NonEmpty<I>,
-                ) -> Result<Self::Aggregate, $crate::certificate::AssemblyError>
+                ) -> Result<Self::Bundle, $crate::certificate::AssemblyError>
                 where
                     I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
                 {
-                    self.generic.aggregate::<Self, _>(attestations)
+                    self.generic.bundle::<Self, _>(attestations)
                 }
 
-                fn verify_aggregate<R, D>(
+                fn verify_bundle<R, D>(
                     &self,
                     _rng: &mut R,
                     terms: &[$crate::certificate::Term<'_, Self, D>],
-                    aggregate: &Self::Aggregate,
+                    bundle: &Self::Bundle,
                     _strategy: &impl commonware_parallel::Strategy,
                 ) -> bool
                 where
                     R: rand_core::CryptoRng,
                     D: $crate::Digest,
                 {
-                    self.generic.verify_aggregate(terms, aggregate)
+                    self.generic.verify_bundle(terms, bundle)
                 }
 
                 fn verify_claims<R, D>(
@@ -973,13 +973,13 @@ macro_rules! impl_certificate_individual {
                     self.generic.verify_claims(claims, strategy)
                 }
 
-                fn max_aggregate_size(terms: u32) -> usize {
-                    Self::Aggregate::max_encode_size(terms)
+                fn max_bundle_size(terms: u32) -> usize {
+                    Self::Bundle::max_encode_size(terms)
                 }
 
-                fn aggregate_codec_config(
+                fn bundle_codec_config(
                     terms: u32,
-                ) -> <Self::Aggregate as commonware_codec::Read>::Cfg {
+                ) -> <Self::Bundle as commonware_codec::Read>::Cfg {
                     commonware_utils::Widen::widen(terms)
                 }
             }
@@ -2140,9 +2140,9 @@ macro_rules! certificate_tests {
             ));
         }
 
-        $crate::cfg_aggregator! {
+        $crate::cfg_bundler! {
             #[test]
-            fn test_aggregator_suite() {
+            fn test_bundler_suite() {
                 let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
                 $crate::certificate::mocks::Suite {
                     schemes: &schemes,

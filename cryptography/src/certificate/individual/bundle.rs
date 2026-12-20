@@ -1,10 +1,10 @@
-//! Ordered signature lists for aggregates over one or more subjects.
+//! Bundles with one signature per signer, in term order.
 
 use super::Generic;
 use crate::{
     Digest, Signer, Verifier as _,
     certificate::{
-        Aggregator, AssemblyError, Attestation, Claim, Namespace, Scheme, Signers, Subject, Term,
+        AssemblyError, Attestation, Bundler, Claim, Namespace, Scheme, Signers, Subject, Term,
         distinct_terms, max_listed_size,
     },
 };
@@ -18,19 +18,19 @@ use commonware_parallel::Strategy;
 use commonware_utils::{Array, Participant, iter::NonEmpty, ordered::Set};
 
 /// One signature per term in assembly order. The caller supplies the signers and subjects
-/// when verifying the aggregate.
+/// when verifying the bundle.
 ///
 /// ```text
 /// terms       (0, A)  (1, B)  (2, A)
 ///                |       |       |
-/// aggregate    sig0    sig1    sig2
+/// bundle       sig0    sig1    sig2
 /// ```
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Aggregate<S: CodecFixed<Cfg = ()> + Eq> {
+pub struct Bundle<S: CodecFixed<Cfg = ()> + Eq> {
     signatures: Vec<Lazy<S>>,
 }
 
-impl<S: CodecFixed<Cfg = ()> + Eq> Aggregate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
     /// Wraps signatures in term order without verifying them.
     pub const fn new(signatures: Vec<Lazy<S>>) -> Self {
         Self { signatures }
@@ -114,19 +114,19 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Aggregate<S> {
     }
 }
 
-impl<S: CodecFixed<Cfg = ()> + Eq> Write for Aggregate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Write for Bundle<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.signatures.write(writer);
     }
 }
 
-impl<S: CodecFixed<Cfg = ()> + Eq> EncodeSize for Aggregate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> EncodeSize for Bundle<S> {
     fn encode_size(&self) -> usize {
         self.signatures.encode_size()
     }
 }
 
-impl<S: CodecFixed<Cfg = ()> + Eq> Read for Aggregate<S> {
+impl<S: CodecFixed<Cfg = ()> + Eq> Read for Bundle<S> {
     type Cfg = usize;
 
     fn read_cfg(reader: &mut impl Buf, terms: &usize) -> Result<Self, Error> {
@@ -136,7 +136,7 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Read for Aggregate<S> {
 
 #[cfg(feature = "arbitrary")]
 impl<'a, S: CodecFixed<Cfg = ()> + Eq + arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'a>
-    for Aggregate<S>
+    for Bundle<S>
 {
     fn arbitrary(u: &mut arbitrary::Unstructured<'a>) -> arbitrary::Result<Self> {
         let signatures = Vec::<S>::arbitrary(u)?;
@@ -146,29 +146,29 @@ impl<'a, S: CodecFixed<Cfg = ()> + Eq + arbitrary::Arbitrary<'a>> arbitrary::Arb
 
 impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     /// Lists signatures in the order supplied by the caller.
-    pub fn aggregate<'a, S, I>(
+    pub fn bundle<'a, S, I>(
         &self,
         attestations: NonEmpty<I>,
-    ) -> Result<Aggregate<K::Signature>, AssemblyError>
+    ) -> Result<Bundle<K::Signature>, AssemblyError>
     where
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = &'a Attestation<S>>,
     {
-        Aggregate::assemble(self.participants.keys(), attestations)
+        Bundle::assemble(self.participants.keys(), attestations)
     }
 
     /// Verifies one signature list in term order.
-    pub fn verify_aggregate<'a, S, D>(
+    pub fn verify_bundle<'a, S, D>(
         &self,
         terms: &[Term<'a, S, D>],
-        aggregate: &Aggregate<K::Signature>,
+        bundle: &Bundle<K::Signature>,
     ) -> bool
     where
         S: Scheme<Signature = K::Signature>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
-        aggregate.verify(
+        bundle.verify(
             self.participants.keys(),
             terms,
             |signer, subject, signature| {
@@ -190,7 +190,7 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         strategy: &impl Strategy,
     ) -> Vec<bool>
     where
-        S: Aggregator<Signature = K::Signature, Aggregate = Aggregate<K::Signature>>,
+        S: Bundler<Signature = K::Signature, Bundle = Bundle<K::Signature>>,
         S::Subject<'a, D>: Subject<Namespace = N>,
         D: Digest,
     {
@@ -199,18 +199,18 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
                 subject,
                 attestation,
             } => self.verify_attestation(subject, attestation),
-            Claim::Aggregate { terms, aggregate } => self.verify_aggregate(terms, aggregate),
+            Claim::Bundle { terms, bundle } => self.verify_bundle(terms, bundle),
         })
     }
 }
 
 #[cfg(all(test, feature = "arbitrary"))]
 mod conformance {
-    use super::Aggregate;
+    use super::Bundle;
     use crate::ed25519::Signature;
     use commonware_codec::conformance::CodecConformance;
 
     commonware_conformance::conformance_tests! {
-        CodecConformance<Aggregate<Signature>>,
+        CodecConformance<Bundle<Signature>>,
     }
 }

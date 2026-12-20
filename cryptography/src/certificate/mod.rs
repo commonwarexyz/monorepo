@@ -16,7 +16,7 @@
 //!   Scheme     signs, verifies attestations and       votes
 //!              assembles certificates
 //!      ^
-//!   Aggregator combines attestations across subjects  verifies votes on different messages
+//!   Bundler    combines attestations across subjects  verifies votes on different messages
 //! ```
 //!
 //! A type implements only the traits it can honour. A verifier of the certificates of several
@@ -66,9 +66,9 @@
 //! The [`Scheme::is_attributable()`] associated function signals whether evidence can be safely
 //! exposed to third parties.
 //!
-//! # Aggregating Different Subjects
+//! # Bundling Attestations
 //!
-//! A certificate shows that a quorum signed the same subject. `Aggregator` combines
+//! A certificate shows that a quorum signed the same subject. `Bundler` combines
 //! attestations from distinct signers even when they signed different subjects.
 //!
 //! # Names vs Signing Keys
@@ -638,7 +638,7 @@ where
     Err(result)
 }
 
-/// One term of an aggregate: a signer and the subject it attested to.
+/// A signer and the subject it attested to in a bundle.
 ///
 /// `known` may carry an attestation that the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
@@ -655,10 +655,10 @@ pub struct Term<'a, S: Scheme, D: Digest> {
     pub known: Option<&'a Attestation<S>>,
 }
 
-/// An attestation or aggregate to verify with [`Aggregator::verify_claims`].
+/// An attestation or bundle to verify with [`Bundler::verify_claims`].
 #[commonware_macros::stability(ALPHA)]
 #[derive(Clone, Debug)]
-pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
+pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
     /// A standalone attestation. Its signature is always checked.
     Attestation {
         /// Subject the attestation is for.
@@ -666,28 +666,28 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
         /// Attestation to verify.
         attestation: &'i Attestation<S>,
     },
-    /// An aggregate over one or more terms.
-    Aggregate {
-        /// Terms of the aggregate, in the order it was built.
+    /// A bundle over one or more terms.
+    Bundle {
+        /// Terms of the bundle, in the order it was built.
         terms: &'i [Term<'a, S, D>],
-        /// Aggregate to verify.
-        aggregate: &'i S::Aggregate,
+        /// Bundle to verify.
+        bundle: &'i S::Bundle,
     },
 }
 
-/// A [`Scheme`] that aggregates attestations over different subjects.
+/// A [`Scheme`] that bundles attestations from distinct signers across subjects.
 ///
-/// A certificate authenticates a quorum over one subject. An aggregate can cover several
+/// A certificate authenticates a quorum over one subject. A bundle can cover several
 /// subjects, with one term per distinct signer. Callers supply the terms in assembly order
 /// and check the quorum and structure their protocol requires.
 ///
 /// # Signer Attribution
 ///
-/// Under the scheme's key registration assumptions, an aggregate binds each honest
+/// Under the scheme's key registration assumptions, a bundle binds each honest
 /// signer to its subject. Schemes that list signatures authenticate each listed
-/// signature individually. Other schemes may authenticate only the combined
-/// aggregate. Callers that need evidence of individual participation must retain
-/// and verify the corresponding attestation.
+/// signature individually. Other schemes may authenticate only the bundle as a whole.
+/// Callers that need evidence of individual participation must retain and verify
+/// the corresponding attestation.
 ///
 /// # Known Attestations
 ///
@@ -709,7 +709,7 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 /// use bytes::Bytes;
 /// use commonware_cryptography::{
 ///     Signer as _,
-///     certificate::{Aggregator as _, Scheme as _, Subject, Term},
+///     certificate::{Bundler as _, Scheme as _, Subject, Term},
 ///     ed25519, impl_certificate_ed25519,
 ///     sha256::Digest,
 /// };
@@ -744,15 +744,15 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///     .map(|key| Scheme::signer(b"votes", participants.clone(), key).unwrap())
 ///     .collect();
 ///
-/// // Each signer votes for a different proposal, and one aggregate carries every vote.
+/// // Each signer votes for a different proposal, and one bundle carries every vote.
 /// let votes: Vec<_> = schemes
 ///     .iter()
 ///     .zip(0..)
 ///     .map(|(scheme, proposal)| scheme.sign::<Digest>(Vote(proposal)).unwrap())
 ///     .collect();
-/// let aggregate = schemes[0].aggregate(non_empty![@&votes]).unwrap();
+/// let bundle = schemes[0].bundle(non_empty![@&votes]).unwrap();
 ///
-/// // The verifier checked the first vote before receiving the aggregate.
+/// // The verifier checked the first vote before receiving the bundle.
 /// let verifier = Scheme::verifier(b"votes", participants);
 /// assert!(verifier.verify_attestation::<_, Digest>(&mut rng, Vote(0), &votes[0], &Sequential));
 ///
@@ -766,43 +766,43 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///         known: (proposal == 0).then_some(vote),
 ///     })
 ///     .collect();
-/// assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
+/// assert!(verifier.verify_bundle(&mut rng, &terms, &bundle, &Sequential));
 /// ```
 #[commonware_macros::stability(ALPHA)]
-pub trait Aggregator: Scheme {
-    /// Aggregate of attestations over one or more terms.
-    type Aggregate: Clone + Debug + Eq + Hash + Send + Sync + Codec;
+pub trait Bundler: Scheme {
+    /// The value verified against an ordered list of terms.
+    type Bundle: Clone + Debug + Eq + Hash + Send + Sync + Codec;
 
-    /// Combines a non-empty stream of attestations, in term order, into an aggregate.
+    /// Combines a non-empty stream of attestations in term order.
     ///
-    /// Inputs may be unverified. Call [`Self::verify_aggregate`] to authenticate the result. Returns
+    /// Inputs may be unverified. Call [`Self::verify_bundle`] to authenticate the result. Returns
     /// [`AssemblyError::UnknownSigner`], [`AssemblyError::DuplicateSigner`], or
     /// [`AssemblyError::MalformedSignature`] for the first attestation that violates the
     /// corresponding requirement.
-    fn aggregate<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Aggregate, AssemblyError>
+    fn bundle<'a, I>(&self, attestations: NonEmpty<I>) -> Result<Self::Bundle, AssemblyError>
     where
         I: Iterator<Item = &'a Attestation<Self>>;
 
-    /// Verifies an aggregate against its terms in assembly order.
+    /// Verifies a bundle against its terms in assembly order.
     ///
     /// The terms must name at least one participant and each participant at most once.
     /// The caller must have independently verified each [`Term::known`] for its signer
     /// and subject under this scheme's keys and namespace.
-    fn verify_aggregate<R, D>(
+    fn verify_bundle<R, D>(
         &self,
         rng: &mut R,
         terms: &[Term<'_, Self, D>],
-        aggregate: &Self::Aggregate,
+        bundle: &Self::Bundle,
         strategy: &impl Strategy,
     ) -> bool
     where
         R: CryptoRng,
         D: Digest;
 
-    /// Verifies attestations and aggregates, returning one verdict per claim in input order.
+    /// Verifies attestations and bundles, returning one verdict per claim in input order.
     ///
     /// Each verdict must match the result of verifying that claim individually with
-    /// `verify_attestation` or `verify_aggregate`. An aggregate counts as one claim.
+    /// `verify_attestation` or `verify_bundle`. A bundle counts as one claim.
     fn verify_claims<R, D>(
         &self,
         rng: &mut R,
@@ -820,19 +820,17 @@ pub trait Aggregator: Scheme {
                     subject,
                     attestation,
                 } => self.verify_attestation::<_, D>(rng, subject.clone(), attestation, strategy),
-                Claim::Aggregate { terms, aggregate } => {
-                    self.verify_aggregate(rng, terms, aggregate, strategy)
-                }
+                Claim::Bundle { terms, bundle } => self.verify_bundle(rng, terms, bundle, strategy),
             })
             .collect()
     }
 
-    /// Returns an upper bound on the encoded size of an aggregate over at most `terms` terms that
-    /// decodes under [`Self::aggregate_codec_config`].
-    fn max_aggregate_size(terms: u32) -> usize;
+    /// Returns an upper bound on the encoded size of a bundle that decodes under
+    /// [`Self::bundle_codec_config`] for at most `terms` terms.
+    fn max_bundle_size(terms: u32) -> usize;
 
-    /// Encoding configuration for decoding an aggregate over at most `terms` terms.
-    fn aggregate_codec_config(terms: u32) -> <Self::Aggregate as Read>::Cfg;
+    /// Encoding configuration for decoding a bundle over at most `terms` terms.
+    fn bundle_codec_config(terms: u32) -> <Self::Bundle as Read>::Cfg;
 }
 
 /// Returns whether `terms` is non-empty and names distinct members of `participants`.
@@ -1272,8 +1270,8 @@ pub mod __private {
     pub use std::vec::Vec;
 }
 
-/// Emits certificate items that require the ALPHA aggregation API. The stability
-/// configuration belongs to this crate, not the crate invoking the scheme macro.
+/// Emits items that use `Bundler` when this crate exposes it. The stability
+/// configuration is evaluated here so the invoking crate needs no stability flags.
 #[cfg(not(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
@@ -1283,13 +1281,13 @@ pub mod __private {
 )))]
 #[doc(hidden)]
 #[macro_export]
-macro_rules! cfg_aggregator {
+macro_rules! cfg_bundler {
     ($item:item) => {
         $item
     };
 }
 
-/// Omits aggregation items when the corresponding API is unavailable.
+/// Omits items that use the unavailable bundling API.
 #[cfg(any(
     commonware_stability_BETA,
     commonware_stability_GAMMA,
@@ -1298,7 +1296,7 @@ macro_rules! cfg_aggregator {
 ))]
 #[doc(hidden)]
 #[macro_export]
-macro_rules! cfg_aggregator {
+macro_rules! cfg_bundler {
     ($item:item) => {};
 }
 
