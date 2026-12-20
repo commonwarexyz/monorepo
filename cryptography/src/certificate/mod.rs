@@ -68,9 +68,8 @@
 //!
 //! # Aggregating Different Subjects
 //!
-//! `Aggregator` combines attestations from distinct signers over different subjects.
-//! Callers can submit individual attestations and aggregates together and supply
-//! previously verified attestations to avoid repeating that work.
+//! A certificate shows that a quorum signed the same subject. `Aggregator` combines
+//! attestations from distinct signers even when they signed different subjects.
 //!
 //! # Names vs Signing Keys
 //!
