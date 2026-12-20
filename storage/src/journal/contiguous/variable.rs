@@ -1515,8 +1515,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
                 continue;
             }
 
-            // The floor's blob is scanned from the front: offset rebuild replays it from its
-            // start regardless, and a torn acknowledged page is clearer as corruption here.
+            // Check pages from the front even when frame recovery can seek past them.
             let writer = pending.get(&blob).expect("suspect blob is present");
             let valid = writer
                 .recoverable_prefix_len(0, cfg.replay_buffer, ReadOptions::default())
@@ -1528,7 +1527,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
 
             // The floor's blob must retain its acknowledged prefix: a cut at or below the last
             // acknowledged frame's start lost acknowledged data (a cut inside that frame is
-            // truncated, then rejected by replay in `align`). A floor at the blob boundary or
+            // truncated, then rejected during inspection). A floor at the blob boundary or
             // below the offsets pruning boundary acknowledges nothing here.
             if blob == floor_blob
                 && floor > blob_first_position(blob, items_per_blob)?
@@ -1729,8 +1728,7 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
         }
         let mut end = anchor;
         while let Some(writer) = self.pending.remove(&blob) {
-            // Scan one capacity-bounded blob from its retained start and rebuild every derived
-            // offset at or above the recovery anchor.
+            // Rebuild offsets at or above the anchor, up to the blob's capacity or the cap.
             let first = blob_first_position(blob, per_blob)?.max(start);
             let limit = super::blob_end_position(blob, per_blob, ceiling);
             let physical_size = writer.size();
@@ -1743,7 +1741,20 @@ impl<E: Context, V: CodecShared> Recovery<E, V> {
                 &self.cfg.codec_config,
                 self.cfg.compression.is_some(),
             );
+
+            // Recheck the last acknowledged frame before scanning the uncertain suffix.
+            // A bounded open scans from the start of the retained data in this blob.
             let mut pos = first;
+            if !self.bounded && anchor > first {
+                let offset = self.offsets.item(anchor - 1).await?;
+                if offset < physical_size {
+                    scanner.replay.seek_to(offset)?;
+                    scanner.offset = offset;
+                    pos = anchor - 1;
+                }
+            }
+
+            // A short blob must still account for every acknowledged position.
             while pos < limit {
                 match scanner.next().await? {
                     Frame::Item { offset } => {
@@ -2687,17 +2698,15 @@ impl<E: Context, V: CodecShared> Inner<E, V> {
 ///
 /// # Invariants
 ///
-/// ## 1. Data Blobs are the Source of Truth
+/// ## 1. Offset Recovery
 ///
-/// The data blobs are always the source of truth. The offsets journal is an index that may
-/// temporarily diverge during crashes. Divergences are automatically aligned during init():
-/// * If offsets are behind data after the recovery watermark: rebuild missing offsets by replaying
-///   data from the recovery anchor.
-/// * If offsets are ahead of the retained data prefix but the data still reaches the recovery
-///   watermark, truncate offsets to match the data-backed size. Retained data ending before the
-///   watermark is corruption because acknowledged data is missing.
-/// * If offsets.bounds().start < the oldest data blob's start: prune offsets to match (this can
-///   happen if we crash after pruning the data blobs but before pruning the offsets journal).
+/// The watermark advances only after both data and offsets are durable. Recovery trusts
+/// offsets below it. When the watermark falls inside a blob, an unbounded open uses the
+/// last acknowledged offset to recheck that frame, then rebuilds later offsets from data.
+///
+/// A crash can leave the two journals at different lengths. Recovery rebuilds missing
+/// offsets and discards offsets past the last complete frame. If pruning removed data
+/// blobs before the offsets journal caught up, recovery prunes the corresponding offsets.
 ///
 /// Offsets may start after the data's blob-aligned start when both are in the same blob, as in a
 /// mid-blob `init_at_size`. Offsets starting in a later blob imply corruption because we
@@ -2731,8 +2740,8 @@ impl<E: Context, V: CodecShared> Journal<E, V> {
     ///
     /// # Crash Recovery
     ///
-    /// The data blobs are the source of truth. If the offsets journal is inconsistent
-    /// it will be updated to match the data blobs.
+    /// Trusts acknowledged offsets and rebuilds the remaining offsets from the data blobs.
+    /// If the watermark falls inside a blob, recovery rechecks its last acknowledged frame.
     pub async fn init(context: E, cfg: Config<V::Cfg>) -> Result<Self, Error> {
         Ok(Self(Box::new(Inner::init(context, cfg).await?)))
     }
@@ -4300,9 +4309,49 @@ mod tests {
     }
 
     #[test]
+    fn recovery_preserves_the_synced_prefix_across_a_torn_frame() {
+        for (flush, end) in [(probability!(0.0), 2), (probability!(1.0), 5)] {
+            deterministic::Runner::default().start(|context| async move {
+                // Sync two nine-byte frames so recovery starts at the second frame.
+                context.storage().set_reopen_flush_rate(flush);
+                let cfg = initialization_cfg("torn-frame", 8);
+                let journal = Journal::init(context.child("seed"), cfg.clone())
+                    .await
+                    .unwrap();
+                let (journal, _) = journal.append_many(Many::Flat(&[0u64, 1])).await.unwrap();
+                let journal = journal.sync().await.unwrap();
+
+                // Only full pages reach the blob before the writer drops.
+                //
+                //     [0][1] | [2][3][4] [5... | ...5]
+                //            18               48     54 bytes
+                //           sync        page end     tip
+                let (journal, _) = journal
+                    .append_many(Many::Flat(&[2, 3, 4, 5]))
+                    .await
+                    .unwrap();
+                drop(journal);
+
+                // Keep each complete frame that reached storage and replace the torn one.
+                let journal = Journal::<_, u64>::init(context.child("reopen"), cfg)
+                    .await
+                    .unwrap();
+                assert_eq!(journal.bounds(), 0..end);
+                for pos in 0..end {
+                    assert_eq!(journal.read(pos).await.unwrap(), pos);
+                }
+                let (journal, pos) = journal.append(&99).await.unwrap();
+                assert_eq!(pos, end);
+                assert_eq!(journal.read(pos).await.unwrap(), 99);
+            });
+        }
+    }
+
+    #[test]
     fn test_initialization_decodes_each_recovery_frame_once() {
         for (cap, watermark, expected) in [
-            (None, 13, 3),
+            (None, 13, 1),
+            (None, 12, 2),
             (Some(13), 13, 3),
             (Some(u64::MAX), 13, 3),
             (Some(12), 13, 2),
