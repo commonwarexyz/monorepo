@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::VerifyKeyed;
 use super::{Records, Upgrader};
 use crate::{Ingress, authenticated::data::Data};
 use commonware_codec::{
@@ -816,17 +818,20 @@ impl<P: Signer, S> Records<P::PublicKey, S> for Keyed<P> {
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        <Self as Records<P::PublicKey, S>>::verify_keyed(self, name, namespace, message, signature)
+        self.verify_keyed(name, namespace, message, signature)
     }
 
     fn scheme(&self, _: &S) -> Option<u8> {
         None
     }
 
-    fn keyed_signature_size(&self) -> Option<usize> {
-        Some(<P::Signature as FixedSize>::SIZE)
+    fn keyed(&self) -> Option<(usize, &dyn VerifyKeyed<P::PublicKey>)> {
+        Some((<P::Signature as FixedSize>::SIZE, self))
     }
+}
 
+#[cfg(test)]
+impl<P: Signer> VerifyKeyed<P::PublicKey> for Keyed<P> {
     fn verify_keyed(
         &self,
         name: &P::PublicKey,
@@ -869,20 +874,8 @@ impl<P: Signer> Records<P::PublicKey, u8> for Parity<P> {
         (!suite.is_multiple_of(2)).then_some(*suite)
     }
 
-    fn keyed_signature_size(&self) -> Option<usize> {
-        <Keyed<P> as Records<P::PublicKey, u8>>::keyed_signature_size(&self.0)
-    }
-
-    fn verify_keyed(
-        &self,
-        name: &P::PublicKey,
-        namespace: NonEmptyBytes<'_>,
-        message: &[u8],
-        signature: &[u8],
-    ) -> bool {
-        <Keyed<P> as Records<P::PublicKey, u8>>::verify_keyed(
-            &self.0, name, namespace, message, signature,
-        )
+    fn keyed(&self) -> Option<(usize, &dyn VerifyKeyed<P::PublicKey>)> {
+        <Keyed<P> as Records<P::PublicKey, u8>>::keyed(&self.0)
     }
 }
 
@@ -963,7 +956,7 @@ impl<U: Upgrader> InfoVerifier<U> {
     /// Returns the encoded width of a legacy `Greeting` or `Peers` signature, or `None` when
     /// peer names are not signing keys.
     pub fn keyed_signature_size(&self) -> Option<usize> {
-        self.identity.keyed_signature_size()
+        self.identity.keyed().map(|(size, _)| size)
     }
 
     /// Validate the peer information of a `Peers` message: each entry must verify under the key
@@ -1080,8 +1073,9 @@ impl<U: Upgrader> InfoVerifier<U> {
 
     /// Verify a legacy [Info] signature under the key its name is.
     fn verify_keyed_info(&self, info: &Info<U::Name>) -> Result<(), Error> {
+        let (_, verifier) = self.identity.keyed().ok_or(Error::InvalidSignature)?;
         let message = (info.ingress.clone(), info.timestamp).encode();
-        if !self.identity.verify_keyed(
+        if !verifier.verify_keyed(
             &info.name,
             record_namespace(&self.ip_namespace),
             &message,
@@ -1188,8 +1182,8 @@ mod tests {
     /// Returns whether `info` verifies under the key its name is.
     fn verify_keyed(upgrader: &TestUpgrader, info: &Info<PublicKey>) -> bool {
         let message = (info.ingress.clone(), info.timestamp).encode();
-        Records::verify_keyed(
-            upgrader.identity(),
+        let (_, verifier) = upgrader.identity().keyed().unwrap();
+        verifier.verify_keyed(
             &info.name,
             NonEmptyBytes!(NAMESPACE),
             &message,
@@ -1493,6 +1487,35 @@ mod tests {
         })
         .encode();
         assert!(Payload::<PublicKey, Signature>::decode_cfg(named_only, &cfg).is_ok());
+    }
+
+    /// Both legacy tags require a verifier, even when the frame is otherwise valid.
+    #[test]
+    fn named_only_rejects_legacy_records() {
+        // Encode a valid legacy greeting and an empty list of peers.
+        let info = signed_peer_info(&mut test_rng());
+        let greeting = Payload::<PublicKey, Signature>::Greeting(info).encode();
+        let peers = Payload::<PublicKey, Signature>::Peers(Vec::new()).encode();
+        let mut cfg = PayloadConfig {
+            max_bit_vec: 8,
+            max_peers: 4,
+            max_data_length: 0,
+            max_signature_size: Signature::SIZE,
+            keyed: None,
+        };
+
+        // Change only whether the identity supplies legacy verification.
+        for frame in [&greeting, &peers] {
+            cfg.keyed = None;
+            assert!(matches!(
+                Payload::<PublicKey, Signature>::decode_cfg(Copying(frame.as_ref()), &cfg),
+                Err(CodecError::Invalid(_, "peer names are not signing keys"))
+            ));
+            cfg.keyed = Some(());
+            assert!(
+                Payload::<PublicKey, Signature>::decode_cfg(Copying(frame.as_ref()), &cfg).is_ok()
+            );
+        }
     }
 
     /// Checks that legacy `Peers` is its tag, the count and each legacy record, with no set

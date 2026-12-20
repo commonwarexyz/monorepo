@@ -3452,14 +3452,6 @@ mod tests {
         fn scheme(&self, _: &u8) -> Option<u8> {
             Some(7)
         }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
-            false
-        }
     }
 
     /// Checks that a peer may change its key within one protocol. Two tracked sets register it
@@ -3810,14 +3802,6 @@ mod tests {
         fn scheme(&self, suite: &u8) -> Option<u8> {
             matches!(suite, 1 | 2 | 11).then_some(suite % 10)
         }
-
-        fn keyed_signature_size(&self) -> Option<usize> {
-            None
-        }
-
-        fn verify_keyed(&self, _: &PublicKey, _: NonEmptyBytes<'_>, _: &[u8], _: &[u8]) -> bool {
-            false
-        }
     }
 
     /// Checks that the local record is signed once per own suite, on first use, with the key
@@ -3936,18 +3920,6 @@ mod tests {
             }
             fn scheme(&self, suite: &u8) -> Option<u8> {
                 (*suite != 0).then_some(*suite)
-            }
-            fn keyed_signature_size(&self) -> Option<usize> {
-                None
-            }
-            fn verify_keyed(
-                &self,
-                _: &PublicKey,
-                _: NonEmptyBytes<'_>,
-                _: &[u8],
-                _: &[u8],
-            ) -> bool {
-                false
             }
         }
 

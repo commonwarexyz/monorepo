@@ -189,9 +189,9 @@
 //! ([Known Limits](#known-limits)).
 //!
 //! A bootstrapper that no tracked set names listens under any key it holds, so dialers may
-//! reach it under different keys, and it never dials a peer on account of its own key. Every
-//! suite registered in a peer set or bootstrapper list must be configured on the local
-//! handshake.
+//! reach it under different keys, and it never dials a peer on account of its own key.
+//! To verify a peer's record, configure its entry and register its public key. Signing
+//! a local record also requires the private key that the local suite names.
 //!
 //! ## Records
 //!
@@ -658,14 +658,16 @@ pub trait Records<N: Array, S>: Send + Sync + 'static {
     /// name alone).
     fn scheme(&self, suite: &S) -> Option<u8>;
 
-    /// Returns the encoded width of a signature made by a key of the name's own type (for legacy
-    /// `Greeting` / `Peers` gossip), or `None` when peer names are not signing keys.
-    fn keyed_signature_size(&self) -> Option<usize>;
+    /// Returns the fixed signature width and verifier for legacy `Greeting` and `Peers`.
+    /// Leave this absent when names are labels. Discovery then rejects both legacy tags.
+    fn keyed(&self) -> Option<(usize, &dyn VerifyKeyed<N>)> {
+        None
+    }
+}
 
-    /// Returns whether `signature` verifies `message` in `namespace` under the key `name`
-    /// itself is.
-    ///
-    /// Returns `false` when peer names are not signing keys or `name` does not decode as one.
+/// Verifies legacy address records under the public key encoded by the peer's name.
+pub trait VerifyKeyed<N: Array> {
+    /// Returns false if the name does not encode a key or the signature is invalid.
     fn verify_keyed(
         &self,
         name: &N,
@@ -744,10 +746,12 @@ impl<N: Array> Records<N, SakeCupsSuite> for Identity<N> {
         suite.handshake().scheme()
     }
 
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.keyed_signature_size()
+    fn keyed(&self) -> Option<(usize, &dyn VerifyKeyed<N>)> {
+        Some((self.keyed_signature_size()?, self))
     }
+}
 
+impl<N: Array> VerifyKeyed<N> for Identity<N> {
     fn verify_keyed(
         &self,
         name: &N,
@@ -3284,13 +3288,8 @@ mod tests {
                 &signature
             ));
         }
-        assert!(!Records::verify_keyed(
-            &identity,
-            &key,
-            GOSSIP_NAMESPACE,
-            summary.as_ref(),
-            &signature
-        ));
+        let (_, verifier) = identity.keyed().unwrap();
+        assert!(!verifier.verify_keyed(&key, GOSSIP_NAMESPACE, summary.as_ref(), &signature));
 
         // A secp256r1 name is not the encoding of an Ed25519 key.
         let name = standard::PrivateKey::from_seed(0).public_key();
@@ -3757,7 +3756,7 @@ mod tests {
                 info.signature.0.as_ref(),
             )
         };
-        let width = Records::keyed_signature_size(multi.identity()).unwrap();
+        let (width, _) = multi.identity().keyed().unwrap();
         let read_by_multi =
             types::Info::<ed25519::PublicKey>::decode_cfg(stock_record.encode(), &width).unwrap();
         assert!(verifies(&multi, &read_by_multi));

@@ -64,7 +64,7 @@ use commonware_cryptography_ml_dsa::{self as ml_dsa, MlDsa65};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Manager as _, Receiver as _, Recipients, Sender as _,
-    authenticated::discovery::{self, Config, Network, Oracle},
+    authenticated::discovery::{self, Config, Network, Oracle, Records as _},
 };
 use commonware_runtime::{
     Clock, Handle, IoBuf, Metrics as _, Quota, Runner as _, Sink, Spawner as _, Stream,
@@ -263,10 +263,16 @@ where
         self.recorded.inner.identity().scheme(suite)
     }
 
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.recorded.inner.identity().keyed_signature_size()
+    fn keyed(&self) -> Option<(usize, &dyn discovery::VerifyKeyed<U::Name>)> {
+        let (size, _) = self.recorded.inner.identity().keyed()?;
+        Some((size, self))
     }
+}
 
+impl<U: discovery::Upgrader> discovery::VerifyKeyed<U::Name> for Observed<U>
+where
+    U::Suite: Clone + Send + Sync + 'static,
+{
     fn verify_keyed(
         &self,
         name: &U::Name,
@@ -278,7 +284,10 @@ where
             .recorded
             .inner
             .identity()
-            .verify_keyed(name, namespace, message, signature);
+            .keyed()
+            .is_some_and(|(_, verifier)| {
+                verifier.verify_keyed(name, namespace, message, signature)
+            });
         if verified {
             self.keyed.lock().push((self.recorded.name(), name.clone()));
         }

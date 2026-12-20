@@ -429,10 +429,16 @@ where
         self.inner.identity().scheme(suite)
     }
 
-    fn keyed_signature_size(&self) -> Option<usize> {
-        self.inner.identity().keyed_signature_size()
+    fn keyed(&self) -> Option<(usize, &dyn discovery::VerifyKeyed<U::Name>)> {
+        let (size, _) = self.inner.identity().keyed()?;
+        Some((size, self))
     }
+}
 
+impl<U: discovery::Upgrader> discovery::VerifyKeyed<U::Name> for Logged<U>
+where
+    U::Suite: Clone + Send + Sync + 'static,
+{
     fn verify_keyed(
         &self,
         name: &U::Name,
@@ -440,10 +446,9 @@ where
         message: &[u8],
         signature: &[u8],
     ) -> bool {
-        let valid = self
-            .inner
-            .identity()
-            .verify_keyed(name, namespace, message, signature);
+        let valid = self.inner.identity().keyed().is_some_and(|(_, verifier)| {
+            verifier.verify_keyed(name, namespace, message, signature)
+        });
         self.journal.lock().push(Event::Verified {
             local: self.inner.name(),
             name: name.clone(),

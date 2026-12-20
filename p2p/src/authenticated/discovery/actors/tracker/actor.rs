@@ -611,7 +611,8 @@ mod tests {
             };
             assert_eq!(tracker_info.name, tracker_pk);
             assert_eq!(tracker_info.ingress, cfg.myself.ingress);
-            assert!(cfg.myself.keys.verify_keyed(
+            let (_, verifier) = cfg.myself.keys.keyed().unwrap();
+            assert!(verifier.verify_keyed(
                 &tracker_info.name,
                 NonEmptyBytes::new(&ip_namespace).unwrap(),
                 &(tracker_info.ingress.clone(), tracker_info.timestamp).encode(),
