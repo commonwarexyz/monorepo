@@ -14,7 +14,7 @@ use commonware_codec::{Encode, EncodeShared};
 use commonware_cryptography::{Digest, Hasher};
 use commonware_parallel::Strategy;
 use commonware_utils::{non_empty_range, range::NonEmptyRange};
-use std::{future::Future, num::NonZeroU64};
+use std::future::Future;
 
 /// Database configuration that can produce the configuration for its sync journal.
 pub trait Config {
@@ -139,7 +139,6 @@ pub(in crate::qmdb) trait Hooks<DB: Database>: Sized + Send {
         journal: DB::Journal,
         pinned_nodes: Option<Vec<DB::Digest>>,
         range: NonEmptyRange<Location<DB::Family>>,
-        apply_batch_size: NonZeroU64,
     ) -> impl Future<Output = Result<Self, Error<DB::Family>>> + Send;
 
     /// Persist any state that must remain provisional until the engine verifies the rebuilt root.
@@ -360,7 +359,6 @@ mod tests {
                     },
                     max_outstanding_requests: NZUsize!(1),
                     fetch_batch_size: NZU64!(10),
-                    apply_batch_size: NZU64!(10),
                     db_config: config.clone(),
                     update_rx: None,
                     finish_rx: None,
@@ -488,7 +486,6 @@ mod tests {
                 },
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(1),
-                apply_batch_size: NZU64!(1),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -533,7 +530,6 @@ mod tests {
                     target: target.clone(),
                     max_outstanding_requests: NZUsize!(1),
                     fetch_batch_size: NZU64!(4),
-                    apply_batch_size: NZU64!(4),
                     db_config: local_config.clone(),
                     update_rx: None,
                     finish_rx: None,
@@ -554,7 +550,6 @@ mod tests {
                 target: target.clone(),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(4),
-                apply_batch_size: NZU64!(4),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -616,7 +611,6 @@ mod tests {
                 },
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(1),
-                apply_batch_size: NZU64!(1),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -678,7 +672,6 @@ mod tests {
                 target: target.clone(),
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(2),
-                apply_batch_size: NZU64!(2),
                 db_config: local_config.clone(),
                 update_rx: None,
                 finish_rx: None,
@@ -771,7 +764,6 @@ mod tests {
                 target,
                 max_outstanding_requests: NZUsize!(1),
                 fetch_batch_size: NZU64!(2),
-                apply_batch_size: NZU64!(2),
                 db_config: local.clone(),
                 update_rx,
                 finish_rx: None,

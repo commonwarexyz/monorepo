@@ -17,11 +17,7 @@ use commonware_cryptography::{Digest, Hasher};
 use commonware_macros::{boxed, select};
 use commonware_runtime::Supervisor as _;
 use commonware_utils::channel::{mpsc, ring};
-use futures::{
-    TryStreamExt as _,
-    future::{Aborted, Either, pending},
-    pin_mut,
-};
+use futures::future::{Aborted, Either, pending};
 use mpsc::error::TryRecvError;
 use std::{
     collections::BTreeMap,
@@ -29,6 +25,10 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     sync::Arc,
 };
+
+// Only the pins survive each batch. Limit the temporary tree to about 16K
+// nodes, or 512 KiB of node digests with SHA-256.
+const PIN_BATCH_SIZE: usize = 1 << 13;
 
 /// Type alias for sync engine errors
 type Error<DB, S> =
@@ -164,8 +164,6 @@ where
     pub max_outstanding_requests: NonZeroUsize,
     /// Maximum operations to fetch per batch
     pub fetch_batch_size: NonZeroU64,
-    /// Number of operations to apply in a single batch
-    pub apply_batch_size: NonZeroU64,
     /// Database-specific configuration
     pub db_config: DB::Config,
     /// Channel for receiving sync target updates.
@@ -211,9 +209,6 @@ where
 
     /// Maximum operations to fetch in a single batch
     fetch_batch_size: NonZeroU64,
-
-    /// Number of operations to apply in a single batch
-    apply_batch_size: NonZeroU64,
 
     /// Journal that operations are applied to during sync
     journal: DB::Journal,
@@ -317,7 +312,6 @@ where
             target: config.target,
             max_outstanding_requests: config.max_outstanding_requests,
             fetch_batch_size: config.fetch_batch_size,
-            apply_batch_size: config.apply_batch_size,
             journal,
             source: Arc::new(config.source),
             context: config.context,
@@ -439,17 +433,20 @@ where
         let mut pins = self.pinned_nodes.take().unwrap_or_default();
         let hasher = qmdb::hasher::<DB::Hasher>();
         let config = self.config.journal_config();
+
+        // Several small batches can share the digests from one journal read.
         while start < new_start {
-            let end = new_start.min(start.saturating_add(self.apply_batch_size.get()));
-            let batches = self.journal.replay(&config, start..end);
-            pin_mut!(batches);
-            while let Some(ops) = batches.try_next().await? {
+            let leaves = self
+                .journal
+                .replay_leaves(&config, start..new_start, &hasher)
+                .await?;
+            for chunk in leaves.chunks(PIN_BATCH_SIZE) {
                 let base = Mem::from_components(Vec::new(), start, pins)?;
                 let tree = base
                     .new_batch()
-                    .add_many(&hasher, &ops)
+                    .add_leaf_digests(chunk.iter().copied())
                     .merkleize(&base, &hasher);
-                start += ops.len() as u64;
+                start = tree.leaves();
                 pins = tree.pinned_nodes_at(&base, start)?;
             }
         }
@@ -781,7 +778,6 @@ where
             self.journal,
             self.pinned_nodes,
             self.target.range,
-            self.apply_batch_size,
         )
         .await?;
 
@@ -816,7 +812,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        merkle::{Proof, mmr::Family as MmrFamily},
+        merkle::{Proof, hasher::Hasher as MerkleHasher, mmr::Family as MmrFamily},
         qmdb::{
             operation::Committable,
             sync::{
@@ -897,12 +893,13 @@ pub(crate) mod tests {
             Location::new(self.size)
         }
 
-        fn replay(
+        async fn replay_leaves<H: MerkleHasher<MmrFamily>>(
             &self,
             _: &Self::Config,
-            _range: Range<Location<MmrFamily>>,
-        ) -> impl futures::Stream<Item = Result<Vec<i32>, Self::Error>> + Send {
-            futures::stream::poll_fn(|_| unreachable!("the test journal tracks only its size"))
+            _: Range<Location<MmrFamily>>,
+            _: &H,
+        ) -> Result<Vec<H::Digest>, qmdb::Error<MmrFamily>> {
+            unreachable!("the test journal tracks only its size")
         }
 
         async fn append(mut self, ops: Vec<Self::Op>) -> Result<Self, Self::Error> {
@@ -952,7 +949,6 @@ pub(crate) mod tests {
             _journal: TestJournal,
             _pinned_nodes: Option<Vec<sha256::Digest>>,
             _range: commonware_utils::range::NonEmptyRange<Location<MmrFamily>>,
-            _apply_batch_size: NonZeroU64,
         ) -> Result<Self, qmdb::Error<MmrFamily>> {
             Ok(Self)
         }
@@ -1018,7 +1014,6 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
             db_config: TestConfig {
                 journal_size,
                 local_state_discards: Arc::new(AtomicUsize::new(0)),
@@ -1047,7 +1042,6 @@ pub(crate) mod tests {
             },
             max_outstanding_requests: NZUsize!(1),
             fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
             update_rx: None,
             finish_rx: None,
             reached_target_tx: None,
@@ -1357,7 +1351,6 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
-                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,
@@ -1425,7 +1418,6 @@ pub(crate) mod tests {
                 target: target.clone(),
                 context,
                 source: target_db.clone(),
-                apply_batch_size: NZU64!(1024),
                 max_outstanding_requests: NZUsize!(1),
                 update_rx: None,
                 finish_rx: None,

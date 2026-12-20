@@ -548,7 +548,6 @@ mod tests {
     const fn sync_config() -> SyncEngineConfig {
         SyncEngineConfig {
             fetch_batch_size: NZU64!(1),
-            apply_batch_size: NZU64!(1),
             max_outstanding_requests: NZUsize!(1),
         }
     }
