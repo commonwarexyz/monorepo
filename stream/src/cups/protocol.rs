@@ -645,10 +645,10 @@ impl<C: Cipher, O: Sink> Sender<C, O> {
         B: Into<IoBufs>,
         I: IntoIterator<Item = B>,
     {
-        // A saturating total cannot overflow, so the sizing pass reaches every record and reports
-        // any oversized one before anything is sealed.
+        // A lazy batch can promise more items than fit in memory. Bound the initial reservation
+        // and saturate the total so an oversized record is reported before sealing anything.
         let bufs = bufs.into_iter();
-        let mut messages = Vec::with_capacity(bufs.size_hint().0);
+        let mut messages = Vec::with_capacity(bufs.size_hint().0.min(64));
         let mut total_len = 0usize;
         for buf in bufs {
             let msg = buf.into();
@@ -767,6 +767,7 @@ mod test {
     use futures::FutureExt as _;
     use rstest::rstest;
 
+    use std::iter::repeat_n;
     /// Message limit, in bytes, of the test senders and receivers.
     const MAX_MESSAGE_SIZE: u32 = 64 * 1024;
 
@@ -1424,5 +1425,26 @@ mod test {
                 }
             });
         }
+    }
+
+    /// Regression test for https://github.com/commonwarexyz/monorepo/pull/5018.
+    /// An oversized first message must fail before a large batch can exhaust capacity.
+    #[rstest]
+    fn pr_5018_regression(#[values(Version::V0, Version::V1)] version: Version) {
+        deterministic::Runner::default().start(|_| async move {
+            // Use a lazy batch whose lower bound cannot fit in a vector.
+            let (sink, stream) = mocks::Channel::init();
+            let mut sender = sender(sink, 64, version);
+            let mut receiver = receiver(stream, 64, version);
+            let batch = repeat_n([0u8; 65].as_slice(), usize::MAX);
+            assert!(matches!(
+                sender.send_many(batch).await,
+                Err(Error::SendTooLarge(65))
+            ));
+
+            // The peer can still open the first record at the exact limit.
+            sender.send(vec![1u8; 64]).await.unwrap();
+            assert_eq!(receiver.recv().await.unwrap().coalesce(), &[1u8; 64]);
+        });
     }
 }
