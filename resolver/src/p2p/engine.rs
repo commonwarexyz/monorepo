@@ -51,7 +51,7 @@ where
     /// Manages the list of peers that can be used to fetch data
     peer_provider: D,
 
-    /// The blocker that will be used to block peers that send invalid responses
+    /// Requests peer blocks and reports the network's current blocked set.
     blocker: B,
 
     /// Used to detect changes in the peer set
@@ -295,7 +295,7 @@ where
                         wire::Payload::Error => self.handle_network_error_response(peer, msg.id),
                     },
                     Err(err) => {
-                        trace!(?err, ?peer, "decode failed");
+                        commonware_p2p::block!(self.blocker, peer, ?err, "invalid message");
                     }
                 };
             },

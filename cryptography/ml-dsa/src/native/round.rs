@@ -224,11 +224,11 @@ pub mod fuzz {
 
     use super::*;
     use crate::native::{
-        MlDsa44, MlDsa65, backends,
+        MlDsa44, MlDsa65,
         poly::{N, fuzz::polys},
     };
     use arbitrary::{Arbitrary, Unstructured};
-    use commonware_simd::Operation;
+    use commonware_simd::{Operation, check_dispatch};
     use core::marker::PhantomData;
 
     /// FIPS 204, Algorithm 35. Returns `(r1, r0)`.
@@ -320,7 +320,7 @@ pub mod fuzz {
 
     /// Checks every kernel on `r` and `z` against the algorithms of FIPS 204.
     fn check<P: Parameters>(r: Vec<Poly>, z: Vec<Poly>) {
-        let rounded = backends::run!(&Round::<P>(r.clone(), z.clone(), PhantomData));
+        let rounded = check_dispatch(&Round::<P>(r.clone(), z.clone(), PhantomData));
         let mut count = 0;
         for (index, (r, z)) in r.iter().zip(&z).enumerate() {
             for i in 0..N {

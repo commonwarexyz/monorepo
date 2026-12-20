@@ -794,9 +794,10 @@ mod tests {
         });
     }
 
+    /// A subchannel routes both direct sends and sends to a filtered set of peers.
     #[test]
     fn test_basic_routing() {
-        // Can register a subchannel and send messages to it.
+        // Connect two peers on the same subchannel.
         let executor = deterministic::Runner::default();
         executor.start(|context| async move {
             let mut oracle = start_network(context.child("network"));
@@ -808,12 +809,21 @@ mod tests {
             let (_, mut sub_rx1) = handle1.register(7).await.unwrap();
             let (mut sub_tx2, _) = handle2.register(7).await.unwrap();
 
-            // Send and receive
+            // A direct send reaches the registered receiver.
             let payload = IoBuf::from(b"hello");
             let _ = sub_tx2.send(Recipients::One(pk1.clone()), payload.clone(), false);
             let (from, bytes) = sub_rx1.recv().await.unwrap();
             assert_eq!(from, pk2);
             assert_eq!(bytes, payload);
+
+            // The subchannel forwards the exclusion to the underlying sender.
+            let excluded = sub_tx2.check(Recipients::AllBut(pk1.clone())).unwrap();
+            assert!(excluded.recipients().is_empty());
+            assert!(excluded.send(b"excluded", false).accepted());
+            let checked = sub_tx2.check(Recipients::AllBut(pk(2))).unwrap();
+            assert_eq!(checked.recipients(), vec![pk1]);
+            assert!(checked.send(payload.clone(), false).accepted());
+            assert_eq!(sub_rx1.recv().await.unwrap(), (pk2, payload));
         });
     }
 

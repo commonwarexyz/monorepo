@@ -1,0 +1,39 @@
+[package]
+name = "commonware-cryptography-sha2"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "SHA-256 and SHA-512 hashing and batched block compression with commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/sha2"
+documentation = "https://docs.rs/commonware-cryptography-sha2"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-parallel.workspace = true
+commonware-simd.workspace = true
+zeroize = { workspace = true, features = ["zeroize_derive"] }
+
+[dev-dependencies]
+commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-formatting.workspace = true
+
+[lib]
+bench = false
+
+[features]
+default = [ "std" ]
+std = [
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"zeroize/std",
+]

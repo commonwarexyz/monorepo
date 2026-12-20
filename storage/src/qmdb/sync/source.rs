@@ -601,7 +601,6 @@ where
 }
 
 /// Serves the journal as it was at capture, exactly as [authenticated::Journal] serves it.
-#[commonware_macros::stability(ALPHA)]
 impl<F, C, H, S> Source for authenticated::Snapshot<F, C, H, S>
 where
     F: Family,

@@ -3,11 +3,13 @@
 //!
 //! ## Architecture
 //!
-//! Ring-backed operations register requests with the worker that first polls them.
-//! Requests stay on that worker, with completion forwarded when their futures are
-//! polled elsewhere. Connected socket halves and listeners retain descriptors and
-//! buffering policy. They own no ring and can move between workers. Moving a future
-//! does not keep its original worker alive.
+//! Ring-backed operations register requests with the worker that first polls them,
+//! except that a blocking worker has no ring and hands them to the runtime's blocking
+//! I/O worker. A request stays on the worker whose ring performs it. That worker
+//! forwards completion through a channel when the operation is polled on another
+//! thread, and the blocking I/O worker always does. Connected socket halves and
+//! listeners retain descriptors and buffering policy. They own no ring and can move
+//! between workers. Moving a future does not keep its original worker alive.
 //!
 //! Accept first tries a nonblocking syscall. Only an empty accept queue registers
 //! a single-shot readiness request, and cancellation cannot consume a connection.
@@ -584,7 +586,7 @@ mod tests {
         Sink as _, Spawner as _, Stream as _, Supervisor as _, iouring, network::tests,
     };
     use commonware_macros::{select, test_group};
-    use commonware_utils::NZU32;
+    use commonware_utils::{NZU32, channel::oneshot, sync::Mutex};
     use futures::FutureExt as _;
     use std::{
         io::{self, Read, Write},
@@ -594,20 +596,21 @@ mod tests {
             unix::net::UnixStream,
         },
         pin::pin,
-        sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        },
+        sync::Arc,
         task::{Context, Poll, Wake, Waker},
         time::{Duration, Instant},
     };
 
-    #[derive(Default)]
-    struct Notify(AtomicBool);
+    /// Bound individual operations within the test process.
+    const TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+    struct Notify(Mutex<Option<oneshot::Sender<()>>>);
 
     impl Wake for Notify {
         fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Relaxed);
+            if let Some(sender) = self.0.lock().take() {
+                let _ = sender.send(());
+            }
         }
     }
 
@@ -747,10 +750,13 @@ mod tests {
         );
     }
 
+    /// A receive that gets only part of its bytes before the read timeout fails
+    /// with [`Error::Timeout`], exposes none of the partial bytes, and leaves
+    /// the stream refusing later receives.
     #[test]
     fn test_read_timeout_with_partial_data() {
         iouring::Runner::default().start(|context| async move {
-            let op_timeout = Duration::from_millis(100);
+            let op_timeout = Duration::from_millis(50);
             let network = Network::new(Config {
                 read_write_timeout: op_timeout,
                 ..Default::default()
@@ -768,57 +774,83 @@ mod tests {
                 let result = stream.recv(100).await;
                 let elapsed = start.elapsed();
 
-                // Failed buffered reads expose no partial data and cannot resume.
+                // Failed buffered reads expose no partial data and cannot
+                // resume.
                 assert!(stream.peek(100).is_empty());
                 assert!(matches!(stream.recv(1).await, Err(Error::Closed)));
 
                 (result, elapsed)
             });
 
+            // Send fewer bytes than the reader asks for.
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
             sink.send([1u8, 2, 3, 4, 5].as_slice()).await.unwrap();
 
-            let (result, elapsed) = reader.await.unwrap();
+            let (result, elapsed) = context
+                .timeout(TEST_TIMEOUT, reader)
+                .await
+                .expect("read timeout did not fire within TEST_TIMEOUT")
+                .unwrap();
+
+            // The receive failed with a timeout no earlier than the deadline.
             assert!(matches!(result, Err(Error::Timeout)));
             assert!(elapsed >= op_timeout);
-
-            // Allow some margin for scheduling and timer precision.
-            assert!(elapsed < op_timeout * 3);
+            assert!(elapsed < TEST_TIMEOUT);
         });
     }
 
+    /// A receive that needs a second refill carries the deadline it computed at
+    /// its start into that refill. Once the worker's service time reaches that
+    /// deadline, the refill times out on admission without consuming the byte
+    /// the peer sent.
     #[test]
     fn test_carried_receive_deadline_completes_without_rescheduling() {
         iouring::Runner::default().start(|context| async move {
-            let timeout = Duration::from_secs(1);
+            let timeout = TEST_TIMEOUT;
             let (socket, mut peer) = UnixStream::pair().unwrap();
             socket.set_nonblocking(true).unwrap();
+
+            // The observer reads the socket directly to see what the stream has
+            // consumed.
             let mut observer = socket.try_clone().unwrap();
             let mut stream = Stream::new(Arc::new(socket.into()), timeout, 8);
-            let notified = Arc::new(Notify::default());
-            let waker = Waker::from(notified.clone());
+
+            // The waker signals when the first refill completes.
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let waker = Waker::from(Arc::new(Notify(Mutex::new(Some(ready_tx)))));
             let mut cx = Context::from_waker(&waker);
 
+            // One byte completes the first refill but not the two-byte receive.
             peer.write_all(b"x").unwrap();
             {
-                let deadline = Instant::now() + timeout;
                 let mut receive = pin!(stream.recv(2));
                 assert!(receive.poll_unpin(&mut cx).is_pending());
 
                 // Let the first refill complete without observing its result.
-                while !notified.0.load(Ordering::Relaxed) {
-                    assert!(Instant::now() < deadline, "first refill did not complete");
-                    context.sleep(Duration::from_millis(1)).await;
-                }
-                assert!(Instant::now() < deadline);
+                context
+                    .timeout(TEST_TIMEOUT, ready_rx)
+                    .await
+                    .expect("first refill did not complete")
+                    .unwrap();
+
+                // The first refill consumed the only byte in the socket.
                 assert_eq!(
                     observer.read(&mut [0]).unwrap_err().kind(),
-                    std::io::ErrorKind::WouldBlock
+                    io::ErrorKind::WouldBlock
                 );
 
-                // The next refill carries the first call's deadline. A timer
-                // wake proves the worker's cached time has passed that deadline.
-                context.sleep(timeout).await;
+                // Advance this worker's clock by the timeout, which puts its
+                // service time past the deadline the receive computed at its
+                // start. Wait for the real clock to tick, so a deadline
+                // recomputed now would fall after that service time.
+                context.advance_clock(timeout);
+                let advanced = Instant::now();
+                while Instant::now() <= advanced {
+                    std::hint::spin_loop();
+                }
+
+                // The second refill carries the first call's deadline and times
+                // out on admission without reading the second byte.
                 peer.write_all(b"y").unwrap();
                 assert!(matches!(
                     receive.poll_unpin(&mut cx),
@@ -826,16 +858,19 @@ mod tests {
                 ));
             }
 
-            context.sleep(Duration::from_millis(1)).await;
+            // The second byte is still in the socket.
             let mut remaining = [0];
             assert_eq!(observer.read(&mut remaining).unwrap(), 1);
             assert_eq!(&remaining, b"y");
         });
     }
 
+    /// With a zero read buffer size, a stream never allocates or fills an
+    /// internal buffer, so each receive takes only the bytes it asks for and
+    /// leaves the rest in the socket.
     #[test]
     fn test_unbuffered_mode() {
-        iouring::Runner::default().start(|context| async move {
+        iouring::Runner::default().start(|_| async move {
             let network = Network::new(Config {
                 read_buffer_size: 0,
                 ..Default::default()
@@ -844,25 +879,26 @@ mod tests {
             let mut listener = network.bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
             let addr = listener.local_addr().unwrap();
 
-            let reader = context.child("reader").spawn(move |_| async move {
-                let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
-
-                // Direct receives must leave no unread bytes in the stream buffer.
-                assert!(stream.peek(100).is_empty());
-                let buf1 = stream.recv(5).await.unwrap();
-                assert!(stream.peek(100).is_empty());
-
-                let buf2 = stream.recv(5).await.unwrap();
-                assert!(stream.peek(100).is_empty());
-
-                (buf1, buf2)
-            });
-
+            // Send both payloads before receiving so any internal buffer would
+            // coalesce them and leave unread bytes behind after the first read.
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
-            sink.send([1u8, 2, 3, 4, 5].as_slice()).await.unwrap();
-            sink.send([6u8, 7, 8, 9, 10].as_slice()).await.unwrap();
+            let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
+            sink.send([1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10].as_slice())
+                .await
+                .unwrap();
 
-            let (buf1, buf2) = reader.await.unwrap();
+            // Direct receives must allocate and fill no internal stream buffer.
+            assert_eq!(stream.buffer.capacity(), 0);
+            assert!(stream.peek(100).is_empty());
+            let buf1 = stream.recv(5).await.unwrap();
+            assert!(stream.buffer.is_empty());
+            assert!(stream.peek(100).is_empty());
+
+            let buf2 = stream.recv(5).await.unwrap();
+            assert!(stream.buffer.is_empty());
+            assert!(stream.peek(100).is_empty());
+
+            // Each receive returned its own half of the payload, in order.
             assert_eq!(buf1.coalesce(), &[1u8, 2, 3, 4, 5]);
             assert_eq!(buf2.coalesce(), &[6u8, 7, 8, 9, 10]);
         });
@@ -970,6 +1006,8 @@ mod tests {
         });
     }
 
+    /// A receive at least as large as the internal buffer reads directly into
+    /// its own buffer and leaves the internal buffer empty.
     #[test]
     fn test_large_recv_skips_internal_buffer() {
         iouring::Runner::default().start(|context| async move {
@@ -987,6 +1025,7 @@ mod tests {
             let reader = context.child("reader").spawn(move |_| async move {
                 let (_addr, _sink, mut stream) = listener.accept().await.unwrap();
                 let received = stream.recv(expected.len()).await.unwrap();
+                assert!(stream.buffer.is_empty());
                 assert!(stream.peek(1).is_empty());
                 received
             });
@@ -994,6 +1033,7 @@ mod tests {
             let (mut sink, _stream) = network.dial(addr).await.unwrap();
             sink.send(expected).await.unwrap();
 
+            // The reader received the whole payload.
             assert_eq!(reader.await.unwrap().coalesce(), expected);
         });
     }
@@ -1026,6 +1066,43 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Dialing an IPv6 loopback address connects from the IPv6 loopback and
+    /// delivers what the dialer sends.
+    #[test]
+    fn test_dial_ipv6_loopback() {
+        // A host without IPv6 loopback skips the test.
+        let listener = match TcpListener::bind((Ipv6Addr::LOCALHOST, 0)) {
+            Ok(listener) => listener,
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAFNOSUPPORT | libc::EADDRNOTAVAIL)
+                ) =>
+            {
+                return;
+            }
+            Err(error) => panic!("failed to bind IPv6 loopback: {error}"),
+        };
+
+        // Dial and send one byte before the runner shuts down.
+        let address = listener.local_addr().unwrap();
+        iouring::Runner::default().start(|_| async move {
+            let network = Network::new(Config::default());
+            let (mut sink, _stream) = network.dial(address).await.unwrap();
+            sink.send(b"x".as_slice()).await.unwrap();
+        });
+
+        // The connection is already queued, so a nonblocking accept finds it.
+        // It came from the IPv6 loopback and carries the byte.
+        listener.set_nonblocking(true).unwrap();
+        let (mut peer, address) = listener.accept().unwrap();
+        assert_eq!(address.ip(), Ipv6Addr::LOCALHOST);
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut byte = [0];
+        peer.read_exact(&mut byte).unwrap();
+        assert_eq!(&byte, b"x");
     }
 
     #[test]

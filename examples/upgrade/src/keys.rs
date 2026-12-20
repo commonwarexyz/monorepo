@@ -12,7 +12,7 @@ use crate::{
 };
 use commonware_consensus::types::{Epoch, Height};
 use commonware_cryptography::{
-    ChaCha20Poly1305, Signer as _,
+    Blake3, ChaCha20Poly1305, Sha3_256, Signer as _,
     bls12381::primitives::{
         group::Private,
         ops::compute_public,
@@ -107,29 +107,24 @@ impl Keys {
         }
     }
 
-    /// Returns the upgrader of the node. It holds every handshake key from the start, each
-    /// under the key exchange of every registry entry that uses it ([Entries]). The suites of
-    /// a connection select the keys and the entry it runs.
+    /// Registers each handshake key with the KEM and transcript hasher of every entry that
+    /// uses the key ([Entries]).
     ///
     /// ```text
-    ///   key           key exchange              entry (scheme byte)
-    ///   Ed25519       X25519                    SAKE V0
-    ///   ML-DSA-65     ML-KEM-768                SAKE V2 (0)
-    ///   FN-DSA-512    ML-KEM-768                SAKE V2 (1)
-    ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SAKE V2 (1), SAKE V2 (2)
+    ///   key           key exchange              transcript   entry (scheme byte)
+    ///   Ed25519       X25519                    BLAKE3       SAKE V0
+    ///   ML-DSA-65     ML-KEM-768                SHA3-256     SAKE V2 (0)
+    ///   FN-DSA-512    ML-KEM-768                SHA3-256     SAKE V2 (1)
+    ///   FN-DSA-512'   ML-KEM-768, ML-KEM-1024   SHA3-256     SAKE V2 (1), SAKE V2 (2)
     /// ```
     pub fn handshake(&self) -> Handshake {
-        let handshake = Sake::new(
-            self.identity.public_key(),
-            SYNCHRONY_BOUND,
-            MAX_HANDSHAKE_AGE,
-        )
-        .with(self.identity.clone(), sake::X25519)
-        .with(self.ml_dsa.clone(), KEM)
-        .with(self.fn_dsa.clone(), KEM)
-        .with(self.rekeyed.clone(), KEM)
-        .with(self.rekeyed.clone(), MlKem1024);
-        Cups::new(handshake)
+        let identity = sake::Identity::new(self.identity.public_key())
+            .with::<Blake3>(self.identity.clone(), sake::X25519)
+            .with::<Sha3_256>(self.ml_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.fn_dsa.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), KEM)
+            .with::<Sha3_256>(self.rekeyed.clone(), MlKem1024);
+        Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE))
     }
 }
 
@@ -152,15 +147,15 @@ pub struct Identity {
     pub rekeyed: FnDsaPublicKey,
 }
 
-/// Protocol registry of the network. An entry is one combination of key type, key exchange,
-/// and record protocol, and a peer set registers its members under one entry.
+/// Each peer set registers its members under one entry. The entry fixes the public key type,
+/// key exchange, transcript hasher and record protocol for every connection in the set.
 ///
 /// ```text
-///   entry         handshake     key type     key exchange   records   eras
-///   classical     SAKE V0       Ed25519      X25519         CUPS V0   Classical
-///   ml_dsa        SAKE V2 (0)   ML-DSA-65    ML-KEM-768     CUPS V1   MlDsa
-///   fn_dsa        SAKE V2 (1)   FN-DSA-512   ML-KEM-768     CUPS V1   FnDsa, Rekeyed
-///   ml_kem_1024   SAKE V2 (2)   FN-DSA-512   ML-KEM-1024    CUPS V1   MlKem1024
+///   entry         SAKE    key type     KEM           transcript   CUPS   eras
+///   classical     V0      Ed25519      X25519        BLAKE3       V0     Classical
+///   ml_dsa        V2(0)   ML-DSA-65    ML-KEM-768    SHA3-256     V1     MlDsa
+///   fn_dsa        V2(1)   FN-DSA-512   ML-KEM-768    SHA3-256     V1     FnDsa, Rekeyed
+///   ml_kem_1024   V2(2)   FN-DSA-512   ML-KEM-1024   SHA3-256     V1     MlKem1024
 /// ```
 ///
 /// The scheme byte names an entry and never a key. [Era::Rekeyed] gives every node a new key
@@ -168,9 +163,9 @@ pub struct Identity {
 #[derive(Clone, Debug)]
 pub struct Entries {
     classical: cups::Entry<sake::Keyed<PublicKey, sake::X25519>>,
-    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem>>,
-    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem>>,
-    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024>>,
+    ml_dsa: cups::Entry<sake::Named<MlDsaPublicKey, Kem, Sha3_256>>,
+    fn_dsa: cups::Entry<sake::Named<FnDsaPublicKey, Kem, Sha3_256>>,
+    ml_kem_1024: cups::Entry<sake::Named<FnDsaPublicKey, MlKem1024, Sha3_256>>,
 }
 
 impl Entries {
@@ -471,7 +466,7 @@ mod tests {
                     .primary
                     .get_value(&peer.identity.name)
                     .expect("peer set must name every node");
-                assert_eq!(*suite, entries.suite(&peer.identity, era));
+                assert_eq!(*suite, peer.identity.expected_suite(era));
             }
         }
     }

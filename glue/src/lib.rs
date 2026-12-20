@@ -3,6 +3,8 @@
     html_logo_url = "https://commonware.xyz/imgs/rustdoc_logo.svg",
     html_favicon_url = "https://commonware.xyz/favicon.ico"
 )]
+// Verifying Send for the actor tests traverses the QMDB and simulated network types.
+#![cfg_attr(test, recursion_limit = "256")]
 
 commonware_macros::stability_scope!(ALPHA {
     pub mod stateful;

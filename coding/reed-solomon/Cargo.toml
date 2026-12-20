@@ -1,0 +1,73 @@
+[package]
+name = "commonware-coding-reed-solomon"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "Encode and recover Reed-Solomon shards over GF(2^16) with commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/coding/reed-solomon"
+documentation = "https://docs.rs/commonware-coding-reed-solomon"
+
+[lints]
+workspace = true
+
+[dependencies]
+arbitrary = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+commonware-codec = { workspace = true, optional = true }
+commonware-coding = { workspace = true, optional = true }
+commonware-cryptography = { workspace = true, optional = true }
+commonware-macros.workspace = true
+commonware-parallel = { workspace = true, optional = true }
+commonware-simd.workspace = true
+commonware-storage = { workspace = true, optional = true }
+commonware-utils.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+commonware-allocator = { workspace = true, features = [ "mimalloc" ] }
+commonware-bench.workspace = true
+commonware-conformance.workspace = true
+commonware-cryptography = { workspace = true, features = [ "std" ] }
+commonware-cryptography-sha2 = { workspace = true, features = [ "std" ] }
+commonware-parallel = { workspace = true, features = [ "test-utils" ] }
+commonware-utils = { workspace = true, features = [ "std" ] }
+criterion.workspace = true
+rand.workspace = true
+rstest.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "reed_solomon_simd"
+harness = false
+path = "src/benches/bench.rs"
+required-features = [ "std" ]
+
+[features]
+default = [ "std" ]
+arbitrary = [
+	"commonware-codec/arbitrary",
+	"commonware-coding/arbitrary",
+	"commonware-cryptography/arbitrary",
+	"commonware-storage/arbitrary",
+	"commonware-utils/arbitrary",
+	"dep:arbitrary",
+	"std",
+]
+std = [
+	"bytes/std",
+	"commonware-codec/std",
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"commonware-storage/std",
+	"commonware-utils/std",
+	"dep:commonware-coding",
+	"thiserror/std",
+]

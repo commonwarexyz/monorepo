@@ -1,4 +1,17 @@
 //! Interfaces for stores of finalized certificates and blocks.
+//!
+//! The marshal actor owns both stores. [CertificateReader] and [BlockReader] serve heights while
+//! the actor writes.
+//!
+//! Here height 4 ends a section of a prunable store.
+//!
+//! ```text
+//!  the actor calls    put(9)      start_sync()    prune(5)
+//!  store get          9 hits      9 hits          4 misses
+//!  reader get         9 misses    9 hits          4 misses
+//! ```
+//!
+//! A height the reader returns after `start_sync()` may not be durable yet.
 
 use crate::{
     Block,
@@ -12,10 +25,66 @@ use commonware_cryptography::{
 };
 use commonware_runtime::{Clock, Handle, Metrics, Storage};
 use commonware_storage::{
-    archive::{self, Archive, Identifier, immutable, prunable},
+    archive::{self, Archive, Identifier, Lookup, immutable, prunable},
     translator::Translator,
 };
 use std::{error::Error, future::Future};
+
+/// Reads [finalizations](Finalization) by height while the [Certificates] store accepts writes.
+///
+/// - Reads must not wait for writes or block mutations.
+/// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
+///   completes. It may become visible earlier.
+/// - Reads started after [prune](Certificates::prune) returns must miss any height it removed.
+/// - Reads started after the store drops must miss or return an error.
+pub trait CertificateReader: Send + Sync {
+    /// The type of [Digest] included in consensus certificates.
+    type Commitment: Digest;
+
+    /// The verifier of the certificates consensus produces.
+    type Verifier: Verifier;
+
+    /// Error returned when a read fails.
+    type Error: Error + Send;
+
+    /// Retrieve the [Finalization] at `height`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some(finalization))` if readable, `Ok(None)` on a miss, or `Err` on read failure.
+    #[allow(clippy::type_complexity)]
+    fn get(
+        &self,
+        height: Height,
+    ) -> impl Future<
+        Output = Result<Option<Finalization<Self::Verifier, Self::Commitment>>, Self::Error>,
+    > + Send;
+}
+
+/// Reads finalized [blocks](Block) by height while the [Blocks] store accepts writes.
+///
+/// - Reads must not wait for writes or block mutations.
+/// - A hit must match the stored value. Unless pruned, a write must be visible by the time its sync
+///   completes. It may become visible earlier.
+/// - Reads started after [prune](Blocks::prune) returns must miss any height it removed.
+/// - Reads started after the store drops must miss or return an error.
+pub trait BlockReader: Send + Sync {
+    /// The type of [Block] that is read, as decoded from storage.
+    type Block: Send;
+
+    /// Error returned when a read fails.
+    type Error: Error + Send;
+
+    /// Retrieve the finalized block at `height`.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Some(block))` if readable, `Ok(None)` on a miss, or `Err` on read failure.
+    fn get(
+        &self,
+        height: Height,
+    ) -> impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send;
+}
 
 /// Durable store for [Finalizations](Finalization) keyed by height and block digest.
 ///
@@ -31,12 +100,19 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// The verifier of the certificates consensus produces.
     type Verifier: Verifier;
 
-    /// The type of error returned when storing, retrieving, or pruning finalizations.
+    /// Reads by height without waiting for writes or blocking them.
+    type Reader: CertificateReader<Commitment = Self::Commitment, Verifier = Self::Verifier>;
+
+    /// Error returned when storing, retrieving, or pruning finalizations.
     type Error: Error + Send + Sync + 'static;
+
+    /// Returns a reusable reader. Each read observes the effects of syncs and prunes
+    /// completed before it started.
+    fn reader(&self) -> Self::Reader;
 
     /// Buffer a finalization certificate for storage, keyed by height and block digest.
     ///
-    /// The write is not durable until [sync](Self::sync) is called.
+    /// For durability, await [sync](Self::sync) or the handle from [start_sync](Self::start_sync).
     ///
     /// Implementations must ignore overwrites for an existing finalization at the same
     /// height or commitment.
@@ -58,6 +134,8 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
+    ///
+    /// Reports any earlier sync failure, including one from [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -66,8 +144,9 @@ pub trait Certificates: Send + Sync + Sized + 'static {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// An error reported by the returned [Handle] is fatal to the store: the caller must
-    /// stop using the returned store.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A [put](Self::put) or [prune](Self::prune) can succeed despite that failure. Stop using the
+    /// store if the handle returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send {
         async move {
             let store = self.sync().await?;
@@ -132,13 +211,31 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// by the digest the caller established.
     type Block: Block + Codec;
 
-    /// The type of error returned when storing, retrieving, or pruning blocks.
+    /// Reads by height without waiting for writes or blocking them.
+    type Reader: BlockReader<Block = Self::Block>;
+
+    /// Error returned when storing, retrieving, or pruning blocks.
     type Error: Error + Send + Sync + 'static;
+
+    /// Returns a reusable reader. Each read observes the effects of syncs and prunes
+    /// completed before it started.
+    fn reader(&self) -> Self::Reader;
+
+    /// Prepare an owned read without starting I/O. Its result must match [get](Self::get)
+    /// at preparation time, even if the store is later pruned or dropped.
+    /// Return [Lookup::Fallback] to leave the lookup on the actor.
+    fn prepare_read_by_digest(
+        &self,
+        _digest: <Self::Block as Digestible>::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<Self::Block>, Self::Error>> + Send + 'static>
+    {
+        Lookup::Fallback::<std::future::Ready<_>>
+    }
 
     /// Buffer a finalized block for storage, keyed by height and `digest`, which must be the
     /// digest of `block`.
     ///
-    /// The write is not durable until [sync](Self::sync) is called.
+    /// For durability, await [sync](Self::sync) or the handle from [start_sync](Self::start_sync).
     ///
     /// Implementations must ignore overwrites for an existing block at the same
     /// height or commitment.
@@ -149,6 +246,8 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     ) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Flush all buffered writes to durable storage.
+    ///
+    /// Reports any earlier sync failure, including one from [start_sync](Self::start_sync).
     fn sync(self) -> impl Future<Output = Result<Self, Self::Error>> + Send;
 
     /// Request that all buffered writes are flushed to durable storage.
@@ -157,8 +256,9 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     /// including writes covered by a sync that is still in flight. Implementations without a
     /// non-blocking sync path may complete the sync before returning an already-finished handle.
     ///
-    /// An error reported by the returned [Handle] is fatal to the store: the caller must
-    /// stop using the returned store.
+    /// Report an earlier sync failure before submitting new work or through the returned [Handle].
+    /// A [put](Self::put) or [prune](Self::prune) can succeed despite that failure. Stop using the
+    /// store if the handle returns an error.
     fn start_sync(self) -> impl Future<Output = Result<(Self, Handle<()>), Self::Error>> + Send {
         async move {
             let store = self.sync().await?;
@@ -243,6 +343,63 @@ pub trait Blocks: Send + Sync + Sized + 'static {
     fn last_index(&self) -> Option<Height>;
 }
 
+impl<E, S, C> CertificateReader for immutable::Reader<E, Finalization<S, C>>
+where
+    E: Storage + Metrics + Clock,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    C: Digest,
+{
+    type Commitment = C;
+    type Verifier = S;
+    type Error = archive::Error;
+
+    async fn get(&self, height: Height) -> Result<Option<Finalization<S, C>>, Self::Error> {
+        Self::get(self, height.get()).await
+    }
+}
+
+impl<E, B> BlockReader for immutable::Reader<E, B>
+where
+    E: Storage + Metrics + Clock,
+    B: Block + Codec,
+{
+    type Block = B;
+    type Error = archive::Error;
+
+    async fn get(&self, height: Height) -> Result<Option<B>, Self::Error> {
+        Self::get(self, height.get()).await
+    }
+}
+
+impl<E, K, S, C> CertificateReader for prunable::Reader<E, K, Finalization<S, C>>
+where
+    E: Storage + Metrics + Clock,
+    K: Digest,
+    S: Verifier<Certificate: Read<Cfg: ScopeCfg<Epoch>>>,
+    C: Digest,
+{
+    type Commitment = C;
+    type Verifier = S;
+    type Error = archive::Error;
+
+    async fn get(&self, height: Height) -> Result<Option<Finalization<S, C>>, Self::Error> {
+        Self::get(self, height.get()).await
+    }
+}
+
+impl<E, B> BlockReader for prunable::Reader<E, B::Digest, B>
+where
+    E: Storage + Metrics + Clock,
+    B: Block + Codec,
+{
+    type Block = B;
+    type Error = archive::Error;
+
+    async fn get(&self, height: Height) -> Result<Option<B>, Self::Error> {
+        Self::get(self, height.get()).await
+    }
+}
+
 impl<E, B, C, S> Certificates for immutable::Archive<E, B, Finalization<S, C>>
 where
     E: Storage + Metrics + Clock,
@@ -253,7 +410,12 @@ where
     type BlockDigest = B;
     type Commitment = C;
     type Verifier = S;
+    type Reader = immutable::Reader<E, Finalization<S, C>>;
     type Error = archive::Error;
+
+    fn reader(&self) -> Self::Reader {
+        Self::reader(self)
+    }
 
     async fn put(
         self,
@@ -304,7 +466,12 @@ where
     B: Block + Codec,
 {
     type Block = B;
+    type Reader = immutable::Reader<E, B>;
     type Error = archive::Error;
+
+    fn reader(&self) -> Self::Reader {
+        Self::reader(self)
+    }
 
     async fn put(self, digest: B::Digest, block: &Self::Block) -> Result<Self, Self::Error> {
         Archive::put(self, block.height().get(), digest, block).await
@@ -358,7 +525,12 @@ where
     type BlockDigest = B;
     type Commitment = C;
     type Verifier = S;
+    type Reader = prunable::Reader<E, B, Finalization<S, C>>;
     type Error = archive::Error;
+
+    fn reader(&self) -> Self::Reader {
+        Self::reader(self)
+    }
 
     async fn put(
         self,
@@ -409,7 +581,19 @@ where
     B: Block + Codec,
 {
     type Block = B;
+    type Reader = prunable::Reader<E, B::Digest, B>;
     type Error = archive::Error;
+
+    fn reader(&self) -> Self::Reader {
+        Self::reader(self)
+    }
+
+    fn prepare_read_by_digest(
+        &self,
+        digest: B::Digest,
+    ) -> Lookup<impl Future<Output = Result<Option<B>, Self::Error>> + Send + 'static> {
+        self.prepare_read_by_key(digest)
+    }
 
     async fn put(self, digest: B::Digest, block: &Self::Block) -> Result<Self, Self::Error> {
         Archive::put(self, block.height().get(), digest, block).await

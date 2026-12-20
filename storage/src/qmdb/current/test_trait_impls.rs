@@ -203,8 +203,12 @@ where
         Self::prefetch(self, keys)
     }
 
-    fn prefetch_floor(&self, candidates: usize) -> impl Future<Output = ()> + Send + 'static {
-        Self::prefetch_floor(self, candidates)
+    fn prefetch_floor(
+        &self,
+        floor: Location<F>,
+        candidates: usize,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        Self::prefetch_floor(self, floor, candidates)
     }
 
     fn root(&self) -> H::Digest {

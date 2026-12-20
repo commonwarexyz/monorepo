@@ -20,8 +20,11 @@ pub(crate) struct Sampler<T: PRNG> {
     logn: u32,
 }
 
-// 1/(2*(1.8205^2))
-const INV_2SQRSIGMA0: FLR = FLR::scaled(5435486223186882, -55);
+/// Binary64 significand of 1/(2 * 1.8205^2), scaled by 2^55.
+const INV_2SQRSIGMA0: u64 = 5435486223186882;
+
+/// Binary64 significand of log(2), scaled by 2^53.
+const LOG2: u64 = 6243314768165359;
 
 // For logn = 1 to 10, n = 2^logn:
 //    q = 12289
@@ -39,7 +42,7 @@ const INV_2SQRSIGMA0: FLR = FLR::scaled(5435486223186882, -55);
 // to 53 bits, and the result is a bit off; namely, for all INV_SIGMA[]
 // values, the corresponding constant in the C code is 1 bit higher than
 // here.
-const INV_SIGMA: [FLR; 11] = [
+pub(crate) const INV_SIGMA: [FLR; 11] = [
     FLR::ZERO,                          // unused
     FLR::scaled(7961475618707097, -60), // 0.0069054793295940881528
     FLR::scaled(7851656902127320, -60), // 0.0068102267767177965681
@@ -90,11 +93,29 @@ const GAUSS0: [[u32; 3]; 18] = [
     [0, 0, 129],
 ];
 
-// log(2)
-const LOG2: FLR = FLR::scaled(6243314768165359, -53);
-
 // 1/log(2)
 const INV_LOG2: FLR = FLR::scaled(6497320848556798, -52);
+
+// Precompute the two values that stay fixed across samples from a leaf. The inverse variance
+// contributes `dss` and the ratio `sigma_min / sigma` supplies the fixed-point scale.
+#[inline]
+pub(crate) fn leaf_params(logn: u32, isigma: FLR) -> (FLR, u64) {
+    // dss = 1/(2*sigma^2) = 0.5*(isigma^2)
+    let dss = isigma.square().half();
+
+    // ccs = sigma_min / sigma = sigma_min * isigma
+    let ccs = isigma * SIGMA_MIN[logn as usize];
+    (dss, FLR::expm_scale(ccs))
+}
+
+// The sampler multiplies a 53-bit significand by z0^2 or s, both below 512.
+// Two 32-bit multiplies suffice even where wide products take variable time.
+#[inline(always)]
+fn mul_small(x: u32, mantissa: u64) -> u64 {
+    let lo = u64::from(x) * u64::from(mantissa as u32);
+    let hi = x.wrapping_mul((mantissa >> 32) as u32);
+    lo.wrapping_add(u64::from(hi) << 32)
+}
 
 impl<T: PRNG> Sampler<T> {
     pub(crate) fn new(logn: u32, seed: &[u8]) -> Self {
@@ -111,17 +132,17 @@ impl<T: PRNG> Sampler<T> {
     // distribution with centre mu and inverse of the standard
     // deviation isigma.
     pub(crate) fn next(&mut self, mu: FLR, isigma: FLR) -> i32 {
+        let (dss, ccs) = leaf_params(self.logn, isigma);
+        self.next_with(mu, dss, ccs)
+    }
+
+    // Same as next(), with (dss, ccs) precomputed by leaf_params().
+    pub(crate) fn next_with(&mut self, mu: FLR, dss: FLR, ccs: u64) -> i32 {
         // Centre is mu. We split it into s + r, for an integer
         // s, and 0 <= r < 1.
         let s = mu.floor();
         let r = mu - FLR::from_i64(s);
         let s = s as i32;
-
-        // dss = 1/(2*sigma^2) = 0.5*(isigma^2)
-        let dss = isigma.square().half();
-
-        // ccs = sigma_min / sigma = sigma_min * isigma
-        let ccs = isigma * SIGMA_MIN[self.logn as usize];
 
         // We need to sample on centre r.
         loop {
@@ -161,8 +182,11 @@ impl<T: PRNG> Sampler<T> {
             // standard deviation that the measurement of the rejection
             // rate leaks no usable information for attackers (and thus
             // makes the whole sampler nominally "constant-time").
-            let mut x = (FLR::from_i64(z as i64) - r).square() * dss;
-            x -= FLR::from_i64((z0 * z0) as i64) * INV_2SQRSIGMA0;
+
+            // The 18 thresholds bound z0^2 by 324. Round the exact product once.
+            let mut x = (FLR::from_i32(z) - r).square() * dss;
+            let correction = mul_small((z0 * z0) as u32, INV_2SQRSIGMA0);
+            x -= FLR::scaled(correction as i64, -55);
             if self.ber_exp(x, ccs) {
                 // Rejection sampling was centred on r, but the actual
                 // centre is mu = s + r.
@@ -175,7 +199,7 @@ impl<T: PRNG> Sampler<T> {
     // non-negative values are returned, but also an extra random sign
     // bit. 80 bits from the random source are used.
     fn gaussian0(&mut self) -> (i32, i32) {
-        // Get a random 72-bit value, into three 24-bit limbs v0..v2.
+        // Split the 79-bit sample into limbs of 24, 24 and 31 bits.
         let lo = self.rng.next_u64();
         let hi = self.rng.next_u16();
         let b = (lo as i32) & 1;
@@ -183,25 +207,25 @@ impl<T: PRNG> Sampler<T> {
         let v1 = ((lo >> 25) as u32) & 0x00FFFFFF;
         let v2 = ((lo >> 49) as u32) | ((hi as u32) << 15);
 
-        // Sampled value is z, such that v0..v2 is lower than the first
-        // z elements of the table.
-        let mut z = 0;
+        // Count the thresholds above the sample. Each borrow contributes
+        // at most one, so the sum fits in five bits.
+        let mut z = 0u32;
         for i in 0..GAUSS0.len() {
             let cc = v0.wrapping_sub(GAUSS0[i][2]) >> 31;
             let cc = v1.wrapping_sub(GAUSS0[i][1]).wrapping_sub(cc) >> 31;
             let cc = v2.wrapping_sub(GAUSS0[i][0]).wrapping_sub(cc) >> 31;
-            z += cc as i32;
+            z = z.wrapping_add(cc);
         }
-        (z, b)
+        (z as i32, b)
     }
 
-    // Sample a bit with probability ccs*exp(-x) (with x >= 0).
-    fn ber_exp(&mut self, x: FLR, ccs: FLR) -> bool {
-        // Reduce x modulo log(2): x = s*log(2) + r, with s an integer,
-        // and 0 <= r < log(2). We can use trunc() because x >= 0
-        // (trunc() is presumably a bit faster than floor()).
+    // Sample a bit with probability ccs*exp(-x) (with x >= 0), with ccs
+    // given in the fixed-point form of FLR::expm_scale().
+    fn ber_exp(&mut self, x: FLR, ccs: u64) -> bool {
+        // Since |z - r| <= 19 and sigma >= 1, x <= 19^2/2 and s <= 260.
+        // Reduce x modulo log(2) before clamping the shift count.
         let s = (x * INV_LOG2).trunc();
-        let r = x - FLR::from_i64(s) * LOG2;
+        let r = x.expm_remainder(mul_small(s as u32, LOG2));
 
         // If s >= 64, sigma = 1.2, r = 0 and b = 1, then we get s >= 64
         // if the half-Gaussian produced z >= 13, which happens with
@@ -215,22 +239,12 @@ impl<T: PRNG> Sampler<T> {
         let sw = s as u32;
         let s = (sw | (63u32.wrapping_sub(sw) >> 16)) & 63;
 
-        // Compute ccs*exp(-x). Since x = s*log(2) + r, we compute
-        // ccs*exp(-r)/2^s. We know that 0 <= r < log(2) at this
-        // point, so we can use FLR::expm_p63(), which yields a result
-        // scaled by 63 bits. We scale it up 1 bit further (to 64 bits),
-        // then right-shift by s bits to account for the division by 2^s.
+        // Scale ccs*exp(-r) up from 63 bits, then divide by 2^s. Subtracting one maps the upper
+        // endpoint 2^64 to 2^64 - 1 with a bias below the precision of the approximation.
         //
-        // The "-1" operation makes sure that the value fits on 64 bits
-        // (i.e. if r = 0 then we may get 2^64 and we prefer 2^64-1 in
-        // that case). The bias is neligible since expm_p63() only
-        // computes with 51 bits of precision or so.
-        //
-        // Since the shift is over a 64-bit value and the shift count is
-        // nominally secret, we should use a special shift process because
-        // some 32-bit architecture employ a non-constant-time routine
-        // in that case.
-        let z = (r.expm_p63(ccs) << 1).wrapping_sub(1);
+        // The exponent is secret. Split off the shift by 32 so the remaining count fits in five
+        // bits on targets with variable-time wide shift helpers.
+        let z = (FLR::expm_p63_scaled(r, ccs) << 1).wrapping_sub(1);
         let z = (z ^ ((z ^ (z >> 32)) & ((s >> 5) as u64).wrapping_neg())) >> (s & 31);
 
         // Sample a bit with probability ccs*exp(-x). We lazily compare
@@ -418,6 +432,44 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::fn_dsa::{shake::SHAKE256_PRNG, sign::flr::FLR};
+
+    /// Integer products must preserve the rounded sampler correction and the reduced exponent.
+    #[test]
+    fn sampler_products_match_rounded_operations() {
+        // Cover every integer in the half-Gaussian support.
+        let factor = FLR::scaled(5435486223186882, -55);
+        for z in 0..=18u32 {
+            let exact = mul_small(z * z, INV_2SQRSIGMA0);
+            let rounded = FLR::from_i64(i64::from(z * z)) * factor;
+            assert_eq!(FLR::scaled(exact as i64, -55).0, rounded.0);
+        }
+
+        // Check both sides of every change in the quotient, including ties.
+        let log2 = FLR::scaled(6243314768165359, -53);
+        let check = |x: FLR| {
+            let s = (x * INV_LOG2).trunc();
+            let r = x - FLR::from_i64(s) * log2;
+            let scaled = x.expm_remainder(mul_small(s as u32, LOG2));
+            assert_eq!(
+                scaled,
+                FLR::expm_scale(r),
+                "the fixed-point remainder must match the rounded reduction for x = {x:?}"
+            );
+        };
+        for s in 1..=260 {
+            let boundary = (FLR::from_i64(s) * log2).0;
+            for bits in boundary - 3..=boundary + 3 {
+                check(FLR(bits));
+            }
+        }
+
+        // Tiny arguments can shift the entire significand out of the fixed-point word.
+        check(FLR::ZERO);
+        for e in 1..=1029u64 {
+            check(FLR(e << 52));
+            check(FLR(((e + 1) << 52) - 1));
+        }
+    }
 
     #[test]
     fn sampler() {

@@ -20,7 +20,7 @@
 #[path = "common/logged.rs"]
 mod logged;
 
-use commonware_cryptography::{ChaCha20Poly1305, Signer as _, ed25519};
+use commonware_cryptography::{Blake3, ChaCha20Poly1305, Signer as _, ed25519};
 use commonware_macros::test_traced;
 use commonware_p2p::{
     Address, AddressableManager as _, Receiver as _, Recipients, Sender as _, TrackedPeers,
@@ -33,7 +33,7 @@ use commonware_runtime::{
 use commonware_stream::{
     Admission, Entry as _, SakeCups, SakeCupsSuite, Upgrader as _,
     cups::{self, Cups},
-    sake::{self, Sake},
+    sake::{self, Identity, Sake},
 };
 use commonware_utils::{
     NZDuration, NZU32, NZUsize, ordered::Map, sequence::FixedBytes, sync::Mutex,
@@ -112,18 +112,18 @@ impl Kind {
     /// Returns the suite this entry gives node `node` with its key `index`.
     fn suite(self, node: usize, index: usize) -> Suite {
         match self {
-            Self::Named(scheme) => SakeCupsSuite::named(
+            Self::Named(scheme) => SakeCupsSuite::named::<_, _, Blake3>(
                 key(node, index).public_key(),
                 sake::X25519,
                 scheme,
                 cups::Version::V1,
             ),
-            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V0 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::Legacy::V0,
                 cups::Version::V0,
             ),
-            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _>(
+            Self::V1 => SakeCupsSuite::keyed::<ed25519::PublicKey, _, Blake3>(
                 sake::X25519,
                 sake::Legacy::V1,
                 cups::Version::V1,
@@ -255,11 +255,12 @@ impl Net {
     /// every delivery.
     fn start(&mut self, index: usize) {
         // Build the handshake with every key the node holds. The key added last is its default.
-        let mut handshake = Sake::new(name(index), SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE);
+        let mut identity = Identity::new(name(index));
         for held in &self.held[index] {
-            handshake = handshake.with(key(index, *held), sake::X25519);
+            identity = identity.with::<Blake3>(key(index, *held), sake::X25519);
         }
-        let handshake: Handshake = Cups::new(handshake);
+        let handshake: Handshake =
+            Cups::new(Sake::new(identity, SYNCHRONY_BOUND, MAX_HANDSHAKE_AGE));
 
         // Start the network.
         let context = self.context.child("node").with_attribute("index", index);
@@ -336,9 +337,9 @@ impl Net {
         let address = |member: usize| Address::Symmetric(socket(member));
         match set.kind {
             Kind::Named(scheme) => {
-                let entry = node
-                    .handshake
-                    .named(sake::X25519, scheme, cups::Version::V1);
+                let entry =
+                    node.handshake
+                        .named::<_, _, Blake3>(sake::X25519, scheme, cups::Version::V1);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()
@@ -360,9 +361,9 @@ impl Net {
                 } else {
                     (sake::Legacy::V1, cups::Version::V1)
                 };
-                let entry = node
-                    .handshake
-                    .keyed::<ed25519::PublicKey, _>(sake::X25519, sake, cups);
+                let entry =
+                    node.handshake
+                        .keyed::<ed25519::PublicKey, _, Blake3>(sake::X25519, sake, cups);
                 let peers = |members: Vec<(usize, usize)>| {
                     let peers: Vec<_> = members
                         .into_iter()

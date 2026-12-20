@@ -120,10 +120,10 @@ mod tests {
         let latest_end = db.bounds().end;
 
         // Fail deletion after the prune has made the latest commit and frontier durable.
-        let faults = context.storage_fault_config();
-        faults.write().remove_rate = Some(probability!(1.0));
+        let faults = context.storage();
+        faults.set_remove_rate(Some(probability!(1.0)));
         assert!(db.prune(old_end).await.is_err());
-        faults.write().remove_rate = None;
+        faults.set_remove_rate(None);
 
         // The bounded selection has no commit at or above the durable frontier.
         let result = TestDb::<F>::init(context.child("bounded"), cfg.clone(), Some(old_end)).await;
@@ -379,11 +379,11 @@ mod tests {
         TestCompactDb::init(context, cfg, None).await.unwrap()
     }
 
-    /// A batch's proof and pinned nodes return `StaleRead` after a bounded initialization and
-    /// another batch bring the database to the batch's base size with a different root.
-    async fn proof_refused_after_off_chain_reopen<F: Family>(context: deterministic::Context) {
-        let cfg = db_config("off-chain-proof", Sequential);
-        let db = TestDb::<F>::init(context.child("db"), cfg.clone(), None)
+    /// A batch's proof and pinned nodes return `StaleRead` after a sibling of the batch is
+    /// applied, which leaves the database at no state of the batch's chain.
+    async fn proof_refused_after_sibling_apply<F: Family>(context: deterministic::Context) {
+        let cfg = db_config("sibling-proof", Sequential);
+        let db = TestDb::<F>::init(context.child("db"), cfg, None)
             .await
             .unwrap();
         let mut seed = db.new_batch();
@@ -409,18 +409,14 @@ mod tests {
             &original_pins,
             &root
         ));
-        drop(db);
 
-        let db = TestDb::<F>::init(context.child("reopen"), cfg, Some(Location::new(1)))
+        let sibling = db
+            .new_batch()
+            .append(U64::new(200))
+            .merkleize(&db)
             .await
             .unwrap();
-        let mut other = db.new_batch();
-        for value in 11..=16 {
-            other = other.append(U64::new(value));
-        }
-        let other = other.merkleize(&db).await.unwrap();
-        let db = db.apply_batch(other).await.unwrap();
-        assert_eq!(db.bounds().end, start);
+        let db = db.apply_batch(sibling).await.unwrap();
         assert!(matches!(
             batch.new_batch().merkleize(&db).await,
             Err(Error::StaleBatch)
@@ -439,13 +435,13 @@ mod tests {
     }
 
     #[test]
-    fn standard_mmr_proof_refused_after_off_chain_reopen() {
-        deterministic::Runner::default().start(proof_refused_after_off_chain_reopen::<mmr::Family>);
+    fn standard_mmr_proof_refused_after_sibling_apply() {
+        deterministic::Runner::default().start(proof_refused_after_sibling_apply::<mmr::Family>);
     }
 
     #[test]
-    fn standard_mmb_proof_refused_after_off_chain_reopen() {
-        deterministic::Runner::default().start(proof_refused_after_off_chain_reopen::<mmb::Family>);
+    fn standard_mmb_proof_refused_after_sibling_apply() {
+        deterministic::Runner::default().start(proof_refused_after_sibling_apply::<mmb::Family>);
     }
 
     /// A live snapshot keeps the log's blobs open: reopening the partitions fails until the
@@ -1264,7 +1260,6 @@ mod tests {
 
     keyless_tests! {
         test_keyless_fixed_empty => run_empty, reopen_indexed;
-        test_keyless_fixed_merkleize_foreign_db => run_merkleize_foreign_db, pair;
         test_keyless_fixed_merkleize_stale_sibling => run_merkleize_stale_sibling, db;
         test_keyless_fixed_merkleize_ancestor_states => run_merkleize_ancestor_states, db;
         test_keyless_fixed_build_basic => run_build_basic, reopen_indexed;

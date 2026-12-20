@@ -127,7 +127,6 @@ fn test_config(name: &str) -> Config<OneCap, Sequential> {
             page_cache,
         },
         translator: OneCap,
-        init_cache: Some(NZUsize!(3)),
         init_buffer: NZUsize!(1 << 21),
         init_concurrency: NZUsize!(2),
     }

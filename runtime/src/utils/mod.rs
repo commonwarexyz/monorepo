@@ -1,7 +1,7 @@
 //! Utility functions for interacting with any runtime.
 
 use commonware_utils::sync::{Condvar, Mutex};
-use futures::task::ArcWake;
+use futures::{FutureExt as _, task::ArcWake};
 use std::{
     any::Any,
     future::Future,
@@ -12,6 +12,8 @@ use std::{
 
 commonware_macros::stability_mod!(BETA, pub mod buffer);
 pub(crate) mod abort;
+pub(crate) mod panics;
+pub(crate) use panics::wake_all;
 pub mod signal;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod thread;
@@ -19,7 +21,7 @@ pub(crate) mod thread;
 mod handle;
 #[commonware_macros::stability(ALPHA)]
 pub(crate) use handle::Panicked;
-pub use handle::{AbortOnDrop, Handle};
+pub use handle::{AbortOnDrop, Handle, SyncCompletion};
 pub(crate) use handle::{Aborter, FactoryGuard, MetricHandle, Panicker};
 
 mod cell;
@@ -41,6 +43,17 @@ impl Default for Execution {
     fn default() -> Self {
         Self::Shared(false)
     }
+}
+
+/// Poll once with a no-op waker, bypassing the task's cooperative budget if it has one.
+///
+/// The check itself needs no runtime. The future still has its usual runtime requirements.
+/// Use only for bounded work. A composite future can return [`Poll::Pending`] without
+/// checking every child.
+///
+/// If you pass a mutable reference, poll again with the task's waker before relying on a wakeup.
+pub fn poll_once<F: Future>(future: F) -> Option<F::Output> {
+    tokio::task::unconstrained(future).now_or_never()
 }
 
 /// Yield control back to the runtime.
@@ -122,8 +135,69 @@ impl ArcWake for Blocker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mocks::with_last_budget_unit;
+    use commonware_utils::channel::oneshot;
     use futures::task::waker;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::{
+        panic::{AssertUnwindSafe, catch_unwind, panic_any},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn poll_once_without_a_runtime_or_remaining_budget() {
+        // Both ready and pending completions can be checked outside a runtime.
+        assert!(matches!(poll_once(Handle::ready(Ok(42))), Some(Ok(42))));
+        let (send, mut receive) = oneshot::channel();
+        assert!(poll_once(&mut receive).is_none());
+        send.send(42).unwrap();
+
+        // Even after spending the last permit, the same receiver can report its value.
+        with_last_budget_unit(async {
+            tokio::task::coop::consume_budget().await;
+            assert_eq!(poll_once(receive), Some(Ok(42)));
+        });
+    }
+
+    #[test]
+    fn test_wake_all_preserves_first_panic_through_cleanup() {
+        struct Payload(Arc<AtomicBool>);
+
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+                panic!("secondary panic payload dropped");
+            }
+        }
+
+        struct Fail(Option<Arc<AtomicBool>>);
+
+        impl ArcWake for Fail {
+            fn wake_by_ref(this: &Arc<Self>) {
+                if let Some(flag) = &this.0 {
+                    panic_any(Payload(flag.clone()));
+                }
+                panic!("first callback failed");
+            }
+        }
+
+        // Even a payload that panics on drop must release its owners.
+        let dropped = Arc::new(AtomicBool::new(false));
+        let last = Blocker::new();
+        let callbacks = [
+            waker(Arc::new(Fail(None))),
+            waker(Arc::new(Fail(Some(dropped.clone())))),
+            waker(last.clone()),
+        ];
+        let result = catch_unwind(AssertUnwindSafe(|| wake_all(callbacks)));
+
+        // Only the original failure reaches the caller, after the final wake.
+        assert!(*last.state.lock());
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<&str>(),
+            Some(&"first callback failed")
+        );
+    }
 
     #[test]
     fn test_blocker_waits_until_wake() {

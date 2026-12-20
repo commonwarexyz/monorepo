@@ -43,6 +43,9 @@ use tracing::{debug, warn};
 type Error = crate::qmdb::Error<crate::mmr::Family>;
 
 /// Configuration for initializing a [Db].
+///
+/// Initialization holds the key and location of every keyed operation above the inactivity floor
+/// in memory while it rebuilds the index.
 #[derive(Clone)]
 pub struct Config<T: Translator, C, S: Strategy> {
     /// Configuration for the variable-size operations log journal.
@@ -51,18 +54,14 @@ pub struct Config<T: Translator, C, S: Strategy> {
     /// The translator used by the compressed index.
     pub translator: T,
 
-    /// Maximum number of entries in the `(location -> key)` cache used during init to resolve
-    /// index collisions without re-reading the log; `None` disables it.
-    pub init_cache: Option<NonZeroUsize>,
-
     /// Size (in bytes) of the read buffer used to replay the log during init.
     pub init_buffer: NonZeroUsize,
 
     /// The strategy used to parallelize batched reads.
     pub strategy: S,
 
-    /// Maximum number of tasks used to build a partitioned index during initialization.
-    /// Other indexes build on the calling task.
+    /// Tasks that initialization builds the index on. With 1, initialization spawns nothing and
+    /// builds on the calling task.
     pub init_concurrency: NonZeroUsize,
 }
 
@@ -376,8 +375,8 @@ where
     /// `Some(max_size)` selects the latest retained commit with at most `max_size` operations.
     /// `None` selects the latest retained state.
     ///
-    /// All index variants take a [Spawner] context. The unpartitioned index rebuilds on the
-    /// calling task.
+    /// All index variants take a [Spawner] context. Init spawns tasks only when
+    /// `init_concurrency` is more than one.
     #[boxed]
     pub async fn init(
         context: E,
@@ -448,8 +447,8 @@ where
         let mut index = I::new(context.child("index"), cfg.translator);
 
         // Replay the log from the floor, collecting each replayed location's activity status.
-        // The log is shared so a parallel build can hand each worker its own reader, and sole
-        // ownership is recovered once the build has dropped every worker clone.
+        // The log is shared so a parallel build can hand each task its own reader, and sole
+        // ownership is recovered once the build has dropped every clone.
         let log = Arc::new(log);
         let (active_keys, activity) = index
             .build_index(
@@ -458,7 +457,6 @@ where
                 &log,
                 cfg.init_concurrency,
                 cfg.init_buffer,
-                cfg.init_cache,
             )
             .await?;
         let log = Arc::into_inner(log).expect("index build retained a log reference");
@@ -805,6 +803,7 @@ where
 mod test {
     use super::*;
     use crate::{
+        index,
         qmdb::{
             any::{
                 batch::tests::{CountedValue, Evict, Growing},
@@ -839,7 +838,7 @@ mod test {
         telemetry::traces::collector::TraceStorage,
     };
     use commonware_utils::{NZU16, NZU64, NZUsize, test_rng};
-    use core::{future::Future, hash::BuildHasher, ops::Range};
+    use core::{future::Future, hash::BuildHasher, marker::PhantomData, ops::Range};
     use futures::FutureExt as _;
     use rand::RngExt as _;
     use rstest::rstest;
@@ -848,8 +847,8 @@ mod test {
         collections::BTreeSet,
         num::{NonZeroU16, NonZeroUsize},
         sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
+            Arc, OnceLock,
+            atomic::{AtomicU8, AtomicUsize, Ordering},
         },
     };
 
@@ -862,11 +861,15 @@ mod test {
     type PartitionedStore =
         partitioned::Db<deterministic::Context, Digest, Vec<u8>, TwoCap, 1, Sequential>;
 
-    /// The configuration type of [TestStore] and [PartitionedStore].
-    type TestConfig =
-        Config<TwoCap, <Operation<crate::mmr::Family, Digest, Vec<u8>> as Read>::Cfg, Sequential>;
+    /// Store configuration for digest keys and variable-length values.
+    type TestConfig<T> =
+        Config<T, <Operation<crate::mmr::Family, Digest, Vec<u8>> as Read>::Cfg, Sequential>;
 
-    fn test_config() -> TestConfig {
+    fn test_config() -> TestConfig<TwoCap> {
+        test_config_full(TwoCap, 1)
+    }
+
+    fn test_config_full<T: Translator>(translator: T, tasks: usize) -> TestConfig<T> {
         Config {
             log: JournalConfig {
                 partition: "journal".into(),
@@ -877,19 +880,10 @@ mod test {
                 items_per_section: NZU64!(7),
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
-            translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
+            translator,
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
-            init_concurrency: NZUsize!(1),
-        }
-    }
-
-    /// [test_config] with `tasks` index-build tasks.
-    fn test_config_with_tasks(tasks: usize) -> TestConfig {
-        Config {
             init_concurrency: NZUsize!(tasks),
-            ..test_config()
         }
     }
 
@@ -1185,7 +1179,6 @@ mod test {
                 page_cache: CacheRef::new(NZU16!(1024), NZUsize!(8)),
             },
             translator: TwoCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -1807,14 +1800,18 @@ mod test {
             );
             drop(serial);
 
+            // A build on more than one task spawns tasks to replay the log and to sort its records.
+            let spawned = |metrics: String| {
+                tasks(&metrics, SPAWNED, "index_decoder") + tasks(&metrics, SPAWNED, "index_sorter")
+            };
             for concurrency in [1, 2, 3, 4, 8] {
-                let cfg = test_config_with_tasks(concurrency);
-                let before = tasks(&context.encode(), SPAWNED, "index_worker");
+                let cfg = test_config_full(TwoCap, concurrency);
+                let before = spawned(context.encode());
                 let reopen = context
                     .child("partitioned")
                     .with_attribute("index", concurrency);
                 let db = PartitionedStore::init(reopen, cfg, None).await.unwrap();
-                let after = tasks(&context.encode(), SPAWNED, "index_worker");
+                let after = spawned(context.encode());
                 assert_eq!(after > before, concurrency > 1, "concurrency={concurrency}");
                 assert_eq!(db.active_keys, active_keys);
                 assert_eq!(db.inactivity_floor(), floor);
@@ -1822,6 +1819,75 @@ mod test {
                 assert_eq!(db.get_many(&keys).await.unwrap(), expected);
                 assert_bitmap_consistent(&db).await;
             }
+        });
+    }
+
+    /// Clones made before the first lookup choose independent seeds.
+    #[derive(Clone, Default)]
+    struct LazyTranslator {
+        seed: OnceLock<u8>,
+        next: Arc<AtomicU8>,
+    }
+
+    impl Translator for LazyTranslator {
+        type Key = u16;
+
+        fn transform(&self, key: &[u8]) -> u16 {
+            let seed = self
+                .seed
+                .get_or_init(|| self.next.fetch_add(1, Ordering::Relaxed));
+            u16::from_be_bytes([*seed, OneCap.transform(key)])
+        }
+    }
+
+    impl BuildHasher for LazyTranslator {
+        type Hasher = <TwoCap as BuildHasher>::Hasher;
+
+        fn build_hasher(&self) -> Self::Hasher {
+            TwoCap.build_hasher()
+        }
+    }
+
+    /// Reads and deletes after a restart must use the translator that rebuilt the index.
+    #[rstest]
+    #[case::unordered(PhantomData::<index::unordered::Index<_, _>>)]
+    #[case::ordered(PhantomData::<index::ordered::Index<_, _>>)]
+    #[case::partitioned_unordered(PhantomData::<index::partitioned::unordered::Index<_, _, 1>>)]
+    #[case::partitioned_ordered(PhantomData::<index::partitioned::ordered::Index<_, _, 1>>)]
+    #[test_traced("WARN")]
+    fn test_store_reopened_translator<I>(
+        #[case] _index: PhantomData<I>,
+        #[values(1, 3)] tasks: usize,
+    ) where
+        I: IndexFactory<Translator = LazyTranslator, Value = Location>
+            + IndexBuild<crate::mmr::Family>,
+    {
+        deterministic::Runner::default().start(move |context| async move {
+            let open = |ctx| {
+                let cfg = test_config_full(LazyTranslator::default(), tasks);
+                super::Db::<_, Digest, Vec<u8>, I, _>::init(ctx, cfg, None)
+            };
+
+            // Keep the update above the floor through the first restart.
+            let key = Digest::from([7; 32]);
+            let db = open(context.child("seed")).await.unwrap();
+            let batch = db.new_batch().write(key, Some(vec![1])).finalize();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            drop(db.commit().await.unwrap());
+
+            // Delete through the rebuilt index while the old update remains above the floor.
+            let db = open(context.child("read")).await.unwrap();
+            assert_eq!(db.get(&key).await.unwrap(), Some(vec![1]));
+            let batch = db.new_batch().write(key, None).finalize();
+            let db = db.apply_batch_with(batch, &mut Hold).await.unwrap();
+            assert!(db.is_empty());
+            drop(db.commit().await.unwrap());
+
+            // A missed delete would leave the update live in the journal.
+            let db = open(context.child("reopen")).await.unwrap();
+            assert!(db.is_empty());
+            assert_eq!(db.get(&key).await.unwrap(), None);
+            db.destroy().await.unwrap();
         });
     }
 
@@ -1842,7 +1908,7 @@ mod test {
             let db = db.apply_batch(changes).await.unwrap();
             drop(db.commit().await.unwrap());
 
-            let open = |ctx| PartitionedStore::init(ctx, test_config_with_tasks(4), None);
+            let open = |ctx| PartitionedStore::init(ctx, test_config_full(TwoCap, 4), None);
             let db = open(context.child("partitioned")).await.unwrap();
             assert_eq!(
                 db.get_many(&keys).await.unwrap(),
@@ -2463,7 +2529,6 @@ mod test {
                     page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
                 },
                 translator: TwoCap,
-                init_cache: Some(NZUsize!(1024)),
                 init_buffer: NZUsize!(1 << 21),
                 strategy: Sequential,
                 init_concurrency: NZUsize!(1),
@@ -2519,7 +2584,6 @@ mod test {
                 page_cache: CacheRef::new(PAGE_SIZE, PAGE_CACHE_SIZE),
             },
             translator: OneCap,
-            init_cache: Some(NZUsize!(1024)),
             init_buffer: NZUsize!(1 << 21),
             strategy: Sequential,
             init_concurrency: NZUsize!(1),
@@ -2666,21 +2730,8 @@ mod test {
             type CountedStore =
                 Db<deterministic::Context, Digest, Vec<u8>, CountingTranslator, Sequential>;
             let lookups = Arc::new(AtomicUsize::new(0));
-            let cfg = test_config();
-            let db = CountedStore::init(
-                context,
-                Config {
-                    log: cfg.log,
-                    translator: CountingTranslator(lookups.clone()),
-                    init_cache: cfg.init_cache,
-                    init_buffer: cfg.init_buffer,
-                    strategy: cfg.strategy,
-                    init_concurrency: cfg.init_concurrency,
-                },
-                None,
-            )
-            .await
-            .unwrap();
+            let cfg = test_config_full(CountingTranslator(lookups.clone()), 1);
+            let db = CountedStore::init(context, cfg, None).await.unwrap();
 
             // Seed three keys in one translated-key bucket at 1..4 with a held floor.
             let writes = (0..3).map(|i| {

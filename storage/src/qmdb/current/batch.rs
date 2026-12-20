@@ -15,7 +15,7 @@ use crate::{
         Error,
         any::{
             self,
-            batch::{DiffCursors, DiffEntry, Staged as AnyStaged},
+            batch::{DiffEntry, Staged as AnyStaged},
             operation::{Operation, update},
         },
         bitmap::{Candidates, fill_from},
@@ -34,7 +34,7 @@ use commonware_utils::{
     Widen,
     bitmap::{self, Readable as _},
 };
-use core::{borrow::Borrow, ops::Range};
+use core::{borrow::Borrow, num::NonZeroUsize, ops::Range};
 use std::sync::Arc;
 
 /// Speculative chunk-level bitmap overlay: materialized bytes for every chunk that differs from
@@ -52,8 +52,7 @@ pub(crate) struct ChunkOverlay<const N: usize> {
 }
 
 /// Parent-bitmap dimensions captured once per overlay. `chunk_mut` needs them on every newly
-/// materialized chunk, so they are read once instead of per touched chunk. `len` is also the
-/// size of the state the overlay was built on (see `BitmapView::trim_committed`).
+/// materialized chunk, so they are read once instead of per touched chunk.
 #[derive(Clone, Copy, Debug, Default)]
 struct Dimensions {
     len: u64,
@@ -144,6 +143,8 @@ impl<const N: usize> ChunkOverlay<N> {
 /// for inactive operations. Produces the same sequence as repeatedly calling the `next_candidate`
 /// test oracle over the view.
 impl<F: Graftable, const N: usize> Candidates<F> for &BitmapView<'_, N> {
+    const INCLUDES_ANCESTORS: bool = true;
+
     fn fill(
         &mut self,
         floor: Location<F>,
@@ -498,8 +499,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
 
         let (prepared, staged) = inner
             .resolve_updates_prefetched(slots, unstaged, &db.any, &*policy, &bitmap_parent)
@@ -585,8 +585,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let (inner, staged) = inner.resolve_updates(slots, unstaged, db.any.strategy());
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
@@ -649,8 +648,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -712,8 +710,7 @@ where
         } = self;
         let any = inner.compatible(&db.any).map_err(|_| Error::StaleBatch)?;
         let bitmap_parent =
-            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap))
-                .ok_or(Error::StaleBatch)?;
+            BitmapView::gated(bitmap_parent, Compatible::map(any, |any| &any.bitmap));
         let prepared = inner.prepare(&db.any)?;
         let inner = prepared
             .walk_floor_and_merkleize(Vec::new(), &bitmap_parent, policy)
@@ -722,56 +719,88 @@ where
     }
 }
 
-/// Derive all bitmap mutations (pushes + clears) for this batch in a single pass over the diff and
-/// ancestor diffs. Avoids iterating raw operations.
+/// Replace each changed key's parent bit with its final bit.
+/// Creations have no parent bit and deletions have no final bit.
 ///
-/// Pushes: one bit per operation in the batch. All false except active diff entries (whose `loc`
-/// falls in the batch) and the Commit (last op).
-///
-/// Clears: previous Commit, plus the most recent superseded location for each mutated key. We
-/// search back through ancestors to find the most recent active location, and if none exists, we
-/// clear the key's database location (`base_old_loc`).
-#[allow(clippy::type_complexity)]
-fn build_chunk_overlay<F: Graftable, K: Ord, B: bitmap::Readable<N>, const N: usize>(
+/// ```text
+///                    batch_base               commit
+///                        |                       |
+/// changes   [clear only] [set only ............. 1]
+/// chunks    [parent] [partial parent] [new chunks]
+/// ```
+fn build_chunk_overlay<F: Graftable, K: Sync, B: bitmap::Readable<N> + Sync, const N: usize>(
     base: &B,
     batch_len: usize,
     batch_base: u64,
     diff: &[(K, DiffEntry<F>)],
-    ancestor_diffs: &[Arc<Vec<(K, DiffEntry<F>)>>],
+    strategy: &impl Strategy,
 ) -> ChunkOverlay<N> {
     let total_bits = base.len() + batch_len as u64;
-    let appended_chunks = (batch_len as u64).div_ceil(ChunkOverlay::<N>::CHUNK_BITS) as usize;
-    let mut overlay = ChunkOverlay::new(base, total_bits, diff.len() + appended_chunks + 1);
-
-    // 1. Commit (last op) is always active.
     let commit_loc = batch_base + batch_len as u64 - 1;
+    let first = bitmap::Prunable::<N>::to_chunk_index(batch_base);
+    let last = bitmap::Prunable::<N>::to_chunk_index(commit_loc);
+    let appended = last - first + 1;
+    let mut overlay = ChunkOverlay::new(base, total_bits, diff.len() + appended + 1);
+
+    // Each worker reads both endpoints from the same entry.
+    let changes = |range: Range<usize>| {
+        diff[range].iter().map(|(_, entry)| {
+            let new = entry
+                .loc()
+                .filter(|loc| (batch_base..=commit_loc).contains(&**loc));
+            (new, entry.parent_loc())
+        })
+    };
+
+    // A single range edits the overlay directly. Parallel ranges can touch the same chunk.
+    strategy.run_batches(diff.len(), NonZeroUsize::MIN, 1, |batches| {
+        if batches.is_whole() {
+            for (new, old) in changes(0..diff.len()) {
+                if let Some(loc) = new {
+                    overlay.set_bit(base, *loc);
+                }
+                if let Some(loc) = old {
+                    overlay.clear_bit(base, *loc);
+                }
+            }
+            return;
+        }
+
+        // Sets cluster at the tip. Clears can reach anywhere in the parent.
+        let parts = batches.map_collect_vec(
+            |ranges| ranges,
+            |range| {
+                let mut sets = vec![[0u8; N]; appended];
+                let mut clears = Vec::with_capacity(range.len());
+                for (new, old) in changes(range) {
+                    if let Some(loc) = new {
+                        let i = bitmap::Prunable::<N>::to_chunk_index(*loc) - first;
+                        let bit = (*loc % ChunkOverlay::<N>::CHUNK_BITS) as usize;
+                        sets[i][bit / 8] |= 1 << (bit % 8);
+                    }
+                    clears.extend(old);
+                }
+                (sets, clears)
+            },
+        );
+
+        // Sets and clears never overlap, even within the parent's partial chunk.
+        for (sets, clears) in parts {
+            for (i, mask) in sets.into_iter().enumerate() {
+                let chunk = overlay.chunk_mut(base, first + i);
+                for (byte, bits) in chunk.iter_mut().zip(mask) {
+                    *byte |= bits;
+                }
+            }
+            for loc in clears {
+                overlay.clear_bit(base, *loc);
+            }
+        }
+    });
+
+    // Only the final commit stays active.
     overlay.set_bit(base, commit_loc);
-
-    // 2. Inactivate previous Commit.
     overlay.clear_bit(base, batch_base - 1);
-
-    // 3. Set active bits + clear superseded locations from the diff. The diff is key-sorted,
-    // so ancestor resolution streams (one cursor per ancestor diff).
-    let mut ancestors = DiffCursors::new(ancestor_diffs.iter().map(|d| d.as_slice()));
-    for (key, entry) in diff {
-        // Set the active bit for this key's final location.
-        if let Some(loc) = entry.loc()
-            && *loc >= batch_base
-            && *loc < batch_base + batch_len as u64
-        {
-            overlay.set_bit(base, *loc);
-        }
-
-        // Clear the most recent superseded location. Older locations were already cleared by the
-        // ancestor batch that superseded them.
-        let mut prev_loc = entry.base_old_loc();
-        if let Some(ancestor_entry) = ancestors.resolve(key) {
-            prev_loc = ancestor_entry.loc();
-        }
-        if let Some(old) = prev_loc {
-            overlay.clear_bit(base, *old);
-        }
-    }
 
     // Ensure all new complete chunks beyond the parent are materialized, so downstream consumers
     // don't read from the parent and panic on out-of-range indices. Uses chunk_mut to inherit the
@@ -846,13 +875,7 @@ where
     let batch_base = *inner.bounds.tip.size - batch_len as u64;
 
     // Build chunk overlay: materialized bytes for every dirty chunk.
-    let overlay = build_chunk_overlay(
-        &bitmap,
-        batch_len,
-        batch_base,
-        &inner.diff,
-        &inner.ancestor_diffs,
-    );
+    let overlay = build_chunk_overlay(&bitmap, batch_len, batch_base, &inner.diff, &db.strategy);
 
     let grafting_height = grafting::height::<N>();
 
@@ -900,20 +923,21 @@ where
             .copied()
             .filter(|&idx| idx < graftable_parent && idx >= pruned_chunks),
     );
-    chunk_indices_to_update.sort_unstable();
+    db.strategy
+        .sort_unstable_by(&mut chunk_indices_to_update, Ord::cmp);
 
-    // Newly graftable chunks come last, in ascending order, so they append to the grafted tree as
-    // its next leaves.
-    let new_chunks = graftable_parent..graftable_overlay;
-    let mut graft_inputs = Vec::with_capacity(chunk_indices_to_update.len() + new_chunks.len());
-    for idx in chunk_indices_to_update.into_iter().chain(new_chunks) {
-        let chunk = overlay
-            .get(idx)
-            .copied()
-            .unwrap_or_else(|| bitmap.get_chunk(idx));
-        let digest = db.graft_roots.get_or_read::<F, N>(idx, &ops_tree)?;
-        graft_inputs.push((idx, digest, chunk));
-    }
+    // Newly graftable chunks append after the sorted updates, in leaf order.
+    chunk_indices_to_update.extend(graftable_parent..graftable_overlay);
+    let graft_inputs = db
+        .strategy
+        .try_map_collect_vec(chunk_indices_to_update, |idx| {
+            let chunk = overlay
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| bitmap.get_chunk(idx));
+            let digest = db.graft_roots.get_or_read::<F, N>(idx, &ops_tree)?;
+            Ok::<_, Error<F>>((idx, digest, chunk))
+        })?;
 
     // Run graft hashing and the grafted batch's build and merkleization as one strategy job,
     // against a view of the DB's grafted tree. An empty graft set hashes nothing, so it
@@ -997,24 +1021,16 @@ impl<'a, const N: usize> BitmapView<'a, N> {
     pub(crate) fn gated(
         overlays: Overlays<N>,
         committed: Compatible<'a, bitmap::Prunable<N>>,
-    ) -> Option<Self> {
+    ) -> Self {
         Self::over(overlays, Compatible::into_ref(committed)).trim_committed()
     }
 
-    /// Drop the overlays the DB's state already includes, those no longer than its bitmap. Returns
-    /// `None` when the oldest remaining overlay was not built on that state, since reads would
-    /// then mix two states. No DB at a state of the batch's chain leaves such an overlay.
-    fn trim_committed(mut self) -> Option<Self> {
+    /// Drop the overlays the DB's state already includes, those no longer than its bitmap. The
+    /// oldest one left was built on that state.
+    fn trim_committed(mut self) -> Self {
         let committed = self.committed.len();
         self.overlays.retain(|overlay| overlay.len > committed);
-        if self
-            .overlays
-            .first()
-            .is_some_and(|overlay| overlay.parent.len != committed)
-        {
-            return None;
-        }
-        Some(self)
+        self
     }
 }
 
@@ -1341,16 +1357,24 @@ mod tests {
         qmdb::{
             ProofExt,
             any::batch::tests::ReleaseAtLimits,
-            current::{tests::fixed_config, unordered::fixed},
+            current::{
+                tests::{fixed_config, fixed_config_full},
+                unordered::{fixed, proof::constant::KeyValueProof},
+            },
             floor::Hold,
+            value::FixedEncoding,
         },
         translator::OneCap,
         utils::detached::block_strategy,
     };
     use commonware_cryptography::{Sha256, sha256::Digest};
     use commonware_macros::test_traced;
-    use commonware_parallel::{Rayon, Sequential, mocks::Explorer, rayon::ThreadPoolBuilder};
-    use commonware_runtime::{Runner as _, Supervisor as _, deterministic};
+    use commonware_parallel::{
+        Rayon, Sequential,
+        mocks::{Explorer, explore},
+        rayon::ThreadPoolBuilder,
+    };
+    use commonware_runtime::{Runner as _, Strategizer as _, Supervisor as _, deterministic};
     use commonware_utils::{NZUsize, bitmap::Prunable as BitMap};
     use std::{
         cell::Cell,
@@ -1375,7 +1399,7 @@ mod tests {
         Operation<F, U>: Codec,
     {
         /// The location each staged read slot resolved to, or `None` for an unresolved slot.
-        pub(crate) fn resolved_locs(&self) -> Vec<Option<any::batch::StagedLoc<F>>> {
+        pub(crate) fn resolved_locs(&self) -> Vec<Option<crate::merkle::Location<F>>> {
             self.inner.resolved_locs()
         }
     }
@@ -1502,20 +1526,20 @@ mod tests {
                 key1,
                 DiffEntry::Active {
                     loc: Location::new(4), // offset 0 in batch
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
             (
                 key2,
                 DiffEntry::Active {
                     loc: Location::new(99), // not in batch [4,8), so superseded
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
         ];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &[]);
+        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 4, 4, &diff, &Sequential);
 
         // Chunk 0 should have: bits 0-3 from base (all set), bit 4 set (key1), bits 5-6 false
         // (inactive), bit 7 set (Commit at loc 7). Also bit 3 cleared (previous commit).
@@ -1545,27 +1569,27 @@ mod tests {
                 key1,
                 DiffEntry::Active {
                     loc: Location::new(70),
-                    base_old_loc: Some(Location::new(5)),
+                    parent_loc: Some(Location::new(5)),
                 },
             ),
             (
                 key2,
                 DiffEntry::Deleted {
-                    base_old_loc: Some(Location::new(10)),
+                    parent_loc: Some(Location::new(10)),
                 },
             ),
             (
                 key3,
                 DiffEntry::Active {
                     loc: Location::new(71),
-                    base_old_loc: None,
+                    parent_loc: None,
                 },
             ),
         ];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
         // Segment of 8 ops starting at 64; previous commit at loc 63.
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &[]);
+        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 8, 64, &diff, &Sequential);
 
         // Verify bits 5 and 10 are cleared in chunk 0.
         let c0 = overlay.get(0).expect("chunk 0 should be dirty");
@@ -1598,12 +1622,13 @@ mod tests {
             key1,
             DiffEntry::Active {
                 loc: Location::new(35),
-                base_old_loc: None,
+                parent_loc: None,
             },
         )];
         diff.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let overlay = build_chunk_overlay::<mmr::Family, K, _, N>(&base, 20, 20, &diff, &[]);
+        let overlay =
+            build_chunk_overlay::<mmr::Family, K, _, N>(&base, 20, 20, &diff, &Sequential);
 
         // Chunk 0 should be materialized and preserve the parent's first 20 bits.
         let c0 = overlay.get(0).expect("chunk 0 should be in overlay");
@@ -1613,6 +1638,56 @@ mod tests {
         assert_eq!(c0[1], 0xFF);
         // Bits 16-18 set, bit 19 cleared (previous commit), 20-23 not set -> byte 2 = 0x07
         assert_eq!(c0[2], 0x07);
+    }
+
+    #[test]
+    fn chunk_overlay_matches_across_batch_shapes() {
+        fn check<const BYTES: usize>() {
+            // The parent has a pruned prefix and a partial last chunk.
+            let bits = BitMap::<BYTES>::CHUNK_SIZE_BITS;
+            let start = 4 * bits + 17;
+            let mut base = BitMap::<BYTES>::new();
+            for loc in 0..start {
+                let active = (2 * bits..3 * bits).contains(&loc)
+                    && loc != 2 * bits + 1
+                    && loc != 2 * bits + 2;
+                base.push(active || loc == 4 * bits - 1 || loc == 4 * bits + 3 || loc == start - 1);
+            }
+            base.prune_to_bit(bits);
+
+            // The first two holes correspond to a recreation and a move to a later chunk.
+            let diff: Vec<_> = (0..bits)
+                .map(|key| {
+                    let parent_loc = match key {
+                        1 => None,
+                        2 => Some(Location::new(4 * bits - 1)),
+                        _ => Some(Location::new(2 * bits + key)),
+                    };
+                    let entry = if key % 5 == 0 {
+                        DiffEntry::<mmr::Family>::Deleted { parent_loc }
+                    } else {
+                        DiffEntry::Active {
+                            loc: Location::new(start + bits - key),
+                            parent_loc,
+                        }
+                    };
+                    (key, entry)
+                })
+                .collect();
+
+            // The serial and split runs must materialize the same set of chunks, byte for byte.
+            let len = bits as usize + 3;
+            let chunks =
+                explore(|strategy| build_chunk_overlay(&base, len, start, &diff, strategy).chunks);
+            assert!(!chunks.contains_key(&1));
+            assert_eq!(chunks[&2], [0; BYTES]);
+            assert_eq!(chunks[&3], [0; BYTES]);
+            assert_eq!(chunks[&4][0], 1 << 3);
+            assert_eq!(chunks[&4][2] & 1, 0);
+            assert_eq!(chunks[&5][2], 0b1001);
+        }
+        check::<32>();
+        check::<512>();
     }
 
     /// Single-step oracle for [`Candidates::fill`]: return the next floor candidate in
@@ -1897,7 +1972,7 @@ mod tests {
     #[test]
     fn trim_committed_no_overlays() {
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[]).trim_committed().unwrap();
+        let result = make_view(&committed, &[]).trim_committed();
         assert!(result.overlays.is_empty());
     }
 
@@ -1909,7 +1984,7 @@ mod tests {
     fn trim_committed_all_committed() {
         // `committed.len() == 64` and the single overlay's `len == 64`, so it is applied.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64]).trim_committed();
         assert!(result.overlays.is_empty());
     }
 
@@ -1920,7 +1995,7 @@ mod tests {
     fn trim_committed_none_committed() {
         // `committed.len() == 32` and both overlays have `len > 32`, so neither is applied.
         let committed = make_bitmap(&[true; 32]);
-        let result = make_view(&committed, &[64, 96]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64, 96]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![64, 96]);
     }
 
@@ -1932,7 +2007,7 @@ mod tests {
         // `committed.len() == 64`, so the first overlay (`len == 64`) is applied and the second
         // (`96`) is not.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64, 96]).trim_committed().unwrap();
+        let result = make_view(&committed, &[64, 96]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![96]);
     }
 
@@ -1943,31 +2018,14 @@ mod tests {
         // `committed.len() == 64`, so the first overlay (64) is applied and the next two (96, 128)
         // are not.
         let committed = make_bitmap(&[true; 64]);
-        let result = make_view(&committed, &[64, 96, 128])
-            .trim_committed()
-            .unwrap();
+        let result = make_view(&committed, &[64, 96, 128]).trim_committed();
         assert_eq!(overlay_lens(&result), vec![96, 128]);
     }
 
-    /// The oldest kept overlay must have been built on the DB's bitmap. Viewing overlays built on
-    /// a 64-bit bitmap over a 32-bit one is what a bounded reopen at an ancestor state looks like,
-    /// and must be refused.
-    #[test]
-    fn trim_committed_rejects_earlier_committed_prefix() {
-        let committed = make_bitmap(&[true; 64]);
-        let overlays = make_view(&committed, &[96]).overlays;
-        let recovered = make_bitmap(&[true; 32]);
-        assert!(
-            BitmapView::over(overlays, &recovered)
-                .trim_committed()
-                .is_none()
-        );
-    }
+    type TestDb<F, const N: usize, S = Sequential> =
+        fixed::Db<F, deterministic::Context, Digest, Digest, Sha256, OneCap, N, S>;
 
-    type TestDb<F, const N: usize> =
-        fixed::Db<F, deterministic::Context, Digest, Digest, Sha256, OneCap, N, Sequential>;
-
-    type TestUpdate = update::Unordered<Digest, crate::qmdb::value::FixedEncoding<Digest>>;
+    type TestUpdate = update::Unordered<Digest, FixedEncoding<Digest>>;
 
     /// What a batch wrote: its pruned boundary, chunks, and grafted nodes.
     #[derive(Debug, PartialEq)]
@@ -1978,7 +2036,7 @@ mod tests {
     }
 
     impl<F: Graftable, const N: usize> Writes<F, N> {
-        fn of(batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, Sequential>) -> Self {
+        fn of(batch: &MerkleizedBatch<F, Sha256, TestUpdate, N, impl Strategy>) -> Self {
             let writes = Self {
                 pruned_chunks: batch.pruned_chunks(),
                 chunks: batch.chunks(),
@@ -2228,6 +2286,74 @@ mod tests {
         });
     }
 
+    /// Rewrite chunk 0 as chunk 1 becomes graftable without a bitmap write.
+    async fn mixed_graft(
+        ctx: deterministic::Context,
+        strategy: impl Strategy,
+    ) -> (
+        Writes<mmb::Family, 32>,
+        Digest,
+        KeyValueProof<mmb::Family, Digest, 32>,
+    ) {
+        let config = fixed_config_full("mixed", strategy, NZUsize!(2));
+        let db = TestDb::<mmb::Family, 32, _>::init(ctx, config, None)
+            .await
+            .unwrap();
+
+        // Stop one operation before the second chunk's root is born.
+        let height = grafting::height::<32>();
+        let chunk = 1 << height;
+        let root_at = |start| mmb::Family::subtree_root_position(mmb::Location::new(start), height);
+        let birth = mmb::Family::peak_birth_size(root_at(chunk), height);
+        let mut keys: Vec<_> = (0..birth - 3)
+            .map(|i| Sha256::hash(&[&i.to_be_bytes()]))
+            .collect();
+        keys.sort_unstable();
+        let value = Digest::from([1; 32]);
+        let seed = keys
+            .iter()
+            .fold(db.new_batch(), |batch, &key| batch.write(key, Some(value)));
+        let seed = seed.merkleize_with(&db, &mut Hold).await.unwrap();
+        assert_eq!(*seed.bounds().tip.size, birth - 1);
+        assert!(seed.ops_root_witness().pending_chunk_digest.is_some());
+        let db = db.apply_batch(seed).await.unwrap();
+
+        // Only chunk 0 and the partial tail change bits. Both complete chunks need leaves.
+        let batch = keys[..8].iter().fold(db.new_batch(), |batch, &key| {
+            batch.write(key, Some(Digest::from([2; 32])))
+        });
+        let batch = batch.merkleize_with(&db, &mut Hold).await.unwrap();
+        let writes = Writes::of(&batch);
+        assert_eq!(
+            writes.chunks.iter().map(|c| c.0).collect::<Vec<_>>(),
+            [0, 2]
+        );
+        for pos in [root_at(0), root_at(chunk)] {
+            assert!(writes.nodes.iter().any(|node| node.0 == pos));
+        }
+
+        // Prove an unchanged key from the newly grafted chunk against the applied root.
+        let root = batch.root();
+        let db = db.apply_batch(batch).await.unwrap();
+        assert_eq!(db.root(), root);
+        let key = keys[chunk as usize];
+        let (proof, found) = db.key_value_proof(&key).await.unwrap();
+        assert_eq!(found, value);
+        assert!(proof.verify::<Sha256, FixedEncoding<Digest>, _>(key, value, &root));
+        db.destroy().await.unwrap();
+        (writes, root, proof)
+    }
+
+    #[test_traced]
+    fn test_split_mmb_graft_matches_sequential() {
+        deterministic::Runner::default().start(|ctx| async move {
+            let serial = mixed_graft(ctx.child("serial"), Sequential).await;
+            let strategy = Explorer::parallel(&ctx.strategy(NZUsize!(2)));
+            let split = mixed_graft(ctx.child("split"), strategy).await;
+            assert_eq!(split, serial);
+        });
+    }
+
     /// Saved writes are unchanged after apply, prune, staleness, and dropped ancestors, and a
     /// batch held unmerkleized across a prune records the new pruning boundary.
     #[test_traced]
@@ -2421,81 +2547,5 @@ mod tests {
     #[test_traced]
     fn test_merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile_mmb() {
         merkleize_keeps_grafted_nodes_of_ancestor_dropped_meanwhile::<mmb::Family>();
-    }
-
-    /// A database reopened at the commit before an applied ancestor is at a state before the
-    /// boundary of each batch merkleized after that ancestor was applied. Those batches are stale
-    /// there. Once the database applies the ancestor again it is at their boundary, and they
-    /// apply.
-    #[test_traced]
-    fn test_batch_is_stale_before_its_boundary() {
-        deterministic::Runner::default().start(|ctx| async move {
-            let partition = "stale-before-boundary";
-            let mut db = TestDb::<mmr::Family, 32>::init(
-                ctx.child("storage"),
-                fixed_config::<OneCap>(partition),
-                None,
-            )
-            .await
-            .unwrap();
-            let seed = write_keys(db.new_batch(), 0..800, 0)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            db = db.apply_batch(seed).await.unwrap();
-            db = db.commit().await.unwrap();
-            let fork = db.bounds().end;
-
-            // The grandparent overwrites grafted nodes and is applied while still held. The
-            // parent and the child are merkleized after that.
-            let grandparent = write_keys(db.new_batch(), 0..8, 1)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            assert!(!grandparent.grafted_nodes().is_empty());
-            db = db.apply_batch(Arc::clone(&grandparent)).await.unwrap();
-            db = db.commit().await.unwrap();
-            let parent = write_keys(grandparent.new_batch(), 1000..1001, 2)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            let child = write_keys(parent.new_batch(), 1001..1002, 3)
-                .merkleize_with(&db, &mut Hold)
-                .await
-                .unwrap();
-            db.validate_batch(&parent).unwrap();
-            db.validate_batch(&child).unwrap();
-
-            // Reopen the database at the commit before the grandparent.
-            db = db.sync().await.unwrap();
-            drop(db);
-            let mut db = TestDb::<mmr::Family, 32>::init(
-                ctx.child("reopened"),
-                fixed_config::<OneCap>(partition),
-                Some(fork),
-            )
-            .await
-            .unwrap();
-            assert_eq!(db.bounds().end, fork);
-            let key = Sha256::hash(&[&0u64.to_be_bytes()]);
-            for batch in [&parent, &child] {
-                assert!(matches!(db.validate_batch(batch), Err(Error::StaleBatch)));
-                assert!(matches!(batch.get(&key, &db).await, Err(Error::StaleRead)));
-                assert!(matches!(
-                    write_keys(batch.new_batch(), 1002..1003, 4)
-                        .merkleize_with(&db, &mut Hold)
-                        .await,
-                    Err(Error::StaleBatch)
-                ));
-            }
-
-            // The grandparent was merkleized at this commit, so it applies. That puts the
-            // database at the boundary of the parent and the child.
-            db = db.apply_batch(grandparent).await.unwrap();
-            db = db.apply_batch(Arc::clone(&child)).await.unwrap();
-            assert_eq!(db.root(), child.root());
-            drop((parent, child));
-            db.destroy().await.unwrap();
-        });
     }
 }

@@ -1,0 +1,54 @@
+[package]
+name = "commonware-cryptography-blake3"
+edition.workspace = true
+rust-version.workspace = true
+publish = true
+version.workspace = true
+license.workspace = true
+description = "BLAKE3 cryptographic hash function built on commonware-simd."
+readme = "README.md"
+homepage.workspace = true
+repository = "https://github.com/commonwarexyz/monorepo/tree/main/cryptography/blake3"
+documentation = "https://docs.rs/commonware-cryptography-blake3"
+
+[lints]
+workspace = true
+
+[dependencies]
+commonware-cryptography.workspace = true
+commonware-macros.workspace = true
+commonware-parallel.workspace = true
+commonware-simd.workspace = true
+rand_core.workspace = true
+subtle.workspace = true
+zeroize = { workspace = true, features = ["zeroize_derive"] }
+
+[dev-dependencies]
+blake3 = { workspace = true, features = ["std"] }
+commonware-allocator = { workspace = true, features = ["mimalloc"] }
+commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-invariants.workspace = true
+commonware-parallel = { workspace = true, features = ["test-utils"] }
+commonware-utils = { workspace = true, features = ["std"] }
+criterion.workspace = true
+rand.workspace = true
+rstest.workspace = true
+
+[lib]
+bench = false
+
+[[bench]]
+name = "blake3"
+harness = false
+path = "src/benches/bench.rs"
+
+[features]
+default = [ "std" ]
+std = [
+	"commonware-cryptography/std",
+	"commonware-macros/std",
+	"commonware-parallel/std",
+	"commonware-simd/std",
+	"subtle/std",
+	"zeroize/std",
+]

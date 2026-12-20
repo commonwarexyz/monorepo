@@ -649,22 +649,21 @@ macro_rules! impl_certificate_mock {
             where
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
-                Self::Subject<'a, D>: Copy,
             {
                 // A mock that is not batchable verifies each certificate once.
                 if !BATCHABLE {
                     return certificates
                         .iter()
+                        .cloned()
                         .map(|(subject, certificate)| {
-                            self.generic.verify_certificate(rng, *subject, certificate)
+                            self.generic.verify_certificate(rng, subject, certificate)
                         })
                         .collect();
                 }
 
                 $crate::certificate::bisect(certificates, |range| {
-                    let (first, rest) =
-                        range.split_first().expect("bisection ranges are non-empty");
-                    let range = commonware_utils::iter::NonEmpty::new(*first, rest.iter().copied());
+                    let range = commonware_utils::iter::NonEmpty::try_new(range.iter().cloned())
+                        .expect("bisection ranges are non-empty");
                     self.generic.verify_certificates(rng, range)
                 })
             }
@@ -755,9 +754,8 @@ macro_rules! impl_certificate_mock {
                 R: rand_core::CryptoRng,
                 D: $crate::Digest,
                 I: IntoIterator<Item = $crate::certificate::Attestation<Self>>,
-                I::IntoIter: ExactSizeIterator + Send,
+                I::IntoIter: ExactSizeIterator,
                 J: IntoIterator<Item = &'a $crate::certificate::Attestation<Self>>,
-                J::IntoIter: Send,
             {
                 $crate::certificate::optimistic_assemble::<Self, _, D, _, _>(
                     self, rng, subject, pending, verified, strategy,
@@ -770,7 +768,7 @@ macro_rules! impl_certificate_mock {
                 _strategy: &impl commonware_parallel::Strategy,
             ) -> Result<Self::Certificate, $crate::certificate::AssemblyError>
             where
-                I: Iterator<Item = $crate::certificate::Attestation<Self>> + Send,
+                I: Iterator<Item = $crate::certificate::Attestation<Self>>,
             {
                 self.generic.assemble::<Self, _>(attestations)
             }

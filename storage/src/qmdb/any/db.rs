@@ -11,7 +11,7 @@ use crate::{
         contiguous::{Contiguous, Mutable},
     },
     merkle::{Family, Location, Proof},
-    qmdb::{Error, bitmap::Candidates as _, chain::Commitment, metrics::Metrics},
+    qmdb::{Error, bitmap::fill_from, chain::Commitment, metrics::Metrics},
 };
 use commonware_codec::{Codec, CodecShared};
 use commonware_cryptography::Hasher;
@@ -435,30 +435,33 @@ where
         self.log.prefetch(&positions)
     }
 
-    /// Return a future that reads the first `candidates` active operations at or above the
-    /// inactivity floor into the page cache, so a later batch can raise the floor without
-    /// storage I/O.
+    /// Return a future that reads the first `candidates` operations at or above `floor` that this
+    /// database counts as active, and possibly the inactive operations between them, into the page
+    /// cache, so a later batch can raise the floor without storage I/O. A `floor` below the
+    /// inactivity floor reads from the inactivity floor.
     ///
     /// A batch raises the floor by reading active operations in location order from the floor of
-    /// the state it builds on, up to the `entries` of its policy's
-    /// [Limits](crate::qmdb::floor::Limits). It passes the operations its own writes supersede
-    /// without counting them, so its walk spans at most its entries plus the keys it updates or
-    /// deletes. The next batch continues where that one stopped, so warming that span for a batch
-    /// and for the batch after it covers both. Otherwise behaves like [Self::prefetch].
+    /// the state it builds on, which `floor` should be, up to the `entries` of its policy's
+    /// [Limits](crate::qmdb::floor::Limits). It passes without counting the operations that it or
+    /// an ancestor this database has not applied supersedes, which this database still counts as
+    /// active, so its walk spans at most its entries plus those operations. The next batch
+    /// continues where that one stopped, so warming that span for a batch and for the batch after
+    /// it covers both. Otherwise behaves like [Self::prefetch].
     pub fn prefetch_floor(
         &self,
+        floor: Location<F>,
         candidates: usize,
     ) -> impl Future<Output = ()> + Send + 'static + use<F, E, C, I, H, U, N, S> {
         let candidates = candidates.min(self.active_keys);
-        let mut locations = Vec::with_capacity(candidates);
-        (&self.bitmap).fill(
-            self.inactivity_floor_loc,
+        let mut positions = Vec::with_capacity(candidates);
+        fill_from(
+            &self.bitmap,
+            *floor.max(self.inactivity_floor_loc),
             *self.log.size(),
             candidates,
-            &mut locations,
+            &mut positions,
         );
-        let positions: Vec<u64> = locations.iter().map(|loc| **loc).collect();
-        self.log.prefetch(&positions)
+        self.log.prefetch_dense(&positions)
     }
 
     /// Like [`Self::get_many`] but maps each matched update through `map`, which takes the
@@ -658,7 +661,6 @@ where
         bitmap: Option<bitmap::Prunable<N>>,
         init_concurrency: NonZeroUsize,
         init_buffer: NonZeroUsize,
-        cache_size: Option<NonZeroUsize>,
         metrics: Metrics<E>,
     ) -> Result<Self, crate::qmdb::Error<F>>
     where
@@ -666,8 +668,8 @@ where
         I: crate::qmdb::IndexBuild<F>,
         C: 'static,
     {
-        // Share the log so the index build can hand each parallel worker its own reader. Sole
-        // ownership is recovered (`Arc::into_inner`) once the build has dropped every worker clone.
+        // Share the log so the index build can hand it to each of its tasks. Sole ownership
+        // is recovered (`Arc::into_inner`) once the build has dropped every task's clone.
         let log = Arc::new(log);
         let (inactivity_floor_loc, active_keys, activity) = {
             let bounds = log.bounds();
@@ -686,7 +688,6 @@ where
                     &log,
                     init_concurrency,
                     init_buffer,
-                    cache_size,
                 )
                 .await?;
             (inactivity_floor_loc, active_keys, activity)
@@ -842,7 +843,6 @@ where
     }
 }
 
-#[commonware_macros::stability(ALPHA)]
 impl<F, E, C, I, H, U, const N: usize, S> Db<F, E, C, I, H, U, S, N>
 where
     F: Family,

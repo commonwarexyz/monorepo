@@ -28,8 +28,8 @@
 //!
 //! 1. The application produces a block through [`Marshaled`], which encodes the payload and
 //!    obtains a [`crate::types::coding::Commitment`] describing the shard layout.
-//! 2. The block is dispersed via [`shards::Engine`]. Each participant receives exactly one shard
-//!    and reshares it to everyone else once it verifies the fragment.
+//! 2. The proposer sends each other participant its assigned shard via [`shards::Engine`].
+//!    Each participant verifies its shard and relays it to every peer except the sender.
 //! 3. The actor ingests notarizations/finalizations from `simplex`, pulls reconstructed blocks
 //!    from the shard engine or backfills them through [`super::resolver`], and durably
 //!    persists the ordered data.
@@ -42,7 +42,8 @@
 //! blocks are migrated into immutable archives. Any gaps are filled by asking peers for specific
 //! commitments through the resolver pipeline. The shard engine keeps only ephemeral, in-memory
 //! caches. Its commitment records are bounded by a window that evicts records with the lowest
-//! rounds first.
+//! rounds first. A proposer that restarts without the notarized block can fetch it by round
+//! from a peer that holds both the block and its notarization.
 //!
 //! # Message Sizes
 //!
@@ -98,11 +99,11 @@ mod tests {
                     block::encode_block,
                     harness::{
                         self, BLOCKS_PER_EPOCH, CodingB, CodingCtx, CodingHarness, D,
-                        EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, QUORUM, S, TEST_QUOTA,
-                        TestHarness, UNRELIABLE_LINK, Unheld, V, answer_parent_request,
-                        default_leader, genesis_commitment, held_marshal, make_coding_block,
-                        opened_cache_epochs, proposed_without_marshal, setup_network_links,
-                        setup_network_with_participants, take_proposed,
+                        EmptyProvider, K, LINK, NAMESPACE, NUM_VALIDATORS, Prunable, QUORUM, S,
+                        Stores, TEST_QUOTA, TestHarness, UNRELIABLE_LINK, Unheld, V,
+                        answer_parent_request, default_leader, genesis_commitment, held_marshal,
+                        make_coding_block, opened_cache_epochs, proposed_without_marshal,
+                        setup_network_links, setup_network_with_participants, take_proposed,
                     },
                     store::{Op, Recording},
                     verifying::{
@@ -123,7 +124,9 @@ mod tests {
     use commonware_coding::{Config as CodingConfig, ReedSolomon, Scheme as _};
     use commonware_cryptography::{
         Committable, Digested, Digestible, Hasher,
-        certificate::{ConstantProvider, Membership, Roster as _, mocks::Fixture},
+        certificate::{
+            ConstantProvider, Membership, Provider, Roster as _, Scoped, mocks::Fixture,
+        },
         sha256::Sha256,
     };
     use commonware_macros::{select, test_group, test_traced};
@@ -134,8 +137,12 @@ mod tests {
         Clock, Metrics, Runner, Supervisor as _,
         buffer::paged::CacheRef,
         deterministic,
+        mocks::{
+            DelayedSyncContext, PendingSyncs, drive_pending_syncs, next_pending_sync,
+            release_next_pending_syncs,
+        },
         telemetry::metrics::{
-            MetricsExt as _,
+            MetricsExt as _, has_metric_value,
             histogram::{Buckets, Timed},
         },
         utils::reschedule,
@@ -423,17 +430,10 @@ mod tests {
     >;
 
     /// Builds a marshal actor configuration for tests.
-    fn test_config(
+    fn test_config<P: Provider<Scope = Epoch, Verifier = S>>(
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
-    ) -> Config<
-        ConstantProvider<S, Epoch>,
-        FixedEpocher,
-        Sequential,
-        CodingB,
-        Arc<TestCodedBlock>,
-        TestCommitment,
-    > {
+        provider: P,
+    ) -> Config<P, FixedEpocher, Sequential, CodingB, Arc<TestCodedBlock>, TestCommitment> {
         Config {
             provider,
             epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -458,7 +458,7 @@ mod tests {
         context: &deterministic::Context,
         partition_prefix: &str,
         config: &Config<
-            ConstantProvider<S, Epoch>,
+            impl Provider<Scope = Epoch, Verifier = S>,
             FixedEpocher,
             Sequential,
             CodingB,
@@ -531,7 +531,7 @@ mod tests {
     async fn start_coding_actor_with_recording(
         context: deterministic::Context,
         partition_prefix: &str,
-        provider: ConstantProvider<S, Epoch>,
+        provider: impl Provider<Scope = Epoch, Verifier = S>,
         buffer: RecordingCodingBuffer,
     ) -> (
         core::Mailbox<S, TestCodingVariant>,
@@ -562,6 +562,19 @@ mod tests {
         participants: Vec<K>,
         provider: ConstantProvider<S, Epoch>,
     ) -> shards::Mailbox<CodingB, ReedSolomon<Sha256>, Sha256> {
+        let (mailbox, start) = shard_mailbox(context, participants, provider).await;
+        start();
+        mailbox
+    }
+
+    async fn shard_mailbox(
+        context: deterministic::Context,
+        participants: Vec<K>,
+        provider: ConstantProvider<S, Epoch>,
+    ) -> (
+        shards::Mailbox<CodingB, ReedSolomon<Sha256>, Sha256>,
+        impl FnOnce(),
+    ) {
         let me = participants[0].clone();
         let oracle = setup_network_with_participants(
             context.child("network"),
@@ -584,8 +597,9 @@ mod tests {
         let (shard_engine, shard_mailbox) =
             shards::Engine::new(context.child("shards"), shard_config);
         let network = control.register(0, TEST_QUOTA).await.unwrap();
-        shard_engine.start(network);
-        shard_mailbox
+        (shard_mailbox, move || {
+            shard_engine.start(network);
+        })
     }
 
     fn genesis_block() -> CodingB {
@@ -670,8 +684,35 @@ mod tests {
         chain
     }
 
+    /// The group key verifies every epoch. Only epoch zero still has a roster.
+    #[derive(Clone)]
+    struct Reshared(Arc<S>);
+
+    impl Provider for Reshared {
+        type Scope = Epoch;
+        type Verifier = S;
+
+        fn scoped(&self, _: Epoch) -> Option<Scoped<S>> {
+            Some(Scoped::verifier(self.0.clone()))
+        }
+
+        fn verifier(&self, epoch: Epoch) -> Option<Arc<S>> {
+            (epoch == Epoch::zero()).then(|| self.0.clone())
+        }
+
+        fn certificate_codec_config_unbounded(&self) {
+            S::certificate_codec_config_unbounded()
+        }
+    }
+
+    #[rstest]
+    #[case::known_roster(Epoch::zero(), Outcome::Invalid)]
+    #[case::missing_roster(Epoch::new(1), Outcome::Ignored)]
     #[test_traced("WARN")]
-    fn test_coding_notarized_delivery_rejects_dishonest_payload_config() {
+    fn test_coding_notarized_delivery_rejects_dishonest_payload_config(
+        #[case] epoch: Epoch,
+        #[case] expected: Outcome,
+    ) {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
             let Fixture {
@@ -679,7 +720,7 @@ mod tests {
                 schemes,
                 ..
             } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
-            let provider = ConstantProvider::new(schemes[0].clone());
+            let provider = Reshared(Arc::new(schemes[0].clone()));
             let honest_config = coding_config_for_participants(NUM_VALIDATORS as u16);
             let dishonest_config = coding_config_for_participants((NUM_VALIDATORS + 3) as u16);
             assert_ne!(honest_config, dishonest_config);
@@ -698,7 +739,7 @@ mod tests {
                 .expect("recording resolver should keep its sender");
 
             let genesis = genesis_block();
-            let round = Round::new(Epoch::zero(), View::new(1));
+            let round = Round::new(epoch, View::new(1));
             let height = Height::new(1);
             let candidate_ctx = CodingCtx {
                 round,
@@ -730,11 +771,7 @@ mod tests {
                     })
                     .accepted()
             );
-            assert_eq!(
-                response_rx.await.unwrap(),
-                Outcome::Invalid,
-                "notarized delivery should reject a dishonest coding config"
-            );
+            assert_eq!(response_rx.await.unwrap(), expected);
 
             context.sleep(Duration::from_millis(100)).await;
             assert!(
@@ -924,6 +961,313 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LocalCandidate {
+        Same,
+        OtherBlock,
+        OtherRoot,
+        SameAfterProposal,
+    }
+
+    /// The notarization finds B while a local verification is waiting for a block.
+    /// A competing proposal A at the same round must remain distinct.
+    #[rstest]
+    #[case::matching(LocalCandidate::Same)]
+    #[case::verifying_a(LocalCandidate::OtherBlock)]
+    #[case::different_coding_root(LocalCandidate::OtherRoot)]
+    #[case::stored_a_first(LocalCandidate::SameAfterProposal)]
+    #[test_traced("WARN")]
+    fn test_notarization_during_coded_verification(#[case] local: LocalCandidate) {
+        const PREFIX: &str = "notarized-during-verify";
+        let proposed_a = matches!(local, LocalCandidate::SameAfterProposal);
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        let ((provider, proof, a, b, first), checkpoint) =
+            runner.start_and_recover(move |mut context| async move {
+                // Make two proposals for the same parent, leader and round.
+                let Fixture {
+                    schemes,
+                    participants,
+                    ..
+                } = bls12381_threshold_vrf::fixture::<V, _>(
+                    &mut context,
+                    NAMESPACE,
+                    NUM_VALIDATORS,
+                );
+                let provider = ConstantProvider::new(schemes[0].clone());
+                let (ctx, b) = missing_candidate(participants[1].clone());
+                let round = ctx.round;
+                let a: TestCodedBlock = encode_block(
+                    make_coding_block(ctx.clone(), genesis_block().digest(), Height::new(1), 101),
+                    coding_config_for_participants(NUM_VALIDATORS as u16),
+                );
+                assert_ne!(a.commitment(), b.commitment());
+                let proof = CodingHarness::make_notarization(
+                    Proposal::new(round, View::zero(), b.commitment()),
+                    &schemes,
+                    QUORUM,
+                );
+
+                // Let genesis and any earlier proposal finish before holding the cache syncs.
+                let buffer = harness::HeldBlocks::default();
+                let (certs, blocks) =
+                    <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+                let writes = PendingSyncs::default();
+                let cache = DelayedSyncContext {
+                    inner: context.child("cache"),
+                    pending: writes.clone(),
+                };
+                let app = Application::<CodingB>::manual_ack();
+                let marshal = drive_pending_syncs(&writes, async {
+                    let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                        &cache,
+                        certs,
+                        blocks,
+                        test_config(PREFIX, provider.clone()),
+                        app.clone(),
+                        Some(buffer.clone()),
+                    )
+                    .await;
+                    assert_eq!(app.acknowledged().await, Height::zero());
+                    while marshal.mailbox.get_processed().await
+                        != Some(Processed::Block(Height::zero()))
+                    {
+                        reschedule().await;
+                    }
+                    if proposed_a {
+                        let (ack, rx) = oneshot::channel();
+                        assert!(
+                            marshal
+                                .mailbox
+                                .proposed(round, a.clone(), Recipients::All, ack)
+                                .accepted()
+                        );
+                        rx.await.unwrap().await.unwrap();
+                    }
+                    marshal
+                })
+                .await;
+
+                // Register the local wait before B arrives. The buffer only answers lookups,
+                // so reporting the notarization is what wakes a matching subscription.
+                let mailbox = &marshal.mailbox;
+                let mut wrapper = child_proposer(
+                    context.child("wrapper"),
+                    mailbox.clone(),
+                    schemes[0].clone(),
+                );
+                let winner = b.commitment();
+                let candidate = match local {
+                    LocalCandidate::Same | LocalCandidate::SameAfterProposal => winner,
+                    LocalCandidate::OtherBlock => a.commitment(),
+                    LocalCandidate::OtherRoot => TestCommitment::from((
+                        b.digest(),
+                        a.commitment().root(),
+                        winner.context(),
+                        winner.config(),
+                    )),
+                };
+                let verify_b = matches!(
+                    local,
+                    LocalCandidate::Same | LocalCandidate::SameAfterProposal
+                );
+                assert_eq!(candidate == winner, verify_b);
+                let _verify = wrapper.verify(ctx, candidate).await;
+                let original = proposed_a.then(|| a.commitment());
+                assert_eq!(
+                    mailbox.get_verified(round).await.map(|v| v.commitment()),
+                    original
+                );
+                buffer.insert(b.clone());
+                assert!(
+                    wrapper
+                        .report(Activity::Notarization(proof.clone()))
+                        .accepted()
+                );
+                let _ = mailbox.get_processed().await;
+
+                // Release the proof's index and value. The block precedes any trailing
+                // recovery marker for A, which can finish independently.
+                //
+                // proof index + value -> block index + value -> optional marker
+                //       release              hold one               release
+                release_next_pending_syncs(&writes, 2);
+                let held = next_pending_sync(&writes);
+                writes.unblock();
+                held.blocked.await.unwrap();
+                let mut verdict = wrapper.certify(round, b.commitment()).await;
+                select! {
+                    early = &mut verdict => {
+                        panic!("certification completed before the block sync with {early:?}")
+                    },
+                    _ = context.sleep(Duration::from_secs(1)) => {}
+                }
+                held.release.send(Ok(())).unwrap();
+                assert!(verdict.await.unwrap());
+                assert!(marshal.resolver.fetches().is_empty());
+
+                // Count records, including competing candidates under the same index.
+                let first = original.or_else(|| verify_b.then(|| b.commitment()));
+                assert_eq!(
+                    mailbox.get_verified(round).await.map(|v| v.commitment()),
+                    first
+                );
+                let metrics = context.encode();
+                assert!(has_metric_value(
+                    &metrics,
+                    "cache_verified_keys_tracked",
+                    u64::from(proposed_a) + u64::from(verify_b)
+                ));
+                assert!(has_metric_value(
+                    &metrics,
+                    "cache_notarized_keys_tracked",
+                    u64::from(!verify_b)
+                ));
+                (provider, proof, a, b, first)
+            });
+
+        // Reopen without a buffer. Round lookup keeps the first local candidate,
+        // while peers must receive the block matching the proof, even when it came second.
+        deterministic::Runner::from(checkpoint).start(move |context| async move {
+            let (certs, blocks) = <Prunable as Stores<CodingHarness>>::open(&context, PREFIX).await;
+            let marshal = harness::start_actor::<CodingHarness, _, _, _>(
+                &context,
+                certs,
+                blocks,
+                test_config(PREFIX, provider),
+                Application::default(),
+                None,
+            )
+            .await;
+            let mailbox = &marshal.mailbox;
+            let round = proof.proposal.round;
+            assert_eq!(
+                mailbox.get_verified(round).await.map(|v| v.commitment()),
+                first
+            );
+            assert_eq!(mailbox.get_block(&a.digest()).await.is_some(), proposed_a);
+            assert_eq!(
+                mailbox.get_block(&b.digest()).await.unwrap().commitment(),
+                b.commitment()
+            );
+            let (response, rx) = oneshot::channel();
+            assert!(
+                marshal
+                    .resolver
+                    .enqueue(handler::Message::Produce {
+                        key: handler::Key::Notarized { round },
+                        response,
+                    })
+                    .accepted()
+            );
+            assert_eq!(rx.await.unwrap(), (proof, b).encode());
+        });
+    }
+
+    /// Verification gathers the child and defers parent recovery independently of child storage.
+    #[rstest]
+    #[case::child_first(true)]
+    #[case::missing_child(false)]
+    #[test_traced("WARN")]
+    fn test_coding_parent_recovery_during_gather(#[case] child_first: bool) {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|mut context| async move {
+            // Hold the shard mailbox to control when parent recovery can proceed.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let provider = ConstantProvider::new(schemes[0].clone());
+            let buffer = RecordingCodingBuffer::default();
+            let (marshal, resolver, _actor_handle) = start_coding_actor_with_recording(
+                context.child("validator"),
+                "coded-parent-recovery",
+                provider.clone(),
+                buffer.clone(),
+            )
+            .await;
+            let mut chain = coding_chain(participants[1].clone(), 2).into_iter();
+            let (parent_round, parent) = chain.next().unwrap();
+            let (round, child) = chain.next().unwrap();
+            let (sender, mut requests) = mailbox::new(context.child("shards"), NZUsize!(10));
+            let mut marshaled = Marshaled::new(
+                context.child("marshaled"),
+                MarshaledConfig {
+                    application: MockVerifyingApp::<CodingB, S>::new(),
+                    marshal: marshal.clone(),
+                    shards: shards::Mailbox::new(sender),
+                    verifier_provider: provider,
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: Sequential,
+                },
+            );
+
+            // The child can reach storage before its parent finishes decoding.
+            if child_first {
+                buffer.insert_transient(child.clone());
+            }
+            let commitment = child.commitment();
+            let _verify = marshaled.verify(child.context(), commitment).await;
+
+            // Gather the child's shards and check for a decode of its parent.
+            let Ok(shards::Message::Gather {
+                commitment: gathered,
+                round: observed,
+                recovery: Some((target, recovery)),
+            }) = requests.try_recv()
+            else {
+                panic!("verification must queue a gather with a recovery target");
+            };
+            assert_eq!(gathered, commitment);
+            assert_eq!(observed, round);
+            assert_eq!(target, parent.commitment());
+
+            // Release recovery with the parent available locally or still missing.
+            if child_first {
+                while marshal.get_verified(round).await.is_none() {
+                    reschedule().await;
+                }
+                assert!(
+                    resolver.fetches().is_empty(),
+                    "fetched the parent during gather"
+                );
+                buffer.insert_transient(parent);
+                drop(recovery);
+            } else {
+                // A different block at the parent's round cannot satisfy this child.
+                let different =
+                    make_coding_block(parent.context(), parent.parent(), parent.height(), 101);
+                let other: TestCodedBlock = encode_block(different, parent.config());
+                assert_ne!(other.commitment(), parent.commitment());
+                assert!(marshal.verified(parent_round, other).await);
+                drop(recovery);
+
+                // Recovery must start even if the child never arrives.
+                while resolver.fetches().is_empty() {
+                    reschedule().await;
+                }
+                let fetch = resolver.fetches().pop().unwrap();
+                assert_eq!(
+                    fetch.key,
+                    handler::Key::Notarized {
+                        round: parent_round
+                    }
+                );
+                let proof = CodingHarness::make_notarization(
+                    Proposal::new(parent_round, View::zero(), parent.commitment()),
+                    &schemes,
+                    QUORUM,
+                );
+                assert!(resolver.deliver(fetch, (proof, parent).encode()).await);
+                assert!(marshal.verified(round, child).await);
+            }
+
+            // Both orders must resolve the original verification gate.
+            assert!(marshaled.certify(round, commitment).await.await.unwrap());
+            marshal.get_processed().await;
+            assert_eq!(resolver.fetches().len(), usize::from(!child_first));
+        });
     }
 
     #[test_traced("WARN")]
@@ -1119,10 +1463,118 @@ mod tests {
         });
     }
 
+    /// After restart, the proposer can certify the notarized block without any returned shards,
+    /// even if it stored a different proposal for the same round.
     #[test_traced("WARN")]
-    fn test_coding_certify_pending_verify_fetches_by_round() {
+    fn test_restart_fetches_notarized_replacement() {
         let runner = deterministic::Runner::timed(Duration::from_secs(30));
         runner.start(|mut context| async move {
+            // Connect only the proposer and the peer that can serve the notarization.
+            let Fixture {
+                participants,
+                schemes,
+                ..
+            } = bls12381_threshold_vrf::fixture::<V, _>(&mut context, NAMESPACE, NUM_VALIDATORS);
+            let peers = &participants[..2];
+            let mut oracle = setup_network_with_participants(
+                context.child("network"),
+                NZUsize!(1),
+                peers.iter().cloned(),
+                1024 * 1024,
+            )
+            .await;
+            let start = async |oracle: &mut _, index: usize, label: &'static str| {
+                CodingHarness::setup_validator(
+                    context.child(label),
+                    oracle,
+                    peers[index].clone(),
+                    ConstantProvider::new(schemes[index].clone()),
+                )
+                .await
+            };
+
+            // The proposer persisted A before crashing. The quorum notarized B.
+            let (ctx, b) = missing_candidate(peers[0].clone());
+            let round = ctx.round;
+            let a: TestCodedBlock = encode_block(
+                make_coding_block(ctx, genesis_block().digest(), Height::new(1), 101),
+                b.commitment().config(),
+            );
+            assert_ne!(a.digest(), b.digest());
+            let first = start(&mut oracle, 0, "proposer").await;
+            let (ack, receipt) = oneshot::channel();
+            assert!(
+                first
+                    .mailbox
+                    .proposed(round, a.clone(), Recipients::All, ack)
+                    .accepted()
+            );
+            assert!(receipt.await.unwrap().durable(round, "proposed").await);
+            first.crash().await;
+
+            // Only the peer has B. Neither node disperses its shards.
+            let mut peer = start(&mut oracle, 1, "peer").await;
+            let client = start(&mut oracle, 0, "restarted").await;
+            setup_network_links(&mut oracle, peers, LINK).await;
+            assert!(peer.mailbox.verified(round, a.clone()).await);
+            assert!(peer.mailbox.certified(round, b.clone()).await);
+            let proof = CodingHarness::make_notarization(
+                Proposal::new(round, View::zero(), b.commitment()),
+                &schemes,
+                QUORUM,
+            );
+            CodingHarness::report_notarization(&mut peer.mailbox, proof).await;
+            let original = client.mailbox.get_verified(round).await.unwrap();
+            assert_eq!(original.commitment(), a.commitment());
+            assert!(client.mailbox.get_block(&b.digest()).await.is_none());
+
+            // Certification must fetch B by round and validate it against the full commitment.
+            let application = WalkingVerifyingApp::<CodingB, S>::default();
+            let mut wrapper = Marshaled::new(
+                context.child("wrapper"),
+                MarshaledConfig {
+                    application: application.clone(),
+                    marshal: client.mailbox.clone(),
+                    shards: client.extra.clone(),
+                    verifier_provider: ConstantProvider::new(schemes[0].clone()),
+                    epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
+                    strategy: Sequential,
+                },
+            );
+            assert!(wrapper.certify(round, b.commitment()).await.await.unwrap());
+            assert_eq!(
+                *application.blocks.lock(),
+                [b.digest(), genesis_block().digest()]
+            );
+            assert!(client.extra.get(b.commitment()).await.is_none());
+            drop(wrapper);
+            client.crash().await;
+            peer.crash().await;
+
+            // Reopen offline with a fresh shard cache. Both commitments must survive.
+            let mut isolated = setup_network_with_participants(
+                context.child("isolated"),
+                NZUsize!(1),
+                [peers[0].clone()],
+                1024 * 1024,
+            )
+            .await;
+            let recovered = start(&mut isolated, 0, "recovered").await;
+            for block in [a, b] {
+                let stored = recovered.mailbox.get_block(&block.digest()).await.unwrap();
+                assert_eq!(stored.commitment(), block.commitment());
+            }
+        });
+    }
+
+    #[rstest]
+    #[case::missing(false)]
+    #[case::local(true)]
+    #[test_traced("WARN")]
+    fn test_coding_certify_pending_verify_fetches_by_round(#[case] local: bool) {
+        let runner = deterministic::Runner::timed(Duration::from_secs(30));
+        runner.start(|mut context| async move {
+            // Hold the shard engine while verification registers its local wait.
             let Fixture {
                 participants,
                 schemes,
@@ -1138,13 +1590,12 @@ mod tests {
                 buffer,
             )
             .await;
-            let shards =
-                start_shard_mailbox(context.child("shard_stack"), participants, provider.clone())
-                    .await;
+            let (shards, start) =
+                shard_mailbox(context.child("shard_stack"), participants, provider.clone()).await;
 
             let cfg = MarshaledConfig {
                 application: MockVerifyingApp::<CodingB, S>::new(),
-                marshal,
+                marshal: marshal.clone(),
                 shards,
                 verifier_provider: provider,
                 epocher: FixedEpocher::new(BLOCKS_PER_EPOCH),
@@ -1152,21 +1603,39 @@ mod tests {
             };
             let mut marshaled = Marshaled::new(context.child("marshaled"), cfg);
 
+            // Drain Marshal while the shard engine still holds the gather request.
             let (candidate_ctx, candidate) = missing_candidate(me);
             let commitment = candidate.commitment();
             let round = candidate_ctx.round;
             let _verify_rx = marshaled.verify(candidate_ctx, commitment).await;
-
-            let proposal = Proposal::new(round, View::zero(), commitment);
-            let notarization = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
-            resolver.respond_to_next_fetch((notarization, candidate).encode());
             let certify_rx = marshaled.certify(round, commitment).await;
+            context.sleep(Duration::from_millis(1)).await;
+            marshal.get_processed().await;
+            assert!(
+                resolver.fetches().is_empty(),
+                "certification requested a block before the shard engine handled it"
+            );
 
+            // Only an unavailable block needs a round-bound request.
+            if local {
+                assert!(marshal.verified(round, candidate).await);
+            } else {
+                let proposal = Proposal::new(round, View::zero(), commitment);
+                let proof = CodingHarness::make_notarization(proposal, &schemes, QUORUM);
+                resolver.respond_to_next_fetch((proof, candidate).encode());
+            }
+            start();
+
+            // Both paths must complete verification of the same commitment.
             let result = certify_rx.await.expect("certify result missing");
             assert!(
                 result,
                 "pending verify should complete after certification recovery"
             );
+            if local {
+                assert!(resolver.fetches().is_empty());
+                return;
+            }
             assert!(
                 resolver.wait_for_delivery_response().await,
                 "notarized delivery should validate"
@@ -1322,9 +1791,8 @@ mod tests {
             let _verify_rx = marshaled.verify(candidate_ctx, commitment).await;
             let certify_rx = marshaled.certify(round, commitment).await;
 
-            // This request is ordered after the verification wait and the certification hint
-            // in the marshal mailbox. Once it returns, the one-shot buffer hit and eviction have
-            // both occurred.
+            // This request follows the verifier's subscription in the marshal mailbox.
+            // By the time it returns, the lookup has consumed the transient entry.
             marshal.get_processed().await;
             assert!(
                 !buffer.contains(commitment),
@@ -1425,6 +1893,11 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_restart_reads_cached_finalization() {
         harness::restart_reads_cached_finalization::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_restart_during_view_prune() {
+        harness::restart_during_view_prune::<CodingHarness>();
     }
 
     #[test_traced("WARN")]
@@ -1534,6 +2007,52 @@ mod tests {
     #[test_traced("WARN")]
     fn test_coding_reported_finalization_sync_precedes_block_write() {
         harness::reported_finalization_sync_precedes_block_write::<CodingHarness>();
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_dispatch_while_next_finalization_syncs() {
+        harness::dispatch_while_next_finalization_syncs::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_archive_shutdown_during_finalization_sync(#[values(false, true)] failed: bool) {
+        harness::archive_shutdown_during_finalization_sync::<CodingHarness>(failed);
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_during_floor_cache_sync() {
+        harness::shutdown_during_floor_cache_sync::<CodingHarness>();
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_during_blocking_sync(
+        #[values(
+            harness::SyncPoint::Progress,
+            harness::SyncPoint::FloorMetadata,
+            harness::SyncPoint::PeerBlock
+        )]
+        point: harness::SyncPoint,
+        #[values(
+            commonware_runtime::Error::Closed,
+            commonware_runtime::Error::Aborted,
+            commonware_runtime::Error::WriteFailed
+        )]
+        error: commonware_runtime::Error,
+    ) {
+        harness::shutdown_during_blocking_sync::<CodingHarness>(point, error);
+    }
+
+    #[rstest]
+    #[test_traced("WARN")]
+    fn test_coding_shutdown_observes_archive_failure(#[values(false, true)] failed: bool) {
+        harness::shutdown_observes_archive_failure::<CodingHarness>(failed);
+    }
+
+    #[test_traced("WARN")]
+    fn test_coding_late_notarized_reply_reuses_verified_block() {
+        harness::late_notarized_reply_reuses_verified_block::<CodingHarness>();
     }
 
     #[test_traced("WARN")]

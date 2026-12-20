@@ -1,13 +1,14 @@
 //! Mailbox for the [`super::Stateful`] actor.
 
-use crate::stateful::{Application, actor::core::verifications::VerificationRequest};
+use crate::stateful::{
+    Application, actor::core::verifications::VerificationRequest, db::ReadersOf,
+};
 use commonware_actor::{
     Feedback,
     mailbox::{Overflow, Policy, Sender},
 };
 use commonware_consensus::{
-    Application as ConsensusApplication, Block, CertifiableBlock, Epochable, Handoff, Reporter,
-    Viewable,
+    Application as ConsensusApplication, CertifiableBlock, Epochable, Handoff, Reporter, Viewable,
     simplex::marshal::{
         Update,
         ancestry::{Ancestry, BoxedAncestry},
@@ -22,33 +23,18 @@ use commonware_utils::{
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::Arc,
     task::{Context, Poll},
 };
 use tracing::{Span, info_span};
 
-/// A non-owning reference to ancestry owned by the verification caller.
-///
-/// Queued and deferred requests carry this handle, so caller cancellation releases the ancestry's
-/// blocks.
-pub(in crate::stateful::actor) struct WeakAncestry<B: Block>(Weak<Mutex<BoxedAncestry<B>>>);
-
-impl<B: Block> WeakAncestry<B> {
-    /// Returns the caller-owned ancestry and a non-owning request handle.
-    fn new(ancestry: impl Ancestry<B>) -> (Arc<Mutex<BoxedAncestry<B>>>, Self) {
-        let owner = Arc::new(Mutex::new(BoxedAncestry::new(ancestry)));
-        let reference = Self(Arc::downgrade(&owner));
-        (owner, reference)
-    }
-
-    /// Returns an independent cursor over the ancestry, or `None` once the caller has cancelled.
-    pub(in crate::stateful::actor) fn upgrade(&self) -> Option<BoxedAncestry<B>> {
-        self.0.upgrade().map(|ancestry| ancestry.lock().clone())
-    }
-}
+/// The caller owns the cursor until admission. Cancelling a queued verification
+/// frees its blocks, even while the actor is still starting.
+pub(super) type AncestrySlot<B> = Mutex<Option<BoxedAncestry<B>>>;
 
 /// Response channel for a caller-scoped verification request.
 pub(in crate::stateful::actor) struct Verification {
+    pub(super) span: Span,
     response: oneshot::Sender<bool>,
 }
 
@@ -97,25 +83,33 @@ impl<B> Proposal<B> {
 
     /// Answers that no block was built.
     pub(in crate::stateful::actor) fn decline(self) {
+        self.respond(Handoff::Wait);
+    }
+
+    /// Answers with the block the application built under its decision, or that it built none.
+    /// An ordinary proposal has no decision, so it is answered with the block alone.
+    pub(in crate::stateful::actor) fn respond(self, built: Handoff<B>) {
         match self {
             Self::Prepare(response) => {
-                response.send_lossy(Handoff::Wait);
+                response.send_lossy(built);
             }
             Self::Propose(response) => {
-                response.send_lossy(None);
+                response.send_lossy(match built {
+                    Handoff::Vote(block) | Handoff::Stage(block) => Some(block),
+                    Handoff::Wait => None,
+                });
             }
         }
     }
 }
 
-/// The inputs and response of a request to prepare or propose a block.
+/// The inputs and response a build retains while it recovers its parent.
 pub(super) struct ProposalRequest<E, A>
 where
     A: Application<E>,
 {
     pub(super) span: Span,
-    pub(super) context: (E, A::Context),
-    pub(super) ancestry: BoxedAncestry<A::Block>,
+    pub(super) context: A::Context,
     pub(super) upstream: A::Input,
     pub(super) proposal: Proposal<Digested<A::Block>>,
 }
@@ -126,7 +120,7 @@ where
     A: Application<E>,
 {
     /// A request to prepare or propose a block.
-    Propose(ProposalRequest<E, A>),
+    Propose(ProposalRequest<E, A>, BoxedAncestry<A::Block>),
 
     /// A request to verify a block.
     Verify(VerificationRequest<E, A>),
@@ -138,9 +132,9 @@ where
         acknowledgement: Exact,
     },
 
-    /// Requests the database set (see [`Mailbox::subscribe_databases`]).
+    /// Requests readers over the database set (see [`Mailbox::subscribe_databases`]).
     SubscribeDatabases {
-        response: oneshot::Sender<A::Databases>,
+        response: oneshot::Sender<ReadersOf<A::Databases, E>>,
     },
 }
 
@@ -150,7 +144,7 @@ where
 {
     fn is_obsolete(&self) -> bool {
         match self {
-            Self::Propose(request) => request.proposal.is_cancelled(),
+            Self::Propose(request, _) => request.proposal.is_cancelled(),
             Self::Verify(request) => request.verification.is_cancelled(),
             Self::SubscribeDatabases { response } => response.is_closed(),
             Self::Finalized { .. } => false,
@@ -248,19 +242,35 @@ where
         Self { sender }
     }
 
-    /// Returns the database set once startup completes.
+    /// Queue a weak reference so only a live caller can supply the cursor.
+    pub(super) fn enqueue_verification(
+        &self,
+        span: Span,
+        ancestry: impl Ancestry<A::Block>,
+    ) -> (Arc<AncestrySlot<A::Block>>, oneshot::Receiver<bool>) {
+        let owner = Arc::new(Mutex::new(Some(BoxedAncestry::new(ancestry))));
+        let (response, receiver) = oneshot::channel();
+        let _ = self.sender.enqueue(Message::Verify(VerificationRequest {
+            ancestry: Arc::downgrade(&owner),
+            verification: Verification { span, response },
+        }));
+        (owner, receiver)
+    }
+
+    /// Returns read-only handles to the database set once startup completes.
     ///
-    /// Resolves after the set is attached to the resolvers that serve peers (and after state sync,
-    /// if it runs). After startup, each call resolves when the actor reaches it in mailbox order.
+    /// After recovery or state sync, the actor answers subscriptions in mailbox order. Each
+    /// [`Reader`](crate::stateful::db::Reader) sees applied state. Members of a database set apply
+    /// separately, so two members can report different heights.
     ///
-    /// Holders MUST NOT prune these databases. [`Stateful`](super::Stateful) prunes according to
-    /// [`Config::prune_config`](crate::stateful::Config::prune_config) and never past the history
-    /// needed for crash recovery.
+    /// Hold a read guard for one storage call. A mutation waits for existing guards, and later
+    /// reads queue behind the mutation. Idle readers keep no database open. New reads return
+    /// [`Closed`](crate::stateful::db::Closed) once the actor stops.
     ///
     /// # Panics
     ///
     /// Panics if the actor stops before replying.
-    pub async fn subscribe_databases(&self) -> A::Databases {
+    pub async fn subscribe_databases(&self) -> ReadersOf<A::Databases, E> {
         let (response, receiver) = oneshot::channel();
         let _ = self
             .sender
@@ -281,7 +291,7 @@ where
     type Block = A::Block;
     type Input = A::Input;
 
-    /// Builds through [`Application::prepare`] on the actor, which owns the database batches.
+    /// Requests a build through [`Application::prepare`] on a supervised application clone.
     async fn prepare(
         &mut self,
         context: (E, Self::Context),
@@ -294,13 +304,15 @@ where
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Propose(ProposalRequest {
+        let request = ProposalRequest {
             span,
-            context,
-            ancestry: BoxedAncestry::new(ancestry),
+            context: context.1,
             upstream,
             proposal: Proposal::Prepare(response),
-        }));
+        };
+        let _ = self
+            .sender
+            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
         receiver.await.unwrap_or(Handoff::Wait)
     }
 
@@ -316,13 +328,15 @@ where
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Propose(ProposalRequest {
+        let request = ProposalRequest {
             span,
-            context,
-            ancestry: BoxedAncestry::new(ancestry),
+            context: context.1,
             upstream,
             proposal: Proposal::Propose(response),
-        }));
+        };
+        let _ = self
+            .sender
+            .enqueue(Message::Propose(request, BoxedAncestry::new(ancestry)));
         receiver.await.ok().flatten()
     }
 
@@ -331,25 +345,18 @@ where
         context: (E, Self::Context),
         ancestry: impl Ancestry<Self::Block>,
     ) -> bool {
-        // The actor holds only a weak handle, so dropping this future releases the ancestry's
-        // blocks even while the request is queued.
-        let (response, receiver) = oneshot::channel();
-        let (ancestry_owner, ancestry) = WeakAncestry::new(ancestry);
         let span = info_span!(
             "stateful.mailbox.verify",
             epoch = context.1.epoch().traced(),
             view = context.1.view().traced()
         );
-        let _ = self.sender.enqueue(Message::Verify(VerificationRequest {
-            span,
-            ancestry,
-            verification: Verification { response },
-        }));
+        let (owner, receiver) = self.enqueue_verification(span, ancestry);
 
+        // Keep the queued input available until admission or caller cancellation.
         let result = receiver
             .await
             .expect("stateful actor dropped during verify");
-        drop(ancestry_owner);
+        drop(owner);
         result
     }
 }

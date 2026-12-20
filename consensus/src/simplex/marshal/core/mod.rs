@@ -59,6 +59,7 @@ mod mailbox;
 #[cfg(test)]
 pub(crate) use mailbox::Message;
 pub use mailbox::{CommitmentFallback, DigestFallback, Mailbox};
+mod reader;
 
 mod subscriptions;
 mod variant;
