@@ -256,10 +256,7 @@ struct Committee<F: Fixture> {
     verify_only: bool,
 }
 
-impl<F: Fixture> Committee<F>
-where
-    F::Scheme: Clone,
-{
+impl<F: Fixture> Committee<F> {
     fn new(rng: &mut FuzzRng, n: u32, serving: Serving) -> Option<Self> {
         let (signers, verifier) = F::setup(rng, n)?;
         let held = match serving.holder {
