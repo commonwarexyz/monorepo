@@ -1356,17 +1356,16 @@ mod tests {
         let hasher: H = Standard::new(ForwardFold);
         for &n in &[1u64, 2, 10, 100, 199] {
             let reference = build_reference::<F>(&hasher, n);
-            let base = Mem::<F, D>::new();
+            let mut base = Mem::<F, D>::new();
             let mut batch = base.new_batch();
             for i in 0..n {
                 let element = hasher.digest(&i.to_be_bytes());
                 batch = batch.add(&hasher, &element);
             }
             let merkleized = batch.merkleize(&base, &hasher);
-            let mut result = Mem::<F, D>::new();
-            result.apply_batch(&merkleized).unwrap();
+            base.apply_batch(&merkleized).unwrap();
             assert_eq!(
-                mem_root(&result, &hasher),
+                mem_root(&base, &hasher),
                 mem_root(&reference, &hasher),
                 "root mismatch for n={n}"
             );
