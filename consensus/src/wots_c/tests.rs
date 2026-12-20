@@ -815,12 +815,13 @@ fn archive_admission_replenishes_after_competing_manifests() {
         let (reader, sink) = Actor::open(ctx.child("reader"), one, destination.clone(), Sequential)
             .await
             .unwrap();
-        let _server = server.start(
-            net.control(a.clone())
-                .register(0, BOUNDED_QUOTA)
-                .await
-                .unwrap(),
-        );
+        let channel = net
+            .control(a.clone())
+            .register(0, BOUNDED_QUOTA)
+            .await
+            .unwrap();
+        let mut announcements = channel.0.clone();
+        let _server = server.start(channel);
         let _reader = reader.start(
             net.control(b.clone())
                 .register(0, BOUNDED_QUOTA)
@@ -830,12 +831,22 @@ fn archive_admission_replenishes_after_competing_manifests() {
         link_all(&net, &peers).await;
         ctx.sleep(Duration::from_millis(10)).await;
         let mut ids = Vec::new();
-        for _ in 0..4 {
+        for i in 0..5 {
             let roots = Initial::<E>::generate(&mut ctx, &Sequential)
                 .registration(&authority)
                 .roots;
             let manifest = Manifest::sign(&authority, destination.commitment(), issuer, 1, roots);
             ids.push(manifest.id());
+            if i == 2 {
+                // The issuer announces the real ID with a signature over different roots.
+                let mut invalid = manifest.clone();
+                invalid.signature = origin.catalog().manifest(ids[0]).unwrap().signature.clone();
+                announcements.send(
+                    Recipients::One(b.clone()),
+                    (actor::ANNOUNCE, invalid).encode(),
+                    false,
+                );
+            }
             copies.install(manifest.clone()).await.unwrap();
             origin.install(manifest).await.unwrap();
         }
@@ -855,11 +866,12 @@ fn archive_admission_replenishes_after_competing_manifests() {
             }
         );
         assert!(first.is_err() && second.is_err());
-        // A relay can supply this issuer's proof in the same window.
-        sink.ensure(relay, issuer, ids[2]).await.unwrap();
+        // A bad preview must not spend either of the relay's two discoveries.
+        sink.ensure(relay.clone(), issuer, ids[2]).await.unwrap();
+        sink.ensure(relay, issuer, ids[3]).await.unwrap();
         assert!(ctx.current() < start + Duration::from_millis(500));
         // The original source must wait, but the caller need not resubmit.
-        sink.ensure(a, issuer, ids[3]).await.unwrap();
+        sink.ensure(a, issuer, ids[4]).await.unwrap();
         assert!(ctx.current() >= start + Duration::from_millis(900));
         for id in ids {
             assert!(destination.contains(issuer, id));

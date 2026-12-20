@@ -2,9 +2,9 @@
 //!
 //! [`Actor`] owns the durable public manifest journal and services P2P
 //! announcements and on-demand fetches (`GET` / `FOUND` / `ANNOUNCE`).
-//! When configured as a validator via [`Actor::signer`], its supervisor runs
-//! the private lease writer independently so slow remote peers never delay
-//! local lease extensions or forest rollovers.
+//! The supervisor polls the private lease writer alongside the public actor.
+//! Lease extension can proceed while a network request or journal sync is
+//! pending. Forest preparation runs on a separate CPU task.
 
 use super::{Authority, Catalog, Error, ForestId, Initial, Manifest, Session, signing::Writer};
 use bytes::Buf as _;
@@ -71,8 +71,9 @@ pub struct Config {
     /// Maximum new remote discovery attempts allowed per source in one [`Self::interval`].
     ///
     /// Each committee member has an independent budget. Non-member suppliers
-    /// share a single pooled budget. Local publications and [`Mailbox::install`]
-    /// bypass discovery budgets.
+    /// share a single budget. Checking an announcement charges its issuer.
+    /// A fetch charges the peer serving the artifact. Local publications and
+    /// [`Mailbox::install`] bypass discovery budgets.
     pub burst: NonZeroUsize,
     /// Window after which each source's discovery [`Self::burst`] replenishes.
     ///
@@ -165,7 +166,8 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Mailbox<P, E, V> {
     /// if the actor's admission queue is saturated, [`Error::Missing`] if
     /// `source` fails to supply a valid manifest within the retry budget, or
     /// [`Error::Closed`] if the actor has stopped. A timeout is inconclusive
-    /// and callers may retry against another supplier.
+    /// and callers may retry against another supplier. A canceled request can
+    /// occupy a slot until its next retry or budget deadline.
     pub async fn ensure(&self, source: P, issuer: Participant, id: ForestId) -> Result<(), Error> {
         if self.catalog.contains(issuer, id) {
             return Ok(());
@@ -539,12 +541,13 @@ impl<C: Context + Spawner + CryptoRng, P: PublicKey, E: EpochConfig, T: Strategy
                     reply.send_lossy(Err(Error::Busy));
                     return Ok(self);
                 }
-                let budget = source.unwrap_or(members.len());
+                // Only the registered issuer can send a preview. A bad preview
+                // must not consume the relay's budget for fetching the real proof.
                 if self
                     .previews
                     .get(&issuer)
                     .is_some_and(|(key, _)| *key == id)
-                    && self.budgets[budget]
+                    && self.budgets[usize::from(issuer)]
                         .reserve(self.context.current(), &self.config)
                         .is_ok()
                 {
