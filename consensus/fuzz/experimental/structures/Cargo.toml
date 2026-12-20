@@ -8,7 +8,11 @@ license.workspace = true
 
 [features]
 default = [ "mocks" ]
-mocks = [ "commonware-consensus/mocks", "commonware-cryptography/mocks" ]
+mocks = [
+	"commonware-consensus-fuzz-core/mocks",
+	"commonware-consensus/mocks",
+	"commonware-cryptography/mocks",
+]
 
 [package.metadata]
 cargo-fuzz = true
@@ -26,7 +30,13 @@ commonware-actor.workspace = true
 commonware-codec.workspace = true
 commonware-coding.workspace = true
 commonware-consensus = { workspace = true, features = ["mocks", "arbitrary"] }
+commonware-consensus-fuzz-core = { path = "../core" }
 commonware-cryptography = { workspace = true, features = ["mocks"] }
+commonware-cryptography-faest.workspace = true
+commonware-cryptography-fn-dsa.workspace = true
+commonware-cryptography-ml-dsa.workspace = true
+commonware-cryptography-slh-dsa.workspace = true
+commonware-cryptography-wots-c.workspace = true
 commonware-math.workspace = true
 commonware-parallel.workspace = true
 commonware-runtime = { workspace = true, features = ["test-utils"] }
