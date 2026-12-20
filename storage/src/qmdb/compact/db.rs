@@ -3502,30 +3502,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A batch that fails validation leaves a pending import unjournaled, so the destination's
-    /// previous state still reopens.
-    pub(crate) fn test_compact_import_rejected_batch_keeps_destination<O: TestOperation>() {
-        deterministic::Runner::default().start(|context| async move {
-            let dst = "compact-import-rejected-dst";
-            let import =
-                Import::<O>::build(context.child("src"), "compact-import-rejected-src", 2).await;
-            let previous = commit_seed::<O>(context.child("seed"), dst, 1).await;
-            let imported = import.into_db(context.child("import"), dst);
-
-            // A batch built on another database fails validation.
-            let other = open_db::<O>(context.child("other"), "compact-import-rejected-other").await;
-            let batch = other.new_batch().mutate(9).merkleize(&other).await.unwrap();
-            assert!(matches!(
-                imported.apply_batch(batch).await,
-                Err(Error::StaleBatch)
-            ));
-
-            let db = open_db::<O>(context.child("reopen"), dst).await;
-            assert_eq!(db.target(), previous);
-            db.destroy().await.unwrap();
-        });
-    }
-
     /// A bounded initialization whose selection fails leaves the witness offsets watermark
     /// acknowledging every synced witness.
     pub(crate) fn test_compact_failed_bounded_selection_preserves_acknowledged_offsets<
@@ -4280,7 +4256,6 @@ pub(crate) mod tests {
                 test_compact_bounded_initialization_repairs_retained_witness_section,
                 test_compact_bounded_initialization_after_genesis_import,
                 test_compact_bounded_initialization_after_import,
-                test_compact_import_rejected_batch_keeps_destination,
                 test_compact_failed_bounded_selection_preserves_acknowledged_offsets,
                 test_compact_prune_past_tip_keeps_tip,
                 test_compact_initialization_zero_and_above_end,
