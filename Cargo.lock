@@ -2623,6 +2623,7 @@ dependencies = [
  "commonware-parallel",
  "commonware-runtime",
  "commonware-stream",
+ "commonware-stream-wots-c",
  "commonware-utils",
  "either",
  "futures",

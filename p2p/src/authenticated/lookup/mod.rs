@@ -557,6 +557,7 @@ mod tests {
     };
     use commonware_utils::{
         Hostname, NZDuration, NZU32, NZUsize, NonZeroDuration, TryCollect,
+    use commonware_stream_wots_c::{Config as WotsConfig, WotsC};
         channel::mpsc,
         hostname,
         ordered::{Map, Set},
@@ -4520,3 +4521,58 @@ mod tests {
         });
     }
 }
+
+    /// A lookup broadcast reaches both WOTS+C links with the same message boundaries.
+    #[test_traced]
+    fn wots_c_fanout() {
+        deterministic::Runner::timed(Duration::from_secs(30)).start(|context| async move {
+            // Only the two secondary peers dial. Both connect to the broadcaster.
+            let keys = [10, 11, 12].map(ed25519::PrivateKey::from_seed);
+            let address = |i: usize| SocketAddr::from(([127, 0, 0, 1], 12_000 + i as u16));
+            let peer = |i: usize| (keys[i].public_key(), Address::Symmetric(address(i)));
+            let peers = TrackedPeers::new(
+                Map::try_from([peer(0)]).unwrap(),
+                Map::try_from([peer(1), peer(2)]).unwrap(),
+            );
+            let source = keys[0].public_key();
+            let mut nodes = keys.into_iter().enumerate().map(|(i, key)| {
+                let handshake: WotsC<_> = WotsC::new(key, WotsConfig::default());
+                let cfg = Config::local(
+                    handshake,
+                    b"fanout",
+                    address(i),
+                    NZUsize!(3),
+                    64,
+                    NZUsize!(8),
+                );
+                let (mut network, mut oracle) =
+                    Network::new(context.child("peer").with_attribute("index", i), cfg);
+                oracle.track(0, peers.clone());
+                let channel = network.register(0, Quota::per_second(NZU32!(100)));
+                network.start();
+                channel
+            });
+            let (mut sender, _incoming) = nodes.next().unwrap();
+            let receivers: Vec<_> = nodes.map(|(_, receiver)| receiver).collect();
+
+            // Submit two messages in one turn once both routes are installed.
+            loop {
+                let checked = sender.check(Recipients::All).unwrap();
+                if checked.recipients().len() == 2 {
+                    assert!(checked.send(b"first", false).accepted());
+                    break;
+                }
+                context.sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(sender.send(Recipients::All, b"second", false).len(), 2);
+
+            // Verify the authenticated sender, payload and order on each independent chain.
+            for mut receiver in receivers {
+                for expected in [b"first".as_slice(), b"second"] {
+                    let (from, bytes) = receiver.recv().await.unwrap();
+                    assert_eq!(from, source);
+                    assert_eq!(bytes.as_ref(), expected);
+                }
+            }
+        });
+    }

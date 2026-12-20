@@ -1989,4 +1989,34 @@ mod tests {
             assert!(mem::take(&mut l_rx.pending).try_into_mut().is_ok());
         });
     }
+
+    /// A canceled batch may already be on the wire. No later send can reuse its chain.
+    #[test]
+    fn dropped_pending_send_poisons_sender() {
+        deterministic::Runner::seeded(163).start(|_| async move {
+            // The sink writes the record, then waits for the peer to drain its one-byte buffer.
+            let (sink, stream) = mocks::Channel::init_with_buffer_size(1);
+            let chain = ChainSigner::<WotsCBlake3W16>::new([3; SEED_LEN], [4; LABEL_LEN]);
+            let verifier = ChainVerifier::new(chain.label(), chain.public_key());
+            let mut sender = Sender::new(sink, chain, NS.to_vec(), 256, 256);
+            let mut receiver = Receiver::new(stream, verifier, NS.to_vec(), 256);
+
+            // Drop the pending write and verify exactly what the peer could receive.
+            let batch = [b"first".as_slice(), b"second".as_slice()];
+            assert!(sender.send_many(batch).now_or_never().is_none());
+            for message in batch {
+                assert_eq!(receiver.recv().await.unwrap().coalesce(), message);
+            }
+
+            // Neither entry point may submit another record.
+            assert!(matches!(
+                sender.send(b"again").await,
+                Err(Error::StreamClosed)
+            ));
+            assert!(matches!(
+                sender.send_many(batch).await,
+                Err(Error::StreamClosed)
+            ));
+        });
+    }
 }
