@@ -88,7 +88,7 @@ commonware_macros::stability_scope!(BETA {
     use commonware_math::algebra::Random;
     use commonware_parallel::Strategy;
     use commonware_utils::Array;
-    use core::{fmt, future::Future, iter, num::NonZeroUsize, ops::Range};
+    use core::{fmt, future::Future, num::NonZeroUsize};
     use rand_chacha::ChaCha20Rng;
     use rand_core::{CryptoRng, SeedableRng as _};
     #[cfg(feature = "std")]
@@ -271,38 +271,6 @@ commonware_macros::stability_scope!(BETA {
             R: CryptoRng,
             T: Sync,
             F: Fn(usize, &'a T) -> BatchEntry<'a, Self> + Sync;
-    }
-
-    /// Yields invalid leaf indices in ascending order. A passing range needs no further checks.
-    ///
-    /// ```text
-    /// [0,4) fails
-    /// +-- [0,2) passes
-    /// +-- [2,4) fails
-    ///     +-- [2,3) passes
-    ///     +-- [3,4) fails -> yield 3
-    /// ```
-    fn bisect_ranges(
-        len: usize,
-        mut holds: impl FnMut(Range<usize>) -> bool,
-    ) -> impl Iterator<Item = usize> {
-        let mut stack = Vec::new();
-        if len > 0 {
-            stack.push(0..len);
-        }
-        iter::from_fn(move || loop {
-            let range = stack.pop()?;
-            if holds(range.clone()) {
-                continue;
-            }
-            if range.len() == 1 {
-                return Some(range.start);
-            }
-            let mid = range.start + range.len() / 2;
-            // Push right first so the entire left subtree is visited before its sibling.
-            stack.push(mid..range.end);
-            stack.push(range.start..mid);
-        })
     }
 
     /// Specializes the [commonware_utils::Array] trait with the Copy trait for cryptographic digests

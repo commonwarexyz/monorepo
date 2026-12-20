@@ -15,6 +15,8 @@
 //!      ^       holder's own place among them
 //!   Scheme     signs, verifies attestations and       votes
 //!              assembles certificates
+//!      ^
+//!   Aggregator combines attestations across subjects  verifies votes on different messages
 //! ```
 //!
 //! A type implements only the traits it can honour. A verifier of the certificates of several
@@ -66,9 +68,9 @@
 //!
 //! # Aggregating Different Subjects
 //!
-//! The ALPHA `Aggregator` trait combines attestations from distinct signers over different
-//! subjects. It verifies individual attestations and aggregates in the same batch. Callers
-//! can supply attestations they have already verified to avoid repeating that work.
+//! `Aggregator` combines attestations from distinct signers over different subjects.
+//! Callers can submit individual attestations and aggregates together and supply
+//! previously verified attestations to avoid repeating that work.
 //!
 //! # Names vs Signing Keys
 //!
@@ -85,6 +87,7 @@
 [`bls12381_multisig`]) and/or are refreshed frequently (like [`bls12381_threshold`])."
 )]
 
+use crate::Digest;
 #[cfg(feature = "bls12381")]
 pub use crate::bls12381::certificate::{
     multisig as bls12381_multisig, threshold as bls12381_threshold,
@@ -92,7 +95,6 @@ pub use crate::bls12381::certificate::{
 pub use crate::ed25519::certificate as ed25519;
 #[commonware_macros::stability(ALPHA)]
 pub use crate::secp256r1::certificate as secp256r1;
-use crate::{Digest, bisect_ranges};
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, sync::Arc, vec, vec::Vec};
 use bytes::{BufMut, Bytes};
@@ -338,10 +340,34 @@ pub trait Verifier: Clone + Debug + Send + Sync + 'static {
 /// halves, left half first, down to single items. Empty input returns an empty result without
 /// a call of `all_valid`.
 pub fn bisect<T>(items: &[T], mut all_valid: impl FnMut(&[T]) -> bool) -> Vec<bool> {
-    let mut valid = vec![true; items.len()];
-    for index in bisect_ranges(items.len(), |range| all_valid(&items[range])) {
-        valid[index] = false;
+    let len = items.len();
+    let mut valid = vec![false; len];
+    if len == 0 {
+        return valid;
     }
+
+    // Iterative bisection: try the full range first. If the check passes,
+    // mark the entire range valid. If it fails, split in half and retry
+    // each half. Singletons that fail remain false.
+    //
+    //       [0..8) fail
+    //      /            \
+    //   [0..4) pass   [4..8) fail
+    //                /          \
+    //            [4..6) pass  [6..8) fail
+    //                        /        \
+    //                    [6..7) pass  [7..8) fail
+    let mut stack = vec![(0, len)];
+    while let Some((start, end)) = stack.pop() {
+        if all_valid(&items[start..end]) {
+            valid[start..end].fill(true);
+        } else if end - start > 1 {
+            let mid = start + (end - start) / 2;
+            stack.push((mid, end));
+            stack.push((start, mid));
+        }
+    }
+
     valid
 }
 
@@ -380,9 +406,6 @@ pub trait Roster: Verifier {
 /// provided defaults to take advantage of scheme-specific batching strategies.
 pub trait Scheme: Roster {
     /// Signature emitted by individual participants.
-    ///
-    /// Equal signatures must verify identically for the same key and subject.
-    /// A scheme that lists signatures can skip a signature equal to a verified one.
     type Signature: Clone + Debug + Eq + Hash + Send + Sync + CodecFixed<Cfg = ()>;
 
     /// Signs a subject. Returns `None` for a verifier, a member without signing material or a
@@ -620,7 +643,7 @@ where
 ///
 /// `known` may carry an attestation that the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
-/// Schemes use it only to skip work (see [`Aggregator`]).
+/// A different signer or an undecodable known signature invalidates the claim.
 #[commonware_macros::stability(ALPHA)]
 #[derive(Clone, Debug)]
 pub struct Term<'a, S: Scheme, D: Digest> {
@@ -633,7 +656,7 @@ pub struct Term<'a, S: Scheme, D: Digest> {
     pub known: Option<&'a Attestation<S>>,
 }
 
-/// An attestation or aggregate to verify with [`Aggregator::verify_aggregates`].
+/// An attestation or aggregate to verify with [`Aggregator::verify_claims`].
 #[commonware_macros::stability(ALPHA)]
 #[derive(Clone, Debug)]
 pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
@@ -655,18 +678,9 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 
 /// A [`Scheme`] that aggregates attestations over different subjects.
 ///
-/// A certificate aggregates a quorum of attestations over one subject. Some protocols instead
-/// combine attestations by distinct signers over different subjects, such as votes for different
-/// proposals, into one aggregate. Like [`Verifier`] and [`Provider`], the trait is named for the
-/// role it adds to a scheme.
-///
-/// An aggregate does not encode its terms: callers transmit or reconstruct the signer and subject
-/// of every term, and present the terms in the order the aggregate was built. Schemes with additive
-/// signatures combine the signatures into one group element, while other schemes list them in term
-/// order.
-///
-/// Aggregates carry no quorum. Callers must check that the terms have the structure their protocol
-/// requires.
+/// A certificate authenticates a quorum over one subject. An aggregate can cover several
+/// subjects, with one term per distinct signer. Callers supply the terms in assembly order
+/// and check the quorum and structure their protocol requires.
 ///
 /// # Signer Attribution
 ///
@@ -680,9 +694,12 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///
 /// A [`Term`] may carry an attestation the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), signer, and subject.
-/// Schemes that list signatures skip verification of a listed signature equal to the
-/// known one and verify any other. A claim whose known attestation names another
-/// signer or carries a malformed signature is invalid.
+/// A claim is invalid if a known attestation names another signer or its signature
+/// fails to decode.
+///
+/// For schemes that list signatures, equal signatures must verify identically for
+/// the same key and subject. These schemes skip verification when the listed
+/// signature equals the known one and verify any other signature.
 ///
 /// Verify each input independently before reusing it as [`Term::known`]. The verdict
 /// must be the same for every subset of verified inputs.
@@ -693,7 +710,7 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 /// use bytes::Bytes;
 /// use commonware_cryptography::{
 ///     Signer as _,
-///     certificate::{Aggregator as _, Claim, Scheme as _, Subject, Term},
+///     certificate::{Aggregator as _, Scheme as _, Subject, Term},
 ///     ed25519, impl_certificate_ed25519,
 ///     sha256::Digest,
 /// };
@@ -736,7 +753,11 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///     .collect();
 /// let aggregate = schemes[0].aggregate(non_empty![@&votes]).unwrap();
 ///
-/// // A verifier rebuilds the terms, discharging a vote it already verified.
+/// // The verifier checked the first vote before receiving the aggregate.
+/// let verifier = Scheme::verifier(b"votes", participants);
+/// assert!(verifier.verify_attestation::<_, Digest>(&mut rng, Vote(0), &votes[0], &Sequential));
+///
+/// // Rebuild every term, including the one whose signature can be reused.
 /// let terms: Vec<Term<'_, Scheme<ed25519::PublicKey>, Digest>> = votes
 ///     .iter()
 ///     .zip(0..)
@@ -746,18 +767,7 @@ pub enum Claim<'i, 'a, S: Aggregator, D: Digest> {
 ///         known: (proposal == 0).then_some(vote),
 ///     })
 ///     .collect();
-/// let verifier = Scheme::verifier(b"votes", participants);
-/// assert_eq!(
-///     verifier.verify_aggregates(
-///         &mut rng,
-///         &[Claim::Aggregate {
-///             terms: &terms,
-///             aggregate: &aggregate,
-///         }],
-///         &Sequential,
-///     ),
-///     vec![true]
-/// );
+/// assert!(verifier.verify_aggregate(&mut rng, &terms, &aggregate, &Sequential));
 /// ```
 #[commonware_macros::stability(ALPHA)]
 pub trait Aggregator: Scheme {
@@ -766,7 +776,7 @@ pub trait Aggregator: Scheme {
 
     /// Combines a non-empty stream of attestations, in term order, into an aggregate.
     ///
-    /// Inputs may be unverified: `Ok` authenticates neither them nor the aggregate. Returns
+    /// Inputs may be unverified. Call [`Self::verify_aggregate`] to authenticate the result. Returns
     /// [`AssemblyError::UnknownSigner`], [`AssemblyError::DuplicateSigner`], or
     /// [`AssemblyError::MalformedSignature`] for the first attestation that violates the
     /// corresponding requirement.
@@ -774,14 +784,25 @@ pub trait Aggregator: Scheme {
     where
         I: Iterator<Item = &'a Attestation<Self>>;
 
-    /// Verifies attestations and aggregates, possibly over many subjects, and returns one verdict
-    /// per claim in input order.
+    /// Verifies an aggregate against its terms in assembly order.
     ///
-    /// An attestation must verify for its signer and subject. An aggregate must cover
-    /// at least one term, name distinct participants and satisfy the scheme's aggregate
-    /// verification rules (see [`Aggregator`]). An invalid claim must never cause a
-    /// valid claim to fail. Empty input returns an empty result.
-    fn verify_aggregates<R, D>(
+    /// The terms must name at least one participant and each participant at most once.
+    /// The caller must have independently verified each [`Term::known`] for its signer
+    /// and subject under this scheme's keys and namespace.
+    fn verify_aggregate<R, D>(
+        &self,
+        rng: &mut R,
+        terms: &[Term<'_, Self, D>],
+        aggregate: &Self::Aggregate,
+        strategy: &impl Strategy,
+    ) -> bool
+    where
+        R: CryptoRng,
+        D: Digest;
+
+    /// Verifies a mixture of attestations and aggregates, returning one verdict per claim
+    /// in input order. An invalid claim must never cause a valid claim to fail.
+    fn verify_claims<R, D>(
         &self,
         rng: &mut R,
         claims: &[Claim<'_, '_, Self, D>],
@@ -789,7 +810,21 @@ pub trait Aggregator: Scheme {
     ) -> Vec<bool>
     where
         R: CryptoRng,
-        D: Digest;
+        D: Digest,
+    {
+        claims
+            .iter()
+            .map(|claim| match claim {
+                Claim::Attestation {
+                    subject,
+                    attestation,
+                } => self.verify_attestation::<_, D>(rng, subject.clone(), attestation, strategy),
+                Claim::Aggregate { terms, aggregate } => {
+                    self.verify_aggregate(rng, terms, aggregate, strategy)
+                }
+            })
+            .collect()
+    }
 
     /// Returns an upper bound on the encoded size of an aggregate over at most `terms` terms that
     /// decodes under [`Self::aggregate_codec_config`].
@@ -809,99 +844,13 @@ pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
         && Signers::try_from((participants, terms.iter().map(|term| term.signer))).is_ok()
 }
 
-/// Combines attestations into a list of their signatures in input order.
-#[commonware_macros::stability(ALPHA)]
-pub(crate) fn list_signatures<'a, P, S, I>(
-    participants: &Set<P>,
-    attestations: NonEmpty<I>,
-) -> Result<Vec<Lazy<S::Signature>>, AssemblyError>
-where
-    S: Scheme,
-    I: Iterator<Item = &'a Attestation<S>>,
-{
-    let mut signers = Signers::try_from((participants, core::iter::empty()))?;
-    let attestations = attestations.into_iter();
-    let mut signatures = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
-    for attestation in attestations {
-        signers.insert(attestation.signer)?;
-        let signature = attestation
-            .signature
-            .get()
-            .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
-        signatures.push(Lazy::from(signature.clone()));
-    }
-    Ok(signatures)
-}
-
-/// Stages every signature of a claim whose aggregate lists signatures in term order, skipping
-/// listed signatures equal to their term's known attestation.
-///
-/// `stage` receives an in-roster signer, subject, and signature for each remaining term.
-/// Returns `false`, possibly after staging earlier signatures, if the claim is structurally
-/// invalid or `stage` rejects a term.
-#[commonware_macros::stability(ALPHA)]
-pub(crate) fn stage_listed<'r, 'a, P, S, D>(
-    participants: &Set<P>,
-    claim: &'r Claim<'_, 'a, S, D>,
-    mut stage: impl FnMut(Participant, &'r S::Subject<'a, D>, &'r S::Signature) -> bool,
-) -> bool
-where
-    S: Aggregator<Aggregate = Vec<Lazy<<S as Scheme>::Signature>>>,
-    D: Digest,
-{
-    match claim {
-        Claim::Attestation {
-            subject,
-            attestation,
-        } => {
-            usize::from(attestation.signer) < participants.len()
-                && attestation
-                    .signature
-                    .get()
-                    .is_some_and(|signature| stage(attestation.signer, subject, signature))
-        }
-        Claim::Aggregate { terms, aggregate } => {
-            if terms.len() != aggregate.len() || !distinct_terms(participants, terms) {
-                return false;
-            }
-            for (term, listed) in terms.iter().zip(*aggregate) {
-                // Decode both signatures before comparing them. Equal deferred bytes
-                // can represent the same malformed signature.
-                let Some(signature) = listed.get() else {
-                    return false;
-                };
-                if let Some(known) = term.known {
-                    if known.signer != term.signer {
-                        return false;
-                    }
-                    let Some(known) = known.signature.get() else {
-                        return false;
-                    };
-                    if known == signature {
-                        continue;
-                    }
-                }
-                if !stage(term.signer, &term.subject, signature) {
-                    return false;
-                }
-            }
-            true
-        }
-    }
-}
-
 /// Returns the upper bound on the encoded size of a list of at most `terms` signatures of
 /// `signature_size` bytes, saturating at [`usize::MAX`] if unrepresentable.
 pub(crate) fn max_listed_size(terms: u32, signature_size: usize) -> usize {
-    Widen::widen(terms)
+    let terms: usize = Widen::widen(terms);
+    terms
         .saturating_mul(signature_size)
         .saturating_add(UInt::<u32>::MAX_ENCODE_SIZE)
-}
-
-/// Returns the configuration that decodes a list of at most `terms` signatures.
-#[commonware_macros::stability(ALPHA)]
-pub(crate) fn listed_codec_config(terms: u32) -> (RangeCfg<usize>, ()) {
-    ((..=Widen::widen(terms)).into(), ())
 }
 
 /// A handle returned by a [`Provider`] for one scope.
