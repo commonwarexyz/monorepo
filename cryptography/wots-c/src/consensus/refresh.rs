@@ -1,8 +1,56 @@
 //! Single-owner signing over replaceable, externally authenticated forests.
 //!
-//! The owner commits an exclusive slot limit to durable storage before issuing
-//! permits. Reopening must skip to that limit, including all unfinished attempts.
-//! A seed and label belong to exactly one registered forest and one writer.
+//! Each [`Forest`] owns a fixed number of one-time WOTS+C keys grouped into
+//! Merkle subtrees (`EpochRoots`). The caller is responsible for authenticating
+//! a forest's roots under an external authority and committing an exclusive
+//! slot limit (`end`) to non-rollback storage before calling [`Forest::take`].
+//!
+//! # Durability and recovery
+//!
+//! - A seed and label belong to exactly one registered forest and one writer.
+//! - Persist `end` before calling [`Forest::take(end)`](Forest::take). Dropping
+//!   a [`Permit`] burns its slot permanently without rewinding the cursor.
+//! - After a crash, reopen with [`Forest::resume`] at the persisted `end` so
+//!   every issued, dropped or unsubmitted attempt below that limit is skipped.
+//! - [`Forest::resume`] rebuilds and checks only the current subtree so signing
+//!   can resume promptly. Call [`Forest::rebuild`] and [`Forest::install`] on a
+//!   worker thread to reconstruct remaining leaf pages incrementally.
+//! - Before activating a cached page, [`Forest::take`] recomputes its Merkle
+//!   root and compares it with [`EpochRoots`]. Any mismatch permanently fences
+//!   all remaining slots in the forest.
+//!
+//! # Example
+//!
+//! ```
+//! use commonware_cryptography::{Signer as _, ed25519};
+//! use commonware_cryptography_wots_c::{
+//!     WotsCSha256W512,
+//!     consensus::{Epoch2p4Roots2, refresh},
+//! };
+//! use commonware_parallel::Sequential;
+//!
+//! let mut forest = refresh::Forest::<WotsCSha256W512, Epoch2p4Roots2>::build(
+//!     [7u8; 32],
+//!     [3u8; 16],
+//!     &Sequential,
+//! );
+//! let signer = ed25519::PrivateKey::from_seed(1).public_key();
+//! let forest_id = [9u8; 32];
+//! let digest = refresh::digest::<WotsCSha256W512, Epoch2p4Roots2>(
+//!     &forest_id,
+//!     &signer,
+//!     b"votes",
+//!     b"hello",
+//! );
+//!
+//! // Persist the exclusive lease end (1) before checking out a permit.
+//! let permit = forest.take(1).expect("slot below lease end");
+//! let vote = permit.sign(&digest);
+//! assert_eq!(
+//!     refresh::verify(&[(forest.roots().as_ref(), digest, &vote)], &Sequential),
+//!     [true],
+//! );
+//! ```
 
 use super::{
     EpochConfig, EpochRoots, FlatSubtree, VoteSignature, map_vote_batches, slots_per_root,
@@ -14,9 +62,14 @@ use commonware_parallel::Strategy;
 use core::marker::PhantomData;
 use std::sync::Arc;
 
+/// Domain separator binding a refreshed forest ID to a consensus vote digest.
 const DOMAIN: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_REFRESH_VOTE";
 
-/// Binds the existing identity, suite and subject digest to an authenticated forest ID.
+/// Computes the 32-byte signing digest bound to `id`, `signer`, `namespace` and `message`.
+///
+/// Pass the returned digest to [`Permit::sign`] and to [`verify`]. Binding the
+/// authenticated forest `id` prevents a signature produced under one forest
+/// from verifying under another forest with identical parameters.
 pub fn digest<V: Variant, E: EpochConfig>(
     id: &[u8; 32],
     signer: &impl PublicKey,
@@ -27,7 +80,11 @@ pub fn digest<V: Variant, E: EpochConfig>(
     V::Suite::hash_32(&[DOMAIN, id, &original])
 }
 
-/// A checked-out path for one private signing attempt. Dropping it burns the slot.
+/// Checked-out authentication path and secret handle for one signing attempt.
+///
+/// Calling [`Permit::sign`] consumes the permit once, independently of other
+/// workers and the owning [`Forest`]'s cursor. Dropping a permit without
+/// signing burns its slot permanently.
 pub struct Permit<V: Variant, E: EpochConfig> {
     seed: Arc<Secret<[u8; SEED_LEN]>>,
     label: Label,
@@ -36,7 +93,10 @@ pub struct Permit<V: Variant, E: EpochConfig> {
 }
 
 impl<V: Variant, E: EpochConfig> Permit<V, E> {
-    /// Consumes this key once, independently of other workers and the owner's cursor.
+    /// Signs `digest` with this one-time key and consumes the permit.
+    ///
+    /// Produce `digest` with [`digest`] using the matching forest ID, signer
+    /// identity, namespace and message.
     pub fn sign(self, digest: &[u8; 32]) -> VoteSignature<V, E> {
         let signature = self.seed.expose(|seed| {
             PreparedKey::<V>::sign_stateless_digest(seed, self.label, u64::from(self.slot), digest)
@@ -50,18 +110,22 @@ impl<V: Variant, E: EpochConfig> Permit<V, E> {
     }
 }
 
-/// A consecutive batch of reconstructed public leaf pages. The original
-/// forest checks each page against its registered root before use.
+/// Consecutive batch of reconstructed public leaf pages produced by [`Forest::rebuild`].
+///
+/// Pages contain only public one-time keys and carry no signing authority.
+/// Install them into the originating [`Forest`] via [`Forest::install`].
 pub struct Pages<V: Variant, E: EpochConfig> {
     roots: Arc<EpochRoots<V, E>>,
     start: usize,
     leaves: Vec<Vec<u8>>,
 }
 
-/// A forest that keeps public leaf pages for path construction.
+/// Single-owner signing forest that caches public leaf pages for fast path construction.
 ///
-/// A full W512 forest with 2^23 leaves keeps 128 MiB of pages. Only the
-/// current subtree needs its internal nodes. Pages never contain signing keys.
+/// Each cached page holds the public leaves of one subtree (`slots_per_root * V::N`
+/// bytes). Only the currently active subtree materializes its internal Merkle
+/// nodes. A full `W512` forest with `2^23` leaves caches 128 MiB of public leaves.
+/// Pages never contain secret key material.
 pub struct Forest<V: Variant, E: EpochConfig> {
     seed: Arc<Secret<[u8; SEED_LEN]>>,
     roots: Arc<EpochRoots<V, E>>,
@@ -71,10 +135,11 @@ pub struct Forest<V: Variant, E: EpochConfig> {
 }
 
 impl<V: Variant, E: EpochConfig> Forest<V, E> {
-    /// Builds independent subtrees in parallel and caches their public leaves.
+    /// Builds all subtrees in parallel and caches their public leaf pages.
     ///
-    /// Generate fresh seed material for every new forest. Rebuilding from an
-    /// existing seed is permitted only for recovery with its durable cursor.
+    /// Generate fresh random `seed` and `label` values for every new forest.
+    /// Reconstructing a forest from an existing seed is permitted only via
+    /// [`Self::resume`] with its durable exclusive cursor.
     pub fn build(seed: [u8; SEED_LEN], label: Label, strategy: &impl Strategy) -> Self {
         let indices: Vec<_> = (0..E::NUM_ROOTS).collect();
         let subtrees = strategy.map_collect_vec(&indices, |&index| {
@@ -94,11 +159,16 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         }
     }
 
-    /// Restores a registered forest at a durable exclusive lease end.
+    /// Restores a previously registered forest at durable exclusive cursor `next`.
     ///
-    /// Rebuild and check just the current subtree. Other unspent subtrees
-    /// are checked as they are reached. Never supply a cursor from a backup
-    /// that may precede a signing attempt.
+    /// Rebuilds and verifies only the subtree containing `next` (or the final
+    /// subtree when `next == E::SLOTS`). Remaining unspent subtrees can be
+    /// reconstructed asynchronously via [`Self::rebuild`] and [`Self::install`]
+    /// and are checked against `roots` before use.
+    ///
+    /// Returns `None` if `next > E::SLOTS` or the rebuilt subtree root does
+    /// not match `roots`. Never supply a `next` cursor from a stale backup
+    /// that may precede any prior signing attempt.
     pub fn resume(seed: [u8; SEED_LEN], roots: Arc<EpochRoots<V, E>>, next: usize) -> Option<Self> {
         if next > E::SLOTS {
             return None;
@@ -117,13 +187,19 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         })
     }
 
-    /// Exclusive end of the slots available without building more leaves.
+    /// Returns the exclusive slot index up to which leaf pages are already prepared.
+    ///
+    /// Slots at or above this index require calling [`Self::rebuild`] and
+    /// [`Self::install`] before [`Self::take`] can issue permits for them.
     pub const fn prepared(&self) -> usize {
         self.pages.len() * slots_per_root::<E>()
     }
 
-    /// Detaches a batch of up to `count` unbuilt subtrees for a CPU worker.
-    /// The returned job carries no cursor or authorization to issue permits.
+    /// Detaches a worker closure that rebuilds up to `count` unbuilt subtrees.
+    ///
+    /// Returns `None` if all subtrees are already prepared (or `count == 0`).
+    /// The returned closure holds no mutable access to the cursor and cannot
+    /// issue signing permits. Pass its [`Pages`] output back to [`Self::install`].
     pub fn rebuild<T: Strategy>(
         &self,
         count: usize,
@@ -134,8 +210,8 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         if start == end {
             return None;
         }
-        let seed = self.seed.clone();
-        let roots = self.roots.clone();
+        let seed = Arc::clone(&self.seed);
+        let roots = Arc::clone(&self.roots);
         Some(move || {
             let indices: Vec<_> = (start..end).collect();
             let leaves = strategy.map_collect_vec(&indices, |&index| {
@@ -150,7 +226,11 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         })
     }
 
-    /// Appends the next prepared batch, rejecting stale or foreign work.
+    /// Appends the next contiguous batch of reconstructed leaf pages.
+    ///
+    /// Returns `false` and ignores `batch` if it was built for a different
+    /// forest instance or its starting subtree index no longer matches
+    /// `self.prepared()`.
     pub fn install(&mut self, batch: Pages<V, E>) -> bool {
         if batch.start != self.pages.len() || !Arc::ptr_eq(&batch.roots, &self.roots) {
             return false;
@@ -159,17 +239,21 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         true
     }
 
-    /// The validator's public registration.
+    /// Returns the public [`EpochRoots`] committing to all subtrees in this forest.
     pub const fn roots(&self) -> &Arc<EpochRoots<V, E>> {
         &self.roots
     }
 
-    /// First unissued slot, including slots permanently skipped in recovery.
+    /// Returns the first unissued slot index, including any skipped during recovery.
     pub const fn next(&self) -> usize {
         self.next
     }
 
-    /// Advances past every slot that might have entered signing before a crash.
+    /// Advances the cursor monotonically to at least `end`.
+    ///
+    /// Returns `false` without modifying the cursor if `end > E::SLOTS`.
+    /// Values at or below [`Self::next`] succeed as a no-op so the cursor can
+    /// never rewind.
     pub fn skip_to(&mut self, end: usize) -> bool {
         if end > E::SLOTS {
             return false;
@@ -178,8 +262,13 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         true
     }
 
-    /// Burns one slot below the caller's durable exclusive limit. Returns
-    /// `None` if no slots are available or a cached page fails its root check.
+    /// Checks out one [`Permit`] below the caller's durable exclusive limit `end`.
+    ///
+    /// Returns `None` if `self.next() >= end.min(E::SLOTS)`, if the target
+    /// subtree has not yet been prepared via [`Self::install`], or if the
+    /// cached leaf page fails verification against [`Self::roots`]. On a root
+    /// or length mismatch, all remaining slots in this forest are permanently
+    /// fenced (`self.next() == E::SLOTS`).
     pub fn take(&mut self, end: usize) -> Option<Permit<V, E>> {
         if self.next >= end.min(E::SLOTS) {
             return None;
@@ -192,6 +281,10 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
             .is_none_or(|tree| tree.root_idx != index)
         {
             let leaves = core::mem::take(self.pages.get_mut(index)?);
+            if leaves.len() != size * V::N {
+                self.next = E::SLOTS;
+                return None;
+            }
             let tree = FlatSubtree::from_leaves(&self.roots.label, index, leaves);
             if tree.root() != self.roots.roots[index] {
                 self.next = E::SLOTS;
@@ -202,7 +295,7 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
         let slot = self.next;
         self.next += 1;
         Some(Permit {
-            seed: self.seed.clone(),
+            seed: Arc::clone(&self.seed),
             label: self.roots.label,
             slot: slot as u32,
             path: self.current.as_ref()?.merkle_path(slot % size),
@@ -210,8 +303,11 @@ impl<V: Variant, E: EpochConfig> Forest<V, E> {
     }
 }
 
-/// Checks digests from [digest] against their respective authenticated roots.
-/// Results preserve input order, including invalid entries.
+/// Batch-verifies vote signatures against their authenticated roots and digests.
+///
+/// Each entry pairs the signer's authenticated [`EpochRoots`], the 32-byte
+/// digest computed by [`digest`], and the candidate [`VoteSignature`].
+/// Returned booleans preserve input order.
 pub fn verify<V: Variant, E: EpochConfig>(
     items: &[super::VoteCheckItem<'_, V, E>],
     strategy: &impl Strategy,
@@ -273,10 +369,10 @@ mod tests {
     #[test]
     fn restart_checks_each_rebuilt_subtree_before_signing() {
         let built = Forest::<W, E>::build([9; 32], [17; 16], &Sequential);
-        let roots = built.roots().clone();
-        assert!(Forest::<W, E>::resume([0; 32], roots.clone(), 7).is_none());
-        assert!(Forest::<W, E>::resume([9; 32], roots.clone(), E::SLOTS + 1).is_none());
-        let mut resumed = Forest::<W, E>::resume([9; 32], roots.clone(), 7).unwrap();
+        let roots = Arc::clone(built.roots());
+        assert!(Forest::<W, E>::resume([0; 32], Arc::clone(&roots), 7).is_none());
+        assert!(Forest::<W, E>::resume([9; 32], Arc::clone(&roots), E::SLOTS + 1).is_none());
+        let mut resumed = Forest::<W, E>::resume([9; 32], Arc::clone(&roots), 7).unwrap();
         assert_eq!(resumed.prepared(), 8);
         let build = resumed.rebuild(4, Sequential).unwrap();
         let stale = resumed.rebuild(4, Sequential).unwrap();
@@ -298,12 +394,29 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_page_fences_all_remaining_leaves() {
+    fn resume_at_slot_limit_is_exhausted() {
+        let built = Forest::<W, E>::build([5; 32], [11; 16], &Sequential);
+        let mut resumed =
+            Forest::<W, E>::resume([5; 32], Arc::clone(built.roots()), E::SLOTS).unwrap();
+        assert_eq!(resumed.next(), E::SLOTS);
+        assert_eq!(resumed.prepared(), E::SLOTS);
+        assert!(resumed.rebuild(1, Sequential).is_none());
+        assert!(resumed.take(E::SLOTS).is_none());
+    }
+
+    #[test]
+    fn corrupted_or_truncated_page_fences_all_remaining_leaves() {
         let mut forest = Forest::<W, E>::build([1; 32], [3; 16], &Sequential);
         forest.pages[1][0] ^= 1;
         assert!(forest.skip_to(8));
         assert!(forest.take(16).is_none());
         assert_eq!(forest.next(), 16);
         assert!(forest.take(16).is_none());
+
+        let mut truncated = Forest::<W, E>::build([2; 32], [4; 16], &Sequential);
+        truncated.pages[1].truncate(4);
+        assert!(truncated.skip_to(8));
+        assert!(truncated.take(16).is_none());
+        assert_eq!(truncated.next(), 16);
     }
 }

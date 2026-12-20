@@ -140,7 +140,12 @@ const DOMAIN_LC_SUPER_NODE: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_
 /// Commits the suite and unpadded committee size with the validator tree root.
 const DOMAIN_LC_SUPER_ROOT: &[u8] = b"_COMMONWARE_CRYPTOGRAPHY_WOTS_C_CONSENSUS_SUPER_ROOT";
 
-/// Encodes the hash family, chain parameters and tree dimensions in a fixed order.
+/// Identifies the hash family, chain parameters and tree geometry of a WOTS+C suite.
+///
+/// Include this value in the authenticated registration when peers can select
+/// different suites. Two suites can have the same key and signature sizes.
+/// The identifier covers the suite parameters only. Bind the participant,
+/// epoch and actual roots separately.
 pub const fn suite_id<V: Variant, E: EpochConfig>() -> [u8; 17] {
     assert!(V::N <= u8::MAX as usize);
     assert!(V::W <= u16::MAX as usize);
@@ -273,6 +278,12 @@ impl_epoch_config!(Epoch2p23Roots16384, 1 << 23, 16_384, 9);
 pub struct Epoch2p23Roots4096;
 impl_epoch_config!(Epoch2p23Roots4096, 1 << 23, 4_096, 11);
 
+/// 131,072 slots across 64 roots with 11 hashes per path. With 16-byte nodes
+/// the roots occupy 1 KiB, excluding the label, and each path occupies 176 bytes.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct Epoch2p17Roots64;
+impl_epoch_config!(Epoch2p17Roots64, 1 << 17, 64, 11);
+
 /// 65,536 slots across 64 roots with 10 hashes per path.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p16Roots64;
@@ -307,11 +318,6 @@ impl_epoch_config!(Epoch2p6Roots4, 64, 4, 4);
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Epoch2p4Roots2;
 impl_epoch_config!(Epoch2p4Roots2, 16, 2, 3);
-
-/// 131,072 slots across 64 roots, with eleven hashes per path.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-pub struct Epoch2p17Roots64;
-impl_epoch_config!(Epoch2p17Roots64, 1 << 17, 64, 11);
 
 #[inline(always)]
 const fn slots_per_root<E: EpochConfig>() -> usize {

@@ -504,8 +504,14 @@ pub trait Scheme: Roster {
         false
     }
 
-    /// Waits for temporary signing backpressure to clear. A closed private
-    /// service returns false. Stateless and fixed-budget schemes never wait.
+    /// Waits until the signer can attempt another signature.
+    ///
+    /// A signer that replenishes keys can wait for its next allocation. A
+    /// closed signing service returns `false`. Schemes without a refill step
+    /// return `true` immediately, even when a fixed signing budget is exhausted.
+    ///
+    /// This check reserves no key. A caller that needs the next key must
+    /// serialize access through [Self::sign]. Dropping the wait is safe.
     #[commonware_macros::stability(ALPHA)]
     fn signing_ready(&self) -> impl core::future::Future<Output = bool> + Send {
         core::future::ready(true)
