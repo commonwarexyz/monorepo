@@ -17,8 +17,8 @@ use commonware_cryptography::{
         },
     },
     certificate::{
-        AssemblyError, Attestation, ConstantProvider, Provider, Roster as _, Scheme as CertScheme,
-        Scoped, Signers, Subject, UnboundedCodec, Verifier,
+        AssemblyError, Attestation, ConstantProvider, Membership, Provider, Roster as _,
+        Scheme as CertScheme, Scoped, Signers, Subject, UnboundedCodec, Verifier,
     },
     ed25519::{self, PrivateKey as Ed25519PrivateKey},
     impl_certificate_bls12381_threshold,
@@ -172,6 +172,8 @@ where
     let _ = verifier.participants();
     let _ = verifier.identity();
     let _ = cert_verifier.identity();
+    <CertificateVerifier<V> as UnboundedCodec>::certificate_codec_config_unbounded();
+    <CertificateVerifier<V> as Verifier>::certificate_codec_config(&cert_verifier);
 
     let mut certs: Vec<(Vec<u8>, Certificate<V>)> = Vec::new();
 
@@ -247,6 +249,40 @@ where
                     .filter_map(|i| signers[i].sign::<Sha256Digest>(subject(message)))
                     .collect();
                 let signed = attestations.len();
+
+                // Optimistic assembly of honest partials, one of them already verified,
+                // certifies exactly when they reach a quorum, and rejects none of them.
+                let verified = attestations.first().cloned();
+                let pending = attestations.iter().skip(1).cloned().collect::<Vec<_>>();
+                let pending_signers: BTreeSet<_> = pending.iter().map(|a| a.signer).collect();
+                match verifier.optimistic_assemble::<_, Sha256Digest, _, _>(
+                    &mut rng,
+                    subject(message),
+                    pending,
+                    verified.iter(),
+                    &Sequential,
+                ) {
+                    Ok(certificate) => {
+                        assert!(signed >= quorum, "a certificate without a quorum");
+                        assert!(verifier.verify_certificate::<_, Sha256Digest>(
+                            &mut rng,
+                            subject(message),
+                            &certificate,
+                            &Sequential,
+                        ));
+                    }
+                    Err(result) => {
+                        assert!(
+                            signed < quorum,
+                            "a quorum of honest partials did not assemble"
+                        );
+                        assert!(result.invalid.is_empty());
+                        let accepted: BTreeSet<_> =
+                            result.verified.iter().map(|a| a.signer).collect();
+                        assert_eq!(accepted, pending_signers);
+                    }
+                }
+
                 if signed < quorum {
                     let Some(attestations) = NonEmpty::try_new(attestations.into_iter()) else {
                         continue;
@@ -272,6 +308,10 @@ where
                         &Sequential,
                     ));
                     let encoded = certificate.encode();
+                    assert!(
+                        encoded.len()
+                            <= <CertificateVerifier<V> as Verifier>::max_certificate_size(n as u32)
+                    );
                     let decoded = Certificate::<V>::decode(encoded).expect("certificate decodes");
                     assert_eq!(decoded, certificate);
                     certs.push((message.clone(), certificate));
@@ -283,13 +323,20 @@ where
                 }
                 let (message, certificate) = &certs[*which as usize % certs.len()];
                 if *corrupt {
+                    // The identity signature verifies under no nonzero group key.
                     let bad = Certificate::<V>::new(V::Signature::zero());
-                    let _ = cert_verifier.verify_certificate::<_, Sha256Digest>(
+                    assert!(!verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
                         subject(message),
                         &bad,
                         &Sequential,
-                    );
+                    ));
+                    assert!(!cert_verifier.verify_certificate::<_, Sha256Digest>(
+                        &mut rng,
+                        subject(message),
+                        &bad,
+                        &Sequential,
+                    ));
                 } else {
                     assert!(verifier.verify_certificate::<_, Sha256Digest>(
                         &mut rng,
@@ -316,6 +363,11 @@ where
                 let verified =
                     verifier.verify_certificates::<_, Sha256Digest>(&mut rng, &items, &Sequential);
                 assert_eq!(verified, vec![true; items.len()]);
+                let verified = <CertificateVerifier<V> as Verifier>::verify_certificates::<
+                    _,
+                    Sha256Digest,
+                >(&cert_verifier, &mut rng, &items, &Sequential);
+                assert_eq!(verified, vec![true; items.len()]);
             }
             Op::BisectStoredCertificates => {
                 // Empty input exercises the length-zero early return.
@@ -339,6 +391,11 @@ where
                 assert_eq!(verified.len(), certs.len() + 1);
                 assert!(verified[..certs.len()].iter().all(|&v| v));
                 assert!(!verified[certs.len()]);
+                let by_identity = <CertificateVerifier<V> as Verifier>::verify_certificates::<
+                    _,
+                    Sha256Digest,
+                >(&cert_verifier, &mut rng, &items, &Sequential);
+                assert_eq!(by_identity, verified);
             }
             Op::ArbitraryCertificate(data) => {
                 let mut u = Unstructured::new(data);
@@ -381,6 +438,33 @@ where
                 let default_all = DefaultAllProvider(Arc::new(verifier.clone()));
                 assert!(default_all.scoped(()).is_some());
                 assert!(default_all.verifier(()).is_none());
+
+                // A member verifies like the verifier and knows its own place, but cannot sign.
+                let position = data.first().map_or(0, |&b| b as usize) % n;
+                let member = Scheme::<ed25519::PublicKey, V>::member(
+                    NAMESPACE,
+                    participants.clone(),
+                    polynomial.clone(),
+                    &participants[position],
+                )
+                .expect("a participant is a member");
+                assert_eq!(
+                    member.me(),
+                    Some(Membership::Member(Participant::new(position as u32)))
+                );
+                assert!(member.share().is_none());
+                assert!(member.sign::<Sha256Digest>(subject(b"member")).is_none());
+                let outsider = Ed25519PrivateKey::random(&mut rng).public_key();
+                assert_eq!(
+                    Scheme::<ed25519::PublicKey, V>::member(
+                        NAMESPACE,
+                        participants.clone(),
+                        polynomial.clone(),
+                        &outsider,
+                    )
+                    .is_none(),
+                    !participants.iter().any(|p| p == &outsider)
+                );
             }
         }
     }
