@@ -5,7 +5,7 @@ use crate::{
 use bytes::Bytes;
 use commonware_runtime::{Clock, telemetry::metrics::histogram};
 use commonware_utils::Array;
-use futures::future::Aborted;
+use futures::future::{Aborted, BoxFuture};
 use std::time::Duration;
 
 /// Verdict on a delivery, with the peer that served the response, how long the
@@ -13,8 +13,18 @@ use std::time::Duration;
 type Verdict<Con, N> =
     Completion<<Con as Consumer>::Key, <Con as Consumer>::Subscriber, (N, Duration, usize)>;
 
-pub(super) type Preflight<N, K> =
-    Box<dyn Fn(&N, &K, &Bytes) -> Option<futures::future::BoxFuture<'static, bool>> + Send + Sync>;
+/// A dependency check for a response from a matched peer and request.
+///
+/// The callback receives the authenticated source, the requested key, and
+/// the untrusted response bytes. Return `None` to deliver immediately. A
+/// returned future must bound its own wait. `true` releases the bytes to the
+/// consumer and `false` retries the fetch as [unresolved](crate::Outcome::Unresolved).
+/// Dropping the last subscriber cancels the wait.
+///
+/// Leave malformed responses to the consumer so it can attribute invalid
+/// data to the source. A successful check never replaces normal validation.
+pub type Preflight<N, K> =
+    Box<dyn Fn(&N, &K, &Bytes) -> Option<BoxFuture<'static, bool>> + Send + Sync>;
 
 /// Tracks all in-flight fetch state.
 pub(super) struct Inflight<Con, N>

@@ -250,6 +250,8 @@ mod engine;
 pub use engine::Engine;
 mod fetcher;
 mod inflight;
+#[commonware_macros::stability(ALPHA)]
+pub use inflight::Preflight;
 mod ingress;
 pub use ingress::Mailbox;
 mod metrics;
@@ -260,9 +262,12 @@ pub use wire::{MAX_RESPONSE_OVERHEAD, REQUEST_OVERHEAD, max_message_size};
 #[cfg(feature = "mocks")]
 pub mod mocks;
 
-/// Returns the untrusted value of a response frame for dependency prefetch.
-/// This does not establish that a request is outstanding or the peer is its
-/// responder. The resolver still processes the complete original frame.
+/// Extracts the untrusted bytes of a response for receive-side prefetching.
+///
+/// Returns `None` for a request, an error reply, or a malformed frame.
+/// A frame alone cannot establish which key was requested or who may answer.
+/// Use [Engine::with_preflight] when the check depends on the requested key.
+/// Pass the complete frame to the resolver for matching and validation.
 #[commonware_macros::stability(ALPHA)]
 pub fn response_value(input: impl Input) -> Option<Bytes> {
     match wire::Message::<commonware_utils::sequence::U64>::decode(input)

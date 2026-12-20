@@ -10,7 +10,10 @@ use crate::{Consumer, Delivery, Outcome};
 use ahash::AHashMap;
 use commonware_macros::select;
 use commonware_utils::{channel::oneshot, futures::Pool, sync::Mutex};
-use futures::{FutureExt as _, future::Aborted};
+use futures::{
+    FutureExt as _,
+    future::{Aborted, BoxFuture},
+};
 use std::{
     collections::hash_map::Entry as HashMapEntry,
     future::poll_fn,
@@ -247,7 +250,7 @@ where
         delivery: Delivery<Con::Key, Con::Subscriber>,
         context: Context,
         value: Con::Value,
-        ready: Option<futures::future::BoxFuture<'static, bool>>,
+        ready: Option<BoxFuture<'static, bool>>,
     ) {
         let entry = self.entries.get_mut(&delivery.key).expect("delivery entry");
         entry.response = Some(Response {
@@ -363,7 +366,7 @@ where
         delivery: Delivery<Con::Key, Con::Subscriber>,
         context: Context,
         value: Con::Value,
-        ready: Option<futures::future::BoxFuture<'static, bool>>,
+        ready: Option<BoxFuture<'static, bool>>,
     ) {
         let entry = self.entries.get_mut(&delivery.key).expect("delivery entry");
         let previously_accepted = entry.response.as_ref().expect("response").accepted;
@@ -546,6 +549,7 @@ mod tests {
     fn delayed_dispatch_uses_only_retained_subscribers() {
         #[derive(Clone)]
         struct OnlySecond;
+
         impl Consumer for OnlySecond {
             type Key = MockKey;
             type Value = Bytes;
