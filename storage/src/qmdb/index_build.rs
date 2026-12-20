@@ -818,7 +818,7 @@ where
         |loc, bytes, cfg| {
             S::visit(&mut work, bytes);
             if loc >= layout.floor
-                && let Some((key, delete)) =
+                && let Some((delete, key)) =
                     read_key_prefix::<U::Key>(&mut Copying(bytes), cfg.key_config())?
             {
                 // Route the bytes a lookup probes the index with. A key's index bytes can
