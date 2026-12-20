@@ -23,6 +23,11 @@ use commonware_cryptography_wots_c::{Variant, consensus::EpochConfig};
 use commonware_p2p::Receiver;
 use std::sync::Arc;
 
+type RefreshInputs<Sn, R, E, V> = (
+    Planes<Sn, Gate<R, E, V>, R>,
+    Preflight<<R as Receiver>::Name, ResolverKey>,
+);
+
 impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
     /// Lists the signing forests needed to verify an artifact under this committee.
     ///
@@ -136,7 +141,7 @@ impl<P: PublicKey, E: EpochConfig, V: Variant> Generic<Scheme<P, E, V>> {
         &self,
         mailbox: &Mailbox<P, E, V>,
         planes: Planes<Sn, R>,
-    ) -> Result<(Planes<Sn, Gate<R, E, V>, R>, Preflight<P, ResolverKey>), Error> {
+    ) -> Result<RefreshInputs<Sn, R, E, V>, Error> {
         let public = self.public_for(mailbox)?;
         let cfg = self.codec_config();
         let sizes = cfg

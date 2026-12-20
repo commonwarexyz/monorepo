@@ -112,7 +112,7 @@ impl<
     }
 
     #[commonware_macros::stability(ALPHA)]
-    pub(crate) fn term_length(&self) -> crate::types::TermLength {
+    pub(crate) const fn term_length(&self) -> crate::types::TermLength {
         self.state.term_length()
     }
 
