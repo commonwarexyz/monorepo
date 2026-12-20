@@ -6,8 +6,9 @@
 //! the call, and every [`Blob::write_at`] with [`WriteOptions::SYNC`] hand its bytes to the
 //! wrapped blob unsynced, wait as long, and only then write them synced. An abort that lands
 //! inside a wait leaves those bytes unsynced, so the next open of the blob keeps or discards
-//! them whole (`FaultConfig::reopen_flush_rate`), and a runtime crash inside one finds the
-//! synced write's bytes in flight, as a crash during a real sync does.
+//! them whole (`FaultConfig::reopen_flush_rate`), unless a single-node tear cuts them first
+//! ([`crate::single_node_tear`]), and a runtime crash inside one finds the synced write's bytes
+//! in flight, as a crash during a real sync does.
 //! A [`Blob::start_sync`] returns at once and syncs in a task of its own after the same wait, so
 //! the caller runs on while the sync is in flight, and an abort of the task that owns the blob
 //! drops that sync unmade.
