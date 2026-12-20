@@ -43,6 +43,14 @@ pub(super) fn direct(file: &Shared) -> Option<&File> {
     crate::storage::open_direct(&file.direct, file)
 }
 
+/// A filesystem can reject direct I/O for a particular range even after the open succeeds.
+fn unsupported(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+    )
+}
+
 /// Return the superset of the `len` bytes at physical `offset` aligned to a blob page, as its
 /// offset, the number of bytes it starts before the range, and its length. `None` when that
 /// length overflows `usize`.
@@ -60,24 +68,39 @@ fn superset(offset: u64, len: usize) -> Option<(u64, usize, usize)> {
 /// blob page, and the allocation is returned narrowed to the range. A caller that retains the
 /// bytes retains the whole allocation.
 ///
-/// `None` when the range must be read buffered instead: its superset ends beyond the largest
-/// signed file offset or no allocation holds it, the blob has no direct descriptor, or a read
-/// fails, reads nothing, or ends short of the range at a length that is not a multiple of a
-/// blob page. A read that ends short at such a multiple continues from there.
-pub(super) fn read_direct(file: &Shared, offset: u64, len: usize) -> Option<IoBufMut> {
+/// Returns `Ok(None)` when direct I/O is unavailable, the aligned range cannot be
+/// represented or a short read cannot continue at a page boundary. Other read errors
+/// reach the caller.
+pub(super) fn read_direct(
+    file: &Shared,
+    offset: u64,
+    len: usize,
+) -> Result<Option<IoBufMut>, Error> {
+    // The aligned range can exceed the allocation or file limit even when the request fits.
     let block: usize = Widen::widen(BLOB_PAGE_SIZE);
-    let (aligned_offset, skip, aligned_len) = superset(offset, len)?;
+    let Some((aligned_offset, skip, aligned_len)) = superset(offset, len) else {
+        return Ok(None);
+    };
     let end = skip + len;
-    aligned_offset
+    if aligned_offset
         .checked_add(Widen::widen(aligned_len))
-        .filter(|superset_end| *superset_end <= i64::MAX as u64)?;
-    let direct = direct(file)?;
-    let mut buf = IoBufMut::try_with_alignment(aligned_len, NZUsize!(block))?;
+        .is_none_or(|superset_end| superset_end > i64::MAX as u64)
+    {
+        return Ok(None);
+    }
+    let Some(direct) = direct(file) else {
+        return Ok(None);
+    };
+    let Some(mut buf) = IoBufMut::try_with_alignment(aligned_len, NZUsize!(block)) else {
+        return Ok(None);
+    };
 
     // Only the kernel writes the allocation, and only the bytes it reported become readable.
     let mut filled = 0;
     while filled < end {
-        let position = libc::off_t::try_from(aligned_offset + Widen::widen(filled)).ok()?;
+        let Ok(position) = libc::off_t::try_from(aligned_offset + Widen::widen(filled)) else {
+            return Ok(None);
+        };
         // SAFETY: `filled < end <= aligned_len`, so the `aligned_len - filled` bytes at
         // `filled` lie within the allocation. This call owns the allocation, and nothing else
         // accesses it until the read returns.
@@ -90,22 +113,26 @@ pub(super) fn read_direct(file: &Shared, offset: u64, len: usize) -> Option<IoBu
             )
         };
         if n < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            return None;
+            if unsupported(&err) {
+                return Ok(None);
+            }
+            return Err(err.into());
         }
         let n = n as usize;
         filled += n;
         if filled < end && (n == 0 || !n.is_multiple_of(block)) {
-            return None;
+            return Ok(None);
         }
     }
 
     // SAFETY: the kernel initialized the first `filled >= end` bytes of the allocation.
     unsafe { buf.set_len(end) };
     buf.advance(skip);
-    Some(buf)
+    Ok(Some(buf))
 }
 
 /// Kernel ABI (`struct iocb`, little-endian layout).
@@ -134,6 +161,22 @@ struct IoEvent {
     obj: u64,
     res: i64,
     res2: i64,
+}
+
+impl IoEvent {
+    /// The aligned read can stop short of its superset and still cover the requested bytes.
+    fn covers(&self, end: usize) -> Result<bool, Error> {
+        if self.res >= 0 {
+            return Ok(self.res as usize >= end);
+        }
+
+        // A failed completion carries the negated errno in the event.
+        let err = std::io::Error::from_raw_os_error(-self.res as i32);
+        if err.kind() == std::io::ErrorKind::Interrupted || unsupported(&err) {
+            return Ok(false);
+        }
+        Err(err.into())
+    }
 }
 
 /// The `aio_lio_opcode` of a positioned read.
@@ -189,8 +232,9 @@ fn read_positioned(file: &Shared, read: &Read) -> Completion {
     Ok((read.index, buf.into()))
 }
 
-/// Submit every read in `reads` through `ctx`, delivering each one as it completes. A read
-/// the kernel rejects, fails, or completes short is served by [`read_positioned`] instead.
+/// Submit every read in `reads` through `ctx`, delivering each one as it completes.
+/// Short, interrupted and unsupported reads can use [`read_positioned`]. Other errors
+/// fail the submission.
 /// Returns `ctx` once every submitted read has completed. On error, dropping it waits for the
 /// reads still in flight.
 fn submit(
@@ -244,21 +288,14 @@ fn submit(
         })
         .collect();
 
-    // Each completion is delivered as it is reaped: a request the kernel completed in full
-    // is copied out of the slab, anything else is re-served by a positioned read.
+    // Deliver each completion as it is reaped. Only copy from a fully covered range.
     let ptrs: Vec<*mut Iocb> = iocbs.iter_mut().map(|iocb| iocb as *mut Iocb).collect();
     let deliver = |event: &IoEvent| -> Result<(), Error> {
         let i = event.data as usize;
         let read = &reads[i];
 
-        // A superset ending past the file completes short but still covers its range. A
-        // read that failed or stopped before the end of its range (for example, it was
-        // interrupted or capped at the most one read returns) is served by a positioned
-        // read, which fails only where read_at would.
         let (_, skip, start, _) = spans[i];
-        let item = if event.res < 0 || (event.res as usize) < skip + read.len {
-            read_positioned(file, read)?
-        } else {
+        let item = if event.covers(skip + read.len)? {
             // SAFETY: this completed request initialized the requested range, which
             // is disjoint from every other request's destination in the slab.
             let bytes = unsafe { std::slice::from_raw_parts(slab_ptr.add(start + skip), read.len) };
@@ -267,14 +304,15 @@ fn submit(
             #[cfg(test)]
             file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
             (read.index, buf.into())
+        } else {
+            read_positioned(file, read)?
         };
         let _ = tx.send(Ok(item));
         Ok(())
     };
 
-    // A failed submission accepted none of the requests passed to it. The first of them may
-    // be one the kernel rejects (for example, a superset ending beyond the largest signed
-    // file offset), so it is served here and the rest are submitted again.
+    // A failed submission accepted none of these requests. If the queue is full or the
+    // first range cannot use direct I/O, serve that range and submit the rest again.
     let mut events = vec![IoEvent::default(); n];
     let mut next = 0;
     let mut accepted = 0;
@@ -293,6 +331,13 @@ fn submit(
             )
         };
         if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.raw_os_error() != Some(libc::EAGAIN) && !unsupported(&err) {
+                return Err(err.into());
+            }
             let _ = tx.send(Ok(read_positioned(file, &reads[next])?));
             next += 1;
             continue;
@@ -367,6 +412,24 @@ fn read_positioned_each(
 
 /// Run one submission on the calling (blocking) thread.
 fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSender<Completion>) {
+    // A lone read has the blocking thread to itself and can return its aligned
+    // buffer directly. Keep small results from retaining a whole page.
+    if let [read] = reads.as_slice()
+        && read.len >= Widen::widen(BLOB_PAGE_SIZE)
+    {
+        let item = match read_direct(file, read.offset, read.len) {
+            Ok(Some(buf)) => {
+                #[cfg(test)]
+                file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
+                Ok((read.index, buf.into()))
+            }
+            Ok(None) => read_positioned(file, read),
+            Err(err) => Err(err),
+        };
+        let _ = tx.send(item);
+        return;
+    }
+
     // Without a direct descriptor (the filesystem rejects direct I/O, or a transient open
     // failure) or a context (for example, the kernel's request limit is exhausted), the
     // submission is served by one buffered positioned read per range, each on its own
@@ -389,8 +452,9 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
 /// it completes. Offsets are relative to `data_offset`. Without an error every range is
 /// yielded exactly once, and an error ends the stream.
 ///
-/// Every [NR_EVENTS] reads run on one blocking task through one AIO context, so the device
-/// sees them all at once and no thread blocks per read. The reads use direct I/O on every
+/// Each blocking task submits up to [NR_EVENTS] reads through one AIO context, so the device
+/// sees them all at once. A lone range of at least a page can use [read_direct] on that
+/// thread and keep the aligned allocation. The reads use direct I/O on every
 /// Linux kernel, so they do not read data the OS page cache holds. Their concurrency assumes
 /// filesystem-native direct I/O (such as ext4 or XFS): a filesystem that serves direct I/O
 /// through a buffered fallback stays correct but completes each submission's reads one at a
@@ -476,6 +540,30 @@ mod tests {
         storage.remove("partition", None).await.unwrap();
         drop(storage);
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn completion_preserves_read_errors() {
+        let covers = |res| {
+            IoEvent {
+                res,
+                ..IoEvent::default()
+            }
+            .covers(100)
+        };
+
+        // Only the requested bytes have to fit, even if the aligned read was longer.
+        assert!(covers(100).unwrap());
+        assert!(!covers(99).unwrap());
+
+        // An unsupported or interrupted read can be served again. A disk error is final.
+        for code in [libc::EINVAL, libc::EOPNOTSUPP, libc::ENOSYS, libc::EINTR] {
+            assert!(!covers(-i64::from(code)).unwrap());
+        }
+        assert!(matches!(
+            covers(-i64::from(libc::EIO)),
+            Err(Error::Io(err)) if err.raw_os_error() == Some(libc::EIO)
+        ));
     }
 
     #[tokio::test]
@@ -761,7 +849,7 @@ mod tests {
         let served = |blob: &Blob, offset: u64, len: usize| {
             let attempts = if cfg!(miri) { 64 } else { 1 };
             (0..attempts)
-                .find_map(|_| read_direct(&blob.shared, offset, len))
+                .find_map(|_| read_direct(&blob.shared, offset, len).unwrap())
                 .expect("the file must serve the range")
         };
 
@@ -785,14 +873,22 @@ mod tests {
             (0, usize::MAX - 10),
             (i64::MAX as u64 - 10, 1),
         ] {
-            assert!(read_direct(&unaligned.shared, offset, len).is_none());
+            assert!(
+                read_direct(&unaligned.shared, offset, len)
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         // A file ending at a block boundary ends a longer read short there, and continuing reads
         // nothing, so that range is left to a buffered read. A range whose superset ends at the
         // file's end is served.
         let aligned = open(b"aligned", 2 * block);
-        assert!(read_direct(&aligned.shared, 100, 2 * block).is_none());
+        assert!(
+            read_direct(&aligned.shared, 100, 2 * block)
+                .unwrap()
+                .is_none()
+        );
         let buf = served(&aligned, 100, block);
         assert_eq!(buf.as_ref(), &data[100..100 + block]);
 
