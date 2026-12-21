@@ -100,7 +100,7 @@ impl<N: Array, E: Clock> State<N, E> {
                 filter_rate_limited(unique(peers).iter(), &mut self.rate_limit)
             }
             recipients @ (Recipients::All | Recipients::AllBut(_)) => {
-                // Prune when the version differs from the last read
+                // Prune refilled entries on list changes even below the size threshold
                 let (version, peers) = self.peers.get();
                 if version != self.peers_version {
                     self.peers_version = version;
@@ -291,13 +291,11 @@ where
     C: Clock,
 {
     let mut allowed = Vec::new();
-    let mut max_retry: Option<SystemTime> = None;
+    let mut max_retry = None;
     for peer in peers {
         match rate_limit.peek_key(peer) {
             Ok(()) => allowed.push(peer.clone()),
-            Err(retry) => {
-                max_retry = Some(max_retry.map_or(retry, |current| cmp::max(current, retry)));
-            }
+            Err(retry) => max_retry = cmp::max(max_retry, Some(retry)),
         }
     }
     (allowed, max_retry)

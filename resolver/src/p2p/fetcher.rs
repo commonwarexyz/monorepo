@@ -171,8 +171,7 @@ pub struct Config<N: Array> {
     /// Maximum wait for a response.
     pub fetch_timeout: NonZeroDuration,
 
-    /// Delay before retrying an unresolved fetch. The retry deadline after a failed submission
-    /// uses the longer of this delay and [`MIN_FAILED_SUBMISSION_DELAY`].
+    /// Delay before retrying an unresolved fetch.
     pub retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages.
@@ -250,8 +249,7 @@ where
     /// the targets or the peers resets it to [Waiter::Ready].
     waiter: Waiter,
 
-    /// Delay before retrying an unresolved fetch. The retry deadline after a failed submission
-    /// uses the longer of this delay and [`MIN_FAILED_SUBMISSION_DELAY`].
+    /// Delay before retrying an unresolved fetch.
     retry_delay: Duration,
 
     /// Whether requests are sent with priority over other network messages
@@ -823,56 +821,20 @@ mod tests {
         time::Duration,
     };
 
-    // Submits a message through `sender` without rate limiting and maps its feedback to the result
-    // of a send
-    fn submit<S: UnlimitedSender>(
-        sender: &mut S,
-        recipients: Recipients<S::Name>,
-        message: impl Into<IoBufs> + Send,
-        priority: bool,
-    ) -> Result<Vec<S::Name>, SendError> {
-        let peers = match &recipients {
-            Recipients::All | Recipients::AllBut(_) => Vec::new(),
-            Recipients::Some(peers) => peers.clone(),
-            Recipients::One(peer) => vec![peer.clone()],
-        };
-        match sender.send(recipients, message, priority) {
-            Unreliable::Outcome(Feedback::Ok | Feedback::Backoff) => Ok(peers),
-            Unreliable::Outcome(Feedback::Closed) => Err(SendError::Closed),
-            Unreliable::Rejected => Err(SendError::Rejected),
-        }
-    }
-
-    #[derive(Default, Clone, Debug)]
-    struct FailMockSenderInner;
-
-    impl UnlimitedSender for FailMockSenderInner {
-        type Name = PublicKey;
-
-        fn send(
-            &mut self,
-            _recipients: Recipients<Self::Name>,
-            _message: impl Into<IoBufs> + Send,
-            _priority: bool,
-        ) -> Unreliable<Feedback> {
-            Unreliable::Rejected
-        }
-    }
-
     // Mock sender that fails
     #[derive(Default, Clone, Debug)]
-    struct FailMockSender(FailMockSenderInner);
+    struct FailMockSender;
 
     impl Sender for FailMockSender {
         type Name = PublicKey;
 
         fn try_send(
             &mut self,
-            recipients: Recipients<Self::Name>,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
+            _recipients: Recipients<Self::Name>,
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
         ) -> Result<Vec<Self::Name>, SendError> {
-            submit(&mut self.0, recipients, message, priority)
+            Err(SendError::Rejected)
         }
     }
 
@@ -898,7 +860,7 @@ mod tests {
 
     // Mock sender that succeeds
     #[derive(Default, Clone, Debug)]
-    struct SuccessMockSender(SuccessMockSenderInner);
+    struct SuccessMockSender;
 
     impl Sender for SuccessMockSender {
         type Name = PublicKey;
@@ -906,10 +868,13 @@ mod tests {
         fn try_send(
             &mut self,
             recipients: Recipients<Self::Name>,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
+            _message: impl Into<IoBufs> + Send,
+            _priority: bool,
         ) -> Result<Vec<Self::Name>, SendError> {
-            submit(&mut self.0, recipients, message, priority)
+            match recipients {
+                Recipients::One(peer) => Ok(vec![peer]),
+                _ => unimplemented!(),
+            }
         }
     }
 
@@ -1423,7 +1388,7 @@ mod tests {
                         let initial = peer_weight(&fetcher, &peer);
                         let key = MockKey(1);
                         fetcher.add_ready(key.clone());
-                        let mut sender = WrappedSender::new(SuccessMockSender::default());
+                        let mut sender = WrappedSender::new(SuccessMockSender);
                         let (id, _) = send_next(&mut fetcher, &mut sender);
 
                         // Missing replies end the wait when they arrive. Silence lasts until expiry.
@@ -1482,7 +1447,7 @@ mod tests {
                 let key = MockKey(1);
                 fetcher.add_targets(key.clone(), [fast.clone()]);
                 fetcher.add_ready(key.clone());
-                let mut sender = WrappedSender::new(SuccessMockSender::default());
+                let mut sender = WrappedSender::new(SuccessMockSender);
                 let (id, peer) = send_next(&mut fetcher, &mut sender);
                 assert_eq!(peer, fast);
                 let elapsed = if timeout {
@@ -1571,7 +1536,7 @@ mod tests {
             let retained = peer_weight(&fetcher, &mid);
 
             // Send `low` a request that stays outstanding after it departs.
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
             fetcher.add_targets(MockKey(1), [low.clone()]);
             fetcher.add_ready(MockKey(1));
             let (id, peer) = send_next(&mut fetcher, &mut sender);
@@ -1758,7 +1723,7 @@ mod tests {
             let mut fetcher = create_test_fetcher(context.child("fetcher"));
             let peer = PrivateKey::from_seed(1).public_key();
             fetcher.reconcile(&[peer]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // Queue three retries out of key order, then wait until they are due.
             for key in [3, 1, 2] {
@@ -1783,7 +1748,7 @@ mod tests {
         Runner::default().start(|context| async move {
             let mut fetcher = create_test_fetcher(context.child("fetcher"));
             fetcher.reconcile(&[PrivateKey::from_seed(1).public_key()]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // Key 1 is a due retry
             fetcher.add_retry(MockKey(1));
@@ -1820,7 +1785,7 @@ mod tests {
             let mut fetcher: Fetcher<_, _, MockKey> =
                 Fetcher::new(context.child("fetcher"), config);
             fetcher.reconcile(&[public_key, other_public_key]);
-            let mut sender = WrappedSender::new(FailMockSender::default());
+            let mut sender = WrappedSender::new(FailMockSender);
 
             // Rejected sends leave the key pending and arm a retry deadline, even if
             // another fetch call immediately tries to send it again.
@@ -1865,7 +1830,7 @@ mod tests {
             let mut fetcher: Fetcher<_, _, MockKey> =
                 Fetcher::new(context.child("fetcher"), config);
             fetcher.reconcile(&[public_key, peer1.clone()]);
-            let mut sender = WrappedSender::new(FailMockSender::default());
+            let mut sender = WrappedSender::new(FailMockSender);
 
             // Block the peer we'll use as target, so fetch has no eligible participants
             fetcher.set_blocked([blocked_peer.clone()]);
@@ -1915,7 +1880,7 @@ mod tests {
             let mut fetcher: Fetcher<_, _, MockKey> =
                 Fetcher::new(context.child("fetcher"), config);
             fetcher.reconcile(&[public_key, peer]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // Key 1 cannot find its target and parks the fetcher.
             fetcher.add_targets(MockKey(1), [missing_peer]);
@@ -1941,7 +1906,7 @@ mod tests {
         let runner = Runner::default();
         runner.start(|context| async move {
             let (mut fetcher, peer) = create_unservable_fetcher(&context);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // Key 2 can be sent even though key 1 has no available target.
             fetcher.add_ready(MockKey(2));
@@ -1983,7 +1948,7 @@ mod tests {
                 add_test_active(&mut fetcher, 0, MockKey(2));
 
                 if fetch_first {
-                    let mut sender = WrappedSender::new(SuccessMockSender::default());
+                    let mut sender = WrappedSender::new(SuccessMockSender);
                     fetcher.fetch(&mut sender);
                     assert!(matches!(fetcher.waiter, Waiter::Parked));
                 }
@@ -1997,7 +1962,7 @@ mod tests {
                 fetcher.add_retry(key);
 
                 // Key 1 is due now, but key 2 cannot be retried until its own deadline.
-                let mut sender = WrappedSender::new(SuccessMockSender::default());
+                let mut sender = WrappedSender::new(SuccessMockSender);
                 fetcher.fetch(&mut sender);
                 assert_eq!(fetcher.len_active(), 0);
                 assert!(fetcher.pending.contains(&MockKey(2)));
@@ -2076,7 +2041,7 @@ mod tests {
         let runner = Runner::default();
         runner.start(|context| async move {
             let (mut fetcher, peer) = create_unservable_fetcher(&context);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             fetcher.fetch(&mut sender);
             assert!(matches!(fetcher.waiter, Waiter::Parked));
@@ -2095,7 +2060,7 @@ mod tests {
         let runner = Runner::default();
         runner.start(|context| async move {
             let (mut fetcher, _) = create_unservable_fetcher(&context);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             fetcher.fetch(&mut sender);
             assert!(matches!(fetcher.waiter, Waiter::Parked));
@@ -2398,7 +2363,7 @@ mod tests {
             let peer2 = PrivateKey::from_seed(2).public_key();
             let peer3 = PrivateKey::from_seed(3).public_key();
             fetcher.reconcile(&[public_key, peer1.clone(), peer2.clone(), peer3]);
-            let mut sender = WrappedSender::new(FailMockSender::default());
+            let mut sender = WrappedSender::new(FailMockSender);
 
             // Synchronous send failures leave the key pending with both targets intact.
             fetcher.add_targets(MockKey(2), [peer1, peer2]);
@@ -2419,7 +2384,7 @@ mod tests {
             let peer1 = PrivateKey::from_seed(1).public_key();
             let peer2 = PrivateKey::from_seed(2).public_key();
             fetcher.reconcile(&[public_key, peer1.clone(), peer2.clone()]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // The timeout path keeps both targets for later retries.
             fetcher.add_targets(MockKey(1), [peer1.clone(), peer2.clone()]);
@@ -2474,7 +2439,7 @@ mod tests {
             fetcher.add_ready(MockKey(1));
 
             // Fetch should wait for targets and not fall back to any peer
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
             fetcher.fetch(&mut sender);
 
             // Targets should still exist (no fallback cleared them)
@@ -2765,7 +2730,7 @@ mod tests {
                     // A dominant score makes the first peer the expected initial choice.
                     fetcher.record_response(&peers[0], Duration::from_nanos(1), 1024);
                     fetcher.add_ready(key.clone());
-                    let mut sender = WrappedSender::new(SuccessMockSender::default());
+                    let mut sender = WrappedSender::new(SuccessMockSender);
                     let (id, peer) = send_next(&mut fetcher, &mut sender);
                     assert_eq!(peer, peers[0]);
 
@@ -2809,7 +2774,7 @@ mod tests {
             // An eligible non-target exposes any accidental widening after a timeout.
             fetcher.reconcile(&[target.clone(), other]);
             fetcher.add_targets(MockKey(1), [target.clone()]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
             fetcher.add_ready(MockKey(1));
 
             // Each timeout must lead back to the sole target, with no fallback peer.
@@ -2837,7 +2802,7 @@ mod tests {
                 .map(|seed| PrivateKey::from_seed(seed).public_key())
                 .collect();
             fetcher.reconcile(&peers);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
 
             // A missing-data reply from the first target gives the key a retry count of one.
             let key = MockKey(1);
@@ -2952,7 +2917,7 @@ mod tests {
 
             // Completed requests release temporary exclusions and reuse the roster for
             // subsequent keys.
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
             for key in 3..8 {
                 fetcher.add_ready(MockKey(key));
                 let (id, peer) = send_next(&mut fetcher, &mut sender);
@@ -2998,7 +2963,7 @@ mod tests {
             // that response must leave the surviving peer's score unchanged.
             fetcher.record_response(&peers[2], Duration::from_millis(10), 1024);
             let surviving_weight = peer_weight(&fetcher, &peers[2]);
-            let mut sender = WrappedSender::new(SuccessMockSender::default());
+            let mut sender = WrappedSender::new(SuccessMockSender);
             fetcher.add_ready(MockKey(1));
             let (id, peer) = send_next(&mut fetcher, &mut sender);
             fetcher.reconcile(&[peers[2].clone()]);
@@ -3046,7 +3011,7 @@ mod tests {
                 // Follow targeted retries, then widen to the shared index while preserving
                 // the retry count. Both selection paths must remain reproducible.
                 fetcher.add_ready(MockKey(1));
-                let mut sender = WrappedSender::new(SuccessMockSender::default());
+                let mut sender = WrappedSender::new(SuccessMockSender);
                 let mut selected = Vec::new();
                 for round in 0..10 {
                     if round == 4 {
@@ -3149,15 +3114,15 @@ mod tests {
     #[derive(Clone, Debug)]
     struct RecordingSender(Arc<RwLock<SendState>>);
 
-    impl UnlimitedSender for RecordingSender {
+    impl Sender for RecordingSender {
         type Name = PublicKey;
 
-        fn send(
+        fn try_send(
             &mut self,
             recipients: Recipients<Self::Name>,
             message: impl Into<IoBufs> + Send,
             _priority: bool,
-        ) -> Unreliable<Feedback> {
+        ) -> Result<Vec<Self::Name>, SendError> {
             let Recipients::One(peer) = recipients else {
                 unreachable!()
             };
@@ -3171,25 +3136,12 @@ mod tests {
             let mut state = self.0.write();
             state.attempts.push((key, peer.clone()));
             if state.ready.contains(&peer) {
-                Unreliable::new(Feedback::Ok)
+                Ok(vec![peer])
             } else if state.closed {
-                Unreliable::new(Feedback::Closed)
+                Err(SendError::Closed)
             } else {
-                Unreliable::Rejected
+                Err(SendError::Rejected)
             }
-        }
-    }
-
-    impl Sender for RecordingSender {
-        type Name = PublicKey;
-
-        fn try_send(
-            &mut self,
-            recipients: Recipients<Self::Name>,
-            message: impl Into<IoBufs> + Send,
-            priority: bool,
-        ) -> Result<Vec<Self::Name>, SendError> {
-            submit(self, recipients, message, priority)
         }
     }
 

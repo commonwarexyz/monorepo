@@ -115,6 +115,8 @@ impl<E: Spawner + Metrics, N: Array> Actor<E, N> {
                     let first = relays.is_empty();
                     let position = relays.partition_point(|(ready, _)| *ready < id);
                     relays.insert(position, (id, relay));
+
+                    // Publish before replying so applications can broadcast back to the peer.
                     if first {
                         peers.set(self.connections.keys().cloned().collect());
                     }

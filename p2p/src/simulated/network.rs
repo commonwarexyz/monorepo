@@ -77,8 +77,11 @@ pub enum SplitOrigin {
 }
 
 /// Selects which of the requested peers receive a message from a [SplitOrigin].
-/// The sender ignores peers outside the request and peers over quota. Returning `None` rejects the
-/// send before the quota check.
+///
+/// The forwarder sees every send attempt before the quota check. The sender ignores peers outside
+/// the request and peers over quota. Returning `None` drops all deliveries without spending quota.
+/// The sender still returns [`SendError::Limited`] if the request is nonempty and every peer is
+/// over quota. Otherwise, it returns [`SendError::Rejected`] for `None`.
 pub trait SplitForwarder<N: Array>:
     Fn(SplitOrigin, &Recipients<N>, &IoBuf) -> Option<Recipients<N>> + Send + Sync + Clone + 'static
 {
@@ -1017,9 +1020,9 @@ impl<N: Array, E: Clock> Sender<N, E> {
 
     /// Split this [Sender] into a [SplitOrigin::Primary] and [SplitOrigin::Secondary] sender.
     ///
-    /// Both halves share quota. An accepted send charges and returns every requested peer
-    /// with quota, even if the forwarder drops some deliveries. If the forwarder drops them
-    /// all, the sender rejects the message without charging anyone.
+    /// Both halves share quota. The forwarder simulates network loss. On an accepted send,
+    /// the sender charges and returns every requested peer with quota, even if the forwarder
+    /// drops some deliveries. If no deliveries remain, the send fails without spending quota.
     pub fn split_with<F: SplitForwarder<N>>(
         self,
         forwarder: F,
@@ -1097,9 +1100,8 @@ impl<N: Array, E: Clock, F: SplitForwarder<N>> crate::Sender for SplitSender<N, 
         let message = message.into().coalesce();
 
         // Determine the set of recipients that will receive the message
-        let Some(selected) = (self.forwarder)(self.replica, &recipients, &message) else {
-            return Err(SendError::Rejected);
-        };
+        let selected = (self.forwarder)(self.replica, &recipients, &message)
+            .unwrap_or(Recipients::Some(Vec::new()));
 
         // The forwarder only drops deliveries. Sending to `selected` directly could add
         // unrequested peers and would check and charge `selected` instead of `recipients`.
@@ -2056,14 +2058,11 @@ mod tests {
             assert_eq!(sender, twin);
             assert_eq!(payload, b"forwarded");
 
-            // The secondary sees both charges
+            // The secondary gets `Limited` for both peers even though its forwarder returns `None`
             for peer in [peer_a, peer_b] {
-                assert!(
-                    twin_secondary_sender
-                        .inner
-                        .available(Recipients::One(peer))
-                        .is_err()
-                );
+                let result =
+                    twin_secondary_sender.try_send(Recipients::One(peer), b"limited", false);
+                assert!(matches!(result, Err(SendError::Limited(_))));
             }
             context.sleep(Duration::from_millis(100)).await;
             assert!(peer_a_recv.recv().now_or_never().is_none());

@@ -150,7 +150,7 @@ stability_scope!(BETA {
         ) -> Unreliable<Feedback>;
     }
 
-    /// Error returned when [`Sender::try_send`] does not submit a message.
+    /// Error returned by [`Sender::try_send`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
     pub enum SendError {
         /// The submission has at least one recipient and all are over quota. The time is the
