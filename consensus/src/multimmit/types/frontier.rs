@@ -77,6 +77,7 @@ impl<D: Digest> Frontier<D> {
     }
 
     /// Checks two borrowed frontiers without allocating owned copies.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn validate_monotone(
         base: &[BlockRef<D>],
         target: &[BlockRef<D>],

@@ -64,14 +64,15 @@ impl<S: Simd> Operation<S> for DiffMaskOp<'_> {
 
 /// Counts how many entries in `values[..len]` satisfy `values[i] >= threshold`.
 ///
-/// Unused lanes `len..64` must be zeroed (or `threshold > 0`); the returned mask is masked to
-/// `len` so `threshold == 0` also produces the exact count.
+/// The rank calculation runs only in the native consensus engine.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 struct CountGeOp<'a> {
     values: &'a [u8; LANE_WIDTH],
     len: usize,
     threshold: u8,
 }
 
+#[cfg(any(test, not(target_arch = "wasm32")))]
 impl<S: Simd> Operation<S> for CountGeOp<'_> {
     type Output = usize;
 
@@ -164,6 +165,7 @@ pub(crate) fn differing_position_mask(positions: &[Position], tips: &[u32]) -> O
 
 /// Finds the highest position `p in 0..=max_pos` supported by at least `rank` voters in
 /// `positions[..count]` using SIMD binary search over unsigned byte lanes.
+#[cfg(any(test, not(target_arch = "wasm32")))]
 pub(crate) fn rank_position_u8(
     positions: &[u8; LANE_WIDTH],
     count: usize,
