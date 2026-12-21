@@ -1,14 +1,14 @@
 //! Peer-visible resolver keys and the responses that answer them.
 //!
-//! A key names only the object requested; every response is authenticated by the requester
-//! against the key before anything is stored:
+//! A key names only the object requested. The requester authenticates every response against its
+//! key before storing anything:
 //!
 //! - [`Key::Blocks`]: complete blocks, newest first, starting at the exact head and following
 //!   parent links. Each decoded block's body matches its header, and each header's digest is the
 //!   reference that names it.
 //! - [`Key::Records`]: tip-history records, newest first, starting at the record whose commitment
-//!   is `before` and following parent links, or [`Records::Pruned`] when the server no longer
-//!   retains that part of the history.
+//!   is `before` and following parent links, or [`Records::Pruned`] when the server has pruned
+//!   that part of the history.
 //! - [`Key::Proofs`]: an L-QC with the history record its leader commits to. The requester
 //!   verifies the certificate before using it.
 //! - [`Key::Lqc`]: the L-QC with exactly that identifier.
@@ -24,6 +24,7 @@ use commonware_utils::Span;
 use core::{fmt, num::NonZeroU16};
 use std::sync::Arc;
 
+// Wire tags of the [`Key`] variants.
 const BLOCKS: u8 = 0;
 const RECORDS: u8 = 1;
 const PROOFS: u8 = 2;
@@ -50,8 +51,9 @@ pub enum Key<D: Digest> {
         /// Commitment of the newest record requested.
         before: D,
     },
-    /// An L-QC with its leader's history record: the server's strongest, or with `after`, the
-    /// nearest later one. A server that pruned the starting point returns its newest proof.
+    /// A durable L-QC and its leader's history record. The server chooses the highest view at
+    /// the latest connected record with a proof, or the nearest such record after `after`.
+    /// If `after` is unknown, only a server with a floor can answer with its latest proof.
     Proofs {
         /// The last history known to the requester.
         after: Option<D>,
@@ -147,7 +149,8 @@ where
         Ok(match u.int_in_range(0..=3u8)? {
             BLOCKS => Self::Blocks {
                 head: u.arbitrary()?,
-                len: NonZeroU16::new(u.int_in_range(1..=MAX_BLOCKS)?).expect("nonzero"),
+                len: NonZeroU16::new(u.int_in_range(1..=MAX_BLOCKS)?)
+                    .expect("block count must be nonzero"),
             },
             RECORDS => Self::Records {
                 before: u.arbitrary()?,
@@ -209,7 +212,7 @@ pub(crate) fn decode_blocks<H: Hasher, B: Body<H>>(
 pub(crate) enum Records<D: Digest> {
     /// Records newest first.
     Records(Vec<Arc<TipRecord<D>>>),
-    /// The server no longer retains the requested part of the history.
+    /// The server has pruned the requested part of the history.
     Pruned,
 }
 
@@ -318,7 +321,7 @@ pub(crate) fn encode(value: &impl commonware_codec::Encode) -> Bytes {
     value.encode()
 }
 
-/// Malformed-response campaign over every marshal request and response, the body of the
+/// Decodes arbitrary bytes as every marshal request and response. This is the body of the
 /// `fuzz_marshal_wire` target.
 #[cfg(any(test, feature = "mocks"))]
 pub(crate) mod fuzz {
@@ -384,7 +387,7 @@ pub(crate) mod fuzz {
         roundtrip::<Records<D>>(input, &config);
         roundtrip::<Proof<FnDsa, D>>(input, &config);
         if let Ok(Records::Records(records)) = Records::<D>::decode_cfg(Copying(input), &config) {
-            // A walk asks for the newest record's commitment; records that do not chain from it
+            // A walk asks for the newest record's commitment. Records that do not chain from it
             // are rejected, and accepted ones keep their linkage.
             let before = records[0].commitment::<Sha256>();
             if let Some(authenticated) = authenticate_records::<Sha256>(records, before) {
@@ -397,8 +400,9 @@ pub(crate) mod fuzz {
         linked_ranges(input, &config);
     }
 
-    // Preserve a trusted head across mutations. Re-deriving it from the response
-    // would silently accept a different, internally consistent fork.
+    /// Builds a linked range of blocks and records, then checks that substituting one entry
+    /// fails authentication. The trusted head stays fixed across the substitution, since
+    /// re-deriving it from the response would accept a different, internally consistent fork.
     fn linked_ranges(input: &[u8], config: &CodecConfig) {
         let mut schedule = ByteSchedule::cycling(input);
         let count = 2 + schedule.index() % 6;
@@ -465,7 +469,8 @@ pub(crate) mod fuzz {
         let head = first.reference();
         let lens = [count, usize::from(MAX_BLOCKS)];
         for len in lens {
-            let len = NonZeroU16::new(len as u16).expect("lengths are positive and bounded");
+            let len = NonZeroU16::new(len as u16)
+                .expect("lengths must be positive and at most MAX_BLOCKS");
             let Some(blocks) =
                 decode_blocks::<Sha256, Body>(Bytes::copy_from_slice(input), head, len, &())
             else {
@@ -515,6 +520,7 @@ pub(crate) mod fuzz {
                     .collect();
                 Arc::new(TipRecord::at_tips(Sha256::hash(&[&[seed]]), tips).unwrap())
             };
+
             // Both records decode, but the second is not the first's parent.
             let input = Records::Records(vec![record(1), record(2)]).encode();
             let config = CodecConfig::new(6, 2, PathLimits::new(2, 1)).unwrap();
@@ -611,7 +617,8 @@ mod tests {
             decode_blocks::<Sha256, TestBody>(encoded.clone(), head, len, &()),
             Some(newest_first.clone())
         );
-        // A prefix is accepted; more blocks than requested are not.
+
+        // A prefix is accepted, but more blocks than requested are not.
         let prefix = encode_blocks::<Sha256, TestBody>(&newest_first[..2]);
         assert_eq!(
             decode_blocks::<Sha256, TestBody>(prefix, head, len, &()).map(|b| b.len()),
@@ -626,7 +633,8 @@ mod tests {
             )
             .is_none()
         );
-        // Another head, a gap, or trailing bytes are rejected.
+
+        // Another head, a gap, trailing bytes, or no blocks at all are rejected.
         assert!(
             decode_blocks::<Sha256, TestBody>(
                 encoded.clone(),
@@ -682,6 +690,7 @@ mod tests {
         let authenticated = authenticate_records::<Sha256>(records.clone(), parent).unwrap();
         assert_eq!(authenticated.len(), 3);
         assert_eq!(authenticated[0].0, parent);
+
         // Any other starting commitment, or a gap, is rejected.
         assert!(authenticate_records::<Sha256>(records.clone(), records[1].parent()).is_none());
         assert!(

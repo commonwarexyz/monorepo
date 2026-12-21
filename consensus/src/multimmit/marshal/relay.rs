@@ -27,8 +27,8 @@ pub(super) struct Staged<H: Hasher, B: Body<H>> {
 }
 
 impl<H: Hasher, B: Body<H>> Staged<H, B> {
-    /// Creates an empty set that keeps the `retention` most recently staged blocks of this node,
-    /// whose producer chain is `chain`.
+    /// Creates an empty set that keeps this node's `retention` most recently staged blocks.
+    /// `chain` is this node's producer chain, if it has one.
     pub(super) fn new(retention: NonZeroUsize, chain: Option<ChainId>) -> Self {
         Self {
             blocks: HashMap::with_capacity(retention.get()),
@@ -40,8 +40,8 @@ impl<H: Hasher, B: Body<H>> Staged<H, B> {
 
     /// Keeps a subscribed `block` when it belongs to this node's producer chain.
     ///
-    /// After a restart, this node's own blocks come back through subscriptions rather than
-    /// staging, and consensus may still ask the relay to publish them.
+    /// After a restart, subscriptions restore locally produced blocks that consensus may
+    /// still ask the relay to publish.
     pub(super) fn remember(&mut self, block: Arc<TransactionBlock<H, B>>) {
         if Some(block.reference().chain()) == self.chain {
             self.insert(block);
@@ -59,7 +59,7 @@ impl<H: Hasher, B: Body<H>> Staged<H, B> {
             let evicted = self
                 .order
                 .pop_front()
-                .expect("order exceeds a non-zero bound");
+                .expect("order must be nonempty once it exceeds its bound");
             self.blocks.remove(&evicted);
         }
     }
@@ -144,11 +144,13 @@ mod tests {
             |block: &Arc<TransactionBlock<Sha256, EmptyBlock<Sha256>>>| block.reference().digest();
         staged.insert(Arc::clone(&first));
         staged.insert(Arc::clone(&second));
+
         // Restaging a retained block does not refresh or duplicate it.
         staged.insert(Arc::clone(&first));
         assert_eq!(staged.get(&digest(&first)), Some(Arc::clone(&first)));
         assert_eq!(staged.get(&digest(&second)), Some(Arc::clone(&second)));
 
+        // A third block evicts the oldest.
         staged.insert(Arc::clone(&third));
         assert_eq!(staged.get(&digest(&first)), None);
         assert_eq!(staged.get(&digest(&second)), Some(second));
@@ -165,6 +167,7 @@ mod tests {
             Some(Arc::clone(&local))
         );
 
+        // A node with no producer chain, or with another chain, drops the subscribed block.
         let mut validator = Staged::new(NonZeroUsize::new(4).unwrap(), None);
         validator.remember(Arc::clone(&local));
         assert_eq!(validator.get(&local.reference().digest()), None);

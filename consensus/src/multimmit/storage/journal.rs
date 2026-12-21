@@ -2,15 +2,19 @@
 //!
 //! The journal stores exactly the machine's persistence barriers as plain codec items in a
 //! [`segmented::variable::Journal`](commonware_storage::journal::segmented::variable::Journal).
-//! Integrity is layered where it belongs: the paged buffer
-//! checksums every page, the segmented journal frames and repairs an incomplete tail, and recovery
-//! here validates every complete record and its cursor continuity against the checkpoint the
-//! [`SnapshotStore`] holds. A complete record that fails decoding or validation is corruption:
-//! it may contain an already externalized safety decision, so recovery must never discard it.
+//! Each layer owns one integrity check:
 //!
-//! Checkpoints do not enter the journal. A checkpoint rolls the journal to a fresh section
-//! and persists the machine snapshot in the [`SnapshotStore`]; once the snapshot is durable
-//! the older sections are pruned wholesale.
+//! - the paged buffer checksums every page,
+//! - the segmented journal frames records and repairs an incomplete tail, and
+//! - recovery here validates every complete record and its cursor continuity against the
+//!   checkpoint the [`SnapshotStore`] holds.
+//!
+//! A complete record that fails decoding or validation is corruption. It may contain an already
+//! externalized safety decision, so recovery must never discard it.
+//!
+//! Checkpoints live outside the journal. A checkpoint rolls the journal to a fresh section and
+//! persists the machine snapshot in the [`SnapshotStore`]. Once the snapshot is durable, the
+//! older sections are pruned whole.
 //!
 //! [`SnapshotStore`]: super::SnapshotStore
 
@@ -72,10 +76,9 @@ pub(crate) struct Config {
 impl Config {
     /// Sizes the journal in `partition` for `profile`'s machine.
     ///
-    /// A record holds one persistence barrier: at most the machine's batch event count, and at
-    /// most its batch byte cap. One indivisible event may exceed that cap, so the record bound
-    /// reserves framing above the larger of the cap and the largest event rather than multiplying
-    /// the largest event by the event count; the machine never constructs such a record.
+    /// A record holds one persistence barrier, with at most the machine's batch event count and
+    /// at most its batch byte cap. Only a lone indivisible event can exceed that cap, so the
+    /// record bound is the larger of the cap and the largest event, plus framing.
     pub(crate) fn from_profile<D: Digest>(
         profile: &Profile<D>,
         partition: String,
@@ -90,9 +93,9 @@ impl Config {
             epoch: profile.protocol().epoch(),
             event_codec,
             max_events_per_record: NonZeroUsize::new(MAX_BATCH_EVENTS)
-                .expect("machine batches contain at least one event"),
+                .expect("machine batches must admit at least one event"),
             max_record_bytes: NonZeroUsize::new(max_record_bytes)
-                .expect("record framing adds non-zero bytes"),
+                .expect("record framing must add non-zero bytes"),
             page_cache,
             write_buffer: WRITE_BUFFER,
             replay_buffer: REPLAY_BUFFER,
@@ -251,8 +254,8 @@ pub enum JournalError {
     /// A record exceeds the configured byte ceiling.
     #[error("safety journal record exceeds the byte limit")]
     ByteLimit,
-    /// A recovered record does not extend the validated prefix: earlier data is missing, or a
-    /// stale crash generation overlaps the tail.
+    /// A recovered record fails to extend the validated prefix, because earlier data is missing
+    /// or a stale crash generation overlaps the tail.
     #[error("safety journal is corrupt")]
     Corrupt,
 }
@@ -265,7 +268,7 @@ where
 {
     /// Opens the segmented journal and returns a reader over the suffix after `covered`.
     ///
-    /// `covered` is the cursor of the newest durable checkpoint; records at or below it are
+    /// `covered` is the cursor of the newest durable checkpoint. Records at or below it are
     /// skipped, and the first retained record must extend it exactly.
     pub(crate) async fn open(
         context: E,
@@ -328,7 +331,7 @@ where
 
     /// Appends the machine-issued barrier without starting a sync.
     ///
-    /// The barrier becomes durable when a later sync covers it; callers that release external
+    /// The barrier becomes durable when a later sync covers it. Callers that release external
     /// effects must sync first.
     pub(crate) async fn append_persist(
         self,
@@ -371,9 +374,9 @@ where
 
     /// Rolls the journal to a fresh section for the barriers after a checkpoint.
     ///
-    /// The caller persists the checkpoint's snapshot separately; once that snapshot is
-    /// durable, pruning before the rolled [`Self::section`] with [`Self::prune_before`]
-    /// discards every section before the roll.
+    /// The caller persists the checkpoint's snapshot separately. Once that snapshot is durable,
+    /// [`Self::prune_before`] with the rolled [`Self::section`] discards every section before
+    /// the roll.
     pub(crate) fn roll(self) -> Self {
         Self {
             section: self.section + 1,
@@ -389,7 +392,7 @@ where
 
     /// Prunes every whole section strictly below `section`, leaving the append section unchanged.
     ///
-    /// Sound only once a checkpoint covering all pruned events is durable.
+    /// The caller must first make durable a checkpoint that covers every pruned event.
     pub(crate) async fn prune_before(self, section: u64) -> Result<Self, JournalError> {
         let (journal, _) = self.journal.prune(section).await?;
         Ok(Self { journal, ..self })
@@ -428,17 +431,19 @@ where
             };
             let (section, _, _, record) = item?;
             self.section = section;
-            // A record from another epoch is a configuration error, not crash debris.
+
+            // A record from another epoch signals a configuration error and fails recovery.
             validate_events(&record, &self.config)?;
-            // Pruning lags the checkpoint, so records the checkpoint already covers may
-            // remain; they were validated when written and chain below the checkpoint.
+
+            // Pruning lags the checkpoint, so records the checkpoint already covers may remain.
+            // They were validated when written and chain below the checkpoint.
             if record.end_cursor() <= self.covered {
                 continue;
             }
-            // A record that does not extend the validated prefix is never tail debris, in any
-            // section: ancestry ahead of the prefix means earlier data is missing entirely, and
-            // ancestry behind it (not covered by the checkpoint) is a stale crash generation
-            // overlapping the tail.
+
+            // A record that fails to extend the validated prefix is corruption in every section.
+            // Ancestry ahead of the prefix means earlier data is missing, and ancestry behind it
+            // that the checkpoint does not cover is a stale crash generation overlapping the tail.
             if record.previous() != self.cursor {
                 warn!(
                     section,
@@ -457,7 +462,7 @@ where
     /// Finishes the replay and returns the live append-and-sync handle.
     ///
     /// Appends continue in the last section that held a record, or section zero when the journal
-    /// is empty. Physical tail repair is completed by the segmented journal before this handle is
+    /// is empty. The segmented journal completes physical tail repair before this handle is
     /// returned.
     pub(crate) fn finish(self) -> Result<SafetyJournal<E, S, D>, JournalError> {
         let journal = self.replay.finish()?;
@@ -702,6 +707,7 @@ mod tests {
             assert_eq!(journal.cursor, Cursor::new(2));
             drop(journal);
 
+            // Recovery replays both records in order and resumes at their end cursor.
             let mut recovery = TestJournal::open(context.child("recovery"), cfg, Cursor::zero())
                 .await
                 .unwrap();
@@ -724,9 +730,11 @@ mod tests {
             let first = job(epoch, 1, 0, 1);
             let (journal, _, sync) = journal.start_persist(&first).await.unwrap();
             sync.await.unwrap();
+
             // Re-persisting the identical barrier replays the completion without appending.
             let (journal, completion) = journal.append_persist(&first).await.unwrap();
             assert_eq!(completion.cursor(), Cursor::new(1));
+
             // A same-id barrier with different content is rejected.
             let forged = PersistJob::new(
                 BatchId::new(1),
@@ -815,6 +823,8 @@ mod tests {
             sync.await.unwrap();
             drop(journal);
 
+            // A checkpoint at cursor one leaves the second record, and one at cursor two leaves
+            // nothing.
             for covered in [1, 2] {
                 let mut recovery =
                     TestJournal::open(context.child("recovery"), cfg.clone(), Cursor::new(covered))
@@ -839,7 +849,8 @@ mod tests {
             let first = job(epoch, 1, 0, 1);
             let (journal, _, sync) = journal.start_persist(&first).await.unwrap();
             sync.await.unwrap();
-            // Checkpoint at cursor one: roll, then prune once the snapshot is durable.
+
+            // Checkpoint at cursor one by rolling, then prune once the snapshot is durable.
             let journal = journal.roll();
             let second = job(epoch, 2, 1, 1);
             let expected = JournalRecord::from_job(&second);
@@ -874,11 +885,13 @@ mod tests {
             assert_eq!(journal.section(), 1);
             let (journal, _, sync) = journal.start_persist(&job(epoch, 2, 1, 1)).await.unwrap();
             sync.await.unwrap();
+
             // A roll without a later record leaves no blob for the empty section.
             let journal = journal.roll();
             assert_eq!(journal.section(), 2);
             drop(journal);
 
+            // Appends resume in section one, the last section that holds a record.
             let mut recovery = TestJournal::open(context.child("recovery"), cfg, Cursor::zero())
                 .await
                 .unwrap();
@@ -905,6 +918,7 @@ mod tests {
             sync.await.unwrap();
             drop(journal);
 
+            // The first restart replays from section one and prunes section zero.
             let mut recovery =
                 TestJournal::open(context.child("first_recovery"), cfg.clone(), Cursor::new(1))
                     .await
@@ -923,7 +937,7 @@ mod tests {
             drop(journal);
 
             // A second crash must still recover the section-one prefix needed above the old
-            // checkpoint, even though section zero was compacted during the first restart.
+            // checkpoint, even though section zero was pruned during the first restart.
             let mut recovery =
                 TestJournal::open(context.child("second_recovery"), cfg, Cursor::new(1))
                     .await
@@ -979,8 +993,8 @@ mod tests {
             sync.await.unwrap();
             drop(raw);
 
-            // The complete first record remains readable, but recovery must reject the corrupt
-            // synced tail instead of silently rewinding it.
+            // The complete first record remains readable, and recovery then fails on the corrupt
+            // synced tail.
             let mut recovery = TestJournal::open(context.child("recovery"), cfg, Cursor::zero())
                 .await
                 .unwrap();
@@ -991,8 +1005,8 @@ mod tests {
 
     #[test]
     fn sealed_section_corruption_is_fatal() {
-        // Sections behind a roll were synced whole; an invalid record there is rot, not crash
-        // debris, and recovery must refuse rather than silently regress a checkpointed prefix.
+        // The journal syncs each section before rolling to the next. Truncating a sealed
+        // section on recovery could discard an acknowledged record.
         DeterministicRunner::default().start(|context| async move {
             let epoch = Epoch::new(9);
             let cfg = config("multimmit-sealed", epoch);
@@ -1008,11 +1022,14 @@ mod tests {
             sync.await.unwrap();
             drop(journal);
 
-            // Corrupt the sealed (first) section's record body.
+            // Corrupt the record body in the sealed first section.
             let partition = "multimmit-sealed";
             let mut blobs = context.scan(partition).await.unwrap();
             blobs.sort();
-            let name = blobs.first().expect("journal wrote two sections").clone();
+            let name = blobs
+                .first()
+                .expect("journal must have written two sections")
+                .clone();
             let (blob, _) = context.open(partition, &name).await.unwrap();
             let torn = UInt(expected.encode_size() as u32).encode_size() as u64 + 4;
             let byte = blob
@@ -1049,6 +1066,7 @@ mod tests {
             sync.await.unwrap();
             drop(journal);
 
+            // Reopening with another epoch reports the mismatch.
             let mut wrong = cfg;
             wrong.epoch = Epoch::new(10);
             let mut recovery = TestJournal::open(context.child("recovery"), wrong, Cursor::zero())

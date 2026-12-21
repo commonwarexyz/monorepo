@@ -1,7 +1,8 @@
-//! The ordered window between application dispatch and acknowledgement.
+//! The ordered window between dispatch to the application and its acknowledgement.
 //!
-//! Only the oldest waiter can advance the cut. A later handle may already
-//! have completed when it reaches the front. Metadata persists the cut separately.
+//! Acknowledgements advance the acknowledged cut in dispatch order, so only the oldest outstanding
+//! one can advance it. A later one may complete first and is applied once it reaches the front.
+//! The ledger persists the acknowledged cut in the progress record.
 
 use super::{
     Error, failed,
@@ -55,7 +56,7 @@ impl<D: Digest> DeliveryWindow<D> {
     }
 
     pub(super) fn block(&mut self, slot: Slot<D>) -> Exact {
-        self.delivered[slot.chain()] = slot.block.expect("dispatched positions are resolved");
+        self.delivered[slot.chain()] = slot.block.expect("a dispatched position must be resolved");
         self.push(Owed::Slot(slot))
     }
 
@@ -69,7 +70,9 @@ impl<D: Digest> DeliveryWindow<D> {
         ack
     }
 
-    /// Keeps the waiter in the queue until it completes, including across canceled selects.
+    /// Waits for the oldest outstanding acknowledgement and applies it to the acknowledged cut.
+    ///
+    /// The waiter stays queued until it completes, so a canceled select loses nothing.
     pub(super) async fn acknowledge(&mut self) -> Result<(), Error> {
         let Some((_, waiter)) = self.pending.front_mut() else {
             return pending().await;
@@ -78,12 +81,14 @@ impl<D: Digest> DeliveryWindow<D> {
         let (owed, _) = self
             .pending
             .pop_front()
-            .expect("the oldest acknowledgement is ready");
+            .expect("the oldest acknowledgement must still be queued");
         match owed {
             Owed::Slot(slot) => {
-                self.acked.emitted[slot.chain()] =
-                    slot.block.expect("acknowledged positions are resolved");
-                // Completing a record's opening leaves its boundary owed.
+                self.acked.emitted[slot.chain()] = slot
+                    .block
+                    .expect("an acknowledged position must be resolved");
+
+                // A position of a newer history leaves that record's boundary unacknowledged.
                 if self.acked.history != slot.history {
                     self.acked.history = slot.history;
                     self.acked.closed = false;
@@ -124,11 +129,15 @@ mod tests {
                 tips: [].into(),
                 through: 0,
             };
+
+            // Acknowledging the second boundary first frees no slot.
             let first = window.boundary(boundary(b"first"));
             let second = window.boundary(boundary(b"second"));
             second.acknowledge();
             assert!(futures::poll!(Box::pin(window.acknowledge())).is_pending());
             assert_eq!(window.outstanding(), 2);
+
+            // The first acknowledgement lets both apply, in order.
             first.acknowledge();
             window.acknowledge().await.unwrap();
             assert_eq!(window.acknowledged().history, boundary(b"first").record);

@@ -19,7 +19,7 @@ use std::num::NonZeroUsize;
 
 /// A marshal storage operation failed.
 ///
-/// Every failure of a mutation is fatal: the store that failed is not used again.
+/// Every failed mutation is fatal, and the store that failed is not used again.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum Error {
     /// Stored state contradicts itself or the operation applied to it.

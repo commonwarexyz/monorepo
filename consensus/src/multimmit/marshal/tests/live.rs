@@ -16,7 +16,8 @@ use commonware_runtime::{Metrics as _, Runner as _, telemetry::metrics::metric_s
 use commonware_utils::{NZUsize, vec::NonEmptyVec};
 use std::{num::NonZeroU16, sync::Arc, time::Duration};
 
-/// Sample individual peaks, including those of the stopped incarnation.
+/// Checks that every budget's sampled peaks, including those of stopped incarnations, stay
+/// within its limit.
 pub(super) fn check_limits(harness: &Harness) {
     let metrics = harness.context.encode();
     let limits = harness.limits;
@@ -28,17 +29,17 @@ pub(super) fn check_limits(harness: &Harness) {
         ("ledger_certificate_verifications_peak", limits.max_serving),
     ] {
         let mut samples = metric_samples(&metrics, name).peekable();
-        assert!(samples.peek().is_some(), "missing {name}");
+        assert!(samples.peek().is_some(), "metric {name} must be sampled");
         for (labels, value) in samples {
             assert!(
                 value.parse::<usize>().unwrap() <= limit.get(),
-                "{name}{labels} = {value} exceeds {limit}"
+                "{name}{labels} = {value} must not exceed {limit}"
             );
         }
     }
 }
 
-// Keep one storage write outstanding while peer demand and a second admission compete.
+/// Keeps one storage write outstanding while peer demand and a second admission compete.
 async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, delay: u8) {
     let mailbox = harness.mailbox(1);
     let gate = harness.nodes[1].as_ref().unwrap().opens.arm();
@@ -53,6 +54,7 @@ async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, de
         mailbox.stage_block(blocks[1].clone()).await,
         Err(Error::Busy)
     ));
+
     // A well-formed response for a different head cannot discharge this fetch.
     let mut bridge = harness.nodes[1].as_ref().unwrap().bridge.clone();
     let wrong = bridge.deliver(
@@ -67,6 +69,8 @@ async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, de
     );
     assert_eq!(wrong.await.unwrap(), Outcome::Invalid);
     assert!(futures::poll!(&mut missing).is_pending());
+
+    // A crash fails both waiters. Otherwise the stalled write completes.
     if crash {
         harness.crash(1).await;
         assert!(matches!(stage.wait().await, Err(Error::Closed)));
@@ -79,8 +83,8 @@ async fn stall(harness: &mut Harness, blocks: &[Arc<TestBlock>], crash: bool, de
     }
 }
 
-// A replacement joins the verification that lost its first caller. Only the second
-// peer can serve a retry after a negative verdict blocks the first peer.
+/// A replacement joins the verification that lost its first caller. Only the second peer can
+/// serve a retry after a negative verdict blocks the first peer.
 async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     let mailbox = harness.mailbox(1);
     let expected = &harness.script.views[view].lqc;
@@ -111,6 +115,7 @@ async fn resolve(harness: &mut Harness, view: usize, invalid: bool, delay: u8) {
     assert_eq!(gate.started(), 1 + usize::from(invalid));
 }
 
+/// Stages and proves every view on `node`, then waits until it delivers the whole script.
 async fn seed_holder(harness: &Harness, node: usize) {
     let holder = harness.mailbox(node);
     for view in 0..harness.script.views.len() {
@@ -124,6 +129,8 @@ async fn seed_holder(harness: &Harness, node: usize) {
     );
 }
 
+/// Releases every tip, prunes node 1 to a durable floor chosen by `view`, and checks after a
+/// restart that the floor's tips remain and the first block is gone.
 async fn prune(harness: &mut Harness, view: usize) {
     let mut client = harness.mailbox(1);
     for tip in harness.script.tips.last().unwrap() {
@@ -132,6 +139,7 @@ async fn prune(harness: &mut Harness, view: usize) {
             released: tip.height(),
         });
     }
+
     // A bare proof lets the follower walk the history without acquiring every
     // intermediate L-QC. Only a stored proof can supply a prune boundary.
     let ends = harness
@@ -154,7 +162,7 @@ async fn prune(harness: &mut Harness, view: usize) {
         }
         harness.settle(Duration::from_millis(10)).await;
     }
-    let latest = available.expect("the latest proof became durable");
+    let latest = available.expect("the latest proof must become durable");
     let requested = client.floor_at(ends[view]).await.unwrap();
     if let Some((at, _)) = &requested {
         assert!(*at <= ends[view]);
@@ -163,7 +171,7 @@ async fn prune(harness: &mut Harness, view: usize) {
     let view = ends
         .iter()
         .position(|end| *end == index)
-        .expect("floor ends a certified sweep");
+        .expect("floor must end a certified sweep");
     assert_eq!(floor.anchor(), harness.script.views[view].lqc.as_ref());
     assert_eq!(floor.emitted(), harness.script.tips[view + 1]);
     client.prune(index).await.unwrap();
@@ -185,6 +193,7 @@ async fn prune(harness: &mut Harness, view: usize) {
     }
 }
 
+/// Runs the live schedule that `input` drives over three nodes.
 pub(crate) fn exercise(input: &[u8]) {
     let mut schedule = ByteSchedule::cycling(input);
     let seed = u64::from_le_bytes(ByteSchedule::padded(input).take());
@@ -195,6 +204,8 @@ pub(crate) fn exercise(input: &[u8]) {
         } else {
             Harness::with_payments(context, seed, 3).await
         };
+
+        // Certify a drawn number of views and size the limits to the largest block.
         let views = 3 + schedule.index() % 4;
         for _ in 0..views {
             harness
@@ -210,10 +221,15 @@ pub(crate) fn exercise(input: &[u8]) {
         harness.limits.max_fetch_bytes = harness.limits.max_response_bytes;
         harness.limits.max_pending_acks = NZUsize!(1 + schedule.index() % 5);
         harness.limits.max_serving = NZUsize!(1 + schedule.index() % 3);
+
+        // Stall node 1's first write, then seed node 0 with the whole history.
         harness.start(0).await;
         harness.start(1).await;
         stall(&mut harness, &blocks, flags & 2 != 0, schedule.byte()).await;
         seed_holder(&harness, 0).await;
+
+        // Node 1 either installs the first floor or resolves a certificate through a paused
+        // verification.
         let client = harness.mailbox(1);
         let app = harness.applications[1].clone();
         app.set_auto(false);
@@ -231,6 +247,8 @@ pub(crate) fn exercise(input: &[u8]) {
             .await;
             0
         };
+
+        // Prove the views in a drawn order, each bare or with its record, and some twice.
         let mut order: Vec<_> = (0..views).collect();
         schedule.shuffle(&mut order);
         for view in order {
@@ -263,6 +281,9 @@ pub(crate) fn exercise(input: &[u8]) {
         harness.crash(1).await;
         let before = stream(&app.delivered());
         assert_eq!(before, expected[base..base + before.len()]);
+
+        // After a restart, the newest bare proof completes delivery, and a prune leaves the
+        // delivered stream unchanged.
         app.clear();
         app.set_auto(true);
         harness.start(1).await;

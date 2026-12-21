@@ -16,9 +16,11 @@ use commonware_codec::{Buf, EncodeSize, Error as CodecError, RangeCfg, Read, Rea
 use commonware_cryptography::{Digest, Hasher};
 use commonware_storage::Context;
 
+/// Version byte leading every encoded [Record].
 const VERSION: u8 = 1;
 
-/// Proofs and bodies live in the old segment. Only their IDs belong here.
+/// The opening preferences of one validator, bound to its pair of committees.
+/// Proofs and bodies stay in the old segment, so the record holds only their IDs.
 #[derive(Clone)]
 struct Record<D: Digest> {
     binding: D,
@@ -119,7 +121,10 @@ impl<H: Hasher, S: Scheme, N: Scheme> Request<'_, H, S, N> {
 
 impl<E: Context, D: Digest> Bootstrap<E, D> {
     fn state(&self) -> Result<&Record<D>, HandoffError> {
-        Ok(self.record.get()?.expect("initialized opening record"))
+        Ok(self
+            .record
+            .get()?
+            .expect("opening record must be initialized"))
     }
 
     /// Acquired IDs, with the original proposal preference first.
@@ -128,8 +133,8 @@ impl<E: Context, D: Digest> Bootstrap<E, D> {
     }
 
     /// Admit a request from the opening engine's authenticated activity stream.
-    /// Reserve the first proposal per leader before starting I/O, even when
-    /// the leader might withhold its data. Quorums always bypass this limit.
+    /// Reserve the first proposal per leader before starting I/O, even when the
+    /// leader might withhold its data. Certified proposals bypass this limit.
     /// Coalesce concurrent requests by ID and retry missing data independently.
     pub async fn needed<S: Scheme>(
         &mut self,

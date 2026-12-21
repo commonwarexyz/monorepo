@@ -42,6 +42,7 @@ pub(crate) fn ordering_commitment<H: Hasher>(
     protocol: &Protocol<H::Digest>,
     history: H::Digest,
 ) -> H::Digest {
+    // Separate the order commitment from other digests and version its traversal rules.
     const DOMAIN: &[u8] = b"_COMMONWARE_CONSENSUS_MULTIMMIT_MARSHAL_ORDER";
     const VERSION: u8 = 4;
     let mut hasher = H::default();
@@ -87,7 +88,8 @@ impl From<StoreError> for OpenError {
     }
 }
 
-/// Requests a peer delivery or serving queue holds before the bridge drops more.
+/// Capacity of the peer delivery and serving queues. The bridge drops what arrives while one is
+/// full.
 const PEER_QUEUE: usize = 1024;
 
 /// A segment orders the active chains locally. Earlier outputs on departed
@@ -203,6 +205,7 @@ where
         base: history,
         retained: vec![Height::zero(); chains],
     };
+
     // The stores open behind boxes so that callers' futures stay small.
     let meta = Box::pin(Meta::open(
         context.child("meta"),
@@ -218,9 +221,10 @@ where
     if state.ordering != ordering {
         return Err(OpenError::Ordering);
     }
-    // Segments are named in their manifests; generous bounds keep a manifest decodable even
-    // when retention lags far behind.
-    let max_segments = NonZeroUsize::new(1 << 20).expect("nonzero");
+
+    // Manifests name every segment, so a generous bound keeps a manifest decodable even when
+    // retention lags far behind.
+    let max_segments = NonZeroUsize::new(1 << 20).expect("segment bound must be nonzero");
     let blocks = Box::pin(Blocks::open(
         context.child("blocks"),
         blocks::Config {
@@ -248,11 +252,11 @@ where
     ))
     .await?;
 
-    // Selection may complete before this segment exists. Its only
-    // opening is fully determined by the authenticated epoch genesis.
+    // Selection may complete before this segment exists. The authenticated
+    // epoch genesis determines its only opening.
     if base.predecessor.is_some() && state.floor.is_none() {
-        let opening =
-            TipRecord::at_tips(history, base.inherited.clone()).expect("validated chain order");
+        let opening = TipRecord::at_tips(history, base.inherited.clone())
+            .expect("inherited tips must be in validated chain order");
         proofs.insert_record(opening.commitment::<H>(), Arc::new(opening));
     }
 
@@ -305,7 +309,7 @@ where
     /// Returns a relay that broadcasts blocks staged through this service's mailbox.
     ///
     /// The relay keeps as many of this node's blocks (those of `chain`) as an engine of this
-    /// committee keeps publications awaiting acknowledgement. Call before [`Self::start`]; later
+    /// committee keeps publications awaiting acknowledgement. Call before [`Self::start`]. Later
     /// calls share the first call's settings.
     pub fn relay(&mut self, chain: Option<ChainId>) -> Relay<H, B, P> {
         let retention = max_outbox_effects(self.codec.participants());
@@ -389,8 +393,8 @@ impl ServiceHandle {
         self.wait().await
     }
 
-    /// Waits for termination while retaining the ability to abort if another task finishes first.
-    /// After this resolves the result has been consumed.
+    /// Waits for marshal to stop while keeping the handle, so the caller can still abort if
+    /// another task finishes first. Once this resolves, the result is consumed.
     pub async fn wait(&mut self) -> Result<(), Error> {
         match (&mut self.task).await {
             Ok(result) => result,

@@ -1,14 +1,14 @@
 //! Extraction of Multimmit's canonical block order from finalized leaders.
 //!
 //! Finality of a leader fixes a prefix of the total order: the order its tip-history record
-//! carries, extended by the final sweep toward the leader's finalized tips. These pure mechanisms
-//! are shared by consensus, which reports the placement its local finality fixes, and marshal,
-//! which reconstructs and delivers the order from portable proofs.
+//! carries, extended by the final sweep toward the leader's finalized tips. Consensus and Marshal
+//! share these pure mechanisms. Consensus reports the placement its local finality fixes, and
+//! Marshal reconstructs and delivers the order from portable proofs.
 //!
 //! Every opening and every sweep first visits the positions of the epoch's payment chains
-//! ([`Lanes`]) in horizontal order, in the payment pass, then the proposal and extension passes
-//! of the ordinary chains. A payment chain is settled in every view, so an unsettled ordinary
-//! chain cannot stop the payment pass.
+//! ([`Lanes`]) in horizontal order. This payment pass is followed by the proposal and extension
+//! passes of the ordinary chains. A payment chain is settled in every view, so an unsettled
+//! ordinary chain cannot stop the payment pass.
 //!
 //! - [`SlotStream`] and [`FinalSweep`]: the slots one opening or one sweep adds, offset by offset.
 //! - [`Cut`] and [`Expansion`]: positions in the order without block digests, and the positions

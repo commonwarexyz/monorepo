@@ -1,16 +1,13 @@
 //! Symbolic positions in the canonical order and the slots between them.
 //!
-//! The order is a deterministic function of authenticated inputs: the chain of tip-history
-//! records each finalized leader commits to, and the final sweep its L-QC fixes (see the
-//! [module](super) docs). A [`Cut`] is a position in that order expressed without block digests:
-//! the newest incorporated record, its tips, and the height emitted on every chain. Moving a cut
-//! across a record or a sweep costs O(chains) and hashes nothing; enumerating the slots in
-//! between ([`Expansion`]) costs O(slots).
+//! The [canonical order](super) follows the tip-history records each finalized leader commits
+//! to and the final sweep its L-QC fixes. A [`Cut`] records the newest incorporated record,
+//! its tips, and the height emitted on each chain. Moving the cut across a record or sweep
+//! costs O(chains) and hashes nothing. Enumerating the intervening slots with [`Expansion`]
+//! costs O(slots).
 //!
-//! Every slot names its chain, height and the authenticated tip whose ancestor fills it. The
-//! digest of that ancestor is not part of the order: callers resolve it by walking parent links
-//! down from the tip, so a block is identified by its authenticated descendant rather than by
-//! whichever block happens to be stored at its height.
+//! A slot names its chain, height, and authenticated tip. To find the block at that height,
+//! follow parent links down from the tip. A height alone cannot distinguish competing forks.
 
 use super::{Error, FinalSweep, Lanes, SlotStream};
 use crate::{
@@ -178,10 +175,10 @@ impl<D: Digest> Cut<D> {
         self.ordered.len()
     }
 
-    /// Returns the cut after opening `record`, whose commitment is `commitment`.
+    /// Returns the cut after opening `record` with commitment `commitment`.
     ///
-    /// The caller authenticates that `record` is the next record of the finalized chain; this
-    /// only checks that it extends [`Self::history`] and names the same chains.
+    /// The caller authenticates that `record` is the next record of the finalized chain. This
+    /// method only checks that it extends [`Self::history`] and names the same chains.
     pub(crate) fn open(&self, commitment: D, record: &TipRecord<D>) -> Result<Self, Error> {
         if record.parent() != self.history {
             return Err(Error::History);
@@ -249,7 +246,7 @@ fn raise(
 /// One position of the canonical order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Position<D: Digest> {
-    /// Output index of the slot; the first output has index one.
+    /// Output index of the slot. The first output has index one.
     pub(crate) index: u64,
     /// Height of the slot on the tip's chain.
     pub(crate) height: Height,
@@ -283,10 +280,10 @@ struct Active<D: Digest> {
 ///
 /// An expansion opens each queued record and then applies a queued sweep. Slots at or below a
 /// chain's emitted height are skipped, so an expansion resumes correctly from a cut taken in the
-/// middle of an opening or a sweep: within one step a chain's slots strictly increase in height,
-/// so its emitted prefix is exactly the slots skipped. A chain's slots lie in one pass, the payment
-/// pass or the ordinary ones, so this holds with payment chains too. Memory is O(chains) plus the
-/// queued steps.
+/// middle of an opening or a sweep. Within one step a chain's slots strictly increase in height,
+/// so its emitted prefix is exactly the slots skipped. A chain's slots lie in one pass, the
+/// payment pass or the ordinary ones, so this holds with payment chains too. Memory is O(chains)
+/// plus the queued steps.
 pub(crate) struct Expansion<D: Digest> {
     cut: Cut<D>,
     lanes: Lanes,
@@ -321,7 +318,7 @@ impl<D: Digest> Expansion<D> {
         self.steps.len()
     }
 
-    /// Queues the opening of `record`, whose commitment is `commitment`.
+    /// Queues the opening of `record` with commitment `commitment`.
     pub(crate) fn open(&mut self, commitment: D, record: Arc<TipRecord<D>>) {
         self.steps.push_back(Step::Open(commitment, record));
     }
@@ -339,7 +336,7 @@ impl<D: Digest> Expansion<D> {
     /// Discards the queued or active sweep, keeping the positions already yielded.
     ///
     /// A stronger proof for the same record, or a proof for a later record, supersedes the
-    /// sweep in progress; the replacement step resumes after the yielded positions.
+    /// sweep in progress. The replacement step resumes after the yielded positions.
     pub(crate) fn abandon_sweep(&mut self) {
         if self.active.as_ref().is_some_and(|active| active.sweep) {
             self.active = None;
@@ -378,7 +375,7 @@ impl<D: Digest> Expansion<D> {
                 ),
             };
             if end.index == self.cut.index {
-                // Nothing to emit: the step only advances the history.
+                // The step emits nothing and only advances the history.
                 self.cut = end;
                 continue;
             }
@@ -397,19 +394,22 @@ impl<D: Digest> Expansion<D> {
             if !self.activate()? {
                 return Ok(None);
             }
-            let active = self.active.as_mut().expect("activated above");
+            let active = self
+                .active
+                .as_mut()
+                .expect("activate must leave a step active");
             let emitted = &self.cut.emitted;
             let slot = active
                 .slots
                 .by_ref()
                 .find(|slot| slot.height() > emitted[slot.tip().chain().get() as usize]);
             let Some(slot) = slot else {
-                self.cut = self.active.take().expect("active").end;
+                self.cut = self.active.take().expect("a step must be active").end;
                 continue;
             };
             let index = self.cut.index + 1;
             if index == active.end.index {
-                self.cut = self.active.take().expect("active").end;
+                self.cut = self.active.take().expect("a step must be active").end;
             } else {
                 self.cut.index = index;
                 self.cut.emitted[slot.tip().chain().get() as usize] = slot.height();
@@ -456,7 +456,7 @@ mod tests {
             assert_eq!(position.index, expansion.cut().index());
             assert!(
                 position.height <= position.tip.height(),
-                "slot above its tip"
+                "slot height must not exceed its tip height"
             );
             yielded.push((position.chain().get(), position.height.get()));
         }
@@ -551,8 +551,8 @@ mod tests {
         assert_eq!(yielded, vec![(0, 1), (1, 1)]);
         assert_eq!(expansion.cut().history(), first);
 
-        // A later leader's proof supersedes the sweep; its opening covers the slots the sweep
-        // already yielded, which are not yielded again.
+        // A later leader's proof supersedes the sweep. Its opening covers the slots the sweep
+        // already yielded, and the expansion skips them.
         expansion.abandon_sweep();
         assert!(expansion.is_idle());
         let (second, next) = record(first, &[3, 2]);
@@ -593,9 +593,9 @@ mod tests {
 
     #[test]
     fn payment_chains_lead_every_step_and_resume_mid_payment_pass() {
-        // Chain 1 is a payment chain. The opening and the sweep each place its slots first; the
-        // sweep's short, unsettled chain 0 does not hold them back, while it halts chain 2 at its
-        // second offset.
+        // Chain 1 is a payment chain, so the opening and the sweep each place its slots first. In
+        // the sweep, the short and unsettled chain 0 halts chain 2 at its second offset while
+        // chain 1 still reaches its target.
         let lanes = Lanes::new([false, true, false]);
         let record = TipRecord::new(genesis(), frontier(&[1, 2, 1]), heights(&[1, 2, 1])).unwrap();
         let commitment = record.commitment::<Sha256>();
@@ -638,7 +638,10 @@ mod tests {
             }
             resumed.sweep(Arc::clone(&swept));
             yielded.extend(drain(&mut resumed));
-            assert_eq!(yielded, expected, "resumed after {stop} positions");
+            assert_eq!(
+                yielded, expected,
+                "order must match when resumed after {stop} positions"
+            );
             assert_eq!(resumed.cut(), &end);
         }
 

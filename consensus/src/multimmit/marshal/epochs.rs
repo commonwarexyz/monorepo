@@ -1,8 +1,8 @@
 //! Native proof verification for a Marshal that outlives any one committee.
 //!
-//! Use the leading signed epoch to choose a decoder. The same route handles
-//! original peer bytes and records reopened after a restart. A live engine
-//! can keep using its concrete scheme and typed reporter.
+//! The leading signed epoch of each encoding selects its decoder. The same
+//! route handles original peer bytes and records reopened after a restart. A
+//! live engine can keep using its concrete scheme and typed reporter.
 
 use super::{Mailbox, handoff::Handoff, service::ordering_commitment};
 use crate::{
@@ -40,16 +40,19 @@ impl<D: Digest> Proof<D> {
     pub const fn bytes(&self) -> &Bytes {
         &self.bytes
     }
+
     /// Canonical identifier under the native protocol.
     pub const fn id(&self) -> CertificateId<D> {
         self.id
     }
+
     /// Signed epoch and view.
     pub const fn round(&self) -> Round {
         self.round
     }
 }
 
+/// The protocol and committee of one registered epoch, under its own signature suite.
 struct Native<S: Scheme, D: Digest> {
     protocol: Protocol<D>,
     scheme: Generic<S>,
@@ -232,8 +235,9 @@ impl<H: Hasher, T: Strategy> Default for Epochs<H, T> {
 }
 
 impl<H: Hasher, T: Strategy> Epochs<H, T> {
-    /// Register a trusted verifier. Reject duplicate assignments, even for a
-    /// second instance of the same suite.
+    /// Register a trusted verifier. Fails if the scheme does not match the
+    /// protocol's committee or the epoch is already registered, even under
+    /// the same suite.
     pub fn register<S: Scheme>(
         &mut self,
         protocol: Protocol<H::Digest>,
@@ -418,12 +422,13 @@ impl<H: Hasher, T: Strategy> Epochs<H, T> {
         self.verify(header.epoch(), reference, bytes, rng, strategy)
     }
 
-    /// Authenticate a carried block against its original producer, verifying both
-    /// uninterrupted producer continuity (`since <= origin_epoch < active`) and exact
-    /// original producer slot and stable identity under the archived source verifier.
+    /// Authenticate a carried block against its original producer. The producer must have held
+    /// the chain without interruption (`since <= origin_epoch < active`). The original block
+    /// must verify under the origin epoch's verifier, match the carried header, and come from a
+    /// producer with the same stable identity.
     ///
-    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch`
-    /// is not currently registered (for example after [`Self::retire`]).
+    /// Returns retryable [`Error::Missing`] if either the active epoch or `origin_epoch` is
+    /// not registered, for example after [`Self::retire`].
     pub fn verify_carried(
         &self,
         header: &TransactionBlockHeader<H::Digest>,

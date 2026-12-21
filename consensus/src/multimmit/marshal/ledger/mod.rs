@@ -7,9 +7,10 @@
 //! requests, so peers waiting on blocks are served ahead of local work, and drives its machines.
 //! It then waits for any input (job completions, acknowledgements, the public mailbox, the
 //! consensus feed, peer responses, peer requests, or a periodic tick) and takes every other input
-//! that is ready, kind by kind, at most [`TURN`] of each. Driving costs the same however many
-//! inputs a turn took, so batching keeps the cost of an input flat as load grows instead of paying
-//! a full drive for each one, and the bound on each kind keeps inputs that are always ready under
+//! that is ready, kind by kind, at most [`TURN`] of each.
+//!
+//! Driving costs the same however many inputs a turn took, so batching spreads one drive over
+//! more inputs as load grows. The bound on each kind keeps inputs that are always ready under
 //! load from starving the others.
 //!
 //! - [`order`]: the proven positions and the exact block of each.
@@ -233,13 +234,15 @@ where
     application: A,
     buffer: buffered::Mailbox<P, TransactionBlock<H, B>>,
 
-    /// Appends to each block stream, and to the proofs log, since its last cut started.
+    /// Appends to each block stream since its last cut started.
     uncut: [u32; 2],
+    /// Appends to the proofs log since its last cut started.
     proofs_uncut: u32,
     /// Whether the next output waits only for its blocks to become durable.
     durability_wanted: bool,
-    /// Stored parts and bodies being read.
+    /// Stored parts being read.
     reading: HashSet<PartKey<H::Digest>>,
+    /// Stored bodies being read, by digest.
     reading_bodies: HashSet<H::Digest>,
     /// Bodies held in memory.
     hot: hot::Hot<H, B>,
@@ -275,9 +278,10 @@ where
     verifying_lqcs: HashSet<CertificateId<H::Digest>>,
     /// Blocks looked up in the broadcast buffer.
     buffering: HashSet<BlockRef<H::Digest>>,
-    /// Broadcast-buffer subscriptions, each cancelled by dropping its sender: when its last
-    /// subscriber leaves or the block is held.
+    /// Broadcast-buffer subscriptions. Dropping one cancels it, once its last subscriber leaves
+    /// or the block is held.
     subscribing: HashMap<BlockRef<H::Digest>, custody::Subscription>,
+    /// Whether the broadcast buffer has closed.
     buffer_closed: bool,
 
     /// Peer requests being answered.
@@ -291,8 +295,9 @@ where
 
     /// The record walk in progress.
     walk: Option<feed::Walk<H::Digest>>,
-    /// History of the one quiet-period request. Keep it until the verifier returns.
+    /// History of the one quiet-period request. Kept until the verifier returns.
     proof_after: Option<H::Digest>,
+    /// Whether a peer proof is being verified. One is verified at a time.
     verifying_proof: bool,
     /// When consensus last reported a proof.
     last_proof: SystemTime,
@@ -307,9 +312,10 @@ where
     install: Option<floor::Install<S, H::Digest>>,
     /// Floor and prune requests waiting for answers.
     floor_waiters: Vec<floor::Waiter<S, H::Digest>>,
-    /// All bootstrap callers want the same thing: any durable closing L-QC.
+    /// Bootstrap requests for any durable closing L-QC. They share one key, since any such L-QC
+    /// answers every one of them.
     closing_waiters: Waiters<(), CertificateId<H::Digest>>,
-    /// Acknowledgements for exact closing proofs awaiting sync.
+    /// Retained closing L-QCs whose callers wait for them to become durable.
     closing_sync: Waiters<CertificateId<H::Digest>, ()>,
     /// Certificate requests waiting for answers.
     certificate_waiters: CertificateWaiters<S, H::Digest>,
@@ -507,7 +513,8 @@ where
             }
             taken += 1;
         }
-        // The feed coalesces its signals: one look takes every report made so far.
+
+        // The feed coalesces its signals, so one look takes every report made so far.
         if self.feed.signal.try_recv().is_ok() {
             self.on_feed()?;
             taken += 1;
@@ -554,7 +561,7 @@ where
         Ok(())
     }
 
-    /// Sample the owner once per turn, after it has moved work between queues.
+    /// Samples the owner's usage once per turn, after it has moved work between queues.
     fn record_usage(&self) {
         let metrics = &self.metrics;
         let limits = &self.limits;
@@ -629,8 +636,8 @@ where
 
     /// Starts every storage job whose log is idle.
     ///
-    /// Appends batch while more are queued; a log cuts once its queue drains, after
-    /// [`MAX_UNCUT_APPENDS`] appends, or (block streams) when the next output waits only for
+    /// Appends batch while more are queued. A log cuts once its queue drains, after
+    /// [`MAX_UNCUT_APPENDS`] appends, or, for a block stream, when the next output waits only for
     /// durability. Cuts return before their sync completes, so appends continue meanwhile.
     fn drive_storage(&mut self) -> Result<(), Error> {
         for stream in Stream::ALL {
@@ -922,7 +929,7 @@ where
     R: Resolver<Key = Key<H::Digest>, Subscriber = ()>,
 {
     fn drop(&mut self) {
-        // This resolver delivers exclusively to the bridge of this owner.
+        // This owner is the only consumer of the resolver, so cancel every request it holds.
         let _ = self.resolver.retain(|_, _| false);
     }
 }

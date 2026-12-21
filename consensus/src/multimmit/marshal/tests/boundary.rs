@@ -1,4 +1,5 @@
-//! A validator misses three decisions. Only the archival peers stay online.
+//! Validators that missed epoch decisions acquire them from archival peers and recover the old
+//! segments.
 
 use super::{
     delivery::{body, built},
@@ -47,12 +48,19 @@ use std::{sync::Arc, time::Duration};
 
 mod bootstrap;
 
+/// Longest wait for a cluster to reach a milestone.
 const TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The epoch 8 validator that misses the following decisions.
 const OFFLINE: usize = 5;
 
+/// Returns the single-chain payment committee of `epoch`, with identities distinct from every
+/// other epoch's.
 fn roster<N: Fixture>(epoch: u64) -> Committee<N> {
     let mut c = payment_committee::<N>(epoch, 1);
-    // Adjacent fixture seeds otherwise produce overlapping identities.
+
+    // Draw keys from a seed spaced by epoch, since adjacent fixture seeds produce overlapping
+    // identities.
     let keys = Committee::<N>::builder(epoch * 32, PARTICIPANTS).build();
     c.network_keys = keys.network_keys;
     c.identities = keys.identities;
@@ -61,6 +69,7 @@ fn roster<N: Fixture>(epoch: u64) -> Committee<N> {
     c
 }
 
+/// Marks only `returning` as a participant of epoch 8.
 fn prior<N: Fixture>(c: &Committee<N>, returning: &ed25519::PublicKey) -> PriorParticipation {
     PriorParticipation::Explicit(
         c.identities
@@ -88,8 +97,9 @@ async fn stop<N: Fixture>(cluster: &mut Cluster<N>, nodes: &[usize]) {
     }
 }
 
-// The live old committee publishes the stream to its archive. The successor
-// actually votes on the ending. No proof is passed to the returning validator.
+/// Runs the old committee to its close and lets the successor select the ending by voting. The
+/// decision is published to `archive`, and the returning validator receives no proof. Returns
+/// the old segment, the activated successor and the handoff items.
 async fn advance<C: Fixture, N: Fixture>(
     context: Context,
     archive: &Archive,
@@ -102,6 +112,8 @@ async fn advance<C: Fixture, N: Fixture>(
             .iter()
             .all(|id| !next.identities.contains(id))
     );
+
+    // Run one old-segment marshal beside the live old committee.
     let mut segment = Harness::with_script(
         context.child("segments"),
         Script::from_committee(old.clone()),
@@ -125,6 +137,9 @@ async fn advance<C: Fixture, N: Fixture>(
         active.crash(OFFLINE).await;
         live.pop();
     }
+
+    // Produce one block and run to view 8, feeding every activity to the segment and keeping
+    // each closing candidate.
     active.app(0).log().lock().body = Some(|ctx| body(ctx).digest());
     active.app(0).permit_builds(1);
     active.wait_produced(&[0], 1, TIMEOUT).await;
@@ -150,6 +165,9 @@ async fn advance<C: Fixture, N: Fixture>(
         }
         assert!(mailbox.report(activity).accepted());
     }
+
+    // The last closing proof is the candidate. Wait until the segment acknowledges its frozen
+    // record.
     let candidate = closings.pop().unwrap();
     assert_eq!(candidate.through(), old.config.start_index() + 1);
     let through = OutputIndex::new(candidate.through() - candidate.tail_len());
@@ -158,6 +176,8 @@ async fn advance<C: Fixture, N: Fixture>(
             p.closed_history == Some(candidate.history()) && p.acknowledged == through
         })
         .await;
+
+    // Every successor voter except the returning validator selects the ending.
     let opening = next
         .config
         .clone()
@@ -192,7 +212,7 @@ async fn advance<C: Fixture, N: Fixture>(
             Activity::Proven { proof, .. } => Some(proof.lqc().clone()),
             _ => None,
         })
-        .expect("successor finalized an opening leader");
+        .expect("successor must finalize an opening leader");
     let selected = Selected::verify::<Sha256, _>(
         &opening,
         &next.verifier,
@@ -201,6 +221,8 @@ async fn advance<C: Fixture, N: Fixture>(
         &Sequential,
     )
     .unwrap();
+
+    // Neither another closing proof nor a forged witness verifies as the selected pair.
     let request = Request::<Sha256, _, _>::new(&old.config, &old.verifier, &next.verifier).unwrap();
     let other = closings
         .into_iter()
@@ -229,6 +251,7 @@ async fn advance<C: Fixture, N: Fixture>(
             .is_err()
     );
 
+    // Deliver and publish the handoff, then stop both committees.
     let mut link = Handoff::open::<Sha256, _, _>(
         context.child("handoff"),
         "online",
@@ -250,6 +273,8 @@ async fn advance<C: Fixture, N: Fixture>(
     (segment, next, items)
 }
 
+/// Serves the archive only on the second consecutive request for a key, so a client must
+/// reassert its demand. A corrupt peer answers every request with garbage.
 #[derive(Clone)]
 struct ArchivePeer {
     corrupt: bool,
@@ -277,6 +302,8 @@ impl Producer for ArchivePeer {
 
 type Endpoint = (Client, p2p::Mailbox<U64, ed25519::PublicKey>);
 
+/// Connects three boundary resolvers. Peer 0 serves `archive`, peer 1 corrupts every response,
+/// and peer 2 holds an empty archive.
 async fn network(
     context: Context,
     archive: Archive,
@@ -318,8 +345,8 @@ async fn network(
     (endpoints.try_into().ok().unwrap(), oracle)
 }
 
-// Everything here can be reconstructed from the last adopted protocol, the
-// next public roster, and durable state. In particular, no selection is an input.
+/// Acquires and opens the boundary link from the last adopted protocol, the next public roster
+/// and durable state alone. No selection is an input.
 async fn open_link<C: Fixture, N: Fixture>(
     mut context: Context,
     (client, resolver): &mut Endpoint,
@@ -364,6 +391,8 @@ async fn open_link<C: Fixture, N: Fixture>(
     (index, link)
 }
 
+/// Brings node 1 of `segment` back over a lossy link and acquires the link. After the archive
+/// retires the link, it restarts and completes the handoff from local state alone.
 async fn replay<C: Fixture, N: Fixture>(
     context: Context,
     endpoint: &mut Endpoint,
@@ -373,6 +402,7 @@ async fn replay<C: Fixture, N: Fixture>(
     mut next: Committee<N>,
     returning: &ed25519::PublicKey,
 ) -> (Committee<N>, Arc<Candidate<D>>, Vec<Delivery<D>>) {
+    // Restart the lagging node over a lossy link and acquire the link.
     segment.script.committee = old.clone();
     segment
         .oracle
@@ -406,8 +436,9 @@ async fn replay<C: Fixture, N: Fixture>(
         assert!(link.pending().is_some());
     }
     segment.crash(1).await;
-    // No peer can serve this link any more. Start again with no candidate
-    // or witness in memory, using only the local decision and old segment.
+
+    // No peer serves this link after retirement. Start again with no candidate or witness in
+    // memory, using only the local decision and the old segment.
     assert!(archive.retire(old.config.epoch()));
     segment.start(1).await;
     let (mut index, mut link) = open_link(
@@ -419,6 +450,9 @@ async fn replay<C: Fixture, N: Fixture>(
         prior(&next, returning),
     )
     .await;
+
+    // Deliver every handoff item, each payment held by the old segment. The lagging node then
+    // matches the online one.
     let candidate = link.selected().candidate().clone();
     let mut items = Vec::new();
     while let Some(item) = link.pending() {
@@ -456,12 +490,17 @@ fn catch_up<Alternate: Fixture>() {
     runner(800).start(|context| async move {
         let old = roster::<S>(8);
         let returning = old.identities[OFFLINE].clone();
+
+        // The last roster gives the returning validator's network key a slot under the alternate
+        // suite.
         let mut last = roster::<Alternate>(11);
         last.network_keys[0] = old.network_keys[OFFLINE].clone();
         last.network_keys.sort_by_key(|k| k.public_key());
         last.identities = last.network_keys.iter().map(|k| k.public_key()).collect();
         let template = last.config.clone();
         configure(&mut last, template);
+
+        // Three decisions pass while the validator is offline.
         let archive = Archive::new(NZUsize!(3));
         let (mut e8, online9, first) = Box::pin(advance(
             context.child("eight"),
@@ -487,6 +526,8 @@ fn catch_up<Alternate: Fixture>() {
             &returning,
         ))
         .await;
+
+        // The validator pulls the first decision from the one archival server.
         let ([_server, _faulty, mut endpoint], _) =
             network(context.child("links"), archive.clone()).await;
         let (nine, ending, delivered) = Box::pin(replay(
@@ -524,6 +565,8 @@ fn catch_up<Alternate: Fixture>() {
                 .is_err()
         );
 
+        // Seal the returning validator's transfer from the epoch 8 ending, then pull the other
+        // two decisions.
         let transfer = seal_for::<_, Sha256, _>(
             context.child("seal"),
             SealConfig {
@@ -564,6 +607,8 @@ fn catch_up<Alternate: Fixture>() {
         assert_eq!(third, delivered);
         assert_eq!(online11.config.genesis(), recovered.config.genesis());
         assert_eq!(recovered.config.start_index(), 3);
+
+        // The validator joins the latest committee and finalizes with it.
         let slot = recovered
             .identities
             .iter()
@@ -600,6 +645,8 @@ fn a_retained_link_recovers_missing_ancestors_and_waits_for_the_empty_boundary()
         )
         .await;
         segment.start(0).await;
+
+        // Hold six payment blocks on the online segment.
         let mut tip = old.config.genesis().tips()[0];
         let mut headers = Vec::new();
         for height in 1..=6 {
@@ -616,7 +663,8 @@ fn a_retained_link_recovers_missing_ancestors_and_waits_for_the_empty_boundary()
             headers.push(block.header().clone());
             segment.mailbox(0).put_block(block).await.unwrap();
         }
-        // Only the last vote and its certified base are embedded in the proof.
+
+        // Only the last block and its certified parent are embedded in the closing proof.
         let (_, selected, ancestors) = build_selected(&old, &[headers], 1);
         let link = Handoff::open::<Sha256, _, _>(
             context.child("online"),
@@ -645,10 +693,12 @@ fn a_retained_link_recovers_missing_ancestors_and_waits_for_the_empty_boundary()
             &Sequential,
         );
         commonware_macros::select! {
-            _ = missed => panic!("no published link"),
+            _ = missed => panic!("acquisition must wait while no link is published"),
             _ = timer => {},
         }
         assert_eq!(oracle.blocked().await.unwrap().len(), 1);
+
+        // Republish the link from the holder's storage, so the client acquires it.
         drop(link);
         assert!(
             archive
@@ -672,18 +722,22 @@ fn a_retained_link_recovers_missing_ancestors_and_waits_for_the_empty_boundary()
             .await
             .unwrap();
         assert!(archive.retire(old.config.epoch()));
+
+        // Recovery waits for the held boundary of the empty opening.
         segment.applications[1].hold_boundaries(true);
         segment.start(1).await;
         let mut mailbox = segment.mailbox(1);
         let mut recovery = Box::pin(boundary.recover(&mut mailbox));
         commonware_macros::select! {
-            _ = &mut recovery => panic!("the empty opening still needs acknowledgement"),
+            _ = &mut recovery => panic!("recovery must wait for the empty opening's acknowledgement"),
             _ = context.sleep(Duration::from_secs(1)) => {},
         }
         assert!(segment.applications[1].release_boundary());
         let (candidate, _) = recovery.await.unwrap();
         assert_eq!(candidate.tail_len(), 6);
         assert_eq!(candidate.tips(), &[tip]);
+
+        // The recovered ancestors stay held across a restart.
         segment.crash(0).await;
         segment.crash(1).await;
         segment.start(1).await;
@@ -708,6 +762,8 @@ fn backfill_from_epoch_zero_through_twenty_with_known_rosters() {
         let mut online = rosters[0].clone();
         let archive = Archive::new(NZUsize!(20));
         let mut retained = Vec::new();
+
+        // Close each epoch with one payment beyond its frozen prefix, and publish every decision.
         for template in &rosters[1..] {
             let epoch = online.config.epoch();
             let initial = online.config.genesis().tips()[0];
@@ -769,6 +825,7 @@ fn backfill_from_epoch_zero_through_twenty_with_known_rosters() {
             online = next;
         }
 
+        // One client walks every link in order, recovering each payment from the old segment.
         let ([_server, _faulty, mut endpoint], _) =
             network(context.child("network"), archive).await;
         let mut current = rosters[0].clone();

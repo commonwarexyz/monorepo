@@ -3,7 +3,7 @@
 //! Positions are global append sequence numbers: segment `s` holds positions
 //! `[s * capacity, (s + 1) * capacity)`, and a position is never reused. Each segment is its own
 //! index and value journal pair, so a segment is reclaimed by removing its partitions. A durable
-//! manifest names the segments; a segment it does not name is residue, reset before reuse.
+//! manifest names the segments. A segment it does not name is residue and is reset before reuse.
 //!
 //! # Jobs
 //!
@@ -14,7 +14,7 @@
 //!   previous one filled.
 //! - [`Log::start_cut`] flushes every dirty segment and the manifest, closes segments that filled,
 //!   and captures snapshot readers. Positions below the cut become durable when the returned
-//!   [`Durability`] completes, which does not hold the log: appends continue meanwhile.
+//!   [`Durability`] completes. Waiting on it does not hold the log, so appends continue.
 //! - [`Log::start_reclaim`] removes segments with no live row, after the manifest stops naming
 //!   them.
 //!
@@ -54,8 +54,10 @@ const MANIFEST_VERSION: u8 = 1;
 
 /// Partition family holding a segment's index rows.
 const INDEX: &str = "index";
+
 /// Partition family holding a segment's values.
 const VALUES: &str = "values";
+
 /// Partition family holding a segment's recovery markers.
 const MARKERS: &str = "markers";
 
@@ -76,7 +78,7 @@ pub(crate) struct Config<C> {
     pub(crate) buffers: Buffers,
     /// Codec configuration of the values.
     pub(crate) codec: C,
-    /// Positions in each segment; fixed when the log is created.
+    /// Positions in each segment. It is fixed when the log is created.
     pub(crate) segment_capacity: NonZeroU64,
     /// Most segments the manifest may name.
     pub(crate) max_segments: NonZeroUsize,
@@ -106,7 +108,7 @@ impl EncodeSize for Manifest {
 }
 
 impl Read for Manifest {
-    /// The most segments.
+    /// Most segments the manifest may name.
     type Cfg = usize;
 
     fn read_cfg(buf: &mut impl Buf, max_segments: &usize) -> Result<Self, CodecError> {
@@ -132,7 +134,7 @@ struct Opener<E: Context, C> {
     config: oversized::Config<C>,
     markers: String,
     partitions: [String; 3],
-    /// Whether the manifest named the segment before; an unnamed one is reset before use.
+    /// Whether the manifest named the segment before. An unnamed segment is reset before use.
     named: bool,
     capacity: u64,
 }
@@ -244,7 +246,8 @@ impl<E: Context, V: CodecShared> Opened<E, V> {
 }
 
 impl<E: Context, V: CodecShared> OpenJob<E, V> {
-    /// Opens the segment's values. It accepts no more appends, so it is opened alone.
+    /// Opens the segment's values for reading. The segment takes no more appends, so its index
+    /// journal stays closed.
     pub(crate) async fn run(self) -> Result<Opened<E, V>, Error> {
         Ok(Opened {
             segment: self.segment,
@@ -422,8 +425,8 @@ pub(crate) struct Reclaimed<E: Context> {
 impl<E: Context> ReclaimJob<E> {
     /// Persists the manifest without the segments, then removes their partitions.
     ///
-    /// A crash between the two leaves unnamed residue, which reuse would reset; segment
-    /// identifiers are never reused, so the residue is never read.
+    /// A crash between the two leaves unnamed residue. Reclaimed segments lie below the current
+    /// one and positions only grow, so the residue is never read.
     pub(crate) async fn run(mut self) -> Result<Reclaimed<E>, Error> {
         self.manifest.put_sync(self.named).await?;
         for batch in self.partitions.chunks(REMOVE_BATCH) {
@@ -495,11 +498,12 @@ pub(crate) struct Log<E: Context, I: Record, V: CodecShared> {
     manifest_dirty: bool,
     /// Segments the manifest names, including ones staged for the next cut.
     segments: BTreeSet<u64>,
-    /// The current segment's journal; absent while a job holds it or before the segment opens.
+    /// The current segment's journal. It is absent while a job holds it or before the segment
+    /// opens.
     current: Option<Journal<E, I, V>>,
     /// Full segments with appends no cut covers yet.
     sealed: BTreeMap<u64, Journal<E, I, V>>,
-    /// Segments whose journal is open (in `current`, `sealed`, or an in-flight append/cut job).
+    /// Segments whose journal is open (in `current`, `sealed`, or an in-flight append or cut).
     /// Their snapshots must not be evicted while open, or a read would cold-open the blob and fail
     /// with `BlobAlreadyOpen`.
     open_journals: BTreeSet<u64>,
@@ -511,8 +515,8 @@ pub(crate) struct Log<E: Context, I: Record, V: CodecShared> {
     opening: BTreeSet<u64>,
     /// Live rows per segment.
     live: BTreeMap<u64, u64>,
-    /// Named segments with no live row: the only reclamation candidates, kept as rows are
-    /// released and appended so reclamation never scans every segment.
+    /// Named segments with no live row, the only reclamation candidates. Releases and appends
+    /// keep it current, so reclamation never scans every segment.
     dead: BTreeSet<u64>,
     /// Next position.
     next: u64,
@@ -532,7 +536,7 @@ where
 {
     /// Opens the log and returns every recovered row with its position, in position order.
     ///
-    /// Every recovered row starts live; the caller releases the ones it does not keep.
+    /// Every recovered row starts live. The caller releases the ones it does not keep.
     pub(crate) async fn open(
         context: E,
         config: Config<V::Cfg>,
@@ -666,10 +670,10 @@ where
     ///
     /// Panics if a job is running, or if `entries` is empty or exceeds [`Self::room`].
     pub(crate) fn start_append(&mut self, entries: Vec<(I, V)>) -> AppendJob<E, I, V> {
-        assert!(!self.busy, "one job at a time");
+        assert!(!self.busy, "the log must be idle before starting a job");
         assert!(
             !entries.is_empty() && entries.len() as u64 <= self.room(),
-            "an append fits the current segment"
+            "an append must be nonempty and fit the current segment"
         );
         let first = self.next;
         let segment = self.segment(first);
@@ -724,7 +728,7 @@ where
             self.current = Some(journal);
             self.current_dirty = true;
         } else {
-            // The segment filled: the next cut closes it, and the next append opens its
+            // The segment filled, so the next cut closes it and the next append opens its
             // successor.
             self.sealed.insert(segment, journal);
             self.current_dirty = false;
@@ -738,7 +742,7 @@ where
     ///
     /// Panics if a job is running.
     pub(crate) fn start_cut(&mut self) -> Result<Option<CutJob<E, I, V>>, Error> {
-        assert!(!self.busy, "one job at a time");
+        assert!(!self.busy, "the log must be idle before starting a job");
         if !self.dirty() {
             return Ok(None);
         }
@@ -756,7 +760,7 @@ where
             let journal = self
                 .current
                 .take()
-                .expect("a dirty current segment is open");
+                .expect("a dirty current segment must be open");
             Some((self.segment(self.next), journal))
         } else {
             None
@@ -786,7 +790,7 @@ where
             if self.segment(self.next) == segment {
                 self.current = Some(journal);
             } else {
-                // The segment filled after the cut started: the next cut closes it.
+                // The segment filled after the cut started, so the next cut closes it.
                 self.sealed.insert(segment, journal);
             }
         }
@@ -829,7 +833,7 @@ where
     ///
     /// Panics if a job is running.
     pub(crate) fn start_reclaim(&mut self) -> Option<ReclaimJob<E>> {
-        assert!(!self.busy, "one job at a time");
+        assert!(!self.busy, "the log must be idle before starting a job");
         let current = self.segment(self.next);
         let segments = self
             .dead
@@ -854,8 +858,9 @@ where
             self.snapshots.remove(segment);
         }
         let Some(manifest) = self.manifest.take() else {
-            unreachable!("the manifest is held while no job runs");
+            unreachable!("the manifest must be held while no job runs");
         };
+
         // The cut that names a segment precedes any reclamation of it, so this write never
         // unnames a staged segment early.
         self.manifest_dirty = false;
@@ -952,6 +957,8 @@ where
         ]
     }
 
+    /// Returns the configuration of a segment's value journal.
+    ///
     /// Values are stored uncompressed, so a value's frame size is its encoded length plus the
     /// fixed checksum trailer.
     fn value_config(&self, segment: u64) -> glob::Config<V::Cfg> {
@@ -1110,11 +1117,11 @@ mod tests {
                 let opened = job.run().await.unwrap();
                 log.finish_open(opened);
                 let Access::Ready(reader) = log.access(position) else {
-                    panic!("an opened segment is readable");
+                    panic!("an opened segment must be readable");
                 };
                 reader
             }
-            Access::Opening | Access::Uncut => panic!("position is not readable"),
+            Access::Opening | Access::Uncut => panic!("a cut position must be readable"),
         }
     }
 
@@ -1141,9 +1148,11 @@ mod tests {
             assert_eq!(keys(&appended), (0..7).zip(10..17).collect::<Vec<_>>());
             assert_eq!(log.next(), 7);
             assert_eq!(log.durable(), 0);
+
             // Nothing is readable before a cut covers it.
             assert!(matches!(log.access(6), Access::Uncut));
 
+            // A cut makes every append durable and readable.
             cut(&mut log).await;
             assert_eq!(log.durable(), 7);
             assert!(!log.dirty());
@@ -1152,12 +1161,14 @@ mod tests {
             }
             drop(log);
 
+            // Reopening recovers every row.
             let (mut log, rows) = open(&context, 3).await;
             assert_eq!(keys(&rows), keys(&appended));
             assert_eq!((log.next(), log.durable()), (7, 7));
             for (position, row) in &rows {
                 assert_eq!(read(&mut log, *position, *row).await, row.key);
             }
+
             // Appends continue in the partially filled segment.
             let more = append(&mut log, [20, 21]).await;
             assert_eq!(keys(&more), vec![(7, 20), (8, 21)]);
@@ -1174,14 +1185,17 @@ mod tests {
             let (mut log, _) = open(&context, 2).await;
             append(&mut log, [1, 2]).await;
             cut(&mut log).await;
-            // The next append opens segment 1, which only the next cut names.
+
+            // The next append opens segment 1, and only the next cut names it.
             append(&mut log, [3]).await;
             assert!(log.dirty());
             drop(log);
 
+            // Reopening drops the uncut append.
             let (mut log, rows) = open(&context, 2).await;
             assert_eq!(keys(&rows), vec![(0, 1), (1, 2)]);
             assert_eq!(log.next(), 2);
+
             // Reusing the residue segment starts it empty.
             let appended = append(&mut log, [4]).await;
             assert_eq!(keys(&appended), vec![(2, 4)]);
@@ -1198,7 +1212,8 @@ mod tests {
             let (mut log, _) = open(&context, 2).await;
             let appended = append(&mut log, 0..6).await;
             cut(&mut log).await;
-            // Segment 0 loses its rows; segment 1 keeps one; segment 2 is current.
+
+            // Segment 0 loses its rows, segment 1 keeps one, and segment 2 is current.
             for position in [0, 1, 2] {
                 log.release(position);
             }
@@ -1208,12 +1223,13 @@ mod tests {
             assert_eq!(read(&mut log, 3, appended[3].1).await, 3);
             drop(log);
 
+            // After a reopen, a reader pins its segment. A closed segment is opened once, then
+            // shared.
             let (mut log, rows) = open(&context, 2).await;
             assert_eq!(
                 keys(&rows),
                 (2..6).map(|key| (key, key)).collect::<Vec<_>>()
             );
-            // A reader pins its segment: a closed segment is opened once, then shared.
             let pinned = reader(&mut log, 2).await;
             let shared = reader(&mut log, 3).await;
             log.release(2);
@@ -1251,8 +1267,8 @@ mod tests {
             cut(&mut log).await;
             assert_candidates(&log);
 
-            // Releasing every row of the current segment makes it a candidate, which it stops
-            // being once an append lands in it again; only the full segment is reclaimed.
+            // Releasing every row of the current segment makes it a candidate until an append
+            // lands in it again. Only the full segment is reclaimed.
             for position in [0, 1, 4] {
                 log.release(position);
                 assert_candidates(&log);
@@ -1290,14 +1306,16 @@ mod tests {
             append(&mut log, 0..3).await;
             cut(&mut log).await;
             drop(log);
+
+            // After a reopen, a second read of the closed segment waits on the first one's open.
             let (mut log, rows) = open(&context, 2).await;
             let Access::Open(job) = log.access(0) else {
-                panic!("a closed segment opens on demand");
+                panic!("a closed segment must open on demand");
             };
             assert!(matches!(log.access(1), Access::Opening));
             log.finish_open(job.run().await.unwrap());
             let Access::Ready(reader) = log.access(1) else {
-                panic!("an opened segment is shared");
+                panic!("an opened segment must be shared");
             };
             let (offset, size) = rows[1].1.value_location();
             assert_eq!(reader.get(offset, size).await.unwrap(), 1);
@@ -1309,6 +1327,7 @@ mod tests {
         deterministic::Runner::default().start(|context| async move {
             let (mut log, _) = open(&context, 3).await;
             append(&mut log, [1]).await;
+
             // The second append fills the segment the first one dirtied.
             append(&mut log, [2, 3]).await;
             cut(&mut log).await;
@@ -1327,8 +1346,9 @@ mod tests {
             let (mut log, _) = open(&context, 2).await;
             let rows = append(&mut log, [10]).await;
             cut(&mut log).await;
-            // Filling segment 0 moves its still-open Journal into `self.sealed` and advances
-            // `self.next` into segment 1.
+
+            // Filling segment 0 moves its still-open journal into `sealed` and advances `next`
+            // into segment 1.
             append(&mut log, [20]).await;
             log.release_snapshots();
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
@@ -1341,8 +1361,9 @@ mod tests {
             let (mut log, _) = open(&context, 2).await;
             let rows = append(&mut log, [10]).await;
             cut(&mut log).await;
-            // `start_append` advances `self.next` into segment 1 while `append_job` still holds
-            // segment 0's open Journal.
+
+            // `start_append` advances `next` into segment 1 while `append_job` still holds
+            // segment 0's open journal.
             let append_job = log.start_append(vec![(Row::new(20), 20)]);
             log.release_snapshots();
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
@@ -1358,18 +1379,22 @@ mod tests {
             let rows = append(&mut log, [10]).await;
             cut(&mut log).await;
             append(&mut log, [20]).await;
-            // `start_cut` takes `self.sealed` while `cut_job` still holds segment 0's open Journal.
+
+            // `start_cut` takes `sealed` while `cut_job` still holds segment 0's open journal.
             let cut_job = log.start_cut().unwrap().unwrap();
             log.release_snapshots();
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
             let started = cut_job.run().await.unwrap();
             let end = log.finish_cut(started).await.unwrap();
             log.mark_durable(end);
-            // Once the cut closes segment 0's journal, release_snapshots drops its snapshot and
-            // subsequent reads cold-open it cleanly.
+
+            // Once the cut closes segment 0's journal, `release_snapshots` drops its snapshot and
+            // later reads cold-open it cleanly.
             log.release_snapshots();
             assert!(!log.snapshots.contains_key(&0));
             assert_eq!(read(&mut log, 0, rows[0].1).await, 10);
+
+            // With its rows released, the closed segment is reclaimed.
             log.release(0);
             log.release(1);
             log.release_snapshots();
@@ -1385,6 +1410,7 @@ mod tests {
             append(&mut log, [1, 2]).await;
             let started = log.start_cut().unwrap().unwrap().run().await.unwrap();
             let durability = log.finish_cut(started);
+
             // The log is idle again before the cut is durable.
             assert!(log.idle());
             append(&mut log, [3, 4, 5]).await;

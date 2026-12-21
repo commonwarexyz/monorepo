@@ -8,23 +8,39 @@ use commonware_runtime::{
 
 /// Marshal's metrics.
 pub(crate) struct Metrics {
+    /// Staging requests refused while custody capacity is exhausted.
     pub(crate) stage_busy: Counter,
+    /// Public requests refused at a key or reply limit.
     pub(crate) waiters_busy: Counter,
+    /// Peer requests dropped at serving or parking capacity.
     pub(crate) serve_dropped: Counter,
+    /// Bytes in queued and running bulk appends.
     pub(crate) bulk_pending_bytes: Depth,
+    /// Outstanding resolver requests.
     pub(crate) inflight_requests: Depth,
+    /// Replies awaiting completion across all public request classes.
     pub(crate) waiter_replies: Depth,
+    /// Bytes reserved by probes, peer ranges and bulk appends.
     pub(crate) fetch_bytes: BudgetMetrics,
+    /// Bytes in queued and running custody appends.
     pub(crate) staged_bytes: BudgetMetrics,
+    /// Peer responses being served.
     pub(crate) serving: BudgetMetrics,
+    /// Peer requests parked on storage.
     pub(crate) parked_requests: BudgetMetrics,
+    /// Delivered outputs awaiting acknowledgement.
     pub(crate) pending_acks: BudgetMetrics,
+    /// Distinct targets across public request classes.
     pub(crate) waiter_keys: BudgetMetrics,
+    /// Additional replies parked on existing targets.
     pub(crate) duplicate_replies: BudgetMetrics,
+    /// Parked progress subscriptions.
     pub(crate) progress_waiters: BudgetMetrics,
+    /// Parked floor queries.
     pub(crate) floor_waiters: BudgetMetrics,
+    /// Fetched certificates being verified.
     pub(crate) certificate_verifications: BudgetMetrics,
-    /// The highest output index durable proofs authenticate that marshal took into its order.
+    /// The highest output index marshal took into its order from durable proofs.
     pub(crate) proven: Gauge,
     /// The highest output index delivered to the application.
     pub(crate) delivered: Gauge,
@@ -40,7 +56,7 @@ pub(crate) struct Metrics {
     pub(crate) fetches: Counter,
     /// Blocks received from peers.
     pub(crate) fetched_blocks: Counter,
-    /// Blocks found in the broadcast buffer instead of fetched.
+    /// Blocks found in the broadcast buffer without a fetch.
     pub(crate) buffered_blocks: Counter,
     /// Peer responses rejected.
     pub(crate) invalid_responses: Counter,

@@ -1,8 +1,8 @@
 //! Custody and lookups: staged and subscribed blocks, block and certificate lookups, progress.
 //!
-//! A staged block is written to the custody stream at once and its token resolves when the cut
-//! covering it is durable. A subscription resolves when the exact block is held durably; the
-//! broadcast buffer can supply it, but a subscription never starts a peer fetch.
+//! A staged block is queued on the custody stream at once, and its token resolves once a durable
+//! cut covers it. A subscription resolves when the exact block is held durably. The broadcast
+//! buffer can supply it, but a subscription never starts a peer fetch.
 
 use super::{Error, Event, Ledger, PartKey, Probe};
 use crate::{
@@ -29,14 +29,22 @@ use commonware_storage::Context;
 use commonware_utils::{Array, channel::oneshot};
 use std::{num::NonZeroU16, sync::Arc};
 
+/// Rejection for an encoded block too large to stage.
 const OVERSIZED: &str = "the encoded block exceeds the configured maximum";
+
+/// Rejection for a block outside the range this node still serves.
 const OUTSIDE_RETENTION: &str = "the block is outside the retained chain range";
 
-/// A listener owns no staging credit. If its body arrives during a stall, remember
-/// only its size and retry the cache once an append has made enough room.
+/// A broadcast-buffer subscription for a subscribed block that is not held.
+///
+/// A subscription owns no staging credit. A body that arrives while staging is full is dropped,
+/// and the buffer is read again once appends free enough room for its size.
 pub(super) enum Subscription {
+    /// Listening on the buffer. Dropping `_cancel` ends the listener.
     Listening { _cancel: oneshot::Sender<()> },
+    /// The body arrived while staging was full. Holds its encoded size.
     Waiting(usize),
+    /// Reading the body from the buffer again, with its encoded size set aside from staging.
     Reading(usize),
 }
 
@@ -177,8 +185,10 @@ where
         if self.buffer_closed || self.subscribers.keys().next().is_none() {
             return;
         }
-        // Keep listening for every distinct target. A missing block must not prevent
-        // a different subscriber from finding its body. Pace cache retries by byte size.
+
+        // Keep one listener per missing block, so a block that never arrives does not keep
+        // other subscribers from finding theirs. Buffer reads retry only while their sizes fit
+        // the staging room left.
         let mut room = self.staging_room();
         for entry in self.subscribing.values() {
             if let Subscription::Reading(size) = entry {
@@ -290,8 +300,10 @@ where
         }
     }
 
-    /// Public lookups own their demand until answered. They borrow idle bandwidth after
-    /// delivery and floor recovery have scheduled their work, without a second queue.
+    /// Answers public lookups and certificate requests from memory, storage, or peers.
+    ///
+    /// Block fetches use only the fetch budget left after delivery and floor recovery have
+    /// scheduled their work. A public fetch is canceled once no caller waits for it.
     fn drive_lookups(&mut self) {
         let mut canceled = Vec::new();
         for key in &self.public_fetches {
@@ -302,7 +314,7 @@ where
                 Key::Lqc { id } => {
                     self.certificate_waiters.contains_key(id) && !self.lqcs.contains_key(id)
                 }
-                _ => unreachable!("only explicit block and certificate fetches borrow capacity"),
+                _ => unreachable!("a public fetch must request a block or an L-QC"),
             };
             if !needed {
                 canceled.push(*key);
@@ -375,12 +387,15 @@ where
         }
     }
 
-    /// A durable floor permanently excludes these blocks, even if a read is still in flight.
+    /// Answers and drops the waiters of blocks below retention, and cancels their fetches.
+    ///
+    /// A durable floor excludes these blocks permanently, even while a read of one is in flight.
     pub(super) fn prune_waiters(&mut self) {
         let index = self.blocks.index();
         self.waiting
             .finish_local_misses(|block| index.admits(block));
-        // Newly accepted certificates can still be queued for their first append.
+
+        // A newly accepted L-QC may still be queued for its first append, so check `known`.
         let proofs = &self.proofs;
         self.certificate_waiters
             .finish_local_misses(|id| proofs.known(&id.get()));
@@ -425,7 +440,8 @@ where
                 }
             }
         }
-        // Dropped callers no longer wait.
+
+        // Drop the replies of callers that have gone.
         self.custody.sweep();
         self.subscribers.sweep();
         self.waiting.sweep();
@@ -454,8 +470,11 @@ where
         self.drive_lookups();
     }
 
-    /// Takes a block found in the broadcast buffer, or fetches it from peers when it was not
-    /// there and is wanted down to `low`.
+    /// Takes the result of a broadcast-buffer read.
+    ///
+    /// With a `probe`, a found block is queued for the order, and a miss fetches the block and
+    /// its ancestors from peers. Without one, a found block answers a subscription and is staged
+    /// once staging has room for it.
     pub(super) fn on_buffered(
         &mut self,
         block: BlockRef<H::Digest>,
@@ -481,7 +500,7 @@ where
             return;
         }
         let Some(body) = found else {
-            // Evicted while staging was full. The next drive re-arms the listener.
+            // The buffer evicted the body while staging was full. The next drive listens again.
             return;
         };
         if body.reference() != block {

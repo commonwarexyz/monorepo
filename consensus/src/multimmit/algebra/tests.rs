@@ -275,6 +275,8 @@ fn conflicting_extension_prevalidation_does_not_mutate_ancestry() {
         &body,
     )
     .unwrap();
+
+    // Plant a different parent for the second block of chain 1's extension.
     let suffix = paths.extension(ChainId::new(1)).unwrap();
     let mut ancestry = PathIndex::default();
     proposals.index(&mut ancestry).unwrap();
@@ -288,6 +290,8 @@ fn conflicting_extension_prevalidation_does_not_mutate_ancestry() {
             ),
         )
         .unwrap();
+
+    // Neither validation nor insertion changes the index on conflict.
     let before = ancestry.clone();
     assert_eq!(
         paths.validate_extensions(&ancestry),
@@ -304,8 +308,12 @@ fn ancestry_parent_entry_preserves_existing_edges() {
     let child = BlockRef::new(ChainId::new(0), Height::new(1), digest(b"child"));
     let mut ancestry = PathIndex::default();
     ancestry.insert_parent(child, parent).unwrap();
+
+    // Reinserting the same edge succeeds.
     let before = ancestry.clone();
     ancestry.insert_parent(child, parent).unwrap();
+
+    // A different parent digest, chain, or height is rejected and leaves the index unchanged.
     for (replacement, error) in [
         (
             BlockRef::new(parent.chain(), parent.height(), digest(b"other")),
@@ -425,6 +433,9 @@ fn branch_settlement_tracks_exact_children_of_the_current_final_tip() {
     let config = config(6);
     let leader = leader(6);
     let chain = ChainId::new(0);
+
+    // Each case gives the shared position, each signer's chain 0 extension labels, the expected
+    // final tip height, and whether chain 0 settles.
     let cases: &[(u32, &[&[u8]], u64, bool)] = &[
         (2, &[b"a", b"b", b"", b"", b"", b""], 2, true),
         (2, &[b"a", b"a", b"", b"", b"", b""], 2, false),
@@ -452,6 +463,9 @@ fn branch_settlement_tracks_exact_children_of_the_current_final_tip() {
                 .unwrap();
         assert_eq!(expected.get(chain).unwrap().height(), Height::new(height));
         assert_eq!(expected.settled(chain), Some(settled));
+
+        // Every insertion order matches batch extraction at each quorum prefix, and a second vote
+        // from a retained signer is ignored.
         for reverse in [false, true] {
             for rotation in 0..votes.len() {
                 let mut order = (0..votes.len()).collect::<Vec<_>>();
@@ -522,6 +536,9 @@ fn branch_settlement_excludes_adversarial_future_carry() {
             if final_tips.settled(ChainId::new(0)) != Some(true) {
                 continue;
             }
+
+            // Every V-QC that unseen voters, one faulty signer, and one omitted signer could
+            // still form selects the settled final tip as its safe tip.
             for unknown in 0..options.len() {
                 for faulty in 0..6 {
                     for replacement in &options {
@@ -583,6 +600,7 @@ fn extraction_errors_name_the_rejected_input() {
         Err(Error::Leader)
     );
 
+    // A signer outside the committee is rejected.
     let mut pool = PoolExtractor::new::<Sha256, FnDsa<FnDsa1024>>(&leader, config).unwrap();
     assert_eq!(
         pool.insert::<Sha256, FnDsa<FnDsa1024>>(&leader, outsider, &body),
@@ -593,6 +611,7 @@ fn extraction_errors_name_the_rejected_input() {
         Err(Error::Signer)
     );
 
+    // Tips out of chain order are rejected.
     let mut blocks = leader
         .proposals()
         .iter()
@@ -688,6 +707,8 @@ fn partial_position_extensions_share_proposal_ancestry_and_support() {
                 }
             })
             .collect::<Vec<_>>();
+
+        // Batch ancestry matches the reference.
         let (ordering, reference) = reference_votes(&leader, &votes);
         let prepared =
             PreparedVotes::new::<Sha256, FnDsa<FnDsa1024>, _>(&leader, indexed(&votes), config)
@@ -698,12 +719,17 @@ fn partial_position_extensions_share_proposal_ancestry_and_support() {
             expected_ancestry.insert_parent(*child, *parent).unwrap();
         }
         assert_eq!(ancestry, expected_ancestry);
+
+        // Safe tips of the largest V-QC prefix match the reference.
         let designated = &votes[..config.vqc_max_messages()];
         let safe =
             Tips::from_votes::<Sha256, FnDsa<FnDsa1024>, _>(&leader, indexed(designated), config)
                 .unwrap();
         assert_eq!(safe.blocks(), reference_safe(&leader, designated, config));
         assert_eq!(safe.get(chain).unwrap().height(), Height::new(3));
+
+        // Incremental and batch final tips match the reference at every quorum prefix, in both
+        // insertion orders.
         for reverse in [false, true] {
             let mut order = (0..votes.len()).collect::<Vec<_>>();
             if reverse {
@@ -809,7 +835,7 @@ fn cached_final_tip_matches_every_branch_prefix() {
                                     config,
                                 )
                                 .unwrap(),
-                                "participants={participants} fork={partial_forks} reverse={reverse} rotation={rotation} prefix={}",
+                                "incremental final tips must match batch extraction for participants={participants} fork={partial_forks} reverse={reverse} rotation={rotation} prefix={}",
                                 retained.len(),
                             );
                         }
@@ -864,8 +890,10 @@ fn cached_final_tip_extraction_performs_no_ancestry_walks() {
                 config,
             )
             .unwrap();
+
+            // Checking every extension block against the base by walking ancestry costs one
+            // parent lookup per height walked.
             super::path::take_parent_lookups();
-            // Every qualified prefix is a candidate in an ancestry-scanning extractor.
             for candidate in &paths.extension(ChainId::new(0)).unwrap()[1..] {
                 assert!(ancestry.extends_or_equals(base, *candidate).unwrap());
             }
@@ -873,6 +901,8 @@ fn cached_final_tip_extraction_performs_no_ancestry_walks() {
                 super::path::take_parent_lookups(),
                 (depth * (depth + 1) / 2) as usize,
             );
+
+            // The pool answers repeated queries from its cached candidate without any lookup.
             for _ in 0..8 {
                 assert_eq!(pool.final_tips().unwrap(), expected);
             }
@@ -971,7 +1001,7 @@ fn paired_vqc_messages(
     let replacement = (0..participants)
         .map(|signer| Participant::new(signer as u32))
         .find(|signer| !first_set.contains(signer))
-        .expect("a V-QC omits at least one participant");
+        .expect("a V-QC quorum must omit at least one participant");
     let replaced = first_messages[0];
 
     let mut shared = first_messages[1..].to_vec();
@@ -1103,10 +1133,13 @@ fn cross_pattern(participants: usize, certificate_chain: usize, forked: bool) ->
 /// Builds the votes of one cross-certificate scenario. Each field is one independent axis of the
 /// vote matrix that every vote in the scenario shares.
 struct CrossVotes<'a> {
+    /// The leader block every vote endorses.
     leader: &'a LeaderBlock<FnDsa<FnDsa1024>, Digest>,
+    /// The chain that plays each role in the scenario.
     pattern: CrossPattern,
+    /// The codec configuration of the scenario's committee.
     config: CodecConfig,
-    /// Signers that extend the forked chain on branch `a` rather than branch `b`.
+    /// Signers that extend the forked chain on branch `a`. The others extend branch `b`.
     branch: &'a BTreeSet<Participant>,
     /// Signers that vote the higher position on the rank chain.
     high_rank: &'a BTreeSet<Participant>,
@@ -1210,7 +1243,11 @@ struct CrossCase {
     second: CrossTally,
 }
 
-/// Correct non-designated signers cannot join the leader's vote pool.
+/// Builds two V-QCs and a finality pool for one leader, or returns `None` when too few signers
+/// may join a pool of `pool_size`.
+///
+/// Correct signers that sent a non-designated message in either V-QC cannot join the leader's vote
+/// pool.
 fn cross_case(
     rng: &mut TestRng,
     participants: usize,
@@ -1222,6 +1259,8 @@ fn cross_case(
     let faults = N5f1::max_faults(participants) as usize;
     let quorum = config.view_quorum();
     let designation = config.designation_quorum();
+
+    // The two V-QCs differ in one designated signer and share their non-designated signers.
     let [first_messages, second_messages] =
         paired_vqc_messages(rng, participants, quorum, designated_tally);
     let non_designated = first_messages
@@ -1229,6 +1268,9 @@ fn cross_case(
         .union(&second_messages.non_designated_set())
         .copied()
         .collect::<BTreeSet<_>>();
+
+    // Faults fall on non-designated signers first, since only faulty ones of them may join the
+    // pool.
     let mut preferred_faults = non_designated.iter().copied().collect::<Vec<_>>();
     preferred_faults.shuffle(rng);
     let mut remaining_faults = (0..participants)
@@ -1249,6 +1291,7 @@ fn cross_case(
         return None;
     }
 
+    // The branch holds `3f + 1` pool signers, including `2f + 1` designated signers of each V-QC.
     let first_designated = first_messages.designated_set();
     let second_designated = second_messages.designated_set();
     let mut shared_designated = first_designated
@@ -1279,6 +1322,7 @@ fn cross_case(
     assert!(first_designated.intersection(&branch).count() >= designation);
     assert!(second_designated.intersection(&branch).count() >= designation);
 
+    // The pool adds other allowed signers up to `pool_size`, in a random order.
     let mut pool_signers = branch.iter().copied().collect::<Vec<_>>();
     let mut pool_fill = allowed_pool
         .difference(&branch)
@@ -1322,6 +1366,9 @@ impl CrossCase {
         let participants = config.participants();
         let faults = N5f1::max_faults(participants) as usize;
         let actual_faults = faulty.len();
+
+        // The first `f + 1` correct designated signers of the first V-QC vote the higher
+        // rank-chain position.
         let high_rank = first_messages
             .designated_votes
             .iter()
@@ -1344,6 +1391,8 @@ impl CrossCase {
             branch: &branch,
             high_rank: &high_rank,
         };
+
+        // Every signer has one canonical vote. The pool reuses it.
         let pool_slots = pool_signers
             .iter()
             .enumerate()
@@ -1362,6 +1411,9 @@ impl CrossCase {
             .iter()
             .map(|signer| (*signer, canonical[signer.get() as usize].1.clone()))
             .collect::<Vec<_>>();
+
+        // In the V-QCs, faulty signers sign the alternate rank-chain position and correct signers
+        // repeat their canonical vote.
         let notarization = |signers: &[Participant]| {
             signers
                 .iter()
@@ -1402,6 +1454,8 @@ impl CrossCase {
         let participants = config.participants();
         let faults = N5f1::max_faults(participants) as usize;
         let leader = &fixture.leader;
+
+        // Correct signers never sign two different votes.
         let mut correct_votes = BTreeMap::<Participant, &VoteBody<Digest>>::new();
         for (signer, vote) in pool.iter().chain(first).chain(second) {
             if faulty.contains(signer) {
@@ -1412,6 +1466,7 @@ impl CrossCase {
             }
         }
 
+        // Batch extraction matches the reference for the pool and both V-QCs.
         let mut reference = ReferenceOrdering::new(leader, &fixture.parent_tips);
         reference.insert_path(&fixture.certificate_history);
         let reference_pool = reference.materialize(leader, pool);
@@ -1443,6 +1498,8 @@ impl CrossCase {
                 final_tips.settled(chain_id),
                 Some(expected_final.settled[chain])
             );
+
+            // Each V-QC's safe tip extends the final tip and equals it on settled chains.
             for safe in [&expected_first, &expected_second] {
                 assert!(reference.extends(expected_final.blocks[chain], safe[chain]));
                 if expected_final.settled[chain] {
@@ -1451,6 +1508,7 @@ impl CrossCase {
             }
         }
 
+        // The settled chain and the rank chain sit exactly at their thresholds.
         assert_eq!(
             reference_pool
                 .iter()
@@ -1491,6 +1549,8 @@ impl CrossCase {
         let faults = N5f1::max_faults(config.participants()) as usize;
         let designation = config.designation_quorum();
         let branch_tally = 3 * faults + 1;
+
+        // Only faulty producers fork.
         let forked_producers = reference.forked_producers();
         assert!(forked_producers.is_subset(faulty));
         if let Some(fork_chain) = pattern.fork_chain {
@@ -1498,6 +1558,8 @@ impl CrossCase {
                 forked_producers,
                 BTreeSet::from([Participant::new(fork_chain as u32)])
             );
+
+            // The branch block carries exactly `3f + 1` votes.
             let member = *reference_pool
                 .iter()
                 .find(|vote| branch.contains(&vote.signer))
@@ -1512,6 +1574,9 @@ impl CrossCase {
                     .count(),
                 branch_tally
             );
+
+            // One fork branch reaches `2f + 1` support, and both do once the pool holds `5f + 2`
+            // votes.
             let branch_support = reference_pool
                 .iter()
                 .map(|vote| *vote.paths[fork_chain].last().unwrap())
@@ -1526,6 +1591,8 @@ impl CrossCase {
                     .count(),
                 1 + usize::from(pool_size >= 5 * faults + 2)
             );
+
+            // No block off the branch reaches a DA quorum, even with every faulty vote added.
             let incompatible = reference_pool
                 .iter()
                 .flat_map(|vote| vote.paths[fork_chain].iter().copied())
@@ -1608,8 +1675,8 @@ fn cross_certificate_safe_and_final_tips_match_reference() {
         for pool_size in quorum..=participants {
             for actual_faults in 0..=faults {
                 for designated_tally in designation..=quorum {
-                    // Both certificates share all non-designated signers. At most
-                    // actual_faults of them can also vote in the pool.
+                    // Both V-QCs share their non-designated signers, and at most `actual_faults`
+                    // of them can also vote in the pool.
                     let class = (pool_size, actual_faults, designated_tally);
                     let excluded = (quorum - designated_tally).saturating_sub(actual_faults);
                     if pool_size <= participants - excluded {
@@ -1629,12 +1696,15 @@ fn cross_certificate_safe_and_final_tips_match_reference() {
                 }
             }
         }
-        assert_eq!(exercised, expected, "committee size {participants}");
+        assert_eq!(
+            exercised, expected,
+            "every reachable class must be exercised for committee size {participants}"
+        );
     }
 }
 
-/// Generates between `votes` vote descriptions, each a position up to 2 and an extension of up to
-/// two application bytes.
+/// Generates a number of vote descriptions in the range `votes`, each a position up to 2 and an
+/// extension of up to two application bytes.
 fn descriptions(
     u: &mut Unstructured<'_>,
     votes: RangeInclusive<usize>,
@@ -1691,6 +1761,8 @@ fn final_tips_match_materialized_reference() {
                     vote_with_digests(&leader, position, extension, config)
                 })
                 .collect::<Vec<_>>();
+
+            // Batch final tips match the reference.
             let production = FinalTips::from_pool::<Sha256, FnDsa<FnDsa1024>, _>(
                 &leader,
                 indexed(&votes),
@@ -1698,6 +1770,8 @@ fn final_tips_match_materialized_reference() {
             )
             .unwrap();
             let (blocks, positions, settled) = reference_final(&leader, &votes, config);
+
+            // Incremental extraction matches batch extraction at every quorum prefix.
             let mut incremental =
                 PoolExtractor::new::<Sha256, FnDsa<FnDsa1024>>(&leader, config).unwrap();
             for (index, vote) in votes.iter().enumerate() {

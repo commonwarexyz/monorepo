@@ -1,5 +1,5 @@
-//! In-flight requests and their reserved bytes. Demand stays with the order, floor,
-//! placement hint, or waiting caller until the next turn has credit to issue it.
+//! In-flight requests and their reserved bytes. Demand stays with the order, floor, placement
+//! hint, or waiting caller until a turn has fetch budget to issue it.
 
 use crate::multimmit::{marshal::wire::Key, types::BlockRef};
 use commonware_cryptography::Digest;
@@ -41,8 +41,8 @@ impl<D: Digest> Requests<D> {
         self.heads.contains_key(head)
     }
 
-    /// All live ranges for a head just supplied by another source. The hot path where
-    /// the range has already settled needs only the head lookup.
+    /// Returns the block requests in flight with head `block`, in key order. A head with no
+    /// request in flight returns without scanning.
     pub(super) fn ranges(&self, block: BlockRef<D>) -> Vec<Key<D>> {
         if !self.requests_head(&block) {
             return Vec::new();
@@ -102,8 +102,8 @@ impl<D: Digest> Requests<D> {
         true
     }
 
-    /// Retires block requests whose heads can no longer be stored, returning the
-    /// in-flight keys to cancel at the resolver.
+    /// Retires the block requests whose heads `admits` rejects, returning the keys to cancel at
+    /// the resolver.
     pub(super) fn prune_blocks(&mut self, admits: impl Fn(BlockRef<D>) -> bool) -> HashSet<Key<D>> {
         let keep = |key: &Key<D>| !matches!(key, Key::Blocks { head, .. } if !admits(*head));
         let mut canceled = HashSet::new();
@@ -129,7 +129,8 @@ impl<D: Digest> Requests<D> {
                 stale.push(*key);
             }
         }
-        // The map's order is arbitrary; the resolver sees a deterministic one.
+
+        // Sort so the resolver sees a deterministic order, since the map's order is arbitrary.
         stale.sort_unstable();
         stale
     }
@@ -209,6 +210,7 @@ mod tests {
             requests.stale(at(5), at(10)),
             vec![blocks(3, 1), blocks(5, 1), blocks(7, 1)]
         );
+
         // Re-asserted requests are fresh again.
         assert!(requests.stale(at(5), at(11)).is_empty());
         assert_eq!(requests.stale(at(10), at(20)), {

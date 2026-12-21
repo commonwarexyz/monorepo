@@ -53,8 +53,9 @@ pub(super) fn remaining_maxima(remaining: &[Coordinate], chains: usize) -> Vec<O
     maxima
 }
 
-// Actual slots and virtual stopping holes share the pass/offset/chain ordering key: the payment
-// pass, then pass A and pass B of the ordinary chains. Payment chains have no holes.
+/// Returns the expected order by sorting real slots and stopping holes on one (pass, offset,
+/// chain) key and ending at the first hole. The payment pass sorts first, then pass A and pass B
+/// of the ordinary chains. Payment chains have no holes, and without `settled` no chain has one.
 fn explicit_order(
     base: &[u64],
     target: &[u64],
@@ -119,6 +120,7 @@ pub(crate) fn exercise(input: &[u8]) {
     let mut next = || schedule.index();
     let chains = 2 + next() % 7;
     let mut base = (0..chains).map(|_| next() as u64).collect::<Vec<_>>();
+
     // Half the epochs run without payment chains.
     let payment = if next() % 2 == 0 {
         vec![false; chains]
@@ -151,6 +153,8 @@ pub(crate) fn exercise(input: &[u8]) {
             .iter()
             .map(|height| Height::new(*height))
             .collect::<Vec<_>>();
+
+        // The sweep and the full stream match the explicit order.
         let sweep_order = explicit_order(&base, &target, &proposed, Some(&settled), &payment);
         let horizontal_order = explicit_order(&base, &target, &proposed, None, &payment);
         let sweep = FinalSweep::new(
@@ -162,7 +166,8 @@ pub(crate) fn exercise(input: &[u8]) {
         )
         .unwrap();
         assert_eq!(sweep.planned(), sweep_order.len() as u64);
-        // The halt flag reports deferred target blocks; a hole after every real slot defers none.
+
+        // The halt flag reports deferred target blocks. A hole after every real slot defers none.
         assert_eq!(sweep.halted(), sweep_order.len() < horizontal_order.len());
         check_stream(sweep.into_stream(), &sweep_order, chains);
         check_stream(
@@ -176,8 +181,9 @@ pub(crate) fn exercise(input: &[u8]) {
             &horizontal_order,
             chains,
         );
-        // The order of the round: the sweep, then the opening of the next record, each slot
-        // emitted once at the next height of its chain.
+
+        // The round's order is the sweep, then the opening of the next record. Each slot is
+        // emitted once, at the next height of its chain.
         for &(chain, height) in sweep_order.iter().chain(&horizontal_order) {
             if height > emitted[chain] {
                 assert_eq!(height, emitted[chain] + 1);
@@ -187,10 +193,10 @@ pub(crate) fn exercise(input: &[u8]) {
         }
         assert_eq!(emitted, target);
 
-        let record = TipRecord::new(history, frontier(&target), proposed_heights.clone()).unwrap();
-        let commitment = record.commitment::<Sha256>();
         // The symbolic expansion yields the same dense sequence, also when resumed from the cut
         // it reached part way through.
+        let record = TipRecord::new(history, frontier(&target), proposed_heights.clone()).unwrap();
+        let commitment = record.commitment::<Sha256>();
         let fact = Arc::new(SweepFact::new(frontier(&target), proposed_heights, settled).unwrap());
         let record = Arc::new(record);
         let end = order_cut
@@ -209,7 +215,8 @@ pub(crate) fn exercise(input: &[u8]) {
             expanded.push((position.chain().get() as usize, position.height.get()));
         }
         let mut resumed = Expansion::new(expansion.cut().clone(), lanes.clone());
-        // A cut part way through a round still names the previous record; re-queueing the
+
+        // A cut part way through a round still names the previous record. Re-queueing the
         // sweep is harmless because the cut already covers whatever of it was emitted.
         if expansion.cut().history() != commitment {
             resumed.sweep(fact);
@@ -230,9 +237,11 @@ pub(crate) fn exercise(input: &[u8]) {
     }
 }
 
-/// Differential check for the payment tail. Explicitly enumerate each
-/// signer's path across honest and rival forks. The bounded reducer gets
-/// only tops and incremental parent links and must match the explicit oracle.
+/// Checks the payment tail reducer against an explicit oracle.
+///
+/// The oracle enumerates each signer's path across honest and rival forks. The bounded reducer
+/// sees only the path tops and the parent links supplied to it, and both its incremental and its
+/// one-call form must match the oracle.
 fn closing_suffix(input: &[u8]) {
     let mut bytes = ByteSchedule::cycling(input);
     let faults = bytes.index() % 4;
@@ -246,6 +255,10 @@ fn closing_suffix(input: &[u8]) {
     let mut tops = BTreeMap::new();
     let mut parents = BTreeMap::new();
     let mut frozen = Vec::new();
+
+    // Each voter extends every chain from its floor along a shared prefix, one of two branches
+    // past `split`, or a rival fork. Blocks with at least `threshold` honest votes form the
+    // expected tail.
     for chain in 0..chains {
         let floor = bytes.index() % 8;
         let split = bytes.index() % 8;
@@ -297,9 +310,13 @@ fn closing_suffix(input: &[u8]) {
         expected_tail_len += chain_blocks.len() as u64;
         expected_blocks.push(chain_blocks);
     }
+
+    // Some parent links are provided up front and the rest are fetched on demand.
     let all_parents = parents.clone();
     let (provided, fetched): (BTreeMap<_, _>, BTreeMap<_, _>) =
         parents.into_iter().partition(|_| bytes.byte() & 1 != 0);
+
+    // The incremental and one-call reducers agree with each other and with the oracle.
     let max_tops = tops.len();
     let mut incremental = PaymentCut::new(frozen.clone(), threshold, tops.clone()).unwrap();
     incremental.advance(&provided).unwrap();

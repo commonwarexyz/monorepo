@@ -34,7 +34,7 @@ impl Lanes {
             return Self::none();
         }
         Self::new((0..parameters.codec_config().chains()).map(|chain| {
-            let chain = u32::try_from(chain).expect("validated chain index fits u32");
+            let chain = u32::try_from(chain).expect("validated chain index must fit u32");
             parameters.payment_chain(ChainId::new(chain))
         }))
     }
@@ -76,6 +76,7 @@ mod tests {
         assert_eq!(Lanes::new([]), Lanes::none());
         assert!(Lanes::none().check(3).is_ok());
 
+        // Lanes with a payment chain answer per chain and must describe the chain count.
         let lanes = Lanes::new([false, true, false]);
         assert_eq!(
             (0..4).map(|chain| lanes.payment(chain)).collect::<Vec<_>>(),

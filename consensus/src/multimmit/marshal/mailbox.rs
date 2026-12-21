@@ -24,9 +24,9 @@ use std::{num::NonZeroUsize, sync::Arc};
 /// The handle to a running marshal: requests, and the reporter consensus feeds.
 ///
 /// Staging ([`Mailbox::stage_block`]) and subscriptions ([`Mailbox::subscribe_block`],
-/// [`Mailbox::subscribe_progress`]) wait for room when marshal's queue is full; other requests
-/// fail with [`Error::Busy`] instead. Once dequeued, a request that would exceed its
-/// outstanding key or reply allowance also returns [`Error::Busy`] (see [`super::Limits`]).
+/// [`Mailbox::subscribe_progress`]) wait for room when marshal's queue is full. Other requests
+/// fail with [`Error::Busy`]. Once dequeued, a request that would exceed its outstanding key or
+/// reply allowance in [`super::Limits::mailbox_size`] also returns [`Error::Busy`].
 pub struct Mailbox<H: Hasher, S: Scheme, B: Body<H>> {
     pub(super) ordering: H::Digest,
     sender: mpsc::Sender<Message<H, S, B>>,
@@ -103,13 +103,13 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
 
     /// Holds a complete block durably.
     ///
-    /// Returns once marshal accepted the block; the returned [`Custody`] resolves when the block
-    /// is crash-recoverable. With a [`Relay`](super::Relay), the block is also kept for
+    /// Returns once marshal accepted the block, and the returned [`Custody`] resolves when the
+    /// block is crash-recoverable. With a [`Relay`](super::Relay), the block is also kept for
     /// broadcast.
     ///
     /// Waits for room while marshal's queue is full, so subscriptions waiting there cannot starve
-    /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply
-    /// budget is full and [`Error::Rejected`] if the block exceeds the encoded size limit.
+    /// a producer's own blocks. Returns [`Error::Busy`] if the staging or custody reply budget is
+    /// full and [`Error::Rejected`] if the block exceeds the encoded size limit.
     pub async fn stage_block(&self, block: impl Into<Block<H, B>>) -> Result<Custody, Error> {
         let block = block.into();
         let staged = self.staged.as_ref().map(|_| Arc::clone(&block));
@@ -260,7 +260,7 @@ impl<H: Hasher, S: Scheme, B: Body<H>> Mailbox<H, S, B> {
 }
 
 /// Consensus reports its activity here. Only proofs, placement and certificate records matter
-/// to marshal; reporting never blocks consensus.
+/// to marshal, and reporting never blocks consensus.
 impl<H: Hasher, S: Scheme, B: Body<H>> Reporter for Mailbox<H, S, B> {
     type Activity = Activity<S, H::Digest>;
 
