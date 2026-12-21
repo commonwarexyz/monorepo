@@ -301,7 +301,7 @@ pub(crate) fn attestation(signer: u32) -> Attestation<FnDsa> {
 /// Fabricates a signature for a DA vote or nullification.
 pub(crate) fn role_attestation<R>(signer: u32) -> certificate::Attestation<R>
 where
-    R: certificate::Scheme<
+    R: certificate::Attester<
             Signature = commonware_cryptography_fn_dsa::Signature<
                 commonware_cryptography_fn_dsa::FnDsa512,
             >,

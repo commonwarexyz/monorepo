@@ -11,7 +11,7 @@ use commonware_consensus::{
 use commonware_cryptography::{
     Sha256, Signer,
     bls12381::primitives::variant::{MinPk, MinSig},
-    certificate::Scheme,
+    certificate::Roster,
     ed25519::{PrivateKey, PublicKey},
 };
 use commonware_math::algebra::Random as _;
@@ -37,7 +37,7 @@ struct FuzzInput {
 
 fn fuzz<S, L>(input: &FuzzInput, elector_config: L, certificate: Option<&S::Certificate>)
 where
-    S: Scheme<Name = PublicKey>,
+    S: Roster<Name = PublicKey>,
     L: elector::Config<S>,
 {
     let Ok(participants) = (1..=input.participants_count)

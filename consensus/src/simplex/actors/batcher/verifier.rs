@@ -10,7 +10,7 @@ use crate::{
 };
 use commonware_cryptography::{
     Digest,
-    certificate::{Attestation, Scheme as CertificateScheme},
+    certificate::{Attestation, Attester},
 };
 use commonware_parallel::Strategy;
 use commonware_runtime::telemetry::traces::TracedExt as _;
@@ -53,7 +53,7 @@ pub struct Batch<C> {
 ///
 /// Each kind certifies independently: a view can legitimately certify both
 /// a notarization and a nullification.
-struct Certification<C, S: CertificateScheme> {
+struct Certification<C, S: Attester> {
     /// Votes required to construct a certificate.
     quorum: usize,
     /// Progress toward a certificate.
@@ -61,7 +61,7 @@ struct Certification<C, S: CertificateScheme> {
 }
 
 /// The state of a [Certification].
-enum State<C, S: CertificateScheme> {
+enum State<C, S: Attester> {
     /// No certificate yet. Votes accumulate toward a quorum.
     Incomplete {
         /// Votes awaiting signature verification.
@@ -73,7 +73,7 @@ enum State<C, S: CertificateScheme> {
     Complete,
 }
 
-impl<C, S: CertificateScheme> Certification<C, S> {
+impl<C, S: Attester> Certification<C, S> {
     /// Creates an empty [State::Incomplete] whose vote buffers allocate lazily.
     const fn new(quorum: usize) -> Self {
         Self {
@@ -323,13 +323,13 @@ impl<D: Digest> ProposalState<D> {
 
 /// `Verifier` is a utility for tracking and verifying consensus messages.
 ///
-/// For schemes where [`Scheme::is_batchable()`](commonware_cryptography::certificate::Scheme::is_batchable)
+/// For schemes where [`Attester::is_batchable()`](commonware_cryptography::certificate::Attester::is_batchable)
 /// returns `true` (such as [ed25519], [bls12381_multisig] and [bls12381_threshold]), this struct collects
 /// messages and defers verification until enough messages exist to potentially reach a quorum, enabling
 /// efficient batch verification. For schemes where `is_batchable()` returns `false` (such as [secp256r1]),
 /// signatures are verified eagerly as they arrive since there is no batching benefit.
 ///
-/// Candidate quorums use [optimistic assembly](CertificateScheme::optimistic_assemble). Verified
+/// Candidate quorums use [optimistic assembly](Attester::optimistic_assemble). Verified
 /// votes are retained between attempts, and a verified quorum skips pending vote verification.
 ///
 /// Once polled, async construction moves the pending batch and accumulated verified votes into
@@ -668,7 +668,7 @@ mod tests {
         result.certificate
     }
 
-    impl<C, S: CertificateScheme> Certification<C, S> {
+    impl<C, S: Attester> Certification<C, S> {
         /// Returns the pending buffer (empty once complete).
         fn pending(&self) -> &[(C, Attestation<S>)] {
             match &self.state {

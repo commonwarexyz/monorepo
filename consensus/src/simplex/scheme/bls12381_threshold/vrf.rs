@@ -117,7 +117,7 @@ enum Role<N: Array, V: Variant> {
     },
 }
 
-/// BLS12-381 threshold VRF implementation of the [`certificate::Scheme`] trait.
+/// BLS12-381 threshold VRF implementation of the [`certificate::Signer`] trait.
 ///
 /// This scheme produces both vote signatures and per-round seed signatures.
 /// The seed can be extracted from certificates using the [`Seedable`] trait.
@@ -338,11 +338,10 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// Verifier of the certificates of [`Scheme`], built from the group key alone.
 ///
 /// The group key stays constant across reshares, so one instance verifies the certificates of
-/// every committee that shares it. It knows no committee, so it is neither a roster nor a
-/// scheme:
+/// every committee that shares it. It needs no committee roster.
 ///
 /// ```text
-///   type                  built from                          Verifier  Roster  Scheme
+///   type                  built from                          Verifier  Roster  Signer
 ///   Scheme                participants, polynomial (, share)  yes       yes     yes
 ///   CertificateVerifier   group key                           yes       no      no
 /// ```
@@ -360,7 +359,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// # };
 /// fn verifies<S: Verifies<Digest>>() {}
 /// fn roster<S: certificate::Roster>() {}
-/// fn signs<S: certificate::Scheme>() {}
+/// fn signs<S: certificate::Signer>() {}
 ///
 /// verifies::<CertificateVerifier<MinSig>>();
 /// verifies::<Scheme<PublicKey, MinSig>>();
@@ -380,7 +379,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// # };
 /// fn verifies<S: Verifies<Digest>>() {}
 /// fn roster<S: certificate::Roster>() {}
-/// fn signs<S: certificate::Scheme>() {}
+/// fn signs<S: certificate::Signer>() {}
 ///
 /// roster::<CertificateVerifier<MinSig>>();
 /// ```
@@ -397,7 +396,7 @@ impl<N: Array, V: Variant> Scheme<N, V> {
 /// # };
 /// fn verifies<S: Verifies<Digest>>() {}
 /// fn roster<S: certificate::Roster>() {}
-/// fn signs<S: certificate::Scheme>() {}
+/// fn signs<S: certificate::Signer>() {}
 ///
 /// signs::<CertificateVerifier<MinSig>>();
 /// ```
@@ -968,32 +967,8 @@ impl<N: Array, V: Variant> certificate::Roster for Scheme<N, V> {
     }
 }
 
-impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
+impl<N: Array, V: Variant> certificate::Attester for Scheme<N, V> {
     type Signature = Signature<V>;
-
-    fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
-        let share = self.share()?;
-
-        let namespace = self.namespace();
-        let vote_namespace = subject.namespace(namespace);
-        let vote_message = subject.message();
-        let vote_signature =
-            threshold::sign_message::<V>(share, vote_namespace, &vote_message).value;
-
-        let seed_message = seed_message_from_subject(&subject);
-        let seed_signature =
-            threshold::sign_message::<V>(share, &namespace.seed, &seed_message).value;
-
-        let signature = Signature {
-            vote_signature,
-            seed_signature,
-        };
-
-        Some(Attestation {
-            signer: share.index,
-            signature: Lazy::encoded(signature),
-        })
-    }
 
     fn verify_attestation<R, D>(
         &self,
@@ -1203,16 +1178,38 @@ impl<N: Array, V: Variant> certificate::Scheme for Scheme<N, V> {
         .into())
     }
 
-    fn apply_signature(&self, _signature: &Lazy<Self::Signature>) -> Option<u64> {
-        None
-    }
-
     fn is_attributable() -> bool {
         false
     }
 
     fn is_batchable() -> bool {
         true
+    }
+}
+
+impl<N: Array, V: Variant> certificate::Signer for Scheme<N, V> {
+    fn sign<D: Digest>(&self, subject: Subject<'_, D>) -> Option<Attestation<Self>> {
+        let share = self.share()?;
+
+        let namespace = self.namespace();
+        let vote_namespace = subject.namespace(namespace);
+        let vote_message = subject.message();
+        let vote_signature =
+            threshold::sign_message::<V>(share, vote_namespace, &vote_message).value;
+
+        let seed_message = seed_message_from_subject(&subject);
+        let seed_signature =
+            threshold::sign_message::<V>(share, &namespace.seed, &seed_message).value;
+
+        let signature = Signature {
+            vote_signature,
+            seed_signature,
+        };
+
+        Some(Attestation {
+            signer: share.index,
+            signature: Lazy::encoded(signature),
+        })
     }
 }
 
@@ -1238,7 +1235,7 @@ mod tests {
                 variant::{MinPk, MinSig, Variant},
             },
         },
-        certificate::{Roster as _, Scheme as _, Verifier as _, mocks::Fixture},
+        certificate::{Attester as _, Roster as _, Signer as _, Verifier as _, mocks::Fixture},
         ed25519,
         ed25519::certificate::mocks::participants as ed25519_participants,
         sha256::Digest as Sha256Digest,

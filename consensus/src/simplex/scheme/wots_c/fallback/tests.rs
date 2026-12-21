@@ -6,8 +6,8 @@ use crate::{
 use commonware_codec::{Decode, DecodeExt, EncodeSize, MaxEncodeSize};
 use commonware_cryptography::{
     certificate::{
-        AssemblyError, Attestation, Scheme as CertificateScheme, Signers, Verifier, individual,
-        mocks::Fixture,
+        AssemblyError, Attestation, Attester, Signer as _, Signers, StatefulSigner as _, Verifier,
+        individual, mocks::Fixture,
     },
     ed25519,
     sha256::Digest as Hash,
@@ -54,8 +54,8 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
     // Finalize and nullify share the second slot of view 8 across all clones.
     let last = proposal(8);
     let finalize = Subject::Finalize { proposal: &last };
-    let vote = voter.sign(finalize).unwrap();
-    assert!(clone.sign(timeout(8)).is_none());
+    let vote = voter.sign_after(finalize, 0).unwrap();
+    assert!(clone.sign_after(timeout(8), 0).is_none());
     assert!(matches!(vote.signature.get(), Some(Proof::Wots(s)) if s.slot == 15));
     assert!(verifier.verify_attestation(&mut rng, finalize, &vote, &Sequential));
 
@@ -63,13 +63,13 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
     let restarted = committee().schemes.remove(0);
     assert_eq!(restarted.apply_signature(&vote.signature), None);
     assert_eq!(restarted.apply_signature(&vote.signature), None);
-    assert!(restarted.sign(timeout(8)).is_none());
-    assert!(restarted.sign(finalize).is_none());
+    assert!(restarted.sign_after(timeout(8), 0).is_none());
+    assert!(restarted.sign_after(finalize, 0).is_none());
     let mut other = last.clone();
     other.payload = Hash([2; 32]);
     assert!(
         restarted
-            .sign(Subject::Finalize { proposal: &other })
+            .sign_after(Subject::Finalize { proposal: &other }, 0)
             .is_none()
     );
 
@@ -80,20 +80,23 @@ fn assigned_slots_allow_late_votes_and_exclude_conflicts() {
         (timeout(1), Some(1)),
         (timeout(u64::MAX), None),
     ] {
-        let att = restarted.sign(subject).unwrap();
+        let att = restarted.sign_after(subject, 0).unwrap();
         match att.signature.get().unwrap() {
             Proof::Wots(s) => assert_eq!(Some(s.slot), slot),
             Proof::Fallback(_) => assert_eq!(slot, None),
         }
         assert!(verifier.verify_attestation(&mut rng, subject, &att, &Sequential));
-        assert!(verifier.sign(subject).is_none());
+        assert!(verifier.sign_after(subject, 0).is_none());
     }
-    assert!(voter.sign(timeout(0)).is_none());
+    assert!(voter.sign_after(timeout(0), 0).is_none());
     assert!(
         voter
-            .sign::<Hash>(Subject::Nullify {
-                round: Round::new(EPOCH.next(), View::new(9)),
-            })
+            .sign_after::<Hash>(
+                Subject::Nullify {
+                    round: Round::new(EPOCH.next(), View::new(9)),
+                },
+                0
+            )
             .is_none()
     );
 }
@@ -112,7 +115,7 @@ fn certificates_follow_the_signed_view_in_mixed_batches_and_light_proofs() {
         let votes = schemes
             .iter()
             .take(3)
-            .map(|s| s.sign(timeout(view)).unwrap());
+            .map(|s| s.sign_after(timeout(view), 0).unwrap());
         verifier.assemble(non_empty![@votes], &Sequential).unwrap()
     };
     let wots = build(8);
@@ -222,7 +225,7 @@ fn valid_signatures_under_the_wrong_key_are_rejected() {
     }
 
     // Both individual and optimistic verification must retain the invalid signer.
-    let good = schemes[3].sign(subject).unwrap();
+    let good = schemes[3].sign_after(subject, 0).unwrap();
     let prover = verifier.prover(&Sequential).unwrap();
     let light = Light::new(NS, EPOCH, prover.checkpoint()).unwrap();
     for votes in [&early, &wrong_slot] {
@@ -333,8 +336,8 @@ fn lazy_attestations_keep_adjacent_signatures_separate() {
     let Fixture {
         schemes, verifier, ..
     } = committee();
-    let wots = schemes[0].sign(timeout(8)).unwrap();
-    let fallback = schemes[0].sign(timeout(9)).unwrap();
+    let wots = schemes[0].sign_after(timeout(8), 0).unwrap();
+    let fallback = schemes[0].sign_after(timeout(9), 0).unwrap();
 
     // Corrupt the slot without changing the first signature's width.
     //
@@ -384,8 +387,7 @@ fn slh_dsa_fallback_keeps_wots_votes_unpadded() {
     // An unknown tag must fail before decoding a payload.
     assert!(Attestation::<DefaultScheme>::decode(bytes::Bytes::from_static(&[0, 2])).is_err());
     assert!(
-        <DefaultScheme as CertificateScheme>::Signature::decode(bytes::Bytes::from_static(&[2]))
-            .is_err()
+        <DefaultScheme as Attester>::Signature::decode(bytes::Bytes::from_static(&[2])).is_err()
     );
 }
 
@@ -395,7 +397,7 @@ mod conformance {
     use crate::simplex::types::Artifact;
     use commonware_codec::conformance::CodecConformance;
 
-    type Signature = <TestScheme as CertificateScheme>::Signature;
+    type Signature = <TestScheme as Attester>::Signature;
     type Certificate = <TestScheme as Verifier>::Certificate;
     type LightCertificate = <Light as Verifier>::Certificate;
 

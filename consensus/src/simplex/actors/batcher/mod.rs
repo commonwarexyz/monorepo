@@ -13,7 +13,7 @@ use crate::{
     types::{Epoch, View, ViewDelta},
 };
 pub use actor::Actor;
-use commonware_cryptography::certificate::Scheme;
+use commonware_cryptography::certificate::Attester;
 use commonware_p2p::Blocker;
 use commonware_parallel::Strategy;
 pub use ingress::{Mailbox, Message};
@@ -21,7 +21,7 @@ pub use round::Round;
 use std::num::NonZeroUsize;
 pub use verifier::Verifier;
 
-pub struct Config<S: Scheme, B: Blocker, Re: Reporter, Rl: Relay, T: Strategy> {
+pub struct Config<S: Attester, B: Blocker, Re: Reporter, Rl: Relay, T: Strategy> {
     pub scheme: S,
 
     pub blocker: B,

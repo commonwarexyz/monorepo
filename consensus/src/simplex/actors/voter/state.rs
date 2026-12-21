@@ -12,7 +12,7 @@ use crate::{
         scheme::Scheme,
         types::{
             Artifact, Context, Finalization, Finalize, Kind as CertificateKind, Notarization,
-            Notarize, Nullification, Nullify, Proposal, Vote,
+            Notarize, Nullification, Nullify, Proposal, Subject, Vote,
         },
     },
     types::{Epoch, Participant, Round as Rnd, TermLength, View, ViewDelta},
@@ -145,7 +145,7 @@ pub struct CertificateFetch {
 }
 
 /// Configuration for initializing [`State`].
-pub struct Config<S: certificate::Scheme, L: Elector<S>> {
+pub struct Config<S: certificate::StatefulSigner, L: Elector<S>> {
     pub scheme: S,
     pub elector: L,
     pub epoch: Epoch,
@@ -552,16 +552,20 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if view != self.view {
             return None;
         }
-        let round = self.views.get_mut(&view).expect("current round must exist");
-        if round.reserve_nullify()? {
+        let state = self.views.get_mut(&view).expect("current round must exist");
+        if state.reserve_nullify()? {
             return Some((true, self.nullify_vote.as_deref()?.clone()));
         }
 
         // Signing can fail after the timeout has reserved the decision.
-        let vote = Nullify::sign::<D>(self.scheme.as_ref(), Rnd::new(self.epoch, view))?;
+        let round = Rnd::new(self.epoch, view);
+        let attestation = self
+            .scheme
+            .sign_after::<D>(Subject::Nullify { round }, self.last_finalized.get())?;
+        let vote = Nullify { round, attestation };
         self.nullify_vote = Some(Box::new(vote.clone()));
         self.nullify_views.insert(view);
-        if let Some(leader) = round.leader() {
+        if let Some(leader) = state.leader() {
             self.timeouts
                 .get_or_create(&Timeout::new(&leader.key, reason))
                 .inc();
@@ -743,7 +747,7 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.verification_matches(view) {
             return None;
         }
-        let candidate = self
+        let proposal = self
             .views
             .get_mut(&view)
             .and_then(|round| round.construct_notarize().cloned())?;
@@ -751,7 +755,16 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
 
         // The round has reserved this vote. A verifier or exhausted signer cannot issue it on a
         // later attempt either.
-        Notarize::sign(self.scheme.as_ref(), candidate)
+        let subject = Subject::Notarize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Notarize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Construct a finalize vote if the round provides a candidate and it is safe to do so.
@@ -796,10 +809,19 @@ impl<E: Clock + CryptoRng + Metrics, S: Scheme<D>, L: Elector<S>, D: Digest> Sta
         if !self.explicit_parent_ready(proposal) {
             return None;
         }
-        let candidate = self.views.get_mut(&view)?.construct_finalize()?.clone();
+        let proposal = self.views.get_mut(&view)?.construct_finalize()?.clone();
 
         // The finalize decision stands even if a verifier or exhausted signer cannot sign.
-        Finalize::sign(self.scheme.as_ref(), candidate)
+        let subject = Subject::Finalize {
+            proposal: &proposal,
+        };
+        let attestation = self
+            .scheme
+            .sign_after::<D>(subject, self.last_finalized.get())?;
+        Some(Finalize {
+            proposal,
+            attestation,
+        })
     }
 
     /// Returns the proposal for `view` if it is eligible for forwarding
@@ -1928,11 +1950,11 @@ mod tests {
     use rstest::rstest;
     use std::{marker::PhantomData, sync::Arc, time::Duration};
 
-    fn round_robin<S: certificate::Scheme>(scheme: &S) -> RoundRobinElector<S> {
+    fn round_robin<S: certificate::Roster>(scheme: &S) -> RoundRobinElector<S> {
         <RoundRobin>::default().build(scheme.participants())
     }
 
-    fn round_robin_with_term<S: certificate::Scheme>(
+    fn round_robin_with_term<S: certificate::Roster>(
         scheme: &S,
         term_length: TermLength,
         stall_timeout: NonZeroDuration,
@@ -2200,7 +2222,7 @@ mod tests {
         _phantom: PhantomData<S>,
     }
 
-    impl<S: certificate::Scheme> Elector<S> for RequireCertificateElector<S> {
+    impl<S: certificate::Roster> Elector<S> for RequireCertificateElector<S> {
         type Mode = Dynamic;
 
         fn terms(&self) -> Terms {
@@ -8272,7 +8294,7 @@ mod tests {
     #[derive(Clone)]
     struct RepeatLeaderElector;
 
-    impl<S: certificate::Scheme> Elector<S> for RepeatLeaderElector {
+    impl<S: certificate::Roster> Elector<S> for RepeatLeaderElector {
         type Mode = crate::simplex::elector::Scheduled;
 
         fn terms(&self) -> Terms {

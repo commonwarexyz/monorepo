@@ -10,7 +10,7 @@ use crate::{
     types::{Epoch, ViewDelta},
 };
 pub use actor::Actor;
-use commonware_cryptography::{Digest, certificate::Scheme};
+use commonware_cryptography::{Digest, certificate::StatefulSigner};
 use commonware_p2p::Blocker;
 use commonware_runtime::buffer::paged::CacheRef;
 use core::num::{NonZeroU64, NonZeroUsize};
@@ -20,7 +20,7 @@ pub use ingress::Message;
 use std::time::Duration;
 
 pub struct Config<
-    S: Scheme,
+    S: StatefulSigner,
     L: Elector<S>,
     B: Blocker,
     D: Digest,

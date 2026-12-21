@@ -8,7 +8,7 @@ use commonware_cryptography::{
             variant::{MinPk, MinSig, Variant},
         },
     },
-    certificate::{Attestation, Scheme as _},
+    certificate::{Attestation, Signer as _},
     ed25519::{self, PrivateKey},
     impl_certificate_bls12381_threshold,
     sha256::Digest as Sha256Digest,

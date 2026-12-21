@@ -256,7 +256,7 @@ impl<S: Scheme> Generic<S> {
 
     fn validate(parameters: &Parameters, ordinary: &S::Ordinary) -> Result<(), Error> {
         let codec = parameters.codec_config();
-        if parameters.payments() && !<S::Da as certificate::Scheme>::is_attributable() {
+        if parameters.payments() && !<S::Da as certificate::Attester>::is_attributable() {
             return Err(Error::Receipts);
         }
         let participants = ordinary.participants();
