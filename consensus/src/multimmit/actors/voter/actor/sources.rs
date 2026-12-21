@@ -644,7 +644,9 @@ where
                 .poll(|cx| self.app.poll_completed(cx))
                 .map(RuntimeEvent::Application),
             Arm::Crypto => probe.poll(|cx| {
-                if let Err(error) = self.crypto.dispatch_ready(cx, &mut self.tasks) {
+                if let Err(error) = self.crypto.dispatch_ready(cx, &mut self.tasks, |id| {
+                    self.machine.machine().contains_durable_effect(id)
+                }) {
                     return Poll::Ready(RuntimeEvent::SigningFailed(error));
                 }
                 self.crypto.poll_completed(cx).map(RuntimeEvent::Crypto)

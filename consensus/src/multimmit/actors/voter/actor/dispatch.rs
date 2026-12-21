@@ -128,7 +128,6 @@ where
 
     /// Retires volatile publication attempts the machine discharged.
     fn retire(&mut self, retired: &[EffectId]) {
-        self.crypto.retire(retired);
         self.egress.retire(retired);
         self.hooks.retired(retired);
         let _ = self

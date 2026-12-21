@@ -277,23 +277,16 @@ impl<T: VoterTypes> CryptoExecutor<T> {
         Ok(())
     }
 
-    /// Retirement cancels a pending reservation and burns any keys already taken.
-    pub(super) fn retire(&mut self, retired: &[EffectId]) {
-        if self.waiting.is_empty() {
-            return;
-        }
-        for id in retired {
-            self.waiting.remove(&(Priority::Control, *id));
-            self.waiting.remove(&(Priority::Data, *id));
-        }
-    }
-
     /// Poll each reservation at most once per turn, in priority and effect order.
     pub(super) fn dispatch_ready(
         &mut self,
         cx: &mut Context<'_>,
         tasks: &mut TaskReservations,
+        is_live: impl Fn(EffectId) -> bool,
     ) -> Result<(), Fatal> {
+        // View compaction and finality can retire a signing choice while it
+        // waits for keys. Dropping its reservation burns any partial grant.
+        self.waiting.retain(|&(_, id), _| is_live(id));
         let mut start = Unbounded;
         while let Some((key, result)) =
             self.waiting
