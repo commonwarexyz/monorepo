@@ -330,6 +330,10 @@ impl crate::Storage for Storage {
                     .parent()
                     .ok_or_else(|| Error::PartitionMissing(partition.into()))?;
 
+                // A new open consumes a descriptor. Keep up with earlier
+                // drops even when every background close is busy.
+                storage.pool.before_open();
+
                 // Skip the directory check on the common successful path.
                 let open = || {
                     fs::OpenOptions::new()
@@ -1296,6 +1300,46 @@ mod tests {
         fs::remove_dir_all(directory).unwrap();
     }
 
+    /// Repeated opens must not accumulate descriptors while the ordinary
+    /// close worker is busy reclaiming an earlier file.
+    #[test]
+    fn test_open_bounds_queued_descriptors() {
+        struct SlowClose(mpsc::Sender<()>, mpsc::Receiver<()>);
+
+        impl Drop for SlowClose {
+            fn drop(&mut self) {
+                let _ = self.0.send(());
+                let _ = self.1.recv_timeout(Duration::from_secs(10));
+            }
+        }
+
+        let (storage, directory) = test_storage(|| Pool::start(2, Duration::from_secs(10)));
+        iouring::Runner::default().start(|_| async {
+            // Occupy the only background close slot.
+            let (start, started) = mpsc::channel();
+            let (release, wait) = mpsc::channel();
+            storage.pool.opened();
+            storage.pool.close(SlowClose(start, wait));
+            started.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            for _ in 0..64 {
+                drop(storage.open("p", b"x").await.unwrap());
+            }
+            storage.scan("p").await.unwrap();
+
+            let path = directory.join("p").join(hex(b"x"));
+            let files = fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target == &path)
+                .count();
+            release.send(()).unwrap();
+            assert_eq!(files, 1);
+        });
+        storage.shutdown();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     /// A cancelled reopen credits a successful flush or passes on its
     /// failure, even if the successor has already claimed the name.
     #[rstest::rstest]
@@ -1546,7 +1590,7 @@ mod tests {
             let (blob, data) = lifecycle_blob(&storage, b"x").await;
             let path = directory.join("partition").join(hex(b"x"));
             let original = fs::metadata(&path).unwrap().permissions();
-            fs::set_permissions(&path, fs::Permissions::from_mode(0)).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
 
             // Privileged test runners can still open a mode-zero file.
             if File::open(&path).is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {

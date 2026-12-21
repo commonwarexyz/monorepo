@@ -5,8 +5,9 @@
 //! work, including predecessor flushes and closes, needs no turn.
 //!
 //! Foreground jobs and deferred closes alternate when both are ready.
-//! Limit concurrent reclamation so it cannot occupy every worker. A
-//! burst may still retain descriptors until the close queue drains.
+//! Limit background reclamation so it cannot occupy every worker. An
+//! open also retires one queued file before acquiring another descriptor.
+//! A burst may still retain descriptors until the close queue drains.
 //!
 //! Threads own only the queue. Dropping the last pool handle can happen
 //! on a ring worker, so it signals the threads without joining them.
@@ -48,7 +49,7 @@ struct Queue {
     drained: Condvar,
     /// Maximum simultaneous filesystem calls.
     limit: usize,
-    /// Maximum concurrent deferred closes. A foreground job can still
+    /// Maximum concurrent background closes. A foreground job can still
     /// run while every allowed close is busy.
     close_limit: usize,
     /// Idle lifetime of a worker beyond the first.
@@ -211,6 +212,16 @@ impl Pool {
             self.0.push(state, job, true);
         }
         Ok(())
+    }
+
+    /// Opening a file must not let a stream of open/drop pairs accumulate
+    /// descriptors behind slow closes. Take one from the back, leaving the
+    /// oldest files to the background workers. Run it outside the lock.
+    pub(super) fn before_open(&self) {
+        let close = self.0.state.lock().closes.pop_back();
+        if let Some(close) = close {
+            close();
+        }
     }
 
     /// A blob can outlive the runner. Keep one worker for its eventual
