@@ -113,11 +113,19 @@ impl Deadline {
 
     const fn fire<P: Array, S: Scheme, D: Digest>(self) -> (Source, RuntimeEvent<P, S, D>) {
         match self {
-            Self::Timer(TimerKind::View) => (Source::Timer, RuntimeEvent::ViewTimer),
-            Self::Timer(TimerKind::Production) => (Source::Timer, RuntimeEvent::ProductionTimer),
-            Self::Timer(TimerKind::Pace) => (Source::Timer, RuntimeEvent::PaceTimer),
+            Self::Timer(kind) => (Source::Timer, kind.event()),
             Self::Publication => (Source::Publication, RuntimeEvent::Publication),
             Self::Heartbeat => (Source::Heartbeat, RuntimeEvent::Heartbeat),
+        }
+    }
+}
+
+impl TimerKind {
+    const fn event<P: Array, S: Scheme, D: Digest>(self) -> RuntimeEvent<P, S, D> {
+        match self {
+            Self::View => RuntimeEvent::ViewTimer,
+            Self::Production => RuntimeEvent::ProductionTimer,
+            Self::Pace => RuntimeEvent::PaceTimer,
         }
     }
 }
@@ -538,9 +546,7 @@ where
                 Source::Timer => cursor
                     .timers()
                     .find(|&kind| self.timers.due(kind, now))
-                    .map_or(Poll::Pending, |kind| {
-                        Poll::Ready(Deadline::Timer(kind).fire().1)
-                    }),
+                    .map_or(Poll::Pending, |kind| Poll::Ready(kind.event())),
                 Source::Resolution => self.poll_arm(Arm::Resolution, &mut Probe::Now),
                 Source::Observation => self.poll_arm(Arm::Observation, &mut Probe::Now),
                 Source::Publication => {
@@ -810,8 +816,9 @@ mod tests {
     fn earliest_deadline_uses_timer_order_only_for_ties() {
         let now = SystemTime::UNIX_EPOCH;
         let later = now + std::time::Duration::from_secs(1);
-        for (index, expected) in TimerKind::ALL.into_iter().enumerate() {
-            let armed = |kind| TimerKind::ALL[index..].contains(&kind).then_some(now);
+        let priority = [TimerKind::View, TimerKind::Production, TimerKind::Pace];
+        for (index, expected) in priority.into_iter().enumerate() {
+            let armed = |kind| priority[index..].contains(&kind).then_some(now);
             assert_eq!(
                 Deadline::earliest(armed, Some(now), now),
                 (now, Deadline::Timer(expected))
