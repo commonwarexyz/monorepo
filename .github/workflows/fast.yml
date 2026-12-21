@@ -1204,7 +1204,10 @@ jobs:
         uses: ./.github/actions/setup
         with:
           toolchain: ${{ steps.toolchain.outputs.version }}
-          additional-cache-keys: ${{ matrix.partition.name }}
+          # Include the toolchain so kache only prefetches artifacts for this compiler.
+          additional-cache-keys: |-
+            ${{ matrix.partition.name }}
+            ${{ matrix.toolchain }}
           kache-r2-bucket: ${{ secrets.SCCACHE_R2_BUCKET }}
           kache-r2-endpoint: ${{ secrets.SCCACHE_R2_ENDPOINT }}
           kache-r2-access-key-id: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
