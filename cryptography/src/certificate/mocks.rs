@@ -1,11 +1,17 @@
 //! Mocks for certificate schemes and shared tests for ordered signature lists.
 
-use super::{AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Verification};
+use super::{
+    AssemblyError, Attestation, Membership, Scheme, Signers, Subject, Term, Verification,
+    individual::Bundle,
+};
 #[commonware_macros::stability(ALPHA)]
-use super::{Bundler, Claim, Term, Verifier, individual::Bundle};
-use crate::ed25519::{PrivateKey, PublicKey as Ed25519PublicKey};
+use super::{Bundler, Claim, Verifier};
 #[commonware_macros::stability(ALPHA)]
-use crate::{Digest, sha256::Digest as Sha256Digest};
+use crate::sha256::Digest as Sha256Digest;
+use crate::{
+    Digest,
+    ed25519::{PrivateKey, PublicKey as Ed25519PublicKey},
+};
 use bytes::Bytes;
 #[commonware_macros::stability(ALPHA)]
 use commonware_codec::{Decode, Encode, FixedSize, types::lazy::Lazy};
@@ -414,7 +420,6 @@ where
     }
 
     /// Returns the signers of a certificate this ledger assembled, or `None` for an unknown one.
-    #[commonware_macros::stability(ALPHA)]
     pub fn certificate_signers(&self, certificate: &U64) -> Option<Signers> {
         let inner = self.shared.0.lock();
         inner
@@ -452,7 +457,6 @@ where
     /// Lists the signatures of attestations over any subjects, in input order.
     ///
     /// Like real schemes, signatures are not checked against the ledger.
-    #[commonware_macros::stability(ALPHA)]
     pub fn bundle<'a, S, I>(&self, attestations: NonEmpty<I>) -> Result<Bundle<U64>, AssemblyError>
     where
         S: Scheme<Signature = U64>,
@@ -462,7 +466,6 @@ where
     }
 
     /// Checks each signature against the ledger unless the caller already verified it.
-    #[commonware_macros::stability(ALPHA)]
     pub fn verify_bundle<'a, S, D>(&self, terms: &[Term<'a, S, D>], bundle: &Bundle<U64>) -> bool
     where
         S: Scheme<Signature = U64>,
@@ -648,16 +651,14 @@ macro_rules! impl_certificate_mock {
                 >::certificate_codec_config_unbounded()
             }
 
-            $crate::cfg_bundler! {
-                /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
-                /// an unknown one.
-                #[allow(dead_code)]
-                pub fn certificate_signers(
-                    &self,
-                    certificate: &commonware_utils::sequence::U64,
-                ) -> Option<$crate::certificate::Signers> {
-                    self.generic.certificate_signers(certificate)
-                }
+            /// Returns the signers of a certificate this scheme's ledger assembled, or `None` for
+            /// an unknown one.
+            #[allow(dead_code)]
+            pub fn certificate_signers(
+                &self,
+                certificate: &commonware_utils::sequence::U64,
+            ) -> Option<$crate::certificate::Signers> {
+                self.generic.certificate_signers(certificate)
             }
         }
 
@@ -856,50 +857,14 @@ macro_rules! impl_certificate_mock {
             }
         }
 
-        $crate::cfg_bundler! {
-            impl<
-                N: commonware_utils::Array,
-                const ATTRIBUTABLE: bool,
-                const BATCHABLE: bool,
-                const ALLOW_INVALID: bool,
-            > $crate::certificate::Bundler for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
-            {
-                type Bundle = $crate::certificate::individual::Bundle<Self::Signature>;
-
-                fn bundle<'a, I>(
-                    &self,
-                    attestations: commonware_utils::iter::NonEmpty<I>,
-                ) -> Result<Self::Bundle, $crate::certificate::AssemblyError>
-                where
-                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
-                {
-                    self.generic.bundle::<Self, _>(attestations)
-                }
-
-                fn verify_bundle<R, D>(
-                    &self,
-                    _rng: &mut R,
-                    terms: &[$crate::certificate::Term<'_, Self, D>],
-                    bundle: &Self::Bundle,
-                    _strategy: &impl commonware_parallel::Strategy,
-                ) -> bool
-                where
-                    R: rand_core::CryptoRng,
-                    D: $crate::Digest,
-                {
-                    self.generic.verify_bundle(terms, bundle)
-                }
-
-                fn max_bundle_size(terms: u32) -> usize {
-                    Self::Bundle::max_encode_size(terms)
-                }
-
-                fn bundle_codec_config(
-                    terms: u32,
-                ) -> <Self::Bundle as commonware_codec::Read>::Cfg {
-                    commonware_utils::Widen::widen(terms)
-                }
-            }
+        impl<
+            N: commonware_utils::Array,
+            const ATTRIBUTABLE: bool,
+            const BATCHABLE: bool,
+            const ALLOW_INVALID: bool,
+        > $crate::certificate::Bundler for Scheme<N, ATTRIBUTABLE, BATCHABLE, ALLOW_INVALID>
+        {
+            $crate::impl_certificate_individual!(@bundler);
         }
     };
 }
@@ -1717,7 +1682,6 @@ mod tests {
         );
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[test]
     fn certificates_report_their_signers() {
         let mut rng = test_rng();
@@ -1921,7 +1885,6 @@ mod tests {
         );
     }
 
-    #[commonware_macros::stability(ALPHA)]
     mod bundler {
         use crate::{
             certificate::{

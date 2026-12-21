@@ -1,16 +1,12 @@
 //! Signing and verification for schemes that retain individual signatures.
 
-use super::Certificate;
+use super::{Bundle, Certificate, bundle::collect_signatures};
 use crate::{
-    BatchEntry, BatchVerifier, Signer, Verifier as _,
+    BatchEntry, BatchVerifier, Digest, Signer, Verifier as _,
     certificate::{
-        AssemblyError, Attestation, Namespace, Scheme, Signers, Subject, Verification, Verifier,
+        AssemblyError, Attestation, Bundler, Claim, Namespace, Scheme, Subject, Term, Verification,
+        Verifier,
     },
-};
-#[commonware_macros::stability(ALPHA)]
-use crate::{
-    Digest,
-    certificate::{Bundler, Claim, Term, individual::Bundle},
 };
 #[cfg(not(feature = "std"))]
 use alloc::{collections::BTreeSet, vec::Vec};
@@ -187,34 +183,16 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         S: Scheme<Signature = K::Signature>,
         I: Iterator<Item = Attestation<S>>,
     {
+        // Require a quorum of distinct signers before sorting.
         let participants = self.participants();
+        let (signers, mut entries) =
+            collect_signatures(participants, attestations, |signer, signature| {
+                (signer, signature)
+            })?;
+        let signers = signers.require(participants.quorum::<S::Faults>())?;
 
-        // Cap the initial reservation at the committee size because the caller controls
-        // the iterator's size hint.
-        let attestations = attestations.into_iter();
-        let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
-
-        // Collect each signer and its decoded signature in one pass over the attestations.
-        for Attestation { signer, signature } in attestations {
-            participants
-                .key(signer)
-                .ok_or(AssemblyError::UnknownSigner(signer))?;
-            let signature = signature
-                .get()
-                .cloned()
-                .ok_or(AssemblyError::MalformedSignature(signer))?;
-            entries.push((signer, signature));
-        }
-
-        // Sort by signer index so the signatures follow the bitmap's iteration order.
-        entries.sort_by_key(|(signer, _)| *signer);
-
-        // Reject duplicate signers and require a quorum of distinct participants.
-        let signers = Signers::try_from((participants, entries.iter().map(|(signer, _)| *signer)))?
-            .require(participants.quorum::<S::Faults>())?;
-
-        // Store decoded signatures. Keeping a deferred Lazy would also keep its input
-        // buffer alive for the lifetime of the certificate.
+        // The bitmap determines the order of signatures in the bundle.
+        entries.sort_unstable_by_key(|(signer, _)| *signer);
         let signatures = entries
             .into_iter()
             .map(|(_, signature)| Lazy::from(signature))
@@ -235,30 +213,21 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
         R: CryptoRng,
     {
         // Check the signer count and quorum before decoding signatures.
-        if !certificate.valid_for::<S::Faults>(self.participants()) {
+        let Some(bundle) = certificate.bundle_for::<S::Faults>(self.participants()) else {
             return false;
-        }
+        };
 
-        // Verify each signature against its signer's key.
+        // Prepare the shared subject once for the whole bundle.
         let namespace = subject.namespace(&self.namespace);
         let message = subject.message();
-        for (signer, signature) in certificate.signers().iter().zip(certificate.signatures()) {
-            let Some(public_key) = self.participants.value(signer.into()) else {
-                return false;
-            };
-            let Some(signature) = signature.get() else {
-                return false;
-            };
-            if !public_key.verify(namespace, &message, signature) {
-                return false;
-            }
-        }
-
-        true
+        bundle.verify_each(certificate.signers().iter(), |signer, signature| {
+            self.participants
+                .value(signer.into())
+                .is_some_and(|key| key.verify(namespace, &message, signature))
+        })
     }
 
     /// Lists signatures in the order supplied by the caller.
-    #[commonware_macros::stability(ALPHA)]
     pub fn bundle<'a, S, I>(
         &self,
         attestations: NonEmpty<I>,
@@ -271,7 +240,6 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 
     /// Verifies one signature list in term order.
-    #[commonware_macros::stability(ALPHA)]
     pub fn verify_bundle<'a, S, D>(
         &self,
         terms: &[Term<'a, S, D>],
@@ -298,7 +266,6 @@ impl<P: Array, K: Signer, N: Namespace> Generic<P, K, N> {
     }
 
     /// Verifies independent claims in parallel, preserving their input order.
-    #[commonware_macros::stability(ALPHA)]
     pub fn verify_claims<'a, S, D>(
         &self,
         claims: &[Claim<'_, 'a, S, D>],
@@ -430,12 +397,10 @@ where
         mut stage: impl FnMut(&'a K::PublicKey, &'a K::Signature),
     ) -> Option<(&'a [u8], Bytes)> {
         // Check the signer count and quorum before decoding signatures.
-        if !certificate.valid_for::<F>(self.participants()) {
-            return None;
-        }
+        let bundle = certificate.bundle_for::<F>(self.participants())?;
 
         // Stage each signing key and decoded signature in signer index order.
-        for (signer, signature) in certificate.signers().iter().zip(certificate.signatures()) {
+        for (signer, signature) in certificate.signers().iter().zip(bundle.signatures()) {
             stage(self.participants.value(signer.into())?, signature.get()?);
         }
 
@@ -547,6 +512,44 @@ where
 macro_rules! impl_certificate_individual {
     ($name:literal, $($args:tt)*) => {
         $crate::impl_certificate_individual!(single, $name, $($args)*);
+    };
+    // Individual and mock schemes both delegate ordered bundles to their generic implementation.
+    (@bundler) => {
+        type Bundle = $crate::certificate::individual::Bundle<Self::Signature>;
+
+        fn bundle<'a, I>(
+            &self,
+            attestations: commonware_utils::iter::NonEmpty<I>,
+        ) -> Result<Self::Bundle, $crate::certificate::AssemblyError>
+        where
+            I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
+        {
+            self.generic.bundle::<Self, _>(attestations)
+        }
+
+        fn verify_bundle<R, D>(
+            &self,
+            _rng: &mut R,
+            terms: &[$crate::certificate::Term<'_, Self, D>],
+            bundle: &Self::Bundle,
+            _strategy: &impl commonware_parallel::Strategy,
+        ) -> bool
+        where
+            R: rand_core::CryptoRng,
+            D: $crate::Digest,
+        {
+            self.generic.verify_bundle(terms, bundle)
+        }
+
+        fn max_bundle_size(terms: u32) -> usize {
+            Self::Bundle::max_encode_size(terms)
+        }
+
+        fn bundle_codec_config(
+            terms: u32,
+        ) -> <Self::Bundle as commonware_codec::Read>::Cfg {
+            commonware_utils::Widen::widen(terms)
+        }
     };
     (@mode single, single { $($single:tt)* } batch { $($batch:tt)* }) => {
         $($single)*
@@ -865,58 +868,22 @@ macro_rules! impl_certificate_individual {
             }
         }
 
-        $crate::cfg_bundler! {
-            impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Bundler
-                for Scheme<N $(, $param)?>
+        impl<N: commonware_utils::Array $(, $param: $bound)?> $crate::certificate::Bundler
+            for Scheme<N $(, $param)?>
+        {
+            $crate::impl_certificate_individual!(@bundler);
+
+            fn verify_claims<R, D>(
+                &self,
+                _rng: &mut R,
+                claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
+                strategy: &impl commonware_parallel::Strategy,
+            ) -> $crate::certificate::__private::Vec<bool>
+            where
+                R: rand_core::CryptoRng,
+                D: $crate::Digest,
             {
-                type Bundle = $crate::certificate::individual::Bundle<Self::Signature>;
-
-                fn bundle<'a, I>(
-                    &self,
-                    attestations: commonware_utils::iter::NonEmpty<I>,
-                ) -> Result<Self::Bundle, $crate::certificate::AssemblyError>
-                where
-                    I: Iterator<Item = &'a $crate::certificate::Attestation<Self>>,
-                {
-                    self.generic.bundle::<Self, _>(attestations)
-                }
-
-                fn verify_bundle<R, D>(
-                    &self,
-                    _rng: &mut R,
-                    terms: &[$crate::certificate::Term<'_, Self, D>],
-                    bundle: &Self::Bundle,
-                    _strategy: &impl commonware_parallel::Strategy,
-                ) -> bool
-                where
-                    R: rand_core::CryptoRng,
-                    D: $crate::Digest,
-                {
-                    self.generic.verify_bundle(terms, bundle)
-                }
-
-                fn verify_claims<R, D>(
-                    &self,
-                    _rng: &mut R,
-                    claims: &[$crate::certificate::Claim<'_, '_, Self, D>],
-                    strategy: &impl commonware_parallel::Strategy,
-                ) -> $crate::certificate::__private::Vec<bool>
-                where
-                    R: rand_core::CryptoRng,
-                    D: $crate::Digest,
-                {
-                    self.generic.verify_claims(claims, strategy)
-                }
-
-                fn max_bundle_size(terms: u32) -> usize {
-                    Self::Bundle::max_encode_size(terms)
-                }
-
-                fn bundle_codec_config(
-                    terms: u32,
-                ) -> <Self::Bundle as commonware_codec::Read>::Cfg {
-                    commonware_utils::Widen::widen(terms)
-                }
+                self.generic.verify_claims(claims, strategy)
             }
         }
     };

@@ -12,7 +12,43 @@ use bytes::BufMut;
 use commonware_codec::{
     Buf, CodecFixed, EncodeSize, Error, Read, ReadRangeExt, Write, types::lazy::Lazy,
 };
-use commonware_utils::{Participant, iter::NonEmpty, ordered::Set};
+use commonware_utils::{
+    Participant,
+    iter::{NonEmpty, zip_eq},
+    ordered::Set,
+};
+use core::borrow::Borrow;
+
+/// Checks each signer once and collects decoded signatures in input order.
+/// Certificates retain the indices for sorting. Standalone bundles need only the signatures.
+pub(super) fn collect_signatures<P, T, I, E>(
+    participants: &Set<P>,
+    attestations: NonEmpty<I>,
+    entry: impl Fn(Participant, T::Signature) -> E,
+) -> Result<(Signers, Vec<E>), AssemblyError>
+where
+    T: Scheme,
+    I: Iterator,
+    I::Item: Borrow<Attestation<T>>,
+{
+    // A caller's size hint may exceed the entire committee.
+    let mut signers = Signers::try_from((participants, core::iter::empty()))?;
+    let attestations = attestations.into_iter();
+    let mut entries = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
+
+    // Keep the decoded signatures so the input buffers can be released.
+    for attestation in attestations {
+        let attestation = attestation.borrow();
+        let signer = attestation.signer;
+        signers.insert(signer)?;
+        let signature = attestation
+            .signature
+            .get()
+            .ok_or(AssemblyError::MalformedSignature(signer))?;
+        entries.push(entry(signer, signature.clone()));
+    }
+    Ok((signers, entries))
+}
 
 /// One signature per term in assembly order. The caller supplies the signers and subjects
 /// when verifying the bundle.
@@ -49,25 +85,24 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
         attestations: NonEmpty<I>,
     ) -> Result<Self, AssemblyError>
     where
-        S: Clone,
         T: Scheme<Signature = S>,
         I: Iterator<Item = &'a Attestation<T>>,
     {
-        // A caller's size hint may exceed the entire committee.
-        let mut signers = Signers::try_from((participants, core::iter::empty()))?;
-        let attestations = attestations.into_iter();
-        let mut signatures = Vec::with_capacity(attestations.size_hint().0.min(participants.len()));
-
-        // Keep the decoded signatures so the input buffers can be released.
-        for attestation in attestations {
-            signers.insert(attestation.signer)?;
-            let signature = attestation
-                .signature
-                .get()
-                .ok_or(AssemblyError::MalformedSignature(attestation.signer))?;
-            signatures.push(Lazy::from(signature.clone()));
-        }
+        let (_, signatures) = collect_signatures(participants, attestations, |_, signature| {
+            Lazy::from(signature)
+        })?;
         Ok(Self::new(signatures))
+    }
+
+    /// Pairs each input with its decoded signature. The caller checks the counts before
+    /// preparing any messages.
+    pub(super) fn verify_each<T>(
+        &self,
+        inputs: impl IntoIterator<Item = T>,
+        verify: impl Fn(T, &S) -> bool,
+    ) -> bool {
+        zip_eq(inputs, &self.signatures)
+            .all(|(input, signature)| signature.get().is_some_and(|s| verify(input, s)))
     }
 
     /// Checks each signature against its term unless the caller already verified that signature.
@@ -88,10 +123,7 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
 
         // Decode both signatures before comparing them. Equal deferred bytes can
         // represent the same malformed signature.
-        for (term, listed) in terms.iter().zip(&self.signatures) {
-            let Some(signature) = listed.get() else {
-                return false;
-            };
+        self.verify_each(terms, |term, signature| {
             if let Some(known) = term.known {
                 if known.signer != term.signer {
                     return false;
@@ -100,14 +132,11 @@ impl<S: CodecFixed<Cfg = ()> + Eq> Bundle<S> {
                     return false;
                 };
                 if known == signature {
-                    continue;
+                    return true;
                 }
             }
-            if !verify(term.signer, &term.subject, signature) {
-                return false;
-            }
-        }
-        true
+            verify(term.signer, &term.subject, signature)
+        })
     }
 }
 

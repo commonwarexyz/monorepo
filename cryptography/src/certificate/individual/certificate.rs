@@ -1,10 +1,11 @@
 //! Certificates with a signer bitmap and one signature per set bit.
 
+use super::Bundle;
 use crate::{Signature, certificate::Signers};
 #[cfg(not(feature = "std"))]
 use alloc::{sync::Arc, vec::Vec};
 use bytes::BufMut;
-use commonware_codec::{Buf, EncodeSize, Error, Read, ReadRangeExt, Write, types::lazy::Lazy};
+use commonware_codec::{Buf, EncodeSize, Error, Read, Write, types::lazy::Lazy};
 use commonware_utils::{
     Faults, Widen,
     ordered::{Quorum, Set},
@@ -22,7 +23,7 @@ struct Inner<S: Signature> {
     signers: Signers,
 
     /// One signature per set bit, in ascending signer index order.
-    signatures: Vec<Lazy<S>>,
+    bundle: Bundle<S>,
 }
 
 /// Certificate carrying a signer bitmap and one signature per signer.
@@ -34,7 +35,7 @@ struct Inner<S: Signature> {
 /// ```text
 ///   Certificate -+            +-> signer bitmap
 ///                +-> payload -+
-///   clone -------+            +-> lazy signatures
+///   clone -------+            +-> bundle of lazy signatures
 /// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Certificate<S: Signature> {
@@ -42,21 +43,25 @@ pub struct Certificate<S: Signature> {
 }
 
 impl<S: Signature> Certificate<S> {
-    /// Returns whether the bitmap spans the committee, the signature and signer counts match,
-    /// and the signer count meets the quorum required by `F`.
-    pub(super) fn valid_for<F: Faults>(&self, participants: &Set<impl Ord>) -> bool {
-        self.signers().len() == participants.len()
-            && self.signers().count() == self.signatures().len()
-            && self.signers().count() >= Widen::widen(participants.quorum::<F>())
+    /// Returns the bundle if the bitmap spans the committee, the signature and signer
+    /// counts match, and the signers meet the quorum required by `F`.
+    pub(super) fn bundle_for<F: Faults>(&self, participants: &Set<impl Ord>) -> Option<&Bundle<S>> {
+        if self.signers().len() != participants.len() {
+            return None;
+        }
+        let count = self.signers().count();
+        (count == self.signatures().len() && count >= Widen::widen(participants.quorum::<F>()))
+            .then_some(&self.inner.bundle)
     }
 
     /// Pairs signatures with signers in the order of [`Signers::iter`].
     pub fn new(signers: Signers, signatures: Vec<Lazy<S>>) -> Self {
+        Self::from_bundle(signers, Bundle::new(signatures))
+    }
+
+    fn from_bundle(signers: Signers, bundle: Bundle<S>) -> Self {
         Self {
-            inner: Arc::new(Inner {
-                signers,
-                signatures,
-            }),
+            inner: Arc::new(Inner { signers, bundle }),
         }
     }
 
@@ -67,7 +72,7 @@ impl<S: Signature> Certificate<S> {
 
     /// Returns the signatures in signer index order.
     pub fn signatures(&self) -> &[Lazy<S>] {
-        &self.inner.signatures
+        self.inner.bundle.signatures()
     }
 }
 
@@ -75,8 +80,8 @@ impl<S: Signature> Certificate<S> {
 impl<S: Signature> fmt::Debug for Certificate<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Certificate")
-            .field("signers", &self.inner.signers)
-            .field("signatures", &self.inner.signatures)
+            .field("signers", self.signers())
+            .field("signatures", &self.signatures())
             .finish()
     }
 }
@@ -95,13 +100,13 @@ impl<S: Signature + for<'a> arbitrary::Arbitrary<'a>> arbitrary::Arbitrary<'_> f
 impl<S: Signature> Write for Certificate<S> {
     fn write(&self, writer: &mut impl BufMut) {
         self.inner.signers.write(writer);
-        self.inner.signatures.write(writer);
+        self.inner.bundle.write(writer);
     }
 }
 
 impl<S: Signature> EncodeSize for Certificate<S> {
     fn encode_size(&self) -> usize {
-        self.inner.signers.encode_size() + self.inner.signatures.encode_size()
+        self.inner.signers.encode_size() + self.inner.bundle.encode_size()
     }
 }
 
@@ -111,7 +116,8 @@ impl<S: Signature> Read for Certificate<S> {
     fn read_cfg(reader: &mut impl Buf, participants: &usize) -> Result<Self, Error> {
         // Decode the signer bitmap and require at least one signer.
         let signers = Signers::read_cfg(reader, participants)?;
-        if signers.count() == 0 {
+        let count = signers.count();
+        if count == 0 {
             return Err(Error::Invalid(
                 "cryptography::certificate::individual::Certificate",
                 "Certificate contains no signers",
@@ -119,14 +125,14 @@ impl<S: Signature> Read for Certificate<S> {
         }
 
         // Decode the signatures and require a one-to-one match with the signers.
-        let signatures = Vec::<Lazy<S>>::read_range(reader, ..=*participants)?;
-        if signers.count() != signatures.len() {
+        let bundle = Bundle::read_cfg(reader, participants)?;
+        if count != bundle.signatures().len() {
             return Err(Error::Invalid(
                 "cryptography::certificate::individual::Certificate",
                 "Signers and signatures counts differ",
             ));
         }
 
-        Ok(Self::new(signers, signatures))
+        Ok(Self::from_bundle(signers, bundle))
     }
 }

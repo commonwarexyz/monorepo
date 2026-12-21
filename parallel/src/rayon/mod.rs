@@ -359,6 +359,7 @@ impl ThreadPoolBuilder {
     /// Registers the pool's workers without starting their threads, so jobs queued on the pool
     /// run only on a thread taken over with [`Self::use_current_thread`], or never.
     #[cfg(any(test, feature = "test-utils"))]
+    #[commonware_macros::stability(ALPHA)]
     pub(crate) const fn unstarted_workers(mut self) -> Self {
         self.start_threads = false;
         self

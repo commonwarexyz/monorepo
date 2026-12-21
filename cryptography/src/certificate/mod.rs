@@ -1,8 +1,7 @@
 //! Cryptographic primitives for generating and verifying certificates.
 //!
-//! This module provides the [`Verifier`], [`Roster`] and [`Scheme`] traits and implementations
-//! for producing signatures, validating them (individually or in batches), assembling
-//! certificates, and verifying recovered certificates.
+//! [`Verifier`], [`Roster`], [`Scheme`] and [`Bundler`] cover certificate verification,
+//! committee membership, signing and bundling attestations across subjects.
 //!
 //! Each trait extends the one before it, and a consumer asks for the first one that has what it
 //! uses:
@@ -68,7 +67,7 @@
 //!
 //! # Bundling Attestations
 //!
-//! A certificate shows that a quorum signed the same subject. `Bundler` combines
+//! A certificate shows that a quorum signed the same subject. [`Bundler`] combines
 //! attestations from distinct signers even when they signed different subjects.
 //!
 //! # Names vs Signing Keys
@@ -643,7 +642,6 @@ where
 /// `known` may carry an attestation that the caller already verified for this exact scheme
 /// configuration (derived namespace and participant-to-key mapping), `signer`, and `subject`.
 /// A different signer or an undecodable known signature invalidates the claim.
-#[commonware_macros::stability(ALPHA)]
 #[derive(Clone, Debug)]
 pub struct Term<'a, S: Scheme, D: Digest> {
     /// Index of the signer inside the participant set.
@@ -656,7 +654,6 @@ pub struct Term<'a, S: Scheme, D: Digest> {
 }
 
 /// An attestation or bundle to verify with [`Bundler::verify_claims`].
-#[commonware_macros::stability(ALPHA)]
 #[derive(Clone, Debug)]
 pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
     /// A standalone attestation. Its signature is always checked.
@@ -768,7 +765,6 @@ pub enum Claim<'i, 'a, S: Bundler, D: Digest> {
 ///     .collect();
 /// assert!(verifier.verify_bundle(&mut rng, &terms, &bundle, &Sequential));
 /// ```
-#[commonware_macros::stability(ALPHA)]
 pub trait Bundler: Scheme {
     /// The value verified against an ordered list of terms.
     type Bundle: Clone + Debug + Eq + Hash + Send + Sync + Codec;
@@ -834,7 +830,6 @@ pub trait Bundler: Scheme {
 }
 
 /// Returns whether `terms` is non-empty and names distinct members of `participants`.
-#[commonware_macros::stability(ALPHA)]
 pub(crate) fn distinct_terms<P, S: Scheme, D: Digest>(
     participants: &Set<P>,
     terms: &[Term<'_, S, D>],
@@ -1268,36 +1263,6 @@ pub mod __private {
     pub use alloc::vec::Vec;
     #[cfg(feature = "std")]
     pub use std::vec::Vec;
-}
-
-/// Emits items that use `Bundler` when this crate exposes it. The stability
-/// configuration is evaluated here so the invoking crate needs no stability flags.
-#[cfg(not(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON,
-    commonware_stability_RESERVED
-)))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! cfg_bundler {
-    ($item:item) => {
-        $item
-    };
-}
-
-/// Omits items that use the unavailable bundling API.
-#[cfg(any(
-    commonware_stability_BETA,
-    commonware_stability_GAMMA,
-    commonware_stability_DELTA,
-    commonware_stability_EPSILON
-))]
-#[doc(hidden)]
-#[macro_export]
-macro_rules! cfg_bundler {
-    ($item:item) => {};
 }
 
 /// Emits the given items when this crate's `mocks` feature is enabled.
@@ -2794,7 +2759,6 @@ mod tests {
         );
     }
 
-    #[commonware_macros::stability(ALPHA)]
     #[test]
     fn test_max_listed_size() {
         let prefix = UInt::<u32>::MAX_ENCODE_SIZE;
@@ -2813,7 +2777,6 @@ mod tests {
     }
 
     /// Regression test: exported certificate macros must expand without `Vec` in scope.
-    #[commonware_macros::stability(ALPHA)]
     #[no_implicit_prelude]
     #[allow(dead_code)]
     mod no_vec_in_scope {
@@ -2858,6 +2821,7 @@ mod tests {
             crate::impl_certificate_ed25519!(EmptySubject, EmptyNamespace, commonware_utils::N3f1);
         }
 
+        #[::commonware_macros::stability(ALPHA)]
         mod secp256r1 {
             use super::{
                 EmptyNamespace, EmptySubject, commonware_codec, commonware_parallel,

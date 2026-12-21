@@ -67,8 +67,8 @@ macro_rules! certificate_tests {
         use $crate::{
             Signer as _,
             certificate::{
-                AssemblyError, Attestation, Membership, Roster as _, Scheme as _, Signers, Subject,
-                UnboundedCodec, Verifier as _, individual::Generic,
+                AssemblyError, Attestation, Bundler as _, Membership, Roster as _, Scheme as _,
+                Signers, Subject, UnboundedCodec, Verifier as _, individual::Generic,
             },
             sha256::Digest as Sha256Digest,
         };
@@ -529,9 +529,17 @@ macro_rules! certificate_tests {
                 schemes[indexed[0].1].sign::<Sha256Digest>(subject()).unwrap(),
             ];
 
+            // The certificate encodes the bitmap followed by the bundle in signer order.
+            let bundle = schemes[0]
+                .bundle(non_empty![@attestations.iter().rev()])
+                .unwrap();
             let certificate = schemes[0]
                 .assemble(non_empty![@attestations], &Sequential)
                 .unwrap();
+            assert_eq!(
+                certificate.encode(),
+                (certificate.signers().clone(), bundle).encode()
+            );
 
             // Verify signers are sorted by signer index.
             let expected: Vec<_> = indexed.iter().map(|(idx, _)| *idx).collect();
@@ -978,10 +986,17 @@ macro_rules! certificate_tests {
             // Add a duplicate of the last vote.
             let duplicate = attestations.last().unwrap().clone();
             let duplicate_signer = duplicate.signer;
-            attestations.push(duplicate);
-
+            attestations.push(duplicate.clone());
             assert_eq!(
                 schemes[0].assemble(non_empty![@attestations], &Sequential),
+                Err(AssemblyError::DuplicateSigner(duplicate_signer))
+            );
+
+            // Reject the repeated signer before processing a later unknown signer.
+            let mut unknown = duplicate.clone();
+            unknown.signer = Participant::from_usize(schemes.len());
+            assert_eq!(
+                schemes[0].assemble(non_empty![duplicate.clone(), duplicate, unknown], &Sequential),
                 Err(AssemblyError::DuplicateSigner(duplicate_signer))
             );
         }
@@ -1152,19 +1167,17 @@ macro_rules! certificate_tests {
             ));
         }
 
-        $crate::cfg_bundler! {
-            #[test]
-            fn test_bundler_suite() {
-                let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
-                $crate::certificate::mocks::Suite {
-                    schemes: &schemes,
-                    verifier: &verifier,
-                    subject: |index| TestSubject {
-                        message: Bytes::from(format!("subject {index}")),
-                    },
-                }
-                .run();
+        #[test]
+        fn test_bundler_suite() {
+            let (schemes, verifier) = setup_signers(&mut test_rng(), 5);
+            $crate::certificate::mocks::Suite {
+                schemes: &schemes,
+                verifier: &verifier,
+                subject: |index| TestSubject {
+                    message: Bytes::from(format!("subject {index}")),
+                },
             }
+            .run();
         }
     };
 }
