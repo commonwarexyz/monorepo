@@ -372,14 +372,14 @@ fn run(file: &Arc<Shared>, reads: Vec<Read>, tx: &tokio::sync::mpsc::UnboundedSe
     if let [read] = reads.as_slice()
         && read.len >= Widen::widen(BLOB_PAGE_SIZE)
     {
-        let item = match read_direct(file, read.offset, read.len) {
-            Some(buf) => {
+        let item = read_direct(file, read.offset, read.len).map_or_else(
+            || read_positioned(file, read),
+            |buf| {
                 #[cfg(test)]
                 file.test.direct_reads.fetch_add(1, Ordering::Relaxed);
                 Ok((read.index, buf.into()))
-            }
-            None => read_positioned(file, read),
-        };
+            },
+        );
         let _ = tx.send(item);
         return;
     }
